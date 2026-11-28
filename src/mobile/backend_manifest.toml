@@ -54,6 +54,8 @@ modules = [
   # glossarion-key-pools v1, key tests, refusal defaults) and the OAuth begin/complete helpers
   # authgem/authcd/authgrok share. The profile screens load prompt_profiles via importlib.
   "settings_rules", "model_catalog_core", "prompt_profiles", "key_pool_service", "oauth_session",
+  # A 404 on a custom prefix searches the real endpoint (unified_api_client imports it lazily).
+  "custom_endpoint_discovery",
   # U5 shared core: the Library (library_core above: scans, resolvers, card data, Book Details,
   # Organize / Undo / Delete / Import / Scan for raw), covers, the reader document (mobile page
   # shell, bilingual chapters) and live stream the Reader renders, and the Progress Manager /
@@ -207,7 +209,7 @@ jellyfish = "no wheel; RapidFuzz Jaro-Winkler fallback (P26)"
 cohere = "fastavro has no wheel; HTTP fallback in unified_api_client"
 mistralai = "httpx2 + opentelemetry; HTTP fallback in unified_api_client"
 vertexai = "ships with google-cloud-aiplatform (not installable, see below); Vertex routes run through google-genai / AnthropicVertex (U9)"
-google-cloud-aiplatform = "every release requires protobuf<7, the app pins protobuf==7.35.0 (U9 check); Vertex Gemini runs through google-genai (vertexai=True) and Vertex Claude through anthropic.AnthropicVertex, REST + google-auth, and unified_api_client skips the unused aiplatform / vertexai imports on mobile"
+google-cloud-aiplatform = "2.x requires google-genai<3 (1.x needed protobuf<7), so neither desktop nor mobile installs it; Vertex Gemini runs through google-genai (vertexai=True) and Vertex Claude through anthropic.AnthropicVertex, REST + google-auth, and unified_api_client imports neither aiplatform nor vertexai"
 google-generativeai = "deprecated SDK (google-genai is pinned)"
 azure-ai-formrecognizer = "Azure Document Intelligence SDK; ocr_manager uses azure_document_intelligence_rest on mobile (U8). It resolves for every target (U9 check) but stays out: the REST client covers the provider"
 azure-ai-documentintelligence = "nothing imports it (ocr_manager imports azure.ai.formrecognizer); ocr_manager uses azure_document_intelligence_rest on mobile (U8)"

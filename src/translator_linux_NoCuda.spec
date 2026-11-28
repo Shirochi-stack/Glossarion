@@ -378,6 +378,7 @@ app_files = [
     # registers a driver) and the GUI-free release check update_manager inherits (update_core)
     ('browser_driver.py', '.'),
     ('update_core.py', '.'),
+    ('custom_endpoint_discovery.py', '.'),
     # Library cloud (Google Drive sync + Share via link): GUI-free shared core, also used by
     # Glossarion Mobile; the compile hooks in the core desktop modules import it
     ('share_hosting.py', '.'),
@@ -665,6 +666,7 @@ app_modules = [
     # registers a driver) and the GUI-free release check update_manager inherits (update_core)
     'browser_driver',
     'update_core',
+    'custom_endpoint_discovery',
     # Library cloud (Google Drive sync + Share via link): GUI-free shared core, also used by
     # Glossarion Mobile; the compile hooks in the core desktop modules import it
     'share_hosting',
@@ -808,6 +810,10 @@ api_modules = [
     'google',
     'google.genai',
     'google.genai.types',
+    # Interactions (Gemini Omni, Lyria 3) are imported lazily by Client.interactions
+    'google.genai.interactions',
+    'google.genai._gaos',
+    'google.genai._gaos.google_genai',
     'google.auth',
     'google.auth.transport',
     'google.auth.transport.requests',
@@ -875,13 +881,12 @@ api_modules = [
 
     # DeepL
     'deepl',
-    'deepl.translator',
+    'deepl.deepl_client',
+    'deepl.api_data',
+    'deepl._base_client',
+    'deepl._http_client',
     'deepl.exceptions',
-    'deepl.api',
-    'deepl.http',
     'deepl.util',
-    'deepl.auth',
-    'deepl.model',
 
     'proto',
     'proto.message',
@@ -889,12 +894,7 @@ api_modules = [
     'grpcio_status',
     'googleapis_common_protos',
 
-    # Google Vertex AI:
     # Preserve generated protocol modules required by the installed SDK.
-    'google.cloud.aiplatform',
-    'vertexai',
-    'vertexai.generative_models',
-    'vertexai.language_models',
 
     # OpenAI
     'openai',
@@ -959,6 +959,21 @@ api_modules = [
     'anyio._core._eventloop',
     'anyio.streams',
     'anyio.streams.memory',
+    # httpx2 stack: openai 3, anthropic 2, mistralai 3, google-genai 3
+    'httpx2',
+    'httpx2._client',
+    'httpx2._config',
+    'httpx2._transports',
+    'httpx2._transports.default',
+    'httpcore2',
+    'truststore',
+    'jiter',
+    'distro',
+    'docstring_parser',
+    'opentelemetry',
+    'opentelemetry.trace',
+    'opentelemetry.context',
+    'opentelemetry.context.contextvars_context',
 ]
 
 # Text Processing & NLP
