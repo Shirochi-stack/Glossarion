@@ -8231,6 +8231,29 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             done = stats.get('completed', 0) if isinstance(stats, dict) else 0
             _set_tab_count('glossary', f"{done}/{total}" if total else None)
 
+        def _update_images_count():
+            """Interactive Images tab label before the tab is built (the built tab reports its
+            own numbers): built/total over the listed chapters, the shared tab_count_text."""
+            if 'images' not in pages or built.get('images'):
+                return
+            key = _current_file()
+            folder = dialog._pm_images_output_dirs.get(_pm_file_key(key)) if key is not None else None
+            if not folder or not os.path.isdir(folder):
+                _set_tab_count('images')
+                return
+            try:
+                import interactive_images_progress_core as ipc
+                signature = ipc.book_signature(folder)
+                cached = dialog._pm_images_counts.get(folder)
+                if cached is None or cached[0] != signature:
+                    model = ipc.open_progress(folder, ipc.glossary_skip_rules(getattr(self, 'config', None), self))
+                    cached = (signature, ipc.tab_count_text(ipc.image_stats(model)))
+                    dialog._pm_images_counts[folder] = cached
+                _set_tab_count('images', cached[1])
+            except Exception as exc:
+                print(f"\u26a0\ufe0f Interactive Images tab count failed: {exc}")
+                _set_tab_count('images')
+
         def _set_glossary_count(key, stats):
             """A file's built glossary panel reports its legend numbers (on every change)."""
             dialog._pm_glossary_counts[_pm_file_key(key)] = dict(stats) if isinstance(stats, dict) else None
@@ -8241,6 +8264,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         def _update_tab_counts():
             _update_translation_count()
             _update_glossary_count()
+            _update_images_count()
         def _notify_tab(name, shown):
             callbacks = dialog._pm_tab_callbacks.get(name)
             if not callbacks:
@@ -8417,12 +8441,32 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         dialog._pm_update_glossary_count = _update_glossary_count
         dialog._pm_set_glossary_count = _set_glossary_count
         dialog._pm_update_tab_counts = _update_tab_counts
+        dialog._pm_update_images_count = _update_images_count
         dialog._pm_register_tab_factory = _register_tab_factory
         dialog._pm_register_glossary = _register_glossary
         if 'glossary' in pages:
             dialog._gp_refresh_visible = _window_gp_refresh_visible
+        dialog._pm_images_output_dirs = {}
+        dialog._pm_images_counts = {}
+
+        def _register_images(key, output_dir):
+            # A file's page registers its output folder for the Interactive Images tab.
+            if output_dir:
+                dialog._pm_images_output_dirs[_pm_file_key(key)] = output_dir
+                QTimer.singleShot(0, _update_images_count)
+
+        def _build_images_page(window, host):
+            try:
+                from interactive_images_gui import build_images_page
+            except Exception as exc:
+                print(f"⚠️ Interactive Images tab unavailable: {exc}")
+                _build_images_placeholder(window, host)
+                return
+            build_images_page(self, window, host)
+
+        dialog._pm_register_images = _register_images
         if 'images' in pages:
-            dialog._pm_tab_factories['images'] = _build_images_placeholder
+            dialog._pm_tab_factories['images'] = _build_images_page
 
         count_timer = QTimer(dialog)
         count_timer.setInterval(3000)
@@ -9172,30 +9216,35 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         _glossary_refinement_expected_entries = _gp_locator._glossary_refinement_expected_entries
         _find_glossary_for_refinement = _gp_locator._find_glossary_for_refinement
         
-        glossary_progress_btn = QPushButton("📊 Glossary Progress")
-        glossary_progress_btn.setCursor(Qt.PointingHandCursor)
-        glossary_progress_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #2d6a4f;
-                color: #d8f3dc;
-                border: 1px solid #40916c;
-                border-radius: 4px;
-                padding: 3px 10px;
-                font-size: 9pt;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #40916c;
-                border-color: #52b788;
-            }
-        """)
-        # Always show; the dialog has an empty-state panel until progress exists.
-        _initial_glossary_progress_file = _find_glossary_progress_file()
-        glossary_progress_btn.setVisible(True)
-        if _initial_glossary_progress_file:
-            glossary_progress_btn.setToolTip(f"View glossary extraction progress\n{_initial_glossary_progress_file}")
-        else:
-            glossary_progress_btn.setToolTip("View glossary extraction progress")
+        # The Progress Manager window's Glossary tab shows this page: the title-row button is only for a page
+        # shown outside a window that has one (its _show_glossary_progress opens a one-tab window).
+        _has_glossary_tab = 'glossary' in (getattr(parent_dialog, '_pm_tab_pages', None) or {})
+        glossary_progress_btn = None
+        if not _has_glossary_tab:
+            glossary_progress_btn = QPushButton("📊 Glossary Progress")
+            glossary_progress_btn.setCursor(Qt.PointingHandCursor)
+            glossary_progress_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #2d6a4f;
+                    color: #d8f3dc;
+                    border: 1px solid #40916c;
+                    border-radius: 4px;
+                    padding: 3px 10px;
+                    font-size: 9pt;
+                    font-weight: bold;
+                }
+                QPushButton:hover {
+                    background-color: #40916c;
+                    border-color: #52b788;
+                }
+            """)
+            # Always show; the dialog has an empty-state panel until progress exists.
+            _initial_glossary_progress_file = _find_glossary_progress_file()
+            glossary_progress_btn.setVisible(True)
+            if _initial_glossary_progress_file:
+                glossary_progress_btn.setToolTip(f"View glossary extraction progress\n{_initial_glossary_progress_file}")
+            else:
+                glossary_progress_btn.setToolTip("View glossary extraction progress")
 
         def _sdlxliff_sidecar_paths_for_output_dir(_output_dir):
             sidecar_dir = os.path.join(_output_dir or "", "SDLXLIFF")
@@ -12528,8 +12577,13 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             parent_dialog._pm_register_glossary(
                 file_path, _build_gp_file_panel, _build_glossary_page, _gp_count_stats
             )
-        glossary_progress_btn.clicked.connect(_show_glossary_progress)
-        title_layout.addWidget(glossary_progress_btn)
+        if glossary_progress_btn is not None:
+            glossary_progress_btn.clicked.connect(_show_glossary_progress)
+            title_layout.addWidget(glossary_progress_btn)
+
+        # ── Interactive Images: this file's output folder for the window's tab (the tab is the way in) ──
+        if callable(getattr(parent_dialog, '_pm_register_images', None)):
+            parent_dialog._pm_register_images(file_path, output_dir)
         
         # Periodic check: show/hide button based on file existence (3s)
         # Uses single-pass caching to avoid redundant filesystem scans
@@ -12558,18 +12612,19 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 if callable(getattr(parent_dialog, '_pm_update_glossary_count', None)):
                     # Glossary tab label: completed/total of the current file
                     parent_dialog._pm_update_glossary_count()
-                glossary_progress_btn.setVisible(True)
-                if any_exists:
-                    count = len(found_paths)
-                    if count == 1:
-                        gp = next(iter(found_paths.values()))
-                        glossary_progress_btn.setToolTip(f"View glossary extraction progress\n{gp}")
+                if glossary_progress_btn is not None:   # absent inside a window that has the Glossary tab
+                    glossary_progress_btn.setVisible(True)
+                    if any_exists:
+                        count = len(found_paths)
+                        if count == 1:
+                            gp = next(iter(found_paths.values()))
+                            glossary_progress_btn.setToolTip(f"View glossary extraction progress\n{gp}")
+                        else:
+                            glossary_progress_btn.setToolTip(f"View glossary extraction progress ({count}/{len(all_epubs)} files)")
+                    elif is_multi:
+                        glossary_progress_btn.setToolTip(f"View glossary extraction progress ({len(all_epubs)} files)")
                     else:
-                        glossary_progress_btn.setToolTip(f"View glossary extraction progress ({count}/{len(all_epubs)} files)")
-                elif is_multi:
-                    glossary_progress_btn.setToolTip(f"View glossary extraction progress ({len(all_epubs)} files)")
-                else:
-                    glossary_progress_btn.setToolTip("View glossary extraction progress")
+                        glossary_progress_btn.setToolTip("View glossary extraction progress")
                 _update_text_analysis_button()
             except RuntimeError:
                 # Widget was deleted

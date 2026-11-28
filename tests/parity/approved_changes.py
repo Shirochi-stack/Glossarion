@@ -6418,6 +6418,48 @@ _QA_SCAN_STOP_DECORATOR_SCANNER = [
  ),
 ]
 
+# 2026-11-27 Interactive Images: the QA image counts leave Glossarion's own images (Interactive_Images/Glossarion_*) out
+_INTERACTIVE_IMAGES_SCANNER = [
+ (
+  (
+   "        soup_trans = BeautifulSoup(translated_html, 'html.parser')\n"
+   "        trans_images = soup_trans.find_all('img')\n"
+   '        trans_img_count = len(trans_images)\n'
+  ),
+  (
+   "        soup_trans = BeautifulSoup(translated_html, 'html.parser')\n"
+   '        # Interactive Images (Interactive_Images/Glossarion_*) are added after translation: not counted\n'
+   '        from interactive_images_core import is_interactive_image_src\n'
+   "        trans_images = [img for img in soup_trans.find_all('img') if not is_interactive_image_src(img.get('src', ''))]\n"
+   '        trans_img_count = len(trans_images)\n'
+  ),
+ ),
+ (
+  (
+   '    normalized_map = _normalized_image_rename_map(image_rename_map)\n'
+   "    for image in soup.find_all('img'):\n"
+  ),
+  (
+   '    normalized_map = _normalized_image_rename_map(image_rename_map)\n'
+   '    from interactive_images_core import is_interactive_image_src\n'
+   "    for image in soup.find_all('img'):\n"
+  ),
+ ),
+ (
+  (
+   "    for image in soup.find_all('img'):\n"
+   '        src = _normalize_preserved_reference(\n'
+  ),
+  (
+   "    for image in soup.find_all('img'):\n"
+   "        if is_interactive_image_src(image.get('src', '')):\n"
+   '            continue  # Interactive Images are added after translation\n'
+   '        src = _normalize_preserved_reference(\n'
+  ),
+ ),
+]
+
+
 # 2026-11-27 Gemini 4 Long Decode (gemini_long_decode / GEMINI_LONG_DECODE, auto / off / on, default off):
 # the owner-state row, env lines and debug label in the pinned sources, and the schema hunks
 _LONG_DECODE_LEGACY = {'src/translator_gui.py': [("        os.environ['GEMINI_SERVICE_TIER'] = self.gemini_service_tier_var\n        self.force_service_tier_unknown_routes_var = bool(\n", "        os.environ['GEMINI_SERVICE_TIER'] = self.gemini_service_tier_var\n        self.gemini_long_decode_var = str(self.config.get('gemini_long_decode', 'off') or 'off').lower()\n        os.environ['GEMINI_LONG_DECODE'] = self.gemini_long_decode_var\n        self.force_service_tier_unknown_routes_var = bool(\n"), ("            'GEMINI_SERVICE_TIER': getattr(self, 'gemini_service_tier_var', 'off'),\n            'FORCE_SERVICE_TIER_UNKNOWN_ROUTES': '1' if self.force_service_tier_unknown_routes_var else '0',\n", "            'GEMINI_SERVICE_TIER': getattr(self, 'gemini_service_tier_var', 'off'),\n            'GEMINI_LONG_DECODE': getattr(self, 'gemini_long_decode_var', 'off'),\n            'FORCE_SERVICE_TIER_UNKNOWN_ROUTES': '1' if self.force_service_tier_unknown_routes_var else '0',\n"), ("                os.environ['GEMINI_SERVICE_TIER'] = getattr(self, 'gemini_service_tier_var', 'off')\n                os.environ['FORCE_SERVICE_TIER_UNKNOWN_ROUTES'] = '1' if self.force_service_tier_unknown_routes_var else '0'\n", "                os.environ['GEMINI_SERVICE_TIER'] = getattr(self, 'gemini_service_tier_var', 'off')\n                os.environ['GEMINI_LONG_DECODE'] = getattr(self, 'gemini_long_decode_var', 'off')\n                os.environ['FORCE_SERVICE_TIER_UNKNOWN_ROUTES'] = '1' if self.force_service_tier_unknown_routes_var else '0'\n"), ("            'THINKING_BUDGET': 'Gemini thinking budget',\n            'ENABLE_GPT_THINKING': 'Enable GPT-4o reasoning',\n", "            'THINKING_BUDGET': 'Gemini thinking budget',\n            'GEMINI_LONG_DECODE': 'Gemini 4 Long Decode (auto / off / on)',\n            'ENABLE_GPT_THINKING': 'Enable GPT-4o reasoning',\n"), ("                ('GEMINI_SERVICE_TIER', str(self.config.get('gemini_service_tier', 'off') or 'off')),\n                ('STREAM_THINKING_LOGS', '1' if bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', False))) else '0'),\n", "                ('GEMINI_SERVICE_TIER', str(self.config.get('gemini_service_tier', 'off') or 'off')),\n                ('GEMINI_LONG_DECODE', str(self.config.get('gemini_long_decode', 'off') or 'off')),\n                ('STREAM_THINKING_LOGS', '1' if bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', False))) else '0'),\n"), ("                ('GEMINI_THINKING_LEVEL', getattr(self, 'thinking_level_var', 'high')),\n                ('ENABLE_GPT_THINKING', '1' if getattr(self, 'enable_gpt_thinking_var', True) else '0'),\n", "                ('GEMINI_THINKING_LEVEL', getattr(self, 'thinking_level_var', 'high')),\n                ('GEMINI_LONG_DECODE', getattr(self, 'gemini_long_decode_var', 'off')),\n                ('ENABLE_GPT_THINKING', '1' if getattr(self, 'enable_gpt_thinking_var', True) else '0'),\n")], 'src/owner_state.py': [("        os.environ['GEMINI_SERVICE_TIER'] = self.gemini_service_tier_var\n        self.force_service_tier_unknown_routes_var = bool(\n", "        os.environ['GEMINI_SERVICE_TIER'] = self.gemini_service_tier_var\n        self.gemini_long_decode_var = str(self.config.get('gemini_long_decode', 'off') or 'off').lower()\n        os.environ['GEMINI_LONG_DECODE'] = self.gemini_long_decode_var\n        self.force_service_tier_unknown_routes_var = bool(\n")], 'src/run_env.py': [("            'GEMINI_SERVICE_TIER': getattr(self, 'gemini_service_tier_var', 'off'),\n            'FORCE_SERVICE_TIER_UNKNOWN_ROUTES': '1' if self.force_service_tier_unknown_routes_var else '0',\n", "            'GEMINI_SERVICE_TIER': getattr(self, 'gemini_service_tier_var', 'off'),\n            'GEMINI_LONG_DECODE': getattr(self, 'gemini_long_decode_var', 'off'),\n            'FORCE_SERVICE_TIER_UNKNOWN_ROUTES': '1' if self.force_service_tier_unknown_routes_var else '0',\n"), ("            'THINKING_BUDGET': 'Gemini thinking budget',\n            'ENABLE_GPT_THINKING': 'Enable GPT-4o reasoning',\n", "            'THINKING_BUDGET': 'Gemini thinking budget',\n            'GEMINI_LONG_DECODE': 'Gemini 4 Long Decode (auto / off / on)',\n            'ENABLE_GPT_THINKING': 'Enable GPT-4o reasoning',\n"), ("                ('GEMINI_SERVICE_TIER', str(self.config.get('gemini_service_tier', 'off') or 'off')),\n                ('STREAM_THINKING_LOGS', '1' if bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', False))) else '0'),\n", "                ('GEMINI_SERVICE_TIER', str(self.config.get('gemini_service_tier', 'off') or 'off')),\n                ('GEMINI_LONG_DECODE', str(self.config.get('gemini_long_decode', 'off') or 'off')),\n                ('STREAM_THINKING_LOGS', '1' if bool(getattr(self, 'stream_thinking_logs_var', self.config.get('stream_thinking_logs', False))) else '0'),\n"), ("                ('GEMINI_THINKING_LEVEL', getattr(self, 'thinking_level_var', 'high')),\n                ('ENABLE_GPT_THINKING', '1' if getattr(self, 'enable_gpt_thinking_var', True) else '0'),\n", "                ('GEMINI_THINKING_LEVEL', getattr(self, 'thinking_level_var', 'high')),\n                ('GEMINI_LONG_DECODE', getattr(self, 'gemini_long_decode_var', 'off')),\n                ('ENABLE_GPT_THINKING', '1' if getattr(self, 'enable_gpt_thinking_var', True) else '0'),\n")], 'src/translation_pipeline.py': [("                os.environ['GEMINI_SERVICE_TIER'] = getattr(self, 'gemini_service_tier_var', 'off')\n                os.environ['FORCE_SERVICE_TIER_UNKNOWN_ROUTES'] = '1' if self.force_service_tier_unknown_routes_var else '0'\n", "                os.environ['GEMINI_SERVICE_TIER'] = getattr(self, 'gemini_service_tier_var', 'off')\n                os.environ['GEMINI_LONG_DECODE'] = getattr(self, 'gemini_long_decode_var', 'off')\n                os.environ['FORCE_SERVICE_TIER_UNKNOWN_ROUTES'] = '1' if self.force_service_tier_unknown_routes_var else '0'\n")]}
@@ -6427,7 +6469,6 @@ _LONG_DECODE_SCHEMA = {'src/settings_schema_data.py': [("     'var_names': ('fuz
 # 2026-11-27 google-genai 3 (AI SDK upgrade): Gemini batch clients come from
 # gemini_policy.new_gemini_api_client, pinned to the v1beta Developer API version
 _GENAI3_BATCH_CLIENT = [('\n                client = genai.Client(api_key=api_key)\n', '\n                from gemini_policy import new_gemini_api_client\n                client = new_gemini_api_client(api_key, genai)\n'), ('\n            client = genai.Client(api_key=api_key)\n', '\n            from gemini_policy import new_gemini_api_client\n            client = new_gemini_api_client(api_key, genai)\n')]
-
 
 APPROVED = (
     {
@@ -8179,6 +8220,16 @@ APPROVED = (
                 "reading raised instead of ending the scan",
         "source": {
             "src/scan_html_folder.py": _QA_SCAN_STOP_DECORATOR_SCANNER,
+        },
+        "values": {},
+    },
+    {
+        "date": "2026-11-27",
+        "what": "QA scanner: the images Interactive Images adds after translation (Interactive_Images/"
+                "Glossarion_*) are not counted as extra images in the missing-image check or the "
+                "preservation profile's image sources",
+        "source": {
+            "src/scan_html_folder.py": _INTERACTIVE_IMAGES_SCANNER,
         },
         "values": {},
     },
