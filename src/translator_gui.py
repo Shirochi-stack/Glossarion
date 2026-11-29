@@ -19733,6 +19733,15 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         QTimer.singleShot(500, _update_restore_visibility)
         self._update_restore_visibility = _update_restore_visibility
 
+        # Interactive Images switch + Image Keys + styles dropdown, beside the Glossary Mode shortcut
+        try:
+            from interactive_images_gui import build_quick_controls
+            auto_glossary_row_layout.addSpacing(10)
+            self.interactive_quick_controls = build_quick_controls(self)
+            auto_glossary_row_layout.addWidget(self.interactive_quick_controls)
+        except Exception as _iq_err:
+            print(f"⚠️ Interactive Images quick controls unavailable: {_iq_err}")
+
         auto_glossary_row_layout.addStretch()
         batch_right_layout.addStretch()
         
