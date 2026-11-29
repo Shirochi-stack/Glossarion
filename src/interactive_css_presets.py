@@ -238,8 +238,9 @@ _PRESET_SPECS = (
         'illustration': 'border: 1px solid #e18f98; border-radius: 8px; '
                         'box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 18px rgba(225, 143, 152, 0.3);',
         'dialogue': 'display: block; position: relative; margin: 0.7em 0.4em 0.9em 0.4em; padding: 0.5em 0.9em; '
-                    'background-color: #f6e7ea; color: #2a1a20; border-radius: 18px; '
-                    'box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);',
+                    'background-color: #f8e3e7; background-image: linear-gradient(180deg, #fff5f7 0%, #f3d4da 100%); '
+                    'color: #2a1a20; border: 1px solid #e18f98; border-radius: 18px; '
+                    'box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 0 10px rgba(225, 143, 152, 0.25);',
         'letter': 'font-style: italic; border-radius: 10px; border-color: #e18f98;',
         'sfx': 'font-family: Impact, \'Arial Black\', sans-serif; font-size: 1.15em; '
                'text-shadow: 2px 2px 0 #1f1418, 0 0 8px #e18f98;',
@@ -249,8 +250,15 @@ _PRESET_SPECS = (
                  "radial-gradient(ellipse 6px 4px at 38% 68%, rgba(225, 143, 152, 0.4) 0, rgba(225, 143, 152, 0) 100%), "
                  "radial-gradient(ellipse 4px 3px at 88% 86%, rgba(255, 194, 203, 0.4) 0, rgba(255, 194, 203, 0) 100%); "
                  "background-size: 320px 320px; }\n"
-                 ".glx-dialogue::after { content: ''; position: absolute; left: 1.4em; bottom: -8px; "
-                 "border-width: 8px 8px 0 8px; border-style: solid; border-color: #f6e7ea transparent transparent transparent; }\n"
+                 # the bubble's tail: a rose outline (::before) under a blush fill (::after) that matches the bubble's
+                 # lower gradient, so the tail reads as part of the bubble instead of a plain white arrow
+                 ".glx-dialogue::before { content: ''; position: absolute; left: 1.3em; bottom: -10px; "
+                 "border-width: 10px 9px 0 9px; border-style: solid; "
+                 "border-color: #e18f98 transparent transparent transparent; "
+                 "filter: drop-shadow(0 2px 3px rgba(225, 143, 152, 0.45)); }\n"
+                 ".glx-dialogue::after { content: ''; position: absolute; left: calc(1.3em + 1px); bottom: -8px; "
+                 "border-width: 9px 8px 0 8px; border-style: solid; "
+                 "border-color: #f3d4da transparent transparent transparent; }\n"
                  ".glx-scene-break::before { content: '\\2740  '; }\n.glx-scene-break::after { content: '  \\2740'; }\n"
                  ".glx-system-message::before { content: '\\2740  '; color: #e18f98; }\n"
                  "@keyframes glx-petals {\n  0% { background-position: 0 0, 0 0, 0 0, 0 0; }\n"
@@ -259,10 +267,15 @@ _PRESET_SPECS = (
                  "  50% { transform: rotate(180deg) scale(1.15); opacity: 1; }\n"
                  "  100% { transform: rotate(360deg) scale(1); opacity: 0.8; }\n}\n"
                  "@keyframes glx-panel-in {\n  from { opacity: 0; transform: translateY(18px); }\n"
-                 "  to { opacity: 1; transform: translateY(0); }\n}",
+                 "  to { opacity: 1; transform: translateY(0); }\n}\n"
+                 "@keyframes glx-rose-frame {\n"
+                 "  0% { border-color: #e18f98; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 8px rgba(225, 143, 152, 0.25); }\n"
+                 "  50% { border-color: #ffc2cb; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 22px rgba(255, 194, 203, 0.6); }\n"
+                 "  100% { border-color: #e18f98; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 8px rgba(225, 143, 152, 0.25); }\n}",
         'motion': "  .glx-book {\n    animation: glx-petals 40s linear infinite;\n  }\n"
                   "  .glx-scene-break {\n    display: block;\n    animation: glx-glow-pulse 3.4s ease-in-out infinite;\n  }\n"
                   "  .glx-figure {\n    animation: glx-panel-in 0.9s ease-out 1 both;\n  }\n"
+                  "  .glx-illustration {\n    animation: glx-rose-frame 3.6s ease-in-out infinite;\n  }\n"
                   "  .glx-system-message {\n    animation: glx-glow-pulse 3s ease-in-out infinite;\n  }\n",
     },
     {
