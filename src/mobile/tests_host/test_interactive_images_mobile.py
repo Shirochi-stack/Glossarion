@@ -311,7 +311,10 @@ def test_settings_schema_rows_and_the_epub_output_group():
     assert choices.type == "list" and schema.effective_default("interactive_images_aspect_choices") == \
         core.DEFAULTS["interactive_images_aspect_choices"]
     groups = dict(dict((s[0], s[3]) for s in CURATED_SECTIONS)["epub_output"])
-    assert set(groups["Interactive images"]) == set(expected) | {"interactive_images_aspect_choices"}
+    assert set(groups["Interactive images"]) == set(expected) | {"interactive_images_aspect_choices"} | set(
+        ("interactive_images_reference_mode interactive_images_reference_custom_types "
+         "interactive_images_reference_min_chars interactive_images_reference_max_characters "
+         "interactive_images_profile_max_passages interactive_images_reference_auto").split())
     assert any(link[2] == "tools.interactive-images" for link in STATIC_LINKS["epub_output"])
 
 
@@ -345,7 +348,7 @@ def test_tools_screen_profile_and_models_write_the_desktop_keys(tmp_path):
             assert screen.bar.names == ["Default", "Illustrated", "Styles only"]
             assert screen.per_chapter.value == "1"
             assert [o.key for o in screen.per_chapter.options] == [str(n) for n in range(0, 11)]
-            assert len(screen.prompt_cards.controls) == 4
+            assert len(screen.prompt_cards.controls) == 6
             # images per chapter is the profile's per_chapter field and its runtime key
             assert screen.set_per_chapter("3") is None
             assert store["interactive_images_per_chapter"] == "3"
