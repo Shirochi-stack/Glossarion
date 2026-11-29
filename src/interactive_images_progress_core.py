@@ -497,7 +497,13 @@ def image_stats(model, rows=None):
 
 
 def needs_build(row):
-    return row.status not in DONE_STATUSES and row.status != 'skipped'
+    """A chapter "Build pending" works on. A stored skip is final, except one the Skip chapters with no glossary
+    rule (or Auto, with nothing to draw) wrote: its reason can stop being true, so a run asks again."""
+    if row.status in DONE_STATUSES:
+        return False
+    if row.status == 'skipped':
+        return bool(row.stored_status == 'skipped' and row.error in core.RECHECK_SKIP_REASONS)
+    return True
 
 
 def pending_keys(model):

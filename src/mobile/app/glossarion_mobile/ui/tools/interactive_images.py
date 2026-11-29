@@ -72,7 +72,9 @@ PROMPT_FIELDS = (
 #: letters, cap, profile passages, the "make missing ones when a run starts" switch)
 FILTER_KEYS = ("interactive_images_reference_mode", "interactive_images_reference_custom_types",
                "interactive_images_reference_min_chars", "interactive_images_reference_max_characters",
-               "interactive_images_profile_max_passages", "interactive_images_reference_auto")
+               "interactive_images_profile_max_passages", "interactive_images_reference_auto",
+               "interactive_images_skip_without_glossary")
+SKIP_KEY = "interactive_images_skip_without_glossary"
 #: Generate references…: the choice -> the runner's steps
 GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile", "art")}
 CHARACTER_THUMB = 192
@@ -384,6 +386,9 @@ class InteractiveImagesScreen(Screen):
         tab = TAB_ALIASES.get(tab, tab)
         self.initial_tab = tab if tab in TABS else "profile"
         self.refs: dict = _core().empty_references()
+        #: bumped by every save of ``refs``: a load that started before a save read the file before it was written,
+        #: so it must not put what it read back over the saved references
+        self.refs_saves = 0
         self.watch = JobWatch(ctx, self._on_job_end, self._on_job_change)
         self.picker: Any = None
         self.editor: Any = None
@@ -439,6 +444,7 @@ class InteractiveImagesScreen(Screen):
             self._on_tab()
 
     def _on_tab(self, e: Any = None) -> None:
+        self.sync_from_config()   # a switch changed on another tab (or in Settings) shows here
         if self.current_tab == "styles":
             self.preview.activate()
 
@@ -503,6 +509,9 @@ class InteractiveImagesScreen(Screen):
             if switch.value != bool(values[key]):
                 switch.value = bool(values[key])
                 self.ctx.push(switch)
+        tile = getattr(self, "filter_tiles", {}).get(SKIP_KEY)
+        if tile is not None:
+            tile.refresh()
         enabled = getattr(self, "css_enabled", None)
         if enabled is not None and enabled.value != bool(config.get(presets.ENABLED_KEY, False)):
             enabled.value = bool(config.get(presets.ENABLED_KEY, False))
@@ -604,8 +613,12 @@ class InteractiveImagesScreen(Screen):
         core = _core()
         self.prompt_cards = ft.Column(spacing=8, tight=True, key="ix-prompt-cards")
         self.per_chapter = ft.Dropdown(label="Images per chapter", dense=True, width=180, key="ix-per-chapter",
-                                       options=[ft.DropdownOption(key=v, text=v) for v in core.PER_CHAPTER_CHOICES],
+                                       options=[ft.DropdownOption(key=str(v), text=str(label))
+                                                for v, label in core.PER_CHAPTER_OPTIONS],
                                        on_select=lambda e: self.set_per_chapter(e.control.value))
+        self.auto_limit = ft.Dropdown(label="Auto limit", dense=True, width=140, key="ix-auto-limit",
+                                      options=[ft.DropdownOption(key=v, text=v) for v in core.AUTO_LIMIT_CHOICES],
+                                      on_select=lambda e: self.set_auto_limit(e.control.value))
         self.art_style = ft.TextField(label="Art style", dense=True, key="ix-art-style", expand=True,
                                       hint_text=core.DEFAULTS["interactive_images_art_style"],
                                       on_blur=lambda e: self.set_art_style(e.control.value),
@@ -639,8 +652,9 @@ class InteractiveImagesScreen(Screen):
             ], icon="FACE", key="ix-subjects-card"),
             card("Profile", [
                 self.bar.control,
-                ft.Row([self.per_chapter,
-                        hint_text("0 = styles only: classes from the book's interactive stylesheet, no image model")],
+                ft.Row([self.per_chapter, self.auto_limit,
+                        hint_text("Auto = one per character the chapter mentions, up to the limit. 0 = styles only: "
+                                  "classes from the book's interactive stylesheet, no image model")],
                        wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 self.art_style,
                 hint_text("The look of every picture, sent through {art_style} in the image prompt. An empty text "
@@ -731,8 +745,11 @@ class InteractiveImagesScreen(Screen):
         name = self.bar.selected if self.bar is not None else ""
         texts = profiles.texts if profiles is not None else {}
         builtin = profiles.builtin_texts(name) if profiles is not None else None
-        self.per_chapter.value = str(_core().parse_per_chapter(texts.get("per_chapter", "1")))
+        per_chapter = _core().normalize_per_chapter(texts.get("per_chapter", "1"))
+        self.per_chapter.value = per_chapter
         self.per_chapter.disabled = profiles is None
+        self.auto_limit.value = str(_core().parse_auto_limit(texts.get("auto_limit", "3")))
+        self.auto_limit.disabled = profiles is None or per_chapter != _core().AUTO_PER_CHAPTER   # only Auto uses it
         self.art_style.value = str(texts.get("art_style", "") or "")
         self.art_style.disabled = profiles is None
         controls = []
@@ -746,7 +763,7 @@ class InteractiveImagesScreen(Screen):
                 disabled_reason=self.bar.error if self.bar else None,
                 mono=mono_family(getattr(self.ctx, "page", None)), key=key))
         self.prompt_cards.controls = controls
-        self.ctx.push(self.prompt_cards, self.per_chapter, self.art_style)
+        self.ctx.push(self.prompt_cards, self.per_chapter, self.auto_limit, self.art_style)
 
     def _stage(self, field_name: str, value: str) -> Optional[str]:
         profiles = self.profiles
@@ -761,7 +778,10 @@ class InteractiveImagesScreen(Screen):
         return None
 
     def set_per_chapter(self, value: Any) -> Optional[str]:
-        return self._stage("per_chapter", str(_core().parse_per_chapter(value)))
+        return self._stage("per_chapter", _core().normalize_per_chapter(value))
+
+    def set_auto_limit(self, value: Any) -> Optional[str]:
+        return self._stage("auto_limit", str(_core().parse_auto_limit(value)))
 
     def set_art_style(self, value: Any) -> Optional[str]:
         text = str(value or "").strip()
@@ -829,7 +849,8 @@ class InteractiveImagesScreen(Screen):
         self.run_switches: dict = {}
         for key, label in (("interactive_images_auto_after_translation", "Run after each translation"),
                            ("interactive_images_recompile_after",
-                            "Recompile the EPUB/PDF afterwards (if it was compiled)")):
+                            "Recompile the EPUB/PDF afterwards (if it was compiled)"),
+                           (SKIP_KEY, "Skip chapters with no glossary")):
             switch = toggle(value=bool(values[key]), key=f"ix-{key}",
                             on_change=lambda e, k=key: self.set_value(k, bool(e.control.value)))
             self.run_switches[key] = switch
@@ -863,6 +884,8 @@ class InteractiveImagesScreen(Screen):
             self._render_model_notes()
         elif key in ("interactive_images_aspect_ratio", "interactive_images_aspect_choices"):
             self._render_ratios()
+        elif key == SKIP_KEY:
+            self.sync_from_config()   # the Characters tab's tile and the Run switch show the same key
         return value
 
     def _render_ratios(self) -> None:
@@ -983,6 +1006,8 @@ class InteractiveImagesScreen(Screen):
             stored = apply(raw)
             if stored:
                 self._render_refs()
+                if getattr(tile, "key", "") == SKIP_KEY:
+                    self.sync_from_config()   # the Models tab's Run switch follows
             return stored
 
         tile.apply = apply_and_render
@@ -1021,11 +1046,14 @@ class InteractiveImagesScreen(Screen):
             self._render_refs()
             return self.refs
         self.refs_loading = True
+        saves = self.refs_saves
         try:
-            self.refs, self.glossary_file, self.glossary_entries, self.thumbs = \
+            refs, self.glossary_file, self.glossary_entries, self.thumbs = \
                 await self.ctx.io(self._read_characters, folder)
         finally:
             self.refs_loading = False
+        if saves == self.refs_saves:
+            self.refs = refs   # (else a save landed meanwhile: this read is older than what the screen holds)
         self.glossary_names = tuple(core.character_names(self.glossary_entries))
         self._render_refs()
         return self.refs
@@ -1034,7 +1062,7 @@ class InteractiveImagesScreen(Screen):
         """``[(name, note)]`` in card order (the desktop's ``_card_rows``): the characters the filter selects (glossary
         order), then the names the book keeps images or a profile for that it does not select."""
         core = _core()
-        selected = core.selected_reference_characters(self.glossary_entries, self.character_settings())
+        selected = core.selected_reference_characters(self.glossary_entries, self.character_settings())   # glossary only
         known = set(core.glossary_name_map(self.glossary_entries).values())
         rows = [(name, "") for name in selected]
         chosen = {name.casefold() for name in selected}
@@ -1077,7 +1105,7 @@ class InteractiveImagesScreen(Screen):
 
     def selected_names(self) -> list:
         """The characters the filter selects (the desktop's ``selected_reference_characters`` of the cards)."""
-        return _core().selected_reference_characters(self.glossary_entries, self.character_settings())
+        return _core().selected_reference_characters(self.glossary_entries, self.character_settings(), self.refs)
 
     def redraw_targets(self) -> list:
         """The selected characters that have no image of your own: their art is redrawn to match yours."""
@@ -1353,6 +1381,7 @@ class InteractiveImagesScreen(Screen):
         return False
 
     async def _save_refs(self) -> None:
+        self.refs_saves += 1   # a load still reading the file would bring back what this save replaces
         refs = copy.deepcopy(self.refs)
         await self.ctx.io(_core().save_references, self.folder, refs)
         self._render_refs()

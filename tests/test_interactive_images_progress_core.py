@@ -99,7 +99,8 @@ PLAN2 = '{"images":[{"after_paragraph":2,"quote":"The rain kept","characters":[]
 
 CONFIG = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview',
           'interactive_css_enabled': True, 'interactive_css_preset': 'LitRPG Status Window',
-          'interactive_images_reference_auto': False}   # these tests count the chapter requests only
+          'interactive_images_reference_auto': False,   # these tests count the chapter requests only
+          'interactive_images_skip_without_glossary': False}   # and its second chapter names no glossary character
 
 
 def _refs(book):
@@ -366,7 +367,8 @@ def test_unknown_text_model_is_probed_once_and_stops_the_run_when_no_image_comes
     _refs(book)
     sent = []
     result = runner.run_interactive_images(
-        {'model': 'custom/odd-model', 'interactive_images_reference_auto': False}, str(book),
+        {'model': 'custom/odd-model', 'interactive_images_reference_auto': False,
+         'interactive_images_skip_without_glossary': False}, str(book),
         client_factory=_factory({'Ch 1': PLAN1, 'Ch 2': PLAN2}, sent, fail_images=(1,)))
     kinds = [kind for kind, _c, _m in sent]
     assert kinds.count('image') == 1 and kinds.count('text') == 1     # one probe, no planner for chapter 2
@@ -381,7 +383,8 @@ def test_unknown_text_model_that_returns_a_picture_keeps_drawing(book):
     _refs(book)
     sent, logs = [], []
     result = runner.run_interactive_images(
-        {'model': 'custom/odd-model', 'interactive_images_reference_auto': False}, str(book), log=logs.append,
+        {'model': 'custom/odd-model', 'interactive_images_reference_auto': False,
+         'interactive_images_skip_without_glossary': False}, str(book), log=logs.append,
         client_factory=_factory({'Ch 1': PLAN1, 'Ch 2': PLAN2}, sent))
     assert (result.completed, result.failed) == (2, 0) and not result.no_image_model
     assert [kind for kind, _c, _m in sent].count('image') == 2
@@ -392,7 +395,7 @@ def test_known_image_route_as_text_model_needs_no_probe(book):
     _refs(book)
     sent, logs = [], []
     result = runner.run_interactive_images(
-        {'model': 'authgpt/gpt-6.2-sol'}, str(book), log=logs.append,
+        {'model': 'authgpt/gpt-6.2-sol', 'interactive_images_skip_without_glossary': False}, str(book), log=logs.append,
         client_factory=_factory({'Ch 1': PLAN1, 'Ch 2': PLAN2}, sent))
     assert result.completed == 2
     assert not any('first image request is the test' in line for line in logs)

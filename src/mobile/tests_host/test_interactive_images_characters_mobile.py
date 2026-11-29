@@ -221,6 +221,109 @@ def test_save_writes_the_profile_as_edited_and_an_empty_text_removes_it(tmp_path
     asyncio.run(scenario())
 
 
+def test_images_per_chapter_auto_and_its_limit_are_profile_fields(tmp_path):
+    folder = _book_with_references(tmp_path)
+
+    async def scenario():
+        screen, _ctx, store, _jobs = _screen(tmp_path, folder)
+        try:
+            assert screen.per_chapter.value == "1" and screen.auto_limit.disabled     # the limit is only for Auto
+            assert screen.set_per_chapter("auto") is None
+            assert store["interactive_images_per_chapter"] == "auto"
+            assert store["interactive_images_prompt_profile_default"]["per_chapter"] == "auto"
+            assert screen.per_chapter.value == "auto" and not screen.auto_limit.disabled
+            assert screen.set_auto_limit("5") is None
+            assert store["interactive_images_auto_limit"] == "5"
+            assert store["interactive_images_prompt_profile_default"]["auto_limit"] == "5"
+            assert screen.auto_limit.value == "5"
+            assert screen.set_auto_limit("99") is None and store["interactive_images_auto_limit"] == "10"
+            settings = core.settings_from_config(store)
+            assert settings.per_chapter_auto and settings.auto_limit == 10
+            screen.set_per_chapter("2")
+            assert screen.auto_limit.disabled and store["interactive_images_per_chapter"] == "2"
+            screen.bar.select("Styles only")                     # the built-in profiles keep their counts
+            assert screen.per_chapter.value == "0" and screen.auto_limit.value == "3"
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_the_skip_switch_is_a_filter_tile_and_a_run_switch_that_follow_each_other(tmp_path):
+    folder = _book_with_references(tmp_path)
+    key = "interactive_images_skip_without_glossary"
+
+    async def scenario():
+        screen, _ctx, store, _jobs = _screen(tmp_path, folder, settings=True)
+        try:
+            assert key in _ix().FILTER_KEYS and key in screen.filter_tiles and key in screen.run_switches
+            assert screen.run_switches[key].value is True                      # default on
+            assert screen.filter_tiles[key].apply(False)
+            assert store.get(key) is False and screen.run_switches[key].value is False
+            screen.set_value(key, True)                                         # the Models tab's switch
+            assert store.get(key) is True and screen.run_switches[key].value is True
+            assert screen.filter_tiles[key].value() is True
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_a_character_added_by_hand_is_selected_for_generate_all(tmp_path):
+    folder = _book_with_references(tmp_path)
+
+    async def scenario():
+        screen, _ctx, _store, _jobs = _screen(tmp_path, folder)
+        try:
+            await screen.load_references()
+            screen.name_field.value = "Zed Marrow"
+            assert await screen.add_character() == 1
+            assert screen.selected_names()[-1] == "Zed Marrow" and "Mira" in screen.selected_names()
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_a_load_that_was_overtaken_by_a_save_does_not_bring_back_the_old_references(tmp_path):
+    """The flaky ``test_save_writes_the_profile_as_edited...`` (it failed in CI and alone, about one run in three):
+    ``set_target`` spawns a load of its own that the test never awaits. If that read finished after the save, its
+    older ``references.json`` replaced ``screen.refs`` and the card showed "no profile". Here the stale read is
+    held until the save is done."""
+    import threading
+
+    folder = _book_with_references(tmp_path)
+
+    async def scenario():
+        screen, _ctx, _store, _jobs = _screen(tmp_path, folder)
+        try:
+            await screen.load_references()
+            gate, reading = threading.Event(), threading.Event()
+            real = screen._read_characters
+
+            def slow(path):
+                data = real(path)          # the file as it is now: Tomas has no profile
+                reading.set()
+                assert gate.wait(10)
+                return data
+
+            screen._read_characters = slow
+            stale = asyncio.ensure_future(screen.load_references())
+            while not reading.is_set():
+                await asyncio.sleep(0.01)
+            screen.profile_changed("Tomas", "Short, red scarf.")
+            await screen.save_profile("Tomas")
+            gate.set()
+            await stale
+            profile = core.get_profile(screen.refs, "Tomas")
+            assert profile and profile["source"] == "edited" and profile["text"] == "Short, red scarf."
+            assert screen.card_states["Tomas"].value == "profile: edited by you"
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
 def _params(jobs):
     return jobs.specs[-1].params["references"]
 

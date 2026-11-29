@@ -6341,8 +6341,6 @@ SETTINGS = {
     'interactive_images_include_gender': {'default': True,
      'default_source': 'dialog',
      'dialog_default': True,
-     'label': "0 = styles only: classes from the book's interactive stylesheet, no image model "
-              'needed',
      'origins': ('dialog',),
      'tooltip': "Sends a gender with a character's name only when it is confident: the glossary "
                 'and the Relations & Gender Tracker agree, or one has it and the other has nothing '
@@ -6425,6 +6423,17 @@ SETTINGS = {
      'origins': ('dialog',),
      'type': 'str',
      'ui_group': 'Models',
+     'ui_sites': ('other.meta_data',)},
+    'interactive_images_skip_without_glossary': {'default': True,
+     'default_source': 'dialog',
+     'dialog_default': True,
+     'origins': ('dialog',),
+     'tooltip': 'A chapter whose translated text mentions none of the selected characters (the '
+                "glossary entries the Characters page's entry types and minimum letters pick, plus "
+                'the characters you added by hand) gets no request and shows as Skipped; a later '
+                'run checks it again. With no glossary and no added character nothing is skipped.',
+     'type': 'bool',
+     'ui_group': 'Which characters',
      'ui_sites': ('other.meta_data',)},
     'interactive_images_subjects': {'default': 'characters',
      'default_source': 'dialog',

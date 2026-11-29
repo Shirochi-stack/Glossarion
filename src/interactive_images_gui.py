@@ -47,6 +47,19 @@ FALLBACK_NOTE = "Animations, hover and collapsibles need Qt WebEngine (not in Li
 #: The two pages of the settings dialog (named here, not at the addTab call: the settings schema generator would
 #: otherwise file every key of the dialog under a tab).
 TAB_TITLES = ("Settings", "Characters")
+#: The images-per-chapter dropdown's first entry (stored as ``'auto'``)
+PER_CHAPTER_AUTO_LABEL = core.AUTO_PER_CHAPTER_LABEL
+SKIP_KEY = 'interactive_images_skip_without_glossary'   # "Skip chapters with no glossary" (both pages' checkbox)
+SKIP_TOOLTIP = ("A chapter whose translated text mentions none of the selected characters (the glossary entries the "
+                "Characters page's entry types and minimum letters pick, plus the characters you added by hand) "
+                "gets no request and shows as Skipped; a later run checks it again. With no glossary and no "
+                "added character nothing is skipped.")
+
+
+def per_chapter_label(value):
+    """The dropdown text of a stored images-per-chapter value: ``Auto`` or the count."""
+    text = core.normalize_per_chapter(value)
+    return PER_CHAPTER_AUTO_LABEL if text == core.AUTO_PER_CHAPTER else text
 
 #: The dialogs' own sheet (no QSpinBox / QLineEdit rule: the spin box stays native).
 DIALOG_STYLE = """
@@ -890,15 +903,26 @@ class InteractiveImagesDialog(QDialog):
         per_row = QHBoxLayout()
         per_row.addWidget(QLabel("Images per chapter:"))
         self.per_chapter = _house_combo(QComboBox())
-        self.per_chapter.addItems([str(n) for n in range(0, core.MAX_IMAGES_PER_CHAPTER + 1)])
+        self.per_chapter.addItems([PER_CHAPTER_AUTO_LABEL] + [str(n) for n in range(0, core.MAX_IMAGES_PER_CHAPTER + 1)])
         self.per_chapter.setFixedWidth(80)
-        self.per_chapter.setToolTip("0 = styles only (classes, no images)")
+        self.per_chapter.setToolTip("Auto: one image per character (glossary or added by hand) that the chapter's "
+                                    "translated text mentions, at most the Auto limit\n"
+                                    "0 = styles only (classes, no images)")
         per_row.addWidget(self.per_chapter)
-        hint = QLabel("0 = styles only: classes from the book's interactive stylesheet, no image model needed")
+        per_row.addSpacing(8)
+        per_row.addWidget(QLabel("Auto limit:"))
+        self.auto_limit = _house_combo(QComboBox())
+        self.auto_limit.addItems(list(core.AUTO_LIMIT_CHOICES))
+        self.auto_limit.setFixedWidth(64)
+        self.auto_limit.setToolTip("With Auto: at most this many images in one chapter (stored per profile)")
+        per_row.addWidget(self.auto_limit)
+        hint = QLabel("Auto = one per character the chapter mentions, up to the limit. "
+                      "0 = styles only: classes from the book's interactive stylesheet, no image model needed")
         hint.setStyleSheet("color: gray; font-size: 9pt;")
-        per_row.addWidget(hint)
-        per_row.addStretch(1)
+        hint.setWordWrap(True)
+        per_row.addWidget(hint, 1)
         layout.addLayout(per_row)
+        self.per_chapter.currentTextChanged.connect(self._sync_auto_limit)
 
         # The widgets are bound with ``config.get(key, default)`` (defaults = interactive_images_core.DEFAULTS)
         # so the settings schema generator reads these keys, labels and defaults for the mobile settings.
@@ -1045,6 +1069,19 @@ class InteractiveImagesDialog(QDialog):
         run_row.addWidget(self.recompile_cb)
         run_row.addStretch(1)
         grid.addLayout(run_row)
+        skip_row = QHBoxLayout()
+        self.skip_cb = _create_styled_checkbox(owner, "Skip chapters with no glossary")
+        self.skip_cb.setChecked(bool(config.get('interactive_images_skip_without_glossary', True)))
+        # (the text is SKIP_TOOLTIP, written out so the settings schema generator reads it)
+        self.skip_cb.setToolTip("A chapter whose translated text mentions none of the selected characters (the glossary entries the "
+                                "Characters page's entry types and minimum letters pick, plus the characters you added by hand) "
+                                "gets no request and shows as Skipped; a later run checks it again. With no glossary and no "
+                                "added character nothing is skipped.")
+        # the same key as the Characters page's checkbox: ticking either writes + saves + refreshes both
+        self.skip_cb.toggled.connect(lambda checked: set_skip_without_glossary(owner, checked))
+        skip_row.addWidget(self.skip_cb)
+        skip_row.addStretch(1)
+        grid.addLayout(skip_row)
         layout.addWidget(models)
         self.image_model.currentTextChanged.connect(self._update_reference_warning)
 
@@ -1072,7 +1109,9 @@ class InteractiveImagesDialog(QDialog):
     def _placeholder_value(self, field, name):
         """What ``{name}`` of the ``field`` prompt says now: the settings as this dialog shows them, the book
         picked in Reference images. Tooltip text only; never sent to a model."""
-        config = dict(_config(self.owner), interactive_images_per_chapter=self.per_chapter.currentText(),
+        config = dict(_config(self.owner),
+                      interactive_images_per_chapter=core.normalize_per_chapter(self.per_chapter.currentText()),
+                      interactive_images_auto_limit=self.auto_limit.currentText(),
                       interactive_images_art_style=self.art_style.text(),
                       interactive_images_subjects=self.subjects.currentText(),
                       interactive_images_include_gender=bool(self.gender_cb.isChecked()))
@@ -1114,15 +1153,22 @@ class InteractiveImagesDialog(QDialog):
     # ---- profiles -----------------------------------------------------------------------------
     def editor_texts(self):
         texts = {name: editor.toPlainText() for name, editor in self.editors.items()}
-        texts['per_chapter'] = self.per_chapter.currentText()
+        texts['per_chapter'] = core.normalize_per_chapter(self.per_chapter.currentText())
+        texts['auto_limit'] = str(core.parse_auto_limit(self.auto_limit.currentText()))
         texts['art_style'] = self.art_style.text().strip()
         return texts
+
+    def _sync_auto_limit(self, *_args):
+        """The Auto limit only matters with Auto."""
+        self.auto_limit.setEnabled(core.is_auto_per_chapter(self.per_chapter.currentText()))
 
     def _show_selected(self):
         texts = self.profiles.texts
         for name, editor in self.editors.items():
             editor.setPlainText(texts.get(name, ''))
-        self.per_chapter.setCurrentText(str(core.parse_per_chapter(texts.get('per_chapter', '1'))))
+        self.per_chapter.setCurrentText(per_chapter_label(texts.get('per_chapter', '1')))
+        self.auto_limit.setCurrentText(str(core.parse_auto_limit(texts.get('auto_limit', '3'))))
+        self._sync_auto_limit()
         self.art_style.setText(texts.get('art_style', ''))
         self._refresh_row(self.profile_combo, self.profile_buttons, self.profiles,
                           "Restore the built-in '{name}' Interactive Images prompts",
@@ -1232,6 +1278,7 @@ class InteractiveImagesDialog(QDialog):
         config['interactive_images_subjects'] = self.subjects.currentText()
         config['interactive_images_auto_after_translation'] = bool(self.auto_cb.isChecked())
         config['interactive_images_recompile_after'] = bool(self.recompile_cb.isChecked())
+        config[SKIP_KEY] = bool(self.skip_cb.isChecked())
 
     def _save_all(self):
         self.apply_settings()
@@ -1554,6 +1601,15 @@ class ReferencesEditor(QWidget):
         limits.addWidget(self.auto_cb)
         limits.addStretch(1)
         filter_layout.addLayout(limits)
+        skip_row = QHBoxLayout()
+        self.skip_cb = _create_styled_checkbox(owner, "Skip chapters with no glossary")
+        self.skip_cb.setChecked(bool(config.get('interactive_images_skip_without_glossary', True)))
+        self.skip_cb.setToolTip(SKIP_TOOLTIP)
+        # the same key as the Settings page's checkbox: ticking either writes + saves + refreshes both
+        self.skip_cb.toggled.connect(lambda checked: set_skip_without_glossary(owner, checked))
+        skip_row.addWidget(self.skip_cb)
+        skip_row.addStretch(1)
+        filter_layout.addLayout(skip_row)
         layout.addWidget(filter_box)
 
         # ---- actions ---------------------------------------------------------------------------
@@ -1754,7 +1810,7 @@ class ReferencesEditor(QWidget):
             self.empty_label.show()
         self.generate_split.setEnabled(enabled and not self._running and bool(names))
         self.add_char_btn.setEnabled(enabled and not self._running)
-        selected = core.selected_reference_characters(self._entries, settings)
+        selected = core.selected_reference_characters(self._entries, settings, self.refs)
         self.generate_split.set_note(core.own_art_note(self.refs, selected))
         self._update_redraw()
         self.style_list.clear()
@@ -1962,7 +2018,7 @@ class ReferencesEditor(QWidget):
 
     def _redraw_targets(self):
         """The selected characters (the filter's) that have no image of your own: their art is redrawn."""
-        names = core.selected_reference_characters(self._entries, self._settings())
+        names = core.selected_reference_characters(self._entries, self._settings(), self.refs)
         return [name for name in names if name not in core.characters_with_own_art(self.refs, names)]
 
     def _update_redraw(self):
@@ -2209,6 +2265,13 @@ def set_auto_after(owner, on):
     notify_quick_controls(owner)
 
 
+def set_skip_without_glossary(owner, on):
+    """Turn "Skip chapters with no glossary" on/off (the key both pages' checkboxes write) and save."""
+    _config(owner)[SKIP_KEY] = bool(on)
+    _persist(owner)
+    notify_quick_controls(owner)
+
+
 def apply_style_choice(owner, name):
     """Pick a style in the compact dropdown: None turns interactive styles off, a preset turns them on with it."""
     _config(owner).update(presets.style_choice_updates(name))
@@ -2240,6 +2303,15 @@ def _sync_related_widgets(owner):
             blocked = dialog.auto_cb.blockSignals(True)
             dialog.auto_cb.setChecked(bool(config.get(AUTO_KEY, False)))
             dialog.auto_cb.blockSignals(blocked)
+    except (RuntimeError, AttributeError):
+        pass
+    try:   # both copies of "Skip chapters with no glossary" (Settings page, Characters page) and the editor's own
+        dialog = getattr(owner, '_interactive_images_dialog', None)
+        boxes = [dialog.skip_cb, dialog.references.skip_cb] if dialog is not None else []
+        for box in boxes:
+            blocked = box.blockSignals(True)
+            box.setChecked(bool(config.get(SKIP_KEY, True)))
+            box.blockSignals(blocked)
     except (RuntimeError, AttributeError):
         pass
 
@@ -3072,7 +3144,7 @@ class ImagesFilePanel(QWidget):
             has_profiles = bool(refs.get('profiles'))
             glossary = core.find_book_glossary(self.output_dir, self.owner)
             entries = core.load_glossary_entries(self.output_dir, glossary) if glossary else []
-            note = core.own_art_note(refs, core.selected_reference_characters(entries, _config(self.owner)))
+            note = core.own_art_note(refs, core.selected_reference_characters(entries, _config(self.owner), refs))
         except Exception:
             has_profiles = False
         self.references_split.set_note(note)

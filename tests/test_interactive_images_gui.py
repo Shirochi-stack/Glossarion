@@ -72,9 +72,10 @@ def test_settings_dialog_uses_the_house_widgets(tmp_path):
     dialog.show()
     for combo in (dialog.per_chapter, dialog.resolution, dialog.aspect, dialog.image_model, dialog.text_model):
         assert "Halgakos.ico" in combo.styleSheet() and "width: 22px" in combo.styleSheet()
-    dialog.per_chapter.setCurrentIndex(1)
+    assert [dialog.per_chapter.itemText(i) for i in range(3)] == ['Auto', '0', '1']   # Auto, then the counts
+    dialog.per_chapter.setCurrentIndex(2)
     _wheel(dialog.per_chapter)
-    assert dialog.per_chapter.currentIndex() == 1
+    assert dialog.per_chapter.currentIndex() == 2
     assert dialog.per_chapter.currentText() == '1'          # default 1 image per chapter
     # the spin box: native (no sheet reaches it), default 5, its up button works, the wheel does nothing
     spin = dialog.max_refs

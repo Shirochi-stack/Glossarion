@@ -117,7 +117,8 @@ def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, conf
     if names is not None:
         total = len(names)
     else:
-        total = len(core.selected_reference_characters(core.load_glossary_entries(folder, glossary or None), config))
+        total = len(core.selected_reference_characters(core.load_glossary_entries(folder, glossary or None), config,
+                                                       core.load_references(folder)))
     done = [0]
     ctx.phase("Character references")
     ctx.host.emit("progress", label="Character references", completed=0, total=total)

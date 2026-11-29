@@ -492,12 +492,16 @@ def _planner_budget(config, settings):
     return 0
 
 
-def build_planner_prompts(settings, blocks, title, names, css_classes, *, budget=0, count_tokens=None):
+def build_planner_prompts(settings, blocks, title, names, css_classes, *, budget=0, count_tokens=None,
+                          per_chapter=None):
     """``[(prompt, chunk_blocks, images_for_chunk)]``: the whole chapter when it fits ``budget`` tokens,
-    else block-aligned chunks (global paragraph numbers, each with its share of the images)."""
+    else block-aligned chunks (global paragraph numbers, each with its share of the images).
+    ``per_chapter``: this chapter's image count (Auto works it out per chapter); None = the setting."""
     count_tokens = count_tokens or (lambda text: max(1, len(text) // 4))
+    if per_chapter is None:
+        per_chapter = settings.per_chapter
     values = {
-        'images_per_chapter': settings.per_chapter,
+        'images_per_chapter': per_chapter,
         'character_names': '\n'.join(names),
         'image_subjects': core.subjects_text(settings),
         'css_classes': '\n'.join(css_classes),
@@ -508,8 +512,8 @@ def build_planner_prompts(settings, blocks, title, names, css_classes, *, budget
     chunks = core.chunk_blocks(blocks, budget, count_tokens, overhead)
     out = []
     for chunk in chunks:
-        share = settings.per_chapter if len(chunks) == 1 else core.chunk_image_share(
-            settings.per_chapter, len(chunk), len(blocks))
+        share = per_chapter if len(chunks) == 1 else core.chunk_image_share(
+            per_chapter, len(chunk), len(blocks))
         prompt = core.fill_placeholders(settings.planner_prompt, dict(
             values, images_per_chapter=share, paragraphs=core.format_paragraphs(chunk)), drop)
         out.append((prompt, chunk, share))
@@ -580,7 +584,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     whole step."""
     refs = core.load_references(output_dir)
     if names is None:
-        names = core.selected_reference_characters(entries, settings)
+        names = core.selected_reference_characters(entries, settings, refs)   # glossary ones, then hand-added
     else:
         names = [name for name in dict.fromkeys(core._norm_space(n) for n in names) if name]
     genders = core.character_genders(entries, tracker) if settings.include_gender else {}
@@ -838,7 +842,7 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     text_model = settings.text_model or str(config.get('model') or '')
     choice = resolve_image_model(config, settings, text_model) if text_model else ImageModelChoice()
     image_model = choice.model
-    wants_images = settings.per_chapter > 0
+    wants_images = settings.per_chapter > 0 or settings.per_chapter_auto   # Auto may give a chapter images
     if not text_model:
         log("❌ Interactive Images: no text model (set one, or the main translation model)")
         result.errors.append('no text model')
@@ -862,10 +866,18 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     ipc.set_book_info(path, str(config.get('active_interactive_images_prompt_profile') or 'Default'), stylesheet)
     glossary = core.find_book_glossary(output_dir) if glossary_path is None else (glossary_path or None)
     entries = core.load_glossary_entries(output_dir, glossary) if glossary else []
-    name_map = core.glossary_name_map(entries)
-    names = core.character_names(entries)
-    tracker = core.load_gender_tracker(output_dir, glossary) if settings.include_gender and glossary else {}
     refs = core.load_references(output_dir)
+    # the characters added by hand count like glossary characters: the planner may name them (and send their
+    # references), a run makes their profile and art, and a chapter that mentions one is not skipped
+    name_map = core.glossary_name_map(entries, refs)
+    names = core.character_names(entries, refs)
+    tracker = core.load_gender_tracker(output_dir, glossary) if settings.include_gender and glossary else {}
+    mention_names = core.selected_characters(entries, settings, refs)
+    mentions = core.MentionMatcher(entries, mention_names)
+    skip_unmentioned = settings.skip_without_glossary
+    if skip_unmentioned and not mention_names:
+        log("ℹ️ Skip chapters with no glossary: no characters to match, so no chapter is skipped")
+        skip_unmentioned = False
     max_refs = core.effective_reference_count(image_model, settings.max_references)
     if wants_images and core.reference_limit(image_model) == 0:
         log(f"ℹ️ Interactive Images: {core.NO_REFERENCE_WARNING}")
@@ -887,7 +899,9 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     if keys is None:
         for chapter in skipped_here:
             log(f"⏭️ Interactive Images {chapter.key} skipped: {chapter.skip_reason}")
-    log(f"🖼 Interactive Images: {len(work)} chapter(s), {settings.per_chapter} image(s) per chapter, "
+    per_chapter_text = (f"Auto (one per character mentioned, up to {settings.auto_limit})"
+                        if settings.per_chapter_auto else str(settings.per_chapter))
+    log(f"🖼 Interactive Images: {len(work)} chapter(s), {per_chapter_text} image(s) per chapter, "
         f"text model {text_model}" + (f", image model {image_model} ({choice.source})" if wants_images else ''))
 
     # batch mode (the translation's settings): chapters and a chapter's image requests overlap; off = one at a time
@@ -904,7 +918,8 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
 
     # the characters first: a selected character without a profile / reference image gets them now, so this
     # run's pictures already use them (a failure here is logged per character and never stops the chapters)
-    if wants_images and settings.reference_auto and entries and not stop_event.is_set():
+    # (without a glossary the characters added by hand still get theirs)
+    if wants_images and settings.reference_auto and (entries or mention_names) and not stop_event.is_set():
         try:
             with (_batch_environment(batch) if batch is not None else contextlib.nullcontext()):
                 _build_references(config, settings, output_dir, None, False, ('profile', 'art'), entries, tracker,
@@ -940,7 +955,7 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
             status = _run_chapter(config, settings, output_dir, path, chapter, clients, dispatcher,
                                   text_model, image_model, css_classes, (names, entries, tracker), name_map, refs,
                                   max_refs, count_tokens, budget, stop_event, chapter_log, on_progress, notify_lock,
-                                  batch, probe)
+                                  batch, probe, mentions=(mentions, skip_unmentioned))
         except _Stop:
             ipc.set_status(path, chapter.key, 'pending', 'stopped')
             with result_lock:
@@ -1030,7 +1045,9 @@ def _check_stop(stop_event):
 
 def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatcher, text_model, image_model,
                  css_classes, characters, name_map, refs, max_refs, count_tokens, budget, stop_event, log,
-                 on_progress, notify_lock=None, batch=None, probe=None):
+                 on_progress, notify_lock=None, batch=None, probe=None, mentions=None):
+    """``mentions``: ``(MentionMatcher, skip_unmentioned)`` -- who the chapter text mentions, for Auto and for
+    Skip chapters with no glossary; None = neither applies (``settings.per_chapter`` images, no skip)."""
     names, entries, tracker = characters
     # confident genders at this chapter (glossary + gender tracker), written through the editable placeholder text
     genders = core.character_genders(entries, tracker, chapter.number) if settings.include_gender else {}
@@ -1045,6 +1062,22 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
     if not blocks:
         ipc.set_status(path, chapter.key, 'skipped', 'no text paragraphs')
         return 'skipped'
+    matcher, skip_unmentioned = mentions if mentions is not None else (None, False)
+    mentioned = matcher.mentioned('\n'.join(block.text for block in blocks)) if matcher is not None else []
+    if skip_unmentioned and not mentioned:
+        ipc.set_status(path, chapter.key, 'skipped', core.NO_GLOSSARY_SKIP_REASON)
+        log(f"⏭️ Interactive Images {chapter.key} skipped: {core.NO_GLOSSARY_SKIP_REASON}")
+        return 'skipped'
+    per_chapter = settings.per_chapter
+    if settings.per_chapter_auto:
+        per_chapter = core.auto_image_count(mentioned, settings.auto_limit)
+        shown = ', '.join(mentioned[:settings.auto_limit]) if mentioned else 'no character mentioned'
+        log(f"🖼 {chapter.key}: auto: {per_chapter} image(s) ({shown})")
+        if per_chapter == 0 and not settings.css_enabled:
+            # nothing to draw and no styles to add: no request (a later run asks again)
+            ipc.set_status(path, chapter.key, 'skipped', core.NO_AUTO_IMAGE_SKIP_REASON)
+            log(f"⏭️ Interactive Images {chapter.key} skipped: {core.NO_AUTO_IMAGE_SKIP_REASON}")
+            return 'skipped'
     ipc.set_status(path, chapter.key, 'in_progress')
     _notify(on_progress, chapter.key, 'in_progress', notify_lock)
 
@@ -1052,7 +1085,8 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
     title = core.chapter_title(base, chapter.title or chapter.key)
     plans = []
     for prompt, chunk, share in build_planner_prompts(settings, blocks, title, planner_names, css_classes,
-                                                      budget=budget, count_tokens=count_tokens):
+                                                      budget=budget, count_tokens=count_tokens,
+                                                      per_chapter=per_chapter):
         _check_stop(stop_event)
         with dispatcher.request(), clients.checkout('text') as text_client:
             reply = _send(text_client, _messages('', prompt), config, PLAN_CONTEXT, stop_event=stop_event)
@@ -1061,7 +1095,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         for plan in plans:   # Backgrounds only: a scene has no characters, whatever the model listed
             for item in plan.images:
                 item.characters, item.matched = [], {}
-    plan = core.merge_plans(plans, settings.per_chapter)
+    plan = core.merge_plans(plans, per_chapter)
     for warning in plan.warnings:
         log(f"ℹ️ {chapter.key}: {warning}")
 

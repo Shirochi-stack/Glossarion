@@ -351,10 +351,14 @@ def match_name(name, glossary_names):
     return None
 
 
-def glossary_name_map(entries):
+def glossary_name_map(entries, refs=None):
     """``{spelling: display name}`` from glossary entries (``glossary_usage`` dicts): the translated name is the
-    display name; the raw name and any aliases point at it. Character entries first."""
+    display name; the raw name and any aliases point at it. Character entries first. With ``refs`` the characters
+    added by hand (:func:`hand_added_names`) map to themselves."""
     names = {}
+    if refs:
+        for name in hand_added_names(refs, entries):
+            names.setdefault(name, name)
     ordered = sorted(entries or (), key=lambda e: 0 if str(e.get('type', '')).lower().startswith('char') else 1)
     for entry in ordered:
         display = _norm_space(entry.get('translated_name') or entry.get('raw_name'))
@@ -367,8 +371,9 @@ def glossary_name_map(entries):
     return names
 
 
-def character_names(entries):
-    """Display names of the glossary's characters (``{character_names}``), in glossary order."""
+def character_names(entries, refs=None):
+    """Display names of the glossary's characters (``{character_names}``), in glossary order; with ``refs`` the
+    characters added by hand (:func:`hand_added_names`) follow."""
     out = []
     for entry in entries or ():
         kind = str(entry.get('type', '') or '').lower()
@@ -376,6 +381,23 @@ def character_names(entries):
             continue
         name = _norm_space(entry.get('translated_name') or entry.get('raw_name'))
         if name and name not in out:
+            out.append(name)
+    if refs:
+        folded = {name.casefold() for name in out}
+        for name in hand_added_names(refs, entries):
+            if name.casefold() not in folded:
+                folded.add(name.casefold())
+                out.append(name)
+    return out
+
+
+def hand_added_names(refs, entries):
+    """The characters of ``refs['characters']`` (typed with "+ Character", or given images) that the glossary does
+    not have under any spelling (translated name, raw name, alias), in the order ``refs`` lists them."""
+    out = []
+    for name in (refs or {}).get('characters') or ():
+        name = _norm_space(name)
+        if name and not character_entries(entries, name) and all(name.casefold() != o.casefold() for o in out):
             out.append(name)
     return out
 
@@ -1081,7 +1103,9 @@ DEFAULTS = {
     'interactive_images_aspect_ratio': '3:4',
     'interactive_images_planner_max_input_tokens': 0,
     'interactive_images_reference_line': 'Image {n}: {name}',
-    'interactive_images_per_chapter': '1',
+    'interactive_images_per_chapter': '1',   # a count 0..10, or 'auto' (see AUTO_PER_CHAPTER)
+    'interactive_images_auto_limit': '3',    # Auto: at most this many images per chapter (1..10)
+    'interactive_images_skip_without_glossary': True,   # a chapter with no character mentioned gets no request
     'interactive_images_art_style': 'Anime illustration, clean line art, cel shading',
     'interactive_images_include_gender': True,
     'interactive_images_subjects': 'characters',
@@ -1112,6 +1136,12 @@ SUBJECTS = ('characters', 'backgrounds', 'both')
 SUBJECT_LABELS = {'characters': 'Characters', 'backgrounds': 'Backgrounds', 'both': 'Both'}
 #: The images-per-chapter dropdown (0 = styles only)
 PER_CHAPTER_CHOICES = tuple(str(n) for n in range(0, MAX_IMAGES_PER_CHAPTER + 1))
+#: The stored per-chapter value that means "one image per character the chapter mentions" (capped by the Auto limit)
+AUTO_PER_CHAPTER = 'auto'
+AUTO_PER_CHAPTER_LABEL = 'Auto'
+#: The images-per-chapter dropdown of both apps: ``(stored value, label)``, Auto first
+PER_CHAPTER_OPTIONS = ((AUTO_PER_CHAPTER, AUTO_PER_CHAPTER_LABEL),) + tuple((n, n) for n in PER_CHAPTER_CHOICES)
+AUTO_LIMIT_CHOICES = tuple(str(n) for n in range(1, MAX_IMAGES_PER_CHAPTER + 1))
 
 
 def settings_values(config):
@@ -1135,6 +1165,7 @@ def settings_values(config):
         'interactive_images_reference_max_characters': s.reference_max_characters,
         'interactive_images_reference_auto': s.reference_auto,
         'interactive_images_profile_max_passages': s.profile_max_passages,
+        'interactive_images_skip_without_glossary': s.skip_without_glossary,
     }
 
 
@@ -1182,8 +1213,13 @@ def coerce_setting(key, value):
         except (TypeError, ValueError):
             return DEFAULTS[key]
     if key in ('interactive_images_auto_after_translation', 'interactive_images_recompile_after',
-               'interactive_images_include_gender', 'interactive_css_enabled', 'interactive_images_reference_auto'):
+               'interactive_images_include_gender', 'interactive_css_enabled', 'interactive_images_reference_auto',
+               'interactive_images_skip_without_glossary'):
         return _bool(value)
+    if key == 'interactive_images_per_chapter':
+        return normalize_per_chapter(value)
+    if key == 'interactive_images_auto_limit':
+        return str(parse_auto_limit(value))
     if key == 'interactive_images_reference_mode':
         value = str(value or '').strip().lower()
         return value if value in REFERENCE_MODES else DEFAULTS[key]
@@ -1223,6 +1259,25 @@ def parse_per_chapter(value, default=1):
     return max(0, min(MAX_IMAGES_PER_CHAPTER, number))
 
 
+def is_auto_per_chapter(value):
+    """True for the stored value (or the dropdown's label) that means Auto."""
+    return str(value if value is not None else '').strip().lower() == AUTO_PER_CHAPTER
+
+
+def normalize_per_chapter(value, default=1):
+    """The stored images-per-chapter value: ``'auto'`` or a count ``'0'``..``'10'`` as text."""
+    return AUTO_PER_CHAPTER if is_auto_per_chapter(value) else str(parse_per_chapter(value, default))
+
+
+def parse_auto_limit(value, default=3):
+    """The Auto limit: 1..10 images per chapter at most."""
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        number = default
+    return max(1, min(MAX_IMAGES_PER_CHAPTER, number))
+
+
 @dataclass
 class InteractiveImagesSettings:
     text_model: str
@@ -1254,6 +1309,9 @@ class InteractiveImagesSettings:
     reference_max_characters: int = DEFAULTS['interactive_images_reference_max_characters']
     reference_auto: bool = DEFAULTS['interactive_images_reference_auto']
     profile_max_passages: int = DEFAULTS['interactive_images_profile_max_passages']
+    per_chapter_auto: bool = False   # Auto: ``per_chapter`` then holds the limit (the most a chapter can get)
+    auto_limit: int = 3
+    skip_without_glossary: bool = DEFAULTS['interactive_images_skip_without_glossary']
 
 
 def _cfg(config, key):
@@ -1331,10 +1389,15 @@ def settings_from_config(config):
         budget = int(_cfg(config, 'interactive_images_planner_max_input_tokens') or 0)
     except (TypeError, ValueError):
         budget = 0
+    auto_limit = parse_auto_limit(_cfg(config, 'interactive_images_auto_limit'))
+    per_chapter_auto = is_auto_per_chapter(_cfg(config, 'interactive_images_per_chapter'))
     return InteractiveImagesSettings(
         text_model=str(_cfg(config, 'interactive_images_text_model') or '').strip(),
         image_model=str(_cfg(config, 'interactive_images_image_model') or '').strip(),
-        per_chapter=parse_per_chapter(_cfg(config, 'interactive_images_per_chapter')),
+        per_chapter=auto_limit if per_chapter_auto else parse_per_chapter(_cfg(config, 'interactive_images_per_chapter')),
+        per_chapter_auto=per_chapter_auto,
+        auto_limit=auto_limit,
+        skip_without_glossary=_bool(_cfg(config, 'interactive_images_skip_without_glossary')),
         max_references=max(0, min(MAX_REFERENCES, max_refs)),
         resolution=str(_cfg(config, 'interactive_images_resolution') or '1K'),
         aspect_ratio=str(_cfg(config, 'interactive_images_aspect_ratio') or 'auto'),
@@ -1517,7 +1580,9 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
 
     if field == 'planner':
         values['images_per_chapter'] = {
-            'text': str(settings.per_chapter), 'extra': "The Images per chapter setting (0 = styles only)."}
+            'text': f"Auto (up to {settings.auto_limit})" if settings.per_chapter_auto else str(settings.per_chapter),
+            'extra': ("The Images per chapter setting (Auto: one per character the chapter mentions, at most the "
+                      "Auto limit; 0 = styles only).")}
         subject = subjects_text(settings)
         values['image_subjects'] = {
             'text': subject,
@@ -1539,7 +1604,7 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
         else:
             glossary = find_book_glossary(output_dir, owner)
             entries = load_glossary_entries(output_dir, glossary) if glossary else []
-            names = character_names(entries)
+            names = character_names(entries, load_references(output_dir))
             tracker = load_gender_tracker(output_dir, glossary) if settings.include_gender else {}
             genders = character_genders(entries, tracker) if settings.include_gender else {}
             lines = [format_character(name, genders.get(name), settings) for name in names]
@@ -1833,13 +1898,11 @@ def entry_letters(text):
     return sum(1 for ch in str(text or '') if ch.isalpha())
 
 
-def selected_reference_characters(entries, source):
-    """Display names (translated names) of the glossary entries that get a profile and reference art, in
-    glossary order, each once: the entry types of ``interactive_images_reference_mode`` (Characters / All /
-    Custom types, the Emergency Glossary Compliance filter), names with at least
-    ``interactive_images_reference_min_chars`` letters, at most ``interactive_images_reference_max_characters``
-    of them (0 = no cap). ``source``: an :class:`InteractiveImagesSettings` or an owner config. An entry
-    without a type counts as a character."""
+def filtered_glossary_characters(entries, source):
+    """Display names of the glossary entries the filter selects, in glossary order, each once, with no cap: the
+    entry types of ``interactive_images_reference_mode`` (Characters / All / Custom types, the Emergency Glossary
+    Compliance filter) and names with at least ``interactive_images_reference_min_chars`` letters. ``source``: an
+    :class:`InteractiveImagesSettings` or an owner config. An entry without a type counts as a character."""
     from glossary_name_check import entry_type_allowed
 
     settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
@@ -1853,8 +1916,74 @@ def selected_reference_characters(entries, source):
             continue
         seen.add(name.casefold())
         names.append(name)
+    return names
+
+
+def selected_characters(entries, source, refs=None):
+    """The characters a chapter can mention for Auto / Skip chapters with no glossary: the filter's glossary
+    characters (:func:`filtered_glossary_characters`), then the hand-added ones (:func:`hand_added_names`; they
+    bypass the entry-type and minimum-letter filters). No cap."""
+    names = filtered_glossary_characters(entries, source)
+    if refs:
+        folded = {name.casefold() for name in names}
+        names += [name for name in hand_added_names(refs, entries) if name.casefold() not in folded]
+    return names
+
+
+def selected_reference_characters(entries, source, refs=None):
+    """Display names (translated names) of the characters that get a profile and reference art: the glossary
+    entries the filter selects (:func:`filtered_glossary_characters`) in glossary order, each once, then -- with
+    ``refs`` -- the characters added by hand (they bypass the filter), at most
+    ``interactive_images_reference_max_characters`` of them together (0 = no cap)."""
+    settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
+    names = selected_characters(entries, settings, refs)
     cap = settings.reference_max_characters
     return names[:cap] if cap > 0 else names
+
+
+def name_pattern(spellings):
+    """A case-insensitive regex that finds any of ``spellings`` in text, or None: a spelling with Latin letters
+    must be a whole word (not "Mira" in "Mirage"); one in another script matches anywhere (no spaces to bound it)."""
+    latin, other = [], []
+    for spelling in sorted({s for s in spellings if s}, key=len, reverse=True):
+        has_latin = any(ch.isalpha() and ord(ch) < 0x250 for ch in spelling)
+        (latin if has_latin else other).append(re.escape(spelling))
+    parts = []
+    if latin:
+        parts.append(r'(?<!\w)(?:' + '|'.join(latin) + r')(?!\w)')
+    if other:
+        parts.append('(?:' + '|'.join(other) + ')')
+    return re.compile('|'.join(parts), re.I) if parts else None
+
+
+class MentionMatcher:
+    """Which of a set of characters a text mentions (their full name, glossary aliases and unique name parts,
+    :func:`character_spellings`; a hand-added character has no entry, so its own name and parts)."""
+
+    def __init__(self, entries, names):
+        self.names = list(names)
+        self._patterns = {}
+        for name in self.names:
+            pattern = name_pattern(character_spellings(entries, name))
+            if pattern is not None:
+                self._patterns[name] = pattern
+
+    def mentioned(self, text):
+        """The names mentioned in ``text``, each once, in the order of ``names``."""
+        text = str(text or '')
+        return [name for name in self.names if name in self._patterns and self._patterns[name].search(text)]
+
+
+#: The progress reason of a chapter the Skip chapters with no glossary rule left out (a later run asks again).
+NO_GLOSSARY_SKIP_REASON = "no glossary character in this chapter"
+#: The reason of a chapter that Auto found nothing to draw in and that has no styles to add (also asked again).
+NO_AUTO_IMAGE_SKIP_REASON = "Auto found no character to draw in this chapter"
+RECHECK_SKIP_REASONS = (NO_GLOSSARY_SKIP_REASON, NO_AUTO_IMAGE_SKIP_REASON)
+
+
+def auto_image_count(mentioned, limit):
+    """Auto images per chapter: the number of distinct characters mentioned, at most ``limit``."""
+    return min(len(mentioned), max(0, int(limit)))
 
 
 def entry_types_of(entries):
@@ -1923,9 +2052,9 @@ def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_token
     a character takes no more paragraphs once their tokens reach the budget (it keeps at least one)."""
     patterns = {}
     for name, spellings in spellings_by_name.items():
-        words = sorted({s for s in spellings if s}, key=len, reverse=True)
-        if words:
-            patterns[name] = re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(w) for w in words) + r')(?!\w)', re.I)
+        pattern = name_pattern(spellings)
+        if pattern is not None:
+            patterns[name] = pattern
     found = {name: [] for name in spellings_by_name}
     used = {name: 0 for name in spellings_by_name}
     full = set()
@@ -2035,9 +2164,10 @@ def _profiles_base():
     return PromptSetProfiles
 
 
-def builtin_profile_texts(per_chapter):
+def builtin_profile_texts(per_chapter, auto_limit=None):
     import prompt_defaults as pd
     return {
+        'auto_limit': str(auto_limit if auto_limit is not None else DEFAULTS['interactive_images_auto_limit']),
         'art_style': DEFAULTS['interactive_images_art_style'],
         'planner': pd.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT,
         'image_system': pd.DEFAULT_INTERACTIVE_IMAGES_IMAGE_SYSTEM_PROMPT,
@@ -2057,7 +2187,8 @@ class InteractiveImagesProfiles(_profiles_base()):
     model needed). Every action writes the three profile keys and the active profile's runtime keys
     (``interactive_images_*_prompt``, ``interactive_images_per_chapter``) into ``owner.config``."""
 
-    FIELDS = ('planner', 'image_system', 'image', 'css', 'per_chapter', 'art_style', 'profile', 'reference')
+    FIELDS = ('planner', 'image_system', 'image', 'css', 'per_chapter', 'art_style', 'profile', 'reference',
+              'auto_limit')
     PROFILES_KEY = 'interactive_images_prompt_profiles'
     DEFAULT_KEY = 'interactive_images_prompt_profile_default'
     ACTIVE_KEY = 'active_interactive_images_prompt_profile'
@@ -2070,6 +2201,7 @@ class InteractiveImagesProfiles(_profiles_base()):
         'interactive_images_art_style',
         'interactive_images_profile_prompt',
         'interactive_images_reference_prompt',
+        'interactive_images_auto_limit',
     )
     LABEL = 'interactive images prompt profile'
     DEFAULT_BUILTIN = builtin_profile_texts(1)
@@ -2091,7 +2223,8 @@ class InteractiveImagesProfiles(_profiles_base()):
 
     def _write_runtime(self, texts):
         values = dict(texts)
-        values['per_chapter'] = str(parse_per_chapter(values.get('per_chapter', '1')))
+        values['per_chapter'] = normalize_per_chapter(values.get('per_chapter', '1'))
+        values['auto_limit'] = str(parse_auto_limit(values.get('auto_limit', DEFAULTS['interactive_images_auto_limit'])))
         if self.on_runtime is not None:
             self.on_runtime(values)
             return
@@ -2108,10 +2241,11 @@ def profile_texts_for_run(config):
         'image_system': settings.image_system_prompt,
         'image': settings.image_prompt,
         'css': settings.css_prompt,
-        'per_chapter': str(settings.per_chapter),
+        'per_chapter': AUTO_PER_CHAPTER if settings.per_chapter_auto else str(settings.per_chapter),
         'art_style': settings.art_style,
         'profile': settings.profile_prompt,
         'reference': settings.reference_prompt,
+        'auto_limit': str(settings.auto_limit),
     }
 
 

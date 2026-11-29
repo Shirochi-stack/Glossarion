@@ -1004,6 +1004,7 @@ LABEL_OVERRIDES = {
     "interactive_images_reference_mode": "Character entry types",
     "interactive_images_reference_custom_types": "Custom character entry types",
     "interactive_images_reference_min_chars": "Minimum letters in the name",
+    "interactive_images_skip_without_glossary": "Skip chapters with no glossary",
 }
 
 
