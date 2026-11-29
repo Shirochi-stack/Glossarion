@@ -2390,6 +2390,9 @@ class ChatView:
                 ctx = factory() if callable(factory) else None
             except Exception:
                 ctx = None
+            if ctx is not None and not (callable(getattr(ctx, "config_snapshot", None))
+                                        and callable(getattr(ctx, "set_cfg", None))):
+                ctx = None  # not a full ToolsContext (a stand-in): the chat env adapter serves the row
             controls = self._plan_images = PlanImagesControls(
                 ctx if ctx is not None else EnvToolsContext(self.env),
                 navigate=lambda route, params=None: self.navigate(route, params))

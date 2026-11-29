@@ -119,14 +119,21 @@ class PlanImagesControls:
 
     # ---- state -----------------------------------------------------------------------------------------
 
+    def config(self) -> dict:
+        """The config as the context sees it ({} when it cannot be read)."""
+        try:
+            return dict(self.ctx.config_snapshot() or {})
+        except Exception:
+            return {}
+
     @property
     def enabled(self) -> bool:
-        return bool(_core().coerce_setting(AUTO_KEY, self.ctx.config_snapshot().get(AUTO_KEY, False)))
+        return bool(_core().coerce_setting(AUTO_KEY, self.config().get(AUTO_KEY, False)))
 
     @property
     def choice(self) -> str:
         """The style in use: its name, '' for None."""
-        return _presets().style_choice(self.ctx.config_snapshot())
+        return _presets().style_choice(self.config())
 
     def refresh(self, *, push: bool = True) -> None:
         on = self.enabled
