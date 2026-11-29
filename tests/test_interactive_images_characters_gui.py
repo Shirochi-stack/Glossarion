@@ -332,3 +332,160 @@ def test_the_progress_manager_button_opens_the_dialog_on_the_characters_page(boo
     assert again is dialog and dialog.isVisible() and dialog.main_tabs.currentWidget() is dialog.references
     dialog.close()
     panel.deleteLater()
+
+
+# ---- Generate references: the Progress Manager button and the Characters page split button ----------------------
+
+def _fake_builder(monkeypatch, calls, result=None, gate=None):
+    def fake(config, output_dir, names=None, *, regenerate=False, steps=('profile', 'art'), **kwargs):
+        calls.append({'names': names, 'regenerate': regenerate, 'steps': tuple(steps), 'dir': output_dir})
+        if gate is not None:
+            gate.wait(10)
+        return result or runner.ReferenceBuildResult(profiles=1)
+    monkeypatch.setattr(runner, 'build_character_references', fake)
+
+
+def _wait_run(owner, seconds=10):
+    import interactive_images_gui as ixg
+    from PySide6.QtTest import QTest
+
+    waited = 0
+    while ixg.current_run(owner) is not None and waited < seconds * 1000:
+        QTest.qWait(20)
+        waited += 20
+    QTest.qWait(60)
+    assert ixg.current_run(owner) is None
+
+
+def test_generate_references_button_default_click_follows_the_profiles(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    _app()
+    owner = _owner(book)
+    panel = ixg.ImagesFilePanel(owner, None, str(book))
+    split = panel.references_split
+    assert split.main.text() == '👤 Generate references' and panel.characters_btn.text() == '👤 Characters'
+    assert panel.build_btn.text().startswith('▶')
+    assert [(c, t) for c, t, _x in ixg.REFERENCE_CHOICES] == [
+        ('profile', 'Profiles only (review first)'), ('art', 'Art from profiles'), ('both', 'Profiles + art')]
+    assert split.default_choice == 'profile' and 'Profiles only (review first)' in split.main.toolTip()
+    refs = core.load_references(str(book))
+    core.set_profile(refs, 'Mira', 'Tall.', 'auto')
+    core.save_references(str(book), refs)
+    panel._update_buttons()
+    assert split.default_choice == 'art' and 'Art from profiles' in split.main.toolTip()
+    panel.deleteLater()
+
+
+@pytest.mark.parametrize('choice,steps', [('profile', ('profile',)), ('art', ('art',)), ('both', ('profile', 'art'))])
+def test_each_menu_choice_calls_build_character_references_with_its_steps(book, monkeypatch, choice, steps):
+    import interactive_images_gui as ixg
+
+    _app()
+    calls = []
+    _fake_builder(monkeypatch, calls)
+    owner = _owner(book)
+    panel = ixg.ImagesFilePanel(owner, None, str(book))
+    panel.references_split.popup.buttons[choice].click()
+    _wait_run(owner)
+    assert [c['steps'] for c in calls] == [steps] and calls[0]['names'] is None and not calls[0]['regenerate']
+    assert calls[0]['dir'] == str(book)
+    assert any('generating' in str(m) for m in owner.logs)
+    panel.deleteLater()
+
+
+def test_the_main_click_runs_the_default_choice_and_the_arrow_toggles_the_menu(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    _app()
+    calls = []
+    _fake_builder(monkeypatch, calls)
+    owner = _owner(book)
+    panel = ixg.ImagesFilePanel(owner, None, str(book))
+    split = panel.references_split
+    split.main.click()
+    _wait_run(owner)
+    assert [c['steps'] for c in calls] == [('profile',)]
+    # the ▾ opens the list, a second click closes it, and the click that just closed it does not reopen it
+    split.arrow.click()
+    assert split.popup.isVisible()
+    split.arrow.click()
+    assert not split.popup.isVisible()
+    split.popup.hide()
+    split.arrow.click()
+    assert not split.popup.isVisible()          # within 0.3 s of the close: that was the closing click
+    panel.deleteLater()
+
+
+def test_profiles_only_opens_the_characters_page_and_art_does_not(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    _app()
+    calls = []
+    _fake_builder(monkeypatch, calls)
+    owner = _owner(book)
+    panel = ixg.ImagesFilePanel(owner, None, str(book))
+    panel.references_split.popup.buttons['art'].click()
+    _wait_run(owner)
+    assert getattr(owner, '_interactive_images_dialog', None) is None
+    panel.references_split.popup.buttons['profile'].click()
+    _wait_run(owner)
+    dialog = owner._interactive_images_dialog
+    assert dialog.isVisible() and dialog.main_tabs.currentWidget() is dialog.references
+    assert dialog.references.output_dir == str(book)
+    dialog.close()
+    panel.deleteLater()
+
+
+def test_generate_references_stops_with_stop_and_is_refused_during_a_run(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    _app()
+    calls, gate = [], threading.Event()
+    _fake_builder(monkeypatch, calls, gate=gate)
+    owner = _owner(book)
+    panel = ixg.ImagesFilePanel(owner, None, str(book))
+    panel.references_split.main.click()
+    run = ixg.current_run(owner)
+    assert run is not None and run['kind'] == 'references'
+    assert not panel.build_btn.isEnabled() and not panel.references_split.isEnabled() and panel.stop_btn.isEnabled()
+    assert ixg.start_references(owner, str(book), ('art',)) is False         # one at a time
+    assert ixg.start_run(owner, str(book)) is False
+    panel.stop_btn.click()
+    assert run['stop'].is_set()
+    gate.set()
+    _wait_run(owner)
+    panel._update_buttons()
+    assert panel.build_btn.isEnabled() and panel.references_split.isEnabled() and len(calls) == 1
+    # an Interactive Images run in progress blocks it too
+    hold = threading.Event()
+    owner._interactive_images_run = {'thread': threading.Thread(target=hold.wait, args=(5,)), 'stop': threading.Event(),
+                                     'output_dir': str(book)}
+    owner._interactive_images_run['thread'].start()
+    assert ixg.start_references(owner, str(book), ('profile',)) is False and len(calls) == 1
+    hold.set()
+    owner._interactive_images_run['thread'].join()
+    panel.deleteLater()
+
+
+def test_generate_all_missing_offers_the_three_choices_and_waits_for_a_running_run(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    owner, editor = _editor(book)
+    calls = []
+    _fake_builder(monkeypatch, calls)
+    split = editor.generate_split
+    assert split.main is editor.generate_all_btn and split.default_choice == 'both'
+    for choice, steps in (('profile', ('profile',)), ('art', ('art',))):
+        split.popup.buttons[choice].click()
+        _wait(editor)
+        assert calls[-1]['steps'] == steps
+    editor.generate_all_btn.click()                                          # the label keeps profiles + art
+    _wait(editor)
+    assert calls[-1]['steps'] == ('profile', 'art') and len(calls) == 3
+    owner._interactive_images_run = {'thread': threading.Thread(target=lambda: __import__('time').sleep(0.6)),
+                                     'stop': threading.Event(), 'output_dir': str(book)}
+    owner._interactive_images_run['thread'].start()
+    assert editor.generate_missing('profile') is False and len(calls) == 3
+    assert 'running' in editor.status.text()
+    owner._interactive_images_run['thread'].join()

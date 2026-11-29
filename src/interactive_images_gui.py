@@ -20,7 +20,7 @@ import threading
 import time
 import traceback
 
-from PySide6.QtCore import (QEvent, QFileSystemWatcher, QItemSelectionModel, QObject, QRect, QSize, Qt, QTimer,
+from PySide6.QtCore import (QEvent, QFileSystemWatcher, QPoint, QItemSelectionModel, QObject, QRect, QSize, Qt, QTimer,
                             Signal)
 from PySide6.QtGui import QColor, QFont, QIcon, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGroupBox,
@@ -728,6 +728,112 @@ class RatioPopup(QFrame):
         self.show()
 
 
+#: The steps of each reference choice (``build_character_references(steps=...)``).
+REFERENCE_STEPS = {'profile': ('profile',), 'art': ('art',), 'both': ('profile', 'art')}
+#: ``(choice, label, tooltip)``: the menu of the Generate buttons (Progress Manager and Characters page).
+REFERENCE_CHOICES = (
+    ('profile', "Profiles only (review first)",
+     "Write the missing profiles, then stop: read and edit them in the Characters tab before any picture is drawn"),
+    ('art', "Art from profiles", "Draw the missing reference pictures from the profiles (a profile is written first "
+                                 "only for a character that has none)"),
+    ('both', "Profiles + art", "Write the missing profiles and draw the missing reference pictures"),
+)
+
+
+class ReferenceChoicePopup(QFrame):
+    """The menu of a Generate button: its three choices as a popup list (the button toggles it)."""
+
+    chosen = Signal(str)
+    TOGGLE_SECONDS = RatioPopup.TOGGLE_SECONDS
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.Popup)
+        self.setFrameShape(QFrame.StyledPanel)
+        self.setStyleSheet("QFrame { background-color: #252525; border: 1px solid #5a9fd4; } "
+                           "QPushButton { background-color: transparent; color: white; border: none; "
+                           "padding: 6px 12px; text-align: left; } "
+                           "QPushButton:hover { background-color: #3a5a7a; }")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(0)
+        self.buttons = {}
+        for choice, label, tooltip in REFERENCE_CHOICES:
+            button = QPushButton(label)
+            button.setAutoDefault(False)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setToolTip(tooltip)
+            button.clicked.connect(lambda _c=False, c=choice: self._pick(c))
+            layout.addWidget(button)
+            self.buttons[choice] = button
+        self.closed_at = 0.0
+
+    def _pick(self, choice):
+        self.hide()
+        self.chosen.emit(choice)
+
+    def hideEvent(self, event):
+        self.closed_at = time.monotonic()
+        super().hideEvent(event)
+
+    def popup_below(self, widget, up=False):
+        """Open under ``widget``, or over it when ``up`` (a toolbar at the bottom of a window) or when the screen
+        has no room below."""
+        self.adjustSize()
+        below = widget.mapToGlobal(widget.rect().bottomLeft())
+        if not up:
+            screen = widget.screen()
+            up = screen is not None and below.y() + self.height() > screen.availableGeometry().bottom()
+        self.move(widget.mapToGlobal(widget.rect().topLeft()) - QPoint(0, self.height()) if up else below)
+        self.show()
+
+
+class ReferenceSplitButton(QWidget):
+    """A Generate button with a ▾ part that opens the three choices (profiles only / art from profiles / both).
+    A click on the label runs the default choice; ``triggered`` carries the choice. The ▾ toggles the menu."""
+
+    triggered = Signal(str)
+
+    def __init__(self, text, kind, tooltip='', default='both', parent=None, up=False):
+        super().__init__(parent)
+        self.default_choice = default
+        self.up = up   # the menu opens over the button (a toolbar at the bottom of a window)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.main = _button(text, kind, tooltip)
+        self.arrow = _button("▾", kind, "Choose what to generate: profiles only, art from profiles, or both")
+        self.main.setStyleSheet(self.main.styleSheet() +
+                                " QPushButton { border-top-right-radius: 0; border-bottom-right-radius: 0; }")
+        self.arrow.setStyleSheet(self.arrow.styleSheet() +
+                                 " QPushButton { border-top-left-radius: 0; border-bottom-left-radius: 0; "
+                                 "border-left: 1px solid #1e1e1e; padding: 4px 7px; }")
+        layout.addWidget(self.main)
+        layout.addWidget(self.arrow)
+        self.popup = ReferenceChoicePopup(self)
+        self.popup.chosen.connect(self.triggered)
+        self.main.clicked.connect(lambda _c=False: self.triggered.emit(self.default_choice))
+        self.arrow.clicked.connect(lambda _c=False: self.open_menu())
+
+    def setFixedHeight(self, height):
+        super().setFixedHeight(height)
+        self.main.setFixedHeight(height)
+        self.arrow.setFixedHeight(height)
+
+    def set_default(self, choice, tooltip=None):
+        self.default_choice = choice
+        if tooltip is not None:
+            self.main.setToolTip(tooltip)
+
+    def open_menu(self):
+        """Open the choices; a click while they are open closes them (the click outside has just done so)."""
+        popup = self.popup
+        if popup.isVisible():
+            popup.hide()
+        elif time.monotonic() - popup.closed_at >= popup.TOGGLE_SECONDS:
+            popup.popup_below(self, self.up)
+        return popup
+
+
 # =============================================================================================
 # Settings dialog
 # =============================================================================================
@@ -1079,8 +1185,30 @@ class InteractiveImagesDialog(QDialog):
         config.update(scratch)
         return config
 
-    def focus_characters(self):
+    def focus_characters(self, output_dir=None):
+        """Show the Characters page, on ``output_dir``'s book when given, with what is on disk now (a run or the
+        Progress Manager's Generate may have written profiles since it was last drawn)."""
         self.main_tabs.setCurrentWidget(self.references)
+        references = self.references
+        if references._running:
+            return
+        if output_dir:
+            wanted = os.path.normcase(os.path.abspath(str(output_dir)))
+            for index in range(references.book_combo.count()):
+                folder = references.book_combo.itemData(index)
+                if folder and os.path.normcase(os.path.abspath(str(folder))) == wanted:
+                    if references.book_combo.currentIndex() != index:
+                        references.book_combo.setCurrentIndex(index)   # loads that book
+                        return
+                    break
+            else:
+                references.book_combo.addItem(os.path.basename(str(output_dir)), str(output_dir))
+                references.book_combo.setCurrentIndex(references.book_combo.count() - 1)
+                return
+        if references.output_dir:   # same book: re-read the file, keep the drafts being typed
+            references.refs = core.load_references(references.output_dir)
+            references._card_names = None
+            references._render()
 
     def apply_settings(self):
         config = _config(self.owner)
@@ -1413,14 +1541,19 @@ class ReferencesEditor(QWidget):
 
         # ---- actions ---------------------------------------------------------------------------
         actions = QHBoxLayout()
-        self.generate_all_btn = _button("✨ Generate all missing", 'success',
-                                        "Write the missing profiles and draw the missing reference pictures of the "
-                                        "characters below (the same step a run starts with)")
+        # the label runs profiles + art (the step a run starts with); the ▾ offers the review flow: profiles only,
+        # read and edit them on the cards, then art from the profiles
+        self.generate_split = ReferenceSplitButton(
+            "✨ Generate all missing", 'success',
+            "Write the missing profiles and draw the missing reference pictures of the characters below (the same "
+            "step a run starts with). The ▾ offers profiles only, to review them before any picture is drawn.",
+            default='both')
+        self.generate_all_btn = self.generate_split.main
         self.stop_btn = _button("⏹ Stop", 'danger', "Stop after the current request")
         self.stop_btn.setEnabled(False)
-        self.generate_all_btn.clicked.connect(lambda: self._start(None, False, ('profile', 'art')))
+        self.generate_split.triggered.connect(self.generate_missing)
         self.stop_btn.clicked.connect(self.stop)
-        actions.addWidget(self.generate_all_btn)
+        actions.addWidget(self.generate_split)
         actions.addWidget(self.stop_btn)
         self.status = QLabel("")
         self.status.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
@@ -1599,7 +1732,7 @@ class ReferencesEditor(QWidget):
                 "No characters to show: pick a book and, with a glossary in use, widen the entry types or lower the "
                 "minimum letters." if enabled else "Pick a book (its output folder) to see its characters.")
             self.empty_label.show()
-        self.generate_all_btn.setEnabled(enabled and not self._running and bool(names))
+        self.generate_split.setEnabled(enabled and not self._running and bool(names))
         self.add_char_btn.setEnabled(enabled and not self._running)
         self.style_list.clear()
         for rel in self.refs.get('style', []):
@@ -1726,8 +1859,16 @@ class ReferencesEditor(QWidget):
             self._drafts.pop(name, None)
         self._start([name], True, (step,))
 
+    def generate_missing(self, choice='both'):
+        """Generate all missing: ``choice`` is 'profile' (profiles only, to review and edit first), 'art' (pictures
+        from the profiles) or 'both'."""
+        return self._start(None, False, REFERENCE_STEPS.get(choice, REFERENCE_STEPS['both']))
+
     def _start(self, names, regenerate, steps):
         if self._running or not self._need_book():
+            return False
+        if current_run(self.owner):   # a run (or the Progress Manager's references) works on this book's pictures
+            self.status.setText("Interactive Images is running; wait for it or stop it first.")
             return False
         from interactive_images_runner import batch_settings_from_owner, build_character_references
 
@@ -1774,7 +1915,7 @@ class ReferencesEditor(QWidget):
     def _set_busy(self, busy):
         for card in self._cards.values():
             card.set_busy(busy)
-        self.generate_all_btn.setEnabled(not busy and bool(self._cards))
+        self.generate_split.setEnabled(not busy and bool(self._cards))
         self.add_char_btn.setEnabled(not busy and bool(self.output_dir))
         self.stop_btn.setEnabled(busy)
 
@@ -1819,7 +1960,7 @@ def open_settings_dialog(owner, anchor=None, output_dir=None, focus=None):
     if focus == 'characters':
         try:
             if existing is not None and existing.isVisible():
-                existing.focus_characters()
+                existing.focus_characters(output_dir)
                 existing.raise_()
                 existing.activateWindow()
                 return existing
@@ -1827,7 +1968,7 @@ def open_settings_dialog(owner, anchor=None, output_dir=None, focus=None):
             pass
     window = toggle_window(owner, '_interactive_images_dialog', make)
     if focus == 'characters' and window is not None:
-        window.focus_characters()
+        window.focus_characters(output_dir)
     return window
 
 
@@ -2514,6 +2655,7 @@ def open_gallery_dialog(owner, anchor=None, output_dir=None):
 class _RunBridge(QObject):
     progress = Signal(str, str, str)   # output_dir, key, status
     finished = Signal(str, object)     # output_dir, RunResult or exception
+    references_finished = Signal(str, object, object)   # output_dir, ReferenceBuildResult or exception, steps
 
 
 def run_bridge(owner):
@@ -2531,9 +2673,57 @@ def current_run(owner):
     return None
 
 
+def references_busy(owner):
+    """True while the Characters page of the settings window is generating (its own worker thread)."""
+    try:
+        dialog = getattr(owner, '_interactive_images_dialog', None)
+        return bool(dialog is not None and dialog.references._running)
+    except RuntimeError:   # the window is gone
+        return False
+
+
+def start_references(owner, output_dir, steps):
+    """Generate a book's character profiles and/or reference art right now (the Progress Manager's Generate
+    references button), without a translation or a chapter run. Same worker thread, Stop and guard as a run
+    (it is the run of ``current_run``). ``steps`` is ('profile',), ('art',) or both. Returns False when a run or
+    the Characters page is already working."""
+    if current_run(owner) or references_busy(owner):
+        _log(owner, "⚠️ Interactive Images is already running")
+        return False
+    from interactive_images_runner import batch_settings_from_owner, build_character_references
+
+    steps = tuple(steps)
+    bridge = run_bridge(owner)
+    stop = threading.Event()
+    config = dict(_config(owner))
+    batch = batch_settings_from_owner(owner)
+    glossary_path = core.find_book_glossary(output_dir, owner) or ''    # read on this thread
+    skip_rules = ipc.glossary_skip_rules(config, owner)
+
+    def work():
+        try:
+            result = build_character_references(
+                config, output_dir, None, steps=steps, stop_event=stop, log=lambda message: _log(owner, message),
+                on_progress=lambda who, status: bridge.progress.emit(output_dir, who, status)
+                if status in ('done', 'failed') else None,
+                glossary_path=glossary_path, batch=batch, skip_rules=skip_rules)
+        except Exception as exc:
+            _log(owner, f"❌ Interactive Images characters failed: {exc}\n{traceback.format_exc()}")
+            result = exc
+        bridge.finished.emit(output_dir, result)
+        bridge.references_finished.emit(output_dir, result, steps)
+
+    what = {('profile',): "profiles", ('art',): "reference art"}.get(steps, "profiles and reference art")
+    _log(owner, f"👤 Interactive Images: generating the {what} of the characters…")
+    thread = threading.Thread(target=work, name='interactive-images-references', daemon=True)
+    owner._interactive_images_run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'references'}
+    thread.start()
+    return True
+
+
 def start_run(owner, output_dir, keys=None):
     """Start the Interactive Images step for one book on a worker thread. Returns False when one is running."""
-    if current_run(owner):
+    if current_run(owner) or references_busy(owner):
         _log(owner, "⚠️ Interactive Images is already running")
         return False
     from interactive_images_runner import batch_settings_from_owner, owner_recompiler, run_interactive_images
@@ -2641,6 +2831,9 @@ class ImagesFilePanel(QWidget):
 
         actions = QHBoxLayout()
         self.build_btn = _button("▶ Build pending", 'success', "Plan, draw and insert images for chapters that need it")
+        # Generate references: profiles / reference art on their own, no translation or chapter run needed (to
+        # review them first); the label runs the default choice (set_reference_default), the ▾ the other two
+        self.references_split = ReferenceSplitButton("👤 Generate references", 'accent', default='profile', up=True)
         self.stop_btn = _button("⏹ Stop", 'danger', "Stop after the current request")
         settings_btn = _button("⚙ Settings", 'default', "Interactive Images settings and this book's references")
         characters_btn = _button("👤 Characters", 'accent',
@@ -2655,6 +2848,7 @@ class ImagesFilePanel(QWidget):
             self.refresh_btn = QPushButton("  Refresh")
         self.build_btn.clicked.connect(lambda: self._build(None))
         self.stop_btn.clicked.connect(lambda: stop_run(self.owner))
+        self.references_split.triggered.connect(self._generate_references)
         settings_btn.clicked.connect(lambda: open_settings_dialog(self.owner, self, self.output_dir))
         characters_btn.clicked.connect(
             lambda: open_settings_dialog(self.owner, self, self.output_dir, focus='characters'))
@@ -2664,11 +2858,12 @@ class ImagesFilePanel(QWidget):
         self.gallery_btn = gallery_btn
         self.refresh_btn.clicked.connect(self.full_refresh)
         actions.setSpacing(6)
-        for button in (self.build_btn, self.stop_btn, settings_btn, characters_btn, styles_btn, gallery_btn,
-                       self.refresh_btn):
+        for button in (self.build_btn, self.references_split, self.stop_btn, settings_btn, characters_btn, styles_btn,
+                       gallery_btn, self.refresh_btn):
             button.setFixedHeight(30)
         # run controls | settings and viewers | refresh at the right edge
         actions.addWidget(self.build_btn)
+        actions.addWidget(self.references_split)
         actions.addWidget(self.stop_btn)
         actions.addSpacing(14)
         for button in (settings_btn, characters_btn, styles_btn, gallery_btn):
@@ -2693,6 +2888,7 @@ class ImagesFilePanel(QWidget):
         bridge = run_bridge(owner)
         bridge.progress.connect(self._on_run_progress)
         bridge.finished.connect(self._on_run_finished)
+        bridge.references_finished.connect(self._on_references_finished)
         self.refresh(force=True)
         self._update_buttons()
 
@@ -2781,8 +2977,38 @@ class ImagesFilePanel(QWidget):
     def _update_buttons(self):
         run = current_run(self.owner)
         running_here = bool(run and _pm_key(run['output_dir']) == _pm_key(self.output_dir))
-        self.build_btn.setEnabled(run is None)
+        idle = run is None and not references_busy(self.owner)
+        self.build_btn.setEnabled(idle)
+        self.references_split.setEnabled(idle)
         self.stop_btn.setEnabled(running_here)
+        self.set_reference_default()
+
+    def set_reference_default(self):
+        """The default click of Generate references: profiles only while the book has no profile yet (so they can be
+        read and edited before any picture is drawn), else art from the profiles for the characters missing it."""
+        try:
+            has_profiles = bool(core.load_references(self.output_dir).get('profiles'))
+        except Exception:
+            has_profiles = False
+        choice = 'art' if has_profiles else 'profile'
+        label = dict((c, text) for c, text, _t in REFERENCE_CHOICES)[choice]
+        self.references_split.set_default(
+            choice, f"Generate this book's character references now, without a translation run. A click runs "
+                    f"\"{label}\" ({'some profiles exist' if has_profiles else 'no profiles yet'}); the ▾ offers "
+                    f"profiles only (review first), art from profiles, or both.")
+        return choice
+
+    def _generate_references(self, choice):
+        if start_references(self.owner, self.output_dir, REFERENCE_STEPS[choice]):
+            self._update_buttons()
+
+    def _on_references_finished(self, output_dir, result, steps):
+        """After profiles only, open the Characters page so they can be read and edited before any art."""
+        if _pm_key(output_dir) != _pm_key(self.output_dir):
+            return
+        self._update_buttons()
+        if tuple(steps) == REFERENCE_STEPS['profile'] and not isinstance(result, Exception):
+            open_settings_dialog(self.owner, self, self.output_dir, focus='characters')
 
     def _on_run_progress(self, output_dir, _key, _status):
         if _pm_key(output_dir) == _pm_key(self.output_dir):
@@ -2984,5 +3210,6 @@ __all__ = [
     'InteractiveImagesGalleryDialog', 'InteractiveStylesDialog', 'PlaceholderTextDialog', 'RatioPopup',
     'ReferencesEditor', 'StylePreview', 'add_interactive_styles_rows', 'build_images_page', 'current_run',
     'open_gallery_dialog', 'open_path', 'open_placeholder_dialog', 'open_settings_dialog', 'open_styles_dialog',
-    'run_bridge', 'start_run', 'stop_run', 'toggle_window',
+    'REFERENCE_CHOICES', 'REFERENCE_STEPS', 'ReferenceChoicePopup', 'ReferenceSplitButton', 'references_busy',
+    'run_bridge', 'start_references', 'start_run', 'stop_run', 'toggle_window',
 ]
