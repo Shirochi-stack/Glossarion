@@ -98,7 +98,9 @@ PLAN1 = ('```json\n{"images":[{"after_paragraph":3,"quote":"Mira walked","charac
 PLAN2 = '{"images":[{"after_paragraph":2,"quote":"The rain kept","characters":[],"prompt":"Rain on a market"}]}'
 
 CONFIG = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview',
-          'interactive_css_enabled': True, 'interactive_css_preset': 'LitRPG Status Window'}
+          'interactive_css_enabled': True, 'interactive_css_preset': 'LitRPG Status Window',
+          'interactive_images_reference_auto': False,   # these tests count the chapter requests only
+          'interactive_images_skip_without_glossary': False}   # and its second chapter names no glossary character
 
 
 def _refs(book):
@@ -213,7 +215,7 @@ def test_run_builds_images_classes_and_records_entries(book):
     # the image request: the template filled with the scene, the matched names and the references in slot order
     image_requests = [m for kind, _c, m in sent if kind == 'image']
     first = image_requests[0][-1]['content']
-    assert first[0]['text'] == "Art style: Anime illustration, clean line art, cel shading\nA lantern gate at dusk\nCharacters: Mira, Tomas\nImage 1: Mira\nImage 2: art style"
+    assert first[0]['text'] == "Art style: Anime illustration, clean line art, cel shading\nA lantern gate at dusk\nCharacters: Mira, Tomas\nMira\nTomas\nImage 1: Mira\nImage 2: art style"
     assert [part['type'] for part in first] == ['text', 'image_url', 'image_url']
     assert all(c == runner.IMAGE_CONTEXT for kind, c, _m in sent if kind == 'image')
     assert all(c == runner.PLAN_CONTEXT for kind, c, _m in sent if kind == 'text')
@@ -365,8 +367,9 @@ def test_unknown_text_model_is_probed_once_and_stops_the_run_when_no_image_comes
     _refs(book)
     sent = []
     result = runner.run_interactive_images(
-        {'model': 'custom/odd-model'}, str(book), client_factory=_factory({'Ch 1': PLAN1, 'Ch 2': PLAN2}, sent,
-                                                                            fail_images=(1,)))
+        {'model': 'custom/odd-model', 'interactive_images_reference_auto': False,
+         'interactive_images_skip_without_glossary': False}, str(book),
+        client_factory=_factory({'Ch 1': PLAN1, 'Ch 2': PLAN2}, sent, fail_images=(1,)))
     kinds = [kind for kind, _c, _m in sent]
     assert kinds.count('image') == 1 and kinds.count('text') == 1     # one probe, no planner for chapter 2
     assert result.stopped and result.errors == ['no image model']
@@ -380,7 +383,8 @@ def test_unknown_text_model_that_returns_a_picture_keeps_drawing(book):
     _refs(book)
     sent, logs = [], []
     result = runner.run_interactive_images(
-        {'model': 'custom/odd-model'}, str(book), log=logs.append,
+        {'model': 'custom/odd-model', 'interactive_images_reference_auto': False,
+         'interactive_images_skip_without_glossary': False}, str(book), log=logs.append,
         client_factory=_factory({'Ch 1': PLAN1, 'Ch 2': PLAN2}, sent))
     assert (result.completed, result.failed) == (2, 0) and not result.no_image_model
     assert [kind for kind, _c, _m in sent].count('image') == 2
@@ -391,7 +395,7 @@ def test_known_image_route_as_text_model_needs_no_probe(book):
     _refs(book)
     sent, logs = [], []
     result = runner.run_interactive_images(
-        {'model': 'authgpt/gpt-6.2-sol'}, str(book), log=logs.append,
+        {'model': 'authgpt/gpt-6.2-sol', 'interactive_images_skip_without_glossary': False}, str(book), log=logs.append,
         client_factory=_factory({'Ch 1': PLAN1, 'Ch 2': PLAN2}, sent))
     assert result.completed == 2
     assert not any('first image request is the test' in line for line in logs)

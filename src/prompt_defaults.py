@@ -99,6 +99,23 @@ DEFAULT_INTERACTIVE_IMAGES_IMAGE_SYSTEM_PROMPT = ""
 DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT = """Art style: {art_style}
 {scene_prompt}
 Characters: {characters}
+{glossary_entries}
+{character_profiles}
+{reference_list}"""
+
+# Character profiles and reference art (the Characters menu; DRAFT wording, pending the owner's approval).
+# Each line that holds a placeholder is removed when the placeholder expands to nothing.
+DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT = """Describe how {character_name} looks, for an illustrator.
+{glossary_entry}
+{gender}
+Passages from the novel that mention {character_name}:
+{passages}
+Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything else that identifies them at a glance. Keep to what the passages and the glossary say; where they say nothing, choose details that fit the character."""
+
+DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT = """Art style: {art_style}
+Character reference sheet of {character_name}: full body, front view, neutral pose, plain light background, no text.
+{glossary_entry}
+Appearance: {character_profile}
 {reference_list}"""
 
 DEFAULT_INTERACTIVE_IMAGES_CSS_PROMPT = """Write a CSS stylesheet for an EPUB novel: {user_request}

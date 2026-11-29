@@ -231,7 +231,8 @@ def test_reference_store_copies_images(tmp_path):
     style = core.add_reference_image(str(out), refs, None, None, data=b'jpg', ext='.jpg')
     assert rel == 'references/seo_ha-eun_1.png' and style == 'references/style_1.jpg'
     core.save_references(str(out), refs)
-    assert core.load_references(str(out)) == {'version': 1, 'characters': {'Seo Ha-eun': [rel]}, 'style': [style]}
+    assert core.load_references(str(out)) == {'version': 1, 'characters': {'Seo Ha-eun': [rel]}, 'style': [style],
+                                              'profiles': {}, 'generated': []}
     assert core.remove_reference_image(str(out), refs, rel)
     assert not (out / core.INTERACTIVE_FOLDER / rel).exists()
 

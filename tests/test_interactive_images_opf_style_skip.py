@@ -107,8 +107,10 @@ def test_art_style_default_and_the_default_image_prompt_text():
     assert core.DEFAULTS['interactive_images_art_style'] == 'Anime illustration, clean line art, cel shading'
     assert len(core.DEFAULTS['interactive_images_art_style']) == 47
     prompt = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT
-    assert prompt == 'Art style: {art_style}\n{scene_prompt}\nCharacters: {characters}\n{reference_list}'
-    assert len(prompt) == 79
+    # the owner's draft with the glossary and character-profile lines (79 characters before, 119 now)
+    assert prompt == ('Art style: {art_style}\n{scene_prompt}\nCharacters: {characters}\n{glossary_entries}\n'
+                      '{character_profiles}\n{reference_list}')
+    assert len(prompt) == 119
     assert 'art_style' in core.IMAGE_PLACEHOLDERS and 'glossary_entries' in core.IMAGE_PLACEHOLDERS
     assert core.describe_placeholder('art_style', {}, field='image')['text'] == core.DEFAULTS['interactive_images_art_style']
     assert core.describe_placeholder('glossary_entries', {}, field='image')['per_request']
@@ -117,7 +119,7 @@ def test_art_style_default_and_the_default_image_prompt_text():
 def test_art_style_fills_the_prompt_and_an_empty_style_drops_its_line():
     settings = core.settings_from_config({})
     values = {'scene_prompt': 'A gate', 'characters': 'Mira', 'art_style': settings.art_style,
-              'glossary_entries': '', 'reference_list': ''}
+              'glossary_entries': '', 'character_profiles': '', 'reference_list': ''}
     text = core.fill_placeholders(settings.image_prompt, values, core.LINE_DROP_PLACEHOLDERS)
     assert text == 'Art style: Anime illustration, clean line art, cel shading\nA gate\nCharacters: Mira\n'
     cleared = core.settings_from_config({'interactive_images_art_style': ''})
@@ -200,7 +202,8 @@ def test_glossary_entries_line_is_dropped_when_empty_and_reaches_the_image_reque
         'character,미라,Mira,Female,a young mage\ncharacter,토마스,Tomas,Male,\n', encoding='utf-8')
     sent = []
     config = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview',
-              'interactive_images_image_prompt': '{scene_prompt}\n{glossary_entries}'}
+              'interactive_images_image_prompt': '{scene_prompt}\n{glossary_entries}',
+              'interactive_images_reference_auto': False}
     runner.run_interactive_images(config, str(book), client_factory=_factory(sent, PLAN))
     images = [r['messages'][-1]['content'][0]['text'] for r in sent if r['kind'] == 'image']
     assert images[0] == 'A lantern gate at dusk\nMira: a young mage\nTomas'
@@ -282,7 +285,8 @@ def test_the_skip_rules_read_the_owner_the_way_the_glossary_run_does():
 def test_the_runner_never_plans_a_chapter_the_glossary_skips(tmp_path):
     book = _book(tmp_path, SKIP_BOOK, SKIP_SPINE)
     sent, lines = [], []
-    config = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview'}
+    config = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview',
+              'interactive_images_reference_auto': False}
     result = runner.run_interactive_images(config, str(book), log=lines.append, client_factory=_factory(sent, PLAN))
     planner = [r for r in sent if r['kind'] == 'text']
     assert len(planner) == 2 and result.completed == 2

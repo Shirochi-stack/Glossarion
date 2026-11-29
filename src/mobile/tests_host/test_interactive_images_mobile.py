@@ -311,7 +311,11 @@ def test_settings_schema_rows_and_the_epub_output_group():
     assert choices.type == "list" and schema.effective_default("interactive_images_aspect_choices") == \
         core.DEFAULTS["interactive_images_aspect_choices"]
     groups = dict(dict((s[0], s[3]) for s in CURATED_SECTIONS)["epub_output"])
-    assert set(groups["Interactive images"]) == set(expected) | {"interactive_images_aspect_choices"}
+    assert set(groups["Interactive images"]) == set(expected) | {"interactive_images_aspect_choices"} | set(
+        ("interactive_images_reference_mode interactive_images_reference_custom_types "
+         "interactive_images_reference_min_chars interactive_images_reference_max_characters "
+         "interactive_images_profile_max_passages interactive_images_reference_auto "
+         "interactive_images_skip_without_glossary interactive_images_image_workers").split())
     assert any(link[2] == "tools.interactive-images" for link in STATIC_LINKS["epub_output"])
 
 
@@ -344,8 +348,11 @@ def test_tools_screen_profile_and_models_write_the_desktop_keys(tmp_path):
             assert screen.current_tab == "profile"
             assert screen.bar.names == ["Default", "Illustrated", "Styles only"]
             assert screen.per_chapter.value == "1"
-            assert [o.key for o in screen.per_chapter.options] == [str(n) for n in range(0, 11)]
-            assert len(screen.prompt_cards.controls) == 4
+            assert [o.key for o in screen.per_chapter.options] == ["auto"] + [str(n) for n in range(0, 11)]
+            assert [o.text for o in screen.per_chapter.options][:2] == ["Auto", "0"]
+            assert [o.key for o in screen.auto_limit.options] == [str(n) for n in range(1, 11)]
+            assert screen.auto_limit.value == "3" and screen.auto_limit.disabled     # the limit is only for Auto
+            assert len(screen.prompt_cards.controls) == 6
             # images per chapter is the profile's per_chapter field and its runtime key
             assert screen.set_per_chapter("3") is None
             assert store["interactive_images_per_chapter"] == "3"
@@ -921,7 +928,8 @@ def test_job_path_carries_gender_subjects_and_the_auto_ratio_to_the_requests(tmp
     monkeypatch.setattr(UnifiedClient, "_send_internal", spy)
     config = {"model": "fake-text-model", "api_key": "main-key", "interactive_images_image_model": "gpt-image-1",
               "interactive_images_aspect_ratio": "auto", "interactive_images_aspect_choices": ["21:9"],
-              "interactive_images_subjects": "both"}
+              "interactive_images_subjects": "both",
+              "interactive_images_reference_auto": False}   # this test is about the chapter requests
     ctx, result, _events = _run_job(folder, config)
     assert result == {"ok": True, "outputs": []}, ctx.logs
     planner = [c for c in seen if not c["image"]][0]["text"]

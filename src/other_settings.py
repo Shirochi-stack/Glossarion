@@ -382,12 +382,14 @@ def discover_glossary_entry_types(self):
     return sorted(discovered_types, key=lambda t: (0 if t.rstrip('s') == 'character' else 1, t))
 
 
-def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types, extra_types=()):
+def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types, extra_types=(), types=None):
     """Checkbox dialog for picking glossary entry types.
 
     Returns the selected list on Save and None on Cancel. ``self`` is the
     main GUI (for the styled checkboxes and the glossary lookup). ``extra_types``
-    are listed too when the current glossary has no such type.
+    are listed too when the current glossary has no such type. ``types``: the
+    types to list (a book's own glossary); None = those of the glossary of the
+    selected EPUB (``discover_glossary_entry_types``).
     """
     try:
         from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QWidget
@@ -399,7 +401,7 @@ def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types,
 
         dlg_layout.addWidget(QLabel(prompt))
 
-        type_list = discover_glossary_entry_types(self)
+        type_list = list(types) if types else discover_glossary_entry_types(self)
         listed = {t for listed_type in type_list
                   for t in (listed_type, listed_type[:-1] if listed_type.endswith('s') else listed_type + 's')}
         for extra in extra_types or ():
@@ -456,32 +458,50 @@ def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types,
 GLOSSARY_ENTRY_TYPE_MODES = ('characters', 'all', 'custom')
 
 
-def glossary_entry_types_row(self, dialog_parent):
+def glossary_entry_types_row(self, dialog_parent, mode_key=None, custom_key=None, *, state=None, types=None,
+                             style_combo=None, margin=20, title="Custom Glossary Compliance Types",
+                             prompt="Select which entry types to pre-edit:"):
     """The entry types row (Characters / All / Custom, with Configure… for Custom) that Emergency Glossary
-    Compliance and the glossary name check share.
+    Compliance and the glossary name check share (and Interactive Images' character list, with its own keys).
 
     Other Settings and the QA Scanner settings each build one. Both edit
     ``emergency_glossary_compliance_mode_var`` / ``emergency_glossary_compliance_custom_types_var``
     (saved by either dialog's save_config), and a change in one moves every other open row.
     ``dialog_parent()`` gives the parent of the Configure… dialog.
+
+    Another feature passes its own config keys (``mode_key`` / ``custom_key``): the row then edits
+    ``<key>_var`` on ``state`` (default: ``self``, which also gives the config the first value is read from and
+    the styled checkboxes). ``types``: ``() -> [entry types]`` the Configure… dialog lists (default: the
+    glossary of the selected EPUB). ``style_combo(combo)``: the host dialog's own dropdown look.
     """
     from PySide6.QtWidgets import QComboBox, QHBoxLayout, QPushButton, QWidget
 
-    if not hasattr(self, 'emergency_glossary_compliance_mode_var'):
-        self.emergency_glossary_compliance_mode_var = self.config.get('emergency_glossary_compliance_mode', 'characters')
-    if not hasattr(self, 'emergency_glossary_compliance_custom_types_var'):
-        self.emergency_glossary_compliance_custom_types_var = self.config.get('emergency_glossary_compliance_custom_types', [])
+    if mode_key is None:   # Emergency Glossary Compliance's own keys
+        if not hasattr(self, 'emergency_glossary_compliance_mode_var'):
+            self.emergency_glossary_compliance_mode_var = self.config.get('emergency_glossary_compliance_mode', 'characters')
+        if not hasattr(self, 'emergency_glossary_compliance_custom_types_var'):
+            self.emergency_glossary_compliance_custom_types_var = self.config.get('emergency_glossary_compliance_custom_types', [])
+        mode_key = 'emergency_glossary_compliance_mode'
+        custom_key = 'emergency_glossary_compliance_custom_types'
+    state = self if state is None else state
+    mode_attr, custom_attr = mode_key + '_var', custom_key + '_var'
+    if not hasattr(state, mode_attr):
+        setattr(state, mode_attr, self.config.get(mode_key, 'characters'))
+    if not hasattr(state, custom_attr):
+        setattr(state, custom_attr, self.config.get(custom_key, []))
 
     row = QWidget()
     layout = QHBoxLayout(row)
-    layout.setContentsMargins(20, 0, 0, 0)
+    layout.setContentsMargins(margin, 0, 0, 0)
     layout.setSpacing(8)
     combo = QComboBox()
     combo.addItems(["Characters", "All", "Custom"])
     combo.setFixedWidth(140)
-    mode = str(self.emergency_glossary_compliance_mode_var).lower()
+    mode = str(getattr(state, mode_attr)).lower()
     combo.setCurrentIndex(GLOSSARY_ENTRY_TYPE_MODES.index(mode) if mode in GLOSSARY_ENTRY_TYPE_MODES else 0)
     _disable_combobox_mousewheel(self, combo)
+    if style_combo is not None:
+        style_combo(combo)
     layout.addWidget(combo)
     configure_btn = QPushButton("Configure…")
     configure_btn.setFixedWidth(100)
@@ -490,13 +510,16 @@ def glossary_entry_types_row(self, dialog_parent):
     configure_btn.setVisible(combo.currentIndex() == 2)
     layout.addStretch()
 
-    open_rows = getattr(self, '_glossary_entry_type_rows', None)
+    rows_attr = ('_glossary_entry_type_rows' if mode_key == 'emergency_glossary_compliance_mode'
+                 else '_' + mode_key + '_rows')
+    open_rows = getattr(state, rows_attr, None)
     if open_rows is None:
-        open_rows = self._glossary_entry_type_rows = []
+        open_rows = []
+        setattr(state, rows_attr, open_rows)
     open_rows.append((combo, configure_btn))
 
     def _on_mode_change(index):
-        self.emergency_glossary_compliance_mode_var = GLOSSARY_ENTRY_TYPE_MODES[index]
+        setattr(state, mode_attr, GLOSSARY_ENTRY_TYPE_MODES[index])
         for other_combo, other_btn in list(open_rows):
             try:
                 if other_combo is not combo:
@@ -512,14 +535,53 @@ def glossary_entry_types_row(self, dialog_parent):
         selected = open_glossary_entry_types_dialog(
             self,
             dialog_parent(),
-            "Custom Glossary Compliance Types",
-            "Select which entry types to pre-edit:",
-            self.emergency_glossary_compliance_custom_types_var,
+            title,
+            prompt,
+            getattr(state, custom_attr),
+            types=types() if types is not None else None,
         )
         if selected is not None:
-            self.emergency_glossary_compliance_custom_types_var = selected
+            setattr(state, custom_attr, selected)
     configure_btn.clicked.connect(_open_custom_types_dialog)
     return row
+
+
+def glossary_min_chars_slider_row(label, value, key, on_change, *, unit="characters", margin=20):
+    """The "minimum length" slider row (0 to 10, the value spelled out beside it) of Emergency Glossary
+    Compliance, also used by Interactive Images' character list with its own key. ``key`` is the config key the
+    row edits (``on_change(value)`` stores each change); ``unit`` is the word after the number. Returns
+    ``(row, slider)``; the mouse wheel does nothing on it."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QWidget
+
+    row = QWidget()
+    layout = QHBoxLayout(row)
+    layout.setContentsMargins(margin, 0, 0, 0)
+    layout.setSpacing(8)
+    layout.addWidget(QLabel(label))
+    slider = QSlider(Qt.Horizontal)
+    slider.setObjectName(key)
+    slider.setRange(0, 10)
+    slider.setSingleStep(1)
+    slider.setPageStep(1)
+    slider.setTickPosition(QSlider.TicksBelow)
+    slider.setTickInterval(1)
+    slider.setFixedWidth(180)
+    slider.wheelEvent = lambda event: event.ignore()
+    slider.setValue(value)
+    layout.addWidget(slider)
+    value_label = QLabel()
+    value_label.setMinimumWidth(110)
+    layout.addWidget(value_label)
+    layout.addStretch()
+
+    def _changed(number):
+        on_change(number)
+        value_label.setText("0 (no minimum)" if number == 0 else f"{number} {unit}")
+
+    slider.valueChanged.connect(_changed)
+    _changed(value)
+    return row, slider
 
 
 GLOSSARY_NAME_AUTOFIX_LABELS = {1: "1 Conservative", 2: "2 Balanced", 3: "3 Aggressive"}
@@ -9135,38 +9197,19 @@ def _create_processing_options_section(self, parent):
         self, lambda: self._other_settings_dialog if hasattr(self, '_other_settings_dialog') else self)
 
     # A length floor avoids forcing short glossary keys into unrelated words.
-    glossary_min_chars_row = QWidget()
-    glossary_min_chars_layout = QHBoxLayout(glossary_min_chars_row)
-    glossary_min_chars_layout.setContentsMargins(20, 0, 0, 0)
-    glossary_min_chars_layout.setSpacing(8)
-    glossary_min_chars_layout.addWidget(QLabel("Minimum raw entry length:"))
     from PySide6.QtWidgets import QSlider
-    glossary_min_chars_slider = QSlider(Qt.Horizontal)
-    glossary_min_chars_slider.setRange(0, 10)
-    glossary_min_chars_slider.setSingleStep(1)
-    glossary_min_chars_slider.setPageStep(1)
-    glossary_min_chars_slider.setTickPosition(QSlider.TicksBelow)
-    glossary_min_chars_slider.setTickInterval(1)
-    glossary_min_chars_slider.setFixedWidth(180)
-    glossary_min_chars_slider.wheelEvent = lambda event: event.ignore()
     try:
         current_min_chars = max(0, min(10, int(getattr(self, 'emergency_glossary_compliance_min_chars_var', 3))))
     except (TypeError, ValueError):
         current_min_chars = 3
     self.emergency_glossary_compliance_min_chars_var = current_min_chars
-    glossary_min_chars_slider.setValue(current_min_chars)
-    glossary_min_chars_layout.addWidget(glossary_min_chars_slider)
-    glossary_min_chars_value = QLabel()
-    glossary_min_chars_value.setMinimumWidth(110)
-    glossary_min_chars_layout.addWidget(glossary_min_chars_value)
-    glossary_min_chars_layout.addStretch()
 
     def _on_glossary_min_chars_change(value):
         self.emergency_glossary_compliance_min_chars_var = value
-        glossary_min_chars_value.setText("0 (no minimum)" if value == 0 else f"{value} characters")
 
-    glossary_min_chars_slider.valueChanged.connect(_on_glossary_min_chars_change)
-    _on_glossary_min_chars_change(current_min_chars)
+    glossary_min_chars_row, glossary_min_chars_slider = glossary_min_chars_slider_row(
+        "Minimum raw entry length:", current_min_chars, 'emergency_glossary_compliance_min_chars',
+        _on_glossary_min_chars_change)
 
     glossary_min_chars_desc = QLabel("Skips shorter glossary keys during pre-editing; longer matches can still be ambiguous.")
     glossary_min_chars_desc.setStyleSheet("color: gray; font-size: 10pt;")

@@ -650,6 +650,8 @@ CHOICES_OVERRIDES = {
                                  ("ai-hunter", "AI Hunter - Multi-method semantic analysis"),
                                  ("cascading", "Cascading - Basic first, then AI Hunter")),
     "emergency_glossary_compliance_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
+    # the Interactive Images character list's entry types: the same Characters / All / Custom row
+    "interactive_images_reference_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
     "glossary_name_check_mode": (("auto", "Auto-fix"), ("review", "Review first")),  # name_check_mode_combo
     # GlossaryManager_GUI relations_history_mode_combo (_RELATIONS_HISTORY_MODES / _RELATIONS_HISTORY_LABELS)
     "glossary_relations_history_mode": (("previous", "Previous one only"), ("full", "Full history"),
@@ -712,6 +714,9 @@ CHOICES_OVERRIDES = {
     "interactive_images_resolution": ("1K", "2K", "4K"),
     "interactive_images_aspect_ratio": ("auto", "1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9"),
     "interactive_images_subjects": ("characters", "backgrounds", "both"),
+    # Parallel image requests (interactive_images_core.IMAGE_WORKERS_OPTIONS; pinned equal by a test): stored as
+    # text, 'auto' or 1..16
+    "interactive_images_image_workers": (("auto", "Auto"),) + tuple((str(n), str(n)) for n in range(1, 17)),
 }
 
 # U9: types the generator inferred from a text widget although the stored value is structured
@@ -998,6 +1003,11 @@ LABEL_OVERRIDES = {
     "interactive_css_enabled": "Interactive styles",
     "interactive_images_include_gender": "Include gender with character names",
     "interactive_images_aspect_choices": "Ratios Auto picks from",
+    "interactive_images_reference_auto": "Make missing profiles and pictures when a run starts",
+    "interactive_images_reference_mode": "Character entry types",
+    "interactive_images_reference_custom_types": "Custom character entry types",
+    "interactive_images_reference_min_chars": "Minimum letters in the name",
+    "interactive_images_skip_without_glossary": "Skip chapters with no glossary",
 }
 
 

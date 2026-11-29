@@ -243,6 +243,9 @@ class _Clients:
         self._made = {'text': 0, 'image': 0}
         self._lock = threading.Lock()
 
+    def model(self, kind):
+        return self._models.get(kind, '')
+
     def warm(self, kind):
         """Make the first client of a kind now, so a client that cannot be made fails the chapter before any request
         (as it always has), not one image at a time."""
@@ -266,32 +269,59 @@ class _Clients:
                 self._idle[kind].append(client)
 
 
+def split_batch(batch, image_workers=None):
+    """``(sequential-or-parallel batch, batch for the env and the pacing)`` of a run. The first is ``batch`` when
+    Batch Translation is on with a size above 1, else None (chapters and text requests one at a time). The second
+    is the same, or, when only the parallel image requests setting asks for overlap, a batch of that many workers
+    with the translation's delays: the env the clients read and the request spacing both need it."""
+    parallel = batch if batch is not None and batch.parallel else None
+    if image_workers and image_workers > 1:
+        base = parallel if parallel is not None else (batch if batch is not None else BatchSettings())
+        size = max(parallel.workers if parallel is not None else 1, image_workers)
+        return parallel, BatchSettings(True, size, base.send_interval, base.send_interval_max, base.thread_delay)
+    return parallel, parallel
+
+
 class _Dispatcher:
     """Bounds and paces the requests of a parallel run: at most ``workers`` in flight, request starts at least the
     threading delay apart (the next-slot reservation ``UnifiedClient._apply_thread_submission_delay`` uses, shared by
-    every client here). Sequential runs (``workers`` 1) pass straight through. Both waits end with ``_Stop``."""
+    every client here). Sequential runs (``workers`` 1) pass straight through. Both waits end with ``_Stop``.
 
-    def __init__(self, batch, stop_event):
+    ``image_workers`` (the Parallel image requests setting; None = Auto): image requests are bounded by that count on
+    their own, whatever the batch size is (so with Batch Translation off, N > 1 still draws N pictures at once), and
+    text requests (profile, planner, CSS) keep following ``batch``. Auto bounds image requests together with the
+    text ones by ``batch.workers``, as before. ``pacing`` = the batch whose delay spaces request starts (default
+    ``batch``)."""
+
+    def __init__(self, batch, stop_event, image_workers=None, pacing=None):
         self.stop_event = stop_event
         self.workers = batch.workers if batch is not None else 1
-        self.delay = batch.thread_delay_seconds() if batch is not None else 0.0
-        self._slots = threading.BoundedSemaphore(self.workers) if self.workers > 1 else None
+        self.image_workers = image_workers if image_workers and image_workers > 0 else None
+        #: the most image requests that can be in flight (what a pool of image requests needs to reach)
+        self.image_limit = self.image_workers or self.workers
+        pacing = pacing if pacing is not None else batch
+        self.delay = pacing.thread_delay_seconds() if pacing is not None else 0.0
+        limited = self.workers > 1 or self.image_limit > 1
+        self._slots = threading.BoundedSemaphore(self.workers) if limited else None
+        self._image_slots = (threading.BoundedSemaphore(self.image_workers)
+                             if limited and self.image_workers else None)
         self._lock = threading.Lock()
         self._next = 0.0
 
     @contextlib.contextmanager
-    def request(self):
-        if self._slots is None:
+    def request(self, kind='text'):
+        slots = self._image_slots if kind == 'image' and self._image_slots is not None else self._slots
+        if slots is None:
             yield
             return
-        while not self._slots.acquire(timeout=0.1):
+        while not slots.acquire(timeout=0.1):
             _check_stop(self.stop_event)
         try:
             _check_stop(self.stop_event)
             self._space_start()
             yield
         finally:
-            self._slots.release()
+            slots.release()
 
     def _space_start(self):
         if self.delay <= 0:
@@ -489,12 +519,16 @@ def _planner_budget(config, settings):
     return 0
 
 
-def build_planner_prompts(settings, blocks, title, names, css_classes, *, budget=0, count_tokens=None):
+def build_planner_prompts(settings, blocks, title, names, css_classes, *, budget=0, count_tokens=None,
+                          per_chapter=None):
     """``[(prompt, chunk_blocks, images_for_chunk)]``: the whole chapter when it fits ``budget`` tokens,
-    else block-aligned chunks (global paragraph numbers, each with its share of the images)."""
+    else block-aligned chunks (global paragraph numbers, each with its share of the images).
+    ``per_chapter``: this chapter's image count (Auto works it out per chapter); None = the setting."""
     count_tokens = count_tokens or (lambda text: max(1, len(text) // 4))
+    if per_chapter is None:
+        per_chapter = settings.per_chapter
     values = {
-        'images_per_chapter': settings.per_chapter,
+        'images_per_chapter': per_chapter,
         'character_names': '\n'.join(names),
         'image_subjects': core.subjects_text(settings),
         'css_classes': '\n'.join(css_classes),
@@ -505,8 +539,8 @@ def build_planner_prompts(settings, blocks, title, names, css_classes, *, budget
     chunks = core.chunk_blocks(blocks, budget, count_tokens, overhead)
     out = []
     for chunk in chunks:
-        share = settings.per_chapter if len(chunks) == 1 else core.chunk_image_share(
-            settings.per_chapter, len(chunk), len(blocks))
+        share = per_chapter if len(chunks) == 1 else core.chunk_image_share(
+            per_chapter, len(chunk), len(blocks))
         prompt = core.fill_placeholders(settings.planner_prompt, dict(
             values, images_per_chapter=share, paragraphs=core.format_paragraphs(chunk)), drop)
         out.append((prompt, chunk, share))
@@ -516,6 +550,274 @@ def build_planner_prompts(settings, blocks, title, names, css_classes, *, budget
 # ---------------------------------------------------------------------------------------------
 # The step
 # ---------------------------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------------------------
+# Characters: the profile and the reference art of each selected glossary character
+# ---------------------------------------------------------------------------------------------
+
+PROFILE_CONTEXT = 'interactive_images_profile'
+#: The reference sheet of a character is a portrait (an API parameter, not text).
+REFERENCE_ASPECT = '3:4'
+
+
+@dataclass
+class ReferenceBuildResult:
+    profiles: int = 0
+    images: int = 0
+    skipped: int = 0
+    failed: int = 0
+    stopped: bool = False
+    no_image_model: str = ''
+    errors: List[str] = field(default_factory=list)
+
+
+def _translated_chapter_texts(output_dir, rules):
+    """The translated chapters' HTML in book order (what the profile passages are read from)."""
+    model = ipc.open_progress(output_dir, rules)
+    for chapter in model.chapters:
+        if chapter.skip_reason or not ipc.translation_completed(chapter):
+            continue
+        try:
+            with open(chapter.path, 'r', encoding='utf-8', errors='replace') as handle:
+                yield handle.read()
+        except OSError:
+            continue
+
+
+def _profile_image_parts(output_dir, refs, name, settings, log):
+    """Image parts of the user's own pictures of ``name`` (up to the reference limit), in the form the chapter
+    image request uses; unreadable files are skipped."""
+    folder = core.interactive_dir(output_dir)
+    parts = []
+    for rel in core.character_images(refs, name)[0][:max(0, int(settings.max_references or 0))]:
+        full = os.path.join(folder, rel)
+        if not os.path.isfile(full):
+            continue
+        try:
+            parts.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
+        except Exception as exc:
+            log(f"⚠️ Interactive Images: could not read {rel}: {exc}")
+    return parts
+
+
+def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
+                      probe, stop_event, log, on_progress, result, batch, skip_rules, text_model):
+    """The character step on shared clients (used by :func:`build_character_references` and by the run).
+
+    For each name (None = the glossary characters the settings select): the profile when it has none (or
+    ``regenerate``), then the reference image when it has no image at all (or ``regenerate``, which replaces only
+    the pictures Glossarion drew). An edited profile and a character with images of its own are kept unless
+    ``regenerate``. A failure is that character's: logged, counted, the next character goes on. ``_Stop`` ends the
+    whole step."""
+    refs = core.load_references(output_dir)
+    if names is None:
+        names = core.selected_reference_characters(entries, settings, refs)   # glossary ones, then hand-added
+    else:
+        names = [name for name in dict.fromkeys(core._norm_space(n) for n in names) if name]
+    genders = core.character_genders(entries, tracker) if settings.include_gender else {}
+
+    plan = []
+    for name in names:
+        user_images, drawn = core.character_images(refs, name)
+        need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
+        need_art = 'art' in steps and (regenerate or not (user_images or drawn))
+        if need_profile or need_art:
+            plan.append((name, need_profile, need_art))
+        else:
+            result.skipped += 1
+            _notify(on_progress, name, 'skip', None)
+    if not plan:
+        return result
+    log(f"👤 Interactive Images: {len(plan)} character(s) to do "
+        f"({sum(1 for p in plan if p[1])} profile(s), {sum(1 for p in plan if p[2])} reference image(s))")
+
+    passages = {}
+    if any(need_profile for _n, need_profile, _a in plan):
+        spellings = {name: core.character_spellings(entries, name) for name, need_profile, _a in plan if need_profile}
+        rules = skip_rules if skip_rules is not None else ipc.glossary_skip_rules(config)
+        budget = _planner_budget(config, settings)
+        passages = core.find_passages(_translated_chapter_texts(output_dir, rules), spellings,
+                                      settings.profile_max_passages, count_tokens=_token_counter(text_model),
+                                      budget=budget // 2 if budget else 0)
+
+    lock = threading.Lock()
+
+    def save():
+        core.save_references(output_dir, refs)
+
+    def do(item):
+        name, need_profile, need_art = item
+        _check_stop(stop_event)
+        _notify(on_progress, name, 'start', None)
+        entry_text = core.character_entry_text(entries, name, settings)
+        done = False
+        if need_profile:
+            try:
+                prompt = core.profile_request_text(settings, name, entry_text,
+                                                   core.gender_line_text(genders.get(name), settings),
+                                                   passages.get(name, []))
+                # the user's own pictures of the character go with the same prompt (no added words); a model that
+                # takes no images rejects the request and the profile is asked for again without them
+                parts = _profile_image_parts(output_dir, refs, name, settings, log)
+
+                def ask(content):
+                    with dispatcher.request(), clients.checkout('text') as text_client:
+                        return _send(text_client, _messages('', content), config, PROFILE_CONTEXT,
+                                     stop_event=stop_event)
+
+                if parts:
+                    try:
+                        reply = ask([{'type': 'text', 'text': prompt}] + parts)
+                    except _Stop:
+                        raise
+                    except Exception as exc:
+                        _check_stop(stop_event)
+                        log(f"⚠️ Interactive Images: the text model did not take the pictures of {name} ({exc}); "
+                            f"asking for the profile without them")
+                        reply = ask(prompt)
+                else:
+                    reply = ask(prompt)
+                text = str(reply or '').strip()
+                if not text:
+                    raise RuntimeError("the text model returned no profile")
+                with lock:
+                    core.set_profile(refs, core.lookup_name(refs.get('profiles', {}), name) or name, text, 'auto')
+                    save()
+                    result.profiles += 1
+                log(f"👤 Interactive Images: profile of {name} written ({len(passages.get(name, []))} passage(s))")
+                done = True
+            except _Stop:
+                raise
+            except Exception as exc:
+                with lock:
+                    result.failed += 1
+                    result.errors.append(f"{name}: profile: {exc}")
+                log(f"⚠️ Interactive Images: profile of {name} failed: {exc}")
+                _notify(on_progress, name, 'failed', None)
+        if need_art:
+            _check_stop(stop_event)
+            try:
+                # the user's own art goes with it, listed by {reference_list}: the book's art-style images, then the
+                # other characters' images (never the pictures Glossarion drew), up to the image model's limit
+                with lock:
+                    picked = core.own_art_references(
+                        refs, name, core.effective_reference_count(clients.model('image'), settings.max_references))
+                prompt = core.reference_request_text(settings, name, entry_text, core.profile_text(refs, name), picked)
+                content = [{'type': 'text', 'text': prompt}]
+                folder = core.interactive_dir(output_dir)
+                for _other, rel in picked:
+                    full = os.path.join(folder, rel)
+                    if os.path.isfile(full):
+                        content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
+
+                def request():
+                    with dispatcher.request('image'), clients.checkout('image') as image_client:
+                        _set_image_aspect(image_client, REFERENCE_ASPECT)
+                        reply = _send(image_client, _messages(settings.image_system_prompt, content), config,
+                                      IMAGE_CONTEXT, stop_event=stop_event)
+                        return _image_bytes_from_response(image_client, reply)
+
+                data, ext = probe.run(request) if probe is not None else request()
+                with lock:
+                    if regenerate:
+                        core.remove_generated_images(output_dir, refs, name)
+                    key = core.lookup_name(refs.setdefault('characters', {}), name) or name
+                    rel = core.add_generated_image(output_dir, refs, key, data, ext)
+                    save()
+                    result.images += 1
+                log(f"🎨 Interactive Images: reference image of {name} saved as {rel}")
+                done = True
+            except _Stop:
+                raise
+            except Exception as exc:
+                with lock:
+                    result.failed += 1
+                    result.errors.append(f"{name}: image: {exc}")
+                log(f"⚠️ Interactive Images: reference image of {name} failed: {exc}")
+                _notify(on_progress, name, 'failed', None)
+        if done:
+            _notify(on_progress, name, 'done', None)
+
+    try:
+        # a character does a text request then an image request: the pool must reach whichever cap is larger
+        pool_size = min(len(plan), max(dispatcher.workers, dispatcher.image_limit))
+        if pool_size > 1:
+            with ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix='ii-char') as pool:
+                for future in [pool.submit(do, item) for item in plan]:
+                    future.result()
+        else:
+            for item in plan:
+                do(item)
+    except _Stop:
+        result.stopped = True
+        log("⏹ Interactive Images: the character step was stopped")
+    return result
+
+
+def build_character_references(config, output_dir, names=None, *, regenerate=False, steps=('profile', 'art'),
+                               stop_event=None, log=None, on_progress: Optional[Callable] = None,
+                               client_factory=None, glossary_path: Optional[str] = None,
+                               batch: Optional[BatchSettings] = None, skip_rules: Optional[dict] = None):
+    """Write the profiles and draw the reference images of a book's characters (the Characters menu's buttons;
+    a run does the same for the characters it is missing when ``interactive_images_reference_auto`` is on).
+
+    ``names``: display names to do (None = the glossary characters the settings select: entry types, minimum
+    letters, cap). ``steps``: ``'profile'`` (the text model writes the profile from the translated chapters'
+    paragraphs that mention the character and its glossary entry) and / or ``'art'`` (the image model draws the
+    reference image from the reference prompt). Without ``regenerate`` only what is missing is made: a character
+    with a profile (edited or not) keeps it, a character with any reference image gets no new one.
+    ``regenerate`` rewrites the profile (an edited one too: you asked) and replaces the pictures Glossarion
+    drew; your own images stay.
+
+    ``glossary_path``: the glossary translation uses ('' = none; None = the plain lookup, see
+    :func:`run_interactive_images`). ``on_progress(name, status)``: ``start`` / ``done`` / ``failed`` / ``skip``.
+    Returns a :class:`ReferenceBuildResult`; never raises for a character's failure."""
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    result = ReferenceBuildResult()
+    settings = core.settings_from_config(config)
+    steps = tuple(steps)
+    text_model = settings.text_model or str(config.get('model') or '')
+    if not text_model:
+        log("❌ Interactive Images: no text model (set one, or the main translation model)")
+        result.errors.append('no text model')
+        return result
+    image_model, probe = '', None
+    if 'art' in steps:
+        choice = resolve_image_model(config, settings, text_model)
+        image_model = choice.model
+        if not image_model:
+            result.no_image_model = (f"no image-capable model found: no Interactive Images image model, no Image Gen / "
+                                     f"Edit pool model, and the text model {text_model} is text-only")
+            log(f"❌ Interactive Images: {result.no_image_model}")
+            result.errors.append('no image model')
+            steps = tuple(step for step in steps if step != 'art')
+        else:
+            configure_image_key_pool(config, log)
+            if choice.probe:
+                probe_result = RunResult()
+                probe = _ImageProbe(image_model, stop_event, probe_result, log)
+    if not steps:
+        return result
+    glossary = core.find_book_glossary(output_dir) if glossary_path is None else (glossary_path or None)
+    entries = core.load_glossary_entries(output_dir, glossary) if glossary else []
+    tracker = core.load_gender_tracker(output_dir, glossary) if settings.include_gender and glossary else {}
+    batch, env_batch = split_batch(batch, settings.image_workers)
+    clients = _Clients(client_factory, {'text': text_model, 'image': image_model}, config, output_dir)
+    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
+    try:
+        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+            _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients,
+                              dispatcher, probe, stop_event, log, on_progress, result, batch, skip_rules, text_model)
+    except _Stop:
+        result.stopped = True
+    if probe is not None and probe_result.no_image_model:
+        result.no_image_model = probe_result.no_image_model
+    log(f"👤 Interactive Images characters done: {result.profiles} profile(s), {result.images} image(s), "
+        f"{result.skipped} skipped, {result.failed} failed" + (" (stopped)" if result.stopped else ''))
+    return result
+
 
 def _book_compiled(output_dir):
     try:
@@ -568,7 +870,7 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     text_model = settings.text_model or str(config.get('model') or '')
     choice = resolve_image_model(config, settings, text_model) if text_model else ImageModelChoice()
     image_model = choice.model
-    wants_images = settings.per_chapter > 0
+    wants_images = settings.per_chapter > 0 or settings.per_chapter_auto   # Auto may give a chapter images
     if not text_model:
         log("❌ Interactive Images: no text model (set one, or the main translation model)")
         result.errors.append('no text model')
@@ -592,10 +894,18 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     ipc.set_book_info(path, str(config.get('active_interactive_images_prompt_profile') or 'Default'), stylesheet)
     glossary = core.find_book_glossary(output_dir) if glossary_path is None else (glossary_path or None)
     entries = core.load_glossary_entries(output_dir, glossary) if glossary else []
-    name_map = core.glossary_name_map(entries)
-    names = core.character_names(entries)
-    tracker = core.load_gender_tracker(output_dir, glossary) if settings.include_gender and glossary else {}
     refs = core.load_references(output_dir)
+    # the characters added by hand count like glossary characters: the planner may name them (and send their
+    # references), a run makes their profile and art, and a chapter that mentions one is not skipped
+    name_map = core.glossary_name_map(entries, refs)
+    names = core.character_names(entries, refs)
+    tracker = core.load_gender_tracker(output_dir, glossary) if settings.include_gender and glossary else {}
+    mention_names = core.selected_characters(entries, settings, refs)
+    mentions = core.MentionMatcher(entries, mention_names)
+    skip_unmentioned = settings.skip_without_glossary
+    if skip_unmentioned and not mention_names:
+        log("ℹ️ Skip chapters with no glossary: no characters to match, so no chapter is skipped")
+        skip_unmentioned = False
     max_refs = core.effective_reference_count(image_model, settings.max_references)
     if wants_images and core.reference_limit(image_model) == 0:
         log(f"ℹ️ Interactive Images: {core.NO_REFERENCE_WARNING}")
@@ -617,20 +927,36 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     if keys is None:
         for chapter in skipped_here:
             log(f"⏭️ Interactive Images {chapter.key} skipped: {chapter.skip_reason}")
-    log(f"🖼 Interactive Images: {len(work)} chapter(s), {settings.per_chapter} image(s) per chapter, "
+    per_chapter_text = (f"Auto (one per character mentioned, up to {settings.auto_limit})"
+                        if settings.per_chapter_auto else str(settings.per_chapter))
+    log(f"🖼 Interactive Images: {len(work)} chapter(s), {per_chapter_text} image(s) per chapter, "
         f"text model {text_model}" + (f", image model {image_model} ({choice.source})" if wants_images else ''))
 
     # batch mode (the translation's settings): chapters and a chapter's image requests overlap; off = one at a time
-    if batch is not None and not batch.parallel:
-        batch = None
+    batch, env_batch = split_batch(batch, settings.image_workers)
     probe = _ImageProbe(image_model, stop_event, result, log) if wants_images and choice.probe else None
     if probe is not None:
         log(f"\u2139\ufe0f Interactive Images: the text model {image_model} draws the pictures; it is not known "
             f"whether it can, so its first image request is the test")
     clients = _Clients(client_factory, {'text': text_model, 'image': image_model}, config, output_dir)
-    dispatcher = _Dispatcher(batch, stop_event)
+    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
     result_lock = threading.Lock()
     notify_lock = threading.Lock()
+
+    # the characters first: a selected character without a profile / reference image gets them now, so this
+    # run's pictures already use them (a failure here is logged per character and never stops the chapters)
+    # (without a glossary the characters added by hand still get theirs)
+    if wants_images and settings.reference_auto and (entries or mention_names) and not stop_event.is_set():
+        try:
+            with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+                _build_references(config, settings, output_dir, None, False, ('profile', 'art'), entries, tracker,
+                                  clients, dispatcher, probe, stop_event, log, None, ReferenceBuildResult(),
+                                  batch, skip_rules, text_model)
+            refs = core.load_references(output_dir)
+        except _Stop:
+            result.stopped = True
+        except Exception as exc:
+            log(f"⚠️ Interactive Images: the character step failed: {exc}")
 
     def handle(chapter, chapter_log):
         """One chapter, start to finish; a failure stays this chapter's. True when the run was stopped."""
@@ -656,7 +982,7 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
             status = _run_chapter(config, settings, output_dir, path, chapter, clients, dispatcher,
                                   text_model, image_model, css_classes, (names, entries, tracker), name_map, refs,
                                   max_refs, count_tokens, budget, stop_event, chapter_log, on_progress, notify_lock,
-                                  batch, probe)
+                                  batch, probe, mentions=(mentions, skip_unmentioned))
         except _Stop:
             ipc.set_status(path, chapter.key, 'pending', 'stopped')
             with result_lock:
@@ -686,13 +1012,16 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
         _notify(on_progress, chapter.key, status, notify_lock)
         return False
 
+    if settings.image_workers and wants_images:
+        log(f"⚡ Interactive Images: up to {settings.image_workers} image request(s) in parallel")
     if batch is None:
-        for chapter in work:
-            if stop_event.is_set():
-                result.stopped = True
-                break
-            if handle(chapter, log):
-                break
+        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+            for chapter in work:
+                if stop_event.is_set():
+                    result.stopped = True
+                    break
+                if handle(chapter, log):
+                    break
     else:
         log(f"⚡ Interactive Images batch mode: up to {batch.workers} requests in parallel")
 
@@ -704,7 +1033,7 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
             tag = threading.current_thread().name   # every line of this chapter carries its worker's tag
             handle(chapter, lambda message: log(f"[{tag}] {message}"))
 
-        with _batch_environment(batch), ThreadPoolExecutor(
+        with _batch_environment(env_batch), ThreadPoolExecutor(
                 max_workers=batch.workers, thread_name_prefix='ii-worker') as pool:
             for future in [pool.submit(worker, chapter) for chapter in work]:
                 future.result()
@@ -746,7 +1075,9 @@ def _check_stop(stop_event):
 
 def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatcher, text_model, image_model,
                  css_classes, characters, name_map, refs, max_refs, count_tokens, budget, stop_event, log,
-                 on_progress, notify_lock=None, batch=None, probe=None):
+                 on_progress, notify_lock=None, batch=None, probe=None, mentions=None):
+    """``mentions``: ``(MentionMatcher, skip_unmentioned)`` -- who the chapter text mentions, for Auto and for
+    Skip chapters with no glossary; None = neither applies (``settings.per_chapter`` images, no skip)."""
     names, entries, tracker = characters
     # confident genders at this chapter (glossary + gender tracker), written through the editable placeholder text
     genders = core.character_genders(entries, tracker, chapter.number) if settings.include_gender else {}
@@ -761,6 +1092,22 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
     if not blocks:
         ipc.set_status(path, chapter.key, 'skipped', 'no text paragraphs')
         return 'skipped'
+    matcher, skip_unmentioned = mentions if mentions is not None else (None, False)
+    mentioned = matcher.mentioned('\n'.join(block.text for block in blocks)) if matcher is not None else []
+    if skip_unmentioned and not mentioned:
+        ipc.set_status(path, chapter.key, 'skipped', core.NO_GLOSSARY_SKIP_REASON)
+        log(f"⏭️ Interactive Images {chapter.key} skipped: {core.NO_GLOSSARY_SKIP_REASON}")
+        return 'skipped'
+    per_chapter = settings.per_chapter
+    if settings.per_chapter_auto:
+        per_chapter = core.auto_image_count(mentioned, settings.auto_limit)
+        shown = ', '.join(mentioned[:settings.auto_limit]) if mentioned else 'no character mentioned'
+        log(f"🖼 {chapter.key}: auto: {per_chapter} image(s) ({shown})")
+        if per_chapter == 0 and not settings.css_enabled:
+            # nothing to draw and no styles to add: no request (a later run asks again)
+            ipc.set_status(path, chapter.key, 'skipped', core.NO_AUTO_IMAGE_SKIP_REASON)
+            log(f"⏭️ Interactive Images {chapter.key} skipped: {core.NO_AUTO_IMAGE_SKIP_REASON}")
+            return 'skipped'
     ipc.set_status(path, chapter.key, 'in_progress')
     _notify(on_progress, chapter.key, 'in_progress', notify_lock)
 
@@ -768,7 +1115,8 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
     title = core.chapter_title(base, chapter.title or chapter.key)
     plans = []
     for prompt, chunk, share in build_planner_prompts(settings, blocks, title, planner_names, css_classes,
-                                                      budget=budget, count_tokens=count_tokens):
+                                                      budget=budget, count_tokens=count_tokens,
+                                                      per_chapter=per_chapter):
         _check_stop(stop_event)
         with dispatcher.request(), clients.checkout('text') as text_client:
             reply = _send(text_client, _messages('', prompt), config, PLAN_CONTEXT, stop_event=stop_event)
@@ -777,7 +1125,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         for plan in plans:   # Backgrounds only: a scene has no characters, whatever the model listed
             for item in plan.images:
                 item.characters, item.matched = [], {}
-    plan = core.merge_plans(plans, settings.per_chapter)
+    plan = core.merge_plans(plans, per_chapter)
     for warning in plan.warnings:
         log(f"ℹ️ {chapter.key}: {warning}")
 
@@ -831,6 +1179,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
                 'characters': ', '.join(core.format_character(name, genders.get(name), settings) for name in scene),
                 'art_style': settings.art_style,
                 'glossary_entries': core.relevant_glossary_entries_text(entries, scene, item.prompt, settings),
+                'character_profiles': core.character_profiles_text(refs, scene, settings),
                 'reference_list': core.reference_list_text(picked, settings.reference_line,
                                                            core.placeholder_text(settings, 'style_reference')),
             }, core.LINE_DROP_PLACEHOLDERS)
@@ -840,7 +1189,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
                 if os.path.isfile(full):
                     content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
             def request():
-                with dispatcher.request(), clients.checkout('image') as image_client:
+                with dispatcher.request('image'), clients.checkout('image') as image_client:
                     # a client serves one request at a time: its aspect ratio and the reply bytes are its own
                     _set_image_aspect(image_client, ratio)
                     reply = _send(image_client, _messages(settings.image_system_prompt, content), config,
@@ -867,10 +1216,12 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         return record
 
     jobs = [(k, block, item) for k, (block, item) in enumerate(placed_images, 1)]
-    if batch is not None and len(jobs) > 1:
-        # the chapter's images overlap; the dispatcher keeps the requests of the whole run within the batch size
+    if dispatcher.image_limit > 1 and len(jobs) > 1:
+        # the chapter's images overlap; the dispatcher keeps the image requests of the whole run within the batch
+        # size (Auto) or the Parallel image requests count
         outcomes = []
-        with ThreadPoolExecutor(max_workers=min(len(jobs), batch.workers), thread_name_prefix='ii-image') as pool:
+        with ThreadPoolExecutor(max_workers=min(len(jobs), dispatcher.image_limit),
+                                thread_name_prefix='ii-image') as pool:
             futures = [pool.submit(make_image, *job) for job in jobs]
             for future in futures:
                 try:
@@ -1063,6 +1414,7 @@ def generate_stylesheet(config, user_request, *, client_factory=None, output_dir
     return presets.scope_css(presets.extract_css_block(reply))
 
 
-__all__ = ['BatchSettings', 'RunResult', 'batch_settings_from_owner', 'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
+__all__ = ['BatchSettings', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner', 'build_character_references',
+           'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
            'image_pool_model', 'owner_recompiler', 'prepare_stylesheet', 'run_after_translation',
            'run_interactive_images']
