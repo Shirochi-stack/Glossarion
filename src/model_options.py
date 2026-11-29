@@ -2163,6 +2163,35 @@ def refresh_provider_model_catalogs(
         # catalog that was fetched successfully for the current session.
         statuses["cache"] = f"memory only ({type(error).__name__})"
 
+    # Keep gemini_thinking_levels_cache.json synced with model_catalog_cache.json
+    # (forced on full/Gemini polls; 24-hour TTL on other Gemini-capable provider polls).
+    _thinking_poll_providers = {
+        "gemini", "authgem", "authgem-vertex", "search-gemini", "openrouter",
+        "literouter", "opencode", "opencode-zen", "electronhub", "nanogpt",
+        "antigravity", "ocagy", "autharena",
+    }
+    try:
+        from gemini_policy import refresh_gemini_thinking_levels, uses_gemini_thinking_level
+    except ImportError:
+        try:
+            from .gemini_policy import refresh_gemini_thinking_levels, uses_gemini_thinking_level
+        except Exception:
+            refresh_gemini_thinking_levels = None
+            uses_gemini_thinking_level = None
+    if refresh_gemini_thinking_levels is not None and (
+        only_provider is None
+        or only_provider in _thinking_poll_providers
+        or (uses_gemini_thinking_level and uses_gemini_thinking_level(active_model))
+    ):
+        _force_thinking_poll = (
+            only_provider is None
+            or only_provider in {"gemini", "authgem", "authgem-vertex", "search-gemini"}
+        )
+        try:
+            refresh_gemini_thinking_levels(force=_force_thinking_poll)
+        except Exception:
+            pass
+
     # A full refresh uses only catalogs fetched successfully in this run. A
     # provider-scoped automatic refresh preserves other still-fresh cached
     # catalogs while replacing (or clearing) the selected provider.
