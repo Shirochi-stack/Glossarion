@@ -1160,6 +1160,14 @@ class WelcomeScreen(Screen):
         self.flow.back()
         self.render()
 
+    def handle_back(self) -> bool:
+        """The app bar's arrow and Android back go to the previous Welcome page like the Back button; only on the
+        first page do they leave Welcome."""
+        if self.flow.step > 0:
+            self.back()
+            return True
+        return False
+
     def select_mode(self, mode: str) -> None:
         """Highlight the chosen card in place: rebuilding the page (``render``) scrolled it back to the top
         on every tap (owner 2026-10-18)."""
