@@ -8,14 +8,18 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
   Book page), ▶ Build pending (an ``interactive_images`` job) and the book's Images tab.
 * **Profile**: the profile row (the Glossary settings' ``ProfileBar`` over
   ``InteractiveImagesProfiles``: ＋ New · 💾 Save · 🗑 Delete / ↺ Reset for Default, Illustrated and
-  Styles only), images per chapter 0..10 (default 1; 0 = styles only) and the profile's four prompts as
-  prompt cards (planner, image, image system, CSS) with their placeholders.
+  Styles only), images per chapter 0..10 (default 1; 0 = styles only) and the profile's six prompts as
+  prompt cards (planner, image, image system, CSS, character profile, character art) with their placeholders.
 * **Models**: the text model (empty = the main model) and the image model (``ModelPicker``), the
   reference-image note of the image model (``reference_note``: a warning when it takes none), the
   Image Gen / Edit key pool (its switch and the pool tile that opens Keys › pool, the desktop
   "🔑 Image Keys" preview), max reference images (default 5), resolution, aspect ratio, run options.
-* **References**: the book's ``Interactive_Images/references.json``: characters (typed or from the
-  glossary) with their images, and art-style images; picked images are copied into
+* **Characters** (was References): the book's ``Interactive_Images/references.json``. The filter (entry types,
+  minimum letters, cap, profile passages, auto switch: the Settings tiles), ✨ Generate references… (Profiles
+  only / Art from profiles / Profiles + art; an ``interactive_images`` job with ``params["references"]``, no
+  translation needed) and Stop, then a card per character: reference art (tap = full size, hold = remove), the
+  glossary line, the editable profile (💾 Save keeps it as yours) and Generate / Regenerate profile, Generate /
+  Regenerate art, Add own image, Remove; below, the art-style images. Picked images are copied into
   ``Interactive_Images/references/``.
 * **Styles**: the 23 built-in CSS presets and the user's own: Duplicate · ✨ New from prompt (an
   ``interactive_images`` job with ``css_request``) · ✏ Edit CSS · 💾 Save · 🗑 Delete · 📌 Apply to book,
@@ -40,25 +44,38 @@ from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET, toggle
 from glossarion_mobile.ui.tools import targets as tg
-from glossarion_mobile.ui.tools.common import JobWatch, card, hint_text, schema_tiles
+from glossarion_mobile.ui.tools.common import JobWatch, ask, card, hint_text, schema_tiles
 from glossarion_mobile.ui.tools.review import ReviewProfileSource
 
-__all__ = ["InteractiveImagesProfileSource", "InteractiveImagesScreen", "PROMPT_FIELDS", "STYLE_PREVIEW_GRACE",
-           "StylePreview", "TABS", "generated_style_name", "interactive_styles_controls", "request_css_job",
-           "save_css_preset"]
+__all__ = ["FILTER_KEYS", "GENERATE_CHOICES", "InteractiveImagesProfileSource", "InteractiveImagesScreen",
+           "PROMPT_FIELDS", "STYLE_PREVIEW_GRACE", "StylePreview", "TABS", "TAB_ALIASES", "generated_style_name",
+           "interactive_styles_controls", "request_css_job", "save_css_preset"]
 
 log = logging.getLogger("glossarion.tools.interactive_images")
 
 KIND = "interactive_images"
-TABS = ("profile", "models", "references", "styles")
-_TAB_LABELS = {"profile": "Profile", "models": "Models", "references": "References", "styles": "Styles"}
+TABS = ("profile", "models", "characters", "styles")
+_TAB_LABELS = {"profile": "Profile", "models": "Models", "characters": "Characters", "styles": "Styles"}
+#: the References tab became Characters: links and ``?tab=references`` still open it
+TAB_ALIASES = {"references": "characters"}
 #: (profile field, heading, placeholder names attribute of interactive_images_core, key)
 PROMPT_FIELDS = (
     ("planner", "Planner prompt", "PLANNER_PLACEHOLDERS", "ix-planner-card"),
     ("image", "Image prompt", "IMAGE_PLACEHOLDERS", "ix-image-card"),
     ("image_system", "Image system prompt (optional)", None, "ix-image-system-card"),
     ("css", "CSS prompt (New from prompt)", "CSS_PLACEHOLDERS", "ix-css-card"),
+    ("profile", "Character profile prompt", "PROFILE_PLACEHOLDERS", "ix-char-profile-card"),
+    ("reference", "Character art prompt", "REFERENCE_PLACEHOLDERS", "ix-char-art-card"),
 )
+#: the Characters tab's filter: the Settings pages' tiles of these schema keys (entry types, custom types, minimum
+#: letters, cap, profile passages, the "make missing ones when a run starts" switch)
+FILTER_KEYS = ("interactive_images_reference_mode", "interactive_images_reference_custom_types",
+               "interactive_images_reference_min_chars", "interactive_images_reference_max_characters",
+               "interactive_images_profile_max_passages", "interactive_images_reference_auto")
+#: Generate references…: the choice -> the runner's steps
+GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile", "art")}
+CHARACTER_THUMB = 192
+THUMB_PX = 72
 #: seconds the preview WebView has to report a loaded page before the native view replaces it
 STYLE_PREVIEW_GRACE = 8.0
 PREVIEW_DEBOUNCE = 0.3
@@ -82,6 +99,13 @@ def _presets() -> Any:
     import interactive_css_presets
 
     return interactive_css_presets
+
+
+class _Rows:
+    """The character cards (``controls``) kept apart from the page's fixed cards; the page is one lazy ListView."""
+
+    def __init__(self) -> None:
+        self.controls: list = []
 
 
 class InteractiveImagesProfileSource(ReviewProfileSource):
@@ -356,9 +380,10 @@ class InteractiveImagesScreen(Screen):
         self.state = ctx.tool_state.setdefault("interactive_images", {})
         self.target: Optional[tg.ToolTarget] = self.state.get("target")
         tab = match.get("tab") if match is not None else None
+        tab = TAB_ALIASES.get(tab, tab)
         self.initial_tab = tab if tab in TABS else "profile"
         self.refs: dict = _core().empty_references()
-        self.watch = JobWatch(ctx, self._on_job_end, None)
+        self.watch = JobWatch(ctx, self._on_job_end, self._on_job_change)
         self.picker: Any = None
         self.editor: Any = None
         self.bar: Any = None
@@ -385,7 +410,7 @@ class InteractiveImagesScreen(Screen):
         ], spacing=4, tight=True), padding=ft.Padding.symmetric(horizontal=12, vertical=6),
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW, key="ix-book-strip")
         bodies = {"profile": self._profile_tab(), "models": self._models_tab(),
-                  "references": self._references_tab(), "styles": self._styles_tab()}
+                  "characters": self._characters_tab(), "styles": self._styles_tab()}
         self.tabs = ft.Tabs(
             length=len(TABS), selected_index=TABS.index(self.initial_tab), expand=True, on_change=self._on_tab,
             content=ft.Column([
@@ -435,6 +460,8 @@ class InteractiveImagesScreen(Screen):
         self.progress_button.disabled = not (target is not None and target.bid)
         self.gallery_button.disabled = not self.folder
         self.ctx.push(self.book_text, self.build_button, self.progress_button, self.gallery_button)
+        if getattr(self, "characters_page", None) is not None:
+            self._render_refs()   # the card buttons follow the running job and the chosen book
 
     def build_reason(self) -> Optional[str]:
         if not self.folder:
@@ -447,7 +474,10 @@ class InteractiveImagesScreen(Screen):
 
     def did_show(self) -> None:
         for snap in self.watch.adopt((KIND,)):
-            pass
+            params = getattr(getattr(snap, "spec", None), "params", None) or {}
+            if isinstance(params.get("references"), dict):
+                self.refs_job = snap.id
+                self.working = set(params["references"].get("names") or ())
         out = self.match.get("out") if self.match is not None else None
         if out:
             self.ctx.spawn(self.preselect_book(out))
@@ -553,6 +583,10 @@ class InteractiveImagesScreen(Screen):
         return job_id
 
     def _on_job_end(self, snap: Any) -> None:
+        if getattr(snap, "id", None) == self.refs_job:
+            self._references_done(snap)
+            self._render_book()
+            return
         result = dict(getattr(snap, "result", None) or {})
         css = result.get("interactive_css")
         if isinstance(css, dict) and getattr(snap, "id", None) == self.last_css_job:
@@ -874,28 +908,58 @@ class InteractiveImagesScreen(Screen):
                                 + (f" · first model: {pool_model}" if pool_model else ""))
         self.ctx.push(self.ref_note, self.pool_note)
 
-    # ---- References ---------------------------------------------------------------------------------
+    # ---- Characters ---------------------------------------------------------------------------------
 
-    def _references_tab(self) -> ft.Control:
-        self.refs_list = ft.Column(spacing=6, tight=True, key="ix-refs")
+    def _characters_tab(self) -> ft.Control:
+        """The book's characters (desktop ``ReferencesEditor``): the filter (the schema tiles of the six
+        ``interactive_images_reference_*`` / ``profile_max_passages`` keys: the Settings pages' own entry-type
+        picker, number and switch tiles), Generate references / Stop, one card per selected character (art,
+        glossary line, editable profile, Generate / Regenerate, Add image, Remove) and the art-style images.
+        The page is one lazy ListView: the cards are its direct children."""
+        self.refs_list = _Rows()
         self.style_list = ft.Column(spacing=4, tight=True, key="ix-style-refs")
         self.name_field = ft.TextField(label="Character name", dense=True, expand=True, key="ix-ref-name")
         self.refs_note = hint_text("", key="ix-refs-note")
         self.glossary_note = hint_text("", key="ix-refs-glossary")
+        self.refs_status = hint_text("", key="ix-refs-status")
         self.glossary_names: tuple = ()
+        self.glossary_entries: list = []
         self.glossary_file: Optional[str] = None
-        controls = [
+        self.drafts: dict = {}
+        self.thumbs: dict = {}
+        self.working = set()
+        self.card_states: dict = {}
+        self.refs_job: Optional[str] = None
+        self.refs_loading = False
+        self.generate_button = ft.FilledButton(content="✨ Generate references…", key="ix-refs-generate",
+                                               on_click=lambda e: self.ctx.spawn(self.choose_generate()))
+        self.stop_button = ft.OutlinedButton(content="⏹ Stop", icon=ft.Icons.STOP, key="ix-refs-stop", disabled=True,
+                                             on_click=lambda e: self.stop_references())
+        filter_tiles, self.filter_tiles = schema_tiles(self.ctx, FILTER_KEYS)
+        for tile in self.filter_tiles.values():
+            self._follow_tile(tile)
+        self.characters_top = [
+            card("Which characters", [
+                hint_text("Characters come from the glossary translation uses. Entry types, the minimum letters in "
+                          "the name and the cap pick the ones that get a profile and reference art; a run makes "
+                          "the missing ones first when the last switch is on."),
+                *filter_tiles,
+            ], icon="FILTER_LIST", key="ix-filter-card"),
             card("Characters", [
-                hint_text("Images are copied into Interactive_Images/references/ of the book. The scene's characters "
-                          "fill the reference slots first, then the art-style images."),
+                hint_text("Each character gets a profile (an appearance paragraph the text model writes from the "
+                          "translated chapters) and a reference picture the image model draws from it. Pictures "
+                          "are kept in Interactive_Images/references/ of the book."),
                 self.glossary_note,
                 self.refs_note,
+                ft.Row([self.generate_button, self.stop_button], wrap=True, spacing=8),
+                self.refs_status,
                 ft.Row([self.name_field,
                         ft.IconButton(icon=ft.Icons.ADD, tooltip="+ Character", size_constraints=HIT_TARGET,
                                       on_click=lambda e: self.ctx.spawn(self.add_character()), key="ix-ref-add")],
                        vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                self.refs_list,
             ], icon="FACE", key="ix-refs-card"),
+        ]
+        self.characters_bottom = [
             card("Art style", [
                 self.style_list,
                 ft.Row([ft.FilledTonalButton(content="Add art-style image…", icon=ft.Icons.ADD_PHOTO_ALTERNATE,
@@ -903,57 +967,341 @@ class InteractiveImagesScreen(Screen):
                                              key="ix-style-add")], wrap=True),
             ], icon="PALETTE", key="ix-style-card"),
         ]
+        self.characters_page = self._page([], "ix-references")
         self._render_refs()
-        return self._page(controls, "ix-references")
+        return self.characters_page
+
+    def _follow_tile(self, tile: Any) -> None:
+        """A filter tile that stored a value redraws the cards (the filter changed)."""
+        apply = tile.apply
+
+        def apply_and_render(raw: Any) -> bool:
+            stored = apply(raw)
+            if stored:
+                self._render_refs()
+            return stored
+
+        tile.apply = apply_and_render
+
+    def character_settings(self) -> Any:
+        return _core().settings_from_config(self.ctx.config_snapshot())
+
+    def _read_characters(self, folder: str) -> tuple:
+        """Blocking: references.json, the glossary translation uses with its entries, and the thumbnails of the
+        reference images."""
+        import interactive_images_progress_core as ipc
+
+        core = _core()
+        refs = core.load_references(folder)
+        path = self.glossary_in_use()
+        entries = core.load_glossary_entries(folder, path) if path else []
+        thumbs = dict(self.thumbs)
+        base = core.interactive_dir(folder)
+        for rels in (refs.get("characters") or {}).values():
+            for rel in rels:
+                full = os.path.join(base, rel)
+                try:
+                    stamp = (rel, os.path.getmtime(full))
+                except OSError:
+                    continue
+                if stamp not in thumbs:
+                    thumbs[stamp] = ipc.gallery_thumbnail(full, CHARACTER_THUMB)
+        return refs, path, entries, thumbs
 
     async def load_references(self) -> dict:
         folder = self.folder
         core = _core()
-        self.refs = await self.ctx.io(core.load_references, folder) if folder else core.empty_references()
-
-        def glossary_characters():
-            path = self.glossary_in_use()
-            return path, tuple(core.character_names(core.load_glossary_entries(folder, path))) if path else ()
-
-        self.glossary_file, self.glossary_names = await self.ctx.io(glossary_characters) if folder else (None, ())
+        if not folder:
+            self.refs, self.glossary_file, self.glossary_entries, self.glossary_names = \
+                core.empty_references(), None, [], ()
+            self._render_refs()
+            return self.refs
+        self.refs_loading = True
+        try:
+            self.refs, self.glossary_file, self.glossary_entries, self.thumbs = \
+                await self.ctx.io(self._read_characters, folder)
+        finally:
+            self.refs_loading = False
+        self.glossary_names = tuple(core.character_names(self.glossary_entries))
         self._render_refs()
         return self.refs
 
-    def _render_refs(self) -> None:
+    def card_rows(self) -> list:
+        """``[(name, note)]`` in card order (the desktop's ``_card_rows``): the characters the filter selects (glossary
+        order), then the names the book keeps images or a profile for that it does not select."""
         core = _core()
+        selected = core.selected_reference_characters(self.glossary_entries, self.character_settings())
+        known = set(core.glossary_name_map(self.glossary_entries).values())
+        rows = [(name, "") for name in selected]
+        chosen = {name.casefold() for name in selected}
+        extra = {name for name in list((self.refs.get("characters") or {})) + list((self.refs.get("profiles") or {}))
+                 if name.casefold() not in chosen}
+        for name in sorted(extra, key=str.casefold):
+            rows.append((name, "(outside the filter)" if name in known else "(not in glossary)"))
+        return rows
+
+    def _render_refs(self) -> None:
         folder = self.folder
         self.refs_note.value = "" if folder else "Choose a translated book first."
         self.refs_note.visible = not folder
-        rows = []
         if folder:
             self.glossary_note.value = (
                 f"Characters from the glossary translation uses: {self.glossary_file}" if self.glossary_file
                 else "No glossary in use for this book (translation uses none).")
         self.glossary_note.visible = bool(folder)
-        for name, paths, in_glossary in core.reference_rows_with_glossary(self.refs, self.glossary_names):
-            files = ", ".join(os.path.basename(p) for p in paths) or "no images yet"
-            if not in_glossary:
-                files += " · not in glossary"
-            rows.append(ft.Container(content=ft.Row([
-                ft.Column([ft.Text(name, weight=ft.FontWeight.W_600),
-                           ft.Text(f"{len(paths)}: {files}", theme_style=ft.TextThemeStyle.BODY_SMALL,
-                                   color=ft.Colors.ON_SURFACE_VARIANT, max_lines=2,
-                                   overflow=ft.TextOverflow.ELLIPSIS)], spacing=1, tight=True, expand=True),
-                ft.IconButton(icon=ft.Icons.ADD_PHOTO_ALTERNATE, tooltip="Add…", size_constraints=HIT_TARGET,
-                              on_click=lambda e, n=name: self.ctx.spawn(self.add_images(n)), key=f"ix-ref-img-{name}"),
-                ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, tooltip="Clear", size_constraints=HIT_TARGET,
-                              on_click=lambda e, n=name: self.ctx.spawn(self.clear_character(n)),
-                              key=f"ix-ref-clear-{name}"),
-            ], spacing=4), padding=ft.Padding.symmetric(horizontal=8, vertical=4),
-                bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"], key=f"ix-ref-{name}"))
-        self.refs_list.controls = rows or [hint_text("No characters yet.", key="ix-refs-empty")]
+        busy = self.watch.active() is not None
+        self.generate_button.disabled = self.build_reason() is not None
+        self.card_states = {}
+        self.stop_button.disabled = self.watch.active() is None
+        rows = [self._character_card(name, note, busy) for name, note in self.card_rows()] if folder else []
+        self.refs_list.controls = rows or [hint_text(
+            "No characters to show: with a glossary in use, widen the entry types or lower the minimum letters."
+            if folder else "No characters yet.", key="ix-refs-empty")]
         styles = [ft.Row([ft.Text(os.path.basename(p), expand=True),
                           ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, tooltip="Remove", size_constraints=HIT_TARGET,
                                         on_click=lambda e, r=p: self.ctx.spawn(self.remove_style(r)),
                                         key=f"ix-style-rm-{os.path.basename(p)}")])
                   for p in (self.refs.get("style") or ())]
         self.style_list.controls = styles or [hint_text("No art-style images.", key="ix-style-empty")]
-        self.ctx.push(self.refs_list, self.style_list, self.refs_note, self.glossary_note)
+        page = getattr(self, "characters_page", None)
+        if page is not None:
+            page.controls = [*self.characters_top, *self.refs_list.controls, *self.characters_bottom]
+            self.ctx.push(page)
+        self.ctx.push(self.style_list, self.refs_note, self.glossary_note, self.generate_button, self.stop_button)
+
+    def _profile_state(self, name: str) -> str:
+        core = _core()
+        if name in self.drafts:
+            return "profile: unsaved changes"
+        profile = core.get_profile(self.refs, name)
+        if not profile:
+            return "no profile"
+        return "profile: edited by you" if profile["source"] == "edited" else "profile: written from the chapters"
+
+    def _thumb(self, rel: str) -> Optional[bytes]:
+        full = os.path.join(_core().interactive_dir(self.folder), rel)
+        try:
+            return self.thumbs.get((rel, os.path.getmtime(full)))
+        except OSError:
+            return None
+
+    def _character_card(self, name: str, note: str, busy: bool) -> ft.Control:
+        core = _core()
+        user, drawn = core.character_images(self.refs, name)
+        pictures: list = []
+        for rel in [*user, *drawn]:
+            data = self._thumb(rel)
+            image = (ft.Image(src=data, width=THUMB_PX, height=THUMB_PX, fit=ft.BoxFit.COVER,
+                              border_radius=tokens.RADII["card"]) if data
+                     else ft.Container(content=ft.Icon(ft.Icons.BROKEN_IMAGE), width=THUMB_PX, height=THUMB_PX,
+                                       alignment=ft.Alignment.CENTER, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH))
+            pictures.append(ft.Container(
+                content=image, tooltip=("drawn by Glossarion" if rel in drawn else "your image")
+                + " · tap: full size · hold: remove", key=f"ix-ref-thumb-{name}-{os.path.basename(rel)}",
+                on_click=lambda e, r=rel: self.open_reference_image(r),
+                on_long_press=lambda e, r=rel: self.ctx.spawn(self.remove_image(r)), ink=True))
+        entry = core.character_entry_text(self.glossary_entries, name, self.character_settings())
+        profile_field = ft.TextField(
+            value=self.drafts.get(name, core.profile_text(self.refs, name)), multiline=True, min_lines=3, max_lines=8,
+            dense=True, label="Profile", key=f"ix-ref-text-{name}", disabled=busy and name in self.working,
+            on_change=lambda e, n=name: self.profile_changed(n, e.control.value or ""))
+        state = ft.Text(self._profile_state(name), theme_style=ft.TextThemeStyle.LABEL_SMALL,
+                        color=ft.Colors.ON_SURFACE_VARIANT)
+        self.card_states[name] = state
+        has_profile = core.get_profile(self.refs, name) is not None
+        has_art = bool(drawn)
+        reason = self.build_reason()
+
+        def button(label: str, key: str, on_click: Callable[[], Any], *, tonal: bool = True,
+                   generate: bool = False, always: bool = False) -> ft.Control:
+            """Generate buttons wait for the job service and a free queue; the others only for a running job."""
+            cls = ft.FilledTonalButton if tonal else ft.TextButton
+            disabled = False if always else ((reason is not None) if generate else busy)
+            return cls(content=label, key=key, on_click=lambda e: on_click(), disabled=disabled,
+                       tooltip=reason if disabled and generate else None)
+
+        status = "working…" if name in self.working else ""
+        return ft.Container(content=ft.Column([
+            ft.Row([ft.Text(name, weight=ft.FontWeight.W_600, expand=True),
+                    ft.Text(note or status, theme_style=ft.TextThemeStyle.LABEL_SMALL,
+                            color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-note-{name}")]),
+            ft.Row(pictures, scroll=ft.ScrollMode.AUTO, spacing=6, key=f"ix-ref-pictures-{name}")
+            if pictures else ft.Text("no images yet", theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                     color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-none-{name}"),
+            ft.Text(entry, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+                    max_lines=4, overflow=ft.TextOverflow.ELLIPSIS, visible=bool(entry),
+                    key=f"ix-ref-glossary-{name}"),
+            profile_field, state,
+            ft.Row([
+                button("💾 Save", f"ix-ref-save-{name}", lambda n=name: self.ctx.spawn(self.save_profile(n)),
+                       tonal=False, always=True),
+                button("Regenerate profile" if has_profile else "Generate profile", f"ix-ref-profile-{name}",
+                       lambda n=name: self.ctx.spawn(self.card_generate(n, "profile")), generate=True),
+                button("Regenerate art" if has_art else "Generate art", f"ix-ref-art-{name}",
+                       lambda n=name: self.ctx.spawn(self.card_generate(n, "art")), generate=True),
+            ], wrap=True, spacing=6, run_spacing=2),
+            ft.Row([
+                button("Add own image…", f"ix-ref-img-{name}", lambda n=name: self.ctx.spawn(self.add_images(n)),
+                       tonal=False),
+                button("Remove", f"ix-ref-clear-{name}", lambda n=name: self.ctx.spawn(self.remove_character(n)),
+                       tonal=False),
+            ], wrap=True, spacing=6, run_spacing=2),
+        ], spacing=4, tight=True), padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+            bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"], key=f"ix-ref-{name}")
+
+    def open_reference_image(self, rel: str) -> Any:
+        """Tap a thumbnail: the picture at full size (the Book page's image viewer sheet)."""
+        from glossarion_mobile.ui.library.images_tab import ImagesSheet
+
+        sheet = ImagesSheet([os.path.join(_core().interactive_dir(self.folder), rel)])
+        self.sheet = sheet
+        if self.ctx.page is not None:
+            sheet.show(self.ctx.page)
+        return sheet
+
+    def profile_changed(self, name: str, text: str) -> None:
+        """Typing in a profile field: a draft until 💾 Save (the desktop's ``draft_changed``)."""
+        if text.strip() == _core().profile_text(self.refs, name):
+            self.drafts.pop(name, None)
+        else:
+            self.drafts[name] = text
+        state = self.card_states.get(name)
+        if state is not None:
+            try:
+                state.value = self._profile_state(name)
+                self.ctx.push(state)
+            except RuntimeError:
+                # Flet freezes a keyed card that a later render rebuilt (it is diffed as immutable): the label
+                # catches up at the next render (Save, a job update)
+                log.debug("the profile state of %s is frozen", name)
+
+    async def save_profile(self, name: str) -> None:
+        """💾 Save: the field's text is the profile, marked as yours (empty removes it)."""
+        if not self._need_book():
+            return
+        text = self.drafts.get(name)
+        if text is None:
+            text = _core().profile_text(self.refs, name)
+        _core().set_profile(self.refs, name, text, "edited")
+        self.drafts.pop(name, None)
+        await self._save_refs()
+
+    async def remove_image(self, rel: str) -> None:
+        if self.watch.active() is not None:
+            return
+        await self.ctx.io(_core().remove_reference_image, self.folder, self.refs, rel)
+        await self._save_refs()
+
+    async def remove_character(self, name: str) -> None:
+        """Remove: the character's images and profile (asked first, as the desktop does)."""
+        if not self._need_book():
+            return
+        answer = await ask(self.ctx, "Remove character", f"Remove {name}'s reference images and profile from this book?",
+                           [("remove", "Remove", "destructive"), ("cancel", "Cancel", "text")], key="ix-ref-remove")
+        if answer != "remove":
+            return
+        self.drafts.pop(name, None)
+        await self.clear_character(name)
+
+    # ---- manual generation (an interactive_images job with params["references"]) -----------------------
+
+    async def choose_generate(self, names: Optional[Sequence[str]] = None) -> Optional[str]:
+        """✨ Generate references…: Profiles only (review them first) / Art from profiles / Profiles + art."""
+        if self.build_reason() is not None or not self._need_book():
+            if self.build_reason():
+                self.ctx.say(self.build_reason())
+            return None
+        answer = await ask(
+            self.ctx, "Generate references",
+            "Make what is missing for the characters shown (the filter above picks them; existing profiles and "
+            "pictures stay). Profiles only lets you read and edit them before any picture is drawn.",
+            [("profile", "Profiles only", "text"), ("art", "Art from profiles", "text"),
+             ("both", "Profiles + art", "filled")], key="ix-refs-choice")
+        steps = GENERATE_CHOICES.get(answer or "")
+        if steps is None:
+            return None
+        return await self.generate_references(names, steps, False)
+
+    async def card_generate(self, name: str, step: str) -> Optional[str]:
+        """A card's Generate / Regenerate: you asked, so an existing profile is replaced (after a question when it
+        is your own) and the pictures Glossarion drew are replaced; your own pictures stay."""
+        if not self._need_book():
+            return None
+        if step == "profile":
+            profile = _core().get_profile(self.refs, name)
+            if profile and profile["source"] == "edited":
+                answer = await ask(self.ctx, "Regenerate profile",
+                                   f"{name}'s profile is your own text. Replace it with a new one?",
+                                   [("replace", "Replace", "destructive"), ("cancel", "Cancel", "text")],
+                                   key="ix-ref-regenerate")
+                if answer != "replace":
+                    return None
+            self.drafts.pop(name, None)
+        return await self.generate_references([name], (step,), True)
+
+    async def generate_references(self, names: Optional[Sequence[str]], steps: Sequence[str],
+                                  regenerate: bool = False) -> Optional[str]:
+        """Submit the job that writes the profiles / draws the reference art without a translation
+        (``params["references"]`` = ``{"names", "steps", "regenerate"}``, ``job_kinds.interactive_images``)."""
+        reason = self.build_reason()
+        if reason is not None:
+            self.ctx.say(reason)
+            return None
+        from glossarion_mobile.services.jobs import JobSpec
+
+        params = {"references": {"names": list(names) if names is not None else None, "steps": list(steps),
+                                 "regenerate": bool(regenerate)}}
+        title = f"Characters · {self.target.title}"
+        spec = JobSpec(kind=KIND, title=title, inputs=(self.folder,), params=params,
+                       origin={"type": "tool", "label": "Tools · Interactive Images", "bid": self.target.bid})
+        job_id = await self.ctx.submit(spec)
+        self.refs_job = job_id
+        self.working = set(names or ())
+        self.watch.watch(job_id)
+        self.refs_status.value = "Working…"
+        self.ctx.push(self.refs_status)
+        self._render_refs()
+        self._render_book()
+        return job_id
+
+    def stop_references(self) -> bool:
+        """⏹ Stop: ends the job after the current request."""
+        snap = self.watch.active()
+        jobs = self.ctx.jobs
+        if snap is None or jobs is None:
+            return False
+        jobs.request_stop(snap.id)
+        self.refs_status.value = "Stopping after the current request…"
+        self.ctx.push(self.refs_status)
+        return True
+
+    def _on_job_change(self, snap: Any) -> None:
+        """Progress of the references job: the cards read references.json again (a profile or picture just landed)."""
+        if getattr(snap, "id", None) == self.refs_job and not self.refs_loading and self.folder:
+            phase = str(getattr(snap, "phase", "") or "")
+            if phase:
+                self.refs_status.value = phase
+                self.ctx.push(self.refs_status)
+            self.ctx.spawn(self.load_references())
+
+    def _references_done(self, snap: Any) -> None:
+        result = dict((getattr(snap, "result", None) or {}).get("references") or {})
+        error = getattr(snap, "error", None)
+        if result:
+            self.refs_status.value = (
+                f"Done: {result.get('profiles', 0)} profile(s), {result.get('images', 0)} picture(s)"
+                + (f", {result['failed']} failed (see the log)" if result.get("failed") else "")
+                + (", stopped" if result.get("stopped") else "")
+                + (f". {result['no_image_model']}" if result.get("no_image_model") else ""))
+        else:
+            self.refs_status.value = f"Failed: {error}" if error else "Stopped"
+        self.working = set()
+        self.refs_job = None
+        self.ctx.push(self.refs_status)
+        if error and not result:
+            self.ctx.say(str(error))
+        if self.folder:
+            self.ctx.spawn(self.load_references())
 
     def _need_book(self) -> bool:
         if self.folder:
@@ -967,8 +1315,8 @@ class InteractiveImagesScreen(Screen):
         self._render_refs()
 
     async def add_character(self) -> int:
-        name = str(self.name_field.value or "")
-        if not name.strip() or not self._need_book():
+        name = " ".join(str(self.name_field.value or "").split())
+        if not name or not self._need_book():
             return 0
         added = _core().add_reference_names(self.refs, [name])
         self.name_field.value = ""
@@ -1001,6 +1349,8 @@ class InteractiveImagesScreen(Screen):
 
     async def add_image_paths(self, name: Optional[str], paths: Sequence[str]) -> list:
         core = _core()
+        if name:
+            name = core.lookup_name(self.refs.get("characters", {}), name) or name
         added, refused = [], []
         for path in paths:
             ok = await self.ctx.io(core.is_reference_image, path)
@@ -1013,8 +1363,13 @@ class InteractiveImagesScreen(Screen):
                 self.ctx.say(f"Could not copy {os.path.basename(path)}: {exc}")
         if refused:
             self.ctx.say("Not a PNG, JPEG or WebP image: " + ", ".join(refused[:3]))
-        await self._save_refs()
+        await self.load_after_save()
         return added
+
+    async def load_after_save(self) -> None:
+        """Save references.json, then re-read it with the new thumbnails."""
+        await self._save_refs()
+        await self.load_references()
 
     async def clear_character(self, name: str) -> None:
         await self.ctx.io(_core().clear_reference_character, self.folder, self.refs, name)

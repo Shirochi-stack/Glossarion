@@ -33,7 +33,7 @@ from glossarion_mobile.ui.library.common import BusyBar, stat_chip, status_avata
 from glossarion_mobile.ui.library.selection_bar import BulkAction, BulkActionBar, SelectionTopBar
 from glossarion_mobile.ui.theme import HIT_TARGET, status_color
 
-__all__ = ["ACTION_ICONS", "ImagesTab", "SETTINGS_ROUTE"]
+__all__ = ["ACTION_ICONS", "ImagesSheet", "ImagesTab", "SETTINGS_ROUTE"]
 
 log = logging.getLogger("glossarion.library.ui")
 
@@ -75,6 +75,8 @@ class ImagesTab:
             ft.PopupMenuItem(content="Select All", on_click=lambda e: self.select_all(), key="ix-select-all"),
             ft.PopupMenuItem(content="⚙ Settings & references", on_click=lambda e: self.open_settings("models"),
                              key="ix-settings"),
+            ft.PopupMenuItem(content="👤 Characters", on_click=lambda e: self.open_settings("characters"),
+                             key="ix-characters"),
             ft.PopupMenuItem(content="🎨 Styles & preview", on_click=lambda e: self.open_settings("styles"),
                              key="ix-styles"),
             ft.PopupMenuItem(content="🖼 Gallery", on_click=lambda e: self.open_gallery(), key="ix-gallery"),
@@ -522,6 +524,10 @@ class _ImagesSheet:
 
     def close(self) -> None:
         close_dialog(self._page, self.sheet)
+
+
+#: the image viewer sheet other screens reuse (Tools › Interactive Images › Characters: a reference picture, full size)
+ImagesSheet = _ImagesSheet
 
 
 def _image_bytes(path: str) -> Optional[bytes]:

@@ -11,7 +11,10 @@ Recompiling afterwards (``interactive_images_recompile_after``) uses the owner's
 inputs: the book's output folder. params: ``keys`` (output file names; absent = every chapter that needs
 a build). With ``css_request`` instead (Styles › New from prompt): the profile's CSS prompt is sent to the
 text model (``interactive_images_runner.generate_stylesheet``) and the scoped stylesheet is the job's result
-(``interactive_css``); no book is needed.
+(``interactive_css``); no book is needed. With ``references`` (Tools › Interactive Images › Characters:
+``{"names": [...] | None, "steps": ["profile", "art"], "regenerate": bool}``) the book's character profiles and
+reference art are made without a translation (``interactive_images_runner.build_character_references``); the
+counts are the job's ``references`` result.
 """
 
 from __future__ import annotations
@@ -68,6 +71,9 @@ def run(ctx: Any) -> dict:
         raise JobError("The book has no output folder (translate it first)")
     folder = folders[0]
     ctx.set_output_dir(folder)
+    references = ctx.params.get("references")
+    if isinstance(references, dict):
+        return _run_references(ctx, core, ipc, runner, owner, config, folder, references)
     keys = ctx.params.get("keys")
     rules = ipc.glossary_skip_rules(config, owner)   # chapters glossary extraction skips are not built
     total = len(keys) if keys is not None else len(ipc.pending_keys(ipc.open_progress(folder, rules)))
@@ -94,6 +100,50 @@ def run(ctx: Any) -> dict:
     if result.errors and not result.processed:
         return {"ok": False, "outputs": [], "error": "; ".join(result.errors[:3])}
     ctx.phase("Interactive Images done")
+    return {"ok": True, "outputs": []}
+
+
+def _run_references(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, config: Any, folder: str,
+                    references: dict) -> dict:
+    """Tools > Interactive Images > Characters: ``params["references"]`` = ``{"names": [...] | None, "steps":
+    ["profile", "art"], "regenerate": bool}`` runs ``interactive_images_runner.build_character_references`` (the
+    desktop Characters menu's worker) without a translation; the counts are the job's ``references`` result."""
+    names = references.get("names")
+    names = [str(n) for n in names if str(n or "").strip()] if names is not None else None
+    steps = tuple(s for s in (references.get("steps") or ("profile", "art")) if s in ("profile", "art"))
+    regenerate = bool(references.get("regenerate"))
+    rules = ipc.glossary_skip_rules(config, owner)
+    glossary = core.find_book_glossary(folder, owner) or ""
+    if names is not None:
+        total = len(names)
+    else:
+        total = len(core.selected_reference_characters(core.load_glossary_entries(folder, glossary or None), config))
+    done = [0]
+    ctx.phase("Character references")
+    ctx.host.emit("progress", label="Character references", completed=0, total=total)
+
+    def on_progress(name: str, status: str) -> None:
+        if status == "start":
+            ctx.phase(f"Character references: {name}")
+            return
+        done[0] += 1
+        ctx.host.emit("progress", label="Character references", completed=min(done[0], max(total, 1)),
+                      total=total)
+
+    result = runner.build_character_references(
+        config, folder, names, regenerate=regenerate, steps=steps, stop_event=_CtxStop(ctx), log=ctx.log,
+        on_progress=on_progress, glossary_path=glossary, batch=runner.batch_settings_from_owner(owner),
+        skip_rules=rules)
+    ctx.set_result(references={"profiles": result.profiles, "images": result.images, "skipped": result.skipped,
+                               "failed": result.failed, "stopped": result.stopped,
+                               "no_image_model": result.no_image_model, "errors": list(result.errors)})
+    if result.no_image_model and not (result.profiles or result.images):
+        return {"ok": False, "outputs": [], "error": result.no_image_model}
+    if result.stopped or ctx.stop_requested():
+        return {"ok": None, "outputs": []}
+    if result.errors and not (result.profiles or result.images):
+        return {"ok": False, "outputs": [], "error": "; ".join(result.errors[:3])}
+    ctx.phase("Character references done")
     return {"ok": True, "outputs": []}
 
 
