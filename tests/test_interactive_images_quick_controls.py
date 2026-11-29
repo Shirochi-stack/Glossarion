@@ -214,3 +214,127 @@ def test_progress_manager_images_tab_has_the_quick_controls_on_top(tmp_path):
     panel.quick_controls.toggle_btn.click()
     assert owner.config['interactive_images_auto_after_translation'] is True
     panel.deleteLater()
+
+
+# ---- every direction stays in sync (the quick controls are a shortcut of the settings, never a copy) --------------
+
+def test_dialog_run_after_checkbox_updates_the_quick_switch_at_once(tmp_path):
+    import interactive_images_gui as ixg
+
+    owner = _owner()
+    widget = _controls(owner)
+    dialog = ixg.InteractiveImagesDialog(owner, None, output_dir=str(tmp_path))
+    owner._interactive_images_dialog = dialog
+    saves = len(owner.saves)
+    dialog.auto_cb.setChecked(True)                    # no Save: the quick switch and the config follow now
+    assert owner.config['interactive_images_auto_after_translation'] is True
+    assert widget.toggle_btn.text().endswith("ON") and len(owner.saves) > saves
+    dialog.auto_cb.setChecked(False)
+    assert widget.toggle_btn.text().endswith("OFF")
+    widget.toggle_btn.click()                          # and back: quick switch -> the open dialog's checkbox
+    assert dialog.auto_cb.isChecked()
+    dialog._save_all()                                 # Save writes the same value the checkbox shows
+    assert owner.config['interactive_images_auto_after_translation'] is True and widget.toggle_btn.text().endswith("ON")
+    dialog.deleteLater()
+
+
+def test_styles_dialog_changes_reach_every_dropdown(monkeypatch):
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    import interactive_css_presets as presets
+    import interactive_images_gui as ixg
+    import review_dialog
+    monkeypatch.setattr(review_dialog, 'confirm_prompt_profile_action', lambda *a, **k: True)
+
+    owner = _owner()
+    host = QWidget()
+    ixg.add_interactive_styles_rows(owner, QVBoxLayout(host), host)
+    first, second = _controls(owner), _controls(owner)
+    dialog = ixg.InteractiveStylesDialog(owner, None, force_fallback=True)
+    dialog.combo.setCurrentText('Retro Terminal')                       # picking a style in the dialog
+    dialog._on_select('Retro Terminal')
+    assert owner.interactive_css_preset_combo.currentText() == 'Retro Terminal'
+    dialog._duplicate()                                                  # a new user style appears everywhere
+    name = dialog.current_name()
+    assert name not in presets.BUILTIN_PRESETS
+    for combo in (first.combo, second.combo, owner.interactive_css_preset_combo):
+        assert combo.findText(name) >= 0
+    assert owner.interactive_css_preset_combo.currentText() == name
+    owner.config['interactive_css_enabled'] = True
+    ixg.notify_quick_controls(owner)
+    assert first.combo.currentText() == name == second.combo.currentText()
+    dialog._delete()                                                     # deleting the selected style falls back
+    assert owner.config['interactive_css_preset'] == presets.DEFAULT_PRESET
+    for combo in (first.combo, second.combo, owner.interactive_css_preset_combo):
+        assert combo.findText(name) < 0 and combo.currentText() == presets.DEFAULT_PRESET
+    dialog.deleteLater()
+    host.deleteLater()
+
+
+def test_quick_new_style_is_listed_in_other_settings_and_the_other_dropdown(monkeypatch):
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    import interactive_images_gui as ixg
+
+    owner = _owner()
+    host = QWidget()
+    ixg.add_interactive_styles_rows(owner, QVBoxLayout(host), host)
+    first, second = _controls(owner), _controls(owner)
+
+    def fake_generate(config, request):
+        return '.glx-a { color: red; }', []
+
+    import interactive_images_runner
+    monkeypatch.setattr(interactive_images_runner, 'generate_stylesheet', fake_generate)
+    monkeypatch.setattr(ixg.QInputDialog, 'getMultiLineText', staticmethod(lambda *a, **k: ('Pirate map', True)))
+    import qt_widget_helpers
+    monkeypatch.setattr(qt_widget_helpers, 'run_with_progress', lambda parent, title, fn, **k: fn())
+    first.choose(ixg.NEW_STYLE_ENTRY)
+    name = owner.config['interactive_css_preset']
+    assert name in owner.config['interactive_css_user_presets']
+    for combo in (first.combo, second.combo, owner.interactive_css_preset_combo):
+        assert combo.findText(name) >= 0
+    assert second.combo.currentText() == name and owner.interactive_css_enabled_checkbox.isChecked()
+    host.deleteLater()
+
+
+def test_unchecked_other_settings_box_is_none_in_the_dropdown_and_the_preset_is_kept():
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    import interactive_images_gui as ixg
+
+    owner = _owner({'interactive_css_enabled': True, 'interactive_css_preset': 'Classic Book'})
+    host = QWidget()
+    ixg.add_interactive_styles_rows(owner, QVBoxLayout(host), host)
+    widget = _controls(owner)
+    assert widget.combo.currentText() == 'Classic Book'
+    owner.interactive_css_enabled_checkbox.setChecked(False)
+    assert widget.combo.currentText() == 'None' and owner.interactive_css_preset_combo.currentText() == 'Classic Book'
+    widget.choose('Retro Terminal')                                      # quick dropdown -> checkbox and combo
+    assert owner.interactive_css_enabled_checkbox.isChecked()
+    assert owner.interactive_css_preset_combo.currentText() == 'Retro Terminal'
+    widget.choose('None')
+    assert not owner.interactive_css_enabled_checkbox.isChecked()
+    assert owner.interactive_css_preset_combo.currentText() == 'Retro Terminal'
+    host.deleteLater()
+
+
+def test_quick_controls_re_read_a_wholesale_config_change_when_shown_again():
+    owner = _owner()
+    widget = _controls(owner)
+    owner.config = {'interactive_images_auto_after_translation': True,    # a profile import / config reload
+                    'interactive_css_enabled': True, 'interactive_css_preset': 'Retro Terminal'}
+    assert widget.toggle_btn.text().endswith("OFF")                       # stale until something refreshes it
+    import interactive_images_gui as ixg
+    ixg.notify_quick_controls(owner)                                      # what the main window does on activation
+    assert widget.toggle_btn.text().endswith("ON") and widget.combo.currentText() == 'Retro Terminal'
+    owner.config = {}
+    widget.show()
+    widget.hide()                                                         # showEvent refreshes too
+    assert widget.toggle_btn.text().endswith("OFF") and widget.combo.currentText() == 'None'
+
+
+def test_main_window_refreshes_the_quick_controls_when_it_is_activated():
+    source = (SRC / 'translator_gui.py').read_text(encoding='utf-8')
+    body = source.split('def changeEvent(self, event):', 1)[1].split('def closeEvent', 1)[0]
+    assert 'ActivationChange' in body and 'notify_quick_controls(self)' in body

@@ -30,7 +30,7 @@ import asyncio
 import copy
 import logging
 import os
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import flet as ft
 
@@ -113,7 +113,16 @@ def interactive_styles_controls(ctx: Any, *, key: str = "ix-styles-row") -> list
         ctx.set_cfg(presets.ENABLED_KEY, False)
         ctx.push(switch)
 
-    return [
+    def refresh() -> None:
+        """Re-read the config (the chat Plan card or the Styles tab may have changed it since these were built)."""
+        config = ctx.config_snapshot()
+        names = presets.preset_names(config)
+        switch.value = bool(config.get(presets.ENABLED_KEY, False))
+        dropdown.options = [ft.DropdownOption(key=n, text=n) for n in names]
+        dropdown.value = presets.active_preset_name(config)
+        ctx.push(switch, dropdown)
+
+    return _StylesRows([
         switch_row(switch, "Interactive styles (glossarion_interactive.css, linked after the CSS override)"),
         ft.Row([dropdown], key=f"{key}-preset-row"),
         ft.Row([
@@ -124,7 +133,15 @@ def interactive_styles_controls(ctx: Any, *, key: str = "ix-styles-row") -> list
             ft.TextButton(content="🖼 Interactive Images…", key=f"{key}-images",
                           on_click=lambda e: ctx.go("tools.interactive-images")),
         ], wrap=True),
-    ]
+    ], refresh)
+
+
+class _StylesRows(list):
+    """The rows of ``interactive_styles_controls`` (a plain list to place) plus ``refresh()`` to re-read the config."""
+
+    def __init__(self, rows: list, refresh: Callable[[], None]) -> None:
+        super().__init__(rows)
+        self.refresh = refresh
 
 
 def save_css_preset(ctx: Any, name: str, css: str) -> Optional[tuple]:
@@ -439,9 +456,33 @@ class InteractiveImagesScreen(Screen):
         if self.bar is not None:
             self.bar.load()
         self._render_book()
+        self.sync_from_config()
         if self.preview.renderer == "":
             self.preview.show(self._css_for(self.style_name))
         self._on_tab()
+
+    def sync_from_config(self) -> None:
+        """The switches and the style dropdown show the config again: the chat Plan card (or Settings) may have
+        changed ``interactive_images_auto_after_translation`` / the style since this screen was built. An unsaved
+        CSS edit stays while the shown style and the list are unchanged."""
+        presets = _presets()
+        config = self.ctx.config_snapshot()
+        values = _core().settings_values(config)
+        for key, switch in getattr(self, "run_switches", {}).items():
+            if switch.value != bool(values[key]):
+                switch.value = bool(values[key])
+                self.ctx.push(switch)
+        enabled = getattr(self, "css_enabled", None)
+        if enabled is not None and enabled.value != bool(config.get(presets.ENABLED_KEY, False)):
+            enabled.value = bool(config.get(presets.ENABLED_KEY, False))
+            self.ctx.push(enabled)
+        dropdown = getattr(self, "style_dropdown", None)
+        if dropdown is not None:
+            names = presets.preset_names(config)
+            active = self.style_name
+            if [option.key for option in dropdown.options] != names or dropdown.value != active:
+                self._fill_styles(active)
+                self.preview.show(self._css_for(active))
 
     def dispose(self) -> None:
         self.watch.stop()
@@ -750,11 +791,13 @@ class InteractiveImagesScreen(Screen):
                                     "ratio for a chapter's image number on every rerun).", key="ix-ratio-hint")
         self._render_ratios()
         switches = []
+        self.run_switches: dict = {}
         for key, label in (("interactive_images_auto_after_translation", "Run after each translation"),
                            ("interactive_images_recompile_after",
                             "Recompile the EPUB/PDF afterwards (if it was compiled)")):
             switch = toggle(value=bool(values[key]), key=f"ix-{key}",
                             on_change=lambda e, k=key: self.set_value(k, bool(e.control.value)))
+            self.run_switches[key] = switch
             switches.append(switch_row(switch, label))
         self._render_model_notes()
         return self._page([
@@ -1017,6 +1060,7 @@ class InteractiveImagesScreen(Screen):
         enabled = toggle(value=bool(self.ctx.config_snapshot().get(presets.ENABLED_KEY, False)),
                          key="ix-css-enabled",
                          on_change=lambda e: self.ctx.set_cfg(presets.ENABLED_KEY, bool(e.control.value)))
+        self.css_enabled = enabled
         self._fill_styles(self.style_name)
         return self._page([
             card("Interactive styles", [

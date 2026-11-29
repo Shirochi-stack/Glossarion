@@ -646,8 +646,17 @@ class ChatView:
                                                    "auto_glossary_mode", "enable_auto_glossary", "manual_glossary_path",
                                                    "append_glossary", "append_glossary_auto_load"),
                                                  lambda key, value: env.on_ui(self._on_context_config, key)))
+            try:
+                from glossarion_mobile.ui.chat.plan_images import config_keys
+
+                # the Plan card's Interactive Images row follows the Tools screen / Settings (and the reverse is
+                # the config itself: the Tools screen re-reads it on show)
+                self._env_unsubs.append(observe_keys(config_keys(), lambda key, value: env.on_ui(
+                    self._on_plan_images_config)))
+            except Exception:
+                pass
         self.load_chat(self.state.current_chat.value)
-        seed_empty = getattr(env.chats, "seed_empty_chat", None)
+        seed_empty =getattr(env.chats, "seed_empty_chat", None)
         if callable(seed_empty) and seed_empty(self.cid):
             self.apply_settings_changed()  # launch on an empty chat: it starts on the model of the chat used last
 
@@ -694,6 +703,12 @@ class ChatView:
         if self.bound and (key not in CONTEXT_CONFIG_KEYS
                            or self.chat_context_for(self.cid) != self.state.chat_context.value):
             self.apply_settings_changed()
+
+    def _on_plan_images_config(self) -> None:
+        """An Interactive Images value changed elsewhere: the row re-reads it (the card keeps one row)."""
+        controls = getattr(self, "_plan_images", None)
+        if controls is not None:
+            controls.refresh()
 
     def _on_context(self, context: Any) -> None:
         self.header.set_context(context)

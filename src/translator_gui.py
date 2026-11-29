@@ -9559,6 +9559,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         inherit TOPMOST on Windows. This forces it off when deactivated.
         """
         super().changeEvent(event)
+        if event.type() == event.Type.ActivationChange and self.isActiveWindow():
+            # a wholesale config load/import/reset may have changed the Interactive Images values while another
+            # window had focus: the quick controls re-read the config
+            try:
+                from interactive_images_gui import notify_quick_controls
+                notify_quick_controls(self)
+            except Exception:
+                pass
         if event.type() == event.Type.ActivationChange and not self.isActiveWindow():
             # Win32-only: clear TOPMOST flag via SetWindowPos
             if platform.system() == 'Windows':

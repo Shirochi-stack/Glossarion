@@ -43,6 +43,13 @@ def _presets() -> Any:
     return interactive_css_presets
 
 
+def config_keys() -> tuple:
+    """The config keys the row shows (the switch, the style on/off, the style, the user styles): a change of any
+    of them, from the Tools screen or Settings, refreshes the row (``ChatView._on_plan_images_config``)."""
+    presets = _presets()
+    return (AUTO_KEY, presets.ENABLED_KEY, presets.PRESET_KEY, presets.USER_PRESETS_KEY)
+
+
 def toggle_text(on: bool) -> str:
     return "Interactive Images ● " + ("ON" if on else "OFF")
 

@@ -30,6 +30,7 @@ pytest.importorskip("interactive_images_core")
 import interactive_css_presets as presets  # noqa: E402
 
 AUTO = "interactive_images_auto_after_translation"
+_SESSIONS: list = []
 
 
 def in_loop(fn):
@@ -59,6 +60,7 @@ def _ctx(store=None, *, webview=False):
     _conn, session = u7._tb()._fake_session("android")
     jobs = u7.U7Jobs()
     ctx = u7._tools_ctx(session.page, store={} if store is None else store, jobs=jobs, webview_ok=lambda: webview)
+    _SESSIONS.append(session)   # the page only holds a weak reference to its session
     return ctx, jobs
 
 
@@ -224,3 +226,128 @@ def test_plan_card_places_the_row_once_per_chat_view_and_reads_the_config():
     assert navigated == [("settings.keys.pool", {"pool": "inpainter"})]
     controls.flip()
     assert store[AUTO] is True
+
+
+# ==========================================================================
+# every direction stays in sync with the Tools screen / Settings
+# ==========================================================================
+
+
+def _tools_screen(ctx):
+    u7 = _u7()
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.tools import interactive_images as ix
+
+    screen = ix.InteractiveImagesScreen(parse_route("/tools/interactive-images"), ctx)
+    body = screen.get_body()
+    u7._tools()._mount(ctx.page, body)
+    screen.did_show()
+    return screen
+
+
+@in_loop
+def test_card_changes_show_on_the_tools_screen_when_it_is_shown_again():
+    controls, ctx, _jobs, _nav = _controls()
+    screen = _tools_screen(ctx)
+    try:
+        auto = screen.run_switches[AUTO]
+        assert auto.value is False and screen.css_enabled.value is False
+        controls.flip()                                        # the card's button -> Tools "Run after each translation"
+        controls.choose("Retro Terminal")                      # the card's chip -> Styles tab switch + dropdown
+        assert auto.value is False                             # stale until the screen is shown again
+        screen.did_show()
+        assert auto.value is True and screen.css_enabled.value is True
+        assert screen.style_dropdown.value == "Retro Terminal"
+        controls.choose("None")
+        screen.did_show()
+        assert screen.css_enabled.value is False and screen.style_dropdown.value == "Retro Terminal"
+    finally:
+        screen.dispose()
+
+
+@in_loop
+def test_tools_screen_changes_show_on_the_card():
+    controls, ctx, _jobs, _nav = _controls()
+    screen = _tools_screen(ctx)
+    try:
+        screen.set_value(AUTO, True)                           # Tools switch -> the card's button
+        controls.refresh(push=False)
+        assert _spans(controls.toggle).endswith("ON")
+        screen.select_style("Classic Book")
+        ctx.set_cfg(presets.ENABLED_KEY, True)
+        controls.refresh(push=False)
+        assert controls.style.label.value == "🎨 Classic Book"
+    finally:
+        screen.dispose()
+
+
+@in_loop
+def test_a_style_made_on_the_card_is_in_the_tools_dropdown_and_the_reverse():
+    from glossarion_mobile.ui.tools.interactive_images import save_css_preset
+
+    controls, ctx, _jobs, _nav = _controls()
+    screen = _tools_screen(ctx)
+    try:
+        assert save_css_preset(ctx, "Card Made", ".glx-dialogue { color: red; }") is not None     # the card's flow
+        controls.choose("Card Made")
+        screen.did_show()
+        assert "Card Made" in [o.key for o in screen.style_dropdown.options]
+        assert screen.style_dropdown.value == "Card Made"
+        name = screen.duplicate_style()                        # a style made on the Tools screen
+        assert name and name in presets.preset_names(ctx.config_snapshot())
+        from glossarion_mobile.ui.chat.plan_images import StyleSheet
+        sheet = StyleSheet(ctx, choice=controls.choice, config=ctx.config_snapshot, on_choose=controls.choose,
+                           on_new=controls.new_style)
+        assert name in [row.title.value for row in sheet.rows if hasattr(row.title, "value")]
+    finally:
+        screen.dispose()
+
+
+@in_loop
+def test_styles_rows_of_the_epub_options_re_read_the_config():
+    from glossarion_mobile.ui.tools import interactive_images as ix
+
+    controls, ctx, _jobs, _nav = _controls()
+    rows = ix.interactive_styles_controls(ctx, key="t")
+    assert isinstance(rows, list) and len(rows) == 3
+    switch, dropdown = rows[0].controls[0], rows[1].controls[0]
+    assert switch.value is False
+    controls.choose("Retro Terminal")                          # the card changes the style
+    from glossarion_mobile.ui.tools.interactive_images import save_css_preset
+    save_css_preset(ctx, "Another", ".glx-dialogue { color: red; }")
+    rows.refresh()
+    assert switch.value is True and "Another" in [o.key for o in dropdown.options]
+    assert dropdown.value == "Another"
+    ctx.set_cfg(presets.ENABLED_KEY, False)
+    rows.refresh()
+    assert switch.value is False
+
+
+@in_loop
+def test_chat_view_refreshes_the_card_row_when_the_config_changes_elsewhere():
+    from glossarion_mobile.ui.chat.chat_view import ChatView
+    from glossarion_mobile.ui.chat.plan_images import config_keys
+
+    assert set(config_keys()) == {AUTO, presets.ENABLED_KEY, presets.PRESET_KEY, presets.USER_PRESETS_KEY}
+    store = {AUTO: False}
+    pushed: list = []
+    env = types.SimpleNamespace(store=types.SimpleNamespace(snapshot=lambda: dict(store)),
+                                config_set_many=lambda values: store.update(values),
+                                say=lambda *a, **k: None, go=lambda *a, **k: None, spawn=lambda c: None,
+                                push=lambda *a: pushed.append(a), page=None)
+    view = types.SimpleNamespace(env=env, navigate=lambda route, params=None: None)
+    ChatView._on_plan_images_config(view)                     # no row built yet: nothing to refresh
+    ChatView._plan_images_row(view)
+    controls = view._plan_images
+    assert _spans(controls.toggle).endswith("OFF")
+    store[AUTO] = True                                         # changed on the Tools screen / in Settings
+    store[presets.ENABLED_KEY] = True
+    store[presets.PRESET_KEY] = "Classic Book"
+    ChatView._on_plan_images_config(view)
+    assert _spans(controls.toggle).endswith("ON") and controls.style.label.value == "🎨 Classic Book"
+    assert pushed                                              # the live row was pushed to the page
+
+
+def test_chat_view_binds_an_observer_for_those_keys():
+    source = (MOBILE_DIR / "app" / "glossarion_mobile" / "ui" / "chat" / "chat_view.py").read_text(encoding="utf-8")
+    assert "config_keys()" in source and "_on_plan_images_config" in source

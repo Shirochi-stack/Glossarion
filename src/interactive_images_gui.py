@@ -458,6 +458,9 @@ class InteractiveStylesDialog(QDialog):
             config[presets.PRESET_KEY] = name
             _persist(self.owner)
         self.preset_changed.emit(name)
+        # every styles dropdown (quick controls, Other Settings) re-reads the list and the active style: this also
+        # runs after a new / duplicated / saved / deleted style (all of them end in _fill -> here)
+        notify_quick_controls(self.owner)
 
     def _show_warnings(self, warnings):
         if warnings:
@@ -909,6 +912,9 @@ class InteractiveImagesDialog(QDialog):
         run_row = QHBoxLayout()
         self.auto_cb = _create_styled_checkbox(owner, "Run after each translation")
         self.auto_cb.setChecked(bool(config.get('interactive_images_auto_after_translation', False)))
+        # the quick switch's key: ticking it here writes + saves + refreshes every quick control right away
+        # (the same call the quick switch makes), not only on Save
+        self.auto_cb.toggled.connect(lambda checked: set_auto_after(owner, checked))
         self.recompile_cb = _create_styled_checkbox(owner, "Recompile the EPUB/PDF afterwards (if it was compiled)")
         self.recompile_cb.setChecked(bool(config.get('interactive_images_recompile_after', True)))
         run_row.addWidget(self.auto_cb)
