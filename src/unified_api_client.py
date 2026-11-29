@@ -16722,85 +16722,191 @@ class UnifiedClient:
                     location=location
                 )
                 
-                # Format messages - convert to google-genai format
+                # Format messages - extract native system_instruction and build google-genai Contents
+                def _v_extract_text(val) -> str:
+                    if val is None:
+                        return ""
+                    if isinstance(val, str):
+                        return val
+                    if isinstance(val, list):
+                        chunks = []
+                        for item in val:
+                            if isinstance(item, dict) and item.get('text'):
+                                chunks.append(str(item['text']))
+                            elif isinstance(item, str) and item:
+                                chunks.append(item)
+                        return "\n".join(chunks)
+                    return str(val)
+
+                def _v_decode_sig(ts):
+                    import base64
+                    import re as _re_vsig
+                    if ts is None:
+                        return None
+                    if isinstance(ts, (bytes, bytearray)):
+                        return bytes(ts)
+                    if isinstance(ts, dict):
+                        if ts.get('_type') == 'bytes' and ts.get('data'):
+                            return base64.b64decode(ts['data'])
+                        return None
+                    if isinstance(ts, str):
+                        s = "".join(ts.split())
+                        if s == "skip_thought_signature_validator":
+                            return b"skip_thought_signature_validator"
+                        if len(s) >= 16 and len(s) % 4 == 0:
+                            if _re_vsig.fullmatch(r"[A-Za-z0-9+/]+={0,2}", s):
+                                try:
+                                    return base64.b64decode(s, validate=True)
+                                except Exception:
+                                    pass
+                            elif _re_vsig.fullmatch(r"[A-Za-z0-9_-]+={0,2}", s) and ("-" in s or "_" in s):
+                                try:
+                                    return base64.urlsafe_b64decode(s)
+                                except Exception:
+                                    pass
+                        return ts.encode('utf-8')
+                    return ts
+
+                def _v_dict_to_part(p_dict):
+                    if not isinstance(p_dict, dict):
+                        return types.Part(text=p_dict) if isinstance(p_dict, str) and p_dict else p_dict
+                    is_thought = p_dict.get('thought', False) is True
+                    raw_sig = p_dict.get('thought_signature') or p_dict.get('thoughtSignature')
+                    if is_thought and not raw_sig:
+                        return None
+                    cleaned = dict(p_dict)
+                    if 'thought_signature' in cleaned or 'thoughtSignature' in cleaned:
+                        cleaned.pop('thoughtSignature', None)
+                        sig_val = _v_decode_sig(raw_sig)
+                        if sig_val is not None:
+                            cleaned['thought_signature'] = sig_val
+                    if is_thought:
+                        cleaned.pop('text', None)
+                    if hasattr(types.Part, 'model_validate'):
+                        try:
+                            return types.Part.model_validate(cleaned)
+                        except Exception:
+                            pass
+                    kwargs = {}
+                    if cleaned.get('text'):
+                        kwargs['text'] = str(cleaned['text'])
+                    if cleaned.get('thought') is True:
+                        kwargs['thought'] = True
+                    if cleaned.get('thought_signature') is not None:
+                        kwargs['thought_signature'] = cleaned['thought_signature']
+                    return types.Part(**kwargs) if kwargs else None
+
+                def _v_supports_native_sys(model_name_str: str) -> bool:
+                    import re as _re_vsys
+                    ml = (model_name_str or "").strip().lower()
+                    if "/" in ml:
+                        ml = ml.rsplit("/", 1)[-1]
+                    m_g = _re_vsys.match(r"^gemma-(\d+)", ml)
+                    return not (m_g and int(m_g.group(1)) < 4)
+
+                def _v_append_turn(t_role: str, t_parts: list):
+                    if not t_parts:
+                        return
+                    if contents and contents[-1].role == t_role:
+                        merged_parts = list(getattr(contents[-1], 'parts', None) or []) + list(t_parts)
+                        contents[-1] = types.Content(role=t_role, parts=merged_parts)
+                    else:
+                        contents.append(types.Content(role=t_role, parts=list(t_parts)))
+
+                _vertex_use_native_sys = _v_supports_native_sys(model_name)
+                _vertex_sys_parts = []
                 contents = []
                 for msg_idx, msg in enumerate(messages):
                     role = msg.get('role', 'user')
-                    content = msg.get('content', '')
-                    
-                    # Debug logging (commented out)
-                    # if not self._is_stop_requested():
-                    #     print(f"   Debug: Message {msg_idx}: role={role}, content type={type(content).__name__}")
-                    #     if isinstance(content, list):
-                    #         print(f"   Debug: Content list has {len(content)} parts")
-                    #         for part_idx, part in enumerate(content):
-                    #             print(f"   Debug:   Part {part_idx}: type={type(part).__name__}, keys={list(part.keys()) if isinstance(part, dict) else 'N/A'}")
-                    #             if isinstance(part, dict) and part.get('type') in ['image', 'image_url']:
-                    #                 # Show what's in the image field
-                    #                 if 'image' in part:
-                    #                     img_data = part['image']
-                    #                     print(f"   Debug:     'image' key contains: type={type(img_data).__name__}, is_str={isinstance(img_data, str)}, starts_with_data={str(img_data).startswith('data:') if isinstance(img_data, str) else 'N/A'}, length={len(str(img_data)) if img_data else 0}")
-                    #                     if isinstance(img_data, dict):
-                    #                         print(f"   Debug:     'image' dict keys: {list(img_data.keys())}")
-                    #                 if 'image_url' in part:
-                    #                     img_url_data = part['image_url']
-                    #                     print(f"   Debug:     'image_url' key contains: type={type(img_url_data).__name__}")
-                    
-                    if role == 'system':
-                        # System messages become user messages with INSTRUCTIONS prefix
-                        contents.append(types.Content(role='user', parts=[types.Part(text=f"INSTRUCTIONS: {content}")]))
+                    msg_content = msg.get('content', '')
+
+                    if role in ('system', 'developer'):
+                        sys_txt = _v_extract_text(msg_content)
+                        if sys_txt.strip():
+                            _vertex_sys_parts.append(sys_txt)
+                    elif role in ('assistant', 'model'):
+                        m_parts = []
+                        raw_obj = msg.get('_raw_content_object')
+                        norm_parts = msg.get('parts')
+                        if raw_obj is not None and hasattr(raw_obj, 'parts'):
+                            for p in (raw_obj.parts or []):
+                                is_t = getattr(p, 'thought', False) is True
+                                if is_t and not getattr(p, 'thought_signature', None):
+                                    continue
+                                m_parts.append(p)
+                        elif isinstance(raw_obj, dict) and isinstance(raw_obj.get('parts'), list):
+                            for p in raw_obj['parts']:
+                                cp = _v_dict_to_part(p)
+                                if cp is not None:
+                                    m_parts.append(cp)
+                        elif isinstance(norm_parts, list):
+                            for p in norm_parts:
+                                cp = _v_dict_to_part(p)
+                                if cp is not None:
+                                    m_parts.append(cp)
+                        m_txt = _v_extract_text(msg_content)
+                        if m_txt and not any((not getattr(p, 'thought', False)) and getattr(p, 'text', None) for p in m_parts):
+                            m_parts.append(types.Part(text=m_txt))
+                        _v_append_turn('model', m_parts)
                     elif role == 'user':
-                        if isinstance(content, list):
-                            # Multi-part content (text + images)
-                            parts = []
-                            for part in content:
+                        parts = []
+                        if isinstance(msg.get('parts'), list):
+                            for p in msg['parts']:
+                                cp = _v_dict_to_part(p)
+                                if cp is not None:
+                                    parts.append(cp)
+                        elif isinstance(msg_content, list):
+                            for part in msg_content:
                                 if isinstance(part, dict):
                                     if part.get('type') == 'text':
                                         text_value = part.get('text', '')
-                                        if isinstance(text_value, str):
+                                        if isinstance(text_value, str) and text_value:
                                             parts.append(types.Part(text=text_value))
                                     elif part.get('type') in ['image_url', 'image']:
-                                        # Handle image - check both 'image_url' and 'image' keys
                                         url = ''
                                         if 'image_url' in part:
                                             image_url = part.get('image_url', {})
                                             url = image_url.get('url', '') if isinstance(image_url, dict) else image_url
                                         elif 'image' in part:
-                                            # Direct image key - can be dict or string
                                             image_data = part.get('image', '')
                                             if isinstance(image_data, dict):
-                                                # Image is a dict, try common keys: 'url', 'data', 'base64'
                                                 url = image_data.get('url', '') or image_data.get('data', '') or image_data.get('base64', '')
-                                                # If we got base64 without data: prefix, add it
-                                                if url and not url.startswith('data:'):
-                                                    # Detect mime type from the data or default to webp
-                                                    mime_type = 'image/webp'  # Default for your use case
-                                                    url = f'data:{mime_type};base64,{url}'
+                                                if url and not url.startswith(('data:', 'http://', 'https://', 'gs://')):
+                                                    url = f'data:image/webp;base64,{url}'
                                             else:
                                                 url = image_data
-                                        
-                                        if url and isinstance(url, str) and url.startswith('data:'):
-                                            import base64
-                                            mime_and_data = url.split(',', 1)
-                                            if len(mime_and_data) == 2:
-                                                base64_data = mime_and_data[1]
-                                                mime_type = 'image/jpeg'
-                                                if 'image/png' in mime_and_data[0]:
-                                                    mime_type = 'image/png'
-                                                elif 'image/webp' in mime_and_data[0]:
-                                                    mime_type = 'image/webp'
-                                                image_bytes = base64.b64decode(base64_data)
-                                                image_bytes, mime_type = self._coerce_nanogpt_input_image_to_webp(image_bytes, mime_type)
-                                                parts.append(types.Part(inline_data=types.Blob(mime_type=mime_type, data=image_bytes)))
-                                                if not self._is_stop_requested():
-                                                    print(f"   ✅ Added image to request (mime: {mime_type}, size: {len(image_bytes)} bytes)")
-                            if parts:
-                                contents.append(types.Content(role='user', parts=parts))
-                        elif isinstance(content, str):
-                            contents.append(types.Content(role='user', parts=[types.Part(text=content)]))
-                    elif role == 'assistant':
-                        contents.append(types.Content(role='model', parts=[types.Part(text=content)]))
-                
+                                        if url and isinstance(url, str):
+                                            if url.startswith('data:'):
+                                                import base64
+                                                mime_and_data = url.split(',', 1)
+                                                if len(mime_and_data) == 2:
+                                                    header_meta, base64_data = mime_and_data
+                                                    mime_type = 'image/jpeg'
+                                                    if ':' in header_meta:
+                                                        mime_type = header_meta.split(':', 1)[1].split(';', 1)[0].strip() or 'image/jpeg'
+                                                    image_bytes = base64.b64decode(base64_data)
+                                                    image_bytes, mime_type = self._coerce_nanogpt_input_image_to_webp(image_bytes, mime_type)
+                                                    parts.append(types.Part(inline_data=types.Blob(mime_type=mime_type, data=image_bytes)))
+                                                    if not self._is_stop_requested():
+                                                        print(f"   ✅ Added image to request (mime: {mime_type}, size: {len(image_bytes)} bytes)")
+                                            elif url.startswith(('http://', 'https://', 'gs://')):
+                                                if hasattr(types.Part, 'from_uri'):
+                                                    parts.append(types.Part.from_uri(file_uri=url, mime_type='image/jpeg'))
+                                                else:
+                                                    parts.append(types.Part(file_data=types.FileData(file_uri=url, mime_type='image/jpeg')))
+                                elif isinstance(part, str) and part:
+                                    parts.append(types.Part(text=part))
+                        else:
+                            u_txt = _v_extract_text(msg_content)
+                            if u_txt:
+                                parts.append(types.Part(text=u_txt))
+                        _v_append_turn('user', parts)
+
+                _vertex_system_instruction = "\n\n".join(_vertex_sys_parts) if _vertex_sys_parts else None
+                if not contents:
+                    contents = [types.Content(role='user', parts=[types.Part(text='.')])]
+                elif contents[0].role == 'model':
+                    contents.insert(0, types.Content(role='user', parts=[types.Part(text='Context:')]))
                 # Check if safety settings are disabled via config (from GUI)
                 disable_safety_env = os.getenv("DISABLE_GEMINI_SAFETY", "0")
                 disable_safety = disable_safety_env in ("1", "true", "True", "TRUE")
@@ -16963,6 +17069,13 @@ class UnifiedClient:
                         except Exception as _tc_err2:
                             print(f"⚠️ Could not build Vertex ThinkingConfig: {_tc_err2}")
 
+                if _vertex_system_instruction:
+                    if _vertex_use_native_sys:
+                        config_params["system_instruction"] = _vertex_system_instruction
+                    else:
+                        _v_prefix = f"INSTRUCTIONS: {_vertex_system_instruction}\n\n"
+                        _v_first_parts = [types.Part(text=_v_prefix)] + list(getattr(contents[0], 'parts', None) or [])
+                        contents[0] = types.Content(role='user', parts=_v_first_parts)
                 if uses_gemini_thinking_level(model_name):
                     omit_gemini_legacy_parameters(config_params, model_name)
                 self._apply_gemini_long_decode(config_params, model_name, _requested_max, route="Vertex AI")
@@ -23478,184 +23591,364 @@ class UnifiedClient:
                         _think = self._get_thinking_status_label()
                         print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
 
-                    # Prepare content based on whether we have images
+                    # [patch_gemini v3: native system_instruction + multimodal/tool turn normalization]
+                    def _extract_msg_text(val) -> str:
+                        if val is None:
+                            return ""
+                        if isinstance(val, str):
+                            return val
+                        if isinstance(val, list):
+                            chunks = []
+                            for item in val:
+                                if isinstance(item, dict):
+                                    t = item.get('text')
+                                    if t:
+                                        chunks.append(str(t))
+                                elif isinstance(item, str) and item:
+                                    chunks.append(item)
+                            return "\n".join(chunks)
+                        return str(val)
+
+                    def _decode_sig_bytes(ts):
+                        import base64
+                        import re as _re_sig
+                        if ts is None:
+                            return None
+                        if isinstance(ts, (bytes, bytearray)):
+                            return bytes(ts)
+                        if isinstance(ts, dict):
+                            if ts.get('_type') == 'bytes' and ts.get('data'):
+                                return base64.b64decode(ts['data'])
+                            return None
+                        if isinstance(ts, str):
+                            s = "".join(ts.split())
+                            if s == "skip_thought_signature_validator":
+                                return b"skip_thought_signature_validator"
+                            if len(s) >= 16 and len(s) % 4 == 0:
+                                if _re_sig.fullmatch(r"[A-Za-z0-9+/]+={0,2}", s):
+                                    try:
+                                        return base64.b64decode(s, validate=True)
+                                    except Exception:
+                                        pass
+                                elif _re_sig.fullmatch(r"[A-Za-z0-9_-]+={0,2}", s) and ("-" in s or "_" in s):
+                                    try:
+                                        return base64.urlsafe_b64decode(s)
+                                    except Exception:
+                                        pass
+                            return ts.encode('utf-8')
+                        return ts
+
+                    def _dict_to_part(p_dict):
+                        if not isinstance(p_dict, dict):
+                            return p_dict
+                        is_thought = p_dict.get('thought', False) is True
+                        raw_sig = p_dict.get('thought_signature') or p_dict.get('thoughtSignature')
+                        if is_thought and not raw_sig:
+                            return None
+
+                        cleaned = dict(p_dict)
+                        if 'type' in cleaned and cleaned.get('type') == 'text' and 'text' in cleaned and len(cleaned) <= 2:
+                            cleaned = {'text': str(cleaned['text'])}
+                        elif 'type' in cleaned and cleaned.get('type') in ('image_url', 'image'):
+                            return None
+
+                        if 'thought_signature' in cleaned or 'thoughtSignature' in cleaned:
+                            sig_val = _decode_sig_bytes(raw_sig)
+                            cleaned.pop('thoughtSignature', None)
+                            if sig_val is not None:
+                                cleaned['thought_signature'] = sig_val
+                        if 'inline_data' in cleaned or 'inlineData' in cleaned:
+                            idata = dict(cleaned.get('inline_data') or cleaned.get('inlineData') or {})
+                            raw_data = idata.get('data', b'')
+                            if isinstance(raw_data, str):
+                                import base64
+                                if raw_data.startswith('data:') and ',' in raw_data:
+                                    hdr, raw_data = raw_data.split(',', 1)
+                                    if not idata.get('mime_type') and not idata.get('mimeType') and ':' in hdr:
+                                        idata['mime_type'] = hdr.split(':', 1)[1].split(';', 1)[0]
+                                idata['data'] = base64.b64decode(raw_data)
+                            cleaned.pop('inlineData', None)
+                            cleaned['inline_data'] = idata
+
+                        if is_thought:
+                            cleaned.pop('text', None)
+
+                        if hasattr(types.Part, 'model_validate'):
+                            try:
+                                return types.Part.model_validate(cleaned)
+                            except Exception:
+                                pass
+
+                        kwargs = {}
+                        if cleaned.get('text'):
+                            kwargs['text'] = str(cleaned['text'])
+                        if cleaned.get('thought') is True:
+                            kwargs['thought'] = True
+                        if cleaned.get('thought_signature') is not None:
+                            kwargs['thought_signature'] = cleaned['thought_signature']
+                        if isinstance(cleaned.get('inline_data'), dict):
+                            idata = cleaned['inline_data']
+                            kwargs['inline_data'] = types.Blob(
+                                mime_type=idata.get('mime_type') or idata.get('mimeType') or 'image/png',
+                                data=idata.get('data', b''),
+                            )
+                        return types.Part(**kwargs) if kwargs else None
+
+                    def _convert_part_item(p_item):
+                        if p_item is None:
+                            return None
+                        if isinstance(p_item, dict):
+                            return _dict_to_part(p_item)
+                        if isinstance(p_item, str):
+                            return types.Part(text=p_item) if p_item else None
+                        is_thought = getattr(p_item, 'thought', False) is True
+                        has_sig = bool(getattr(p_item, 'thought_signature', None))
+                        if is_thought and not has_sig:
+                            return None
+                        return p_item
+
+                    def _supports_native_sys_instr(model_name_str: str) -> bool:
+                        import re as _re_sys
+                        ml = (model_name_str or "").strip().lower()
+                        if "/" in ml:
+                            ml = ml.rsplit("/", 1)[-1]
+                        # Gemma 1/2/3 reject system_instruction; Gemma 4+ and all Gemini models support it
+                        m_gemma = _re_sys.match(r"^gemma-(\d+)", ml)
+                        if m_gemma and int(m_gemma.group(1)) < 4:
+                            return False
+                        return True
+
+                    _use_native_sys = _supports_native_sys_instr(request_model)
+
+                    # Extract system/developer prompt natively
+                    system_instruction = None
+                    system_parts = []
+                    for msg in messages:
+                        if msg.get('role') in ('system', 'developer'):
+                            c_txt = _extract_msg_text(msg.get('content', ''))
+                            if c_txt.strip():
+                                system_parts.append(c_txt)
+                    if system_parts:
+                        system_instruction = "\n\n".join(system_parts)
+
+                    # Prepare content preserving both images AND structured assistant/tool turns
                     contents = []
-                    has_raw_objects = any(msg.get('_raw_content_object') for msg in messages)
-                    
-                    if has_images:
-                        # Handle image content
-                        contents = self._prepare_gemini_image_content(messages, image_base64)
-                    elif has_raw_objects:
-                        # Handle raw objects (thought signatures) for Gemini 3
-                        # We need to construct contents list respecting the raw objects
-                        for msg in messages:
-                            role = msg['role']
-                            content = msg.get('content', '')  # Content might be omitted when we have raw_obj
+                    has_structured_assistant = any(
+                        msg.get('_raw_content_object') is not None
+                        or isinstance(msg.get('parts'), list)
+                        for msg in messages
+                    )
+
+                    if has_images and not has_structured_assistant:
+                        # Strip system/developer here so _prepare_gemini_image_content never duplicates it
+                        image_msgs = [m for m in messages if m.get('role') not in ('system', 'developer')]
+                        contents = self._prepare_gemini_image_content(image_msgs, image_base64)
+                    elif has_structured_assistant or has_images:
+                        last_user_idx = max(
+                            (i for i, m in enumerate(messages) if m.get('role') == 'user'),
+                            default=-1,
+                        )
+                        for idx_m, msg in enumerate(messages):
+                            role = msg.get('role', 'user')
+                            if role in ('system', 'developer'):
+                                continue
+
+                            content_raw = msg.get('content', '')
+                            content_text = _extract_msg_text(content_raw)
                             raw_obj = msg.get('_raw_content_object')
-                            
-                            if raw_obj and role == 'assistant':
-                                # For assistant messages with raw objects, use the original content format
-                                # The raw_obj should be the original candidate.content from Gemini
-                                # NOTE: We don't need 'content' field since it's already in parts[0].text
-                                
-                                # Debug: Log the type of raw_obj (commented out)
-                                # print(f"   🔍 Processing raw_obj of type: {type(raw_obj)}")
-                                # if isinstance(raw_obj, dict) and 'parts' in raw_obj:
-                                #     print(f"      Dict with {len(raw_obj.get('parts', []))} parts")
-                                #     for i, part in enumerate(raw_obj.get('parts', [])):
-                                #         if isinstance(part, dict):
-                                #             print(f"         Part {i}: thought={part.get('thought', False)}, has_text={'text' in part}, has_signature={'thought_signature' in part}")
-                                
-                                # Check if this is the original Google SDK Content object
+                            norm_parts = msg.get('parts')
+
+                            if role in ('assistant', 'model') and raw_obj is not None:
                                 if hasattr(raw_obj, 'parts'):
-                                    # This is the original Google SDK object
-                                    # We need to filter out reasoning parts even from SDK objects
-                                    from google.genai import types
                                     filtered_parts = []
-                                    for part in raw_obj.parts:
-                                        # Check if this part is a reasoning part
-                                        if hasattr(part, 'thought') and part.thought == True:
-                                            # print(f"   🚫 Filtering out SDK reasoning part to avoid confusion")
-                                            continue
-                                        filtered_parts.append(part)
-                                    
+                                    for part in (raw_obj.parts or []):
+                                        cp = _convert_part_item(part)
+                                        if cp is not None:
+                                            filtered_parts.append(cp)
                                     if filtered_parts:
-                                        # Create new Content object with filtered parts
                                         try:
-                                            filtered_content = types.Content(role=raw_obj.role if hasattr(raw_obj, 'role') else 'model', parts=filtered_parts)
-                                            # print(f"   🧠 Using filtered Google SDK Content object (kept {len(filtered_parts)} parts, filtered out {len(raw_obj.parts) - len(filtered_parts)} reasoning parts)")
-                                            contents.append(filtered_content)
+                                            contents.append(types.Content(
+                                                role=raw_obj.role if hasattr(raw_obj, 'role') and raw_obj.role else 'model',
+                                                parts=filtered_parts
+                                            ))
                                         except Exception as e:
                                             print(f"   ❌ Failed to create filtered Content object: {e}")
-                                            contents.append(raw_obj)  # Fallback to original
-                                    else:
-                                        print(f"   ⚠️ All parts were reasoning parts in SDK object, skipping")
-                                        # Need to add something for the message
-                                        if content:
-                                            contents.append({'role': 'model', 'parts': [{'text': content}]})
-                                elif isinstance(raw_obj, dict):
-                                    # This is a serialized version, we need to reconstruct proper Part objects
-                                    # IMPORTANT: The 'content' field in the message is redundant when we have parts
-                                    # We should only use the text from parts to avoid duplication
-                                    from google.genai import types
+                                            contents.append(raw_obj)
+                                    elif content_text:
+                                        contents.append({'role': 'model', 'parts': [{'text': content_text}]})
+                                elif isinstance(raw_obj, dict) and isinstance(raw_obj.get('parts'), list):
                                     parts_to_send = []
-                                    
-                                    # Check if raw_obj has 'parts' array (properly serialized format)
-                                    if 'parts' in raw_obj and isinstance(raw_obj['parts'], list):
-                                        # Reconstruct Part objects from the serialized format
-                                        # IMPORTANT: Filter out reasoning parts (thought: true) to avoid sending internal reasoning back
-                                        for part_data in raw_obj['parts']:
-                                            if isinstance(part_data, dict):
-                                                # Skip parts that are marked as thoughts (internal reasoning)
-                                                # These should not be sent back to the API as they can confuse the model
-                                                if part_data.get('thought', False) == True:
-                                                    # print(f"   🚫 Skipping reasoning part (thought: true) to avoid confusion")
-                                                    continue
-                                                
-                                                # CRITICAL: thought_signature and text are in SEPARATE Parts!
-                                                # According to Google docs, don't merge a Part containing a signature
-                                                # with one that does not. Create separate Part objects.
-                                                
-                                                # Handle thought_signature - CRITICAL for Gemini 3
-                                                if 'thought_signature' in part_data:
-                                                    thought_sig = part_data['thought_signature']
-                                                elif 'thoughtSignature' in part_data:
-                                                    thought_sig = part_data['thoughtSignature']
-                                                else:
-                                                    thought_sig = None
+                                    for part_data in raw_obj['parts']:
+                                        cp = _convert_part_item(part_data)
+                                        if cp is not None:
+                                            parts_to_send.append(cp)
+                                    if parts_to_send:
+                                        has_non_thought_content = any(
+                                            (not getattr(p, 'thought', False)) and (
+                                                getattr(p, 'text', None)
+                                                or getattr(p, 'function_call', None) is not None
+                                                or getattr(p, 'inline_data', None) is not None
+                                                or getattr(p, 'file_data', None) is not None
+                                            )
+                                            for p in parts_to_send
+                                        )
+                                        if (not has_non_thought_content) and content_text:
+                                            parts_to_send.append(types.Part(text=content_text))
+                                        try:
+                                            contents.append(types.Content(role='model', parts=parts_to_send))
+                                        except Exception as e:
+                                            print(f"   ❌ Failed to create Content object: {e}")
+                                            fallback_parts = [{'text': p.text} for p in parts_to_send if getattr(p, 'text', None)]
+                                            if fallback_parts:
+                                                contents.append({'role': 'model', 'parts': fallback_parts})
+                                    elif content_text:
+                                        contents.append({'role': 'model', 'parts': [{'text': content_text}]})
+                                elif content_text:
+                                    contents.append({'role': 'model', 'parts': [{'text': content_text}]})
 
-                                                if thought_sig is not None:
-                                                    # Deserialize bytes if needed
-                                                    if isinstance(thought_sig, dict) and thought_sig.get('_type') == 'bytes':
-                                                        import base64
-                                                        thought_sig_bytes = base64.b64decode(thought_sig['data'])
-                                                        # Create a Part with ONLY thought_signature (no text)
-                                                        try:
-                                                            sig_part = types.Part(thought_signature=thought_sig_bytes)
-                                                            parts_to_send.append(sig_part)
-                                                        except Exception as e:
-                                                            print(f"   ❌ Failed to create Part with thought_signature: {e}")
-                                                    else:
-                                                        try:
-                                                            sig_part = types.Part(thought_signature=thought_sig)
-                                                            parts_to_send.append(sig_part)
-                                                        except Exception as e:
-                                                            print(f"   ❌ Failed to create Part with thought_signature: {e}")
-                                                
-                                                # Add text if present (use from parts, NOT from content field)
-                                                # Text goes in a SEPARATE Part from thought_signature
-                                                if 'text' in part_data and part_data['text']:
-                                                    try:
-                                                        text_part = types.Part(text=part_data['text'])
-                                                        parts_to_send.append(text_part)
-                                                        # print(f"   📝 Added Part with text from part_data ({len(part_data['text'])} chars)")
-                                                    except Exception as e:
-                                                        print(f"   ❌ Failed to create Part with text: {e}")
-                                        
-                                        if parts_to_send:
-                                            # Check if we have any text Part - if not, add content as fallback
-                                            has_text_part = any(hasattr(p, 'text') and p.text for p in parts_to_send)
-                                            if not has_text_part and content:
-                                                # Add content as text Part
-                                                try:
-                                                    text_part = types.Part(text=content)
-                                                    parts_to_send.append(text_part)
-                                                    # print(f"   📝 Added content as text Part (no text in parts)")
-                                                except Exception as e:
-                                                    print(f"   ❌ Failed to create text Part from content: {e}")
-                                            
-                                            # print(f"   🧠 Created {len(parts_to_send)} Part objects for Gemini 3")
-                                            # Create Content object with the Part objects
-                                            try:
-                                                content_obj = types.Content(role='model', parts=parts_to_send)
-                                                contents.append(content_obj)
-                                                # print(f"   ✅ Created Content object with Part objects containing thought signatures")
-                                            except Exception as e:
-                                                print(f"   ❌ Failed to create Content object: {e}")
-                                                # Fallback to dict format
-                                                contents.append({
-                                                    'role': 'model',
-                                                    'parts': [{'text': p.text if hasattr(p, 'text') else p.get('text', '')} for p in parts_to_send]
-                                                })
-                                        else:
-                                            # All parts were filtered out (they were all reasoning parts)
-                                            # Use the message content as fallback
-                                            print(f"   ⚠️ All parts were reasoning parts, using message content as fallback")
-                                            if content:
-                                                contents.append({
-                                                    'role': 'model',
-                                                    'parts': [{'text': content}]
-                                                })
-                                    else:
-                                        # No parts array found - fallback: just include the text content
-                                        contents.append({
-                                            'role': 'model',
-                                            'parts': [{'text': content}]
-                                        })
-                                else:
-                                    # Fallback: just send the text without thought signature
-                                    contents.append({
-                                        'role': 'model',
-                                        'parts': [{'text': content}]
-                                    })
+                            elif isinstance(norm_parts, list):
+                                gemini_role = 'model' if role in ('assistant', 'model') else 'user'
+                                parts_to_send = []
+                                for p_item in norm_parts:
+                                    cp = _convert_part_item(p_item)
+                                    if cp is not None:
+                                        parts_to_send.append(cp)
+                                if parts_to_send:
+                                    if content_text and not any(
+                                        (not getattr(p, 'thought', False)) and (
+                                            getattr(p, 'text', None)
+                                            or getattr(p, 'function_call', None) is not None
+                                            or getattr(p, 'function_response', None) is not None
+                                            or getattr(p, 'inline_data', None) is not None
+                                            or getattr(p, 'file_data', None) is not None
+                                        )
+                                        for p in parts_to_send
+                                    ):
+                                        parts_to_send.append(types.Part(text=content_text))
+                                    try:
+                                        contents.append(types.Content(role=gemini_role, parts=parts_to_send))
+                                    except Exception:
+                                        fallback_parts = [{'text': p.text} for p in parts_to_send if getattr(p, 'text', None)]
+                                        if fallback_parts:
+                                            contents.append({'role': gemini_role, 'parts': fallback_parts})
+                                elif content_text:
+                                    contents.append({'role': gemini_role, 'parts': [{'text': content_text}]})
+
+                            elif role == 'user' and (isinstance(content_raw, list) or (image_base64 is not None and idx_m == last_user_idx)):
+                                msg_img_b64 = image_base64 if idx_m == last_user_idx else None
+                                img_turns = self._prepare_gemini_image_content([msg], msg_img_b64)
+                                if isinstance(img_turns, list):
+                                    contents.extend(img_turns)
+                                elif img_turns is not None:
+                                    contents.append(img_turns)
                             else:
-                                # Standard text message without raw objects
-                                if role == 'system':
-                                    # System prompt
-                                    contents.append({'role': 'user', 'parts': [{'text': f"INSTRUCTIONS: {content}"}]})
-                                elif role == 'user':
-                                    contents.append({'role': 'user', 'parts': [{'text': content}]})
-                                elif role == 'assistant':
-                                    contents.append({'role': 'model', 'parts': [{'text': content}]})
+                                gemini_role = 'model' if role in ('assistant', 'model') else 'user'
+                                if content_text:
+                                    contents.append({'role': gemini_role, 'parts': [{'text': content_text}]})
+
+                        if image_base64 is not None and last_user_idx == -1:
+                            img_turns = self._prepare_gemini_image_content([], image_base64)
+                            if isinstance(img_turns, list):
+                                contents.extend(img_turns)
+                            elif img_turns is not None:
+                                contents.append(img_turns)
                     else:
-                        # text-only: use formatted prompt
-                        formatted_prompt = self._format_prompt(messages, style='gemini')
-                        # CRITICAL: Ensure contents is a list, not a string!
-                        if isinstance(formatted_prompt, str):
-                            # If _format_prompt returned a string, wrap it in proper message format
-                            contents = [{'role': 'user', 'parts': [{'text': formatted_prompt}]}]
+                        # Text-only native multi-turn payload (no SystemToUser merge)
+                        for msg in messages:
+                            role = msg.get('role', 'user')
+                            if role in ('system', 'developer'):
+                                continue
+                            text_str = _extract_msg_text(msg.get('content', ''))
+                            if not text_str:
+                                continue
+                            gemini_role = 'model' if role in ('assistant', 'model') else 'user'
+                            contents.append({'role': gemini_role, 'parts': [{'text': text_str}]})
+
+                    # Normalize turns for strict Gemini generateContent alternation rules
+                    _PART_DATA_KEYS = (
+                        'text', 'inline_data', 'inlineData', 'file_data', 'fileData',
+                        'function_call', 'functionCall', 'function_response', 'functionResponse',
+                        'executable_code', 'executableCode', 'code_execution_result', 'codeExecutionResult',
+                        'thought_signature', 'thoughtSignature',
+                    )
+
+                    def _to_part_obj(p):
+                        if not isinstance(p, dict):
+                            return types.Part(text=p) if isinstance(p, str) else p
+                        return _dict_to_part(p)
+
+                    _clean_contents = []
+                    for _turn in (contents if isinstance(contents, list) else [contents]):
+                        if _turn is None:
+                            continue
+                        if isinstance(_turn, dict) and ('parts' in _turn or 'role' in _turn):
+                            _t_role = _turn.get('role', 'user')
+                            _t_parts = _turn.get('parts') or []
+                        elif hasattr(_turn, 'parts'):
+                            _t_role = getattr(_turn, 'role', 'user') or 'user'
+                            _t_parts = list(getattr(_turn, 'parts', None) or [])
                         else:
-                            contents = formatted_prompt
+                            # Wrap flat Part, part-dict, string, or PIL.Image from _prepare_gemini_image_content
+                            _t_role = 'user'
+                            _t_parts = [_turn]
+
+                        _valid_parts = []
+                        for _p in _t_parts:
+                            if isinstance(_p, dict):
+                                if any(_p.get(k) for k in _PART_DATA_KEYS):
+                                    _valid_parts.append(_p)
+                            elif isinstance(_p, str):
+                                if _p:
+                                    _valid_parts.append(_p)
+                            elif hasattr(_p, 'text') or hasattr(_p, 'inline_data') or hasattr(_p, 'file_data') or hasattr(_p, 'function_call') or hasattr(_p, 'function_response') or hasattr(_p, 'thought_signature'):
+                                if any(getattr(_p, k, None) not in (None, '') for k in _PART_DATA_KEYS):
+                                    _valid_parts.append(_p)
+                            elif _p is not None:
+                                _valid_parts.append(_p)
+                        if not _valid_parts:
+                            continue
+                        if _clean_contents:
+                            _prev = _clean_contents[-1]
+                            _prev_role = _prev.get('role') if isinstance(_prev, dict) else getattr(_prev, 'role', None)
+                            if _prev_role == _t_role:
+                                _prev_parts = list(_prev.get('parts') or []) if isinstance(_prev, dict) else list(getattr(_prev, 'parts', None) or [])
+                                if all(isinstance(x, dict) for x in _prev_parts) and all(isinstance(x, dict) for x in _valid_parts):
+                                    _clean_contents[-1] = {'role': _t_role, 'parts': _prev_parts + _valid_parts}
+                                else:
+                                    _merged_objs = [o for o in (_to_part_obj(x) for x in (_prev_parts + _valid_parts)) if o is not None]
+                                    _clean_contents[-1] = types.Content(role=_t_role, parts=_merged_objs)
+                                continue
+                        if isinstance(_turn, dict) and ('parts' in _turn or 'role' in _turn):
+                            _clean_contents.append({'role': _t_role, 'parts': _valid_parts})
+                        else:
+                            _part_objs = [o for o in (_to_part_obj(x) for x in _valid_parts) if o is not None]
+                            if _part_objs:
+                                _clean_contents.append(types.Content(role=_t_role, parts=_part_objs))
+
+                    contents = _clean_contents
+
+                    if not contents:
+                        contents = [{'role': 'user', 'parts': [{'text': '.'}]}]
+                    else:
+                        _first_role = contents[0].get('role') if isinstance(contents[0], dict) else getattr(contents[0], 'role', 'user')
+                        if _first_role == 'model':
+                            contents.insert(0, {'role': 'user', 'parts': [{'text': 'Context:'}]})
+
+                    if system_instruction:
+                        if _use_native_sys:
+                            generation_config_params["system_instruction"] = system_instruction
+                        else:
+                            # Gemma < 4 does not support system_instruction; prepend to first user turn
+                            _prefix = f"INSTRUCTIONS: {system_instruction}\n\n"
+                            _first_turn = contents[0]
+                            if isinstance(_first_turn, dict):
+                                _first_parts = list(_first_turn.get('parts') or [])
+                                _first_parts.insert(0, {'text': _prefix})
+                                contents[0] = {'role': 'user', 'parts': _first_parts}
+                            else:
+                                _first_parts = [types.Part(text=_prefix)] + list(getattr(_first_turn, 'parts', None) or [])
+                                contents[0] = types.Content(role='user', parts=_first_parts)
+
                     self._apply_gemini_long_decode(generation_config_params, request_model, max_tokens)
                     # Only add thinking_config if the model supports it
                     if supports_thinking:
