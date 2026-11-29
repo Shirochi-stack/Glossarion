@@ -42,7 +42,9 @@ def _plan_chips(view) -> list:
     import flet as ft
 
     rows = [c for c in TC._plan_box(view) if isinstance(c, ft.Row)]
-    return [c for row in rows for c in row.controls if isinstance(c, ft.Chip)]
+    # the Interactive Images row (plan_images.PlanImagesControls) is its own row, not one of the setting chips
+    return [c for row in rows for c in row.controls
+            if isinstance(c, ft.Chip) and not str(c.key).startswith("plan-images")]
 
 
 def _result_card(view):

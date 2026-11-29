@@ -2363,6 +2363,25 @@ class ChatView:
                                  on_click=lambda e: self.open_chat_settings(), key=f"{key}-policy"))
         return chips
 
+    def _plan_images_row(self) -> Any:
+        """The Plan card's Interactive Images row (``plan_images.PlanImagesControls``: ON / OFF button · Image keys ·
+        styles chip); one instance per chat view, re-read from the config at each card build."""
+        from glossarion_mobile.ui.chat.plan_images import EnvToolsContext, PlanImagesControls
+
+        controls = getattr(self, "_plan_images", None)
+        if controls is None:
+            factory = getattr(self.env, "tools_context", None) if self.env is not None else None
+            try:
+                ctx = factory() if callable(factory) else None
+            except Exception:
+                ctx = None
+            controls = self._plan_images = PlanImagesControls(
+                ctx if ctx is not None else EnvToolsContext(self.env),
+                navigate=lambda route, params=None: self.navigate(route, params))
+        else:
+            controls.refresh(push=False)
+        return controls.controls
+
     def _plan_controls(self, plan: dict, card: Any = None, *, panel: Optional[RunOptionsPanel] = None,
                        resume_item: Any = None) -> list:
         from glossarion_mobile.ui.chat.output_modes import output_mode as _output_mode
@@ -2442,6 +2461,7 @@ class ChatView:
             facts,
             conversion,
             ft.Row(chips, wrap=True, spacing=6, run_spacing=6),
+            self._plan_images_row(),
             closes_on_tap_away(panel.control),
             ft.Row(buttons, wrap=True, spacing=4),
         ]
