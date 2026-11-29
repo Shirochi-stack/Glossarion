@@ -40,7 +40,9 @@ def _png(color=(200, 20, 20)):
 
 def test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths():
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 408
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 188
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 205
+    assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT.endswith('Appearance: {character_profile}\n{reference_list}')
+    assert 'reference_list' in core.REFERENCE_PLACEHOLDERS
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT) == 119
     assert core.placeholder_default('gender_line') == 'Gender: {gender}' and len(core.placeholder_default('gender_line')) == 16
     assert core.placeholder_default('character_profile_line') == '{name}: {profile}'
@@ -249,6 +251,45 @@ def test_the_reference_request_is_the_filled_template_and_drops_the_lines_that_a
     assert core.reference_request_text(cleared, 'Mira', '', 'Tall.').startswith('Character reference sheet of Mira')
 
 
+def test_the_previous_reference_prompt_becomes_the_new_one_but_an_edited_one_stays():
+    new = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT
+    previous = new.replace('\n{reference_list}', '')
+    assert len(previous) == 188
+    assert core.settings_from_config({'interactive_images_reference_prompt': previous}).reference_prompt == new
+    edited = previous + '\nNo text.'
+    assert core.settings_from_config({'interactive_images_reference_prompt': edited}).reference_prompt == edited
+    assert core.settings_from_config({'interactive_images_reference_prompt': new}).reference_prompt == new
+    # a stored profile set (the Characters / prompt profiles) is upgraded the same way
+    assert core.upgrade_old_reference_prompt(previous) == new and core.upgrade_old_reference_prompt(edited) == edited
+
+
+def test_the_reference_list_expands_like_a_chapter_request_and_is_removed_when_empty():
+    settings = core.settings_from_config({})
+    picked = [(None, 'references/style_1.png'), ('Hana', 'references/hana_1.png')]
+    text = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.', picked)
+    assert text == ("Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: full "
+                    "body, front view, neutral pose, plain light background, no text.\nMira: a young mage\n"
+                    "Appearance: Tall.\nImage 1: art style\nImage 2: Hana")
+    assert core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.') == core.reference_request_text(
+        settings, 'Mira', 'Mira: a young mage', 'Tall.', []) and not text.endswith('\n')
+
+
+def test_own_art_references_are_the_style_images_then_other_characters_user_images_never_drawn_ones():
+    refs = {'characters': {'Mira': ['r/mira_1.png', 'r/mira_d.png'], 'Hana': ['r/hana_1.png', 'r/hana_2.png'],
+                           'Tomas': ['r/tomas_d.png'], 'Eli': ['r/eli_1.png']},
+            'style': ['r/style_1.png'], 'generated': ['r/mira_d.png', 'r/tomas_d.png']}
+    assert core.own_art_references(refs, 'Mira', 10) == [
+        (None, 'r/style_1.png'), ('Hana', 'r/hana_1.png'), ('Eli', 'r/eli_1.png'), ('Hana', 'r/hana_2.png')]
+    assert core.own_art_references(refs, 'mira', 3) == [(None, 'r/style_1.png'), ('Hana', 'r/hana_1.png'),
+                                                         ('Eli', 'r/eli_1.png')]
+    assert core.own_art_references(refs, 'Mira', 0) == []
+    assert core.own_art_references({'characters': {'Tomas': ['r/t_d.png']}, 'generated': ['r/t_d.png']}, 'Mira', 5) == []
+    assert core.has_own_art(refs) and not core.has_own_art({'characters': {'Tomas': ['r/t_d.png']}, 'generated': ['r/t_d.png']})
+    assert core.characters_with_own_art(refs, ['Mira', 'Tomas', 'Hana']) == ['Mira', 'Hana']
+    assert core.own_art_note(refs, ['Mira', 'Tomas', 'Hana', 'Zed', 'Q']) == '2 of 5 have your art — they are not drawn'
+    assert core.own_art_note(refs, ['Tomas']) == ''
+
+
 def test_the_gender_line_is_sent_only_for_a_confident_gender_and_is_editable():
     settings = core.settings_from_config({})
     assert core.gender_line_text('female', settings) == 'Gender: female'
@@ -428,7 +469,7 @@ def test_a_character_with_images_of_its_own_gets_no_picture_and_an_edited_profil
     assert refs['profiles']['Tomas']['text'] == PROFILE_REPLY
     assert not [r for r in fleet.of('text', runner.PROFILE_CONTEXT) if 'Hana' in fleet.text(r)]      # no request for her profile
     hana_art = [fleet.text(r) for r in fleet.of('image') if 'Hana' in fleet.text(r)]
-    assert hana_art and hana_art[0].endswith('Appearance: My own Hana.')                  # the picture uses her edited text
+    assert hana_art and hana_art[0].endswith('Appearance: My own Hana.\nImage 1: Tomas')   # the picture uses her edited text
 
 
 def test_regenerate_replaces_an_edited_profile_and_only_the_pictures_glossarion_drew(book):
@@ -477,6 +518,54 @@ def test_the_profile_request_carries_the_users_images_after_the_filled_prompt_an
     # a character without images of its own: a plain string
     assert _profile_content(plain) == [plain.text(plain.of('text', runner.PROFILE_CONTEXT)[0])]
     assert isinstance(_profile_content(plain)[0], str)
+
+
+def _art_content(fleet):
+    return [r['messages'][-1]['content'] for r in fleet.of('image')]
+
+
+def test_the_reference_art_request_attaches_the_users_style_and_other_characters_art_only(book):
+    refs = core.empty_references()
+    core.add_reference_image(str(book), refs, None, None, data=_png((1, 1, 1)), ext='.png')
+    core.add_reference_image(str(book), refs, None, 'Mira', data=_png((2, 2, 2)), ext='.png')
+    core.add_reference_image(str(book), refs, None, 'Tomas', data=_png((3, 3, 3)), ext='.png')
+    core.add_generated_image(str(book), refs, 'Tomas', _png((9, 9, 9)), 'png')        # drawn: never attached
+    core.save_references(str(book), refs)
+    fleet = Fleet()
+    _build(book, fleet, names=['Mira', 'Hana'], steps=('art',))                      # Mira has art of her own: skipped
+    (hana,) = _art_content(fleet)
+    # the request: the filled template (its {reference_list} lines) + the style image, Mira's and Tomas' own (not the drawn one)
+    assert [p['type'] for p in hana] == ['text', 'image_url', 'image_url', 'image_url']
+    expected = core.reference_request_text(core.settings_from_config(CONFIG), 'Hana', 'Hana', '', [
+        (None, 'x'), ('Mira', 'x'), ('Tomas', 'x')])
+    assert hana[0]['text'] == expected
+    assert expected.endswith('Image 1: art style\nImage 2: Mira\nImage 3: Tomas')
+    assert all(p['image_url']['url'].startswith('data:image/png;base64,') for p in hana[1:])
+    import base64
+    sent = [base64.b64decode(p['image_url']['url'].split(',', 1)[1]) for p in hana[1:]]
+    assert _png((9, 9, 9)) not in sent and sent == [_png((1, 1, 1)), _png((2, 2, 2)), _png((3, 3, 3))]
+
+
+def test_the_reference_art_images_stop_at_the_reference_limit_and_none_means_the_old_request(book):
+    refs = core.empty_references()
+    for k in range(3):
+        core.add_reference_image(str(book), refs, None, None, data=_png((k, 5, 5)), ext='.png')
+    core.add_reference_image(str(book), refs, None, 'Mira', data=_png((7, 7, 7)), ext='.png')
+    core.save_references(str(book), refs)
+    fleet = Fleet()
+    _build(book, fleet, config=dict(CONFIG, interactive_images_max_references=2), names=['Hana'], steps=('art',))
+    (content,) = _art_content(fleet)
+    assert len(content) == 3 and content[0]['text'].endswith('Image 1: art style\nImage 2: art style')
+    # no user images at all: one text part, no reference lines (the request the old default sent)
+    plain_book = book.parent / 'plain'
+    plain_book.mkdir()
+    for name in ('glossary.csv', 'response_001_ch1.html', 'translation_progress.json'):
+        (plain_book / name).write_bytes((book / name).read_bytes())
+    plain = Fleet()
+    _build(plain_book, plain, names=['Hana'], steps=('art',))
+    (content,) = _art_content(plain)
+    assert [p['type'] for p in content] == ['text'] and 'Image' not in content[0]['text']
+    assert content[0]['text'] == core.reference_request_text(core.settings_from_config(CONFIG), 'Hana', 'Hana', '')
 
 
 def test_the_profile_images_stop_at_the_reference_limit(book):

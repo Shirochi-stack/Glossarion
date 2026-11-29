@@ -525,7 +525,7 @@ IMAGE_PLACEHOLDERS = ('scene_prompt', 'characters', 'art_style', 'glossary_entri
 CSS_PLACEHOLDERS = ('user_request', 'css_classes')
 #: The character profile prompt and the character reference (art) prompt: one character per request.
 PROFILE_PLACEHOLDERS = ('character_name', 'glossary_entry', 'gender', 'passages')
-REFERENCE_PLACEHOLDERS = ('art_style', 'character_name', 'glossary_entry', 'character_profile')
+REFERENCE_PLACEHOLDERS = ('art_style', 'character_name', 'glossary_entry', 'character_profile', 'reference_list')
 REFERENCE_LINE_PLACEHOLDERS = ('n', 'name')
 #: Placeholders whose template line is removed when they expand to nothing (the glossary placeholders'
 #: rule: an empty text removes the line), so the default "Characters" mode and a scene without characters
@@ -1012,6 +1012,50 @@ def select_references(refs, scene_characters, max_refs):
     return picked
 
 
+def own_art_references(refs, name, max_refs):
+    """``[(name, relative path)]`` attached to the reference-art request of ``name``: the art-style images
+    (name ``None``) first, then the user's own images of the OTHER characters (first image of each, then each
+    one's second, ...), up to ``max_refs``. Pictures Glossarion drew are never attached."""
+    max_refs = max(0, int(max_refs or 0))
+    chars = (refs or {}).get('characters') or {}
+    own = lookup_name(chars, name)
+    picked = [(None, path) for path in ((refs or {}).get('style') or ())][:max_refs]
+    lists = []
+    for other in chars:
+        if other == own:
+            continue
+        user, _drawn = character_images(refs, other)
+        if user:
+            lists.append((other, user))
+    depth = 0
+    while len(picked) < max_refs and any(depth < len(paths) for _n, paths in lists):
+        for other, paths in lists:
+            if depth < len(paths) and len(picked) < max_refs:
+                picked.append((other, paths[depth]))
+        depth += 1
+    return picked
+
+
+def has_own_art(refs):
+    """True when the user added any image of their own: an art-style image, or one of a character."""
+    if (refs or {}).get('style'):
+        return True
+    return any(character_images(refs, name)[0] for name in ((refs or {}).get('characters') or {}))
+
+
+def characters_with_own_art(refs, names):
+    """The ``names`` that have an image of the user's own (a drawn picture does not count)."""
+    return [name for name in names if character_images(refs, name)[0]]
+
+
+def own_art_note(refs, names):
+    """The line the generate-choice menus show: how many of ``names`` already have the user's art (those are not
+    drawn); '' when none does."""
+    names = list(names or ())
+    have = len(characters_with_own_art(refs, names))
+    return f"{have} of {len(names)} have your art — they are not drawn" if have else ''
+
+
 def reference_list_text(picked, line_template, style_label=''):
     """``{reference_list}``: one line per attached reference from the editable line template
     (``{n}``, ``{name}``; ``{name}`` is the character, or ``style_label`` -- the editable ``style_reference``
@@ -1250,6 +1294,17 @@ def upgrade_old_image_prompt(text):
         OLD_DEFAULT_IMAGE_PROMPT, PRIOR_DEFAULT_IMAGE_PROMPT) else text
 
 
+def upgrade_old_reference_prompt(text):
+    """A stored reference-art prompt that is exactly the earlier default (before the ``{reference_list}`` line)
+    becomes the current default, so an unedited prompt sends the user's own art along; any text the user edited
+    stays as it is."""
+    import prompt_defaults as pd
+
+    current = pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT
+    legacy = current.replace('\n{reference_list}', '', 1)
+    return current if str(text) == legacy else text
+
+
 def settings_from_config(config):
     """The step's settings from an owner config (the active profile's prompts are its runtime keys)."""
     import prompt_defaults as pd
@@ -1260,6 +1315,8 @@ def settings_from_config(config):
             value = upgrade_draft_planner(value)
         if value is not None and key == 'interactive_images_image_prompt':
             value = upgrade_old_image_prompt(value)
+        if value is not None and key == 'interactive_images_reference_prompt':
+            value = upgrade_old_reference_prompt(value)
         return default if value is None else str(value)
 
     def nonblank(key, default):
@@ -1527,6 +1584,11 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
             "the character's glossary line, written with the glossary entry line text.")
         values['character_profile'] = per_request(
             "the character's profile text (generated or edited); no profile removes its line.")
+        values['reference_list'] = per_request(
+            "one line per attached image of your own (the art-style images, then the other characters' images "
+            "you added): " + fill_placeholders(
+                settings.reference_line, {'n': 1, 'name': placeholder_text(settings, 'style_reference')})
+            + "; with none, its line is removed.")
     elif field == 'css':
         values['user_request'] = per_request("what you type in New from prompt.")
         values['css_classes'] = {'text': '\n'.join(presets.CLASS_VOCABULARY),
@@ -1917,12 +1979,16 @@ def profile_request_text(settings, name, entry_text, gender_text, passages):
         'passages': '\n'.join(passages or ())}, LINE_DROP_PLACEHOLDERS)
 
 
-def reference_request_text(settings, name, entry_text, profile):
+def reference_request_text(settings, name, entry_text, profile, picked=()):
     """The reference-art request: the reference prompt with ``{art_style}``, ``{character_name}``,
-    ``{glossary_entry}`` and ``{character_profile}``; a line whose placeholder is empty is removed."""
+    ``{glossary_entry}``, ``{character_profile}`` and ``{reference_list}`` (``picked``: :func:`own_art_references`,
+    written like the chapter image request's list); a line whose placeholder is empty is removed."""
     return fill_placeholders(settings.reference_prompt, {
         'art_style': settings.art_style, 'character_name': name, 'glossary_entry': entry_text,
-        'character_profile': str(profile or '').strip()}, LINE_DROP_PLACEHOLDERS)
+        'character_profile': str(profile or '').strip(),
+        'reference_list': reference_list_text(picked, settings.reference_line,
+                                              placeholder_text(settings, 'style_reference')),
+    }, LINE_DROP_PLACEHOLDERS + ('reference_list',))
 
 
 def character_profiles_text(refs, scene, settings):
@@ -2020,6 +2086,7 @@ class InteractiveImagesProfiles(_profiles_base()):
         cleaned = super()._clean_set(value, fallback)
         cleaned['planner'] = upgrade_draft_planner(cleaned.get('planner', ''))
         cleaned['image'] = upgrade_old_image_prompt(cleaned.get('image', ''))
+        cleaned['reference'] = upgrade_old_reference_prompt(cleaned.get('reference', ''))
         return cleaned
 
     def _write_runtime(self, texts):

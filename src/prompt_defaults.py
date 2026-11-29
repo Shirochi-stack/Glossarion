@@ -115,7 +115,8 @@ Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes 
 DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT = """Art style: {art_style}
 Character reference sheet of {character_name}: full body, front view, neutral pose, plain light background, no text.
 {glossary_entry}
-Appearance: {character_profile}"""
+Appearance: {character_profile}
+{reference_list}"""
 
 DEFAULT_INTERACTIVE_IMAGES_CSS_PROMPT = """Write a CSS stylesheet for an EPUB novel: {user_request}
 Style these classes: {css_classes}

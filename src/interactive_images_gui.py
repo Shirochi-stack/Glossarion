@@ -756,6 +756,10 @@ class ReferenceChoicePopup(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
         layout.setSpacing(0)
+        self.note = QLabel("")   # how many selected characters already have your art (hidden when none)
+        self.note.setStyleSheet("QLabel { color: #9aa0a6; border: none; padding: 4px 12px; font-size: 9pt; }")
+        self.note.hide()
+        layout.addWidget(self.note)
         self.buttons = {}
         for choice, label, tooltip in REFERENCE_CHOICES:
             button = QPushButton(label)
@@ -818,6 +822,11 @@ class ReferenceSplitButton(QWidget):
         super().setFixedHeight(height)
         self.main.setFixedHeight(height)
         self.arrow.setFixedHeight(height)
+
+    def set_note(self, text):
+        """The line at the top of the menu ('' hides it)."""
+        self.popup.note.setText(text)
+        self.popup.note.setVisible(bool(text))
 
     def set_default(self, choice, tooltip=None):
         self.default_choice = choice
@@ -1243,6 +1252,9 @@ class InteractiveImagesDialog(QDialog):
 
 #: The size a character's reference image shows at in its card (portrait, like the 3:4 art Glossarion draws).
 PORTRAIT = (96, 128)
+#: The art slot of a card that has no image at all.
+NO_IMAGE_HINT = "Add your art first, or Generate"
+REDRAW_TOOLTIP_IDLE = "Redraw the selected characters that have none of your art, to match yours."
 #: The pictures a card shows at most (the rest are counted).
 CARD_THUMBS = 3
 
@@ -1414,7 +1426,8 @@ class CharacterCard(QFrame):
             label.customContextMenuRequested.connect(lambda _pos, r=rel: self.editor.remove_image(self.name, r))
             self.thumbs_layout.addWidget(label)
         if not paths:
-            empty = QLabel("no image")
+            empty = QLabel(NO_IMAGE_HINT)
+            empty.setWordWrap(True)
             empty.setFixedSize(PORTRAIT[0], PORTRAIT[1])
             empty.setAlignment(Qt.AlignCenter)
             empty.setStyleSheet("color: #6b7280; background-color: #1e1e1e; border: 1px dashed #3a4555; "
@@ -1554,10 +1567,13 @@ class ReferencesEditor(QWidget):
             default='both')
         self.generate_all_btn = self.generate_split.main
         self.stop_btn = _button("⏹ Stop", 'danger', "Stop after the current request")
+        self.redraw_btn = _button("🎨 Redraw the others to match my art", 'accent', REDRAW_TOOLTIP_IDLE)
         self.stop_btn.setEnabled(False)
         self.generate_split.triggered.connect(self.generate_missing)
+        self.redraw_btn.clicked.connect(self.redraw_others)
         self.stop_btn.clicked.connect(self.stop)
         actions.addWidget(self.generate_split)
+        actions.addWidget(self.redraw_btn)
         actions.addWidget(self.stop_btn)
         self.status = QLabel("")
         self.status.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
@@ -1738,6 +1754,9 @@ class ReferencesEditor(QWidget):
             self.empty_label.show()
         self.generate_split.setEnabled(enabled and not self._running and bool(names))
         self.add_char_btn.setEnabled(enabled and not self._running)
+        selected = core.selected_reference_characters(self._entries, settings)
+        self.generate_split.set_note(core.own_art_note(self.refs, selected))
+        self._update_redraw()
         self.style_list.clear()
         for rel in self.refs.get('style', []):
             self.style_list.addItem(os.path.basename(rel))
@@ -1941,9 +1960,41 @@ class ReferencesEditor(QWidget):
             self._running['stop'].set()
             self.status.setText("Stopping after the current request…")
 
+    def _redraw_targets(self):
+        """The selected characters (the filter's) that have no image of your own: their art is redrawn."""
+        names = core.selected_reference_characters(self._entries, self._settings())
+        return [name for name in names if name not in core.characters_with_own_art(self.refs, names)]
+
+    def _update_redraw(self):
+        """Enable the redraw button only when you added art of your own and some selected character has none."""
+        targets = self._redraw_targets()
+        own = core.has_own_art(self.refs)
+        self.redraw_btn.setEnabled(bool(self.output_dir) and not self._running and own and bool(targets))
+        if not own:
+            tip = ("Add your own art first (an art-style image, or a picture of one character): the others are "
+                   "redrawn to match it.")
+        elif not targets:
+            tip = "Every selected character already has your art."
+        else:
+            tip = (f"Redraw the art of the {len(targets)} selected character(s) that have none of your own, with your "
+                   f"art attached as the style. The pictures Glossarion drew for them are replaced.")
+        self.redraw_btn.setToolTip(tip)
+
+    def redraw_others(self):
+        """Redraw the art of every selected character without an image of your own (their drawn pictures are
+        replaced), with your own art attached as the style."""
+        targets = self._redraw_targets()
+        if not targets or not core.has_own_art(self.refs):
+            return False
+        return self._start(targets, True, ('art',))
+
     def _set_busy(self, busy):
         for card in self._cards.values():
             card.set_busy(busy)
+        if busy:
+            self.redraw_btn.setEnabled(False)
+        else:
+            self._update_redraw()
         self.generate_split.setEnabled(not busy and bool(self._cards))
         self.add_char_btn.setEnabled(not busy and bool(self.output_dir))
         self.stop_btn.setEnabled(busy)
@@ -3015,10 +3066,16 @@ class ImagesFilePanel(QWidget):
     def set_reference_default(self):
         """The default click of Generate references: profiles only while the book has no profile yet (so they can be
         read and edited before any picture is drawn), else art from the profiles for the characters missing it."""
+        note = ''
         try:
-            has_profiles = bool(core.load_references(self.output_dir).get('profiles'))
+            refs = core.load_references(self.output_dir)
+            has_profiles = bool(refs.get('profiles'))
+            glossary = core.find_book_glossary(self.output_dir, self.owner)
+            entries = core.load_glossary_entries(self.output_dir, glossary) if glossary else []
+            note = core.own_art_note(refs, core.selected_reference_characters(entries, _config(self.owner)))
         except Exception:
             has_profiles = False
+        self.references_split.set_note(note)
         choice = 'art' if has_profiles else 'profile'
         label = dict((c, text) for c, text, _t in REFERENCE_CHOICES)[choice]
         self.references_split.set_default(

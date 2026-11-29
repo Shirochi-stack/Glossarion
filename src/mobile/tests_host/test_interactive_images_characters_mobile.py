@@ -457,3 +457,88 @@ def test_profile_tab_has_the_two_character_prompt_cards_with_their_placeholders(
             screen.dispose()
 
     asyncio.run(scenario())
+
+
+def _own_art(folder, *, style=False, **characters):
+    refs = core.load_references(str(folder))
+    if style:
+        core.add_reference_image(str(folder), refs, None, None, data=_base()._png(), ext=".png")
+    for name in characters:
+        core.add_reference_image(str(folder), refs, None, name, data=_base()._png(), ext=".png")
+    core.save_references(str(folder), refs)
+
+
+def test_a_card_without_images_asks_for_your_art_first(tmp_path):
+    folder = _book_with_references(tmp_path)
+
+    async def scenario():
+        screen, _ctx, _store, _jobs = _screen(tmp_path, folder)
+        try:
+            await screen.load_references()
+            tomas = screen.refs_list.controls[1]
+            assert _find(tomas, "ix-ref-none-Tomas").value == "Add your art first, or Generate"
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_redraw_the_others_is_off_without_your_art_and_submits_the_characters_that_have_none(tmp_path, monkeypatch):
+    folder = _book_with_references(tmp_path)
+
+    async def scenario():
+        screen, _ctx, _store, jobs = _screen(tmp_path, folder)
+        ix = _ix()
+        try:
+            await screen.load_references()
+            button = screen.redraw_button
+            assert button.content == "🎨 Redraw the others to match my art" and button.key == "ix-refs-redraw"
+            # Mira's only picture was drawn by Glossarion: that is not your art
+            assert button.disabled and "Add your own art first" in button.tooltip
+            count = len(jobs.specs)
+            assert await screen.redraw_others() is None and len(jobs.specs) == count
+            # your art on Tomas: Mira (drawn only) is the one redrawn
+            _own_art(folder, Tomas=True)
+            await screen.load_references()
+            assert not button.disabled and "1 selected character(s)" in button.tooltip
+            seen = []
+
+            async def answer(ctx, title, body, options, *, key="choice"):
+                seen.append(body)
+                return None
+            monkeypatch.setattr(ix, "ask", answer)
+            await screen.choose_generate()
+            assert "1 of 2 have your art \u2014 they are not drawn" in seen[-1]
+            job_id = await screen.redraw_others()
+            assert job_id
+            assert jobs.specs[-1].params == {"references": {"names": ["Mira"], "steps": ["art"], "regenerate": True}}
+            # a running job blocks it
+            assert screen.redraw_button.disabled
+            jobs.finish(job_id, result={"references": {}})
+            # a style image alone is enough; all selected characters having your art turns it off
+            _own_art(folder, style=True, Mira=True)
+            await screen.load_references()
+            assert screen.redraw_button.disabled and "already has your art" in screen.redraw_button.tooltip
+            assert await screen.redraw_others() is None
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_redraw_the_others_with_only_a_style_image(tmp_path):
+    folder = _book_with_references(tmp_path)
+    _own_art(folder, style=True)
+
+    async def scenario():
+        screen, _ctx, _store, jobs = _screen(tmp_path, folder)
+        try:
+            await screen.load_references()
+            assert not screen.redraw_button.disabled
+            assert await screen.redraw_others()
+            assert jobs.specs[-1].params["references"] == {"names": ["Mira", "Tomas"], "steps": ["art"],
+                                                           "regenerate": True}
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())

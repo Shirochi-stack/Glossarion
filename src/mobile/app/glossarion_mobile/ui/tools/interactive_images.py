@@ -934,6 +934,9 @@ class InteractiveImagesScreen(Screen):
         self.refs_loading = False
         self.generate_button = ft.FilledButton(content="✨ Generate references…", key="ix-refs-generate",
                                                on_click=lambda e: self.ctx.spawn(self.choose_generate()))
+        self.redraw_button = ft.FilledTonalButton(
+            content="🎨 Redraw the others to match my art", key="ix-refs-redraw", disabled=True,
+            on_click=lambda e: self.ctx.spawn(self.redraw_others()))
         self.stop_button = ft.OutlinedButton(content="⏹ Stop", icon=ft.Icons.STOP, key="ix-refs-stop", disabled=True,
                                              on_click=lambda e: self.stop_references())
         filter_tiles, self.filter_tiles = schema_tiles(self.ctx, FILTER_KEYS)
@@ -952,7 +955,7 @@ class InteractiveImagesScreen(Screen):
                           "are kept in Interactive_Images/references/ of the book."),
                 self.glossary_note,
                 self.refs_note,
-                ft.Row([self.generate_button, self.stop_button], wrap=True, spacing=8),
+                ft.Row([self.generate_button, self.redraw_button, self.stop_button], wrap=True, spacing=8),
                 self.refs_status,
                 ft.Row([self.name_field,
                         ft.IconButton(icon=ft.Icons.ADD, tooltip="+ Character", size_constraints=HIT_TARGET,
@@ -1052,6 +1055,7 @@ class InteractiveImagesScreen(Screen):
         self.glossary_note.visible = bool(folder)
         busy = self.watch.active() is not None
         self.generate_button.disabled = self.build_reason() is not None
+        self.redraw_button.disabled, self.redraw_button.tooltip = self.redraw_state()
         self.card_states = {}
         self.stop_button.disabled = self.watch.active() is None
         rows = [self._character_card(name, note, busy) for name, note in self.card_rows()] if folder else []
@@ -1068,7 +1072,40 @@ class InteractiveImagesScreen(Screen):
         if page is not None:
             page.controls = [*self.characters_top, *self.refs_list.controls, *self.characters_bottom]
             self.ctx.push(page)
-        self.ctx.push(self.style_list, self.refs_note, self.glossary_note, self.generate_button, self.stop_button)
+        self.ctx.push(self.style_list, self.refs_note, self.glossary_note, self.generate_button, self.redraw_button,
+                      self.stop_button)
+
+    def selected_names(self) -> list:
+        """The characters the filter selects (the desktop's ``selected_reference_characters`` of the cards)."""
+        return _core().selected_reference_characters(self.glossary_entries, self.character_settings())
+
+    def redraw_targets(self) -> list:
+        """The selected characters that have no image of your own: their art is redrawn to match yours."""
+        names = self.selected_names()
+        have = set(_core().characters_with_own_art(self.refs, names))
+        return [name for name in names if name not in have]
+
+    def redraw_state(self) -> tuple:
+        """``(disabled, tooltip)`` of 🎨 Redraw the others to match my art: needs the job service, art of your own
+        (an art-style image or a character image) and a selected character without any."""
+        reason = self.build_reason()
+        if reason is not None:
+            return True, reason
+        if not _core().has_own_art(self.refs):
+            return True, ("Add your own art first (an art-style image, or a picture of one character): the others "
+                          "are redrawn to match it.")
+        targets = self.redraw_targets()
+        if not targets:
+            return True, "Every selected character already has your art."
+        return False, (f"Redraw the art of the {len(targets)} selected character(s) that have none of your own, with "
+                       f"your art attached as the style. The pictures Glossarion drew for them are replaced.")
+
+    async def redraw_others(self) -> Optional[str]:
+        """🎨 Redraw the others to match my art: the art of every selected character without an image of your own
+        (their drawn pictures are replaced; steps art, regenerate)."""
+        if self.redraw_state()[0]:
+            return None
+        return await self.generate_references(self.redraw_targets(), ("art",), True)
 
     def _profile_state(self, name: str) -> str:
         core = _core()
@@ -1127,7 +1164,7 @@ class InteractiveImagesScreen(Screen):
                     ft.Text(note or status, theme_style=ft.TextThemeStyle.LABEL_SMALL,
                             color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-note-{name}")]),
             ft.Row(pictures, scroll=ft.ScrollMode.AUTO, spacing=6, key=f"ix-ref-pictures-{name}")
-            if pictures else ft.Text("no images yet", theme_style=ft.TextThemeStyle.BODY_SMALL,
+            if pictures else ft.Text("Add your art first, or Generate", theme_style=ft.TextThemeStyle.BODY_SMALL,
                                      color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-none-{name}"),
             ft.Text(entry, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                     max_lines=4, overflow=ft.TextOverflow.ELLIPSIS, visible=bool(entry),
@@ -1214,10 +1251,13 @@ class InteractiveImagesScreen(Screen):
             if self.build_reason():
                 self.ctx.say(self.build_reason())
             return None
+        core = _core()
+        note = core.own_art_note(self.refs, self.selected_names())
         answer = await ask(
             self.ctx, "Generate references",
             "Make what is missing for the characters shown (the filter above picks them; existing profiles and "
-            "pictures stay). Profiles only lets you read and edit them before any picture is drawn.",
+            "pictures stay). Profiles only lets you read and edit them before any picture is drawn."
+            + (f"\n{note}" if note else ""),
             [("profile", "Profiles only", "text"), ("art", "Art from profiles", "text"),
              ("both", "Profiles + art", "filled")], key="ix-refs-choice")
         steps = GENERATE_CHOICES.get(answer or "")

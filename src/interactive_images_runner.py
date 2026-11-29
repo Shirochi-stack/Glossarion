@@ -243,6 +243,9 @@ class _Clients:
         self._made = {'text': 0, 'image': 0}
         self._lock = threading.Lock()
 
+    def model(self, kind):
+        return self._models.get(kind, '')
+
     def warm(self, kind):
         """Make the first client of a kind now, so a client that cannot be made fails the chapter before any request
         (as it always has), not one image at a time."""
@@ -663,8 +666,18 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         if need_art:
             _check_stop(stop_event)
             try:
-                prompt = core.reference_request_text(settings, name, entry_text, core.profile_text(refs, name))
+                # the user's own art goes with it, listed by {reference_list}: the book's art-style images, then the
+                # other characters' images (never the pictures Glossarion drew), up to the image model's limit
+                with lock:
+                    picked = core.own_art_references(
+                        refs, name, core.effective_reference_count(clients.model('image'), settings.max_references))
+                prompt = core.reference_request_text(settings, name, entry_text, core.profile_text(refs, name), picked)
                 content = [{'type': 'text', 'text': prompt}]
+                folder = core.interactive_dir(output_dir)
+                for _other, rel in picked:
+                    full = os.path.join(folder, rel)
+                    if os.path.isfile(full):
+                        content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
 
                 def request():
                     with dispatcher.request(), clients.checkout('image') as image_client:

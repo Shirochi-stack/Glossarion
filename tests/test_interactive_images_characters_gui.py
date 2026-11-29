@@ -546,3 +546,91 @@ def test_generate_all_missing_offers_the_three_choices_and_waits_for_a_running_r
     assert editor.generate_missing('profile') is False and len(calls) == 3
     assert 'running' in editor.status.text()
     owner._interactive_images_run['thread'].join()
+
+def _own_art(book, style=False, **characters):
+    refs = core.load_references(str(book))
+    if style:
+        core.add_reference_image(str(book), refs, None, None, data=_png((1, 1, 1)), ext='.png')
+    for name in characters:
+        core.add_reference_image(str(book), refs, None, name, data=_png((2, 2, 2)), ext='.png')
+    core.save_references(str(book), refs)
+
+
+def test_a_card_without_any_image_asks_for_your_art_first(book):
+    owner, editor = _editor(book)
+    editor.show()
+    from PySide6.QtWidgets import QLabel
+    texts = [label.text() for label in editor._cards['Mira'].thumbs.findChildren(QLabel)]
+    assert texts == ["Add your art first, or Generate"]
+    _own_art(book, Mira=True)
+    editor._load(str(book))
+    assert "Add your art first, or Generate" not in [
+        label.text() for label in editor._cards['Mira'].thumbs.findChildren(QLabel)]
+    assert [label.text() for label in editor._cards['Hana'].thumbs.findChildren(QLabel)] == [
+        "Add your art first, or Generate"]
+
+
+def test_the_generate_menu_says_how_many_selected_characters_have_your_art(book):
+    owner, editor = _editor(book)
+    popup = editor.generate_split.popup
+    assert popup.note.isHidden() and popup.note.text() == ''
+    _own_art(book, Mira=True, Tomas=True)
+    editor._load(str(book))
+    assert popup.note.text() == "2 of 3 have your art \u2014 they are not drawn"
+    assert not popup.note.isHidden()
+
+
+def test_redraw_others_is_off_without_your_art_and_redraws_only_the_characters_that_have_none(book, monkeypatch):
+    calls = []
+    _fake_builder(monkeypatch, calls)
+    owner, editor = _editor(book)
+    editor.show()
+    btn = editor.redraw_btn
+    assert btn.text() == "🎨 Redraw the others to match my art" and not btn.isEnabled()
+    assert "Add your own art first" in btn.toolTip()
+    assert editor.redraw_others() is False and not calls                       # a drawn picture is not your art
+    refs = core.load_references(str(book))
+    core.add_generated_image(str(book), refs, 'Hana', _png((9, 9, 9)), 'png')
+    core.save_references(str(book), refs)
+    editor._load(str(book))
+    assert not btn.isEnabled()
+    _own_art(book, Mira=True)
+    editor._load(str(book))
+    assert btn.isEnabled() and "2 selected character(s)" in btn.toolTip()
+    btn.click()
+    _wait(editor)
+    assert calls == [{'names': ['Tomas', 'Hana'], 'regenerate': True, 'steps': ('art',), 'dir': str(book)}]
+    # a style image alone is enough; every character having your art turns the button off again
+    _own_art(book, style=True, Tomas=True, Hana=True)
+    editor._load(str(book))
+    assert not btn.isEnabled() and "already has your art" in btn.toolTip()
+
+
+def test_redraw_others_with_only_a_style_image_and_respects_the_run_guard(book, monkeypatch):
+    calls = []
+    _fake_builder(monkeypatch, calls)
+    owner, editor = _editor(book)
+    _own_art(book, style=True)
+    editor._load(str(book))
+    assert editor.redraw_btn.isEnabled()
+    owner._interactive_images_run = {'thread': threading.Thread(target=lambda: threading.Event().wait(0.5)),
+                                     'stop': threading.Event(), 'output_dir': str(book)}
+    owner._interactive_images_run['thread'].start()
+    assert editor.redraw_others() is False and not calls and 'running' in editor.status.text()
+    owner._interactive_images_run['thread'].join()
+    assert editor.redraw_others() is True
+    _wait(editor)
+    assert calls[-1]['names'] == ['Mira', 'Tomas', 'Hana'] and calls[-1]['regenerate'] and calls[-1]['steps'] == ('art',)
+
+
+def test_the_progress_manager_menu_shows_the_own_art_count(book):
+    import interactive_images_gui as ixg
+
+    _app()
+    owner = _owner(book)
+    panel = ixg.ImagesFilePanel(owner, None, str(book))
+    assert panel.references_split.popup.note.text() == ''
+    _own_art(book, Hana=True)
+    panel._update_buttons()
+    assert panel.references_split.popup.note.text() == "1 of 3 have your art \u2014 they are not drawn"
+    panel.deleteLater()
