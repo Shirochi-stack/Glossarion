@@ -109,7 +109,7 @@ def test_styles_dialog_preview_fallback_and_presets():
     dialog = ixg.InteractiveStylesDialog(owner, None, force_fallback=True)
     assert not dialog.preview.uses_webengine
     assert dialog.preview.note.text() == ixg.FALLBACK_NOTE
-    assert dialog.combo.count() == 22 and "Halgakos.ico" in dialog.combo.styleSheet()   # 12 + 10 fantasy/leveling
+    assert dialog.combo.count() == 23 and "Halgakos.ico" in dialog.combo.styleSheet()   # Halgakos Rose + 12 + 10 fantasy/leveling
     assert dialog.combo.findText('Dungeon System') >= 0 and dialog.combo.findText("Dragon's Hoard") >= 0
     dialog.combo.setCurrentText('Retro Terminal')
     assert dialog.preview._css == presets.BUILTIN_PRESETS['Retro Terminal']
