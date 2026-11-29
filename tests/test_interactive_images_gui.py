@@ -529,11 +529,14 @@ def test_references_list_the_translation_glossary_automatically_with_no_load_but
     editor = ixg.ReferencesEditor(owner, output_dir=str(tmp_path))
 
     def names():
-        return [editor.table.item(row, 0).text() for row in range(editor.table.rowCount())]
+        # (the Characters menu: one card per character, "(note)" when it is not a selected glossary character)
+        return [card.title.text() + (('  ' + card.note.text()) if card.note.text() else '')
+                for card in (editor._cards[n] for n in editor._card_names)]
 
     assert names() == ['Mira', 'Tomas'] and str(glossary) in editor.glossary_label.text()
     texts = [button.text().lower() for button in editor.findChildren(QPushButton)]
-    assert not [text for text in texts if 'glossary' in text] and any('+ character' in text for text in texts)
+    assert not [text for text in texts if 'glossary' in text and 'missing' not in text]
+    assert any('+ character' in text for text in texts)
     editor.refs['characters']['Tomas'] = ['references/tomas_1.png']
     editor.show()
     glossary.write_text('type,raw_name,translated_name\ncharacter,a,Mira\n', encoding='utf-8')

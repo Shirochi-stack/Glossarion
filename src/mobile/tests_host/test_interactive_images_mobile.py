@@ -921,7 +921,8 @@ def test_job_path_carries_gender_subjects_and_the_auto_ratio_to_the_requests(tmp
     monkeypatch.setattr(UnifiedClient, "_send_internal", spy)
     config = {"model": "fake-text-model", "api_key": "main-key", "interactive_images_image_model": "gpt-image-1",
               "interactive_images_aspect_ratio": "auto", "interactive_images_aspect_choices": ["21:9"],
-              "interactive_images_subjects": "both"}
+              "interactive_images_subjects": "both",
+              "interactive_images_reference_auto": False}   # this test is about the chapter requests
     ctx, result, _events = _run_job(folder, config)
     assert result == {"ok": True, "outputs": []}, ctx.logs
     planner = [c for c in seen if not c["image"]][0]["text"]

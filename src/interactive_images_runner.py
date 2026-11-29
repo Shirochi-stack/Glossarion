@@ -517,6 +517,228 @@ def build_planner_prompts(settings, blocks, title, names, css_classes, *, budget
 # The step
 # ---------------------------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------------------------
+# Characters: the profile and the reference art of each selected glossary character
+# ---------------------------------------------------------------------------------------------
+
+PROFILE_CONTEXT = 'interactive_images_profile'
+#: The reference sheet of a character is a portrait (an API parameter, not text).
+REFERENCE_ASPECT = '3:4'
+
+
+@dataclass
+class ReferenceBuildResult:
+    profiles: int = 0
+    images: int = 0
+    skipped: int = 0
+    failed: int = 0
+    stopped: bool = False
+    no_image_model: str = ''
+    errors: List[str] = field(default_factory=list)
+
+
+def _translated_chapter_texts(output_dir, rules):
+    """The translated chapters' HTML in book order (what the profile passages are read from)."""
+    model = ipc.open_progress(output_dir, rules)
+    for chapter in model.chapters:
+        if chapter.skip_reason or not ipc.translation_completed(chapter):
+            continue
+        try:
+            with open(chapter.path, 'r', encoding='utf-8', errors='replace') as handle:
+                yield handle.read()
+        except OSError:
+            continue
+
+
+def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
+                      probe, stop_event, log, on_progress, result, batch, skip_rules, text_model):
+    """The character step on shared clients (used by :func:`build_character_references` and by the run).
+
+    For each name (None = the glossary characters the settings select): the profile when it has none (or
+    ``regenerate``), then the reference image when it has no image at all (or ``regenerate``, which replaces only
+    the pictures Glossarion drew). An edited profile and a character with images of its own are kept unless
+    ``regenerate``. A failure is that character's: logged, counted, the next character goes on. ``_Stop`` ends the
+    whole step."""
+    refs = core.load_references(output_dir)
+    if names is None:
+        names = core.selected_reference_characters(entries, settings)
+    else:
+        names = [name for name in dict.fromkeys(core._norm_space(n) for n in names) if name]
+    genders = core.character_genders(entries, tracker) if settings.include_gender else {}
+
+    plan = []
+    for name in names:
+        user_images, drawn = core.character_images(refs, name)
+        need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
+        need_art = 'art' in steps and (regenerate or not (user_images or drawn))
+        if need_profile or need_art:
+            plan.append((name, need_profile, need_art))
+        else:
+            result.skipped += 1
+            _notify(on_progress, name, 'skip', None)
+    if not plan:
+        return result
+    log(f"👤 Interactive Images: {len(plan)} character(s) to do "
+        f"({sum(1 for p in plan if p[1])} profile(s), {sum(1 for p in plan if p[2])} reference image(s))")
+
+    passages = {}
+    if any(need_profile for _n, need_profile, _a in plan):
+        spellings = {name: core.character_spellings(entries, name) for name, need_profile, _a in plan if need_profile}
+        rules = skip_rules if skip_rules is not None else ipc.glossary_skip_rules(config)
+        budget = _planner_budget(config, settings)
+        passages = core.find_passages(_translated_chapter_texts(output_dir, rules), spellings,
+                                      settings.profile_max_passages, count_tokens=_token_counter(text_model),
+                                      budget=budget // 2 if budget else 0)
+
+    lock = threading.Lock()
+
+    def save():
+        core.save_references(output_dir, refs)
+
+    def do(item):
+        name, need_profile, need_art = item
+        _check_stop(stop_event)
+        _notify(on_progress, name, 'start', None)
+        entry_text = core.character_entry_text(entries, name, settings)
+        done = False
+        if need_profile:
+            try:
+                prompt = core.profile_request_text(settings, name, entry_text,
+                                                   core.gender_line_text(genders.get(name), settings),
+                                                   passages.get(name, []))
+                with dispatcher.request(), clients.checkout('text') as text_client:
+                    reply = _send(text_client, _messages('', prompt), config, PROFILE_CONTEXT, stop_event=stop_event)
+                text = str(reply or '').strip()
+                if not text:
+                    raise RuntimeError("the text model returned no profile")
+                with lock:
+                    core.set_profile(refs, core.lookup_name(refs.get('profiles', {}), name) or name, text, 'auto')
+                    save()
+                    result.profiles += 1
+                log(f"👤 Interactive Images: profile of {name} written ({len(passages.get(name, []))} passage(s))")
+                done = True
+            except _Stop:
+                raise
+            except Exception as exc:
+                with lock:
+                    result.failed += 1
+                    result.errors.append(f"{name}: profile: {exc}")
+                log(f"⚠️ Interactive Images: profile of {name} failed: {exc}")
+                _notify(on_progress, name, 'failed', None)
+        if need_art:
+            _check_stop(stop_event)
+            try:
+                prompt = core.reference_request_text(settings, name, entry_text, core.profile_text(refs, name))
+                content = [{'type': 'text', 'text': prompt}]
+
+                def request():
+                    with dispatcher.request(), clients.checkout('image') as image_client:
+                        _set_image_aspect(image_client, REFERENCE_ASPECT)
+                        reply = _send(image_client, _messages(settings.image_system_prompt, content), config,
+                                      IMAGE_CONTEXT, stop_event=stop_event)
+                        return _image_bytes_from_response(image_client, reply)
+
+                data, ext = probe.run(request) if probe is not None else request()
+                with lock:
+                    if regenerate:
+                        core.remove_generated_images(output_dir, refs, name)
+                    key = core.lookup_name(refs.setdefault('characters', {}), name) or name
+                    rel = core.add_generated_image(output_dir, refs, key, data, ext)
+                    save()
+                    result.images += 1
+                log(f"🎨 Interactive Images: reference image of {name} saved as {rel}")
+                done = True
+            except _Stop:
+                raise
+            except Exception as exc:
+                with lock:
+                    result.failed += 1
+                    result.errors.append(f"{name}: image: {exc}")
+                log(f"⚠️ Interactive Images: reference image of {name} failed: {exc}")
+                _notify(on_progress, name, 'failed', None)
+        if done:
+            _notify(on_progress, name, 'done', None)
+
+    try:
+        if batch is not None and batch.parallel and len(plan) > 1:
+            with ThreadPoolExecutor(max_workers=min(len(plan), batch.workers), thread_name_prefix='ii-char') as pool:
+                for future in [pool.submit(do, item) for item in plan]:
+                    future.result()
+        else:
+            for item in plan:
+                do(item)
+    except _Stop:
+        result.stopped = True
+        log("⏹ Interactive Images: the character step was stopped")
+    return result
+
+
+def build_character_references(config, output_dir, names=None, *, regenerate=False, steps=('profile', 'art'),
+                               stop_event=None, log=None, on_progress: Optional[Callable] = None,
+                               client_factory=None, glossary_path: Optional[str] = None,
+                               batch: Optional[BatchSettings] = None, skip_rules: Optional[dict] = None):
+    """Write the profiles and draw the reference images of a book's characters (the Characters menu's buttons;
+    a run does the same for the characters it is missing when ``interactive_images_reference_auto`` is on).
+
+    ``names``: display names to do (None = the glossary characters the settings select: entry types, minimum
+    letters, cap). ``steps``: ``'profile'`` (the text model writes the profile from the translated chapters'
+    paragraphs that mention the character and its glossary entry) and / or ``'art'`` (the image model draws the
+    reference image from the reference prompt). Without ``regenerate`` only what is missing is made: a character
+    with a profile (edited or not) keeps it, a character with any reference image gets no new one.
+    ``regenerate`` rewrites the profile (an edited one too: you asked) and replaces the pictures Glossarion
+    drew; your own images stay.
+
+    ``glossary_path``: the glossary translation uses ('' = none; None = the plain lookup, see
+    :func:`run_interactive_images`). ``on_progress(name, status)``: ``start`` / ``done`` / ``failed`` / ``skip``.
+    Returns a :class:`ReferenceBuildResult`; never raises for a character's failure."""
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    result = ReferenceBuildResult()
+    settings = core.settings_from_config(config)
+    steps = tuple(steps)
+    text_model = settings.text_model or str(config.get('model') or '')
+    if not text_model:
+        log("❌ Interactive Images: no text model (set one, or the main translation model)")
+        result.errors.append('no text model')
+        return result
+    image_model, probe = '', None
+    if 'art' in steps:
+        choice = resolve_image_model(config, settings, text_model)
+        image_model = choice.model
+        if not image_model:
+            result.no_image_model = (f"no image-capable model found: no Interactive Images image model, no Image Gen / "
+                                     f"Edit pool model, and the text model {text_model} is text-only")
+            log(f"❌ Interactive Images: {result.no_image_model}")
+            result.errors.append('no image model')
+            steps = tuple(step for step in steps if step != 'art')
+        else:
+            configure_image_key_pool(config, log)
+            if choice.probe:
+                probe_result = RunResult()
+                probe = _ImageProbe(image_model, stop_event, probe_result, log)
+    if not steps:
+        return result
+    glossary = core.find_book_glossary(output_dir) if glossary_path is None else (glossary_path or None)
+    entries = core.load_glossary_entries(output_dir, glossary) if glossary else []
+    tracker = core.load_gender_tracker(output_dir, glossary) if settings.include_gender and glossary else {}
+    if batch is not None and not batch.parallel:
+        batch = None
+    clients = _Clients(client_factory, {'text': text_model, 'image': image_model}, config, output_dir)
+    dispatcher = _Dispatcher(batch, stop_event)
+    try:
+        with (_batch_environment(batch) if batch is not None else contextlib.nullcontext()):
+            _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients,
+                              dispatcher, probe, stop_event, log, on_progress, result, batch, skip_rules, text_model)
+    except _Stop:
+        result.stopped = True
+    if probe is not None and probe_result.no_image_model:
+        result.no_image_model = probe_result.no_image_model
+    log(f"👤 Interactive Images characters done: {result.profiles} profile(s), {result.images} image(s), "
+        f"{result.skipped} skipped, {result.failed} failed" + (" (stopped)" if result.stopped else ''))
+    return result
+
+
 def _book_compiled(output_dir):
     try:
         return any(name.lower().endswith(('.epub', '.pdf')) for name in os.listdir(output_dir))
@@ -631,6 +853,20 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     dispatcher = _Dispatcher(batch, stop_event)
     result_lock = threading.Lock()
     notify_lock = threading.Lock()
+
+    # the characters first: a selected character without a profile / reference image gets them now, so this
+    # run's pictures already use them (a failure here is logged per character and never stops the chapters)
+    if wants_images and settings.reference_auto and entries and not stop_event.is_set():
+        try:
+            with (_batch_environment(batch) if batch is not None else contextlib.nullcontext()):
+                _build_references(config, settings, output_dir, None, False, ('profile', 'art'), entries, tracker,
+                                  clients, dispatcher, probe, stop_event, log, None, ReferenceBuildResult(),
+                                  batch, skip_rules, text_model)
+            refs = core.load_references(output_dir)
+        except _Stop:
+            result.stopped = True
+        except Exception as exc:
+            log(f"⚠️ Interactive Images: the character step failed: {exc}")
 
     def handle(chapter, chapter_log):
         """One chapter, start to finish; a failure stays this chapter's. True when the run was stopped."""
@@ -831,6 +1067,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
                 'characters': ', '.join(core.format_character(name, genders.get(name), settings) for name in scene),
                 'art_style': settings.art_style,
                 'glossary_entries': core.relevant_glossary_entries_text(entries, scene, item.prompt, settings),
+                'character_profiles': core.character_profiles_text(refs, scene, settings),
                 'reference_list': core.reference_list_text(picked, settings.reference_line,
                                                            core.placeholder_text(settings, 'style_reference')),
             }, core.LINE_DROP_PLACEHOLDERS)
@@ -1063,6 +1300,7 @@ def generate_stylesheet(config, user_request, *, client_factory=None, output_dir
     return presets.scope_css(presets.extract_css_block(reply))
 
 
-__all__ = ['BatchSettings', 'RunResult', 'batch_settings_from_owner', 'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
+__all__ = ['BatchSettings', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner', 'build_character_references',
+           'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
            'image_pool_model', 'owner_recompiler', 'prepare_stylesheet', 'run_after_translation',
            'run_interactive_images']

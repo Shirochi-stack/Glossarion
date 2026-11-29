@@ -650,6 +650,8 @@ CHOICES_OVERRIDES = {
                                  ("ai-hunter", "AI Hunter - Multi-method semantic analysis"),
                                  ("cascading", "Cascading - Basic first, then AI Hunter")),
     "emergency_glossary_compliance_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
+    # the Interactive Images character list's entry types: the same Characters / All / Custom row
+    "interactive_images_reference_mode": (("characters", "Characters"), ("all", "All"), ("custom", "Custom")),
     "glossary_name_check_mode": (("auto", "Auto-fix"), ("review", "Review first")),  # name_check_mode_combo
     # GlossaryManager_GUI relations_history_mode_combo (_RELATIONS_HISTORY_MODES / _RELATIONS_HISTORY_LABELS)
     "glossary_relations_history_mode": (("previous", "Previous one only"), ("full", "Full history"),
@@ -998,6 +1000,10 @@ LABEL_OVERRIDES = {
     "interactive_css_enabled": "Interactive styles",
     "interactive_images_include_gender": "Include gender with character names",
     "interactive_images_aspect_choices": "Ratios Auto picks from",
+    "interactive_images_reference_auto": "Make missing profiles and pictures when a run starts",
+    "interactive_images_reference_mode": "Character entry types",
+    "interactive_images_reference_custom_types": "Custom character entry types",
+    "interactive_images_reference_min_chars": "Minimum letters in the name",
 }
 
 

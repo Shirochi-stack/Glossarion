@@ -520,13 +520,18 @@ def chunk_image_share(max_images, chunk_len, total_len):
 
 PLANNER_PLACEHOLDERS = ('images_per_chapter', 'character_names', 'image_subjects', 'css_classes', 'chapter_title',
                         'paragraphs')
-IMAGE_PLACEHOLDERS = ('scene_prompt', 'characters', 'art_style', 'glossary_entries', 'reference_list')
+IMAGE_PLACEHOLDERS = ('scene_prompt', 'characters', 'art_style', 'glossary_entries', 'character_profiles',
+                      'reference_list')
 CSS_PLACEHOLDERS = ('user_request', 'css_classes')
+#: The character profile prompt and the character reference (art) prompt: one character per request.
+PROFILE_PLACEHOLDERS = ('character_name', 'glossary_entry', 'gender', 'passages')
+REFERENCE_PLACEHOLDERS = ('art_style', 'character_name', 'glossary_entry', 'character_profile')
 REFERENCE_LINE_PLACEHOLDERS = ('n', 'name')
 #: Placeholders whose template line is removed when they expand to nothing (the glossary placeholders'
 #: rule: an empty text removes the line), so the default "Characters" mode and a scene without characters
 #: leave no empty label behind.
-LINE_DROP_PLACEHOLDERS = ('image_subjects', 'characters', 'glossary_entries', 'art_style')
+LINE_DROP_PLACEHOLDERS = ('image_subjects', 'characters', 'glossary_entries', 'character_profiles', 'art_style',
+                          'glossary_entry', 'gender', 'character_profile')
 
 
 def fill_placeholders(template, values, drop_empty=()):
@@ -786,17 +791,22 @@ def add_reference_names(refs, names):
 
 
 def clear_reference_character(output_dir, refs, name):
-    """Delete a character's reference images and its row."""
+    """Delete a character's reference images, its profile and its row."""
     for rel in list((refs.get('characters') or {}).get(name, [])):
         remove_reference_image(output_dir, refs, rel)
     (refs.get('characters') or {}).pop(name, None)
+    (refs.get('profiles') or {}).pop(name, None)
 
 
 def empty_references():
-    return {'version': 1, 'characters': {}, 'style': []}
+    return {'version': 1, 'characters': {}, 'style': [], 'profiles': {}, 'generated': []}
 
 
 def load_references(output_dir):
+    """The book's ``references.json`` as ``{'version': 1, 'characters': {name: [relative paths]}, 'style':
+    [paths], 'profiles': {name: {'text', 'source', 'updated'}}, 'generated': [paths Glossarion drew]}``. A file
+    from before profiles existed (no ``profiles`` / ``generated``) loads with them empty; unknown keys and
+    malformed entries are dropped."""
     try:
         with open(references_path(output_dir), 'r', encoding='utf-8') as handle:
             data = json.load(handle)
@@ -806,12 +816,90 @@ def load_references(output_dir):
         return empty_references()
     chars = data.get('characters') if isinstance(data.get('characters'), dict) else {}
     style = data.get('style') if isinstance(data.get('style'), list) else []
+    profiles = data.get('profiles') if isinstance(data.get('profiles'), dict) else {}
+    generated = data.get('generated') if isinstance(data.get('generated'), list) else []
+    clean_profiles = {}
+    for name, value in profiles.items():
+        if isinstance(value, str):
+            value = {'text': value}
+        if not isinstance(value, dict) or not isinstance(value.get('text'), str):
+            continue
+        source = value.get('source')
+        clean_profiles[str(name)] = {
+            'text': value['text'],
+            'source': source if source in PROFILE_SOURCES else 'auto',
+            'updated': str(value.get('updated') or ''),
+        }
     return {
         'version': 1,
         'characters': {str(k): [str(p) for p in v if isinstance(p, str)]
                        for k, v in chars.items() if isinstance(v, list)},
         'style': [str(p) for p in style if isinstance(p, str)],
+        'profiles': clean_profiles,
+        'generated': [str(p) for p in generated if isinstance(p, str)],
     }
+
+
+#: Who wrote a profile: ``auto`` (the profile prompt's reply) or ``edited`` (the user; auto generation never
+#: overwrites it).
+PROFILE_SOURCES = ('auto', 'edited')
+
+
+def lookup_name(mapping, name):
+    """The key of ``mapping`` that is ``name`` (exact, then case-insensitive), else None."""
+    if name in mapping:
+        return name
+    folded = str(name or '').casefold()
+    for key in mapping:
+        if key.casefold() == folded:
+            return key
+    return None
+
+
+def get_profile(refs, name):
+    """``{'text', 'source', 'updated'}`` of a character's profile, or None (no profile or an empty one)."""
+    profiles = (refs or {}).get('profiles') or {}
+    key = lookup_name(profiles, name)
+    value = profiles.get(key) if key is not None else None
+    return dict(value) if value and str(value.get('text', '')).strip() else None
+
+
+def profile_text(refs, name):
+    profile = get_profile(refs, name)
+    return str(profile['text']).strip() if profile else ''
+
+
+def set_profile(refs, name, text, source='auto', now=None):
+    """Store a character's profile in ``refs`` (mutated). An empty ``text`` removes it. Returns the entry."""
+    profiles = refs.setdefault('profiles', {})
+    key = lookup_name(profiles, name) or name
+    text = str(text or '').strip()
+    if not text:
+        profiles.pop(key, None)
+        return None
+    import datetime
+    entry = {'text': text, 'source': source if source in PROFILE_SOURCES else 'auto',
+             'updated': now or datetime.datetime.now().isoformat(timespec='seconds')}
+    profiles[key] = entry
+    return dict(entry)
+
+
+def character_images(refs, name):
+    """``(user images, generated images)``: the character's reference images split into the ones the user
+    added and the ones Glossarion drew (``refs['generated']``)."""
+    chars = (refs or {}).get('characters') or {}
+    key = lookup_name(chars, name)
+    paths = list(chars.get(key, [])) if key is not None else []
+    drawn = set((refs or {}).get('generated') or ())
+    return [p for p in paths if p not in drawn], [p for p in paths if p in drawn]
+
+
+def remove_generated_images(output_dir, refs, name):
+    """Delete the images Glossarion drew for ``name`` (the user's own stay); returns how many."""
+    _user, drawn = character_images(refs, name)
+    for rel in drawn:
+        remove_reference_image(output_dir, refs, rel)
+    return len(drawn)
 
 
 def save_references(output_dir, refs):
@@ -866,6 +954,14 @@ def add_reference_image(output_dir, refs, source, character=None, *, data=None, 
     return rel
 
 
+def add_generated_image(output_dir, refs, character, data, ext='png'):
+    """File the picture Glossarion drew (``data`` bytes) as one of ``character``'s reference images, recorded in
+    ``refs['generated']`` so it is told apart from the user's own. Returns the relative path."""
+    rel = add_reference_image(output_dir, refs, None, character, data=data, ext='.' + str(ext).lstrip('.'))
+    refs.setdefault('generated', []).append(rel)
+    return rel
+
+
 def remove_reference_image(output_dir, refs, rel, *, delete_file=True):
     changed = False
     for name in list(refs.get('characters', {})):
@@ -876,6 +972,8 @@ def remove_reference_image(output_dir, refs, rel, *, delete_file=True):
     if rel in refs.get('style', []):
         refs['style'].remove(rel)
         changed = True
+    if rel in refs.get('generated', []):
+        refs['generated'].remove(rel)
     if delete_file and changed:
         try:
             os.remove(os.path.join(interactive_dir(output_dir), rel))
@@ -945,6 +1043,17 @@ DEFAULTS = {
     'interactive_images_subjects': 'characters',
     'interactive_images_aspect_choices': ['1:1', '3:4', '4:3', '16:9'],   # in ASPECT_CHOICES order
     'interactive_images_placeholder_texts': {},
+    # Characters: which glossary entries get a profile and reference art (the Emergency Glossary Compliance
+    # entry-type filter: Characters / All / Custom, plus its minimum length, counted in the name's letters)
+    'interactive_images_reference_mode': 'characters',
+    'interactive_images_reference_custom_types': [],
+    'interactive_images_reference_min_chars': 3,
+    # at most this many characters (glossary order; 0 = no cap): each costs one text and one image request
+    'interactive_images_reference_max_characters': 12,
+    # a run first writes the profile / draws the reference art of a selected character that has none
+    'interactive_images_reference_auto': True,
+    # paragraphs that mention a character, handed to its profile prompt as {passages}
+    'interactive_images_profile_max_passages': 12,
     'interactive_css_enabled': False,
     'interactive_css_preset': 'Classic Book',
 }
@@ -976,6 +1085,12 @@ def settings_values(config):
         'interactive_images_include_gender': s.include_gender,
         'interactive_images_subjects': s.subjects,
         'interactive_images_aspect_choices': list(s.aspect_choices),
+        'interactive_images_reference_mode': s.reference_mode,
+        'interactive_images_reference_custom_types': list(s.reference_custom_types),
+        'interactive_images_reference_min_chars': s.reference_min_chars,
+        'interactive_images_reference_max_characters': s.reference_max_characters,
+        'interactive_images_reference_auto': s.reference_auto,
+        'interactive_images_profile_max_passages': s.profile_max_passages,
     }
 
 
@@ -990,6 +1105,31 @@ def coerce_aspect_choices(value):
     return [ratio for ratio in ASPECT_CHOICES if ratio in wanted]
 
 
+#: The entry types a character list may use: the Emergency Glossary Compliance filter's modes.
+REFERENCE_MODES = ('characters', 'all', 'custom')
+MAX_REFERENCE_CHARACTERS = 200
+MAX_PROFILE_PASSAGES = 60
+
+
+def coerce_type_list(value):
+    """A list of entry-type names (lower case, no blanks, no repeats) from a list or a comma / JSON string."""
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            parsed = json.loads(text) if text.startswith('[') else text.split(',')
+        except ValueError:
+            parsed = text.split(',')
+        value = parsed
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    out = []
+    for item in value:
+        item = str(item or '').strip().lower()
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
 def coerce_setting(key, value):
     """A settings screen's value for ``key`` as the step reads it (clamped / typed)."""
     if key == 'interactive_images_max_references':
@@ -998,8 +1138,28 @@ def coerce_setting(key, value):
         except (TypeError, ValueError):
             return DEFAULTS[key]
     if key in ('interactive_images_auto_after_translation', 'interactive_images_recompile_after',
-               'interactive_images_include_gender', 'interactive_css_enabled'):
+               'interactive_images_include_gender', 'interactive_css_enabled', 'interactive_images_reference_auto'):
         return _bool(value)
+    if key == 'interactive_images_reference_mode':
+        value = str(value or '').strip().lower()
+        return value if value in REFERENCE_MODES else DEFAULTS[key]
+    if key == 'interactive_images_reference_custom_types':
+        return coerce_type_list(value)
+    if key == 'interactive_images_reference_min_chars':
+        try:
+            return max(0, min(10, int(value)))
+        except (TypeError, ValueError):
+            return DEFAULTS[key]
+    if key == 'interactive_images_reference_max_characters':
+        try:
+            return max(0, min(MAX_REFERENCE_CHARACTERS, int(value)))
+        except (TypeError, ValueError):
+            return DEFAULTS[key]
+    if key == 'interactive_images_profile_max_passages':
+        try:
+            return max(1, min(MAX_PROFILE_PASSAGES, int(value)))
+        except (TypeError, ValueError):
+            return DEFAULTS[key]
     if key == 'interactive_images_resolution':
         return value if value in RESOLUTIONS else DEFAULTS[key]
     if key == 'interactive_images_aspect_ratio':
@@ -1042,6 +1202,14 @@ class InteractiveImagesSettings:
     art_style: str = DEFAULTS['interactive_images_art_style']
     aspect_choices: tuple = DEFAULT_ASPECT_CHOICES
     placeholder_texts: dict = field(default_factory=dict)   # the stored expansion texts ({name: text})
+    profile_prompt: str = ''       # the character profile prompt (set from the profile / default by settings_from_config)
+    reference_prompt: str = ''     # the character reference-art prompt
+    reference_mode: str = DEFAULTS['interactive_images_reference_mode']
+    reference_custom_types: tuple = ()
+    reference_min_chars: int = DEFAULTS['interactive_images_reference_min_chars']
+    reference_max_characters: int = DEFAULTS['interactive_images_reference_max_characters']
+    reference_auto: bool = DEFAULTS['interactive_images_reference_auto']
+    profile_max_passages: int = DEFAULTS['interactive_images_profile_max_passages']
 
 
 def _cfg(config, key):
@@ -1068,6 +1236,8 @@ def upgrade_draft_planner(text):
 
 #: The image prompt before ``{art_style}`` was added: a profile still holding exactly this gets the current default.
 OLD_DEFAULT_IMAGE_PROMPT = "{scene_prompt}\nCharacters: {characters}\n{reference_list}"
+#: The image prompt before the ``{glossary_entries}`` and ``{character_profiles}`` lines were added.
+PRIOR_DEFAULT_IMAGE_PROMPT = "Art style: {art_style}\n{scene_prompt}\nCharacters: {characters}\n{reference_list}"
 
 
 def upgrade_old_image_prompt(text):
@@ -1076,7 +1246,8 @@ def upgrade_old_image_prompt(text):
     user edited stays as it is."""
     import prompt_defaults as pd
 
-    return pd.DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT if str(text) == OLD_DEFAULT_IMAGE_PROMPT else text
+    return pd.DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT if str(text) in (
+        OLD_DEFAULT_IMAGE_PROMPT, PRIOR_DEFAULT_IMAGE_PROMPT) else text
 
 
 def settings_from_config(config):
@@ -1090,6 +1261,10 @@ def settings_from_config(config):
         if value is not None and key == 'interactive_images_image_prompt':
             value = upgrade_old_image_prompt(value)
         return default if value is None else str(value)
+
+    def nonblank(key, default):
+        value = prompt(key, default)
+        return value if value.strip() else default
 
     try:
         max_refs = int(_cfg(config, 'interactive_images_max_references'))
@@ -1122,6 +1297,20 @@ def settings_from_config(config):
         art_style=str(_cfg(config, 'interactive_images_art_style')).strip(),
         aspect_choices=tuple(coerce_aspect_choices(_cfg(config, 'interactive_images_aspect_choices'))),
         placeholder_texts=stored_placeholder_texts(config),
+        # a blank character prompt is never meant (a client that does not know these fields saves them empty)
+        profile_prompt=nonblank('interactive_images_profile_prompt', pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT),
+        reference_prompt=nonblank('interactive_images_reference_prompt',
+                                  pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT),
+        reference_mode=coerce_setting('interactive_images_reference_mode', _cfg(config, 'interactive_images_reference_mode')),
+        reference_custom_types=tuple(coerce_setting('interactive_images_reference_custom_types',
+                                                    _cfg(config, 'interactive_images_reference_custom_types'))),
+        reference_min_chars=coerce_setting('interactive_images_reference_min_chars',
+                                           _cfg(config, 'interactive_images_reference_min_chars')),
+        reference_max_characters=coerce_setting('interactive_images_reference_max_characters',
+                                                _cfg(config, 'interactive_images_reference_max_characters')),
+        reference_auto=_bool(_cfg(config, 'interactive_images_reference_auto')),
+        profile_max_passages=coerce_setting('interactive_images_profile_max_passages',
+                                            _cfg(config, 'interactive_images_profile_max_passages')),
     )
 
 
@@ -1141,6 +1330,8 @@ REFERENCE_LINE_KEY = 'interactive_images_reference_line'
 _CHARACTER_GENDER_TEXT = '{name} ({gender})'
 _REFERENCE_LINE_TEXT = DEFAULTS[REFERENCE_LINE_KEY]
 _GLOSSARY_ENTRY_LINE_TEXT = '{name}: {description}'
+_GENDER_LINE_TEXT = 'Gender: {gender}'
+_PROFILE_LINE_TEXT = '{name}: {profile}'
 _SUBJECT_TEXTS = {
     'characters': '',
     'backgrounds': ("Illustrate scenery and places only, with no characters in the picture: leave the "
@@ -1175,14 +1366,23 @@ def placeholder_text_defs():
          'note': ("One line of {reference_list} in the image prompt per attached reference image. "
                   "Tokens: {n} (1, 2, ...), {name}.")},
         {'name': 'glossary_entry_line', 'default': _GLOSSARY_ENTRY_LINE_TEXT,
-         'note': ("One line of {glossary_entries} in the image prompt per glossary entry relevant to the picture. "
+         'note': ("One line of {glossary_entries} in the image prompt per glossary entry relevant to the picture, "
+                  "and the {glossary_entry} of the character profile and reference prompts. "
                   "Tokens: {name}, {description}. An entry without a description is just its name.")},
+        {'name': 'gender_line', 'default': _GENDER_LINE_TEXT,
+         'note': ("{gender} in the character profile prompt when the character's gender is confidently known "
+                  "(Include gender on; the glossary and the Relations & Gender Tracker agree); otherwise its "
+                  "line is removed. Token: {gender} (the male or female text).")},
+        {'name': 'character_profile_line', 'default': _PROFILE_LINE_TEXT,
+         'note': ("One line of {character_profiles} in the image prompt per pictured character that has a "
+                  "profile. Tokens: {name}, {profile}.")},
     ]
 
 
 #: The ``{tokens}`` a placeholder text may contain (the editors list them next to the text).
 PLACEHOLDER_TEXT_TOKENS = {'character_gender': ('name', 'gender'), 'reference_line': ('n', 'name'),
-                           'glossary_entry_line': ('name', 'description')}
+                           'glossary_entry_line': ('name', 'description'), 'gender_line': ('gender',),
+                           'character_profile_line': ('name', 'profile')}
 
 
 def placeholder_default(name):
@@ -1238,6 +1438,7 @@ def subjects_text(settings):
 #: The prompt editors of a profile: field -> the placeholders its request replaces.
 PROMPT_FIELD_PLACEHOLDERS = {
     'planner': PLANNER_PLACEHOLDERS, 'image': IMAGE_PLACEHOLDERS, 'image_system': (), 'css': CSS_PLACEHOLDERS,
+    'profile': PROFILE_PLACEHOLDERS, 'reference': REFERENCE_PLACEHOLDERS,
 }
 _CHARACTER_PREVIEW_LIMIT = 12
 
@@ -1302,9 +1503,30 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
         values['glossary_entries'] = per_request(
             "one line per glossary entry this picture needs (a character of the scene, or a term the scene "
             "prompt names), each written with the glossary entry line text; no relevant entry removes its line.")
+        values['character_profiles'] = per_request(
+            "one line per pictured character that has a profile, each written with the character profile line "
+            "text; no profile removes its line.")
         values['reference_list'] = per_request(
             "one line per attached reference image: " + fill_placeholders(
                 settings.reference_line, {'n': 1, 'name': placeholder_text(settings, 'style_reference')}))
+    elif field == 'profile':
+        values['character_name'] = per_request("the character the profile is for (its glossary translated name).")
+        values['glossary_entry'] = per_request(
+            "the character's glossary line, written with the glossary entry line text.")
+        values['gender'] = per_request(
+            "the gender line text when the gender is confidently known; otherwise its line is removed.")
+        values['passages'] = per_request(
+            f"up to {settings.profile_max_passages} paragraphs of the translated chapters that mention the "
+            "character, one per line.")
+    elif field == 'reference':
+        values['art_style'] = {
+            'text': settings.art_style,
+            'extra': "The Art style setting (per prompt profile); an empty text removes its line."}
+        values['character_name'] = per_request("the character the picture is for.")
+        values['glossary_entry'] = per_request(
+            "the character's glossary line, written with the glossary entry line text.")
+        values['character_profile'] = per_request(
+            "the character's profile text (generated or edited); no profile removes its line.")
     elif field == 'css':
         values['user_request'] = per_request("what you type in New from prompt.")
         values['css_classes'] = {'text': '\n'.join(presets.CLASS_VOCABULARY),
@@ -1318,6 +1540,7 @@ PLACEHOLDER_TOKEN_DESCRIPTIONS = {
     'gender': "the gender word of the character: the male or female placeholder text.",
     'n': "the number of the reference image in the request: 1, 2, ...",
     'description': "the glossary entry's description (its custom description field).",
+    'profile': "the character's profile text (generated from the translated chapters, or edited by you).",
 }
 
 
@@ -1510,8 +1733,7 @@ def relevant_glossary_entries_text(entries, scene, scene_prompt, settings):
     the ``glossary_entry_line`` placeholder text; an entry without a description is just its name."""
     wanted = {_norm_space(name).casefold() for name in scene or () if _norm_space(name)}
     prompt = str(scene_prompt or '')
-    template = placeholder_text(settings, 'glossary_entry_line')
-    if not template.strip():
+    if not placeholder_text(settings, 'glossary_entry_line').strip():
         return ''
     lines, seen = [], set()
     for entry in entries or ():
@@ -1526,9 +1748,197 @@ def relevant_glossary_entries_text(entries, scene, scene_prompt, settings):
         if not relevant:
             continue
         seen.add(display.casefold())
-        description = _norm_space(entry.get('description'))
-        lines.append(fill_placeholders(template, {'name': display, 'description': description})
-                     if description else display)
+        lines.append(glossary_entry_line(display, entry.get('description'), settings))
+    return '\n'.join(lines)
+
+
+def glossary_entry_line(name, description, settings):
+    """One glossary line: the ``glossary_entry_line`` placeholder text with ``{name}`` and ``{description}``; an
+    entry without a description is just its name; an empty placeholder text gives no line ('')."""
+    template = placeholder_text(settings, 'glossary_entry_line')
+    if not template.strip():
+        return ''
+    description = _norm_space(description)
+    return fill_placeholders(template, {'name': name, 'description': description}) if description else name
+
+
+# ---------------------------------------------------------------------------------------------
+# Characters: which glossary entries get a profile and reference art, and what their requests say
+# ---------------------------------------------------------------------------------------------
+
+def entry_letters(text):
+    """The number of letters in ``text`` (digits, spaces, hyphens and marks do not count)."""
+    return sum(1 for ch in str(text or '') if ch.isalpha())
+
+
+def selected_reference_characters(entries, source):
+    """Display names (translated names) of the glossary entries that get a profile and reference art, in
+    glossary order, each once: the entry types of ``interactive_images_reference_mode`` (Characters / All /
+    Custom types, the Emergency Glossary Compliance filter), names with at least
+    ``interactive_images_reference_min_chars`` letters, at most ``interactive_images_reference_max_characters``
+    of them (0 = no cap). ``source``: an :class:`InteractiveImagesSettings` or an owner config. An entry
+    without a type counts as a character."""
+    from glossary_name_check import entry_type_allowed
+
+    settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
+    names, seen = [], set()
+    for entry in entries or ():
+        kind = str(entry.get('type', '') or '').strip().lower() or 'character'
+        if not entry_type_allowed(kind, settings.reference_mode, settings.reference_custom_types):
+            continue
+        name = _norm_space(entry.get('translated_name') or entry.get('raw_name'))
+        if not name or name.casefold() in seen or entry_letters(name) < settings.reference_min_chars:
+            continue
+        seen.add(name.casefold())
+        names.append(name)
+    cap = settings.reference_max_characters
+    return names[:cap] if cap > 0 else names
+
+
+def entry_types_of(entries):
+    """The entry types a glossary uses, lower case, ``character`` first (the Custom types list)."""
+    types = []
+    for entry in entries or ():
+        kind = str(entry.get('type', '') or '').strip().lower()
+        if kind and kind not in types:
+            types.append(kind)
+    return sorted(types, key=lambda t: (0 if t.rstrip('s') == 'character' else 1, t))
+
+
+def character_entries(entries, name):
+    """The glossary entries whose translated name, raw name or alias is ``name`` (case-insensitive)."""
+    folded = _norm_space(name).casefold()
+    found = []
+    for entry in entries or ():
+        spellings = [entry.get('translated_name'), entry.get('raw_name'), *(entry.get('aliases') or ())]
+        if any(_norm_space(s).casefold() == folded for s in spellings if _norm_space(s)):
+            found.append(entry)
+    return found
+
+
+def character_entry_text(entries, name, settings):
+    """``{glossary_entry}``: the character's glossary line (the entry with a description wins); '' when the
+    glossary has no such entry (or the line text is empty)."""
+    found = character_entries(entries, name)
+    if not found:
+        return ''
+    entry = next((e for e in found if _norm_space(e.get('description'))), found[0])
+    return glossary_entry_line(name, entry.get('description'), settings)
+
+
+def character_spellings(entries, name):
+    """How the translated text mentions ``name``: its full name, the glossary's aliases for it, and each name
+    part of at least three letters that no other glossary entry shares ("Mira" for "Mira Valen")."""
+    found = character_entries(entries, name)
+    spellings = [_norm_space(name)]
+    for entry in found:
+        for alias in entry.get('aliases') or ():
+            alias = _norm_space(alias)
+            if alias and entry_letters(alias) >= 1 and alias not in spellings:
+                spellings.append(alias)
+
+    def parts(text):
+        return {p.casefold() for p in re.split(r'[\s\-]+', _norm_space(text)) if entry_letters(p) >= 3}
+
+    taken = set()
+    for entry in entries or ():
+        if any(entry is f for f in found):
+            continue
+        for text in (entry.get('translated_name'), *(entry.get('aliases') or ())):
+            taken |= parts(text)
+    full = _norm_space(name)
+    for part in re.split(r'[\s\-]+', full):
+        if entry_letters(part) >= 3 and len(re.split(r'[\s\-]+', full)) > 1 and part.casefold() not in taken \
+                and part not in spellings:
+            spellings.append(part)
+    return [s for s in spellings if s]
+
+
+def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_tokens=None, budget=0):
+    """``{name: [paragraph text]}``: for each character the first ``max_passages`` paragraphs, in reading order,
+    that mention one of its spellings as a whole word (case-insensitive). ``chapter_texts`` yields chapter HTML
+    (read lazily: reading stops once every character has its paragraphs); with ``count_tokens`` and a ``budget``
+    a character takes no more paragraphs once their tokens reach the budget (it keeps at least one)."""
+    patterns = {}
+    for name, spellings in spellings_by_name.items():
+        words = sorted({s for s in spellings if s}, key=len, reverse=True)
+        if words:
+            patterns[name] = re.compile(r'(?<!\w)(?:' + '|'.join(re.escape(w) for w in words) + r')(?!\w)', re.I)
+    found = {name: [] for name in spellings_by_name}
+    used = {name: 0 for name in spellings_by_name}
+    full = set()
+    limit = max(1, int(max_passages or 1))
+
+    def add(name, text):
+        cost = count_tokens(text) if (count_tokens and budget) else 0
+        if found[name] and budget and used[name] + cost > budget:
+            full.add(name)
+            return
+        found[name].append(text)
+        used[name] += cost
+        if len(found[name]) >= limit:
+            full.add(name)
+
+    for html in chapter_texts:
+        if len(full) >= len(patterns):
+            break
+        try:
+            blocks = number_blocks(strip_injections(html))
+        except Exception:
+            continue
+        for block in blocks:
+            for name, pattern in patterns.items():
+                if name not in full and pattern.search(block.text):
+                    add(name, block.text)
+            if len(full) >= len(patterns):
+                break
+        if len(full) >= len(patterns):
+            break   # (before the next chapter is read)
+    return found
+
+
+def gender_line_text(gender, settings):
+    """``{gender}`` of the profile prompt: the ``gender_line`` placeholder text with the male / female word, only
+    for a confidently known gender with Include gender on; '' otherwise (its line is then removed)."""
+    if not gender or not settings.include_gender:
+        return ''
+    template = placeholder_text(settings, 'gender_line')
+    word = placeholder_text(settings, 'gender_' + gender)
+    if not template.strip() or not word.strip():
+        return ''
+    return fill_placeholders(template, {'gender': word})
+
+
+def profile_request_text(settings, name, entry_text, gender_text, passages):
+    """The profile request: the profile prompt with ``{character_name}``, ``{glossary_entry}``, ``{gender}`` and
+    ``{passages}`` (one paragraph per line); a line whose glossary entry or gender is empty is removed."""
+    return fill_placeholders(settings.profile_prompt, {
+        'character_name': name, 'glossary_entry': entry_text, 'gender': gender_text,
+        'passages': '\n'.join(passages or ())}, LINE_DROP_PLACEHOLDERS)
+
+
+def reference_request_text(settings, name, entry_text, profile):
+    """The reference-art request: the reference prompt with ``{art_style}``, ``{character_name}``,
+    ``{glossary_entry}`` and ``{character_profile}``; a line whose placeholder is empty is removed."""
+    return fill_placeholders(settings.reference_prompt, {
+        'art_style': settings.art_style, 'character_name': name, 'glossary_entry': entry_text,
+        'character_profile': str(profile or '').strip()}, LINE_DROP_PLACEHOLDERS)
+
+
+def character_profiles_text(refs, scene, settings):
+    """``{character_profiles}``: one line per pictured character (``scene``, display names) that has a profile,
+    from the ``character_profile_line`` placeholder text (``{name}``, ``{profile}``); '' when none does."""
+    template = placeholder_text(settings, 'character_profile_line')
+    if not template.strip():
+        return ''
+    lines, seen = [], set()
+    for name in scene or ():
+        key = _norm_space(name).casefold()
+        text = profile_text(refs, name)
+        if not key or key in seen or not text:
+            continue
+        seen.add(key)
+        lines.append(fill_placeholders(template, {'name': _norm_space(name), 'profile': text}))
     return '\n'.join(lines)
 
 
@@ -1568,6 +1978,8 @@ def builtin_profile_texts(per_chapter):
         'image': pd.DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT,
         'css': pd.DEFAULT_INTERACTIVE_IMAGES_CSS_PROMPT,
         'per_chapter': str(per_chapter),
+        'profile': pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT,
+        'reference': pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT,
     }
 
 
@@ -1579,7 +1991,7 @@ class InteractiveImagesProfiles(_profiles_base()):
     model needed). Every action writes the three profile keys and the active profile's runtime keys
     (``interactive_images_*_prompt``, ``interactive_images_per_chapter``) into ``owner.config``."""
 
-    FIELDS = ('planner', 'image_system', 'image', 'css', 'per_chapter', 'art_style')
+    FIELDS = ('planner', 'image_system', 'image', 'css', 'per_chapter', 'art_style', 'profile', 'reference')
     PROFILES_KEY = 'interactive_images_prompt_profiles'
     DEFAULT_KEY = 'interactive_images_prompt_profile_default'
     ACTIVE_KEY = 'active_interactive_images_prompt_profile'
@@ -1590,6 +2002,8 @@ class InteractiveImagesProfiles(_profiles_base()):
         'interactive_images_css_prompt',
         'interactive_images_per_chapter',
         'interactive_images_art_style',
+        'interactive_images_profile_prompt',
+        'interactive_images_reference_prompt',
     )
     LABEL = 'interactive images prompt profile'
     DEFAULT_BUILTIN = builtin_profile_texts(1)
@@ -1629,6 +2043,8 @@ def profile_texts_for_run(config):
         'css': settings.css_prompt,
         'per_chapter': str(settings.per_chapter),
         'art_style': settings.art_style,
+        'profile': settings.profile_prompt,
+        'reference': settings.reference_prompt,
     }
 
 

@@ -94,7 +94,7 @@ def routed(monkeypatch, tmp_path):
 
 def _config(**extra):
     config = {'model': 'gpt-text', 'api_key': MAIN_KEY, 'interactive_images_image_model': 'gemini-3-pro-image-preview',
-              'interactive_images_per_chapter': '1'}
+              'interactive_images_per_chapter': '1', 'interactive_images_reference_auto': False}
     config.update(extra)
     return config
 

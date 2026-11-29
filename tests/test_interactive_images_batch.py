@@ -117,7 +117,8 @@ def _book(tmp_path, chapters=6):
     return out
 
 
-CONFIG = {'model': 'fake-text', 'interactive_images_image_model': 'fake-image', 'interactive_images_per_chapter': '2'}
+CONFIG = {'model': 'fake-text', 'interactive_images_image_model': 'fake-image', 'interactive_images_per_chapter': '2',
+          'interactive_images_reference_auto': False}   # these tests count the chapter requests only
 
 
 @pytest.fixture(autouse=True)

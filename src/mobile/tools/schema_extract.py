@@ -189,6 +189,9 @@ HELPER_ROW_KEYS = {
     "glossary_name_inflection_types_row": ("glossary_name_check_inflection_skip_types",),
     "glossary_name_ner_row": ("glossary_name_check_use_ner",),
 }
+# Shared widget-row builders called like a local helper row: ``f("Label:", value, '<config key>', on_change)``
+# (the label and the config key are read from the call's constant arguments).
+HELPER_ROW_CALLS = {"glossary_min_chars_slider_row"}
 # U9 P5b: the desktop builds its three settings tables from the schema
 # (``settings_map = desktop_settings_map(self)`` in settings_persistence, ``bool_vars =
 # desktop_bool_vars(self)`` / ``str_vars = desktop_str_vars(self)`` in owner_state). The literals
@@ -2296,10 +2299,15 @@ def widget_labels(mod: Module, fn: Func, ctx: RefContext, widget_key: dict):
                 continue
             if isinstance(func, ast.Name) and func.id in HELPER_ROW_KEYS:
                 keys = HELPER_ROW_KEYS[func.id]
+                # another feature's own keys: ``glossary_entry_types_row(owner, parent, '<mode key>', ...)``
+                own = const_str(call.args[2]) if len(call.args) > 2 else None
+                if own:
+                    keys = (own,)
                 for key in keys:
                     helper_labels.append((key, 0, len(keys), None, None, group, current_tab))
                 continue
-            if isinstance(func, ast.Name) and func.id in local_defs or is_self_attr(func):
+            if (isinstance(func, ast.Name) and (func.id in local_defs or func.id in HELPER_ROW_CALLS)) \
+                    or is_self_attr(func):
                 # helper rows: _create_slider_row(layout, "Top-P:", self, 'top_p_var', ...)
                 label_text, keys = None, set()
                 for arg in call.args:
@@ -2312,6 +2320,13 @@ def widget_labels(mod: Module, fn: Func, ctx: RefContext, widget_key: dict):
                         keys.add(text)
                     elif label_text is None and re.search(r"[A-Za-z]", text) and (" " in text or text.endswith(":")):
                         label_text = text.strip()
+                if isinstance(func, ast.Name) and func.id in HELPER_ROW_CALLS and const_str(call.args[2:3][0] if call.args[2:3] else None):
+                    keys.add(const_str(call.args[2]))   # the config key the row edits (a new key is not known yet)
+                if isinstance(func, ast.Name) and func.id in HELPER_ROW_CALLS and len(call.args) > 1:
+                    # the row shows the value the caller passes (the widget bind the row's slider had inline)
+                    for key, default in ctx.refs(call.args[1]):
+                        if default != NONE:
+                            bind_defaults.add((key, _hashable(default)))
                 if label_text and keys:
                     for key in sorted(keys):
                         helper_labels.append((key, 0, len(keys), label_text, None, group, current_tab))

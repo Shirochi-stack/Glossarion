@@ -196,7 +196,8 @@ def test_placeholder_text_store_round_trip():
     assert core.stored_placeholder_texts({core.PLACEHOLDER_TEXTS_KEY: {'bogus': 'x', 'gender_male': 3}}) == {}
     assert [item['name'] for item in core.placeholder_text_defs()] == [
         'character_gender', 'gender_male', 'gender_female', 'image_subjects_characters', 'image_subjects_backgrounds',
-        'image_subjects_both', 'style_reference', 'reference_line', 'glossary_entry_line']
+        'image_subjects_both', 'style_reference', 'reference_line', 'glossary_entry_line', 'gender_line',
+        'character_profile_line']
 
 
 # ---------------------------------------------------------------------------------------------
@@ -257,7 +258,8 @@ def book(tmp_path):
     return out
 
 
-CONFIG = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview'}
+CONFIG = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview',
+          'interactive_images_reference_auto': False}   # these tests count the chapter requests only
 
 
 def test_confident_genders_reach_the_planner_and_the_image_prompt(book):
@@ -269,8 +271,12 @@ def test_confident_genders_reach_the_planner_and_the_image_prompt(book):
     assert "Characters in this book:\nMira (female)\nTomas\nHana\n" in planner
     images = [r['messages'][-1]['content'][0]['text'] for r in sent if r['kind'] == 'image']
     # (the template's own empty {reference_list} line leaves the final line break, as before)
-    assert images[0] == "Art style: Anime illustration, clean line art, cel shading\nA lantern gate at dusk\nCharacters: Mira (female), Tomas\n"
-    assert images[1] == "Art style: Anime illustration, clean line art, cel shading\nMira at the gate\nCharacters: Mira (female)\n"
+    # {glossary_entries} (the glossary's lines of the pictured characters; no description = just the name) is now
+    # part of the default image prompt, {character_profiles} is empty here and its line is removed
+    assert images[0] == ("Art style: Anime illustration, clean line art, cel shading\nA lantern gate at dusk\n"
+                         "Characters: Mira (female), Tomas\nMira\nTomas\n")
+    assert images[1] == ("Art style: Anime illustration, clean line art, cel shading\nMira at the gate\n"
+                         "Characters: Mira (female)\nMira\n")
 
 
 def test_gender_off_sends_bare_names(book):
@@ -280,7 +286,7 @@ def test_gender_off_sends_bare_names(book):
     planner = [r for r in sent if r['kind'] == 'text'][0]['messages'][-1]['content']
     assert "Characters in this book:\nMira\nTomas\nHana\n" in planner and '(female)' not in planner
     assert [r['messages'][-1]['content'][0]['text'] for r in sent if r['kind'] == 'image'][0] == \
-        "Art style: Anime illustration, clean line art, cel shading\nA lantern gate at dusk\nCharacters: Mira, Tomas\n"
+        "Art style: Anime illustration, clean line art, cel shading\nA lantern gate at dusk\nCharacters: Mira, Tomas\nMira\nTomas\n"
 
 
 def test_backgrounds_mode_clears_characters_and_drops_the_characters_line(book):
@@ -290,7 +296,8 @@ def test_backgrounds_mode_clears_characters_and_drops_the_characters_line(book):
     planner = [r for r in sent if r['kind'] == 'text'][0]['messages'][-1]['content']
     assert core.placeholder_default('image_subjects_backgrounds') in planner
     images = [r['messages'][-1]['content'] for r in sent if r['kind'] == 'image']
-    assert [part[0]['text'] for part in images] == ["Art style: Anime illustration, clean line art, cel shading\nA lantern gate at dusk\n", "Art style: Anime illustration, clean line art, cel shading\nMira at the gate\n"]
+    # (no characters line; the scene prompt that names Mira still brings her glossary line)
+    assert [part[0]['text'] for part in images] == ["Art style: Anime illustration, clean line art, cel shading\nA lantern gate at dusk\n", "Art style: Anime illustration, clean line art, cel shading\nMira at the gate\nMira\n"]
     entry = ipc.open_progress(str(book)).data['chapters']['response_001_ch1.html']
     assert all(image['characters'] == [] for image in entry['images'])
 
