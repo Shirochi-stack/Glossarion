@@ -26,7 +26,7 @@ from PySide6.QtGui import QColor, QFont, QIcon, QImageReader, QPainter, QPen, QP
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGroupBox,
                                QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
                                QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
-                               QSpinBox, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
+                               QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
                                QVBoxLayout, QWidget)
 
@@ -322,6 +322,40 @@ class StylePreview(QWidget):
 # Styles dialog
 # =============================================================================================
 
+def store_style(owner, name, css):
+    """Save ``css`` as the user preset ``name`` and make it the active preset (persisted). Returns
+    ``(saved name, warnings)``."""
+    config = _config(owner)
+    name, warnings = presets.save_user_preset(config, name, css)
+    config[presets.PRESET_KEY] = name
+    _persist(owner)
+    return name, warnings
+
+
+def new_style_from_prompt(owner, parent=None):
+    """Ask for a description, let the text model write the CSS and store it as a new user preset. Returns
+    ``(name, warnings)``, or None when cancelled / nothing came back (the user has been told). Shared by the
+    Interactive Styles dialog's "New from prompt" and the quick styles dropdown."""
+    request, ok = QInputDialog.getMultiLineText(
+        parent, "New Style from Prompt", "Describe the style you want (it becomes {user_request} in the CSS prompt):")
+    if not ok or not str(request).strip():
+        return None
+    from interactive_images_runner import generate_stylesheet
+    try:
+        from qt_widget_helpers import run_with_progress
+        css, warnings = run_with_progress(parent, "Writing the style", lambda: generate_stylesheet(
+            _config(owner), request), text="Asking the text model for a stylesheet…")
+    except Exception as exc:
+        QMessageBox.warning(parent, "New Style", f"The text model did not return a stylesheet:\n{exc}")
+        return None
+    if not str(css or '').strip():
+        QMessageBox.warning(parent, "New Style", "The text model returned no CSS.")
+        return None
+    name = presets.preset_name_for_request(_config(owner), request)
+    name, _store_warnings = store_style(owner, name, css)
+    return name, warnings
+
+
 class InteractiveStylesDialog(QDialog):
     """The CSS presets: pick one, duplicate a built-in, write one from a prompt, edit, save, delete, apply to a book."""
 
@@ -424,6 +458,9 @@ class InteractiveStylesDialog(QDialog):
             config[presets.PRESET_KEY] = name
             _persist(self.owner)
         self.preset_changed.emit(name)
+        # every styles dropdown (quick controls, Other Settings) re-reads the list and the active style: this also
+        # runs after a new / duplicated / saved / deleted style (all of them end in _fill -> here)
+        notify_quick_controls(self.owner)
 
     def _show_warnings(self, warnings):
         if warnings:
@@ -433,10 +470,7 @@ class InteractiveStylesDialog(QDialog):
             self.warnings.hide()
 
     def _store(self, name, css):
-        config = _config(self.owner)
-        name, warnings = presets.save_user_preset(config, name, css)
-        config[presets.PRESET_KEY] = name
-        _persist(self.owner)
+        name, warnings = store_style(self.owner, name, css)
         self._fill(name)
         self._show_warnings(warnings)
         return name
@@ -475,23 +509,11 @@ class InteractiveStylesDialog(QDialog):
         self._fill(presets.active_preset_name(_config(self.owner)))
 
     def _new_from_prompt(self):
-        request, ok = QInputDialog.getMultiLineText(
-            self, "New Style from Prompt", "Describe the style you want (it becomes {user_request} in the CSS prompt):")
-        if not ok or not str(request).strip():
+        result = new_style_from_prompt(self.owner, self)
+        if result is None:
             return
-        from interactive_images_runner import generate_stylesheet
-        try:
-            from qt_widget_helpers import run_with_progress
-            css, warnings = run_with_progress(self, "Writing the style", lambda: generate_stylesheet(
-                _config(self.owner), request), text="Asking the text model for a stylesheet…")
-        except Exception as exc:
-            QMessageBox.warning(self, "New Style", f"The text model did not return a stylesheet:\n{exc}")
-            return
-        if not str(css or '').strip():
-            QMessageBox.warning(self, "New Style", "The text model returned no CSS.")
-            return
-        name = presets.preset_name_for_request(_config(self.owner), request)
-        self._store(name, css)
+        name, warnings = result
+        self._fill(name)
         self._show_warnings(warnings)
         self.editor.show()
 
@@ -890,6 +912,9 @@ class InteractiveImagesDialog(QDialog):
         run_row = QHBoxLayout()
         self.auto_cb = _create_styled_checkbox(owner, "Run after each translation")
         self.auto_cb.setChecked(bool(config.get('interactive_images_auto_after_translation', False)))
+        # the quick switch's key: ticking it here writes + saves + refreshes every quick control right away
+        # (the same call the quick switch makes), not only on Save
+        self.auto_cb.toggled.connect(lambda checked: set_auto_after(owner, checked))
         self.recompile_cb = _create_styled_checkbox(owner, "Recompile the EPUB/PDF afterwards (if it was compiled)")
         self.recompile_cb.setChecked(bool(config.get('interactive_images_recompile_after', True)))
         run_row.addWidget(self.auto_cb)
@@ -1050,6 +1075,7 @@ class InteractiveImagesDialog(QDialog):
         except Exception:
             pass
         _log(self.owner, "✅ Saved the Interactive Images settings")
+        notify_quick_controls(self.owner)
 
 
 class ReferencesEditor(QGroupBox):
@@ -1315,10 +1341,12 @@ def add_interactive_styles_rows(owner, section_layout, parent=None):
 
     def on_toggle(checked):
         _config(owner)[presets.ENABLED_KEY] = bool(checked)
+        notify_quick_controls(owner)
 
     def on_preset(name):
         if name:
             _config(owner)[presets.PRESET_KEY] = name
+            notify_quick_controls(owner)
 
     def sync_combo(name):
         try:
@@ -1338,6 +1366,219 @@ def add_interactive_styles_rows(owner, section_layout, parent=None):
     owner.interactive_css_enabled_checkbox = enabled_cb
     owner.interactive_css_preset_combo = combo
     return row, row2
+
+
+# =============================================================================================
+# Quick controls: the Interactive Images switch, Image Keys and the styles dropdown (main window, Progress
+# Manager tab). Built once; every copy refreshes when any of them (or Other Settings) changes a value.
+# =============================================================================================
+
+AUTO_KEY = 'interactive_images_auto_after_translation'   # the dialog's "Run after each translation"
+NEW_STYLE_ENTRY = "＋ New style from prompt…"
+_QUICK_HEIGHT = 32
+_NONE_COLOR = '#8a94a6'
+
+_QUICK_ON = ("QPushButton { background-color: #4080d0; color: #ffffff; border: 2px solid #70b8ff; border-radius: 4px; "
+             "padding: 2px 10px; font-size: 10pt; font-weight: bold; } "
+             "QPushButton:hover { background-color: #4a8fd4; }")
+_QUICK_OFF = ("QPushButton { background-color: transparent; color: #94a3b8; border: 2px solid #4a5568; "
+              "border-radius: 4px; padding: 2px 10px; font-size: 10pt; font-weight: bold; } "
+              "QPushButton:hover { border-color: #4a8fd4; color: #e8f0ff; }")
+# the main window's Glossary Mode shortcut combo: accent border, hidden arrow, the whole box opens the list
+_QUICK_COMBO = """
+    QComboBox { background-color: #1a2a44; color: %s; padding: 2px 6px 2px 2px; border: 2px solid #4a8fd4;
+        border-radius: 4px; font-size: 10pt; font-weight: bold; %s }
+    QComboBox:hover { border-color: #70b8ff; background-color: #223a58; }
+    QComboBox::drop-down { border: none; width: 0px; }
+    QComboBox::down-arrow { image: none; width: 0px; }
+    QComboBox QAbstractItemView { background-color: #162848; color: #e8f0ff; selection-background-color: #4080d0;
+        selection-color: #ffffff; border: 1px solid #4a8fd4; outline: none; }
+    QComboBox QAbstractItemView::item { padding: 4px 8px; }
+    QComboBox QAbstractItemView::item:hover { background-color: #2a4a70; }
+"""
+
+
+class QuickStyleCombo(QComboBox):
+    """Compact styles dropdown (the Glossary Mode shortcut combo's size and look): fixed height, the selected
+    item in the box, the full list in a popup wide enough for its longest entry, no mouse wheel."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(_QUICK_HEIGHT)
+        self.setMinimumWidth(82)
+        self.setMaximumWidth(165)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setIconSize(QSize(18, 18))
+        self.view().setTextElideMode(Qt.ElideNone)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        hint.setWidth(95)
+        return hint
+
+    def showPopup(self):
+        try:
+            from PySide6.QtGui import QFontMetrics
+            metrics = QFontMetrics(self.view().font())
+            longest = max([metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())] or [0])
+            self.view().setMinimumWidth(max(self.width(), longest + self.iconSize().width() + 48))
+        except Exception:
+            pass
+        super().showPopup()
+
+
+def set_auto_after(owner, on):
+    """Turn "Run after each translation" on/off (the key the settings dialog's checkbox writes) and save."""
+    _config(owner)[AUTO_KEY] = bool(on)
+    _persist(owner)
+    notify_quick_controls(owner)
+
+
+def apply_style_choice(owner, name):
+    """Pick a style in the compact dropdown: None turns interactive styles off, a preset turns them on with it."""
+    _config(owner).update(presets.style_choice_updates(name))
+    _persist(owner)
+    notify_quick_controls(owner)
+
+
+def _sync_related_widgets(owner):
+    """Other Settings' "Interactive styles" row and an open settings dialog follow the config (no signals)."""
+    config = _config(owner)
+    try:
+        checkbox = getattr(owner, 'interactive_css_enabled_checkbox', None)
+        if checkbox is not None:
+            blocked = checkbox.blockSignals(True)
+            checkbox.setChecked(bool(config.get(presets.ENABLED_KEY, False)))
+            checkbox.blockSignals(blocked)
+        combo = getattr(owner, 'interactive_css_preset_combo', None)
+        if combo is not None:
+            blocked = combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(presets.preset_names(config))
+            combo.setCurrentText(presets.active_preset_name(config))
+            combo.blockSignals(blocked)
+    except RuntimeError:
+        pass
+    try:
+        dialog = getattr(owner, '_interactive_images_dialog', None)
+        if dialog is not None:
+            blocked = dialog.auto_cb.blockSignals(True)
+            dialog.auto_cb.setChecked(bool(config.get(AUTO_KEY, False)))
+            dialog.auto_cb.blockSignals(blocked)
+    except (RuntimeError, AttributeError):
+        pass
+
+
+def notify_quick_controls(owner):
+    """Refresh every quick-controls widget built for ``owner`` (and the related widgets); dead ones are dropped."""
+    alive = []
+    for widget in list(getattr(owner, '_interactive_quick_controls', None) or []):
+        try:
+            widget.refresh()
+            alive.append(widget)
+        except RuntimeError:
+            pass
+    try:
+        owner._interactive_quick_controls = alive
+    except Exception:
+        pass
+    _sync_related_widgets(owner)
+
+
+class InteractiveQuickControls(QWidget):
+    """``Interactive Images ● OFF/ON`` switch + ``🔑 Image Keys`` + the compact styles dropdown."""
+
+    def __init__(self, owner, parent=None):
+        super().__init__(parent)
+        self.owner = owner
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        self.toggle_btn = QPushButton()
+        self.toggle_btn.setAutoDefault(False)
+        self.toggle_btn.setFixedHeight(_QUICK_HEIGHT)
+        self.toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.toggle_btn.setToolTip("Run Interactive Images (illustrations and style classes) automatically after "
+                                   "each translation. The same switch as \"Run after each translation\" in the "
+                                   "Interactive Images settings.")
+        self.toggle_btn.clicked.connect(self.toggle)
+        layout.addWidget(self.toggle_btn)
+        try:
+            from multi_api_key_manager import create_preview_pool_button
+            self.keys_btn = create_preview_pool_button(
+                self, owner, 'inpainter', "🔑 Image Keys",
+                "Open the Multi API Key Manager focused on the Image Gen/Edit key pool.")
+            self.keys_btn.setFixedHeight(_QUICK_HEIGHT)
+            layout.addWidget(self.keys_btn)
+        except Exception:
+            self.keys_btn = None
+        self.combo = QuickStyleCombo()
+        self.combo.setToolTip("The interactive CSS style the book is given. None: no interactive CSS. "
+                              "\"New style from prompt\" writes one with the text model.")
+        self.combo.activated.connect(lambda index: self.choose(self.combo.itemText(index)))
+        layout.addWidget(self.combo)
+        layout.addStretch(1)
+        try:
+            registry = getattr(owner, '_interactive_quick_controls', None)
+            if not isinstance(registry, list):
+                registry = []
+                owner._interactive_quick_controls = registry
+            registry.append(self)
+        except Exception:
+            pass
+        self.refresh()
+
+    # ---- state ----------------------------------------------------------------------------------
+    def is_on(self):
+        return bool(_config(self.owner).get(AUTO_KEY, False))
+
+    def toggle(self):
+        set_auto_after(self.owner, not self.is_on())
+
+    def choose(self, name):
+        if name == NEW_STYLE_ENTRY:
+            result = new_style_from_prompt(self.owner, self)
+            if result is None:
+                self.refresh()
+                return
+            name = result[0]
+        apply_style_choice(self.owner, name)
+
+    def refresh(self):
+        on = self.is_on()
+        self.toggle_btn.setText(f"Interactive Images ● {'ON' if on else 'OFF'}")
+        self.toggle_btn.setStyleSheet(_QUICK_ON if on else _QUICK_OFF)
+        config = _config(self.owner)
+        current = presets.style_choice(config) or presets.NO_STYLE
+        blocked = self.combo.blockSignals(True)
+        try:
+            self.combo.clear()
+            self.combo.addItems([presets.NO_STYLE] + presets.preset_names(config) + [NEW_STYLE_ENTRY])
+            icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Halgakos.ico')
+            if os.path.exists(icon_path):
+                icon = QIcon(icon_path)
+                for i in range(self.combo.count()):
+                    self.combo.setItemIcon(i, icon)
+            self.combo.setItemData(0, QColor(_NONE_COLOR), Qt.ForegroundRole)
+            self.combo.setCurrentIndex(max(0, self.combo.findText(current)))
+        finally:
+            self.combo.blockSignals(blocked)
+        none_selected = current == presets.NO_STYLE
+        self.combo.setStyleSheet(_QUICK_COMBO % (_NONE_COLOR if none_selected else '#e8f0ff',
+                                                 'font-style: italic;' if none_selected else ''))
+
+    def showEvent(self, event):
+        self.refresh()   # another copy (or Other Settings) may have changed a value while this was hidden
+        super().showEvent(event)
+
+
+def build_quick_controls(owner, parent=None):
+    """The three quick controls as one widget (``.refresh()``; ``.toggle_btn`` / ``.keys_btn`` / ``.combo``)."""
+    return InteractiveQuickControls(owner, parent)
 
 
 # =============================================================================================
@@ -1803,6 +2044,10 @@ class ImagesFilePanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
 
+        # the switch, Image Keys and the styles dropdown (the same widget as on the main window)
+        self.quick_controls = build_quick_controls(owner, self)
+        layout.addWidget(self.quick_controls)
+
         self.stats_labels = {}
         stats = QHBoxLayout()
         stats.setContentsMargins(0, 3, 0, 3)
@@ -1861,9 +2106,17 @@ class ImagesFilePanel(QWidget):
         gallery_btn.clicked.connect(lambda: open_gallery_dialog(self.owner, self, self.output_dir))
         self.gallery_btn = gallery_btn
         self.refresh_btn.clicked.connect(self.full_refresh)
+        actions.setSpacing(6)
         for button in (self.build_btn, self.stop_btn, settings_btn, styles_btn, gallery_btn, self.refresh_btn):
+            button.setFixedHeight(30)
+        # run controls | settings and viewers | refresh at the right edge
+        actions.addWidget(self.build_btn)
+        actions.addWidget(self.stop_btn)
+        actions.addSpacing(14)
+        for button in (settings_btn, styles_btn, gallery_btn):
             actions.addWidget(button)
         actions.addStretch(1)
+        actions.addWidget(self.refresh_btn)
         layout.addLayout(actions)
 
         self._debounce = QTimer(self)

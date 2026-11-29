@@ -1,4 +1,4 @@
-"""Interactive styles: the 22 built-in presets (12 general + 10 fantasy / leveling-system ones) are scoped under
+"""Interactive styles: the 23 built-in presets (Halgakos Rose, 12 general + 10 fantasy / leveling-system ones) are scoped under
 .glx-, CSS-only and degrade without animation; scope_css rewrites and cleans; user presets; the preview document
 (GUI-free)."""
 import re
@@ -13,11 +13,12 @@ if str(SRC) not in sys.path:
 
 import interactive_css_presets as presets  # noqa: E402
 
-EXPECTED = ('Classic Book', 'Dark Fantasy', 'Cyberpunk Neon', 'LitRPG Status Window', 'Romance Pastel', 'Wuxia Ink',
+EXPECTED = ('Halgakos Rose', 'Classic Book', 'Dark Fantasy', 'Cyberpunk Neon', 'LitRPG Status Window', 'Romance Pastel', 'Wuxia Ink',
             'Gothic Horror', 'Sci-Fi HUD', 'Minimal Modern', 'Royal Court', 'Cozy Slice-of-Life', 'Retro Terminal',
             'Arcane Runes', "Dragon's Hoard", 'Elven Grove', "Necromancer's Grimoire", 'Celestial Starfall',
             'Level Up Burst', 'Quest Log', 'Dungeon System', 'Skill Tree Glow', 'Guild Card')
-FANTASY_AND_LEVELING = EXPECTED[12:]
+FANTASY_AND_LEVELING = EXPECTED[13:]  # Halgakos Rose first, then the 12 general ones
+ANIMATED = ('Halgakos Rose',) + FANTASY_AND_LEVELING
 
 
 def _selectors(css):
@@ -34,13 +35,24 @@ def _selectors(css):
     return out
 
 
+def test_compact_dropdown_choice_is_none_until_a_style_is_picked():
+    assert presets.style_choice({}) == ''
+    assert presets.style_choice({presets.PRESET_KEY: 'Halgakos Rose'}) == ''          # styles off: None
+    on = {presets.ENABLED_KEY: True, presets.PRESET_KEY: 'Halgakos Rose'}
+    assert presets.style_choice(on) == 'Halgakos Rose'
+    assert presets.style_choice_updates('Halgakos Rose') == {presets.ENABLED_KEY: True,
+                                                            presets.PRESET_KEY: 'Halgakos Rose'}
+    assert presets.style_choice_updates(presets.NO_STYLE) == {presets.ENABLED_KEY: False}
+    assert presets.style_choice_updates('') == {presets.ENABLED_KEY: False}
+
+
 def test_builtin_presets():
     assert presets.BUILTIN_PRESET_NAMES == EXPECTED
     assert set(presets.BUILTIN_PRESETS) == set(EXPECTED)
     assert len(FANTASY_AND_LEVELING) == 10
 
 
-@pytest.mark.parametrize("name", FANTASY_AND_LEVELING)
+@pytest.mark.parametrize("name", ANIMATED)
 def test_new_presets_animate_with_defined_keyframes_only_when_motion_is_allowed(name):
     css = presets.BUILTIN_PRESETS[name]
     media = css.split('@media (prefers-reduced-motion: no-preference)', 1)[1]

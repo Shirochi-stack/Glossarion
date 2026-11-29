@@ -17,7 +17,7 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
 * **References**: the book's ``Interactive_Images/references.json``: characters (typed or from the
   glossary) with their images, and art-style images; picked images are copied into
   ``Interactive_Images/references/``.
-* **Styles**: the 12 built-in CSS presets and the user's own: Duplicate · ✨ New from prompt (an
+* **Styles**: the 23 built-in CSS presets and the user's own: Duplicate · ✨ New from prompt (an
   ``interactive_images`` job with ``css_request``) · ✏ Edit CSS · 💾 Save · 🗑 Delete · 📌 Apply to book,
   and the PREVIEW: ``preview_document(css)`` (the shared sample chapter) in a flet-webview over the
   in-app ``ReaderServer`` on Android / iOS; where no WebView runs (desktop host runs, a page that never
@@ -30,7 +30,7 @@ import asyncio
 import copy
 import logging
 import os
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import flet as ft
 
@@ -44,7 +44,8 @@ from glossarion_mobile.ui.tools.common import JobWatch, card, hint_text, schema_
 from glossarion_mobile.ui.tools.review import ReviewProfileSource
 
 __all__ = ["InteractiveImagesProfileSource", "InteractiveImagesScreen", "PROMPT_FIELDS", "STYLE_PREVIEW_GRACE",
-           "StylePreview", "TABS", "interactive_styles_controls"]
+           "StylePreview", "TABS", "generated_style_name", "interactive_styles_controls", "request_css_job",
+           "save_css_preset"]
 
 log = logging.getLogger("glossarion.tools.interactive_images")
 
@@ -112,7 +113,16 @@ def interactive_styles_controls(ctx: Any, *, key: str = "ix-styles-row") -> list
         ctx.set_cfg(presets.ENABLED_KEY, False)
         ctx.push(switch)
 
-    return [
+    def refresh() -> None:
+        """Re-read the config (the chat Plan card or the Styles tab may have changed it since these were built)."""
+        config = ctx.config_snapshot()
+        names = presets.preset_names(config)
+        switch.value = bool(config.get(presets.ENABLED_KEY, False))
+        dropdown.options = [ft.DropdownOption(key=n, text=n) for n in names]
+        dropdown.value = presets.active_preset_name(config)
+        ctx.push(switch, dropdown)
+
+    return _StylesRows([
         switch_row(switch, "Interactive styles (glossarion_interactive.css, linked after the CSS override)"),
         ft.Row([dropdown], key=f"{key}-preset-row"),
         ft.Row([
@@ -123,7 +133,56 @@ def interactive_styles_controls(ctx: Any, *, key: str = "ix-styles-row") -> list
             ft.TextButton(content="🖼 Interactive Images…", key=f"{key}-images",
                           on_click=lambda e: ctx.go("tools.interactive-images")),
         ], wrap=True),
-    ]
+    ], refresh)
+
+
+class _StylesRows(list):
+    """The rows of ``interactive_styles_controls`` (a plain list to place) plus ``refresh()`` to re-read the config."""
+
+    def __init__(self, rows: list, refresh: Callable[[], None]) -> None:
+        super().__init__(rows)
+        self.refresh = refresh
+
+
+def save_css_preset(ctx: Any, name: str, css: str) -> Optional[tuple]:
+    """A user preset saved (scoped) and selected: ``save_user_preset`` on a copy of the config. ``(name, warnings)``,
+    None (said on ``ctx``) when the name / CSS is refused. Shared by the Styles tab and the chat Plan card."""
+    presets = _presets()
+    config = ctx.config_snapshot()
+    try:
+        name, warnings = presets.save_user_preset(config, name, css)
+    except ValueError as exc:
+        ctx.say(str(exc))
+        return None
+    ctx.set_cfg(presets.USER_PRESETS_KEY, config[presets.USER_PRESETS_KEY])
+    ctx.set_cfg(presets.PRESET_KEY, name)
+    return name, warnings
+
+
+def generated_style_name(ctx: Any, result: dict) -> str:
+    """The preset name a finished New-from-prompt job's stylesheet is stored under (named from the request)."""
+    return _presets().preset_name_for_request(ctx.config_snapshot(), result.get("request") or "")
+
+
+async def request_css_job(ctx: Any) -> Optional[str]:
+    """✨ New from prompt: ask for the style description and submit the ``interactive_images`` job with
+    ``css_request`` (its result's ``interactive_css`` is stored by the caller). The job id, None when cancelled."""
+    from glossarion_mobile.ui.glossary.common import prompt_text
+
+    if not ctx.has_kind(KIND):
+        ctx.say("The job service is not running")
+        return None
+    request = await prompt_text(ctx, title="New Style from Prompt",
+                                label="Describe the style ({user_request} in the CSS prompt)", ok="Write")
+    if not request:
+        return None
+    from glossarion_mobile.services.jobs import JobSpec
+
+    spec = JobSpec(kind=KIND, title="New interactive style", inputs=(), params={"css_request": request},
+                   origin={"type": "tool", "label": "Tools · Interactive Images"})
+    job_id = await ctx.submit(spec)
+    ctx.say("Asking the text model for a stylesheet…")
+    return job_id
 
 
 class StylePreview:
@@ -397,9 +456,33 @@ class InteractiveImagesScreen(Screen):
         if self.bar is not None:
             self.bar.load()
         self._render_book()
+        self.sync_from_config()
         if self.preview.renderer == "":
             self.preview.show(self._css_for(self.style_name))
         self._on_tab()
+
+    def sync_from_config(self) -> None:
+        """The switches and the style dropdown show the config again: the chat Plan card (or Settings) may have
+        changed ``interactive_images_auto_after_translation`` / the style since this screen was built. An unsaved
+        CSS edit stays while the shown style and the list are unchanged."""
+        presets = _presets()
+        config = self.ctx.config_snapshot()
+        values = _core().settings_values(config)
+        for key, switch in getattr(self, "run_switches", {}).items():
+            if switch.value != bool(values[key]):
+                switch.value = bool(values[key])
+                self.ctx.push(switch)
+        enabled = getattr(self, "css_enabled", None)
+        if enabled is not None and enabled.value != bool(config.get(presets.ENABLED_KEY, False)):
+            enabled.value = bool(config.get(presets.ENABLED_KEY, False))
+            self.ctx.push(enabled)
+        dropdown = getattr(self, "style_dropdown", None)
+        if dropdown is not None:
+            names = presets.preset_names(config)
+            active = self.style_name
+            if [option.key for option in dropdown.options] != names or dropdown.value != active:
+                self._fill_styles(active)
+                self.preview.show(self._css_for(active))
 
     def dispose(self) -> None:
         self.watch.stop()
@@ -708,11 +791,13 @@ class InteractiveImagesScreen(Screen):
                                     "ratio for a chapter's image number on every rerun).", key="ix-ratio-hint")
         self._render_ratios()
         switches = []
+        self.run_switches: dict = {}
         for key, label in (("interactive_images_auto_after_translation", "Run after each translation"),
                            ("interactive_images_recompile_after",
                             "Recompile the EPUB/PDF afterwards (if it was compiled)")):
             switch = toggle(value=bool(values[key]), key=f"ix-{key}",
                             on_change=lambda e, k=key: self.set_value(k, bool(e.control.value)))
+            self.run_switches[key] = switch
             switches.append(switch_row(switch, label))
         self._render_model_notes()
         return self._page([
@@ -975,6 +1060,7 @@ class InteractiveImagesScreen(Screen):
         enabled = toggle(value=bool(self.ctx.config_snapshot().get(presets.ENABLED_KEY, False)),
                          key="ix-css-enabled",
                          on_change=lambda e: self.ctx.set_cfg(presets.ENABLED_KEY, bool(e.control.value)))
+        self.css_enabled = enabled
         self._fill_styles(self.style_name)
         return self._page([
             card("Interactive styles", [
@@ -1024,15 +1110,10 @@ class InteractiveImagesScreen(Screen):
 
     def _store(self, name: str, css: str) -> str:
         """A user preset saved (scoped) and selected: ``save_user_preset`` on a copy of the config."""
-        presets = _presets()
-        config = self.ctx.config_snapshot()
-        try:
-            name, warnings = presets.save_user_preset(config, name, css)
-        except ValueError as exc:
-            self.ctx.say(str(exc))
+        stored = save_css_preset(self.ctx, name, css)
+        if stored is None:
             return ""
-        self.ctx.set_cfg(presets.USER_PRESETS_KEY, config[presets.USER_PRESETS_KEY])
-        self.ctx.set_cfg(presets.PRESET_KEY, name)
+        name, warnings = stored
         self._fill_styles(name)
         self._show_warnings(warnings)
         self.preview.show(self._css_for(name))
@@ -1072,30 +1153,15 @@ class InteractiveImagesScreen(Screen):
         return True
 
     async def new_from_prompt(self) -> Optional[str]:
-        from glossarion_mobile.ui.glossary.common import prompt_text
-
-        if not self.ctx.has_kind(KIND):
-            self.ctx.say("The job service is not running")
-            return None
-        request = await prompt_text(self.ctx, title="New Style from Prompt",
-                                    label="Describe the style ({user_request} in the CSS prompt)", ok="Write")
-        if not request:
-            return None
-        from glossarion_mobile.services.jobs import JobSpec
-
-        spec = JobSpec(kind=KIND, title="New interactive style", inputs=(), params={"css_request": request},
-                       origin={"type": "tool", "label": "Tools · Interactive Images"})
-        job_id = await self.ctx.submit(spec)
-        self.last_css_job = job_id
-        self.watch.watch(job_id)
-        self.ctx.say("Asking the text model for a stylesheet…")
+        job_id = await request_css_job(self.ctx)
+        if job_id:
+            self.last_css_job = job_id
+            self.watch.watch(job_id)
         return job_id
 
     def store_generated(self, result: dict) -> str:
         """The finished New-from-prompt job's stylesheet as a user preset (named from the request)."""
-        presets = _presets()
-        name = presets.preset_name_for_request(self.ctx.config_snapshot(), result.get("request") or "")
-        stored = self._store(name, str(result.get("css") or ""))
+        stored = self._store(generated_style_name(self.ctx, result), str(result.get("css") or ""))
         if stored:
             self._show_warnings(result.get("warnings") or ())
             if not self.css_field.visible:

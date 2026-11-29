@@ -153,7 +153,8 @@ class ConverterScreen(Screen):
         try:
             from glossarion_mobile.ui.tools.interactive_images import interactive_styles_controls
 
-            return interactive_styles_controls(self.ctx, key="cv-ix")
+            self.interactive_rows = interactive_styles_controls(self.ctx, key="cv-ix")
+            return self.interactive_rows
         except Exception:  # a build without the Interactive Images modules
             log.debug("interactive styles unavailable", exc_info=True)
             return []
@@ -227,6 +228,9 @@ class ConverterScreen(Screen):
     # ---- lifecycle ------------------------------------------------------------------------------------
 
     def did_show(self) -> None:
+        rows = getattr(self, "interactive_rows", None)
+        if rows is not None:
+            rows.refresh()   # the chat Plan card may have changed the style since this screen was built
         self.watch.start()
         self._adopt_jobs()
         out = self.match.get("out") if self.match is not None else None

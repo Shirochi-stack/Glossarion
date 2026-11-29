@@ -428,7 +428,7 @@ def test_tools_screen_styles_presets_native_preview_and_new_from_prompt(tmp_path
         screen, ctx, store, jobs = _screen(tmp_path)
         try:
             assert [o.key for o in screen.style_dropdown.options] == list(presets.BUILTIN_PRESET_NAMES)
-            assert len(presets.BUILTIN_PRESET_NAMES) == 22      # 12 + the fantasy / leveling-system presets
+            assert len(presets.BUILTIN_PRESET_NAMES) == 23      # Halgakos Rose + 12 + the fantasy / leveling-system presets
             assert {"Arcane Runes", "Level Up Burst", "Dungeon System", "Guild Card"} <= {
                 o.key for o in screen.style_dropdown.options}
             # nothing renders before the Styles tab is on screen; then, with no WebView on a host run, the native

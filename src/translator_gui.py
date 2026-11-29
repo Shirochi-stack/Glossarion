@@ -9559,6 +9559,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         inherit TOPMOST on Windows. This forces it off when deactivated.
         """
         super().changeEvent(event)
+        if event.type() == event.Type.ActivationChange and self.isActiveWindow():
+            # a wholesale config load/import/reset may have changed the Interactive Images values while another
+            # window had focus: the quick controls re-read the config
+            try:
+                from interactive_images_gui import notify_quick_controls
+                notify_quick_controls(self)
+            except Exception:
+                pass
         if event.type() == event.Type.ActivationChange and not self.isActiveWindow():
             # Win32-only: clear TOPMOST flag via SetWindowPos
             if platform.system() == 'Windows':
@@ -19732,6 +19740,15 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         from PySide6.QtCore import QTimer
         QTimer.singleShot(500, _update_restore_visibility)
         self._update_restore_visibility = _update_restore_visibility
+
+        # Interactive Images switch + Image Keys + styles dropdown, beside the Glossary Mode shortcut
+        try:
+            from interactive_images_gui import build_quick_controls
+            auto_glossary_row_layout.addSpacing(10)
+            self.interactive_quick_controls = build_quick_controls(self)
+            auto_glossary_row_layout.addWidget(self.interactive_quick_controls)
+        except Exception as _iq_err:
+            print(f"⚠️ Interactive Images quick controls unavailable: {_iq_err}")
 
         auto_glossary_row_layout.addStretch()
         batch_right_layout.addStretch()

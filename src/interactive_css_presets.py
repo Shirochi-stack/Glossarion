@@ -218,6 +218,77 @@ def _preset(p):
 
 
 _PRESET_SPECS = (
+    # Halgakos's rose (the app's accent #E18F98) and the webtoon "A Book Fell from the Sky": rose petals drift down
+    # the page, pictures sit in webtoon panels, dialogue in speech bubbles, the system speaks in a rose-glow card
+    {
+        'name': 'Halgakos Rose',
+        'body_font': "'Segoe UI', Roboto, 'Noto Sans', Arial, sans-serif",
+        'heading_font': "Georgia, 'Palatino Linotype', serif",
+        'status_font': "'Segoe UI', Roboto, 'Noto Sans', Arial, sans-serif",
+        'text': '#f6e7ea', 'page': '#1f1418', 'heading': '#f4b6bf', 'accent': '#e18f98', 'muted': '#c9a9b0',
+        'panel': '#2c1c22', 'rule': '#6e3d48', 'stripe': '#33212a', 'hover': '#47283a', 'system': '#ffc2cb',
+        'glow': '#e18f98', 'radius': '14px', 'line_height': '1.7',
+        'h1': 'letter-spacing: 0.06em; text-shadow: 0 0 12px rgba(225, 143, 152, 0.55); '
+              'border-bottom: 1px solid #6e3d48; padding-bottom: 0.3em;',
+        'status_border': '1px solid #e18f98',
+        'status_head': '#3a222c',
+        'status_window': 'border-radius: 14px; box-shadow: 0 0 16px rgba(225, 143, 152, 0.35);',
+        'system_message': 'border-radius: 12px; border: 1px solid #6e3d48; border-left: 4px solid #e18f98; '
+                          'box-shadow: 0 0 10px rgba(225, 143, 152, 0.25);',
+        'illustration': 'border: 1px solid #e18f98; border-radius: 8px; '
+                        'box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 18px rgba(225, 143, 152, 0.3);',
+        'dialogue': 'display: block; position: relative; margin: 0.7em 0.4em 0.9em 0.4em; padding: 0.5em 0.9em; '
+                    'background-color: #f8e3e7; background-image: linear-gradient(180deg, #fff5f7 0%, #f3d4da 100%); '
+                    'color: #2a1a20; border: 1px solid #e18f98; border-radius: 18px; '
+                    'box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 0 10px rgba(225, 143, 152, 0.25);',
+        'letter': 'font-style: italic; border-radius: 10px; border-color: #e18f98;',
+        'sfx': 'font-family: Georgia, \'Palatino Linotype\', serif; font-style: italic; font-size: 1.2em; '
+               'letter-spacing: 0.12em; color: #ffc2cb; text-shadow: 0 0 10px rgba(225, 143, 152, 0.6);',
+        'extra': ".glx-book { background-image: "
+                 "radial-gradient(ellipse 7px 4px at 14% 12%, rgba(225, 143, 152, 0.55) 0, rgba(225, 143, 152, 0) 100%), "
+                 "radial-gradient(ellipse 5px 3px at 72% 34%, rgba(244, 182, 191, 0.45) 0, rgba(244, 182, 191, 0) 100%), "
+                 "radial-gradient(ellipse 6px 4px at 38% 68%, rgba(225, 143, 152, 0.4) 0, rgba(225, 143, 152, 0) 100%), "
+                 "radial-gradient(ellipse 4px 3px at 88% 86%, rgba(255, 194, 203, 0.4) 0, rgba(255, 194, 203, 0) 100%); "
+                 "background-size: 320px 320px; }\n"
+                 # the bubble's tail: a rose outline (::before) under a blush fill (::after) that matches the bubble's
+                 # lower gradient, so the tail reads as part of the bubble instead of a plain white arrow
+                 ".glx-dialogue::before { content: ''; position: absolute; left: 1.3em; bottom: -10px; "
+                 "border-width: 10px 9px 0 9px; border-style: solid; "
+                 "border-color: #e18f98 transparent transparent transparent; "
+                 "filter: drop-shadow(0 2px 3px rgba(225, 143, 152, 0.45)); }\n"
+                 ".glx-dialogue::after { content: ''; position: absolute; left: calc(1.3em + 1px); bottom: -8px; "
+                 "border-width: 9px 8px 0 8px; border-style: solid; "
+                 "border-color: #f3d4da transparent transparent transparent; }\n"
+                 ".glx-scene-break::before { content: '\\2740  '; }\n.glx-scene-break::after { content: '  \\2740'; }\n"
+                 ".glx-system-message::before { content: '\\2740  '; color: #e18f98; }\n"
+                 "@keyframes glx-petals {\n  0% { background-position: 0 0, 0 0, 0 0, 0 0; }\n"
+                 "  100% { background-position: 40px 320px, -30px 320px, 20px 320px, -10px 320px; }\n}\n"
+                 "@keyframes glx-bloom {\n  0% { transform: rotate(0deg) scale(1); opacity: 0.8; }\n"
+                 "  50% { transform: rotate(180deg) scale(1.15); opacity: 1; }\n"
+                 "  100% { transform: rotate(360deg) scale(1); opacity: 0.8; }\n}\n"
+                 "@keyframes glx-panel-in {\n  from { opacity: 0; transform: translateY(18px); }\n"
+                 "  to { opacity: 1; transform: translateY(0); }\n}\n"
+                 # sound effects: a short rose "pop" (a quick swell and settle with a glow flare, then a rest) so they
+                 # read as sounds without shaking the text the whole time
+                 "@keyframes glx-sfx-pop {\n"
+                 "  0% { transform: scale(1) rotate(0deg); text-shadow: 0 0 10px rgba(225, 143, 152, 0.6); }\n"
+                 "  6% { transform: scale(1.18) rotate(-3deg); text-shadow: 0 0 18px rgba(255, 194, 203, 0.95); }\n"
+                 "  12% { transform: scale(0.96) rotate(2deg); }\n"
+                 "  18% { transform: scale(1.04) rotate(-1deg); }\n"
+                 "  24% { transform: scale(1) rotate(0deg); text-shadow: 0 0 10px rgba(225, 143, 152, 0.6); }\n"
+                 "  100% { transform: scale(1) rotate(0deg); text-shadow: 0 0 10px rgba(225, 143, 152, 0.6); }\n}\n"
+                 "@keyframes glx-rose-frame {\n"
+                 "  0% { border-color: #e18f98; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 8px rgba(225, 143, 152, 0.25); }\n"
+                 "  50% { border-color: #ffc2cb; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 22px rgba(255, 194, 203, 0.6); }\n"
+                 "  100% { border-color: #e18f98; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 8px rgba(225, 143, 152, 0.25); }\n}",
+        'motion': "  .glx-book {\n    animation: glx-petals 40s linear infinite;\n  }\n"
+                  "  .glx-scene-break {\n    display: block;\n    animation: glx-glow-pulse 3.4s ease-in-out infinite;\n  }\n"
+                  "  .glx-figure {\n    animation: glx-panel-in 0.9s ease-out 1 both;\n  }\n"
+                  "  .glx-illustration {\n    animation: glx-rose-frame 3.6s ease-in-out infinite;\n  }\n"
+                  "  .glx-sfx {\n    display: inline-block;\n    transform-origin: left center;\n"
+                  "    animation: glx-sfx-pop 3.2s ease-out infinite;\n  }\n"
+                  "  .glx-system-message {\n    animation: glx-glow-pulse 3s ease-in-out infinite;\n  }\n",
+    },
     {
         'name': 'Classic Book',
         'body_font': "Georgia, 'Times New Roman', serif", 'heading_font': "Georgia, 'Times New Roman', serif",
@@ -800,6 +871,28 @@ def preset_css(config, name):
 def active_preset_name(config):
     name = str((config or {}).get(PRESET_KEY) or DEFAULT_PRESET)
     return name if preset_css(config, name) is not None else DEFAULT_PRESET
+
+
+#: the compact styles dropdown's first entry: no interactive style in use (``interactive_css_enabled`` off)
+NO_STYLE = 'None'
+
+
+def style_choice(config):
+    """The compact styles dropdown's value: the active preset while interactive styles are on, else ''
+    (shown as ``NO_STYLE``)."""
+    on = (config or {}).get(ENABLED_KEY)
+    if isinstance(on, str):
+        on = on.strip().lower() in ('1', 'true', 'yes', 'on')
+    return active_preset_name(config) if on else ''
+
+
+def style_choice_updates(name):
+    """The config writes of picking ``name`` in the compact styles dropdown: '' / ``NO_STYLE`` turns interactive
+    styles off (the chosen preset is kept for later); a preset turns them on with it."""
+    name = str(name or '').strip()
+    if not name or name == NO_STYLE:
+        return {ENABLED_KEY: False}
+    return {ENABLED_KEY: True, PRESET_KEY: name}
 
 
 def unique_preset_name(config, base):
