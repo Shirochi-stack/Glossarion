@@ -97,3 +97,29 @@ def test_generate_all_missing_includes_the_characters_added_by_hand(book):
     refs = core.load_references(str(book))
     assert refs['profiles']['Zed Marrow']['text'] == PROFILE_REPLY and refs['characters']['Zed Marrow']
     assert set(refs['profiles']) == {'Mira', 'Tomas', 'Hana', 'Zed Marrow'}          # the glossary three, then Zed
+
+
+def test_parallel_image_requests_dropdown_is_auto_by_default_and_saves_the_key(book):
+    owner, dialog = _dialog(book)
+    combo = dialog.image_workers
+    assert [combo.itemText(i) for i in range(combo.count())] == ['Auto'] + [str(n) for n in range(1, 17)]
+    assert "Halgakos.ico" in combo.styleSheet() and "width: 22px" in combo.styleSheet()   # the house dropdown
+    assert "batch size" in combo.toolTip() and "0 and -1 also mean Auto" in combo.toolTip()
+    assert combo.currentText() == 'Auto'
+    dialog.apply_settings()
+    assert owner.config['interactive_images_image_workers'] == 'auto'
+    assert core.settings_from_config(owner.config).image_workers is None
+    combo.setCurrentText('3')
+    dialog.apply_settings()
+    assert owner.config['interactive_images_image_workers'] == '3'
+    assert core.settings_from_config(owner.config).image_workers == 3
+    assert dialog.run_config()['interactive_images_image_workers'] == '3'      # the Characters buttons use it unsaved
+    assert dialog._save_all() is None
+    dialog.deleteLater()
+    # a window opened later shows the saved value; 0, -1 and junk show Auto, 99 shows the cap
+    for stored, shown in (('3', '3'), (0, 'Auto'), (-1, 'Auto'), ('auto', 'Auto'), ('x', 'Auto'), (99, '16')):
+        owner.config['interactive_images_image_workers'] = stored
+        import interactive_images_gui as ixg
+        again = ixg.InteractiveImagesDialog(owner, None, output_dir=str(book))
+        assert again.image_workers.currentText() == shown, stored
+        again.deleteLater()

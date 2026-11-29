@@ -1106,6 +1106,7 @@ DEFAULTS = {
     'interactive_images_per_chapter': '1',   # a count 0..10, or 'auto' (see AUTO_PER_CHAPTER)
     'interactive_images_auto_limit': '3',    # Auto: at most this many images per chapter (1..10)
     'interactive_images_skip_without_glossary': True,   # a chapter with no character mentioned gets no request
+    'interactive_images_image_workers': 'auto',   # parallel image requests: 'auto' (follows the batch size) or 1..16
     'interactive_images_art_style': 'Anime illustration, clean line art, cel shading',
     'interactive_images_include_gender': True,
     'interactive_images_subjects': 'characters',
@@ -1142,6 +1143,14 @@ AUTO_PER_CHAPTER_LABEL = 'Auto'
 #: The images-per-chapter dropdown of both apps: ``(stored value, label)``, Auto first
 PER_CHAPTER_OPTIONS = ((AUTO_PER_CHAPTER, AUTO_PER_CHAPTER_LABEL),) + tuple((n, n) for n in PER_CHAPTER_CHOICES)
 AUTO_LIMIT_CHOICES = tuple(str(n) for n in range(1, MAX_IMAGES_PER_CHAPTER + 1))
+#: Parallel image requests: the stored value ``'auto'`` (image requests follow the translation's batch size; 0 and -1
+#: also mean Auto) or a count 1..MAX_IMAGE_WORKERS (equal to the runner's MAX_BATCH_WORKERS, pinned by a test)
+MAX_IMAGE_WORKERS = 16
+IMAGE_WORKERS_AUTO = 'auto'
+IMAGE_WORKERS_AUTO_LABEL = 'Auto'
+#: The dropdown of both apps: ``(stored value, label)``, Auto first
+IMAGE_WORKERS_OPTIONS = ((IMAGE_WORKERS_AUTO, IMAGE_WORKERS_AUTO_LABEL),) + tuple(
+    (str(n), str(n)) for n in range(1, MAX_IMAGE_WORKERS + 1))
 
 
 def settings_values(config):
@@ -1166,6 +1175,7 @@ def settings_values(config):
         'interactive_images_reference_auto': s.reference_auto,
         'interactive_images_profile_max_passages': s.profile_max_passages,
         'interactive_images_skip_without_glossary': s.skip_without_glossary,
+        'interactive_images_image_workers': normalize_image_workers(s.image_workers),
     }
 
 
@@ -1220,6 +1230,8 @@ def coerce_setting(key, value):
         return normalize_per_chapter(value)
     if key == 'interactive_images_auto_limit':
         return str(parse_auto_limit(value))
+    if key == 'interactive_images_image_workers':
+        return normalize_image_workers(value)
     if key == 'interactive_images_reference_mode':
         value = str(value or '').strip().lower()
         return value if value in REFERENCE_MODES else DEFAULTS[key]
@@ -1278,6 +1290,22 @@ def parse_auto_limit(value, default=3):
     return max(1, min(MAX_IMAGES_PER_CHAPTER, number))
 
 
+def parse_image_workers(value):
+    """The parallel image requests as a count 1..MAX_IMAGE_WORKERS, or None for Auto ('auto' / 'Auto', 0, -1 and
+    anything that is not a number all mean Auto: image requests then follow the translation's batch size)."""
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return None if number <= 0 else min(MAX_IMAGE_WORKERS, number)
+
+
+def normalize_image_workers(value):
+    """The stored parallel-image-requests value: ``'auto'`` or a count ``'1'``..``'16'`` as text."""
+    number = parse_image_workers(value)
+    return IMAGE_WORKERS_AUTO if number is None else str(number)
+
+
 @dataclass
 class InteractiveImagesSettings:
     text_model: str
@@ -1312,6 +1340,7 @@ class InteractiveImagesSettings:
     per_chapter_auto: bool = False   # Auto: ``per_chapter`` then holds the limit (the most a chapter can get)
     auto_limit: int = 3
     skip_without_glossary: bool = DEFAULTS['interactive_images_skip_without_glossary']
+    image_workers: Optional[int] = None   # parallel image requests; None = Auto (follows the batch size)
 
 
 def _cfg(config, key):
@@ -1398,6 +1427,7 @@ def settings_from_config(config):
         per_chapter_auto=per_chapter_auto,
         auto_limit=auto_limit,
         skip_without_glossary=_bool(_cfg(config, 'interactive_images_skip_without_glossary')),
+        image_workers=parse_image_workers(_cfg(config, 'interactive_images_image_workers')),
         max_references=max(0, min(MAX_REFERENCES, max_refs)),
         resolution=str(_cfg(config, 'interactive_images_resolution') or '1K'),
         aspect_ratio=str(_cfg(config, 'interactive_images_aspect_ratio') or 'auto'),

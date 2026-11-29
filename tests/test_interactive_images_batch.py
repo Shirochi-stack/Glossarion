@@ -46,7 +46,9 @@ def _png():
 class Fleet:
     """The fake clients of one run and everything they saw (thread-safe)."""
 
-    def __init__(self, fail_chapter=None, on_request=None, hold=HOLD):
+    def __init__(self, fail_chapter=None, on_request=None, hold=HOLD, plan=PLAN, image_hold=None):
+        self.plan = plan
+        self.image_hold = image_hold   # a picture takes longer than a text request (None = the same)
         self.lock = threading.Lock()
         self.requests = []      # {'kind', 'chapter', 'start', 'end', 'thread', 'env_batch'}
         self.made = {'text': 0, 'image': 0}
@@ -94,12 +96,12 @@ class _Client:
         try:
             if fleet.on_request:
                 fleet.on_request(count)
-            time.sleep(fleet.hold)
+            time.sleep(fleet.image_hold if self.kind == 'image' and fleet.image_hold is not None else fleet.hold)
             if self.kind == 'text' and fleet.fail_chapter is not None and chapter == fleet.fail_chapter:
                 raise RuntimeError("the planner is down for this chapter")
             if self.kind == 'image':
                 return "data:image/png;base64," + base64.b64encode(_png()).decode('ascii'), 'stop'
-            return PLAN, 'stop'
+            return fleet.plan, 'stop'
         finally:
             record['end'] = time.monotonic()
             self.in_use -= 1
@@ -394,3 +396,180 @@ def test_a_client_that_cannot_be_made_fails_the_chapter_before_any_request(tmp_p
     result = runner.run_interactive_images(dict(CONFIG), str(out), log=logs.append, client_factory=factory, batch=batch)
     assert (result.completed, result.failed) == (0, 2)
     assert fleet.requests == []          # no planner request was spent on a chapter whose images cannot be made
+
+
+# ---------------------------------------------------------------------------------------------
+# Parallel image requests (interactive_images_image_workers): Auto = the batch size, N = the image cap
+# ---------------------------------------------------------------------------------------------
+
+PLAN3 = ('{"images":[{"after_paragraph":1,"quote":"Tale number","characters":[],"prompt":"A lantern gate"},'
+         '{"after_paragraph":2,"quote":"Mira walked","characters":[],"prompt":"A gate in the rain"},'
+         '{"after_paragraph":3,"quote":"Hello,","characters":[],"prompt":"A road at night"}],"classes":[]}')
+
+
+def _run_workers(out, fleet, workers, batch=None, per_chapter='2'):
+    config = dict(CONFIG, interactive_images_per_chapter=per_chapter, interactive_images_image_workers=workers)
+    logs = []
+    result = runner.run_interactive_images(config, str(out), log=logs.append, client_factory=fleet.factory,
+                                           batch=batch)
+    return result, logs
+
+
+def test_image_workers_coerce_and_settings_read_auto_zero_minus_one_numbers_and_the_cap():
+    for auto in ('auto', 'Auto', ' AUTO ', 0, -1, '0', '-1', '', None, 'x'):
+        assert core.coerce_setting('interactive_images_image_workers', auto) == 'auto', auto
+        assert core.settings_from_config({'interactive_images_image_workers': auto}).image_workers is None, auto
+    assert core.coerce_setting('interactive_images_image_workers', '3') == '3'
+    assert core.coerce_setting('interactive_images_image_workers', 3) == '3'
+    assert core.coerce_setting('interactive_images_image_workers', 99) == str(core.MAX_IMAGE_WORKERS) == '16'
+    assert core.settings_from_config({'interactive_images_image_workers': '3'}).image_workers == 3
+    assert core.settings_from_config({'interactive_images_image_workers': 99}).image_workers == 16
+    assert core.settings_from_config({}).image_workers is None                        # the default is Auto
+    assert core.DEFAULTS['interactive_images_image_workers'] == 'auto'
+    assert core.settings_values({})['interactive_images_image_workers'] == 'auto'
+    assert core.settings_values({'interactive_images_image_workers': 4})['interactive_images_image_workers'] == '4'
+    assert core.MAX_IMAGE_WORKERS == runner.MAX_BATCH_WORKERS
+    assert [v for v, _l in core.IMAGE_WORKERS_OPTIONS] == ['auto'] + [str(n) for n in range(1, 17)]
+
+
+def test_the_image_workers_choices_in_the_settings_schema_equal_the_core_options():
+    import settings_schema as schema
+    assert schema.CHOICES_OVERRIDES['interactive_images_image_workers'] == core.IMAGE_WORKERS_OPTIONS
+    assert schema.choice_values('interactive_images_image_workers') == tuple(v for v, _l in core.IMAGE_WORKERS_OPTIONS)
+    assert schema.spec('interactive_images_image_workers').default == 'auto'
+
+
+def test_auto_keeps_the_current_concurrency_in_every_spelling(tmp_path):
+    for n, workers in enumerate(('auto', 0, -1, None)):
+        (tmp_path / f'on{n}').mkdir()
+        out = _book(tmp_path / f'on{n}', chapters=6)
+        fleet = Fleet()
+        result, _logs = _run_workers(out, fleet, workers, _batch(3))
+        assert (result.completed, result.failed) == (6, 0), result.errors
+        assert fleet.overlap() == 3 and fleet.overlap(('image',)) <= 3      # one cap for text and images, the batch size
+        _assert_book_consistent(out, 6)
+        (tmp_path / f'off{n}').mkdir()
+        out = _book(tmp_path / f'off{n}', chapters=2)
+        fleet = Fleet(hold=0.02)
+        result, logs = _run_workers(out, fleet, workers, None)
+        assert result.completed == 2 and fleet.overlap() == 1               # batch off + Auto: one request at a time
+        assert [r['kind'] for r in fleet.requests] == ['text', 'image', 'image'] * 2
+        assert all(r['env_batch'] is None for r in fleet.requests)
+        assert not any('image request(s) in parallel' in line for line in logs)
+
+
+def test_n_caps_the_image_requests_below_the_batch_size_while_text_requests_exceed_it(tmp_path):
+    out = _book(tmp_path, chapters=6)
+    fleet = Fleet()
+    result, logs = _run_workers(out, fleet, 2, _batch(8))
+    assert (result.completed, result.failed) == (6, 0), result.errors
+    assert fleet.overlap(('image',)) == 2                                   # never above N, and N is reached
+    assert 2 < fleet.overlap(('text',)) <= 8                                # the planners still follow the batch size
+    assert any('up to 2 image request(s) in parallel' in line for line in logs)
+    _assert_book_consistent(out, 6)
+
+
+def test_n_above_the_batch_size_lets_all_of_a_chapters_pictures_run_at_once(tmp_path):
+    out = _book(tmp_path, chapters=1)
+    fleet = Fleet(plan=PLAN3)
+    result, _logs = _run_workers(out, fleet, 5, _batch(2), per_chapter='3')
+    assert result.completed == 1, result.errors
+    assert fleet.overlap(('image',)) == 3
+    assert fleet.overlap(('text',)) == 1
+
+
+def test_n_1_draws_one_picture_at_a_time_even_with_a_big_batch(tmp_path):
+    out = _book(tmp_path, chapters=4)
+    fleet = Fleet()
+    result, _logs = _run_workers(out, fleet, 1, _batch(8))
+    assert result.completed == 4, result.errors
+    assert fleet.overlap(('image',)) == 1
+    assert fleet.overlap(('text',)) > 1
+
+
+@pytest.mark.parametrize('batch', [None, runner.BatchSettings(enabled=False, size=8),
+                                   runner.BatchSettings(enabled=True, size=1)])
+def test_n_3_with_batch_off_draws_three_pictures_in_parallel_and_keeps_text_sequential(tmp_path, batch):
+    out = _book(tmp_path, chapters=3)
+    fleet = Fleet(plan=PLAN3)
+    result, _logs = _run_workers(out, fleet, 3, batch, per_chapter='3')
+    assert (result.completed, result.failed) == (3, 0), result.errors
+    assert fleet.overlap(('image',)) == 3
+    assert fleet.overlap(('text',)) == 1                                    # chapters and planners one at a time
+    assert all(r['env_batch'] == '1' for r in fleet.requests)               # the clients see the batch env to overlap
+    assert 'BATCH_TRANSLATION' not in os.environ and 'BATCH_SIZE' not in os.environ
+
+
+def test_n_with_batch_off_sets_the_env_with_n_workers_and_the_translation_delays(tmp_path):
+    out = _book(tmp_path, chapters=1)
+    seen = {}
+
+    def on_request(_count):
+        seen.update({k: os.environ.get(k) for k in ('BATCH_TRANSLATION', 'BATCH_SIZE', 'SEND_INTERVAL_SECONDS')})
+
+    off = runner.BatchSettings(enabled=False, size=1, send_interval='0', send_interval_max='', thread_delay='0')
+    result, _logs = _run_workers(out, Fleet(plan=PLAN3, on_request=on_request, hold=0.01), 3, off, per_chapter='3')
+    assert result.completed == 1
+    assert seen == {'BATCH_TRANSLATION': '1', 'BATCH_SIZE': '3', 'SEND_INTERVAL_SECONDS': '0'}
+
+
+def test_the_image_pacing_delay_still_applies(tmp_path):
+    out = _book(tmp_path, chapters=1)
+    fleet = Fleet(plan=PLAN3, hold=0.02)
+    off = runner.BatchSettings(enabled=False, size=1, send_interval='0', send_interval_max='', thread_delay='0.25')
+    result, _logs = _run_workers(out, fleet, 3, off, per_chapter='3')
+    assert result.completed == 1
+    starts = sorted(r['start'] for r in fleet.requests)
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    assert gaps and min(gaps) >= 0.2, gaps
+
+
+def _character_book(tmp_path, name):
+    out = tmp_path / name
+    out.mkdir()
+    (out / 'response_001_ch1.html').write_text(CHAPTER.format(n=1), encoding='utf-8')
+    (out / 'translation_progress.json').write_text(json.dumps({'chapters': {
+        'a': {'actual_num': 1, 'output_file': 'response_001_ch1.html', 'status': 'completed'}}}), encoding='utf-8')
+    return out
+
+
+def _build_characters(out, fleet, workers, batch=None):
+    config = dict(CONFIG, interactive_images_image_workers=workers)
+    return runner.build_character_references(config, str(out), names=['Ann', 'Bea', 'Cy', 'Dee', 'Eve', 'Fay'],
+                                             client_factory=fleet.factory, log=lambda message: None, batch=batch)
+
+
+def test_the_character_step_follows_the_image_cap_too(tmp_path):
+    fleet = Fleet(hold=0.03, image_hold=0.4)
+    result = _build_characters(_character_book(tmp_path, 'a'), fleet, 3, None)       # batch off, N = 3
+    assert (result.profiles, result.images, result.failed) == (6, 6, 0), result.errors
+    assert fleet.overlap(('image',)) == 3
+    assert fleet.overlap(('text',)) == 1
+    fleet = Fleet(hold=0.3, image_hold=0.4)
+    result = _build_characters(_character_book(tmp_path, 'b'), fleet, 2, _batch(6))  # batch 6, N = 2
+    assert (result.profiles, result.images, result.failed) == (6, 6, 0), result.errors
+    assert fleet.overlap(('image',)) == 2 and fleet.overlap(('text',)) > 2
+    fleet = Fleet(hold=0.05)
+    result = _build_characters(_character_book(tmp_path, 'c'), fleet, 'auto', None)  # Auto + batch off: as before
+    assert (result.profiles, result.images) == (6, 6) and fleet.overlap() == 1
+
+
+def test_split_batch_and_the_dispatcher_follow_the_rules():
+    assert runner.split_batch(None, None) == (None, None)
+    off = runner.BatchSettings(enabled=False, size=9, thread_delay='0.5')
+    assert runner.split_batch(off, None) == (None, None)
+    assert runner.split_batch(off, 1) == (None, None)
+    parallel, env = runner.split_batch(off, 4)
+    assert parallel is None and env.workers == 4 and env.thread_delay == '0.5'
+    on = _batch(3)
+    assert runner.split_batch(on, None) == (on, on)
+    assert runner.split_batch(on, 2) == (on, on)
+    assert runner.split_batch(on, 7)[1].workers == 7
+    dispatcher = runner._Dispatcher(on, threading.Event(), None, on)
+    assert (dispatcher.workers, dispatcher.image_limit, dispatcher.image_workers) == (3, 3, None)
+    dispatcher = runner._Dispatcher(None, threading.Event(), 4, env)
+    assert (dispatcher.workers, dispatcher.image_limit, dispatcher.image_workers) == (1, 4, 4)
+    dispatcher = runner._Dispatcher(None, threading.Event(), None, None)
+    assert (dispatcher.workers, dispatcher.image_limit) == (1, 1)
+    with dispatcher.request('image'):
+        pass                                                                 # sequential: passes straight through

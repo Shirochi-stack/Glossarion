@@ -54,6 +54,13 @@ SKIP_TOOLTIP = ("A chapter whose translated text mentions none of the selected c
                 "Characters page's entry types and minimum letters pick, plus the characters you added by hand) "
                 "gets no request and shows as Skipped; a later run checks it again. With no glossary and no "
                 "added character nothing is skipped.")
+IMAGE_WORKERS_KEY = 'interactive_images_image_workers'   # "Parallel image requests" (Settings page's dropdown)
+
+
+def image_workers_label(value):
+    """The dropdown text of a stored parallel-image-requests value: ``Auto`` or the count."""
+    number = core.parse_image_workers(value)
+    return core.IMAGE_WORKERS_AUTO_LABEL if number is None else str(number)
 
 
 def per_chapter_label(value):
@@ -1080,6 +1087,20 @@ class InteractiveImagesDialog(QDialog):
         # the same key as the Characters page's checkbox: ticking either writes + saves + refreshes both
         self.skip_cb.toggled.connect(lambda checked: set_skip_without_glossary(owner, checked))
         skip_row.addWidget(self.skip_cb)
+        skip_row.addSpacing(16)
+        skip_row.addWidget(QLabel("Parallel image requests:"))
+        self.image_workers_combo = QComboBox()
+        self.image_workers = _house_combo(self.image_workers_combo)
+        self.image_workers_combo.addItems([label for _value, label in core.IMAGE_WORKERS_OPTIONS])
+        self.image_workers_combo.setCurrentText(image_workers_label(
+            config.get('interactive_images_image_workers', 'auto')))
+        self.image_workers.setFixedWidth(84)
+        # (written out so the settings schema generator reads it)
+        self.image_workers.setToolTip("Auto follows the translation's batch size (0 and -1 also mean Auto). A number "
+                                      "is how many image requests (reference art and chapter pictures) run at once, "
+                                      "whatever the batch size is, even with Batch Translation off; the text "
+                                      "requests keep following the batch settings.")
+        skip_row.addWidget(self.image_workers)
         skip_row.addStretch(1)
         grid.addLayout(skip_row)
         layout.addWidget(models)
@@ -1229,6 +1250,7 @@ class InteractiveImagesDialog(QDialog):
         for key, value in (('interactive_images_text_model', self.text_model.currentText().strip()),
                            ('interactive_images_image_model', self.image_model.currentText().strip()),
                            ('interactive_images_resolution', self.resolution.currentText()),
+                           (IMAGE_WORKERS_KEY, core.normalize_image_workers(self.image_workers.currentText())),
                            ('interactive_images_art_style', self.art_style.text().strip()),
                            ('interactive_images_include_gender', bool(self.gender_cb.isChecked())),
                            ('interactive_images_max_references', int(self.max_refs.value()))):
@@ -1279,6 +1301,7 @@ class InteractiveImagesDialog(QDialog):
         config['interactive_images_auto_after_translation'] = bool(self.auto_cb.isChecked())
         config['interactive_images_recompile_after'] = bool(self.recompile_cb.isChecked())
         config[SKIP_KEY] = bool(self.skip_cb.isChecked())
+        config[IMAGE_WORKERS_KEY] = core.normalize_image_workers(self.image_workers.currentText())
 
     def _save_all(self):
         self.apply_settings()

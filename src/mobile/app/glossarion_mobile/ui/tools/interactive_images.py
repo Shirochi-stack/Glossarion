@@ -512,6 +512,10 @@ class InteractiveImagesScreen(Screen):
         tile = getattr(self, "filter_tiles", {}).get(SKIP_KEY)
         if tile is not None:
             tile.refresh()
+        workers = getattr(self, "image_workers", None)
+        if workers is not None and workers.value != values["interactive_images_image_workers"]:
+            workers.value = values["interactive_images_image_workers"]
+            self.ctx.push(workers)
         enabled = getattr(self, "css_enabled", None)
         if enabled is not None and enabled.value != bool(config.get(presets.ENABLED_KEY, False)):
             enabled.value = bool(config.get(presets.ENABLED_KEY, False))
@@ -855,6 +859,15 @@ class InteractiveImagesScreen(Screen):
                             on_change=lambda e, k=key: self.set_value(k, bool(e.control.value)))
             self.run_switches[key] = switch
             switches.append(switch_row(switch, label))
+        self.image_workers = ft.Dropdown(
+            label="Parallel image requests", dense=True, width=210, key="ix-interactive_images_image_workers",
+            value=values["interactive_images_image_workers"],
+            options=[ft.DropdownOption(key=v, text=label) for v, label in core.IMAGE_WORKERS_OPTIONS],
+            on_select=lambda e: self.set_value("interactive_images_image_workers", e.control.value))
+        switches.append(self.image_workers)
+        switches.append(hint_text("Auto follows the translation's batch size (0 and -1 also mean Auto). A number is how "
+                                  "many image requests run at once, even with Batch Translation off; text requests "
+                                  "keep following the batch settings."))
         self._render_model_notes()
         return self._page([
             card("Models", [

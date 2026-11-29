@@ -315,7 +315,7 @@ def test_settings_schema_rows_and_the_epub_output_group():
         ("interactive_images_reference_mode interactive_images_reference_custom_types "
          "interactive_images_reference_min_chars interactive_images_reference_max_characters "
          "interactive_images_profile_max_passages interactive_images_reference_auto "
-         "interactive_images_skip_without_glossary").split())
+         "interactive_images_skip_without_glossary interactive_images_image_workers").split())
     assert any(link[2] == "tools.interactive-images" for link in STATIC_LINKS["epub_output"])
 
 

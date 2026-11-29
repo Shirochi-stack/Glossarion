@@ -645,3 +645,29 @@ def test_redraw_the_others_with_only_a_style_image(tmp_path):
             screen.dispose()
 
     asyncio.run(scenario())
+
+def test_the_parallel_image_requests_dropdown_is_auto_and_writes_the_key(tmp_path):
+    folder = _book_with_references(tmp_path)
+    key = "interactive_images_image_workers"
+
+    async def scenario():
+        screen, _ctx, store, _jobs = _screen(tmp_path, folder, settings=True)
+        try:
+            dropdown = screen.image_workers
+            assert [o.key for o in dropdown.options] == ["auto"] + [str(n) for n in range(1, 17)]
+            assert [o.text for o in dropdown.options][:3] == ["Auto", "1", "2"]
+            assert dropdown.value == "auto" and store.get(key) is None        # default Auto, nothing written yet
+            screen.set_value(key, "4")
+            assert store.get(key) == "4"
+            screen.set_value(key, 99)
+            assert store.get(key) == "16"
+            for auto in (0, -1, "0", "auto"):
+                screen.set_value(key, auto)
+                assert store.get(key) == "auto"
+            screen.ctx.set_cfg(key, "3")                                         # changed elsewhere (Settings)
+            screen.sync_from_config()
+            assert dropdown.value == "3"
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())

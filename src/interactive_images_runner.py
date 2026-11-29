@@ -269,32 +269,59 @@ class _Clients:
                 self._idle[kind].append(client)
 
 
+def split_batch(batch, image_workers=None):
+    """``(sequential-or-parallel batch, batch for the env and the pacing)`` of a run. The first is ``batch`` when
+    Batch Translation is on with a size above 1, else None (chapters and text requests one at a time). The second
+    is the same, or, when only the parallel image requests setting asks for overlap, a batch of that many workers
+    with the translation's delays: the env the clients read and the request spacing both need it."""
+    parallel = batch if batch is not None and batch.parallel else None
+    if image_workers and image_workers > 1:
+        base = parallel if parallel is not None else (batch if batch is not None else BatchSettings())
+        size = max(parallel.workers if parallel is not None else 1, image_workers)
+        return parallel, BatchSettings(True, size, base.send_interval, base.send_interval_max, base.thread_delay)
+    return parallel, parallel
+
+
 class _Dispatcher:
     """Bounds and paces the requests of a parallel run: at most ``workers`` in flight, request starts at least the
     threading delay apart (the next-slot reservation ``UnifiedClient._apply_thread_submission_delay`` uses, shared by
-    every client here). Sequential runs (``workers`` 1) pass straight through. Both waits end with ``_Stop``."""
+    every client here). Sequential runs (``workers`` 1) pass straight through. Both waits end with ``_Stop``.
 
-    def __init__(self, batch, stop_event):
+    ``image_workers`` (the Parallel image requests setting; None = Auto): image requests are bounded by that count on
+    their own, whatever the batch size is (so with Batch Translation off, N > 1 still draws N pictures at once), and
+    text requests (profile, planner, CSS) keep following ``batch``. Auto bounds image requests together with the
+    text ones by ``batch.workers``, as before. ``pacing`` = the batch whose delay spaces request starts (default
+    ``batch``)."""
+
+    def __init__(self, batch, stop_event, image_workers=None, pacing=None):
         self.stop_event = stop_event
         self.workers = batch.workers if batch is not None else 1
-        self.delay = batch.thread_delay_seconds() if batch is not None else 0.0
-        self._slots = threading.BoundedSemaphore(self.workers) if self.workers > 1 else None
+        self.image_workers = image_workers if image_workers and image_workers > 0 else None
+        #: the most image requests that can be in flight (what a pool of image requests needs to reach)
+        self.image_limit = self.image_workers or self.workers
+        pacing = pacing if pacing is not None else batch
+        self.delay = pacing.thread_delay_seconds() if pacing is not None else 0.0
+        limited = self.workers > 1 or self.image_limit > 1
+        self._slots = threading.BoundedSemaphore(self.workers) if limited else None
+        self._image_slots = (threading.BoundedSemaphore(self.image_workers)
+                             if limited and self.image_workers else None)
         self._lock = threading.Lock()
         self._next = 0.0
 
     @contextlib.contextmanager
-    def request(self):
-        if self._slots is None:
+    def request(self, kind='text'):
+        slots = self._image_slots if kind == 'image' and self._image_slots is not None else self._slots
+        if slots is None:
             yield
             return
-        while not self._slots.acquire(timeout=0.1):
+        while not slots.acquire(timeout=0.1):
             _check_stop(self.stop_event)
         try:
             _check_stop(self.stop_event)
             self._space_start()
             yield
         finally:
-            self._slots.release()
+            slots.release()
 
     def _space_start(self):
         if self.delay <= 0:
@@ -684,7 +711,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                         content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
 
                 def request():
-                    with dispatcher.request(), clients.checkout('image') as image_client:
+                    with dispatcher.request('image'), clients.checkout('image') as image_client:
                         _set_image_aspect(image_client, REFERENCE_ASPECT)
                         reply = _send(image_client, _messages(settings.image_system_prompt, content), config,
                                       IMAGE_CONTEXT, stop_event=stop_event)
@@ -712,8 +739,10 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
             _notify(on_progress, name, 'done', None)
 
     try:
-        if batch is not None and batch.parallel and len(plan) > 1:
-            with ThreadPoolExecutor(max_workers=min(len(plan), batch.workers), thread_name_prefix='ii-char') as pool:
+        # a character does a text request then an image request: the pool must reach whichever cap is larger
+        pool_size = min(len(plan), max(dispatcher.workers, dispatcher.image_limit))
+        if pool_size > 1:
+            with ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix='ii-char') as pool:
                 for future in [pool.submit(do, item) for item in plan]:
                     future.result()
         else:
@@ -774,12 +803,11 @@ def build_character_references(config, output_dir, names=None, *, regenerate=Fal
     glossary = core.find_book_glossary(output_dir) if glossary_path is None else (glossary_path or None)
     entries = core.load_glossary_entries(output_dir, glossary) if glossary else []
     tracker = core.load_gender_tracker(output_dir, glossary) if settings.include_gender and glossary else {}
-    if batch is not None and not batch.parallel:
-        batch = None
+    batch, env_batch = split_batch(batch, settings.image_workers)
     clients = _Clients(client_factory, {'text': text_model, 'image': image_model}, config, output_dir)
-    dispatcher = _Dispatcher(batch, stop_event)
+    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
     try:
-        with (_batch_environment(batch) if batch is not None else contextlib.nullcontext()):
+        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
             _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients,
                               dispatcher, probe, stop_event, log, on_progress, result, batch, skip_rules, text_model)
     except _Stop:
@@ -905,14 +933,13 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
         f"text model {text_model}" + (f", image model {image_model} ({choice.source})" if wants_images else ''))
 
     # batch mode (the translation's settings): chapters and a chapter's image requests overlap; off = one at a time
-    if batch is not None and not batch.parallel:
-        batch = None
+    batch, env_batch = split_batch(batch, settings.image_workers)
     probe = _ImageProbe(image_model, stop_event, result, log) if wants_images and choice.probe else None
     if probe is not None:
         log(f"\u2139\ufe0f Interactive Images: the text model {image_model} draws the pictures; it is not known "
             f"whether it can, so its first image request is the test")
     clients = _Clients(client_factory, {'text': text_model, 'image': image_model}, config, output_dir)
-    dispatcher = _Dispatcher(batch, stop_event)
+    dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
     result_lock = threading.Lock()
     notify_lock = threading.Lock()
 
@@ -921,7 +948,7 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     # (without a glossary the characters added by hand still get theirs)
     if wants_images and settings.reference_auto and (entries or mention_names) and not stop_event.is_set():
         try:
-            with (_batch_environment(batch) if batch is not None else contextlib.nullcontext()):
+            with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
                 _build_references(config, settings, output_dir, None, False, ('profile', 'art'), entries, tracker,
                                   clients, dispatcher, probe, stop_event, log, None, ReferenceBuildResult(),
                                   batch, skip_rules, text_model)
@@ -985,13 +1012,16 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
         _notify(on_progress, chapter.key, status, notify_lock)
         return False
 
+    if settings.image_workers and wants_images:
+        log(f"⚡ Interactive Images: up to {settings.image_workers} image request(s) in parallel")
     if batch is None:
-        for chapter in work:
-            if stop_event.is_set():
-                result.stopped = True
-                break
-            if handle(chapter, log):
-                break
+        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()):
+            for chapter in work:
+                if stop_event.is_set():
+                    result.stopped = True
+                    break
+                if handle(chapter, log):
+                    break
     else:
         log(f"⚡ Interactive Images batch mode: up to {batch.workers} requests in parallel")
 
@@ -1003,7 +1033,7 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
             tag = threading.current_thread().name   # every line of this chapter carries its worker's tag
             handle(chapter, lambda message: log(f"[{tag}] {message}"))
 
-        with _batch_environment(batch), ThreadPoolExecutor(
+        with _batch_environment(env_batch), ThreadPoolExecutor(
                 max_workers=batch.workers, thread_name_prefix='ii-worker') as pool:
             for future in [pool.submit(worker, chapter) for chapter in work]:
                 future.result()
@@ -1159,7 +1189,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
                 if os.path.isfile(full):
                     content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
             def request():
-                with dispatcher.request(), clients.checkout('image') as image_client:
+                with dispatcher.request('image'), clients.checkout('image') as image_client:
                     # a client serves one request at a time: its aspect ratio and the reply bytes are its own
                     _set_image_aspect(image_client, ratio)
                     reply = _send(image_client, _messages(settings.image_system_prompt, content), config,
@@ -1186,10 +1216,12 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         return record
 
     jobs = [(k, block, item) for k, (block, item) in enumerate(placed_images, 1)]
-    if batch is not None and len(jobs) > 1:
-        # the chapter's images overlap; the dispatcher keeps the requests of the whole run within the batch size
+    if dispatcher.image_limit > 1 and len(jobs) > 1:
+        # the chapter's images overlap; the dispatcher keeps the image requests of the whole run within the batch
+        # size (Auto) or the Parallel image requests count
         outcomes = []
-        with ThreadPoolExecutor(max_workers=min(len(jobs), batch.workers), thread_name_prefix='ii-image') as pool:
+        with ThreadPoolExecutor(max_workers=min(len(jobs), dispatcher.image_limit),
+                                thread_name_prefix='ii-image') as pool:
             futures = [pool.submit(make_image, *job) for job in jobs]
             for future in futures:
                 try:

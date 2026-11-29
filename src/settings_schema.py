@@ -714,6 +714,9 @@ CHOICES_OVERRIDES = {
     "interactive_images_resolution": ("1K", "2K", "4K"),
     "interactive_images_aspect_ratio": ("auto", "1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9"),
     "interactive_images_subjects": ("characters", "backgrounds", "both"),
+    # Parallel image requests (interactive_images_core.IMAGE_WORKERS_OPTIONS; pinned equal by a test): stored as
+    # text, 'auto' or 1..16
+    "interactive_images_image_workers": (("auto", "Auto"),) + tuple((str(n), str(n)) for n in range(1, 17)),
 }
 
 # U9: types the generator inferred from a text widget although the stored value is structured
