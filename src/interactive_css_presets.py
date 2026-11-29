@@ -242,8 +242,8 @@ _PRESET_SPECS = (
                     'color: #2a1a20; border: 1px solid #e18f98; border-radius: 18px; '
                     'box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 0 10px rgba(225, 143, 152, 0.25);',
         'letter': 'font-style: italic; border-radius: 10px; border-color: #e18f98;',
-        'sfx': 'font-family: Impact, \'Arial Black\', sans-serif; font-size: 1.15em; '
-               'text-shadow: 2px 2px 0 #1f1418, 0 0 8px #e18f98;',
+        'sfx': 'font-family: Georgia, \'Palatino Linotype\', serif; font-style: italic; font-size: 1.2em; '
+               'letter-spacing: 0.12em; color: #ffc2cb; text-shadow: 0 0 10px rgba(225, 143, 152, 0.6);',
         'extra': ".glx-book { background-image: "
                  "radial-gradient(ellipse 7px 4px at 14% 12%, rgba(225, 143, 152, 0.55) 0, rgba(225, 143, 152, 0) 100%), "
                  "radial-gradient(ellipse 5px 3px at 72% 34%, rgba(244, 182, 191, 0.45) 0, rgba(244, 182, 191, 0) 100%), "
