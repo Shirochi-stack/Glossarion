@@ -235,7 +235,7 @@ _PRESET_SPECS = (
         'status_window': 'border-radius: 14px; box-shadow: 0 0 16px rgba(225, 143, 152, 0.35);',
         'system_message': 'border-radius: 12px; border: 1px solid #6e3d48; border-left: 4px solid #e18f98; '
                           'box-shadow: 0 0 10px rgba(225, 143, 152, 0.25);',
-        'illustration': 'border: 6px solid #f6e7ea; border-radius: 4px; '
+        'illustration': 'border: 1px solid #e18f98; border-radius: 8px; '
                         'box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 18px rgba(225, 143, 152, 0.3);',
         'dialogue': 'display: block; position: relative; margin: 0.7em 0.4em 0.9em 0.4em; padding: 0.5em 0.9em; '
                     'background-color: #f6e7ea; color: #2a1a20; border-radius: 18px; '
