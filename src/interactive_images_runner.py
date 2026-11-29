@@ -550,6 +550,22 @@ def _translated_chapter_texts(output_dir, rules):
             continue
 
 
+def _profile_image_parts(output_dir, refs, name, settings, log):
+    """Image parts of the user's own pictures of ``name`` (up to the reference limit), in the form the chapter
+    image request uses; unreadable files are skipped."""
+    folder = core.interactive_dir(output_dir)
+    parts = []
+    for rel in core.character_images(refs, name)[0][:max(0, int(settings.max_references or 0))]:
+        full = os.path.join(folder, rel)
+        if not os.path.isfile(full):
+            continue
+        try:
+            parts.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
+        except Exception as exc:
+            log(f"⚠️ Interactive Images: could not read {rel}: {exc}")
+    return parts
+
+
 def _build_references(config, settings, output_dir, names, regenerate, steps, entries, tracker, clients, dispatcher,
                       probe, stop_event, log, on_progress, result, batch, skip_rules, text_model):
     """The character step on shared clients (used by :func:`build_character_references` and by the run).
@@ -606,8 +622,27 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                 prompt = core.profile_request_text(settings, name, entry_text,
                                                    core.gender_line_text(genders.get(name), settings),
                                                    passages.get(name, []))
-                with dispatcher.request(), clients.checkout('text') as text_client:
-                    reply = _send(text_client, _messages('', prompt), config, PROFILE_CONTEXT, stop_event=stop_event)
+                # the user's own pictures of the character go with the same prompt (no added words); a model that
+                # takes no images rejects the request and the profile is asked for again without them
+                parts = _profile_image_parts(output_dir, refs, name, settings, log)
+
+                def ask(content):
+                    with dispatcher.request(), clients.checkout('text') as text_client:
+                        return _send(text_client, _messages('', content), config, PROFILE_CONTEXT,
+                                     stop_event=stop_event)
+
+                if parts:
+                    try:
+                        reply = ask([{'type': 'text', 'text': prompt}] + parts)
+                    except _Stop:
+                        raise
+                    except Exception as exc:
+                        _check_stop(stop_event)
+                        log(f"⚠️ Interactive Images: the text model did not take the pictures of {name} ({exc}); "
+                            f"asking for the profile without them")
+                        reply = ask(prompt)
+                else:
+                    reply = ask(prompt)
                 text = str(reply or '').strip()
                 if not text:
                     raise RuntimeError("the text model returned no profile")

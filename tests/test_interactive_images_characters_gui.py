@@ -282,6 +282,63 @@ def test_add_own_image_and_remove(book, monkeypatch):
     assert not list((book / core.INTERACTIVE_FOLDER / 'references').glob('mira_*'))     # the file is deleted too
 
 
+def test_replace_art_removes_the_drawn_pictures_adds_yours_and_offers_to_rewrite_the_profile(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    owner, editor = _editor(book)
+    fleet = Fleet()
+    editor.client_factory = fleet.factory
+    editor._cards['Mira'].art_btn.click()
+    _wait(editor)
+    editor._cards['Mira'].profile_btn.click()
+    _wait(editor)
+    core.set_profile(editor.refs, 'Mira', 'My own Mira.', 'edited')
+    editor.refs = core.load_references(str(book))
+    own = book / 'mine.png'
+    own.write_bytes(_png((0, 0, 200)))
+    monkeypatch.setattr(editor, '_pick_images', lambda: [str(own)])
+    drawn_before = core.character_images(editor.refs, 'Mira')[1]
+    assert len(drawn_before) == 1
+    asked = []
+    monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: asked.append(text) or False)
+    fleet.sent.clear()
+    editor._cards['Mira'].replace_btn.click()
+    refs = core.load_references(str(book))
+    mine, drawn = core.character_images(refs, 'Mira')
+    assert len(mine) == 1 and drawn == [] and refs['generated'] == []
+    assert not (book / core.INTERACTIVE_FOLDER / drawn_before[0]).exists()
+    assert asked == ["Rewrite the profile from this image?"]
+    assert editor._running is None and not fleet.sent                      # No: the profile stays
+    editor.refs = refs
+    # Yes: the profile step for this character alone, regenerating
+    calls = []
+    monkeypatch.setattr(editor, '_start', lambda names, regenerate, steps: calls.append((names, regenerate, steps)))
+    monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: True)
+    editor.replace_art('Mira')
+    assert calls == [(['Mira'], True, ('profile',))]
+    # nothing picked: nothing changes
+    monkeypatch.setattr(editor, '_pick_images', lambda: [])
+    before = core.load_references(str(book))
+    assert editor.replace_art('Mira') is False and core.load_references(str(book)) == before
+
+
+def test_replace_art_then_yes_sends_the_picture_to_the_text_model(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    owner, editor = _editor(book)
+    fleet = Fleet()
+    editor.client_factory = fleet.factory
+    own = book / 'mine.png'
+    own.write_bytes(_png((0, 0, 200)))
+    monkeypatch.setattr(editor, '_pick_images', lambda: [str(own)])
+    monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: True)
+    editor.replace_art('Hana')
+    _wait(editor)
+    (request,) = fleet.of('text', runner.PROFILE_CONTEXT)
+    assert [p['type'] for p in request['messages'][-1]['content']] == ['text', 'image_url']
+    assert core.load_references(str(book))['profiles']['Hana']['source'] == 'auto'
+
+
 def test_the_dialog_has_the_characters_page_and_saves_its_settings_and_the_two_new_prompts(book):
     import interactive_images_gui as ixg
 

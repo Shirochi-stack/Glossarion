@@ -19,7 +19,8 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
   only / Art from profiles / Profiles + art; an ``interactive_images`` job with ``params["references"]``, no
   translation needed) and Stop, then a card per character: reference art (tap = full size, hold = remove), the
   glossary line, the editable profile (💾 Save keeps it as yours) and Generate / Regenerate profile, Generate /
-  Regenerate art, Add own image, Remove; below, the art-style images. Picked images are copied into
+  Regenerate art, Replace art (your image instead of the drawn one, then "Rewrite the profile?"), Add own
+  image, Remove; below, the art-style images. Picked images are copied into
   ``Interactive_Images/references/``.
 * **Styles**: the 23 built-in CSS presets and the user's own: Duplicate · ✨ New from prompt (an
   ``interactive_images`` job with ``css_request``) · ✏ Edit CSS · 💾 Save · 🗑 Delete · 📌 Apply to book,
@@ -1141,6 +1142,8 @@ class InteractiveImagesScreen(Screen):
                        lambda n=name: self.ctx.spawn(self.card_generate(n, "art")), generate=True),
             ], wrap=True, spacing=6, run_spacing=2),
             ft.Row([
+                button("🖼 Replace art…", f"ix-ref-replace-{name}",
+                       lambda n=name: self.ctx.spawn(self.replace_art(n)), tonal=False),
                 button("Add own image…", f"ix-ref-img-{name}", lambda n=name: self.ctx.spawn(self.add_images(n)),
                        tonal=False),
                 button("Remove", f"ix-ref-clear-{name}", lambda n=name: self.ctx.spawn(self.remove_character(n)),
@@ -1331,9 +1334,7 @@ class InteractiveImagesScreen(Screen):
         return core.find_book_glossary(self.folder, core.glossary_resolver(self.ctx.config_snapshot())) \
             if self.folder else None
 
-    async def add_images(self, name: Optional[str]) -> list:
-        if not self._need_book():
-            return []
+    async def pick_image_paths(self) -> list:
         files = self.ctx.files
         if files is None:
             self.ctx.say("Picking files is not available in this session")
@@ -1344,10 +1345,32 @@ class InteractiveImagesScreen(Screen):
         except Exception as exc:
             self.ctx.say(f"Could not pick the file: {exc}")
             return []
-        paths = [getattr(f, "path", None) for f in picked or () if getattr(f, "path", None)]
-        return await self.add_image_paths(name, paths)
+        return [getattr(f, "path", None) for f in picked or () if getattr(f, "path", None)]
 
-    async def add_image_paths(self, name: Optional[str], paths: Sequence[str]) -> list:
+    async def add_images(self, name: Optional[str]) -> list:
+        if not self._need_book():
+            return []
+        return await self.add_image_paths(name, await self.pick_image_paths())
+
+    async def replace_art(self, name: str) -> list:
+        """🖼 Replace art…: pick images of your own; the pictures Glossarion drew for this character are removed
+        and yours added (they are never redrawn automatically). Then: rewrite the profile from them?"""
+        if not self._need_book() or self.watch.active() is not None:
+            return []
+        paths = await self.pick_image_paths()
+        if not paths:
+            return []
+        added = await self.add_image_paths(name, paths, replace_drawn=True)
+        if added:
+            answer = await ask(self.ctx, "Rewrite profile", "Rewrite the profile from this image?",
+                               [("rewrite", "Rewrite", "filled"), ("keep", "Keep profile", "text")],
+                               key="ix-ref-rewrite")
+            if answer == "rewrite":
+                self.drafts.pop(name, None)
+                await self.generate_references([name], ("profile",), True)
+        return added
+
+    async def add_image_paths(self, name: Optional[str], paths: Sequence[str], replace_drawn: bool = False) -> list:
         core = _core()
         if name:
             name = core.lookup_name(self.refs.get("characters", {}), name) or name
@@ -1363,6 +1386,8 @@ class InteractiveImagesScreen(Screen):
                 self.ctx.say(f"Could not copy {os.path.basename(path)}: {exc}")
         if refused:
             self.ctx.say("Not a PNG, JPEG or WebP image: " + ", ".join(refused[:3]))
+        if replace_drawn and added and name:
+            await self.ctx.io(core.remove_generated_images, self.folder, self.refs, name)
         await self.load_after_save()
         return added
 

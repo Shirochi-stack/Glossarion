@@ -1339,8 +1339,10 @@ class CharacterCard(QFrame):
         self.profile_btn = _button("Generate profile", 'accent')
         self.art_btn = _button("Generate art", 'accent')
         self.add_btn = _button("Add own image…", 'default', "Add a picture of your own as a reference of this character")
+        self.replace_btn = _button("🖼 Replace art…", 'default', "Use your own picture instead of the one Glossarion "
+                                   "drew: the drawn pictures of this character are removed, yours are added")
         self.remove_btn = _button("Remove", 'danger', "Remove this character's images and profile from the list")
-        for button in (self.profile_btn, self.art_btn, self.add_btn):
+        for button in (self.profile_btn, self.art_btn, self.replace_btn, self.add_btn):
             buttons.addWidget(button)
         buttons.addStretch(1)
         self.status = QLabel("")
@@ -1354,10 +1356,12 @@ class CharacterCard(QFrame):
         self.profile_btn.clicked.connect(lambda: editor.generate(self.name, 'profile'))
         self.art_btn.clicked.connect(lambda: editor.generate(self.name, 'art'))
         self.add_btn.clicked.connect(lambda: editor.add_images(self.name))
+        self.replace_btn.clicked.connect(lambda: editor.replace_art(self.name))
         self.remove_btn.clicked.connect(lambda: editor.remove_character(self.name))
 
     def set_busy(self, busy):
-        for button in (self.profile_btn, self.art_btn, self.add_btn, self.remove_btn, self.save_btn):
+        for button in (self.profile_btn, self.art_btn, self.replace_btn, self.add_btn, self.remove_btn,
+                       self.save_btn):
             button.setEnabled(not busy)
 
     def set_status(self, text):
@@ -1803,6 +1807,31 @@ class ReferencesEditor(QWidget):
                 QMessageBox.warning(self, "Reference images", f"Could not copy {path}:\n{exc}")
         self.save()
         self._render()
+
+    def replace_art(self, name):
+        """Replace the pictures Glossarion drew for ``name`` with images of your own (they are never redrawn
+        automatically), then ask whether the profile should be rewritten from them."""
+        if not self._need_book() or self._running:
+            return False
+        paths = self._pick_images()
+        if not paths:
+            return False
+        key = core.lookup_name(self.refs.get('characters', {}), name) or name
+        added = []
+        for path in paths:
+            try:
+                added.append(core.add_reference_image(self.output_dir, self.refs, path, key))
+            except OSError as exc:
+                QMessageBox.warning(self, "Reference images", f"Could not copy {path}:\n{exc}")
+        if not added:
+            return False
+        core.remove_generated_images(self.output_dir, self.refs, name)
+        self.save()
+        self._render()
+        if _ask(self, "Rewrite profile", "Rewrite the profile from this image?"):
+            self._drafts.pop(name, None)
+            self._start([name], True, ('profile',))
+        return True
 
     def remove_image(self, name, rel):
         if self._running:

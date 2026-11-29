@@ -454,6 +454,74 @@ def test_regenerate_replaces_an_edited_profile_and_only_the_pictures_glossarion_
     assert not (book / core.INTERACTIVE_FOLDER / old_file).exists() or drawn[0] == old_file
 
 
+def _profile_content(fleet):
+    return [r['messages'][-1]['content'] for r in fleet.of('text', runner.PROFILE_CONTEXT)]
+
+
+def test_the_profile_request_carries_the_users_images_after_the_filled_prompt_and_nothing_else(book):
+    refs = core.empty_references()
+    for color in ((0, 0, 200), (0, 200, 0)):
+        core.add_reference_image(str(book), refs, None, 'Mira', data=_png(color), ext='.png')
+    core.save_references(str(book), refs)
+    fleet = Fleet()
+    plain = Fleet()
+    _build(book, plain, names=['Hana'], steps=('profile',))
+    _build(book, fleet, names=['Mira'], steps=('profile',))
+    (content,) = _profile_content(fleet)
+    assert isinstance(content, list) and [p['type'] for p in content] == ['text', 'image_url', 'image_url']
+    # the text is exactly the filled editable template: the same one a text-only request would send
+    expected = core.profile_request_text(core.settings_from_config(CONFIG), 'Mira', 'Mira: a young mage',
+                                         'Gender: female', ["Mira walked to the lantern gate."])
+    assert content[0]['text'] == expected
+    assert all(p['image_url']['url'].startswith('data:image/png;base64,') for p in content[1:])
+    # a character without images of its own: a plain string
+    assert _profile_content(plain) == [plain.text(plain.of('text', runner.PROFILE_CONTEXT)[0])]
+    assert isinstance(_profile_content(plain)[0], str)
+
+
+def test_the_profile_images_stop_at_the_reference_limit(book):
+    refs = core.empty_references()
+    for k in range(4):
+        core.add_reference_image(str(book), refs, None, 'Mira', data=_png((k, 0, 0)), ext='.png')
+    core.save_references(str(book), refs)
+    fleet = Fleet()
+    _build(book, fleet, config=dict(CONFIG, interactive_images_max_references=2), names=['Mira'], steps=('profile',))
+    (content,) = _profile_content(fleet)
+    assert len(content) == 3
+
+
+def test_a_text_model_that_rejects_the_pictures_gets_the_same_prompt_without_them(book):
+    refs = core.empty_references()
+    core.add_reference_image(str(book), refs, None, 'Mira', data=_png(), ext='.png')
+    core.save_references(str(book), refs)
+    fleet, logs = Fleet(), []
+    real = fleet.factory
+
+    def factory(kind, model, config, output_dir):
+        client = real(kind, model, config, output_dir)
+        send = client.send
+
+        def guarded(messages, **kwargs):
+            if isinstance(messages[-1]['content'], list):
+                fleet.sent.append({'kind': kind, 'context': kwargs.get('context'), 'messages': messages,
+                                   'ratio': None, 'rejected': True})
+                raise RuntimeError('this model does not accept images')
+            return send(messages, **kwargs)
+
+        client.send = guarded
+        return client
+
+    fleet.factory = factory
+    result = runner.build_character_references(dict(CONFIG), str(book), names=['Mira'], steps=('profile',),
+                                               client_factory=factory, log=logs.append)
+    assert result.profiles == 1 and result.failed == 0
+    contents = _profile_content(fleet)
+    assert isinstance(contents[0], list) and isinstance(contents[1], str)
+    assert contents[1] == contents[0][0]['text']
+    assert any('did not take the pictures of Mira' in line for line in logs)
+    assert core.load_references(str(book))['profiles']['Mira']['text'] == PROFILE_REPLY
+
+
 def test_one_character_failing_is_logged_and_the_others_go_on(book):
     fleet, logs = Fleet(fail_profile_for='Tomas'), []
     result = _build(book, fleet, log_to=logs)

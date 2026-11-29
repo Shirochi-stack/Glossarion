@@ -284,6 +284,63 @@ async def _answer(value):
     return value
 
 
+def test_replace_art_swaps_the_drawn_picture_for_yours_and_offers_to_rewrite_the_profile(tmp_path, monkeypatch):
+    folder = _book_with_references(tmp_path)
+    mine = tmp_path / "mine.png"
+    mine.write_bytes(_base()._png())
+
+    async def scenario():
+        screen, _ctx, _store, jobs = _screen(tmp_path, folder)
+        ix = _ix()
+        try:
+            await screen.load_references()
+            card = screen.refs_list.controls[0]
+            assert _find(card, "ix-ref-replace-Mira").content == "🖼 Replace art…"
+            assert _find(card, "ix-ref-img-Mira").content == "Add own image…"   # still there, adds alongside
+            drawn_before = core.character_images(screen.refs, "Mira")[1]
+            assert len(drawn_before) == 1
+
+            async def pick():
+                return [str(mine)]
+
+            monkeypatch.setattr(screen, "pick_image_paths", pick)
+            asked = []
+
+            async def keep(ctx, title, body, options, *, key="choice"):
+                asked.append((body, [o[0] for o in options]))
+                return "keep"
+
+            monkeypatch.setattr(ix, "ask", keep)
+            added = await screen.replace_art("Mira")
+            refs = core.load_references(str(folder))
+            own, drawn = core.character_images(refs, "Mira")
+            assert len(added) == 1 and own == added and drawn == [] and refs["generated"] == []
+            assert not (folder / "Interactive_Images" / drawn_before[0]).exists()
+            assert asked == [("Rewrite the profile from this image?", ["rewrite", "keep"])]
+            assert not jobs.specs                                        # No: the profile stays
+            assert core.profile_text(refs, "Mira") == "Tall, brass lamp, grey cloak."
+            # Yes: the profile job for this character alone, regenerating
+            monkeypatch.setattr(ix, "ask", lambda *a, **k: _answer("rewrite"))
+            assert len(await screen.replace_art("Mira")) == 1
+            job_id = screen.refs_job
+            assert _params(jobs) == {"names": ["Mira"], "steps": ["profile"], "regenerate": True}
+            assert jobs.specs[-1].kind == "interactive_images"
+            # a running job blocks it; nothing picked changes nothing
+            assert screen.watch.active() is not None and await screen.replace_art("Mira") == []
+            jobs.finish(job_id, result={"references": {}})
+
+            async def nothing():
+                return []
+
+            monkeypatch.setattr(screen, "pick_image_paths", nothing)
+            before = core.load_references(str(folder))
+            assert await screen.replace_art("Mira") == [] and core.load_references(str(folder)) == before
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
 def test_the_job_kind_calls_build_character_references_with_names_steps_and_regenerate(tmp_path, monkeypatch):
     from glossarion_mobile import job_kinds
 
