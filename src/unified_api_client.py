@@ -181,12 +181,14 @@ try:
     from gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
                                gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
-                               new_gemini_api_client as _new_gemini_api_client)
+                               new_gemini_api_client as _new_gemini_api_client,
+                               supports_native_system_instruction, split_system_messages)
 except ImportError:
     from .gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
                                 gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                 gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
-                                new_gemini_api_client as _new_gemini_api_client)
+                                new_gemini_api_client as _new_gemini_api_client,
+                                supports_native_system_instruction, split_system_messages)
 try:
     from multi_api_key_manager import APIKeyPool, APIKeyEntry, RateLimitCache
 except ImportError:
@@ -16722,12 +16724,22 @@ class UnifiedClient:
                     location=location
                 )
                 
+                # The system prompt goes as a native system_instruction where the model takes one (Gemma < 4,
+                # image models and image output keep it as INSTRUCTIONS text in a user turn, as before)
+                _vertex_system_instruction, _vertex_messages = '', messages
+                try:
+                    _vertex_image_out = bool(self._image_output_mode_enabled())
+                except Exception:
+                    _vertex_image_out = False
+                if supports_native_system_instruction(model_name, image_output=_vertex_image_out):
+                    _vertex_system_instruction, _vertex_messages = split_system_messages(messages)
+
                 # Format messages - convert to google-genai format
                 contents = []
-                for msg_idx, msg in enumerate(messages):
+                for msg_idx, msg in enumerate(_vertex_messages):
                     role = msg.get('role', 'user')
                     content = msg.get('content', '')
-                    
+
                     # Debug logging (commented out)
                     # if not self._is_stop_requested():
                     #     print(f"   Debug: Message {msg_idx}: role={role}, content type={type(content).__name__}")
@@ -16963,6 +16975,12 @@ class UnifiedClient:
                         except Exception as _tc_err2:
                             print(f"⚠️ Could not build Vertex ThinkingConfig: {_tc_err2}")
 
+                if _vertex_system_instruction and not enable_image_output:
+                    config_params["system_instruction"] = _vertex_system_instruction
+                elif _vertex_system_instruction:
+                    # image output was switched on after the turns were built: the system prompt goes back in front
+                    contents.insert(0, types.Content(role='user', parts=[types.Part(
+                        text=f"INSTRUCTIONS: {_vertex_system_instruction}")]))
                 if uses_gemini_thinking_level(model_name):
                     omit_gemini_legacy_parameters(config_params, model_name)
                 self._apply_gemini_long_decode(config_params, model_name, _requested_max, route="Vertex AI")
@@ -23478,17 +23496,24 @@ class UnifiedClient:
                         _think = self._get_thinking_status_label()
                         print(f"📤 [{_thr.current_thread().name}] API call in progress (model={self.model}){_think}")
 
+                    # The system prompt goes as a native system_instruction where the model takes one; the turns
+                    # below are then built from the other messages only (Gemma < 4 and image output keep the
+                    # system prompt as text in the first user turn, as before)
+                    native_system_instruction, content_messages = '', messages
+                    if supports_native_system_instruction(request_model, image_output=enable_image_output):
+                        native_system_instruction, content_messages = split_system_messages(messages)
+
                     # Prepare content based on whether we have images
                     contents = []
-                    has_raw_objects = any(msg.get('_raw_content_object') for msg in messages)
-                    
+                    has_raw_objects = any(msg.get('_raw_content_object') for msg in content_messages)
+
                     if has_images:
                         # Handle image content
-                        contents = self._prepare_gemini_image_content(messages, image_base64)
+                        contents = self._prepare_gemini_image_content(content_messages, image_base64)
                     elif has_raw_objects:
                         # Handle raw objects (thought signatures) for Gemini 3
                         # We need to construct contents list respecting the raw objects
-                        for msg in messages:
+                        for msg in content_messages:
                             role = msg['role']
                             content = msg.get('content', '')  # Content might be omitted when we have raw_obj
                             raw_obj = msg.get('_raw_content_object')
@@ -23649,13 +23674,15 @@ class UnifiedClient:
                                     contents.append({'role': 'model', 'parts': [{'text': content}]})
                     else:
                         # text-only: use formatted prompt
-                        formatted_prompt = self._format_prompt(messages, style='gemini')
+                        formatted_prompt = self._format_prompt(content_messages, style='gemini')
                         # CRITICAL: Ensure contents is a list, not a string!
                         if isinstance(formatted_prompt, str):
                             # If _format_prompt returned a string, wrap it in proper message format
                             contents = [{'role': 'user', 'parts': [{'text': formatted_prompt}]}]
                         else:
                             contents = formatted_prompt
+                    if native_system_instruction:
+                        generation_config_params["system_instruction"] = native_system_instruction
                     self._apply_gemini_long_decode(generation_config_params, request_model, max_tokens)
                     # Only add thinking_config if the model supports it
                     if supports_thinking:
