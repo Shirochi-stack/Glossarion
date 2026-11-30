@@ -126,6 +126,32 @@ CSS only: no JavaScript, no @import, no external URLs.
 Every selector starts with .glx-book or a .glx- class; @keyframes names start with glx-.
 Reply with the stylesheet in one css code block."""
 
+# "Fix this image" presets (Gallery: right-click a picture > Fix this image): (name, text). The first one is the
+# default. The chosen text, as the user leaves it in the dialog, is the whole text of the image-edit request (the
+# current picture goes with it, last); nothing is added to it. {reference_list} lists the character reference
+# images sent before the picture (the reference line text, one per image; the line is removed when there are none).
+# DRAFT wording, pending the owner's approval
+INTERACTIVE_IMAGES_FIX_PRESETS = (
+    ("Find and fix mistakes",
+     "Find and fix any drawing mistakes in this picture, such as wrong anatomy or objects that make no sense. "
+     "Keep everything else the same."),
+    ("Hands and fingers",
+     "Fix the hands: each hand has five fingers and a natural shape. Keep everything else the same."),
+    ("Arms, legs and pose",
+     "Fix the anatomy: arms, legs and body in a natural, believable pose. Keep everything else the same."),
+    ("Face and eyes",
+     "Fix the faces: natural features, with both eyes matching in size, shape and direction. "
+     "Keep everything else the same."),
+    ("Extra or missing things",
+     "Fix the people and objects: each appears once and is complete. Keep everything else the same."),
+    ("Text in the picture",
+     "Make the picture wordless: replace any lettering with plain surfaces that match their surroundings. "
+     "Keep everything else the same."),
+    ("Match the character references",
+     "Redraw the characters in the last image so they look like their reference images:\n{reference_list}\n"
+     "Keep the scene, pose and composition the same."),
+)
+
 
 # ---- {split_marker_instruction} (request merging) ----
 SPLIT_MARKER_PLACEHOLDER = "{split_marker_instruction}"

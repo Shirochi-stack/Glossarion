@@ -396,6 +396,9 @@ SECTION_OVERRIDES = {
     "glossary_placeholder_texts": "internal.state",
     # the Interactive Images placeholder texts (settings dialog, right-click a prompt > "Edit placeholder text...")
     "interactive_images_placeholder_texts": "internal.state",
+    # the user's "Fix this image" presets and the last one used (Gallery > right-click > Fix this image…)
+    "interactive_images_fix_user_presets": "internal.state",
+    "interactive_images_fix_last_preset": "internal.state",
     # legacy keys that desktop startup migrates or removes (kept so old configs round-trip)
     "conservative_batching": "internal.state",
     "conservative_batch_multiplier": "internal.state",
