@@ -461,6 +461,7 @@ class ProviderRefresh:
     auto_poll_message: Optional[str] = None
     status_text: str = ''
     restored: Any = None                          # restore_removed_models' result (explicit polls)
+    thinking_levels_message: str = ''             # new Gemini thinking levels the poll found ('' = none)
 
 
 def apply_provider_refresh(config, result, *, explicit=False, polled_by_provider=None,
@@ -517,7 +518,17 @@ def apply_provider_refresh(config, result, *, explicit=False, polled_by_provider
         status_text=poll_status_text(online, online_model_count, len(online_models),
                                      credential_skip_count, unavailable_count),
         restored=restored,
+        thinking_levels_message=thinking_levels_message(result),
     )
+
+
+def thinking_levels_message(result) -> str:
+    """The log line for Gemini thinking levels a catalog poll found for the first time ('' when none)."""
+    try:
+        from gemini_policy import new_thinking_levels_message
+        return new_thinking_levels_message(dict(getattr(result, 'new_thinking_levels', None) or {}))
+    except Exception:
+        return ''
 
 
 # =============================================================================================

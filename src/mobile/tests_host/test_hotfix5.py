@@ -269,12 +269,14 @@ def test_effort_runs_from_off_to_what_each_model_supports():
     luna = _effort("authgpt/gpt-6-luna", enable_gpt_thinking=False)
     assert _values(luna)[:2] == ["off", "none"] and luna.value == "off"
     assert _effort("authgpt/gpt-6-luna", gpt_effort="none").value == "none"
-    # Gemini 3+: Off then levels; Pro has no minimal
+    # Gemini 3+: Off then the levels the model accepts (Google's table): gemini-3-pro takes low / high only
     pro = _effort("authgem/gemini-3-pro")
-    assert (pro.family, _values(pro), pro.value) == ("gemini", ["off", "low", "medium", "high"], "high")
+    assert (pro.family, _values(pro), pro.value) == ("gemini", ["off", "low", "high"], "high")
     assert _values(_effort("gemini-3-flash")) == ["off", "minimal", "low", "medium", "high"]
     assert _effort("gemini-3-flash", enable_gemini_thinking=False).value == "off"
-    assert pro.choice("medium").writes == (("enable_gemini_thinking", True), ("thinking_level", "medium"))
+    assert pro.choice("low").writes == (("enable_gemini_thinking", True), ("thinking_level", "low"))
+    assert _effort("authgem/gemini-3-pro", thinking_level="medium").value == "high"     # sent as high there
+    assert _values(_effort("gemini-4-neon"))[-1] == "xhigh"
     # Gemini 2.x: budgets; Off on 2.5 Pro too (the switch)
     flash = _effort("gemini-2.5-flash", thinking_budget=8192)
     assert _values(flash) == ["off", "dynamic", "budget:1024", "budget:8192", "budget:24576"]

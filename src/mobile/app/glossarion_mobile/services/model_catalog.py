@@ -1138,6 +1138,8 @@ class ModelCatalogService:
             new_count = 0
         if error and not message:
             message = error
+        if refresh.thinking_levels_message:      # a new Gemini thinking level found in Google's table
+            message = f"{message}\n{refresh.thinking_levels_message}" if message else refresh.thinking_levels_message
         outcome = RefreshOutcome(requested, ok, tuple(sorted(refresh.online)), statuses, new_count, len(models), message)
         self.last_outcome = outcome
         return outcome

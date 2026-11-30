@@ -946,6 +946,18 @@ def _add_combobox_arrow(self, combobox):
     """)
     combobox._custom_arrow_label = None
 
+def _add_new_thinking_levels(combo):
+    """Append to the Gemini Effort combo the thinking levels the model catalog poll found in Google's table beyond
+    the built-in five (the schema keeps the five; ``settings_schema.runtime_choices`` allows the new ones)."""
+    try:
+        from gemini_policy import all_thinking_levels, GEMINI_THINKING_LEVELS
+        for level in all_thinking_levels():
+            if level not in GEMINI_THINKING_LEVELS:
+                combo.addItem(level)
+    except Exception:
+        pass
+
+
 _THINKING_COMBO_STYLE = """
     QComboBox:disabled {
         color: #808080;
@@ -3596,6 +3608,7 @@ def _create_response_handling_section(self, parent):
     thinking_h_level.addWidget(self.thinking_level_label)
     self.thinking_level_combo = QComboBox()
     self.thinking_level_combo.addItems(["minimal", "low", "medium", "high", "xhigh"])
+    _add_new_thinking_levels(self.thinking_level_combo)
     self.thinking_level_combo.setFixedWidth(80)
     self.thinking_level_combo.setStyleSheet(_THINKING_COMBO_STYLE)
     self._add_combobox_arrow(self.thinking_level_combo)

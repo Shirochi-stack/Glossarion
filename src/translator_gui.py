@@ -16002,6 +16002,15 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 online_model_count=online_model_count,
             )
 
+        # A Gemini catalog poll also reads Google's thinking-levels table: say when it found a new level
+        try:
+            from model_catalog_core import thinking_levels_message
+            _thinking_message = thinking_levels_message(result)
+            if _thinking_message:
+                self.append_log(_thinking_message)
+        except Exception:
+            pass
+
         if getattr(self, '_provider_model_catalog_full_refresh_pending', False):
             QTimer.singleShot(100, self._launch_pending_full_provider_catalog_refresh)
 
