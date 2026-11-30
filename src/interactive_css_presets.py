@@ -51,6 +51,59 @@ DEFAULT_PRESET = 'Classic Book'
 # Built-in presets
 # ---------------------------------------------------------------------------------------------
 
+#: ``glx-reveal`` writes a paragraph out one line at a time: a mask shows the lines already written (``--glx-line``
+#: line heights, stepping down) and wipes the current one left to right (``--glx-wipe``, one sweep per line, in step).
+#: Lines are counted in ``lh`` units; a reader without ``lh`` masks keeps the one-sweep wipe above it, and with
+#: motion reduced the text is simply there.
+LINE_REVEAL_SECONDS_PER_LINE = 0.7
+LINE_REVEAL_MAX_LINES = 40
+LINE_REVEAL_CSS = """@property --glx-line {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+@property --glx-wipe {
+  syntax: '<percentage>';
+  inherits: false;
+  initial-value: 0%;
+}
+@keyframes glx-lines {
+  from { --glx-line: 0; }
+  to { --glx-line: @LINES@; }
+}
+@keyframes glx-line-wipe {
+  from { --glx-wipe: 0%; }
+  to { --glx-wipe: 100%; }
+}
+""".replace('@LINES@', str(LINE_REVEAL_MAX_LINES))
+_LINE_REVEAL_ROW = "calc(var(--glx-reveal-top, 0px) + var(--glx-line) * 1lh)"
+
+
+def _line_reveal_motion(targets):
+    """The line-by-line reveal for ``targets`` ({selector: where the first line starts below the top edge, e.g. a
+    box's top padding + border; '' = at the top}). Inside ``@supports`` (``lh`` masks) and the motion query, after
+    the preset's own motion, so it replaces a target's one-sweep wipe where it can run."""
+    per, lines = LINE_REVEAL_SECONDS_PER_LINE, LINE_REVEAL_MAX_LINES
+    rule = (f"    {', '.join(targets)} {{\n"
+            "      -webkit-mask-image: linear-gradient(#000, #000), linear-gradient(90deg, #000 var(--glx-wipe), transparent var(--glx-wipe));\n"
+            "      mask-image: linear-gradient(#000, #000), linear-gradient(90deg, #000 var(--glx-wipe), transparent var(--glx-wipe));\n"
+            f"      -webkit-mask-size: 100% {_LINE_REVEAL_ROW}, 100% 1lh;\n"
+            f"      mask-size: 100% {_LINE_REVEAL_ROW}, 100% 1lh;\n"
+            f"      -webkit-mask-position: 0 0, 0 {_LINE_REVEAL_ROW};\n"
+            f"      mask-position: 0 0, 0 {_LINE_REVEAL_ROW};\n"
+            "      -webkit-mask-repeat: no-repeat;\n"
+            "      mask-repeat: no-repeat;\n"
+            f"      animation: glx-lines {per * lines:g}s steps({lines}, end) 1 both, glx-line-wipe {per}s linear {lines} both;\n"
+            "    }\n")
+    tops = ''.join(f"    {sel} {{\n      --glx-reveal-top: {top};\n    }}\n" for sel, top in targets.items() if top)
+    return ("@supports (mask-size: 1lh) or (-webkit-mask-size: 1lh) {\n"
+            "  @media (prefers-reduced-motion: no-preference) {\n" + rule + tops + "  }\n}\n")
+
+
+#: every preset reveals ``.glx-reveal`` paragraphs line by line
+LINE_REVEAL_MOTION_CSS = _line_reveal_motion({'.glx-reveal': ''})
+
+
 def _preset(p):
     """One preset's stylesheet from its palette ``p`` (dict); ``p['extra']`` is appended as is and
     ``p['motion']`` goes inside the reduced-motion media query."""
@@ -221,7 +274,7 @@ def _preset(p):
   from { clip-path: inset(0 100% 0 0); }
   to { clip-path: inset(0 0 0 0); }
 }
-@media (prefers-reduced-motion: no-preference) {
+""" + LINE_REVEAL_CSS + """@media (prefers-reduced-motion: no-preference) {
   .glx-reveal {
     animation: glx-reveal 2.4s steps(32, end) 1 both;
   }
@@ -229,7 +282,8 @@ def _preset(p):
     animation: glx-glow-pulse 2.6s ease-in-out infinite;
   }
 @MOTION@}
-""".replace('@GLOW@', p['glow']).replace('@MOTION@', p.get('motion', ''))
+""".replace('@GLOW@', p['glow']).replace('@MOTION@', p.get('motion', '')) + _line_reveal_motion(
+        {'.glx-reveal': '', **p.get('line_reveal', {})})
     return css
 
 
@@ -409,6 +463,8 @@ _PRESET_SPECS = (
         'status_window': 'outline: 1px solid #24434d; outline-offset: 3px;',
         'system_message': 'text-transform: uppercase; letter-spacing: 0.05em;',
         'motion': "  .glx-system-message {\n    animation: glx-reveal 2s steps(28, end) 1 both;\n  }\n",
+        # the system message prints line by line too; its first line starts below the box's top padding
+        'line_reveal': {'.glx-system-message': '0.45em'},
     },
     {
         'name': 'Minimal Modern',
@@ -612,6 +668,8 @@ _PRESET_SPECS = (
                  "  60% { opacity: 1; transform: scaleY(1.02); }\n  100% { opacity: 1; transform: scaleY(1); }\n}",
         'motion': "  .glx-status-window {\n    animation: glx-boot 1s ease-out 1 both;\n  }\n"
                   "  .glx-system-message {\n    animation: glx-reveal 1.8s steps(30, end) 1 both;\n  }\n",
+        # the system message prints line by line too; its first line starts below the top padding and border
+        'line_reveal': {'.glx-system-message': 'calc(0.45em + 1px)'},
     },
     {
         'name': 'Skill Tree Glow',
@@ -786,6 +844,9 @@ def _format_rule(selectors, decls, indent=''):
     return f"{indent}{', '.join(selectors)} {{\n{inner}{indent}}}\n"
 
 
+_GLX_PROPERTY_RE = re.compile(r'^--glx-[A-Za-z0-9_-]+$')
+
+
 def _scope_items(items, warnings, renames, indent=''):
     out = []
     for prelude, body in items:
@@ -808,6 +869,10 @@ def _scope_items(items, warnings, renames, indent=''):
             elif word in ('@media', '@supports'):
                 inner = _scope_items(_parse_blocks(body), warnings, renames, indent + '  ')
                 out.append(f"{indent}{' '.join(prelude.split())} {{\n{inner}{indent}}}\n")
+            elif word == '@property' and _GLX_PROPERTY_RE.match(prelude.split(None, 1)[1].strip() if ' ' in prelude else ''):
+                # an animatable custom property of the style's own (--glx-...): CSS only, it styles nothing itself
+                name = prelude.split(None, 1)[1].strip()
+                out.append(_format_rule([f"@property {name}"], _clean_declarations(body, warnings), indent))
             else:
                 warnings.append(f"Removed '{word}' block")
             continue
