@@ -120,6 +120,7 @@ Appearance: {character_profile}
 
 DEFAULT_INTERACTIVE_IMAGES_CSS_PROMPT = """Write a CSS stylesheet for an EPUB novel: {user_request}
 Style these classes: {css_classes}
+It is read page by page in e-book readers: keep boxes, tables and pictures on one page.
 CSS only: no JavaScript, no @import, no external URLs.
 Every selector starts with .glx-book or a .glx- class; @keyframes names start with glx-.
 Reply with the stylesheet in one css code block."""
