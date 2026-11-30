@@ -166,9 +166,13 @@ def test_the_written_stylesheet_paints_the_whole_page_in_the_styles_colors(tmp_p
     background = re.search(r'background-color: ([^;]+);', book).group(1)
     color = re.search(r'(?<!-)color: ([^;]+);', book).group(1)
     assert not warnings
-    assert written.endswith(f"html, body {{\n  background-color: {background};\n  color: {color};\n}}\n")
-    # the page rule is the only rule outside .glx- classes
-    assert [s for s in _selectors(written) if not s.startswith('.glx-')] == ['html', 'body']
+    scoped = presets.scope_css(css)[0]
+    assert written == scoped + presets.page_rule(scoped) + presets.dark_reader_rules(scoped)
+    assert f"html, body {{\n  background-color: {background};\n  color: {color};\n}}\n" in written
+    # outside .glx- classes: only the page rule and the dark-theme copies Glossarion makes
+    outside = [s for s in _selectors(written) if not s.startswith('.glx-')]
+    assert outside[:2] == ['html', 'body']
+    assert all(s.startswith(presets.DARK_READER_ROOT) for s in outside[2:])
 
 
 def test_page_rule_takes_the_last_glx_book_colors_and_ignores_images_and_other_rules():
@@ -185,7 +189,53 @@ def test_a_user_style_written_to_a_book_also_gets_its_page_rule(tmp_path):
     path, warnings = presets.write_book_stylesheet(str(tmp_path), "body { background: #102030; color: #f0f0f0; }")
     written = Path(path).read_text(encoding='utf-8')
     assert warnings == ["Scoped 'body' as '.glx-book'"]
-    assert written.endswith("html, body {\n  background-color: #102030;\n  color: #f0f0f0;\n}\n")
+    assert "html, body {\n  background-color: #102030;\n  color: #f0f0f0;\n}\n" in written
+    assert "html:root body .glx-book {\n  color: #f0f0f0 !important;\n" in written
+
+
+# ---- reader dark themes (Lithium): every color the style sets survives the theme's own !important colors ----
+
+def test_dark_reader_rules_copy_every_color_with_important_and_a_text_fill():
+    css = presets.scope_css(".glx-book { color: #eee; background-color: #111; line-height: 2; }\n"
+                            ".glx-dialogue { color: #222; background-color: #fde; background-image: linear-gradient(#fff, #fcd); }\n"
+                            ".glx-status-window { background-color: #333; background-size: 200% 100%; }\n"
+                            ".glx-figure { margin: 1em; }\n"
+                            "@media (prefers-reduced-motion: no-preference) { .glx-sfx { color: red; } }\n")[0]
+    rules = presets.dark_reader_rules(css)
+    assert rules == (
+        "html:root body {\n  background-color: #111 !important;\n  background-image: linear-gradient(#111, #111) !important;\n"
+        "  color: #eee !important;\n  -webkit-text-fill-color: #eee;\n}\n"
+        "html:root body .glx-book {\n  color: #eee !important;\n  -webkit-text-fill-color: #eee;\n"
+        "  background-color: #111 !important;\n  background-image: linear-gradient(#111, #111) !important;\n}\n"
+        # the dialogue bubble keeps its dark text and its own gradient
+        "html:root body .glx-dialogue {\n  color: #222 !important;\n  -webkit-text-fill-color: #222;\n"
+        "  background-color: #fde !important;\n  background-image: linear-gradient(#fff, #fcd) !important;\n}\n"
+        # a background with its own size / position gets no one-color layer (it would move with them)
+        "html:root body .glx-status-window {\n  background-color: #333 !important;\n}\n"
+        "html:root body a {\n  -webkit-text-fill-color: currentColor;\n}\n")
+    assert presets.dark_reader_rules(".glx-figure { margin: 1em; }") == ''
+
+
+@pytest.mark.parametrize('name', EXPECTED)
+def test_every_preset_color_has_a_dark_theme_copy_in_the_same_order(name):
+    scoped = presets.scope_css(presets.BUILTIN_PRESETS[name])[0]
+    copies = presets.dark_reader_rules(scoped)
+    colored = []
+    for prelude, body in presets._parse_blocks(scoped):
+        if body is None or prelude.startswith('@'):
+            continue
+        props = {d.split(':', 1)[0].strip() for d in presets._split_top(body, ';') if ':' in d}
+        if props & {'color', 'background-color', 'background-image'}:
+            colored.append(', '.join(f"{presets.DARK_READER_ROOT} {s.strip()}" for s in presets._split_top(prelude, ',')))
+    copied = [prelude for prelude, body in presets._parse_blocks(copies) if body is not None][1:-1]   # page, links
+    assert copied == colored
+    for prelude, body in presets._parse_blocks(copies):
+        for decl in presets._split_top(body, ';'):
+            prop = decl.split(':', 1)[0].strip()
+            if prop in ('color', 'background-color', 'background-image'):
+                assert decl.strip().endswith('!important'), (name, prelude, decl)
+        if 'color: ' in body and ' color:' in ' ' + body:
+            assert '-webkit-text-fill-color' in body or 'currentColor' in body
 
 
 @pytest.mark.parametrize('name', EXPECTED)
