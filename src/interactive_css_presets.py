@@ -4,7 +4,9 @@ GUI-free (desktop and mobile). Every rule of a book's interactive stylesheet is 
 ``.glx-`` class, so it can only style what the Interactive Images step marked (``glx-book`` on the
 chapter ``<body>``, ``glx-*`` classes on paragraphs, the ``glx-figure`` images). CSS only: EPUB
 readers strip scripts. Animations are keyframes inside ``@media (prefers-reduced-motion:
-no-preference)`` and the static look is complete without them.
+no-preference)`` and the static look is complete without them. The written book stylesheet ends with one
+rule Glossarion makes itself (``page_rule``): ``html, body`` take the ``.glx-book`` background and text colors, so
+paged readers paint the whole page in the style's colors.
 
 The stylesheet lives at ``<output>/Interactive_Images/glossarion_interactive.css``, a separate file
 from the Attach CSS override (``epub_css_override_path``), so clearing one never touches the other.
@@ -63,6 +65,8 @@ def _preset(p):
   font-family: {p['heading_font']};
   color: {p['heading']};
   line-height: 1.25;
+  page-break-after: avoid;
+  break-after: avoid;
 }}
 .glx-book h1 {{
   text-align: center;
@@ -90,6 +94,8 @@ def _preset(p):
   color: {p['accent']};
 }}
 .glx-book details {{
+  page-break-inside: avoid;
+  break-inside: avoid;
   margin: 0.9em 0;
   padding: 0.5em 0.9em;
   border: 1px solid {p['rule']};
@@ -109,13 +115,17 @@ def _preset(p):
 }}
 .glx-illustration {{
   display: block;
+  width: auto;
   max-width: 100%;
   height: auto;
+  max-height: 92vh;
   margin: 0 auto;
   border-radius: {p.get('radius', '6px')};
   {p.get('illustration', '')}
 }}
 .glx-status-window {{
+  page-break-inside: avoid;
+  break-inside: avoid;
   width: 100%;
   margin: 1em 0;
   border-collapse: collapse;
@@ -142,6 +152,8 @@ def _preset(p):
   background-color: {p['hover']};
 }}
 .glx-system-message {{
+  page-break-inside: avoid;
+  break-inside: avoid;
   margin: 0.9em 0;
   padding: 0.45em 0.8em;
   font-family: {p.get('status_font', p['body_font'])};
@@ -151,6 +163,8 @@ def _preset(p):
   {p.get('system_message', '')}
 }}
 .glx-dialogue {{
+  page-break-inside: avoid;
+  break-inside: avoid;
   {p.get('dialogue', 'padding-left: 0.6em; border-left: 2px solid ' + p['rule'] + ';')}
 }}
 .glx-thought {{
@@ -165,6 +179,8 @@ def _preset(p):
   {p.get('scene_break', '')}
 }}
 .glx-letter {{
+  page-break-inside: avoid;
+  break-inside: avoid;
   margin: 1em 1.2em;
   padding: 0.8em 1em;
   background-color: {p['panel']};
@@ -244,12 +260,14 @@ _PRESET_SPECS = (
         'letter': 'font-style: italic; border-radius: 10px; border-color: #e18f98;',
         'sfx': 'font-family: Georgia, \'Palatino Linotype\', serif; font-style: italic; font-size: 1.2em; '
                'letter-spacing: 0.12em; color: #ffc2cb; text-shadow: 0 0 10px rgba(225, 143, 152, 0.6);',
+        # petals: a few large soft ones on a wide tile, so a static page (paged readers) shows scattered petals,
+        # not a grid of specks
         'extra': ".glx-book { background-image: "
-                 "radial-gradient(ellipse 7px 4px at 14% 12%, rgba(225, 143, 152, 0.55) 0, rgba(225, 143, 152, 0) 100%), "
-                 "radial-gradient(ellipse 5px 3px at 72% 34%, rgba(244, 182, 191, 0.45) 0, rgba(244, 182, 191, 0) 100%), "
-                 "radial-gradient(ellipse 6px 4px at 38% 68%, rgba(225, 143, 152, 0.4) 0, rgba(225, 143, 152, 0) 100%), "
-                 "radial-gradient(ellipse 4px 3px at 88% 86%, rgba(255, 194, 203, 0.4) 0, rgba(255, 194, 203, 0) 100%); "
-                 "background-size: 320px 320px; }\n"
+                 "radial-gradient(ellipse 15px 8px at 12% 9%, rgba(225, 143, 152, 0.34) 0, rgba(225, 143, 152, 0.18) 55%, rgba(225, 143, 152, 0) 100%), "
+                 "radial-gradient(ellipse 10px 6px at 71% 31%, rgba(244, 182, 191, 0.3) 0, rgba(244, 182, 191, 0.14) 55%, rgba(244, 182, 191, 0) 100%), "
+                 "radial-gradient(ellipse 13px 7px at 33% 63%, rgba(225, 143, 152, 0.28) 0, rgba(225, 143, 152, 0.12) 55%, rgba(225, 143, 152, 0) 100%), "
+                 "radial-gradient(ellipse 8px 13px at 86% 82%, rgba(255, 194, 203, 0.26) 0, rgba(255, 194, 203, 0.12) 55%, rgba(255, 194, 203, 0) 100%); "
+                 "background-size: 560px 560px; }\n"
                  # the bubble's tail: a rose outline (::before) under a blush fill (::after) that matches the bubble's
                  # lower gradient, so the tail reads as part of the bubble instead of a plain white arrow
                  ".glx-dialogue::before { content: ''; position: absolute; left: 1.3em; bottom: -10px; "
@@ -262,7 +280,7 @@ _PRESET_SPECS = (
                  ".glx-scene-break::before { content: '\\2740  '; }\n.glx-scene-break::after { content: '  \\2740'; }\n"
                  ".glx-system-message::before { content: '\\2740  '; color: #e18f98; }\n"
                  "@keyframes glx-petals {\n  0% { background-position: 0 0, 0 0, 0 0, 0 0; }\n"
-                 "  100% { background-position: 40px 320px, -30px 320px, 20px 320px, -10px 320px; }\n}\n"
+                 "  100% { background-position: 60px 560px, -40px 560px, 30px 560px, -20px 560px; }\n}\n"
                  "@keyframes glx-bloom {\n  0% { transform: rotate(0deg) scale(1); opacity: 0.8; }\n"
                  "  50% { transform: rotate(180deg) scale(1.15); opacity: 1; }\n"
                  "  100% { transform: rotate(360deg) scale(1); opacity: 0.8; }\n}\n"
@@ -281,7 +299,7 @@ _PRESET_SPECS = (
                  "  0% { border-color: #e18f98; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 8px rgba(225, 143, 152, 0.25); }\n"
                  "  50% { border-color: #ffc2cb; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 22px rgba(255, 194, 203, 0.6); }\n"
                  "  100% { border-color: #e18f98; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 8px rgba(225, 143, 152, 0.25); }\n}",
-        'motion': "  .glx-book {\n    animation: glx-petals 40s linear infinite;\n  }\n"
+        'motion': "  .glx-book {\n    animation: glx-petals 70s linear infinite;\n  }\n"
                   "  .glx-scene-break {\n    display: block;\n    animation: glx-glow-pulse 3.4s ease-in-out infinite;\n  }\n"
                   "  .glx-figure {\n    animation: glx-panel-in 0.9s ease-out 1 both;\n  }\n"
                   "  .glx-illustration {\n    animation: glx-rose-frame 3.6s ease-in-out infinite;\n  }\n"
@@ -949,9 +967,41 @@ def book_stylesheet_path(output_dir):
     return os.path.join(output_dir, INTERACTIVE_FOLDER, STYLESHEET_FILENAME)
 
 
+_PAGE_COLOR_TOKEN_RE = re.compile(r'^(?:#[0-9A-Fa-f]{3,8}|(?:rgb|rgba|hsl|hsla)\([^()]*\)|[A-Za-z]+)$')
+
+
+def page_rule(css):
+    """The page around the chapters: ``html, body`` get the background color and text color of the ``.glx-book``
+    rule (the last one that sets them). Paged e-book readers (Calibre, Apple Books...) paint their page margins with
+    the body's background, so without it a style shows as a box inside the reader's own page color; a chapter the
+    step left unmarked (no ``glx-book`` wrapper) still gets readable text on that page. '' when the stylesheet sets
+    neither. ``css`` is a scoped stylesheet (``scope_css``)."""
+    background = color = None
+    for prelude, body in _parse_blocks(_COMMENT_RE.sub('', str(css or ''))):
+        if body is None or prelude.startswith('@'):
+            continue
+        if '.glx-book' not in [' '.join(part.split()) for part in _split_top(prelude, ',')]:
+            continue
+        for decl in _split_top(body, ';'):
+            prop, sep, value = decl.partition(':')
+            prop, value = prop.strip().lower(), value.replace('!important', '').strip()
+            if not sep or not value:
+                continue
+            if prop == 'background-color':
+                background = value
+            elif prop == 'background' and _PAGE_COLOR_TOKEN_RE.match(value):   # a plain color, not an image
+                background = value
+            elif prop == 'color':
+                color = value
+    decls = ([f"background-color: {background}"] if background else []) + ([f"color: {color}"] if color else [])
+    return _format_rule(['html', 'body'], decls) if decls else ''
+
+
 def write_book_stylesheet(output_dir, css):
-    """Write the scoped ``css`` as the book's interactive stylesheet (atomic). Returns ``(path, warnings)``."""
+    """Write the scoped ``css`` as the book's interactive stylesheet (atomic), followed by its ``page_rule`` (the one
+    rule outside ``.glx-``, made by Glossarion from the style's own colors). Returns ``(path, warnings)``."""
     scoped, warnings = scope_css(css)
+    scoped += page_rule(scoped)
     path = book_stylesheet_path(output_dir)
     folder = os.path.dirname(path)
     os.makedirs(folder, exist_ok=True)
@@ -1040,6 +1090,7 @@ SAMPLE_CHAPTER_HTML = f"""<body class="glx-book">
 def preview_document(css):
     """A complete HTML page of the sample chapter styled by ``css`` (no scripts)."""
     scoped, _warnings = scope_css(css)
+    scoped += page_rule(scoped)
     body = SAMPLE_CHAPTER_HTML
     return (
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"/>"
@@ -1055,7 +1106,7 @@ __all__ = [
     'INTERACTIVE_FOLDER', 'PLACEHOLDER_IMAGE_URI', 'PRESET_KEY', 'SAMPLE_CHAPTER_HTML', 'STRUCTURAL_CLASSES',
     'STYLESHEET_FILENAME', 'USER_PRESETS_KEY', 'active_preset_name', 'assignable_classes', 'book_stylesheet_path',
     'css_problems', 'defined_classes', 'delete_user_preset', 'duplicate_name', 'extract_css_block',
-    'is_builtin_preset', 'preset_css', 'preset_name_for_request',
+    'is_builtin_preset', 'page_rule', 'preset_css', 'preset_name_for_request',
     'preset_names', 'preview_document', 'read_book_stylesheet', 'remove_book_stylesheet', 'save_user_preset',
     'scope_css', 'unique_preset_name', 'user_presets', 'write_book_stylesheet',
 ]
