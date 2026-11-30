@@ -22,13 +22,13 @@ ANIMATED = ('Halgakos Rose',) + FANTASY_AND_LEVELING
 
 
 def _selectors(css):
-    """Every selector of the stylesheet (keyframe frame selectors and @property rules excluded)."""
+    """Every selector of the stylesheet (keyframe frame selectors excluded)."""
     text = re.sub(r'/\*.*?\*/', '', css, flags=re.S)
     out = []
     for prelude, body in presets._parse_blocks(text):
-        if prelude.startswith(('@keyframes', '@property')):
+        if prelude.startswith('@keyframes'):
             continue
-        if prelude.startswith(('@media', '@supports')):
+        if prelude.startswith('@media'):
             out.extend(_selectors(body))
             continue
         out.extend(s.strip() for s in presets._split_top(prelude, ','))
@@ -263,38 +263,3 @@ def test_halgakos_rose_sound_effects_tremble_endlessly_and_subtly():
     transforms = re.findall(r'transform: ([^;]+);', frames)
     assert all(a != b for a, b in zip(transforms, transforms[1:]))
     assert re.search(r'animation: glx-sfx-shake [\d.]+s linear infinite', css) and 'glx-sfx-pop' not in css
-
-
-# ---- glx-reveal writes a paragraph out one line at a time ----------------------------------------------------------
-
-def test_scope_css_keeps_the_styles_own_custom_properties_only():
-    css = ("@property --glx-line { syntax: '<number>'; inherits: false; initial-value: 0; }\n"
-           "@property --theme { syntax: '<color>'; inherits: true; initial-value: red; }\n")
-    scoped, warnings = presets.scope_css(css)
-    assert scoped == "@property --glx-line {\n  syntax: '<number>';\n  inherits: false;\n  initial-value: 0;\n}\n"
-    assert warnings == ["Removed '@property' block"]
-
-
-@pytest.mark.parametrize('name', EXPECTED)
-def test_every_preset_reveals_line_by_line_with_the_one_sweep_wipe_as_fallback(name):
-    scoped, warnings = presets.scope_css(presets.BUILTIN_PRESETS[name])
-    assert not warnings
-    assert '@property --glx-line' in scoped and '@property --glx-wipe' in scoped
-    per, lines = presets.LINE_REVEAL_SECONDS_PER_LINE, presets.LINE_REVEAL_MAX_LINES
-    # the line counter steps once per line while the wipe sweeps once per line: the two stay in step
-    assert (f"animation: glx-lines {per * lines:g}s steps({lines}, end) 1 both, "
-            f"glx-line-wipe {per}s linear {lines} both") in scoped
-    assert scoped.index('animation: glx-reveal 2.4s') < scoped.index('@supports (mask-size: 1lh)')   # fallback first
-    support = scoped[scoped.index('@supports (mask-size: 1lh)'):]
-    assert support.index('@media (prefers-reduced-motion: no-preference)') < support.index('.glx-reveal')
-    for prop in ('mask-image', 'mask-size', 'mask-position', 'mask-repeat'):
-        assert f"-webkit-{prop}:" in support and f"\n      {prop}:" in support
-
-
-@pytest.mark.parametrize('name,top', [('Sci-Fi HUD', '0.45em'), ('Dungeon System', 'calc(0.45em + 1px)')])
-def test_presets_that_type_out_system_messages_print_them_line_by_line_below_the_padding(name, top):
-    scoped = presets.scope_css(presets.BUILTIN_PRESETS[name])[0]
-    support = scoped[scoped.index('@supports (mask-size: 1lh)'):]
-    assert '.glx-reveal, .glx-system-message {' in support
-    assert f".glx-system-message {{\n      --glx-reveal-top: {top};\n    }}" in support
-    assert 'calc(var(--glx-reveal-top, 0px) + var(--glx-line) * 1lh)' in support
