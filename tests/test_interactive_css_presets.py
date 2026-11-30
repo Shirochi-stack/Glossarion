@@ -154,3 +154,47 @@ def test_preset_names_for_new_and_duplicate():
     assert presets.duplicate_name(config, "Classic Book") == "Classic Book copy"
     presets.save_user_preset(config, "Classic Book copy", ".glx-book p { color: red; }")
     assert presets.duplicate_name(config, "Classic Book") == "Classic Book copy 2"
+
+# ---- paged readers (Calibre, Apple Books...): the page takes the style's colors, nothing splits across pages ----
+
+@pytest.mark.parametrize('name', EXPECTED)
+def test_the_written_stylesheet_paints_the_whole_page_in_the_styles_colors(tmp_path, name):
+    css = presets.BUILTIN_PRESETS[name]
+    path, warnings = presets.write_book_stylesheet(str(tmp_path), css)
+    written = Path(path).read_text(encoding='utf-8')
+    book = re.search(r'(?m)^\.glx-book \{\n(.*?)\n\}', presets.scope_css(css)[0], re.S).group(1)
+    background = re.search(r'background-color: ([^;]+);', book).group(1)
+    color = re.search(r'(?<!-)color: ([^;]+);', book).group(1)
+    assert not warnings
+    assert written.endswith(f"html, body {{\n  background-color: {background};\n  color: {color};\n}}\n")
+    # the page rule is the only rule outside .glx- classes
+    assert [s for s in _selectors(written) if not s.startswith('.glx-')] == ['html', 'body']
+
+
+def test_page_rule_takes_the_last_glx_book_colors_and_ignores_images_and_other_rules():
+    css = (".glx-book { background-color: #111; color: #eee; }\n"
+           ".glx-dialogue { background-color: #fff; color: #000; }\n"
+           ".glx-book { background: #222 url(petal.png); }\n"
+           ".glx-book, .glx-figure { background: rgb(1, 2, 3) !important; }\n")
+    assert presets.page_rule(css) == "html, body {\n  background-color: rgb(1, 2, 3);\n  color: #eee;\n}\n"
+    assert presets.page_rule(".glx-dialogue { color: red; }") == ''
+    assert presets.page_rule('') == ''
+
+
+def test_a_user_style_written_to_a_book_also_gets_its_page_rule(tmp_path):
+    path, warnings = presets.write_book_stylesheet(str(tmp_path), "body { background: #102030; color: #f0f0f0; }")
+    written = Path(path).read_text(encoding='utf-8')
+    assert warnings == ["Scoped 'body' as '.glx-book'"]
+    assert written.endswith("html, body {\n  background-color: #102030;\n  color: #f0f0f0;\n}\n")
+
+
+@pytest.mark.parametrize('name', EXPECTED)
+def test_boxes_stay_on_one_page_and_pictures_fit_a_page(name):
+    css = re.sub(r'/\*.*?\*/', '', presets.BUILTIN_PRESETS[name], flags=re.S)   # "Dragon's" would open a quote
+    rules = {prelude: body for prelude, body in presets._parse_blocks(css) if body is not None}
+    for selector in ('.glx-status-window', '.glx-system-message', '.glx-dialogue', '.glx-letter', '.glx-book details',
+                     '.glx-figure'):
+        assert 'break-inside: avoid' in rules[selector], (name, selector)
+    assert 'break-after: avoid' in rules['.glx-book h1, .glx-book h2, .glx-book h3']
+    illustration = rules['.glx-illustration']
+    assert 'max-height: 92vh' in illustration and 'width: auto' in illustration and 'max-width: 100%' in illustration
