@@ -984,6 +984,37 @@ def _model_catalog_cache_path() -> str:
     return os.path.join(root, "Glossarion", "model_catalog_cache.json")
 
 
+def gemini_thinking_cache_path() -> str:
+    """The Gemini thinking-levels table the catalog poll saves, next to model_catalog_cache.json."""
+    from gemini_policy import GEMINI_THINKING_CACHE_FILENAME
+    return os.path.join(os.path.dirname(_model_catalog_cache_path()), GEMINI_THINKING_CACHE_FILENAME)
+
+
+#: catalogs that serve Gemini models: polling one of them also refreshes the Gemini thinking-levels table
+_GEMINI_CATALOG_PREFIXES = ("gemini", "authgem", "search-gemini", "vertex")
+
+
+def _poll_gemini_thinking_levels(force: bool) -> None:
+    """Refresh the Gemini thinking-levels table from Google's docs on a background thread (it never delays the
+    catalog or a request; a failure keeps the saved / built-in table). ``GLOSSARION_DISABLE_THINKING_DOC_FETCH=1``
+    turns it off."""
+    if os.getenv("GLOSSARION_DISABLE_THINKING_DOC_FETCH", "0") == "1":
+        return
+    try:
+        from gemini_policy import poll_gemini_thinking_levels
+        path = gemini_thinking_cache_path()
+    except Exception:
+        return
+
+    def work():
+        try:
+            poll_gemini_thinking_levels(path, force=force)
+        except Exception:
+            pass
+
+    threading.Thread(target=work, name="gemini-thinking-levels", daemon=True).start()
+
+
 def _empty_model_catalog_cache() -> dict:
     return {
         "version": _MODEL_CATALOG_CACHE_VERSION,
@@ -2162,6 +2193,11 @@ def refresh_provider_model_catalogs(
         # A read-only or unavailable cache directory must not discard a
         # catalog that was fetched successfully for the current session.
         statuses["cache"] = f"memory only ({type(error).__name__})"
+
+    # A Gemini catalog came back: refresh the thinking levels per model too (Google's models list does not carry
+    # them; its thinking docs do). A full refresh fetches them again; a provider poll only once a day.
+    if any(name.startswith(_GEMINI_CATALOG_PREFIXES) for name in successful):
+        _poll_gemini_thinking_levels(force=only_provider is None)
 
     # A full refresh uses only catalogs fetched successfully in this run. A
     # provider-scoped automatic refresh preserves other still-fresh cached

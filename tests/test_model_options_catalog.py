@@ -77,6 +77,8 @@ def _isolated_cache(tmp_path, monkeypatch):
     cache_path = tmp_path / "model_catalog_cache.json"
     monkeypatch.setenv("GLOSSARION_MODEL_CATALOG_CACHE", str(cache_path))
     monkeypatch.setattr(model_options, "_MODEL_CATALOG_MEMORY_CACHE", None)
+    # a faked Gemini catalog must not start the real thinking-levels fetch from Google's docs
+    monkeypatch.setenv("GLOSSARION_DISABLE_THINKING_DOC_FETCH", "1")
     # Never let catalog tests discover or invoke the developer's real OcAgy
     # account. Individual OcAgy tests explicitly opt into a fake account.
     monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "empty-opencode-config"))
