@@ -286,15 +286,17 @@ _PRESET_SPECS = (
                  "  100% { transform: rotate(360deg) scale(1); opacity: 0.8; }\n}\n"
                  "@keyframes glx-panel-in {\n  from { opacity: 0; transform: translateY(18px); }\n"
                  "  to { opacity: 1; transform: translateY(0); }\n}\n"
-                 # sound effects: a short rose "pop" (a quick swell and settle with a glow flare, then a rest) so they
-                 # read as sounds without shaking the text the whole time
-                 "@keyframes glx-sfx-pop {\n"
-                 "  0% { transform: scale(1) rotate(0deg); text-shadow: 0 0 10px rgba(225, 143, 152, 0.6); }\n"
-                 "  6% { transform: scale(1.18) rotate(-3deg); text-shadow: 0 0 18px rgba(255, 194, 203, 0.95); }\n"
-                 "  12% { transform: scale(0.96) rotate(2deg); }\n"
-                 "  18% { transform: scale(1.04) rotate(-1deg); }\n"
-                 "  24% { transform: scale(1) rotate(0deg); text-shadow: 0 0 10px rgba(225, 143, 152, 0.6); }\n"
-                 "  100% { transform: scale(1) rotate(0deg); text-shadow: 0 0 10px rgba(225, 143, 152, 0.6); }\n}\n"
+                 # sound effects: a short subtle shake (a pixel or two of jitter and under a degree of tilt, no size
+                 # change) with a glow flare, then a rest, so they read as sounds without the line jumping
+                 "@keyframes glx-sfx-shake {\n"
+                 "  0% { transform: translate(0, 0) rotate(0deg); text-shadow: 0 0 10px rgba(225, 143, 152, 0.6); }\n"
+                 "  3% { transform: translate(-1px, 0) rotate(-0.8deg); text-shadow: 0 0 16px rgba(255, 194, 203, 0.9); }\n"
+                 "  6% { transform: translate(1.5px, -0.5px) rotate(0.8deg); }\n"
+                 "  9% { transform: translate(-1.5px, 0.5px) rotate(-0.6deg); }\n"
+                 "  12% { transform: translate(1px, 0) rotate(0.4deg); }\n"
+                 "  15% { transform: translate(-0.5px, 0) rotate(0deg); }\n"
+                 "  18% { transform: translate(0, 0) rotate(0deg); text-shadow: 0 0 10px rgba(225, 143, 152, 0.6); }\n"
+                 "  100% { transform: translate(0, 0) rotate(0deg); text-shadow: 0 0 10px rgba(225, 143, 152, 0.6); }\n}\n"
                  "@keyframes glx-rose-frame {\n"
                  "  0% { border-color: #e18f98; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 8px rgba(225, 143, 152, 0.25); }\n"
                  "  50% { border-color: #ffc2cb; box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55), 0 0 22px rgba(255, 194, 203, 0.6); }\n"
@@ -304,7 +306,7 @@ _PRESET_SPECS = (
                   "  .glx-figure {\n    animation: glx-panel-in 0.9s ease-out 1 both;\n  }\n"
                   "  .glx-illustration {\n    animation: glx-rose-frame 3.6s ease-in-out infinite;\n  }\n"
                   "  .glx-sfx {\n    display: inline-block;\n    transform-origin: left center;\n"
-                  "    animation: glx-sfx-pop 3.2s ease-out infinite;\n  }\n"
+                  "    animation: glx-sfx-shake 3.2s linear infinite;\n  }\n"
                   "  .glx-system-message {\n    animation: glx-glow-pulse 3s ease-in-out infinite;\n  }\n",
     },
     {
