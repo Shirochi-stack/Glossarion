@@ -130,7 +130,7 @@ Reply with the stylesheet in one css code block."""
 # default. The chosen text, as the user leaves it in the dialog, is the whole text of the image-edit request (the
 # current picture goes with it, last); nothing is added to it. {reference_list} lists the character reference
 # images sent before the picture (the reference line text, one per image; the line is removed when there are none).
-# DRAFT wording, pending the owner's approval
+# Owner-approved wording (2026-11-30)
 INTERACTIVE_IMAGES_FIX_PRESETS = (
     ("Find and fix mistakes",
      "Find and fix any drawing mistakes in this picture, such as wrong anatomy or objects that make no sense. "
