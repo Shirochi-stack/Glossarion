@@ -1590,6 +1590,105 @@ def subjects_text(settings):
     return placeholder_text(settings, 'image_subjects_' + settings.subjects)
 
 
+# ---------------------------------------------------------------------------------------------
+# "Fix this image" presets: the built-in ones (prompt_defaults) + the user's own (config
+# ``interactive_images_fix_user_presets``), the same store as the interactive style presets
+# (interactive_css_presets.user_presets / save_user_preset): built-ins are read-only
+# ---------------------------------------------------------------------------------------------
+
+FIX_USER_PRESETS_KEY = 'interactive_images_fix_user_presets'
+FIX_LAST_PRESET_KEY = 'interactive_images_fix_last_preset'
+#: The placeholder a fix text may hold: the reference images sent with it (the reference line text, one per image).
+FIX_PLACEHOLDERS = ('reference_list',)
+
+
+def fix_builtin_presets():
+    """``{name: text}`` of the built-in fix presets, in their order."""
+    import prompt_defaults as pd
+    return dict(pd.INTERACTIVE_IMAGES_FIX_PRESETS)
+
+
+def fix_default_preset():
+    import prompt_defaults as pd
+    return pd.INTERACTIVE_IMAGES_FIX_PRESETS[0][0]
+
+
+def is_builtin_fix_preset(name):
+    return name in fix_builtin_presets()
+
+
+def fix_user_presets(config):
+    raw = (config or {}).get(FIX_USER_PRESETS_KEY) or {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(name): str(text) for name, text in raw.items()
+            if isinstance(name, str) and name.strip() and isinstance(text, str)}
+
+
+def fix_preset_names(config=None):
+    """Built-ins first, then the user's presets (sorted)."""
+    builtins = fix_builtin_presets()
+    users = [name for name in sorted(fix_user_presets(config), key=str.casefold) if name not in builtins]
+    return list(builtins) + users
+
+
+def fix_preset_text(config, name):
+    """The text of fix preset ``name`` (None when unknown)."""
+    builtins = fix_builtin_presets()
+    if name in builtins:
+        return builtins[name]
+    return fix_user_presets(config).get(name)
+
+
+def last_fix_preset(config):
+    """The preset the dialog opens with: the last one used, else the default."""
+    name = str((config or {}).get(FIX_LAST_PRESET_KEY) or '')
+    return name if fix_preset_text(config, name) is not None else fix_default_preset()
+
+
+def save_fix_preset(config, name, text):
+    """Store a user fix preset; returns its name. Built-in names and empty names / texts are refused."""
+    name = ' '.join(str(name or '').split())
+    if not name:
+        raise ValueError("A preset needs a name")
+    if is_builtin_fix_preset(name):
+        raise ValueError(f"'{name}' is a built-in preset; save your text under another name")
+    if not str(text or '').strip():
+        raise ValueError("The preset text is empty")
+    stored = fix_user_presets(config)
+    stored[name] = str(text)
+    config[FIX_USER_PRESETS_KEY] = stored
+    return name
+
+
+def delete_fix_preset(config, name):
+    stored = fix_user_presets(config)
+    if name not in stored:
+        return False
+    del stored[name]
+    config[FIX_USER_PRESETS_KEY] = stored
+    if config.get(FIX_LAST_PRESET_KEY) == name:
+        config.pop(FIX_LAST_PRESET_KEY, None)
+    return True
+
+
+def aspect_ratio_for_size(width, height):
+    """The ratio of :data:`ASPECT_CHOICES` closest to ``width`` x ``height`` ('' when the size is unknown)."""
+    import math
+    try:
+        width, height = float(width), float(height)
+    except (TypeError, ValueError):
+        return ''
+    if width <= 0 or height <= 0:
+        return ''
+    target = math.log(width / height)
+
+    def distance(ratio):
+        w, h = ratio.split(':')
+        return abs(math.log(float(w) / float(h)) - target)
+    return min(ASPECT_CHOICES, key=distance)
+
+
 #: The prompt editors of a profile: field -> the placeholders its request replaces.
 PROMPT_FIELD_PLACEHOLDERS = {
     'planner': PLANNER_PLACEHOLDERS, 'image': IMAGE_PLACEHOLDERS, 'image_system': (), 'css': CSS_PLACEHOLDERS,

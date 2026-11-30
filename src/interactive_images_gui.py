@@ -7,7 +7,8 @@
   (Qt WebEngine when the build has it, else a QTextBrowser).
 - ``PlaceholderTextDialog``: the editable texts the placeholders expand to (right-click a prompt editor >
   "Edit placeholder text…").
-- ``InteractiveImagesGalleryDialog``: the book's images as cards with multi-select delete.
+- ``InteractiveImagesGalleryDialog``: the book's images as cards with multi-select delete; right-click a card >
+  "Fix this image…" opens ``FixImageDialog`` (preset + editable text, run as an Interactive Images job).
 - ``build_images_page``: the Progress Manager's Interactive Images tab.
 
 All logic lives in ``interactive_images_core`` / ``interactive_images_progress_core`` /
@@ -2655,12 +2656,14 @@ class ImageViewerDialog(QDialog):
         layout.addWidget(info)
         buttons = QHBoxLayout()
         self.chapter_btn = _button("📄 Go to chapter", 'info', "Open the chapter file")
+        self.fix_btn = _button(f"🛠 {FIX_MENU_ACTION}", 'accent', FIX_TOOLTIP)
         self.delete_btn = _button("🗑 Delete", 'danger', "Delete this image and its figure in the chapter")
         close_btn = _button("Close")
         self.chapter_btn.clicked.connect(lambda: gallery.go_to_chapter(image))
+        self.fix_btn.clicked.connect(lambda: gallery.fix_image(self.image))
         self.delete_btn.clicked.connect(self._delete)
         close_btn.clicked.connect(self.close)
-        for button in (self.chapter_btn, self.delete_btn):
+        for button in (self.chapter_btn, self.fix_btn, self.delete_btn):
             buttons.addWidget(button)
         buttons.addStretch(1)
         buttons.addWidget(close_btn)
@@ -2670,6 +2673,190 @@ class ImageViewerDialog(QDialog):
         if self.gallery.delete_images([self.image]):
             self.deleted.emit(self.image.id)
             self.close()
+
+    def reload_picture(self):
+        """Show the file again (after a fix replaced it)."""
+        self.picture.setPixmap(QPixmap(self.image.path))
+        self.picture.adjustSize()
+
+
+FIX_MENU_ACTION = "Fix this image…"
+FIX_TOOLTIP = ("Send this picture back to the image model with a fix text (hands, faces, anatomy…) and replace it "
+               "with the result")
+FIX_SAVE_TOOLTIP = "Save the text below as one of your presets"
+
+
+class FixImageDialog(QDialog):
+    """Fix this image: a preset dropdown (the built-in fixes, then your own), the editable text it fills in, and
+    Fix / Cancel / 💾 Save as preset. The text in the box is the whole request text; the picture goes with it."""
+
+    def __init__(self, owner, output_dir, image, parent=None, *, client_factory=None):
+        super().__init__(parent)
+        self.owner = owner
+        self.output_dir = output_dir
+        self.image = image
+        self.client_factory = client_factory
+        self.file = os.path.basename(str(getattr(image, 'file', image)))
+        caption = getattr(image, 'caption', '')
+        self.setWindowTitle(f"Fix this image - {self.file}")
+        self.setObjectName("interactive_fix_image_dialog")
+        self.setStyleSheet(DIALOG_STYLE)
+        self.resize(640, 380)
+        layout = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+        self.thumb = QLabel()
+        self.thumb.setFixedSize(132, 132)
+        self.thumb.setAlignment(Qt.AlignCenter)
+        self.thumb.setStyleSheet("background-color: #2a2d33; border-radius: 4px;")
+        pixmap = QPixmap(os.path.join(core.interactive_dir(output_dir), self.file))
+        if not pixmap.isNull():
+            self.thumb.setPixmap(pixmap.scaled(128, 128, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        top.addWidget(self.thumb, 0, Qt.AlignTop)
+        side = QVBoxLayout()
+        title = QLabel(f"<b>{self.file}</b>" + (f" &nbsp;·&nbsp; {caption}" if caption else ''))
+        title.setTextFormat(Qt.RichText)
+        side.addWidget(title)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Preset:"))
+        self.combo = _house_combo(QComboBox())
+        self.combo.setMinimumWidth(240)
+        row.addWidget(self.combo, 1)
+        self.save_btn = _button("💾 Save as preset…", 'primary', FIX_SAVE_TOOLTIP)
+        self.delete_btn = _button("🗑", 'danger', "Delete this preset of yours")
+        row.addWidget(self.save_btn)
+        row.addWidget(self.delete_btn)
+        side.addLayout(row)
+        info = QLabel("The text below is the whole request; the picture is sent with it and replaced by the "
+                      "result. {reference_list} also sends the character references the picture was drawn with.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #a0aec0; font-size: 9pt;")
+        side.addWidget(info)
+        side.addStretch(1)
+        top.addLayout(side, 1)
+        layout.addLayout(top)
+
+        self.editor = QPlainTextEdit()
+        layout.addWidget(self.editor, 1)
+        self.note = QLabel("")
+        self.note.setWordWrap(True)
+        self.note.setStyleSheet("color: #f6ad55; font-size: 9pt;")
+        self.note.hide()
+        layout.addWidget(self.note)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.fix_btn = _button("🛠 Fix", 'success', "Send the picture with this text and replace it with the result")
+        self.cancel_btn = _button("Cancel")
+        buttons.addWidget(self.fix_btn)
+        buttons.addWidget(self.cancel_btn)
+        layout.addLayout(buttons)
+
+        self.combo.currentTextChanged.connect(self._on_select)
+        self.save_btn.clicked.connect(lambda: self.save_preset())
+        self.delete_btn.clicked.connect(self.delete_preset)
+        self.fix_btn.clicked.connect(self.fix)
+        self.cancel_btn.clicked.connect(self.close)
+        self._fill(core.last_fix_preset(_config(owner)))
+
+    def _fill(self, selected):
+        blocked = self.combo.blockSignals(True)
+        try:
+            self.combo.clear()
+            self.combo.addItems(core.fix_preset_names(_config(self.owner)))
+            self.combo.setCurrentIndex(max(0, self.combo.findText(selected)))
+        finally:
+            self.combo.blockSignals(blocked)
+        self._on_select(self.combo.currentText())
+
+    def preset_name(self):
+        return self.combo.currentText()
+
+    def text(self):
+        return self.editor.toPlainText()
+
+    def _on_select(self, name):
+        self.editor.setPlainText(core.fix_preset_text(_config(self.owner), name) or '')
+        self.delete_btn.setEnabled(bool(name) and not core.is_builtin_fix_preset(name))
+        self._show_note('')
+
+    def _show_note(self, text):
+        self.note.setText(text)
+        self.note.setVisible(bool(text))
+
+    def save_preset(self, name=None):
+        """Store the text as a preset of yours (asks for a name; a built-in name is refused). Returns the name."""
+        if name is None:
+            current = self.preset_name()
+            suggestion = '' if core.is_builtin_fix_preset(current) else current
+            name, ok = QInputDialog.getText(self, "Save Fix Preset", "Preset name:", text=suggestion)
+            if not ok:
+                return None
+        config = _config(self.owner)
+        try:
+            name = core.save_fix_preset(config, name, self.text())
+        except ValueError as exc:
+            self._show_note(str(exc))
+            return None
+        _persist(self.owner)
+        self._fill(name)
+        try:
+            from qt_widget_helpers import flash_saved
+            flash_saved(self.save_btn)
+        except Exception:
+            pass
+        return name
+
+    def delete_preset(self):
+        name = self.preset_name()
+        if core.is_builtin_fix_preset(name):
+            return False
+        try:
+            from review_dialog import confirm_prompt_profile_action
+            if not confirm_prompt_profile_action(self, "Delete Fix Preset", f"Delete the preset '{name}'?"):
+                return False
+        except Exception:
+            pass
+        core.delete_fix_preset(_config(self.owner), name)
+        _persist(self.owner)
+        self._fill(core.last_fix_preset(_config(self.owner)))
+        return True
+
+    def fix(self):
+        """Start the fix job with the text as it is now; the window closes when it starts."""
+        text = self.text()
+        if not text.strip():
+            self._show_note("Write what to fix first.")
+            return False
+        refused = _refuse_start(self.owner)
+        if refused:
+            self._show_note(refused)
+            return False
+        config = _config(self.owner)
+        if config.get(core.FIX_LAST_PRESET_KEY) != self.preset_name():
+            config[core.FIX_LAST_PRESET_KEY] = self.preset_name()
+            _persist(self.owner)
+        if not start_fix(self.owner, self.output_dir, self.file, text, client_factory=self.client_factory):
+            self._show_note("Interactive Images could not start the fix (see the log).")
+            return False
+        self.close()
+        return True
+
+
+def open_fix_dialog(owner, output_dir, image, anchor=None, *, client_factory=None):
+    """The Fix this image window of one picture (another picture's open window is replaced)."""
+    existing = getattr(owner, '_interactive_fix_dialog', None)
+    try:
+        if existing is not None and existing.isVisible():
+            existing.close()
+    except RuntimeError:
+        pass
+    owner._interactive_fix_dialog = None
+
+    def make():
+        dialog = FixImageDialog(owner, output_dir, image, None, client_factory=client_factory)
+        _stay_above(dialog, anchor)
+        return dialog
+    return toggle_window(owner, '_interactive_fix_dialog', make)
 
 
 class InteractiveImagesGalleryDialog(QDialog):
@@ -2750,6 +2937,13 @@ class InteractiveImagesGalleryDialog(QDialog):
         self.list.itemChanged.connect(lambda _item: self._update_buttons())
         self.list.itemSelectionChanged.connect(self._update_buttons)
         self.list.itemDoubleClicked.connect(lambda item: self.open_viewer(self._image_for(item)))
+        # right-click a card: Fix this image (and the card's other actions)
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._context_menu)
+        bridge = run_bridge(owner)
+        bridge.fix_finished.connect(self._on_fix_finished)
+        bridge.state_changed.connect(self._on_run_state)
+        self.client_factory = None   # tests: the fix job's client factory
         self.all_btn.clicked.connect(self.select_all)
         self.none_btn.clicked.connect(self.select_none)
         self.view_btn.clicked.connect(lambda: self.open_viewer(self._current_image()))
@@ -2874,6 +3068,85 @@ class InteractiveImagesGalleryDialog(QDialog):
     def delete_selected(self):
         return self.delete_images(self.selected_images())
 
+    # ---- Fix this image -------------------------------------------------------------------------------
+    def context_menu_for(self, image):
+        """The right-click menu of one card: ``(menu, {action: name})``."""
+        try:
+            from qt_widget_helpers import CONTEXT_MENU_STYLE
+        except Exception:
+            CONTEXT_MENU_STYLE = ''
+        menu = QMenu(self)
+        menu.setStyleSheet(CONTEXT_MENU_STYLE)
+        actions = {}
+        fix = menu.addAction(f"🛠 {FIX_MENU_ACTION}")
+        fix.setEnabled(not _refuse_start(self.owner))
+        actions[fix] = 'fix'
+        menu.addSeparator()
+        actions[menu.addAction("🔍 Open full size")] = 'view'
+        actions[menu.addAction("📄 Go to chapter")] = 'chapter'
+        menu.addSeparator()
+        actions[menu.addAction("🗑 Delete this image")] = 'delete'
+        return menu, actions
+
+    def _context_menu(self, pos):
+        image = self._image_for(self.list.itemAt(pos))
+        if image is None:
+            return
+        menu, actions = self.context_menu_for(image)
+        chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+        action = actions.get(chosen) if chosen is not None else None
+        if action == 'fix':
+            self.fix_image(image)
+        elif action == 'view':
+            self.open_viewer(image)
+        elif action == 'chapter':
+            self.go_to_chapter(image)
+        elif action == 'delete':
+            self.delete_images([image])
+
+    def fix_image(self, image):
+        """Open the Fix this image window of ``image``."""
+        if image is None:
+            return None
+        return open_fix_dialog(self.owner, self.output_dir, image, self, client_factory=self.client_factory)
+
+    def _on_fix_finished(self, output_dir, result):
+        """A fix of this book ended: show the new picture (cards and open viewers) or why it did not change."""
+        if os.path.normcase(str(output_dir)) != os.path.normcase(str(self.output_dir)):
+            return
+        if isinstance(result, Exception):
+            self._show_note(f"The fix failed: {result}")
+        elif result.stopped:
+            self._show_note(f"The fix of {result.file} was stopped; the picture is unchanged.")
+        elif result.error:
+            self._show_note(f"{result.file} was not fixed: {result.error}")
+        else:
+            self._show_note('')
+            for viewer in list(self._viewers):
+                try:
+                    if viewer.image.file == result.file:
+                        viewer.reload_picture()
+                except RuntimeError:
+                    pass
+        self.reload()
+
+    def _on_run_state(self):
+        """While a fix of this book runs, the note says so (Stop Translation stops it)."""
+        try:
+            run = current_run(self.owner)
+        except RuntimeError:
+            return
+        if run and run.get('kind') == 'fix' and \
+                os.path.normcase(str(run['output_dir'])) == os.path.normcase(str(self.output_dir)):
+            self._show_note(f"🛠 Fixing {run.get('file')}… (Stop Translation stops it)")
+        elif self.note.text().startswith("🛠 Fixing"):
+            self._show_note('')
+
+    def _show_note(self, text):
+        self.note.setText(text)
+        self.note.setVisible(bool(text))
+
     def delete_images(self, images):
         """Delete ``images`` after a confirmation: the shared ``delete_gallery_images`` (text-checked)."""
         images = [image for image in images or () if image is not None]
@@ -2924,6 +3197,7 @@ class _RunBridge(QObject):
     progress = Signal(str, str, str)   # output_dir, key, status
     finished = Signal(str, object)     # output_dir, RunResult or exception
     references_finished = Signal(str, object, object)   # output_dir, ReferenceBuildResult or exception, steps
+    fix_finished = Signal(str, object)     # output_dir, FixResult or exception (Fix this image)
     state_changed = Signal()           # a job started / ended, or the main window's run buttons changed
 
 
@@ -3114,6 +3388,43 @@ def start_references(owner, output_dir, steps):
     _log(owner, f"👤 Interactive Images: generating the {what} of the characters…")
     thread = threading.Thread(target=work, name='interactive-images-references', daemon=True)
     run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'references'}
+    begin_job(owner)
+    owner._interactive_images_run = run
+    thread.start()
+    notify_run_state(owner)
+    return True
+
+
+def start_fix(owner, output_dir, image, prompt, *, client_factory=None):
+    """Fix one picture (Gallery > Fix this image): ``interactive_images_runner.fix_image`` on a worker thread, as an
+    Interactive Images job (kind ``'fix'``: Stop Translation shows, other jobs wait, Stop works). ``prompt`` is the
+    request text exactly as the user left it. Returns False when something else is running."""
+    refused = _refuse_start(owner)
+    if refused:
+        _log(owner, f"⚠️ {refused}")
+        return False
+    from interactive_images_runner import fix_image, owner_recompiler
+
+    bridge = run_bridge(owner)
+    stop = job_stop(owner)
+    config = dict(_config(owner))
+    recompile = owner_recompiler(owner)
+    name = getattr(image, 'file', image)
+
+    def work():
+        try:
+            result = fix_image(config, output_dir, name, prompt, stop_event=stop,
+                               log=lambda message: _log(owner, message), client_factory=client_factory,
+                               recompile=recompile)
+        except Exception as exc:
+            _log(owner, f"❌ Interactive Images fix failed: {exc}\n{traceback.format_exc()}")
+            result = exc
+        run['done'] = True   # before the signals: their slots see the job as ended
+        bridge.finished.emit(output_dir, result)
+        bridge.fix_finished.emit(output_dir, result)
+
+    thread = threading.Thread(target=work, name='interactive-images-fix', daemon=True)
+    run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'fix', 'file': name}
     begin_job(owner)
     owner._interactive_images_run = run
     thread.start()
@@ -3393,11 +3704,12 @@ class ImagesFilePanel(QWidget):
             return
         running_here = bool(run and _pm_key(run['output_dir']) == _pm_key(self.output_dir))
         references_here = running_here and run.get('kind') == 'references'
+        build_here = running_here and run.get('kind') not in ('references', 'fix')   # a fix stops from the main window
         stopping = bool(running_here and run.get('stopping'))
         idle = run is None and not references_busy(self.owner) and not other_process_running(self.owner)
-        self.build_stop.set_running(running_here and not references_here, stopping)
+        self.build_stop.set_running(build_here, stopping)
         self.references_split.set_running(references_here, stopping)
-        if not (running_here and not references_here):
+        if not build_here:
             self.build_btn.setEnabled(idle)
         if not references_here:
             self.references_split.setEnabled(idle)

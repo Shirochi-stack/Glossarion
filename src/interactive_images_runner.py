@@ -1306,6 +1306,178 @@ def _remove(path):
 
 
 # ---------------------------------------------------------------------------------------------
+# Fix one picture (Gallery: right-click > Fix this image; desktop now, mobile later)
+# ---------------------------------------------------------------------------------------------
+
+@dataclass
+class FixResult:
+    file: str = ''            # the picture's file name in Interactive_Images/
+    path: str = ''
+    chapter_key: str = ''     # the chapter whose record names the picture ('' = none found)
+    ratio: str = ''
+    model: str = ''
+    references: int = 0       # reference images sent with it ({reference_list})
+    stopped: bool = False
+    recompiled: bool = False
+    error: str = ''
+
+    @property
+    def ok(self):
+        return not self.error and not self.stopped
+
+
+def _image_record(output_dir, name):
+    """``(chapter key, image record)`` of the progress entry that names picture ``name`` (``('', {})``: none)."""
+    data = ipc.read_progress_file(core.progress_path(output_dir))
+    folded = name.casefold()
+    for key, entry in (data.get('chapters') or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        for record in entry.get('images') or ():
+            if isinstance(record, dict) and os.path.basename(str(record.get('file') or '')).casefold() == folded:
+                return key, record
+    return '', {}
+
+
+def _fix_references(output_dir, record, limit):
+    """``[(name or None, relative path)]``: the reference images the picture was drawn with (its record's
+    ``refs``) that still exist, named after the character whose images hold them (None = an art-style image)."""
+    refs = core.load_references(output_dir)
+    folder = core.interactive_dir(output_dir)
+    owners = {}
+    for name, paths in (refs.get('characters') or {}).items():
+        for rel in paths:
+            owners.setdefault(rel, name)
+    picked = []
+    for rel in record.get('refs') or ():
+        rel = str(rel)
+        if len(picked) >= limit:
+            break
+        if os.path.isfile(os.path.join(folder, rel)):
+            picked.append((owners.get(rel), rel))
+    return picked
+
+
+def _image_size(path):
+    from safe_image import open_image
+
+    with open_image(path) as image:
+        return image.size
+
+
+def _convert_image(data, ext):
+    """``data`` re-encoded as ``ext`` (png / jpg / webp): the fixed picture keeps the file name the chapter uses."""
+    from io import BytesIO
+
+    from safe_image import open_image
+
+    buffer = BytesIO()
+    with open_image(BytesIO(data)) as image:
+        picture = image
+        if ext == 'jpg' and picture.mode not in ('RGB', 'L'):
+            picture = picture.convert('RGB')
+        picture.save(buffer, format={'png': 'PNG', 'jpg': 'JPEG', 'webp': 'WEBP'}[ext])
+    return buffer.getvalue()
+
+
+def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, client_factory=None, recompile=None):
+    """Send one of the book's pictures back to the image model with ``prompt`` (an image-edit request) and replace
+    the file with the picture that comes back.
+
+    ``image``: the file name (or a path / a gallery image with ``.file``) in the book's Interactive_Images folder.
+    ``prompt`` is the whole request text, as the user left it: nothing is added. When it holds
+    ``{reference_list}``, the reference images the picture was drawn with go first (listed there with the reference
+    line text) and the picture last; otherwise only the picture goes with the text. The model is the one a run
+    uses (:func:`resolve_image_model`); the ratio asked for is the one closest to the picture's own size. The new
+    picture is written atomically under the same name (re-encoded when the model returns another format).
+    ``recompile(output_dir)`` runs after a fix when the book had a compiled EPUB/PDF and
+    ``interactive_images_recompile_after`` is on. Returns a :class:`FixResult`; never raises for a failed request."""
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    name = os.path.basename(str(getattr(image, 'file', image) or '').replace('\\', '/'))
+    folder = core.interactive_dir(output_dir)
+    path = os.path.join(folder, name)
+    result = FixResult(file=name, path=path)
+
+    def fail(message):
+        result.error = message
+        log(f"❌ Interactive Images fix of {name or 'the picture'}: {message}")
+        return result
+
+    if not name or not os.path.isfile(path):
+        return fail("the picture file is missing")
+    if not str(prompt or '').strip():
+        return fail("the fix text is empty")
+    settings = core.settings_from_config(config)
+    text_model = settings.text_model or str(config.get('model') or '')
+    choice = resolve_image_model(config, settings, text_model)
+    if not choice.model:
+        return fail("no image-capable model found: set an Interactive Images image model or an Image Gen / Edit "
+                    "pool model")
+    result.model = choice.model
+    try:
+        width, height = _image_size(path)
+    except Exception as exc:
+        return fail(f"the picture cannot be read ({exc})")
+    result.ratio = core.aspect_ratio_for_size(width, height)
+    result.chapter_key, record = _image_record(output_dir, name)
+
+    text = str(prompt)
+    picked = []
+    if '{reference_list}' in text:
+        picked = _fix_references(output_dir, record, core.effective_reference_count(choice.model,
+                                                                                    settings.max_references))
+        text = core.fill_placeholders(text, {'reference_list': core.reference_list_text(
+            picked, settings.reference_line, core.placeholder_text(settings, 'style_reference'))},
+            ('reference_list',))
+    result.references = len(picked)
+    try:
+        content = [{'type': 'text', 'text': text}]
+        for _who, rel in picked:
+            content.append({'type': 'image_url', 'image_url': {'url': _data_url(os.path.join(folder, rel))}})
+        content.append({'type': 'image_url', 'image_url': {'url': _data_url(path)}})
+    except Exception as exc:
+        return fail(f"a picture cannot be read ({exc})")
+
+    configure_image_key_pool(config, log)
+    log(f"🛠 Interactive Images: fixing {name} with {choice.model} ({choice.source}), ratio {result.ratio or 'any'}"
+        + (f", {len(picked)} reference image(s)" if picked else ''))
+    try:
+        _check_stop(stop_event)
+        client = client_factory('image', choice.model, config, output_dir)
+        _set_image_aspect(client, result.ratio)
+        reply = _send(client, _messages('', content), config, IMAGE_CONTEXT, stop_event=stop_event)
+        _check_stop(stop_event)
+        data, ext = _image_bytes_from_response(client, reply)
+        _check_stop(stop_event)
+        current = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
+        current = 'jpg' if current == 'jpeg' else current
+        if current in ('png', 'jpg', 'webp') and ext != current:
+            data = _convert_image(data, current)
+        tmp = path + '.tmp'
+        with open(tmp, 'wb') as handle:
+            handle.write(data)
+        os.replace(tmp, path)
+    except Exception as exc:
+        _remove(path + '.tmp')
+        if isinstance(exc, _Stop) or stop_event.is_set():
+            result.stopped = True
+            log(f"⏹ Interactive Images: the fix of {name} was stopped; the picture is unchanged")
+            return result
+        return fail(f"{exc}; the picture is unchanged")
+    log(f"✅ Interactive Images: {name} fixed")
+    if recompile is not None and settings.recompile_after and _book_compiled(output_dir):
+        try:
+            log("📦 Interactive Images: recompiling the book")
+            recompile(output_dir)
+            result.recompiled = True
+        except Exception as exc:
+            log(f"⚠️ Interactive Images: recompile failed: {exc}")
+    return result
+
+
+# ---------------------------------------------------------------------------------------------
 # After a translation run (translation_pipeline's post-run block; desktop and mobile)
 # ---------------------------------------------------------------------------------------------
 
@@ -1430,8 +1602,8 @@ def generate_stylesheet(config, user_request, *, client_factory=None, output_dir
     return presets.scope_css(presets.extract_css_block(reply))
 
 
-__all__ = ['BatchSettings', 'OwnerStop', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner',
-           'build_character_references', 'global_stop_requested',
+__all__ = ['BatchSettings', 'FixResult', 'OwnerStop', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner',
+           'build_character_references', 'fix_image', 'global_stop_requested',
            'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
            'image_pool_model', 'owner_recompiler', 'prepare_stylesheet', 'run_after_translation',
            'run_interactive_images']
