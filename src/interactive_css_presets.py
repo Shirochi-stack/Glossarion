@@ -1000,11 +1000,88 @@ def page_rule(css):
     return _format_rule(['html', 'body'], decls) if decls else ''
 
 
+#: the prefix of the dark-theme copies: one class and two element selectors more than the rule it copies
+DARK_READER_ROOT = 'html:root body'
+
+_BACKGROUND_LAYOUT_PROPS = ('background-size', 'background-position', 'background-repeat', 'background-attachment',
+                            'background-origin', 'background-clip')
+
+
+def dark_reader_rules(css):
+    """Copies of the stylesheet's colors that survive a reader's dark theme. Readers such as Lithium recolor a book in
+    dark mode with their own ``!important`` rules (light text everywhere, so text on a light box such as a dialogue
+    bubble vanishes). Each top-level ``.glx-`` rule that sets ``color`` / ``background-color`` / ``background-image``
+    is repeated under ``html:root body`` with those values ``!important``; a color also sets
+    ``-webkit-text-fill-color``, which those themes leave alone; a background color also becomes a one-color
+    ``background-image`` layer, unless the rule draws its own image. The page gets the same from the ``.glx-book``
+    colors. Every copy has the same prefix, so the copies keep the cascade of the rules they copy and the style looks
+    the same everywhere; nothing else (layout, motion) is copied. '' when no rule sets a color. ``css`` is a scoped
+    stylesheet (``scope_css``)."""
+    text = _COMMENT_RE.sub('', str(css or ''))
+    page_bg = page_fg = None
+    rules = []
+    for prelude, body in _parse_blocks(text):
+        if body is None or prelude.startswith('@'):
+            continue
+        selectors = [' '.join(part.split()) for part in _split_top(prelude, ',') if part.strip()]
+        if not selectors or not all(sel.startswith('.glx-') for sel in selectors):
+            continue
+        color = background = image = None
+        own_layout = False
+        for decl in _split_top(body, ';'):
+            prop, sep, value = decl.partition(':')
+            prop, value = prop.strip().lower(), value.replace('!important', '').strip()
+            if not sep or not value:
+                continue
+            if prop == 'color':
+                color = value
+            elif prop == 'background-color':
+                background = value
+            elif prop == 'background':
+                if _PAGE_COLOR_TOKEN_RE.match(value):
+                    background = value
+            elif prop == 'background-image':
+                image = value
+            elif prop in _BACKGROUND_LAYOUT_PROPS:
+                own_layout = True
+        if '.glx-book' in selectors:
+            page_bg = background or page_bg
+            page_fg = color or page_fg
+        decls = []
+        if color:
+            decls += [f"color: {color} !important", f"-webkit-text-fill-color: {color}"]
+        if background:
+            decls.append(f"background-color: {background} !important")
+        if image and image.lower() != 'none':
+            decls.append(f"background-image: {image} !important")
+        elif background and not own_layout:
+            decls.append(f"background-image: linear-gradient({background}, {background}) !important")
+        if decls:
+            rules.append(_format_rule([f"{DARK_READER_ROOT} {sel}" for sel in selectors], decls))
+    page = []
+    if page_bg:
+        page += [f"background-color: {page_bg} !important",
+                 f"background-image: linear-gradient({page_bg}, {page_bg}) !important"]
+    if page_fg:
+        page += [f"color: {page_fg} !important", f"-webkit-text-fill-color: {page_fg}"]
+    if not page and not rules:
+        return ''
+    # the fill color is inherited: links keep their own (link) color
+    links = _format_rule([f"{DARK_READER_ROOT} a"], ["-webkit-text-fill-color: currentColor"])
+    return (_format_rule([DARK_READER_ROOT], page) if page else '') + ''.join(rules) + links
+
+
+def reader_rules(css):
+    """Everything Glossarion adds after a scoped stylesheet: the ``page_rule`` and the ``dark_reader_rules``."""
+    return page_rule(css) + dark_reader_rules(css)
+
+
 def write_book_stylesheet(output_dir, css):
-    """Write the scoped ``css`` as the book's interactive stylesheet (atomic), followed by its ``page_rule`` (the one
-    rule outside ``.glx-``, made by Glossarion from the style's own colors). Returns ``(path, warnings)``."""
+    """Write the scoped ``css`` as the book's interactive stylesheet (atomic), followed by ``reader_rules`` (the page
+    rule and the dark-theme copies: the only rules outside ``.glx-``, made by Glossarion from the style's own colors).
+    Returns ``(path, warnings)``."""
     scoped, warnings = scope_css(css)
-    scoped += page_rule(scoped)
+    scoped += reader_rules(scoped)
     path = book_stylesheet_path(output_dir)
     folder = os.path.dirname(path)
     os.makedirs(folder, exist_ok=True)
@@ -1093,7 +1170,7 @@ SAMPLE_CHAPTER_HTML = f"""<body class="glx-book">
 def preview_document(css):
     """A complete HTML page of the sample chapter styled by ``css`` (no scripts)."""
     scoped, _warnings = scope_css(css)
-    scoped += page_rule(scoped)
+    scoped += reader_rules(scoped)
     body = SAMPLE_CHAPTER_HTML
     return (
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"/>"
