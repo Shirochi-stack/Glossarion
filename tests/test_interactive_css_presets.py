@@ -200,11 +200,16 @@ def test_boxes_stay_on_one_page_and_pictures_fit_a_page(name):
     assert 'max-height: 92vh' in illustration and 'width: auto' in illustration and 'max-width: 100%' in illustration
 
 
-def test_halgakos_rose_sound_effects_shake_subtly_instead_of_jumping():
+def test_halgakos_rose_sound_effects_tremble_endlessly_and_subtly():
     css = presets.BUILTIN_PRESETS['Halgakos Rose']
     frames = re.search(r'@keyframes glx-sfx-shake \{(.*?)\n\}', css, re.S).group(1)
     assert 'scale' not in frames                                        # the line keeps its size
-    moves = [abs(float(v)) for v in re.findall(r'(-?[\d.]+)px', re.sub(r'text-shadow:[^;]*;', '', frames))]
+    moves = [abs(float(v)) for v in re.findall(r'(-?[\d.]+)px', frames)]
     tilts = [abs(float(v)) for v in re.findall(r'rotate\((-?[\d.]+)deg\)', frames)]
-    assert moves and max(moves) <= 2 and tilts and max(tilts) <= 1
-    assert 'animation: glx-sfx-shake' in css and 'glx-sfx-pop' not in css
+    assert moves and max(moves) <= 1 and tilts and max(tilts) <= 0.5
+    # never a rest: every step between keyframes moves, and the steps are spread over the whole cycle
+    stops = [float(v) for v in re.findall(r'([\d.]+)%', frames)]
+    assert max(b - a for a, b in zip(stops, stops[1:])) <= 12.5
+    transforms = re.findall(r'transform: ([^;]+);', frames)
+    assert all(a != b for a, b in zip(transforms, transforms[1:]))
+    assert re.search(r'animation: glx-sfx-shake [\d.]+s linear infinite', css) and 'glx-sfx-pop' not in css
