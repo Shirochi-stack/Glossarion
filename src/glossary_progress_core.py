@@ -474,7 +474,10 @@ def _write_glossary_progress_atomic(path, data):
                 os.fsync(temp_f.fileno())
             except OSError:
                 pass
-        os.replace(temp_path, path)
+        # Windows refuses the replace while another handle reads the file (the GUI thread loading it as a worker
+        # saves, antivirus): retry for a moment instead of failing every save that follows
+        from gender_tracking import atomic_replace_file
+        atomic_replace_file(temp_path, path, max_retries=30, delay=0.1)
         temp_path = None
     finally:
         if temp_path and os.path.exists(temp_path):
