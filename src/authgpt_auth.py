@@ -1998,14 +1998,41 @@ def _stream_with_httpx(
             )
 
         # iter_lines() in httpx yields str lines as they arrive
-        for line in resp.iter_lines():
-            if is_cancelled():
-                resp.close()
-                raise RuntimeError("AuthGPT: stream cancelled by user")
-            if _process_sse_line(line, state, _log, log_stream, t_start):
-                break
+        watching = _close_on_cancel(resp)
+        try:
+            for line in resp.iter_lines():
+                if is_cancelled():
+                    resp.close()
+                    raise RuntimeError("AuthGPT: stream cancelled by user")
+                if _process_sse_line(line, state, _log, log_stream, t_start):
+                    break
+        except Exception:
+            if is_cancelled():   # the watcher closed the response under the read
+                raise RuntimeError("AuthGPT: stream cancelled by user") from None
+            raise
+        finally:
+            watching.set()
 
     return _finalize_stream(state, _log, log_stream, t_start)
+
+
+def _close_on_cancel(resp):
+    """Close ``resp`` as soon as Stop cancels. The read loops check ``is_cancelled()`` only when a line arrives, and a
+    stream can send nothing for many seconds (an image being drawn), so Stop waited for the next event. Closing the
+    response ends the blocked read at once. Returns the event that ends the watcher (set it when the stream ends)."""
+    done = threading.Event()
+
+    def watch():
+        while not done.wait(0.2):
+            if is_cancelled():
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                return
+
+    threading.Thread(target=watch, name="authgpt-cancel-watch", daemon=True).start()
+    return done
 
 
 # ---------------------------------------------------------------------------
@@ -2057,15 +2084,23 @@ def _stream_with_requests(
             f"AuthGPT: {resp.status_code} – {summary} [reason={reason}]", resp.status_code, error_body
         )
 
-    for raw_line in resp.iter_lines(chunk_size=1):
-        if is_cancelled():
-            resp.close()
-            raise RuntimeError("AuthGPT: stream cancelled by user")
-        if raw_line is None:
-            continue
-        line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
-        if _process_sse_line(line, state, _log, log_stream, t_start):
-            break
+    watching = _close_on_cancel(resp)
+    try:
+        for raw_line in resp.iter_lines(chunk_size=1):
+            if is_cancelled():
+                resp.close()
+                raise RuntimeError("AuthGPT: stream cancelled by user")
+            if raw_line is None:
+                continue
+            line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
+            if _process_sse_line(line, state, _log, log_stream, t_start):
+                break
+    except Exception:
+        if is_cancelled():   # the watcher closed the response under the read
+            raise RuntimeError("AuthGPT: stream cancelled by user") from None
+        raise
+    finally:
+        watching.set()
 
     return _finalize_stream(state, _log, log_stream, t_start)
 

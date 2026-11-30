@@ -1509,7 +1509,17 @@ def normalize_name_for_comparison(name):
     name = re.sub(r'[^\w\s\-]', ' ', name)
     name = ' '.join(name.split())
     return name.strip()
-        
+
+
+def _interactive_images_busy(owner):
+    """An Interactive Images job of the Progress Manager or the Characters page runs (its own worker thread; the
+    after-translation step runs inside the translation thread)."""
+    try:
+        module = sys.modules.get('interactive_images_gui')   # never loaded: no job can be running
+        return bool(module is not None and module.busy(owner))
+    except Exception:
+        return False
+
 # load_application_icon() removed — was a Tkinter remnant, unused in PySide6.
 
 # UIHelper class removed - not needed in PySide6
@@ -24023,14 +24033,17 @@ If you see multiple p-b cookies, use the one with the longest value."""
            (hasattr(self, 'pdf_thread') and self.pdf_thread and self.pdf_thread.is_alive()) or
            (hasattr(self, 'pdf_future') and self.pdf_future and not self.pdf_future.done())
        )
-       return translation_running or glossary_running or qa_running or epub_running or pdf_running
+       return (translation_running or glossary_running or qa_running or epub_running or pdf_running
+               or _interactive_images_busy(self))
 
     def update_run_button(self):
        """Switch Run↔Stop depending on whether a process is active."""
        translation_running = (
            (hasattr(self, 'translation_thread') and self.translation_thread and self.translation_thread.is_alive()) or
            (hasattr(self, 'translation_future') and self.translation_future and not self.translation_future.done()) or
-           instance_runs.run_active(self, 'translation')
+           instance_runs.run_active(self, 'translation') or
+           # Interactive Images (Build / Generate references / the Characters page): Run Translation is its Stop
+           _interactive_images_busy(self)
        )
        glossary_running = (
            instance_runs.run_active(self, 'glossary') or
@@ -24045,8 +24058,21 @@ If you see multiple p-b cookies, use the one with the longest value."""
            (hasattr(self, 'epub_thread') and self.epub_thread and self.epub_thread.is_alive()) or
            (hasattr(self, 'epub_future') and self.epub_future and not self.epub_future.done())
        )
-       
+
        any_process_running = self._is_any_process_running()
+
+       # the Interactive Images buttons (Progress Manager, Characters page) follow the same state; told only when
+       # it changed (their refresh reads the book's files)
+       _ix_state = (bool(translation_running), bool(any_process_running))
+       if _ix_state != getattr(self, '_interactive_images_run_state', None):
+           self._interactive_images_run_state = _ix_state
+           try:
+               import sys as _sys
+               _ix = _sys.modules.get('interactive_images_gui')
+               if _ix is not None:
+                   _ix.notify_run_state(self, from_window=True)
+           except Exception:
+               pass
        
        # Disable delete/restore buttons while any process is running
        if hasattr(self, 'delete_glossary_btn'):
@@ -24555,6 +24581,16 @@ If you see multiple p-b cookies, use the one with the longest value."""
             stop_flag_hook=_translation_stop_flag_hook,
             cleanup_thread_created=lambda thread: setattr(self, '_translation_stop_cleanup_thread', thread),
         )
+
+        # Interactive Images jobs on their own threads (Progress Manager Build / Generate references, the
+        # Characters page): the same Stop. An immediate stop's flags above also end their requests in flight.
+        try:
+            import sys as _sys
+            _ix = _sys.modules.get('interactive_images_gui')
+            if _ix is not None:
+                _ix.stop_jobs(self)
+        except Exception:
+            pass
 
         # Only poke the EPUB converter stop flag when the converter itself is
         # running. Translation/image stop should not wake or dirty converter
@@ -25286,8 +25322,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 and hasattr(translation_future, 'done')
                 and not translation_future.done()
             )
-            if translation_thread_running or translation_future_running:
-                # Keep the stop latched until the worker has actually returned.
+            if translation_thread_running or translation_future_running or _interactive_images_busy(self):
+                # Keep the stop latched until the worker (or an Interactive Images job) has actually returned.
                 QTimer.singleShot(500, self._reset_stop_flags_if_idle)
                 return
         except Exception:
