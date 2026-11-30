@@ -40,10 +40,11 @@ def _png(color=(200, 20, 20)):
 
 def test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths():
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 408
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 205
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 284   # + the simple-pose line (78)
     assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT.endswith('Appearance: {character_profile}\n{reference_list}')
     assert 'reference_list' in core.REFERENCE_PLACEHOLDERS
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT) == 119
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT) == 268      # + the simple-pose line (148)
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT) == 832    # + the simple-moments line (167)
     assert core.placeholder_default('gender_line') == 'Gender: {gender}' and len(core.placeholder_default('gender_line')) == 16
     assert core.placeholder_default('character_profile_line') == '{name}: {profile}'
     assert len(core.placeholder_default('character_profile_line')) == 17
@@ -242,18 +243,21 @@ def test_the_reference_request_is_the_filled_template_and_drops_the_lines_that_a
     settings = core.settings_from_config({})
     text = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall, silver hair.')
     assert text == ("Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: full "
-                    "body, front view, neutral pose, plain light background, no text.\nMira: a young mage\n"
+                    "body, front view, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nMira: a young mage\n"
                     "Appearance: Tall, silver hair.")
     assert core.reference_request_text(settings, 'Mira', '', '') == (
         "Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: full body, front "
-        "view, neutral pose, plain light background, no text.")
+        "view, neutral pose, plain light background, no text.\n"
+        "Arms relaxed at the sides, legs straight, simple hands with five fingers each.")
     cleared = core.settings_from_config({'interactive_images_art_style': ''})
     assert core.reference_request_text(cleared, 'Mira', '', 'Tall.').startswith('Character reference sheet of Mira')
 
 
 def test_the_previous_reference_prompt_becomes_the_new_one_but_an_edited_one_stays():
     new = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT
-    previous = new.replace('\n{reference_list}', '')
+    # the draft before {reference_list} (and before the simple-pose line)
+    previous = new.replace('\n{reference_list}', '').replace(
+        'Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n', '')
     assert len(previous) == 188
     assert core.settings_from_config({'interactive_images_reference_prompt': previous}).reference_prompt == new
     edited = previous + '\nNo text.'
@@ -268,7 +272,7 @@ def test_the_reference_list_expands_like_a_chapter_request_and_is_removed_when_e
     picked = [(None, 'references/style_1.png'), ('Hana', 'references/hana_1.png')]
     text = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.', picked)
     assert text == ("Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: full "
-                    "body, front view, neutral pose, plain light background, no text.\nMira: a young mage\n"
+                    "body, front view, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nMira: a young mage\n"
                     "Appearance: Tall.\nImage 1: art style\nImage 2: Hana")
     assert core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.') == core.reference_request_text(
         settings, 'Mira', 'Mira: a young mage', 'Tall.', []) and not text.endswith('\n')
@@ -322,10 +326,13 @@ def test_the_profile_lines_of_the_image_prompt_come_from_the_editable_line_text(
     # the default image prompt removes the lines whose placeholder is empty
     values = {'scene_prompt': 'A gate', 'characters': 'Mira', 'art_style': 'Ink', 'glossary_entries': '',
               'character_profiles': '', 'reference_list': ''}
-    assert core.fill_placeholders(settings.image_prompt, values, core.LINE_DROP_PLACEHOLDERS) == 'Art style: Ink\nA gate\nCharacters: Mira\n'
+    pose = ('Simple, natural poses: standing or sitting, legs straight, hands relaxed with five fingers each and little '
+            'detail, or out of frame. No hand-holding.\n')
+    assert core.fill_placeholders(settings.image_prompt, values, core.LINE_DROP_PLACEHOLDERS) == (
+        'Art style: Ink\nA gate\n' + pose + 'Characters: Mira\n')
     values.update(glossary_entries='Mira: a young mage', character_profiles='Mira: Tall.', reference_list='Image 1: Mira')
     assert core.fill_placeholders(settings.image_prompt, values, core.LINE_DROP_PLACEHOLDERS) == (
-        'Art style: Ink\nA gate\nCharacters: Mira\nMira: a young mage\nMira: Tall.\nImage 1: Mira')
+        'Art style: Ink\nA gate\n' + pose + 'Characters: Mira\nMira: a young mage\nMira: Tall.\nImage 1: Mira')
 
 
 # ---------------------------------------------------------------------------------------------
@@ -444,7 +451,7 @@ def test_profiles_are_written_from_the_chapters_then_the_pictures_are_drawn_from
         assert (book / core.INTERACTIVE_FOLDER / rel).is_file()
     art = {name: fleet.text(r) for name, r in zip(('Mira', 'Tomas', 'Hana'), fleet.of('image'))}
     assert art['Mira'] == ("Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: "
-                           "full body, front view, neutral pose, plain light background, no text.\nMira: a young mage\n"
+                           "full body, front view, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nMira: a young mage\n"
                            "Appearance: " + PROFILE_REPLY)
     assert all(r['ratio'] == runner.REFERENCE_ASPECT == '3:4' for r in fleet.of('image'))
     assert all(r['context'] == runner.IMAGE_CONTEXT for r in fleet.of('image'))
@@ -664,7 +671,7 @@ def test_a_run_makes_the_missing_characters_first_and_its_pictures_use_the_refer
     assert contexts[-1] == runner.IMAGE_CONTEXT and len(fleet.of('image')) == 3
     chapter_request = fleet.of('image')[-1]
     text = fleet.text(chapter_request)
-    assert text == ("Art style: Anime illustration, clean line art, cel shading\nA lantern gate at dusk\n"
+    assert text == ("Art style: Anime illustration, clean line art, cel shading\nA lantern gate at dusk\nSimple, natural poses: standing or sitting, legs straight, hands relaxed with five fingers each and little detail, or out of frame. No hand-holding.\n"
                     "Characters: Mira (female), Tomas\nMira: a young mage\nTomas\n"
                     f"Mira: {PROFILE_REPLY}\nTomas: {PROFILE_REPLY}\nImage 1: Mira\nImage 2: Tomas")
     parts = chapter_request['messages'][-1]['content']

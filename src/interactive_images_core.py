@@ -1388,8 +1388,13 @@ def upgrade_old_reference_prompt(text):
     import prompt_defaults as pd
 
     current = pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT
-    legacy = current.replace('\n{reference_list}', '', 1)
-    return current if str(text) == legacy else text
+    return current if str(text) == PRIOR_DEFAULT_REFERENCE_PROMPT else text
+
+
+#: the reference-art default before the ``{reference_list}`` line
+PRIOR_DEFAULT_REFERENCE_PROMPT = (
+    "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, plain "
+    "light background, no text.\n{glossary_entry}\nAppearance: {character_profile}")
 
 
 def settings_from_config(config):

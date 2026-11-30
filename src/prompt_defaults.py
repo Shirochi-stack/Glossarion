@@ -82,6 +82,7 @@ Recent translations to summarize:
 DEFAULT_INTERACTIVE_IMAGES_PLANNER_PROMPT = """You choose where illustrations go in a translated novel chapter.
 The chapter is below as numbered paragraphs, one per line: [n] text.
 Pick up to {images_per_chapter} moments worth illustrating.
+Pick moments that are simple to draw: one or two characters, standing or sitting, hands at rest or out of view; no hand-holding, touching, kneeling or bent-knee poses.
 {image_subjects}
 Characters in this book:
 {character_names}
@@ -98,6 +99,7 @@ DEFAULT_INTERACTIVE_IMAGES_IMAGE_SYSTEM_PROMPT = ""
 
 DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT = """Art style: {art_style}
 {scene_prompt}
+Simple, natural poses: standing or sitting, legs straight, hands relaxed with five fingers each and little detail, or out of frame. No hand-holding.
 Characters: {characters}
 {glossary_entries}
 {character_profiles}
@@ -114,6 +116,7 @@ Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes 
 
 DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT = """Art style: {art_style}
 Character reference sheet of {character_name}: full body, front view, neutral pose, plain light background, no text.
+Arms relaxed at the sides, legs straight, simple hands with five fingers each.
 {glossary_entry}
 Appearance: {character_profile}
 {reference_list}"""
