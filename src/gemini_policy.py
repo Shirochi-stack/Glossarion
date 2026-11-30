@@ -64,35 +64,131 @@ def describe_gemini_safety(pairs):
 def _gemini_version(model):
     """``(major, minor)`` of a numbered Gemini model (``gemini-3-flash`` -> (3, 0)), else None."""
     import re
-    match = re.search(r"(?:^|/)gemini-(\d+)(?:\.(\d+))?(?=[.-]|$)", str(model or "").lower())
+    match = re.search(r"(?:^|/)gemini-(\d+)(?:\.(\d+))?(?=[-.:@]|$)", str(model or "").lower())
     return (int(match.group(1)), int(match.group(2) or 0)) if match else None
 
 
+def _gemini_model_id(model) -> str:
+    """The bare model id: no provider prefix (``…/``), version tag (``@…``) or ``:suffix``."""
+    text = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    for sep in ("@", ":"):
+        text = text.split(sep, 1)[0]
+    return text.strip()
+
+
 def uses_gemini_thinking_level(model) -> bool:
-    """Gemini 3 and all later numbered generations use levels, not budgets."""
+    """Gemini 3 and all later numbered generations, and the gemini-robotics-er models, use levels, not budgets."""
     version = _gemini_version(model)
-    return bool(version and version[0] >= 3)
+    return bool(version and version[0] >= 3) or _gemini_model_id(model).startswith("gemini-robotics-er-")
 
 
 GEMINI_THINKING_LEVELS = ('minimal', 'low', 'medium', 'high', 'xhigh')
 
+#: The thinking levels each model accepts ("Controlling thinking" table of Google's thinking docs,
+#: https://aistudio.google.com/docs/thinking, checked 2026-12-01). A model not listed here falls back to the family
+#: rules in :func:`gemini_supported_thinking_levels`.
+GEMINI_THINKING_LEVEL_SUPPORT = {
+    "gemini-4-carbon": ("low", "medium", "high"),
+    "gemini-4-argon": ("low", "medium", "high"),
+    "gemini-4-neon": ("low", "medium", "high", "xhigh"),
+    "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
+    "gemini-3.8-flash": ("low", "medium", "high"),
+    "gemini-3.6-flash": ("minimal", "low", "medium", "high"),
+    "gemini-3.5-flash-lite": ("minimal", "low", "medium", "high"),
+    "gemini-3.1-pro-preview": ("low", "medium", "high"),
+    "gemini-3.1-flash-lite": ("minimal", "low", "medium", "high"),
+    "gemini-3.1-flash-lite-image": ("minimal", "high"),
+    "gemini-3-flash-preview": ("minimal", "low", "medium", "high"),
+    "gemini-3-pro-preview": ("low", "high"),
+    "gemini-robotics-er-2-preview": ("minimal", "low", "medium", "high"),
+}
+
+
+def gemini_supported_thinking_levels(model) -> tuple:
+    """The thinking levels *model* accepts: the documented table (exact id, then without ``-latest`` / with
+    ``-preview``, then the longest listed id it extends, e.g. ``gemini-3-pro-preview-11-2025``), else family rules.
+    ``()`` for models that do not use levels."""
+    name = _gemini_model_id(model)
+    if not uses_gemini_thinking_level(name):
+        return ()
+    table = GEMINI_THINKING_LEVEL_SUPPORT
+    stripped = name[:-len("-latest")] if name.endswith("-latest") else name
+    for key in (name, stripped, stripped + "-preview"):
+        if key in table:
+            return table[key]
+    prefixes = [key for key in table if stripped.startswith(key + "-")
+                or (key.endswith("-preview") and stripped.startswith(key[:-len("-preview")] + "-"))]
+    if prefixes:
+        return table[max(prefixes, key=len)]
+    # not in the table: the family rules the table follows
+    if name.startswith("gemini-robotics-er-"):
+        return ("minimal", "low", "medium", "high")
+    version = _gemini_version(name)
+    if version[0] >= 4:
+        return ("low", "medium", "high", "xhigh") if ("neon" in name or "hydrogen" in name) else ("low", "medium", "high")
+    if "image" in name and "flash-lite" in name:
+        return ("minimal", "high")
+    if "pro" in name and "flash" not in name:
+        return ("low", "high") if version == (3, 0) else ("low", "medium", "high")
+    if version >= (3, 8):
+        return ("low", "medium", "high")
+    return ("minimal", "low", "medium", "high")
+
 
 def gemini_thinking_level(model, level) -> str:
-    """The level to send for *model*: unknown values become ``high``; ``xhigh`` exists only on
-    Gemini 4 Neon/Hydrogen (``high`` elsewhere); ``minimal`` is rejected by Gemini 3 Pro,
-    Gemini 4 and gemini-3.8-flash (``low`` there)."""
+    """The level to send for *model*: unknown values become ``high``; a level the model does not accept
+    (:func:`gemini_supported_thinking_levels`) becomes the nearest one it does: ``xhigh`` and ``medium`` go up to
+    ``high``, ``minimal`` to ``low`` and ``low`` to ``minimal`` where those exist, else the closest end. Models that
+    do not use levels get the value unchanged."""
     level = str(level or '').strip().lower()
     if level not in GEMINI_THINKING_LEVELS:
         level = 'high'
-    name = str(model or '').lower()
-    version = _gemini_version(name)
-    if level == 'xhigh' and not ('gemini-4-neon' in name or 'gemini-4-hydrogen' in name):
-        level = 'high'
-    if level == 'minimal' and version and (
-            version[0] >= 4 or version == (3, 8)
-            or (version[0] == 3 and 'pro' in name and 'flash' not in name)):
-        level = 'low'
-    return level
+    supported = gemini_supported_thinking_levels(model)
+    if not supported or level in supported:
+        return level
+    if level in ('xhigh', 'medium'):
+        return 'high' if 'high' in supported else supported[-1]
+    if level == 'minimal':
+        return 'low' if 'low' in supported else supported[0]
+    if level == 'low':
+        return 'minimal' if 'minimal' in supported else supported[0]
+    return supported[-1]
+
+
+def supports_native_system_instruction(model, *, image_output=False) -> bool:
+    """True when a request to *model* can carry the system prompt as a native ``system_instruction``. Gemma before 4
+    rejects it, and so do image-generation models and image-output requests (developer instructions are not enabled
+    there); those keep the system prompt as text in the first user turn, as before."""
+    import re
+    name = _gemini_model_id(model)
+    if image_output or "image" in name:
+        return False
+    gemma = re.match(r"gemma-(\d+)", name)
+    return not (gemma and int(gemma.group(1)) < 4)
+
+
+def _message_text(content) -> str:
+    if isinstance(content, list):
+        return "\n".join(str(part.get("text") or "") if isinstance(part, dict) else str(part)
+                         for part in content if (part.get("text") if isinstance(part, dict) else part))
+    return "" if content is None else str(content)
+
+
+def split_system_messages(messages):
+    """``(system_text, other_messages)``: the text of every ``system`` / ``developer`` message, joined by a blank
+    line, and the messages without them. ``('', messages)`` when there is no system text or nothing else would be
+    left to send."""
+    system_texts, rest = [], []
+    for msg in messages or []:
+        if msg.get('role') in ('system', 'developer'):
+            text = _message_text(msg.get('content'))
+            if text.strip():
+                system_texts.append(text)
+        else:
+            rest.append(msg)
+    if not system_texts or not rest:
+        return '', list(messages or [])
+    return "\n\n".join(system_texts), rest
 
 
 def gemini_ignores_sampling(model) -> bool:
