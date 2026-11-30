@@ -189,11 +189,13 @@ def test_the_generate_buttons_write_the_profile_then_draw_the_picture_and_never_
     editor.client_factory = fleet.factory
     mira = editor._cards['Mira']
     mira.profile_btn.click()
-    assert editor._running is not None and not mira.profile_btn.isEnabled() and editor.stop_btn.isEnabled()
+    assert editor._running is not None and not mira.profile_btn.isEnabled()
+    assert editor.generate_all_btn.text() == '⏹ Stop generating' and editor.generate_all_btn.isEnabled()
     _wait(editor)
     mira = editor._cards['Mira']                                       # the list is rebuilt when a run ends
     assert mira.profile.toPlainText() == PROFILE_REPLY and mira.profile_btn.text() == 'Regenerate profile'
-    assert [r['kind'] for r in fleet.sent] == ['text'] and mira.profile_btn.isEnabled() and not editor.stop_btn.isEnabled()
+    assert [r['kind'] for r in fleet.sent] == ['text'] and mira.profile_btn.isEnabled()
+    assert editor.generate_all_btn.text() == '✨ Generate all missing' and not editor.generate_split.arrow.isHidden()
     editor._cards['Mira'].art_btn.click()
     _wait(editor)
     card = editor._cards['Mira']
@@ -250,13 +252,16 @@ def test_generate_all_missing_can_be_stopped(book):
     editor.client_factory = factory
     editor.generate_all_btn.click()
     assert started.wait(10) and editor._running is not None
-    assert not editor.generate_all_btn.isEnabled() and editor.stop_btn.isEnabled()
-    editor.stop_btn.click()
-    assert 'Stopping' in editor.status.text()
+    # the label is the Stop while it runs (the ▾ hides)
+    assert editor.generate_all_btn.text() == '⏹ Stop generating' and editor.generate_all_btn.isEnabled()
+    assert editor.generate_split.arrow.isHidden()
+    editor.generate_all_btn.click()
+    assert 'Stopping' in editor.status.text() and editor._running['stop'].is_set()
+    assert editor.generate_all_btn.text() == 'Stopping…'
     gate.set()
     _wait(editor)
     assert 'stopped' in editor.status.text() and sent == ['text']          # no second request after Stop
-    assert editor.generate_all_btn.isEnabled() and not editor.stop_btn.isEnabled()
+    assert editor.generate_all_btn.isEnabled() and editor.generate_all_btn.text() == '✨ Generate all missing'
 
 
 def test_add_own_image_and_remove(book, monkeypatch):
@@ -406,8 +411,12 @@ def _wait_run(owner, seconds=10):
     import interactive_images_gui as ixg
     from PySide6.QtTest import QTest
 
+    def alive():   # the worker ends right after its finished signal: wait for it, then deliver the signal
+        run = getattr(owner, '_interactive_images_run', None)
+        return bool(run and run['thread'].is_alive())
+
     waited = 0
-    while ixg.current_run(owner) is not None and waited < seconds * 1000:
+    while (ixg.current_run(owner) is not None or alive()) and waited < seconds * 1000:
         QTest.qWait(20)
         waited += 20
     QTest.qWait(60)
@@ -505,15 +514,18 @@ def test_generate_references_stops_with_stop_and_is_refused_during_a_run(book, m
     panel.references_split.main.click()
     run = ixg.current_run(owner)
     assert run is not None and run['kind'] == 'references'
-    assert not panel.build_btn.isEnabled() and not panel.references_split.isEnabled() and panel.stop_btn.isEnabled()
+    # Generate references is the Stop while it runs; Build pending waits
+    assert not panel.build_btn.isEnabled() and panel.references_split.main.text() == '⏹ Stop generating'
+    assert panel.references_split.isEnabled() and panel.references_split.main.isEnabled()
     assert ixg.start_references(owner, str(book), ('art',)) is False         # one at a time
     assert ixg.start_run(owner, str(book)) is False
-    panel.stop_btn.click()
-    assert run['stop'].is_set()
+    panel.references_split.main.click()
+    assert run['stop'].is_set() and panel.references_split.main.text() == 'Stopping…'
     gate.set()
     _wait_run(owner)
     panel._update_buttons()
     assert panel.build_btn.isEnabled() and panel.references_split.isEnabled() and len(calls) == 1
+    assert panel.references_split.main.text() == '👤 Generate references' and not panel.references_split.arrow.isHidden()
     # an Interactive Images run in progress blocks it too
     hold = threading.Event()
     owner._interactive_images_run = {'thread': threading.Thread(target=hold.wait, args=(5,)), 'stop': threading.Event(),

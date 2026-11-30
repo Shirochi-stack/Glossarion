@@ -16,6 +16,7 @@ imports ``epub_library`` (Lite builds exclude it and Qt WebEngine).
 """
 
 import os
+import sys
 import threading
 import time
 import traceback
@@ -113,7 +114,7 @@ def _line(text='', placeholder=''):
     return edit
 
 
-def _button(text, kind='default', tooltip=''):
+def _button_style(kind='default'):
     colors = {
         'primary': ('#2f5f8f', '#4a78a8', '#3f78ad'),
         'success': ('#2d6a4f', '#40916c', '#40916c'),
@@ -123,16 +124,54 @@ def _button(text, kind='default', tooltip=''):
         'default': ('#3d3d3d', '#4a5568', '#4d4d4d'),
     }
     background, border, hover = colors.get(kind, colors['default'])
+    return (f"QPushButton {{ background-color: {background}; color: white; border: 1px solid {border}; "
+            f"border-radius: 4px; padding: 4px 10px; font-weight: bold; }} "
+            f"QPushButton:hover {{ background-color: {hover}; }} QPushButton:disabled {{ color: #888888; }}")
+
+
+def _button(text, kind='default', tooltip=''):
     button = QPushButton(text)
     button.setAutoDefault(False)
     button.setCursor(Qt.PointingHandCursor)
-    button.setStyleSheet(
-        f"QPushButton {{ background-color: {background}; color: white; border: 1px solid {border}; "
-        f"border-radius: 4px; padding: 4px 10px; font-weight: bold; }} "
-        f"QPushButton:hover {{ background-color: {hover}; }} QPushButton:disabled {{ color: #888888; }}")
+    button.setStyleSheet(_button_style(kind))
     if tooltip:
         button.setToolTip(tooltip)
     return button
+
+
+STOP_TOOLTIP = ("Stop, the same as Stop Translation: with graceful stop on, the requests in flight finish first "
+                "(click twice quickly to stop at once)")
+
+
+class RunStopButton:
+    """A run button that turns into its Stop while its job runs (as Run Translation becomes Stop Translation):
+    ``set_running(True)`` shows ``stop_text`` in red and a click stops; ``stopping`` greys it out until the job
+    ends. ``button`` is a QPushButton made with ``_button``; ``extra_style`` is appended to both styles."""
+
+    def __init__(self, button, kind, stop_text, extra_style=''):
+        self.button = button
+        self.kind = kind
+        self.text = button.text()
+        self.tooltip = button.toolTip()
+        self.stop_text = stop_text
+        self.extra_style = extra_style
+        self.running = False
+
+    def set_running(self, running, stopping=False):
+        button = self.button
+        if running:
+            if not self.running:   # keep the run label and tooltip as they are now (set_default changes them)
+                self.text, self.tooltip = button.text(), button.toolTip()
+            button.setText("Stopping…" if stopping else self.stop_text)
+            button.setStyleSheet(_button_style('default' if stopping else 'danger') + self.extra_style)
+            # stays clickable while stopping: a second click is the force stop, as on Stop Translation
+            button.setToolTip(STOP_TOOLTIP)
+            button.setEnabled(True)
+        elif self.running:
+            button.setText(self.text)
+            button.setStyleSheet(_button_style(self.kind) + self.extra_style)
+            button.setToolTip(self.tooltip)
+        self.running = bool(running)
 
 
 def _create_styled_checkbox(owner, text):
@@ -816,6 +855,9 @@ class ReferenceSplitButton(QWidget):
     A click on the label runs the default choice; ``triggered`` carries the choice. The ▾ toggles the menu."""
 
     triggered = Signal(str)
+    stop_clicked = Signal()   # a click on the label while it is the Stop (set_running)
+
+    _MAIN_EXTRA = " QPushButton { border-top-right-radius: 0; border-bottom-right-radius: 0; }"
 
     def __init__(self, text, kind, tooltip='', default='both', parent=None, up=False):
         super().__init__(parent)
@@ -826,8 +868,7 @@ class ReferenceSplitButton(QWidget):
         layout.setSpacing(0)
         self.main = _button(text, kind, tooltip)
         self.arrow = _button("▾", kind, "Choose what to generate: profiles only, art from profiles, or both")
-        self.main.setStyleSheet(self.main.styleSheet() +
-                                " QPushButton { border-top-right-radius: 0; border-bottom-right-radius: 0; }")
+        self.main.setStyleSheet(self.main.styleSheet() + self._MAIN_EXTRA)
         self.arrow.setStyleSheet(self.arrow.styleSheet() +
                                  " QPushButton { border-top-left-radius: 0; border-bottom-left-radius: 0; "
                                  "border-left: 1px solid #1e1e1e; padding: 4px 7px; }")
@@ -835,8 +876,26 @@ class ReferenceSplitButton(QWidget):
         layout.addWidget(self.arrow)
         self.popup = ReferenceChoicePopup(self)
         self.popup.chosen.connect(self.triggered)
-        self.main.clicked.connect(lambda _c=False: self.triggered.emit(self.default_choice))
+        self.run_stop = RunStopButton(self.main, kind, "⏹ Stop generating")
+        self.main.clicked.connect(self._main_clicked)
         self.arrow.clicked.connect(lambda _c=False: self.open_menu())
+
+    def _main_clicked(self, _checked=False):
+        if self.run_stop.running:
+            self.stop_clicked.emit()
+        else:
+            self.triggered.emit(self.default_choice)
+
+    def set_running(self, running, stopping=False):
+        """The label becomes ⏹ Stop generating (a click emits ``stop_clicked``) and the ▾ hides while the
+        references are generated; the whole button is enabled then."""
+        if running:
+            self.popup.hide()
+            self.setEnabled(True)
+        self.run_stop.set_running(running, stopping)
+        self.arrow.setVisible(not running)
+        extra = '' if running else self._MAIN_EXTRA   # alone, the label gets its round right corners back
+        self.main.setStyleSheet(self.main.styleSheet().replace(self._MAIN_EXTRA, '') + extra)
 
     def setFixedHeight(self, height):
         super().setFixedHeight(height)
@@ -1542,6 +1601,8 @@ class ReferencesEditor(QWidget):
         self._bridge.progress.connect(self._on_progress)
         self._bridge.finished.connect(self._on_finished)
         self._running = None
+        # a translation / glossary / QA job or a Progress Manager run starting or ending: the Generate buttons
+        run_bridge(owner).state_changed.connect(self._sync_idle)
         config = _config(owner)
         # the entry-types row and the minimum-length slider are the Emergency Glossary Compliance widgets, with
         # this feature's own keys; the row keeps its state in these two variables
@@ -1645,15 +1706,13 @@ class ReferencesEditor(QWidget):
             "step a run starts with). The ▾ offers profiles only, to review them before any picture is drawn.",
             default='both')
         self.generate_all_btn = self.generate_split.main
-        self.stop_btn = _button("⏹ Stop", 'danger', "Stop after the current request")
         self.redraw_btn = _button("🎨 Redraw the others to match my art", 'accent', REDRAW_TOOLTIP_IDLE)
-        self.stop_btn.setEnabled(False)
         self.generate_split.triggered.connect(self.generate_missing)
+        # while any generation of this page runs, its label is ⏹ Stop generating
+        self.generate_split.stop_clicked.connect(self.request_stop)
         self.redraw_btn.clicked.connect(self.redraw_others)
-        self.stop_btn.clicked.connect(self.stop)
         actions.addWidget(self.generate_split)
         actions.addWidget(self.redraw_btn)
-        actions.addWidget(self.stop_btn)
         self.status = QLabel("")
         self.status.setStyleSheet("color: #5a9fd4; font-size: 9pt;")
         actions.addWidget(self.status, 1)
@@ -1831,7 +1890,8 @@ class ReferencesEditor(QWidget):
                 "No characters to show: pick a book and, with a glossary in use, widen the entry types or lower the "
                 "minimum letters." if enabled else "Pick a book (its output folder) to see its characters.")
             self.empty_label.show()
-        self.generate_split.setEnabled(enabled and not self._running and bool(names))
+        # while this page generates, the label is its Stop and stays clickable
+        self.generate_split.setEnabled(bool(self._running) or (enabled and bool(names) and not self._others_running()))
         self.add_char_btn.setEnabled(enabled and not self._running)
         selected = core.selected_reference_characters(self._entries, settings, self.refs)
         self.generate_split.set_note(core.own_art_note(self.refs, selected))
@@ -1997,6 +2057,10 @@ class ReferencesEditor(QWidget):
         if current_run(self.owner):   # a run (or the Progress Manager's references) works on this book's pictures
             self.status.setText("Interactive Images is running; wait for it or stop it first.")
             return False
+        if other_process_running(self.owner):
+            self.status.setText("Another job is running (translation, glossary, QA scan or EPUB); wait for it or "
+                                "stop it first.")
+            return False
         from interactive_images_runner import batch_settings_from_owner, build_character_references
 
         self.save()
@@ -2006,7 +2070,7 @@ class ReferencesEditor(QWidget):
         glossary_path = core.find_book_glossary(output_dir, self.owner) or ''   # read on this thread
         batch = batch_settings_from_owner(self.owner)
         skip_rules = ipc.glossary_skip_rules(config, self.owner)
-        stop = threading.Event()
+        stop = job_stop(self.owner)
         bridge = self._bridge
         owner = self.owner
         factory = self.client_factory
@@ -2027,17 +2091,30 @@ class ReferencesEditor(QWidget):
                 pass
 
         thread = threading.Thread(target=work, name='interactive-images-characters', daemon=True)
+        begin_job(owner)
         self._running = {'thread': thread, 'stop': stop}
         self.destroyed.connect(lambda *_a: stop.set())
         self.status.setText("Working…")
         self._set_busy(True)
         thread.start()
+        notify_run_state(owner)
         return True
 
-    def stop(self):
+    def request_stop(self):
+        """The ⏹ Stop generating click: the window's Stop (``request_stop``), which stops this page's job."""
         if self._running:
-            self._running['stop'].set()
-            self.status.setText("Stopping after the current request…")
+            request_stop(self.owner)
+            self.stop()
+
+    def stop(self, log_it=True):
+        if self._running:
+            if not self._running.get('stopping'):
+                self._running['stopping'] = True
+                self._running['stop'].set()
+                if log_it:
+                    _log(self.owner, "⏹ Interactive Images: stopping…")
+            self.status.setText("Stopping…")
+            self.generate_split.set_running(True, stopping=True)
 
     def _redraw_targets(self):
         """The selected characters (the filter's) that have no image of your own: their art is redrawn."""
@@ -2068,15 +2145,30 @@ class ReferencesEditor(QWidget):
         return self._start(targets, True, ('art',))
 
     def _set_busy(self, busy):
+        """``busy``: this page's job runs (the Generate label is its Stop). Idle, the buttons also wait for any other
+        job of the window (``_sync_idle``)."""
+        blocked = busy or self._others_running()
         for card in self._cards.values():
-            card.set_busy(busy)
-        if busy:
+            card.set_busy(blocked)
+        if blocked:
             self.redraw_btn.setEnabled(False)
         else:
             self._update_redraw()
-        self.generate_split.setEnabled(not busy and bool(self._cards))
+        self.generate_split.set_running(busy, stopping=bool(busy and self._running and self._running.get('stopping')))
+        if not busy:
+            self.generate_split.setEnabled(not blocked and bool(self._cards))
         self.add_char_btn.setEnabled(not busy and bool(self.output_dir))
-        self.stop_btn.setEnabled(busy)
+
+    def _others_running(self):
+        return bool(current_run(self.owner) or other_process_running(self.owner))
+
+    def _sync_idle(self):
+        """Another job started or ended: refresh the buttons while this page is not generating."""
+        try:
+            if not self._running:
+                self._set_busy(False)
+        except RuntimeError:   # the page is gone
+            pass
 
     def _on_progress(self, name, status):
         card = self._cards.get(name)
@@ -2097,6 +2189,7 @@ class ReferencesEditor(QWidget):
         self._card_names = None
         self._render()
         self._set_busy(False)
+        job_finished(self.owner)
         if isinstance(result, Exception):
             self.status.setText(f"Failed: {result}")
         else:
@@ -2831,6 +2924,7 @@ class _RunBridge(QObject):
     progress = Signal(str, str, str)   # output_dir, key, status
     finished = Signal(str, object)     # output_dir, RunResult or exception
     references_finished = Signal(str, object, object)   # output_dir, ReferenceBuildResult or exception, steps
+    state_changed = Signal()           # a job started / ended, or the main window's run buttons changed
 
 
 def run_bridge(owner):
@@ -2838,12 +2932,14 @@ def run_bridge(owner):
     if bridge is None:
         bridge = _RunBridge()
         owner._interactive_images_bridge = bridge
+        # a run of the Progress Manager ended (queued to the GUI thread): the window's buttons and stop state
+        bridge.finished.connect(lambda *_a: job_finished(owner))
     return bridge
 
 
 def current_run(owner):
     run = getattr(owner, '_interactive_images_run', None)
-    if run and run['thread'].is_alive():
+    if run and not run.get('done') and run['thread'].is_alive():
         return run
     return None
 
@@ -2857,19 +2953,144 @@ def references_busy(owner):
         return False
 
 
+def busy(owner):
+    """True while an Interactive Images job of this window runs: a Progress Manager run (Build or Generate
+    references) or the Characters page. The main window counts it as a running process (``update_run_button``)."""
+    return bool(current_run(owner) or references_busy(owner))
+
+
+def other_process_running(owner):
+    """True while the window runs something else (translation, glossary extraction, QA scan, EPUB / PDF): an
+    Interactive Images job does not start then. The after-translation step runs inside the translation."""
+    check = getattr(owner, '_is_any_process_running', None)
+    if not callable(check):
+        return False
+    try:
+        return bool(check())
+    except Exception:
+        return False
+
+
+def _refuse_start(owner):
+    """The reason a job cannot start now ('' = it can)."""
+    if busy(owner):
+        return "Interactive Images is already running"
+    if other_process_running(owner):
+        return "Another job is running (translation, glossary, QA scan or EPUB); wait for it or stop it first"
+    return ''
+
+
+def job_stop(owner):
+    """The stop event of a new job: its Stop button, the window's Stop (``stop_requested``) and the hard Stop flags."""
+    from interactive_images_runner import OwnerStop
+    return OwnerStop(owner)
+
+
+def begin_job(owner):
+    """A job starts with nothing else running: clear the previous Stop (the window's latch and the hard Stop flags a
+    stop left set, which would cancel every request at once), as a translation run does when it starts."""
+    try:
+        owner.stop_requested = False
+        owner.graceful_stop_active = False
+    except Exception:
+        pass
+    try:
+        from stop_control import reset_for_new_run
+        reset_for_new_run('translation')
+    except Exception:
+        pass
+    notify_run_state(owner)
+
+
+def job_finished(owner):
+    """A job ended (GUI thread): clear its Stop once the window is idle, and refresh the window's buttons."""
+    if not busy(owner) and not other_process_running(owner):
+        reset = getattr(owner, '_reset_stop_flags_if_idle', None)
+        if callable(reset):
+            reset()
+        else:
+            try:
+                owner.stop_requested = False
+            except Exception:
+                pass
+            try:
+                from stop_control import reset_stop_env
+                reset_stop_env('translation')
+                client = sys.modules.get('unified_api_client')
+                if client is not None and hasattr(client, 'set_stop_flag'):
+                    client.set_stop_flag(False)
+            except Exception:
+                pass
+    notify_run_state(owner)
+
+
+def notify_run_state(owner, *, from_window=False):
+    """Refresh the run buttons: the main window's (unless it is the caller) and the Progress Manager / Characters
+    page ones (``state_changed``)."""
+    if not from_window:
+        update = getattr(owner, 'update_run_button', None)
+        if callable(update):
+            try:
+                update()
+            except Exception:
+                pass
+    bridge = getattr(owner, '_interactive_images_bridge', None)
+    if bridge is not None:
+        try:
+            bridge.state_changed.emit()
+        except RuntimeError:
+            pass
+
+
+def stop_jobs(owner):
+    """Set the stop of every running Interactive Images job (the Progress Manager run and the Characters page).
+    True when one was running."""
+    stopped = stop_run(owner)
+    try:
+        dialog = getattr(owner, '_interactive_images_dialog', None)
+        if dialog is not None and dialog.references._running:
+            dialog.references.stop(log_it=not stopped)
+            stopped = True
+    except RuntimeError:   # the window is gone
+        pass
+    return stopped
+
+
+def request_stop(owner):
+    """A Stop click on an Interactive Images button. The main window's Stop when it has one (Stop Translation: the
+    graceful / immediate / double-click force stop the user set, which also ends a request in flight on an
+    immediate stop; it stops these jobs too), else the jobs' own stop with the hard Stop flags."""
+    stop = getattr(owner, 'stop_translation', None)
+    if callable(stop):
+        stop()
+        stop_jobs(owner)   # a no-op when the window's Stop already stopped them
+        return
+    stop_jobs(owner)
+    try:
+        from stop_control import apply_force_stop_flags
+        apply_force_stop_flags()
+        client = sys.modules.get('unified_api_client')
+        if client is not None and hasattr(client, 'hard_cancel_all'):
+            client.hard_cancel_all()
+    except Exception:
+        pass
+    notify_run_state(owner)
+
+
 def start_references(owner, output_dir, steps):
     """Generate a book's character profiles and/or reference art right now (the Progress Manager's Generate
     references button), without a translation or a chapter run. Same worker thread, Stop and guard as a run
     (it is the run of ``current_run``). ``steps`` is ('profile',), ('art',) or both. Returns False when a run or
     the Characters page is already working."""
-    if current_run(owner) or references_busy(owner):
-        _log(owner, "⚠️ Interactive Images is already running")
+    refused = _refuse_start(owner)
+    if refused:
+        _log(owner, f"⚠️ {refused}")
         return False
     from interactive_images_runner import batch_settings_from_owner, build_character_references
 
     steps = tuple(steps)
     bridge = run_bridge(owner)
-    stop = threading.Event()
+    stop = job_stop(owner)
     config = dict(_config(owner))
     batch = batch_settings_from_owner(owner)
     glossary_path = core.find_book_glossary(output_dir, owner) or ''    # read on this thread
@@ -2885,26 +3106,31 @@ def start_references(owner, output_dir, steps):
         except Exception as exc:
             _log(owner, f"❌ Interactive Images characters failed: {exc}\n{traceback.format_exc()}")
             result = exc
+        run['done'] = True   # before the signals: their slots see the job as ended
         bridge.finished.emit(output_dir, result)
         bridge.references_finished.emit(output_dir, result, steps)
 
     what = {('profile',): "profiles", ('art',): "reference art"}.get(steps, "profiles and reference art")
     _log(owner, f"👤 Interactive Images: generating the {what} of the characters…")
     thread = threading.Thread(target=work, name='interactive-images-references', daemon=True)
-    owner._interactive_images_run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'references'}
+    run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'references'}
+    begin_job(owner)
+    owner._interactive_images_run = run
     thread.start()
+    notify_run_state(owner)
     return True
 
 
 def start_run(owner, output_dir, keys=None):
     """Start the Interactive Images step for one book on a worker thread. Returns False when one is running."""
-    if current_run(owner) or references_busy(owner):
-        _log(owner, "⚠️ Interactive Images is already running")
+    refused = _refuse_start(owner)
+    if refused:
+        _log(owner, f"⚠️ {refused}")
         return False
     from interactive_images_runner import batch_settings_from_owner, owner_recompiler, run_interactive_images
 
     bridge = run_bridge(owner)
-    stop = threading.Event()
+    stop = job_stop(owner)
     batch = batch_settings_from_owner(owner)   # the translation's batch fields, read here on the GUI thread
     # the glossary translation uses for this book (the Load Glossary button / auto-load / Glossary Mode), also
     # resolved here: it reads the main window's controls
@@ -2921,21 +3147,29 @@ def start_run(owner, output_dir, keys=None):
         except Exception as exc:
             _log(owner, f"❌ Interactive Images failed: {exc}\n{traceback.format_exc()}")
             result = exc
+        run['done'] = True   # before the signal: its slots see the job as ended
         bridge.finished.emit(output_dir, result)
 
     thread = threading.Thread(target=work, name='interactive-images', daemon=True)
-    owner._interactive_images_run = {'thread': thread, 'stop': stop, 'output_dir': output_dir}
+    run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'build'}
+    begin_job(owner)
+    owner._interactive_images_run = run
     thread.start()
+    notify_run_state(owner)
     return True
 
 
 def stop_run(owner):
+    """Set the stop of the Progress Manager run; True when one was running."""
     run = current_run(owner)
-    if run:
+    if not run:
+        return False
+    if not run.get('stopping'):
+        run['stopping'] = True
         run['stop'].set()
-        _log(owner, "⏹ Interactive Images: stopping after the current request")
-        return True
-    return False
+        _log(owner, "⏹ Interactive Images: stopping…")
+        notify_run_state(owner)
+    return True
 
 
 # =============================================================================================
@@ -3009,7 +3243,8 @@ class ImagesFilePanel(QWidget):
         # Generate references: profiles / reference art on their own, no translation or chapter run needed (to
         # review them first); the label runs the default choice (set_reference_default), the ▾ the other two
         self.references_split = ReferenceSplitButton("👤 Generate references", 'accent', default='profile', up=True)
-        self.stop_btn = _button("⏹ Stop", 'danger', "Stop after the current request")
+        # while a run of this book goes, the button that started it is its Stop
+        self.build_stop = RunStopButton(self.build_btn, 'success', "⏹ Stop building")
         settings_btn = _button("⚙ Settings", 'default', "Interactive Images settings and this book's references")
         characters_btn = _button("👤 Characters", 'accent',
                                  "Each character's profile and reference art (made from the glossary and the translated "
@@ -3021,9 +3256,9 @@ class ImagesFilePanel(QWidget):
             self.refresh_btn = AnimatedRefreshButton("  Refresh")
         except Exception:
             self.refresh_btn = QPushButton("  Refresh")
-        self.build_btn.clicked.connect(lambda: self._build(None))
-        self.stop_btn.clicked.connect(lambda: stop_run(self.owner))
+        self.build_btn.clicked.connect(self._build_clicked)
         self.references_split.triggered.connect(self._generate_references)
+        self.references_split.stop_clicked.connect(lambda: request_stop(self.owner))
         settings_btn.clicked.connect(lambda: open_settings_dialog(self.owner, self, self.output_dir))
         characters_btn.clicked.connect(
             lambda: open_settings_dialog(self.owner, self, self.output_dir, focus='characters'))
@@ -3033,13 +3268,12 @@ class ImagesFilePanel(QWidget):
         self.gallery_btn = gallery_btn
         self.refresh_btn.clicked.connect(self.full_refresh)
         actions.setSpacing(6)
-        for button in (self.build_btn, self.references_split, self.stop_btn, settings_btn, characters_btn, styles_btn,
+        for button in (self.build_btn, self.references_split, settings_btn, characters_btn, styles_btn,
                        gallery_btn, self.refresh_btn):
             button.setFixedHeight(30)
         # run controls | settings and viewers | refresh at the right edge
         actions.addWidget(self.build_btn)
         actions.addWidget(self.references_split)
-        actions.addWidget(self.stop_btn)
         actions.addSpacing(14)
         for button in (settings_btn, characters_btn, styles_btn, gallery_btn):
             actions.addWidget(button)
@@ -3064,6 +3298,7 @@ class ImagesFilePanel(QWidget):
         bridge.progress.connect(self._on_run_progress)
         bridge.finished.connect(self._on_run_finished)
         bridge.references_finished.connect(self._on_references_finished)
+        bridge.state_changed.connect(self._update_buttons)
         self.refresh(force=True)
         self._update_buttons()
 
@@ -3150,13 +3385,29 @@ class ImagesFilePanel(QWidget):
 
     # ---- runs -----------------------------------------------------------------------------------
     def _update_buttons(self):
-        run = current_run(self.owner)
+        """Idle: Build pending and Generate references start a job (when nothing else of the window runs). While a
+        job of this book runs, the button that started it is its Stop and the other one waits."""
+        try:
+            run = current_run(self.owner)
+        except RuntimeError:   # the panel is gone
+            return
         running_here = bool(run and _pm_key(run['output_dir']) == _pm_key(self.output_dir))
-        idle = run is None and not references_busy(self.owner)
-        self.build_btn.setEnabled(idle)
-        self.references_split.setEnabled(idle)
-        self.stop_btn.setEnabled(running_here)
+        references_here = running_here and run.get('kind') == 'references'
+        stopping = bool(running_here and run.get('stopping'))
+        idle = run is None and not references_busy(self.owner) and not other_process_running(self.owner)
+        self.build_stop.set_running(running_here and not references_here, stopping)
+        self.references_split.set_running(references_here, stopping)
+        if not (running_here and not references_here):
+            self.build_btn.setEnabled(idle)
+        if not references_here:
+            self.references_split.setEnabled(idle)
         self.set_reference_default()
+
+    def _build_clicked(self):
+        if self.build_stop.running:
+            request_stop(self.owner)
+        else:
+            self._build(None)
 
     def set_reference_default(self):
         """The default click of Generate references: profiles only while the book has no profile yet (so they can be

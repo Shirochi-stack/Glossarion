@@ -20,6 +20,7 @@ import base64
 import contextlib
 import os
 import re
+import sys
 import threading
 import time
 import traceback
@@ -689,6 +690,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
             except _Stop:
                 raise
             except Exception as exc:
+                _check_stop(stop_event)   # a request Stop cancelled is the stop, not this character's failure
                 with lock:
                     result.failed += 1
                     result.errors.append(f"{name}: profile: {exc}")
@@ -730,6 +732,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
             except _Stop:
                 raise
             except Exception as exc:
+                _check_stop(stop_event)
                 with lock:
                     result.failed += 1
                     result.errors.append(f"{name}: image: {exc}")
@@ -983,13 +986,13 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
                                   text_model, image_model, css_classes, (names, entries, tracker), name_map, refs,
                                   max_refs, count_tokens, budget, stop_event, chapter_log, on_progress, notify_lock,
                                   batch, probe, mentions=(mentions, skip_unmentioned))
-        except _Stop:
-            ipc.set_status(path, chapter.key, 'pending', 'stopped')
-            with result_lock:
-                result.stopped = True
-            _notify(on_progress, chapter.key, 'pending', notify_lock)
-            return True
         except Exception as exc:
+            if isinstance(exc, _Stop) or stop_event.is_set():   # also a request Stop cancelled: not a failure
+                ipc.set_status(path, chapter.key, 'pending', 'stopped')
+                with result_lock:
+                    result.stopped = True
+                _notify(on_progress, chapter.key, 'pending', notify_lock)
+                return True
             chapter_log(f"❌ Interactive Images {chapter.key}: {exc}")
             if not isinstance(exc, (core.PlanError, RuntimeError)):
                 chapter_log(traceback.format_exc())
@@ -1211,6 +1214,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         except _Stop:
             raise
         except Exception as exc:
+            _check_stop(stop_event)   # a request Stop cancelled
             record['error'] = str(exc)
             log(f"⚠️ {chapter.key}: image {k} failed: {exc}")
         return record
@@ -1325,15 +1329,27 @@ def owner_recompiler(owner):
     return recompile
 
 
-class _OwnerStop:
-    """A stop event that follows the owner's Stop button."""
+def global_stop_requested():
+    """True while a hard Stop is in force for the whole process: ``unified_api_client``'s stop flag (every Stop
+    button sets it on an immediate stop) or ``TRANSLATION_CANCELLED``. Never imports the client (a run that has
+    not loaded it has nothing to stop)."""
+    if os.environ.get('TRANSLATION_CANCELLED') == '1':
+        return True
+    client = sys.modules.get('unified_api_client')
+    return bool(client is not None and getattr(client, 'global_stop_flag', False))
 
-    def __init__(self, owner):
+
+class OwnerStop:
+    """The stop of an Interactive Images job: its own event (its Stop button), the owner's Stop latch
+    (``stop_requested``: Stop Translation, graceful or not) and the process-wide hard Stop flags."""
+
+    def __init__(self, owner=None):
         self.owner = owner
         self._event = threading.Event()
 
     def is_set(self):
-        return self._event.is_set() or bool(getattr(self.owner, 'stop_requested', False))
+        return (self._event.is_set() or bool(getattr(self.owner, 'stop_requested', False))
+                or global_stop_requested())
 
     def set(self):
         self._event.set()
@@ -1384,7 +1400,7 @@ def run_after_translation(owner, completed):
                 continue
             seen.add(key)
             results.append(run_interactive_images(
-                config, folder, log=log, stop_event=_OwnerStop(owner), recompile=owner_recompiler(owner),
+                config, folder, log=log, stop_event=OwnerStop(owner), recompile=owner_recompiler(owner),
                 batch=batch_settings_from_owner(owner), skip_rules=ipc.glossary_skip_rules(config, owner)))
         return results
     except Exception as exc:
@@ -1414,7 +1430,8 @@ def generate_stylesheet(config, user_request, *, client_factory=None, output_dir
     return presets.scope_css(presets.extract_css_block(reply))
 
 
-__all__ = ['BatchSettings', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner', 'build_character_references',
+__all__ = ['BatchSettings', 'OwnerStop', 'ReferenceBuildResult', 'RunResult', 'batch_settings_from_owner',
+           'build_character_references', 'global_stop_requested',
            'build_planner_prompts', 'configure_image_key_pool', 'generate_stylesheet',
            'image_pool_model', 'owner_recompiler', 'prepare_stylesheet', 'run_after_translation',
            'run_interactive_images']
