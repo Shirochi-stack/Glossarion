@@ -104,14 +104,135 @@ GEMINI_THINKING_LEVEL_SUPPORT = {
 }
 
 
+#: Where the model catalog poll reads the same table (the page is served as Markdown); the first that parses wins.
+GEMINI_THINKING_DOC_URLS = (
+    "https://aistudio.google.com/docs/thinking.md",
+    "https://ai.google.dev/gemini-api/docs/thinking.md.txt",
+)
+GEMINI_THINKING_CACHE_FILENAME = "gemini_thinking_levels_cache.json"
+#: A provider-scoped catalog poll fetches the page again only when the polled table is older than this; a full
+#: refresh always fetches it.
+GEMINI_THINKING_POLL_TTL_SECONDS = 24 * 3600
+
+_POLLED_THINKING_LEVELS = None      # {model id: levels} from the cache file / the last poll (None = not loaded yet)
+_POLLED_THINKING_AT = 0.0
+_POLLED_THINKING_PATH = None
+
+
+def parse_thinking_levels_doc(text) -> dict:
+    """``{model id: levels}`` from the "Controlling thinking" table of Google's thinking docs (Markdown): the table
+    whose header has ``Model`` and ``Levels Supported``. ``{}`` when the page has no such table (a changed layout then
+    leaves the built-in table in use)."""
+    import re
+    section = str(text or "")
+    match = re.search(r"(?ims)^##\s+Controlling thinking\b(.*?)(?=^##\s|\Z)", section)
+    if match:
+        section = match.group(1)
+    parsed, model_col, levels_col = {}, None, None
+    for raw in section.splitlines():
+        line = raw.strip()
+        if not (line.startswith("|") and line.endswith("|")):
+            if model_col is not None and parsed:
+                break                            # the table ended
+            continue
+        cells = [re.sub(r"[`*]", "", cell).strip() for cell in line.strip("|").split("|")]
+        lowered = [cell.lower() for cell in cells]
+        if model_col is None:
+            if "model" in lowered and any("levels supported" in cell for cell in lowered):
+                model_col = lowered.index("model")
+                levels_col = next(i for i, cell in enumerate(lowered) if "levels supported" in cell)
+            continue
+        if all(set(cell) <= set("-: ") for cell in cells) or max(model_col, levels_col) >= len(cells):
+            continue
+        model = re.search(r"(?:gemini|gemma)-[a-z0-9.-]+", lowered[model_col])
+        levels = tuple(level for level in GEMINI_THINKING_LEVELS if re.search(rf"\b{level}\b", lowered[levels_col]))
+        if model and levels:
+            parsed[model.group(0).rstrip(".-")] = levels
+    return parsed
+
+
+def _load_polled_thinking_levels(path):
+    """The polled table saved at ``path`` (``({}, 0.0)`` when missing or unreadable)."""
+    import json
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        models = {str(name).lower(): tuple(level for level in GEMINI_THINKING_LEVELS if level in set(levels))
+                  for name, levels in (data.get("models") or {}).items() if isinstance(levels, list)}
+        return {name: levels for name, levels in models.items() if levels}, float(data.get("fetched_at") or 0.0)
+    except Exception:
+        return {}, 0.0
+
+
+def use_polled_thinking_levels(path):
+    """Read the polled table from ``path`` (the model catalog poll's cache folder) once per path."""
+    global _POLLED_THINKING_LEVELS, _POLLED_THINKING_AT, _POLLED_THINKING_PATH
+    if _POLLED_THINKING_LEVELS is None or path != _POLLED_THINKING_PATH:
+        _POLLED_THINKING_LEVELS, _POLLED_THINKING_AT = _load_polled_thinking_levels(path)
+        _POLLED_THINKING_PATH = path
+    return dict(_POLLED_THINKING_LEVELS)
+
+
+def polled_thinking_levels() -> dict:
+    """The table the last catalog poll found (``{}`` before any poll or when it found none)."""
+    if _POLLED_THINKING_LEVELS is None:
+        try:
+            from model_options import gemini_thinking_cache_path
+            use_polled_thinking_levels(gemini_thinking_cache_path())
+        except Exception:
+            return {}
+    return dict(_POLLED_THINKING_LEVELS or {})
+
+
+def poll_gemini_thinking_levels(path, *, timeout=6.0, force=False, fetch=None) -> int:
+    """Fetch Google's thinking docs, parse the levels table and save it at ``path``; the model catalog poll calls this
+    (never a request). Skipped while the saved table is younger than ``GEMINI_THINKING_POLL_TTL_SECONDS`` unless
+    ``force``. Returns how many models it read (0 when skipped or nothing parsed; the saved / built-in table stays).
+    ``fetch(url, timeout)`` returns the page text (tests)."""
+    import json
+    import os
+    import tempfile
+    import time
+    global _POLLED_THINKING_LEVELS, _POLLED_THINKING_AT, _POLLED_THINKING_PATH
+    use_polled_thinking_levels(path)
+    if not force and _POLLED_THINKING_LEVELS and time.time() - _POLLED_THINKING_AT < GEMINI_THINKING_POLL_TTL_SECONDS:
+        return 0
+    if fetch is None:
+        def fetch(url, seconds):
+            import requests
+            response = requests.get(url, timeout=seconds, headers={"Accept": "text/markdown, text/plain, */*"})
+            response.raise_for_status()
+            return response.text
+    for url in GEMINI_THINKING_DOC_URLS:
+        try:
+            parsed = parse_thinking_levels_doc(fetch(url, timeout))
+        except Exception:
+            continue
+        if not parsed:
+            continue
+        now = time.time()
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".thinking-", suffix=".tmp", dir=os.path.dirname(path) or ".")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"fetched_at": now, "source": url,
+                           "models": {name: list(levels) for name, levels in sorted(parsed.items())}}, handle, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            pass                                 # this session still uses what it read
+        _POLLED_THINKING_LEVELS, _POLLED_THINKING_AT, _POLLED_THINKING_PATH = parsed, now, path
+        return len(parsed)
+    return 0
+
+
 def gemini_supported_thinking_levels(model) -> tuple:
-    """The thinking levels *model* accepts: the documented table (exact id, then without ``-latest`` / with
-    ``-preview``, then the longest listed id it extends, e.g. ``gemini-3-pro-preview-11-2025``), else family rules.
-    ``()`` for models that do not use levels."""
+    """The thinking levels *model* accepts: the table the model catalog poll read from Google's docs, over the
+    built-in copy of it (exact id, then without ``-latest`` / with ``-preview``, then the longest listed id it
+    extends, e.g. ``gemini-3-pro-preview-11-2025``), else family rules. ``()`` for models that do not use levels."""
     name = _gemini_model_id(model)
     if not uses_gemini_thinking_level(name):
         return ()
-    table = GEMINI_THINKING_LEVEL_SUPPORT
+    table = {**GEMINI_THINKING_LEVEL_SUPPORT, **polled_thinking_levels()}
     stripped = name[:-len("-latest")] if name.endswith("-latest") else name
     for key in (name, stripped, stripped + "-preview"):
         if key in table:
