@@ -182,13 +182,13 @@ try:
                                gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
                                new_gemini_api_client as _new_gemini_api_client,
-                               supports_native_system_instruction, split_system_messages)
+                               supports_native_system_instruction, split_system_messages, all_thinking_levels)
 except ImportError:
     from .gemini_policy import (is_google_prohibited_use_policy_refusal, uses_gemini_thinking_level,
                                 gemini_thinking_level, GEMINI_THINKING_LEVELS, omit_gemini_legacy_parameters, gemini_ignores_sampling,
                                 gemini_safety_thresholds, describe_gemini_safety, gemini_long_decode,
                                 new_gemini_api_client as _new_gemini_api_client,
-                                supports_native_system_instruction, split_system_messages)
+                                supports_native_system_instruction, split_system_messages, all_thinking_levels)
 try:
     from multi_api_key_manager import APIKeyPool, APIKeyEntry, RateLimitCache
 except ImportError:
@@ -23032,8 +23032,8 @@ class UnifiedClient:
         thinking_level = os.getenv("GEMINI_THINKING_LEVEL", "high").lower()
         model_lower = request_model.lower() if request_model else ""
 
-        # Normalize unexpected values defensively
-        if thinking_level not in GEMINI_THINKING_LEVELS:
+        # Normalize unexpected values defensively (a level the catalog poll found in Google's table is valid)
+        if thinking_level not in all_thinking_levels():
             thinking_level = "high"
 
         # If user tries to disable thinking via budget=0, map to the lowest supported level per model

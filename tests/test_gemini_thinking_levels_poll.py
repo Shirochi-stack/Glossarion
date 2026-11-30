@@ -61,7 +61,7 @@ def test_the_doc_table_is_read_from_the_controlling_thinking_section_only():
 def test_a_poll_saves_the_table_and_the_lookup_prefers_it(tmp_path):
     path = str(tmp_path / gp.GEMINI_THINKING_CACHE_FILENAME)
     fetched = []
-    count = gp.poll_gemini_thinking_levels(path, fetch=lambda url, t: fetched.append(url) or DOC)
+    count = gp.poll_gemini_thinking_levels(path, fetch=lambda url, t: fetched.append(url) or DOC).models
     assert count == 4 and fetched == [gp.GEMINI_THINKING_DOC_URLS[0]]
     saved = json.loads(Path(path).read_text(encoding='utf-8'))
     assert saved['models']['gemini-5-krypton'] == ['minimal', 'medium', 'high']
@@ -84,8 +84,8 @@ def test_a_fresh_table_is_not_fetched_again_unless_forced(tmp_path):
     path = str(tmp_path / gp.GEMINI_THINKING_CACHE_FILENAME)
     gp.poll_gemini_thinking_levels(path, fetch=lambda url, t: DOC)
     calls = []
-    assert gp.poll_gemini_thinking_levels(path, fetch=lambda url, t: calls.append(url) or DOC) == 0 and not calls
-    assert gp.poll_gemini_thinking_levels(path, force=True, fetch=lambda url, t: calls.append(url) or DOC) == 4
+    assert gp.poll_gemini_thinking_levels(path, fetch=lambda url, t: calls.append(url) or DOC).models == 0 and not calls
+    assert gp.poll_gemini_thinking_levels(path, force=True, fetch=lambda url, t: calls.append(url) or DOC).models == 4
     assert calls
 
 
@@ -97,7 +97,7 @@ def test_a_failed_or_changed_page_keeps_the_saved_and_built_in_tables(tmp_path):
             raise OSError('offline')
         return "## Controlling thinking\nThe table moved somewhere else.\n"
 
-    assert gp.poll_gemini_thinking_levels(path, force=True, fetch=broken) == 0
+    assert gp.poll_gemini_thinking_levels(path, force=True, fetch=broken).models == 0
     assert not Path(path).exists()
     assert gp.gemini_supported_thinking_levels('gemini-3-pro-preview') == ('low', 'high')       # built-in
     assert gp.gemini_supported_thinking_levels('gemini-4-boron') == ('low', 'medium', 'high')    # family rule
@@ -109,12 +109,13 @@ def test_the_catalog_poll_refreshes_the_levels_only_when_a_gemini_catalog_came_b
     from test_model_options_catalog import _isolated_cache
     _isolated_cache(tmp_path, monkeypatch)
     calls = []
-    monkeypatch.setattr(model_options, '_poll_gemini_thinking_levels', lambda force: calls.append(force))
+    monkeypatch.setattr(model_options, '_poll_gemini_thinking_levels', lambda force: calls.append(force) or {'ultra': ['gemini-5-krypton']})
     ok = {'models': [{'name': 'models/gemini-4-argon', 'supportedGenerationMethods': ['generateContent']}]}
     monkeypatch.setattr(model_options, '_http_get_json', lambda url, headers, timeout: ok)
     result = model_options.refresh_provider_model_catalogs(
         active_model='gemini-3.8-flash', active_api_key='good-gemini-key', only_provider='gemini', timeout=0.1)
     assert result.statuses['gemini'].startswith('online') and calls == [False]      # a provider poll: daily TTL
+    assert result.new_thinking_levels == {'ultra': ['gemini-5-krypton']}           # carried to the poll's log
 
     def offline(url, headers, timeout):
         raise OSError('offline')
@@ -134,3 +135,48 @@ def test_the_background_poll_can_be_turned_off(monkeypatch):
     monkeypatch.setattr(model_options.threading, 'Thread', lambda *a, **k: started.append(1))
     model_options._poll_gemini_thinking_levels(force=True)
     assert not started
+
+
+# ---- new level names: kept, offered in the dropdown, sent, logged -----------------------------------------------
+
+NEW_LEVEL_DOC = DOC.replace("| `gemini-5-krypton` | On (medium) | minimal, medium, high |",
+                            "| `gemini-5-krypton` | On (medium) | minimal, medium, high, ultra |")
+
+
+def test_a_new_level_name_is_kept_offered_sent_and_reported_once(tmp_path):
+    import model_catalog_core
+    import settings_schema
+
+    path = str(tmp_path / gp.GEMINI_THINKING_CACHE_FILENAME)
+    assert gp.all_thinking_levels() == gp.GEMINI_THINKING_LEVELS
+    poll = gp.poll_gemini_thinking_levels(path, fetch=lambda url, t: NEW_LEVEL_DOC)
+    assert poll.new_levels == {'ultra': ['gemini-5-krypton']}
+    assert gp.gemini_supported_thinking_levels('gemini-5-krypton') == ('minimal', 'medium', 'high', 'ultra')
+    # the Effort dropdown and the settings schema offer it after the built-in five
+    assert gp.all_thinking_levels() == gp.GEMINI_THINKING_LEVELS + ('ultra',)
+    assert settings_schema.choice_values('thinking_level')[-1] == 'ultra'
+    # sent as is to a model that lists it; a model that does not gets its highest level
+    assert gp.gemini_thinking_level('gemini-5-krypton', 'ultra') == 'ultra'
+    assert gp.gemini_thinking_level('gemini-4-neon', 'ultra') == 'xhigh'
+    assert gp.gemini_thinking_level('gemini-3-pro-preview', 'ultra') == 'high'
+    # the log line after the poll, and only the first time
+    message = gp.new_thinking_levels_message(poll.new_levels)
+    assert message == "🧠 New Gemini thinking level found and added: ultra (gemini-5-krypton)"
+    result = type('R', (), {'new_thinking_levels': poll.new_levels})()
+    assert model_catalog_core.thinking_levels_message(result) == message
+    again = gp.poll_gemini_thinking_levels(path, force=True, fetch=lambda url, t: NEW_LEVEL_DOC)
+    assert again.models == 4 and again.new_levels == {}
+    # a new session reads the saved level back
+    gp._POLLED_THINKING_LEVELS = None
+    assert gp.use_polled_thinking_levels(path)['gemini-5-krypton'][-1] == 'ultra'
+
+
+def test_the_log_line_lists_several_levels_and_shortens_long_model_lists():
+    message = gp.new_thinking_levels_message({'ultra': ['a', 'b', 'c', 'd', 'e'], 'max': ['f']})
+    assert message == ("🧠 New Gemini thinking levels found and added: ultra (a, b, c, +2 more); max (f)")
+    assert gp.new_thinking_levels_message({}) == ''
+
+
+def test_words_that_are_not_level_names_are_ignored():
+    doc = DOC.replace("low, high |", "low, high, see note [1] |")
+    assert gp.parse_thinking_levels_doc(doc)['gemini-3-pro-preview'] == ('low', 'high')

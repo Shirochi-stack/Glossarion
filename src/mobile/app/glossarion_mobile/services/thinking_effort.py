@@ -153,13 +153,19 @@ def _gemini(model: str, effective: Callable[[str], Any]) -> EffortControl:
     name = _bare(model)
     enabled = _bool(effective("enable_gemini_thinking"))
     if _uses_level(name):
-        pro = "pro" in name and "flash" not in name
-        levels = GEMINI_LEVELS[1:] if pro else GEMINI_LEVELS
         level = str(effective("thinking_level") or "high").strip().lower()
+        try:   # the levels this model accepts (Google's table, refreshed by the model catalog poll, incl. new ones)
+            from gemini_policy import gemini_supported_thinking_levels, gemini_thinking_level
+            levels = tuple(gemini_supported_thinking_levels(name)) or GEMINI_LEVELS
+            mapped = gemini_thinking_level(name, level)
+        except Exception:
+            pro = "pro" in name and "flash" not in name
+            levels = GEMINI_LEVELS[1:] if pro else GEMINI_LEVELS
+            mapped = level if level in levels else ("low" if level == "minimal" else "high")
         if not enabled:
             value = "off"
         else:
-            value = level if level in levels else ("low" if level == "minimal" else "high")
+            value = mapped if mapped in levels else levels[-1]
         return EffortControl("gemini", tuple([_off("enable_gemini_thinking")]
                                              + _levels("enable_gemini_thinking", "thinking_level", levels)), value)
     budget = _int(effective("thinking_budget"), -1)

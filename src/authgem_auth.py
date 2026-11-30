@@ -1313,13 +1313,13 @@ def _build_gemini_request_body(
 
     model_lower = model.lower() if model else ""
     from gemini_policy import (uses_gemini_thinking_level, omit_gemini_legacy_parameters,
-                               gemini_thinking_level, GEMINI_THINKING_LEVELS)
+                               gemini_thinking_level, all_thinking_levels)
     is_gemini_3 = uses_gemini_thinking_level(model_lower)
 
     if is_gemini_3:
         omit_gemini_legacy_parameters(gen_config, model_lower)
 
-    if thinking_level not in GEMINI_THINKING_LEVELS:
+    if thinking_level not in all_thinking_levels():   # incl. a level the catalog poll found in Google's table
         thinking_level = "high"
 
     if enable_thinking:

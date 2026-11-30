@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
@@ -634,6 +634,8 @@ class ModelCatalogRefreshResult:
     statuses: Dict[str, str]
     requested_provider: Optional[str] = None
     restore_removed_models: bool = False
+    #: Gemini thinking levels this poll found for the first time ({level: [models]}; logged by the poll's caller)
+    new_thinking_levels: Dict[str, List[str]] = field(default_factory=dict)
 
 
 _MODEL_CATALOG_CACHE_VERSION = 3
@@ -994,25 +996,17 @@ def gemini_thinking_cache_path() -> str:
 _GEMINI_CATALOG_PREFIXES = ("gemini", "authgem", "search-gemini", "vertex")
 
 
-def _poll_gemini_thinking_levels(force: bool) -> None:
-    """Refresh the Gemini thinking-levels table from Google's docs on a background thread (it never delays the
-    catalog or a request; a failure keeps the saved / built-in table). ``GLOSSARION_DISABLE_THINKING_DOC_FETCH=1``
-    turns it off."""
+def _poll_gemini_thinking_levels(force: bool) -> Dict[str, List[str]]:
+    """Refresh the Gemini thinking-levels table from Google's docs as part of the catalog poll (which already runs on
+    its own worker thread; never during a request; a failure keeps the saved / built-in table). Returns the level
+    names seen for the first time ({level: [models]}). ``GLOSSARION_DISABLE_THINKING_DOC_FETCH=1`` turns it off."""
     if os.getenv("GLOSSARION_DISABLE_THINKING_DOC_FETCH", "0") == "1":
-        return
+        return {}
     try:
         from gemini_policy import poll_gemini_thinking_levels
-        path = gemini_thinking_cache_path()
+        return dict(poll_gemini_thinking_levels(gemini_thinking_cache_path(), force=force).new_levels)
     except Exception:
-        return
-
-    def work():
-        try:
-            poll_gemini_thinking_levels(path, force=force)
-        except Exception:
-            pass
-
-    threading.Thread(target=work, name="gemini-thinking-levels", daemon=True).start()
+        return {}
 
 
 def _empty_model_catalog_cache() -> dict:
@@ -2196,8 +2190,9 @@ def refresh_provider_model_catalogs(
 
     # A Gemini catalog came back: refresh the thinking levels per model too (Google's models list does not carry
     # them; its thinking docs do). A full refresh fetches them again; a provider poll only once a day.
+    new_thinking_levels: Dict[str, List[str]] = {}
     if any(name.startswith(_GEMINI_CATALOG_PREFIXES) for name in successful):
-        _poll_gemini_thinking_levels(force=only_provider is None)
+        new_thinking_levels = _poll_gemini_thinking_levels(force=only_provider is None)
 
     # A full refresh uses only catalogs fetched successfully in this run. A
     # provider-scoped automatic refresh preserves other still-fresh cached
@@ -2209,7 +2204,8 @@ def refresh_provider_model_catalogs(
     else:
         runtime_models = dict(successful)
     options = _merge_dynamic_model_options(_get_static_model_options(), runtime_models)
-    return ModelCatalogRefreshResult(options, successful, statuses, only_provider)
+    return ModelCatalogRefreshResult(options, successful, statuses, only_provider,
+                                     new_thinking_levels=new_thinking_levels)
 
 
 def refresh_ollamapull_model_catalog(*, timeout: float = 8.0) -> ModelCatalogRefreshResult:

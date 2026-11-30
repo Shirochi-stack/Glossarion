@@ -118,6 +118,48 @@ _POLLED_THINKING_LEVELS = None      # {model id: levels} from the cache file / t
 _POLLED_THINKING_AT = 0.0
 _POLLED_THINKING_PATH = None
 
+#: what a level name looks like in Google's table (a new one is kept as long as it looks like a level)
+_LEVEL_NAME_PATTERN = r"[a-z][a-z0-9_]{1,23}"
+
+
+def _ordered_levels(names) -> tuple:
+    """``names`` without duplicates: the known levels in their usual order, then new ones in the order given."""
+    seen = []
+    for name in names:
+        if name not in seen:
+            seen.append(name)
+    return tuple(level for level in GEMINI_THINKING_LEVELS if level in seen) + tuple(
+        name for name in seen if name not in GEMINI_THINKING_LEVELS)
+
+
+def _level_names(cell) -> tuple:
+    """The level names of a "Levels Supported" cell (``low, medium, high``): every comma-separated word that looks
+    like a level, known or new."""
+    import re
+    return _ordered_levels(word for word in (part.strip() for part in str(cell or "").lower().split(","))
+                           if re.fullmatch(_LEVEL_NAME_PATTERN, word))
+
+
+def all_thinking_levels() -> tuple:
+    """Every thinking level Glossarion knows: the built-in five, then any new level the catalog poll found in Google's
+    table (the Effort dropdown lists these; a stored level outside them falls back to ``high``)."""
+    extra = []
+    for _model, levels in sorted(polled_thinking_levels().items()):
+        extra.extend(level for level in levels if level not in GEMINI_THINKING_LEVELS and level not in extra)
+    return GEMINI_THINKING_LEVELS + tuple(extra)
+
+
+class ThinkingLevelsPoll:
+    """What a thinking-levels poll found: ``models`` read (0 = skipped / nothing parsed) and ``new_levels``
+    ({level: [models]}) for level names first seen in this poll."""
+
+    def __init__(self, models=0, new_levels=None):
+        self.models = models
+        self.new_levels = dict(new_levels or {})
+
+    def __repr__(self):
+        return f"ThinkingLevelsPoll(models={self.models}, new_levels={self.new_levels})"
+
 
 def parse_thinking_levels_doc(text) -> dict:
     """``{model id: levels}`` from the "Controlling thinking" table of Google's thinking docs (Markdown): the table
@@ -145,7 +187,7 @@ def parse_thinking_levels_doc(text) -> dict:
         if all(set(cell) <= set("-: ") for cell in cells) or max(model_col, levels_col) >= len(cells):
             continue
         model = re.search(r"(?:gemini|gemma)-[a-z0-9.-]+", lowered[model_col])
-        levels = tuple(level for level in GEMINI_THINKING_LEVELS if re.search(rf"\b{level}\b", lowered[levels_col]))
+        levels = _level_names(lowered[levels_col])
         if model and levels:
             parsed[model.group(0).rstrip(".-")] = levels
     return parsed
@@ -157,7 +199,7 @@ def _load_polled_thinking_levels(path):
     try:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
-        models = {str(name).lower(): tuple(level for level in GEMINI_THINKING_LEVELS if level in set(levels))
+        models = {str(name).lower(): _level_names(",".join(str(level) for level in levels))
                   for name, levels in (data.get("models") or {}).items() if isinstance(levels, list)}
         return {name: levels for name, levels in models.items() if levels}, float(data.get("fetched_at") or 0.0)
     except Exception:
@@ -184,10 +226,11 @@ def polled_thinking_levels() -> dict:
     return dict(_POLLED_THINKING_LEVELS or {})
 
 
-def poll_gemini_thinking_levels(path, *, timeout=6.0, force=False, fetch=None) -> int:
+def poll_gemini_thinking_levels(path, *, timeout=6.0, force=False, fetch=None) -> ThinkingLevelsPoll:
     """Fetch Google's thinking docs, parse the levels table and save it at ``path``; the model catalog poll calls this
     (never a request). Skipped while the saved table is younger than ``GEMINI_THINKING_POLL_TTL_SECONDS`` unless
-    ``force``. Returns how many models it read (0 when skipped or nothing parsed; the saved / built-in table stays).
+    ``force``. Returns a :class:`ThinkingLevelsPoll`: how many models it read (0 when skipped or nothing parsed; the
+    saved / built-in table stays) and the level names this poll saw for the first time.
     ``fetch(url, timeout)`` returns the page text (tests)."""
     import json
     import os
@@ -196,7 +239,8 @@ def poll_gemini_thinking_levels(path, *, timeout=6.0, force=False, fetch=None) -
     global _POLLED_THINKING_LEVELS, _POLLED_THINKING_AT, _POLLED_THINKING_PATH
     use_polled_thinking_levels(path)
     if not force and _POLLED_THINKING_LEVELS and time.time() - _POLLED_THINKING_AT < GEMINI_THINKING_POLL_TTL_SECONDS:
-        return 0
+        return ThinkingLevelsPoll()
+    known_before = set(all_thinking_levels())
     if fetch is None:
         def fetch(url, seconds):
             import requests
@@ -221,8 +265,26 @@ def poll_gemini_thinking_levels(path, *, timeout=6.0, force=False, fetch=None) -
         except Exception:
             pass                                 # this session still uses what it read
         _POLLED_THINKING_LEVELS, _POLLED_THINKING_AT, _POLLED_THINKING_PATH = parsed, now, path
-        return len(parsed)
-    return 0
+        new_levels = {}
+        for name, levels in sorted(parsed.items()):
+            for level in levels:
+                if level not in known_before:
+                    new_levels.setdefault(level, []).append(name)
+        return ThinkingLevelsPoll(len(parsed), new_levels)
+    return ThinkingLevelsPoll()
+
+
+def new_thinking_levels_message(new_levels) -> str:
+    """The log line for level names a poll found for the first time ('' when there are none), e.g.
+    ``🧠 New Gemini thinking level found and added: ultra (gemini-5-krypton)``."""
+    if not new_levels:
+        return ""
+    parts = []
+    for level, models in new_levels.items():
+        shown = ", ".join(models[:3]) + (f", +{len(models) - 3} more" if len(models) > 3 else "")
+        parts.append(f"{level} ({shown})")
+    noun = "level" if len(new_levels) == 1 else "levels"
+    return f"🧠 New Gemini thinking {noun} found and added: " + "; ".join(parts)
 
 
 def gemini_supported_thinking_levels(model) -> tuple:
@@ -260,9 +322,10 @@ def gemini_thinking_level(model, level) -> str:
     """The level to send for *model*: unknown values become ``high``; a level the model does not accept
     (:func:`gemini_supported_thinking_levels`) becomes the nearest one it does: ``xhigh`` and ``medium`` go up to
     ``high``, ``minimal`` to ``low`` and ``low`` to ``minimal`` where those exist, else the closest end. Models that
-    do not use levels get the value unchanged."""
+    do not use levels get the value unchanged. A level the catalog poll found in Google's table (beyond the built-in
+    five) is valid too; a model that does not list it gets its highest level."""
     level = str(level or '').strip().lower()
-    if level not in GEMINI_THINKING_LEVELS:
+    if level not in all_thinking_levels():
         level = 'high'
     supported = gemini_supported_thinking_levels(model)
     if not supported or level in supported:

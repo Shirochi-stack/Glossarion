@@ -1323,12 +1323,25 @@ def coerce(key: str, value):
     return value
 
 
+def runtime_choices(key: str) -> tuple:
+    """Allowed values a setting gains at runtime: ``thinking_level`` takes the new Gemini levels the model catalog
+    poll found in Google's table."""
+    if key == "thinking_level":
+        try:
+            from gemini_policy import all_thinking_levels
+            return tuple(all_thinking_levels())
+        except Exception:
+            return ()
+    return ()
+
+
 def choice_values(key: str):
-    """The stored values of a setting's choices (labels dropped), or None."""
+    """The stored values of a setting's choices (labels dropped), or None; plus its ``runtime_choices``."""
     choices = spec(key).choices
     if not choices:
         return None
-    return tuple(c[0] if isinstance(c, tuple) and len(c) == 2 else c for c in choices)
+    values = tuple(c[0] if isinstance(c, tuple) and len(c) == 2 else c for c in choices)
+    return values + tuple(value for value in runtime_choices(key) if value not in values)
 
 
 def evaluate_rule(rule_id: str, config):
