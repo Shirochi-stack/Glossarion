@@ -2328,6 +2328,9 @@ def test_the_native_message_ends_the_recovered_reason_of_its_own_run_only(tmp_pa
         elif kind == "gpu":
             reason, base = service.gpu_fallback()["reason"], svc.CRASH_REASON
         else:
+            # npu_failure reads this run's stage 1 first, which start() runs on a background thread: run it here
+            # (as the other start-crash test does) so the answer never depends on that thread's timing
+            service.run_npu_check()
             reason, base = service.npu_failure()[1], svc.NPU_START_CRASH_REASON
         # e.g. "Glossarion closed while the NPU + GPU was running this model: ggml-backend-meta.cpp:635: unsupported …"
         assert reason == (f"{base}: {NATIVE}" if same_run else base)
