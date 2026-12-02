@@ -20,7 +20,7 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.dialogs import close_dialog
 from glossarion_mobile.ui.theme import HIT_TARGET
 
-__all__ = ["ALL_CHAPTERS", "ALL_CHARACTERS", "ImagesGallery", "THUMB_SIZE"]
+__all__ = ["ALL_CHAPTERS", "ALL_CHARACTERS", "ImageViewer", "ImagesGallery", "THUMB_SIZE"]
 
 log = logging.getLogger("glossarion.library.ui")
 
@@ -281,10 +281,11 @@ class ImagesGallery:
         self.close()
         return self.open_chapter(image)
 
-    def open_viewer(self, image: Any) -> Optional["_Viewer"]:
+    def open_viewer(self, image: Any) -> Optional["ImageViewer"]:
         if image is None:
             return None
-        viewer = _Viewer(self, image)
+        viewer = ImageViewer(self.ctx, image, key=self.key, go_to_chapter=self.go_to_chapter if self.open_chapter else None,
+                             delete=self.delete_images)
         self.viewer = viewer
         page = self._page or getattr(self.ctx, "page", None)
         if page is not None:
@@ -328,11 +329,16 @@ class ImagesGallery:
             close_dialog(self._page, sheet)
 
 
-class _Viewer:
-    """One image at full size with its details (Delete · Go to chapter · Close)."""
+class ImageViewer:
+    """One image at full size with its details (Delete, Go to chapter, Close). ``image`` has ``path``, ``caption``,
+    ``aspect_ratio`` and ``prompt``; ``go_to_chapter(image)`` and ``delete([image])`` (async, the count deleted)
+    are optional, and a button whose callback is missing is hidden. The gallery and the Characters tab share it."""
 
-    def __init__(self, gallery: ImagesGallery, image: Any) -> None:
-        self.gallery = gallery
+    def __init__(self, ctx: Any, image: Any, *, key: str = "ixg", go_to_chapter: Optional[Callable[[Any], Any]] = None,
+                 delete: Optional[Callable[[Sequence[Any]], Any]] = None) -> None:
+        self.ctx = ctx
+        self.key = key
+        self._delete = delete
         self.image = image
         self._page: Any = None
         data = None
@@ -345,7 +351,7 @@ class _Viewer:
         if image.aspect_ratio:
             details.append(f"Ratio {image.aspect_ratio}")
         picture = (ft.Image(src=data, fit=ft.BoxFit.CONTAIN, border_radius=tokens.RADII["card"],
-                            key=f"{gallery.key}-viewer-image") if data
+                            key=f"{key}-viewer-image") if data
                    else ft.Text("The image file could not be read."))
         self.sheet = ft.BottomSheet(
             content=ft.Container(content=ft.Column([
@@ -354,19 +360,19 @@ class _Viewer:
                 ft.Text(image.prompt, theme_style=ft.TextThemeStyle.BODY_SMALL, selectable=True,
                         color=ft.Colors.ON_SURFACE_VARIANT, visible=bool(image.prompt)),
                 ft.Row([
-                    ft.TextButton(content="📄 Go to chapter", key=f"{gallery.key}-viewer-chapter",
-                                  visible=gallery.open_chapter is not None,
-                                  on_click=lambda e: gallery.go_to_chapter(image)),
-                    ft.TextButton(content="🗑 Delete", key=f"{gallery.key}-viewer-delete",
+                    ft.TextButton(content="📄 Go to chapter", key=f"{key}-viewer-chapter",
+                                  visible=go_to_chapter is not None,
+                                  on_click=lambda e: go_to_chapter(image)),
+                    ft.TextButton(content="🗑 Delete", key=f"{key}-viewer-delete", visible=delete is not None,
                                   style=ft.ButtonStyle(color=ft.Colors.ERROR),
-                                  on_click=lambda e: gallery.ctx.spawn(self.delete())),
-                    ft.TextButton(content="Close", key=f"{gallery.key}-viewer-close", on_click=lambda e: self.close()),
+                                  on_click=lambda e: ctx.spawn(self.delete())),
+                    ft.TextButton(content="Close", key=f"{key}-viewer-close", on_click=lambda e: self.close()),
                 ], alignment=ft.MainAxisAlignment.END, wrap=True),
             ], tight=True, scroll=ft.ScrollMode.AUTO, spacing=8), padding=16),
             show_drag_handle=True, scrollable=True, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH)
 
     async def delete(self) -> int:
-        count = await self.gallery.delete_images([self.image])
+        count = await self._delete([self.image]) if self._delete is not None else 0
         if count:
             self.close()
         return count

@@ -49,7 +49,6 @@ import asyncio
 import logging
 import os
 import threading
-import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
 
@@ -61,7 +60,7 @@ from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard, toggle
-from glossarion_mobile.ui.tools.common import hint_text
+from glossarion_mobile.ui.tools.common import hint_text, recall_workspace, remember_workspace
 
 __all__ = ["ARGOS_REASON", "LAST_PREF", "LEGEND", "NOTEPAD_REASON", "PROVIDERS", "ReviewerBinding", "ReviewerRequest",
            "SdlxliffScreen", "last_workspace", "open_reviewer", "request_open", "sidecar_path_for", "take_request"]
@@ -150,12 +149,7 @@ def last_workspace(prefs: Any, service: Any = None, chats_root: str = "") -> Opt
     newest translated workspace with SDLXLIFF sidecars (``targets.recent_output_targets``) when a job worked
     on it after the reviewer last showed one, else the workspace (and piece) shown last; None when neither
     has sidecars."""
-    saved = None
-    try:
-        saved = prefs.get(LAST_PREF, None) if prefs is not None else None
-    except Exception:
-        saved = None
-    saved = saved if isinstance(saved, dict) and _has_sidecars(saved.get("folder")) else None
+    saved = recall_workspace(prefs, LAST_PREF, _has_sidecars)
     newest = None
     if service is not None:
         try:
@@ -672,7 +666,7 @@ class SdlxliffScreen(Screen):
             if same and saved.get("piece") == name and not opened:
                 return
             source = str(self.request.source or (saved.get("source") if same else "") or "")
-            prefs.set(LAST_PREF, {"folder": self.folder, "source": source, "piece": name, "at": time.time()})
+            remember_workspace(prefs, LAST_PREF, self.folder, source=source, piece=name)
         except Exception:
             log.debug("remembering the SDLXLIFF workspace failed", exc_info=True)
 
