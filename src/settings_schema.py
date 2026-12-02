@@ -609,6 +609,11 @@ DEFAULT_REFS = {
     "single_pass_glossary_header_prompt": "extract_glossary_from_epub:DEFAULT_SINGLE_PASS_GLOSSARY_HEADER_PROMPT",
     # the Auto aspect ratio checklist's default selection (the dialog binds a list literal the generator cannot read)
     "interactive_images_aspect_choices": "interactive_images_core:DEFAULT_ASPECT_CHOICES",
+    # the QA Scanner prompts edited in sub-dialogs (open_qa_prompt_editor): the dialog shows these texts
+    "qa_scanner_settings.ai_truncation_prompt": "qa_scan_runtime:DEFAULT_AI_TRUNCATION_PROMPT",
+    "qa_scanner_settings.ai_image_review_prompt": "prompt_defaults:DEFAULT_QA_IMAGE_REVIEW_PROMPT",
+    "qa_scanner_settings.ai_image_review_picture_prompt": "prompt_defaults:DEFAULT_QA_IMAGE_REVIEW_PICTURE_PROMPT",
+    "qa_scanner_settings.ai_image_redo_prompt": "prompt_defaults:DEFAULT_QA_IMAGE_REDO_PROMPT",
 }
 
 # Defaults computed at runtime on desktop (effective_default returns None for them).
@@ -851,6 +856,10 @@ LABEL_FIXES = {
     "qa_scanner_settings.sdlxliff_tag_retention_threshold": "Minimum source tags retained (0-1, 1 = strict)",
     "qa_scanner_settings.sdlxliff_tag_surplus_tolerance": "Maximum surplus tags allowed (0-1)",
     "qa_scanner_settings.ai_truncation_prompt_role": "AI truncation prompt role",
+    "qa_scanner_settings.ai_truncation_prompt": "Prompt sent to your AI model for each chapter check:",
+    "qa_scanner_settings.ai_image_review_prompt": "AI image review prompt (one request per chapter)",
+    "qa_scanner_settings.ai_image_review_picture_prompt": "AI image review picture prompt (one per picture, {pictures})",
+    "qa_scanner_settings.ai_image_redo_prompt": "AI image redo prompt (the Fix this image request)",
     "ai_hunter_config.enabled": "AI Hunter enabled",
     "ai_hunter_config.language_detection.enabled": "Language detection enabled",
     **{f"ai_hunter_config.thresholds.{name}": f"{name.title()} threshold (%)"

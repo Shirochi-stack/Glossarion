@@ -55,6 +55,10 @@ QA_TABS = (
             ai_truncation_api_call_delay ai_truncation_api_call_delay_max
             ai_truncation_endpoint_url ai_truncation_disable_thinking
         """),
+        ("AI image review", """
+            check_ai_image_review ai_image_review_redo ai_image_review_prompt
+            ai_image_review_picture_prompt ai_image_redo_prompt
+        """),
     )),
     ("Report & speed", (
         ("Report settings", "report_format auto_save_report word_count_min_ratio word_count_max_ratio custom_output_suffixes"),

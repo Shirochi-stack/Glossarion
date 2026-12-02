@@ -1072,3 +1072,149 @@ class BackupBrowserDialog(QDialog):
         if self._on_delete(self.selected_key()):
             self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(item))
             self._refresh_info()
+
+
+def open_qa_prompt_editor(parent, title, label, text, default, on_save, *, role=None, placeholders=None):
+    """The QA Scanner's prompt editor (AI Truncation Detection and AI image review): a dialog with the prompt
+    text, Reset to Default and a Save that hands the text (and the prompt role, when ``role`` is given:
+    'system' or 'user') to ``on_save(text, role)``. ``placeholders``: ``{name: what it is filled with}``, shown
+    as links with a hover tooltip (``qt_widget_helpers.link_described_placeholders``)."""
+    from PySide6.QtWidgets import QButtonGroup, QRadioButton, QTextEdit
+
+    prompt_dlg = QDialog(parent)
+    prompt_dlg.setWindowTitle(title)
+    prompt_dlg.resize(620, 400)
+    prompt_dlg.setStyleSheet("background-color: #1e1e1e; color: white;")
+    playout = QVBoxLayout(prompt_dlg)
+    playout.setContentsMargins(12, 12, 12, 12)
+
+    system_radio = user_radio = None
+    if role is not None:
+        role_row = QWidget()
+        role_h = QHBoxLayout(role_row)
+        role_h.setContentsMargins(0, 0, 0, 6)
+        role_h.setSpacing(12)
+
+        role_label = QLabel("Send prompt as:")
+        role_label.setFont(QFont('Arial', 9))
+        role_label.setStyleSheet("color: #9ca3af;")
+        role_h.addWidget(role_label)
+
+        _radio_style = """
+            QRadioButton {
+                color: #e0e0e0;
+                font-size: 9pt;
+                spacing: 4px;
+            }
+            QRadioButton::indicator {
+                width: 14px;
+                height: 14px;
+            }
+            QRadioButton::indicator:checked {
+                background-color: #4a90d9;
+                border: 2px solid #6bade0;
+                border-radius: 7px;
+            }
+            QRadioButton::indicator:unchecked {
+                background-color: #353535;
+                border: 2px solid #555;
+                border-radius: 7px;
+            }
+        """
+
+        system_radio = QRadioButton("System prompt")
+        system_radio.setStyleSheet(_radio_style)
+        system_radio.setToolTip(
+            "The prompt is sent as a system message (role='system').\n"
+            "Best for models that support system instructions."
+        )
+        user_radio = QRadioButton("User prompt")
+        user_radio.setStyleSheet(_radio_style)
+        user_radio.setToolTip(
+            "The prompt is prepended to the user message (role='user').\n"
+            "Use this for models that ignore or don't support system prompts."
+        )
+        if role == 'user':
+            user_radio.setChecked(True)
+        else:
+            system_radio.setChecked(True)
+
+        role_group = QButtonGroup(prompt_dlg)
+        role_group.addButton(system_radio, 0)
+        role_group.addButton(user_radio, 1)
+        role_h.addWidget(system_radio)
+        role_h.addWidget(user_radio)
+        role_h.addStretch()
+        playout.addWidget(role_row)
+
+    plabel = QLabel(label)
+    plabel.setFont(QFont('Arial', 9))
+    plabel.setStyleSheet("color: #9ca3af;")
+    plabel.setWordWrap(True)
+    playout.addWidget(plabel)
+
+    p_edit = QTextEdit()
+    p_edit.setAcceptRichText(False)
+    p_edit.setPlainText(text)
+    p_edit.setFont(QFont('Consolas', 10))
+    p_edit.setStyleSheet("""
+        QTextEdit {
+            background-color: #2d2d2d;
+            color: #e0e0e0;
+            border: 1px solid #4a5568;
+            border-radius: 3px;
+            padding: 6px;
+        }
+    """)
+    if placeholders:
+        link_described_placeholders(p_edit, placeholders)
+    playout.addWidget(p_edit)
+
+    btn_row = QHBoxLayout()
+    reset_btn = QPushButton("🔄 Reset to Default")
+    reset_btn.setStyleSheet(
+        "QPushButton { background-color: #ffc107; color: black; padding: 6px 14px; "
+        "border-radius: 3px; font-weight: bold; } "
+        "QPushButton:hover { background-color: #e0a800; }"
+    )
+
+    def _reset_all_defaults():
+        reply = QMessageBox.question(
+            prompt_dlg, "Confirm Reset",
+            "Are you sure you want to reset the prompt to its default?\nThis action cannot be undone.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if reply == QMessageBox.Yes:
+            p_edit.setPlainText(default)
+            if system_radio is not None:
+                system_radio.setChecked(True)
+    reset_btn.clicked.connect(_reset_all_defaults)
+    btn_row.addWidget(reset_btn)
+    btn_row.addStretch()
+
+    save_btn = QPushButton("💾 Save")
+    save_btn.setStyleSheet(
+        "QPushButton { background-color: #28a745; color: white; padding: 6px 14px; "
+        "border-radius: 3px; font-weight: bold; } "
+        "QPushButton:hover { background-color: #218838; }"
+    )
+
+    def _save_prompt():
+        new_role = None if role is None else ('user' if user_radio.isChecked() else 'system')
+        on_save(p_edit.toPlainText().strip(), new_role)
+        flash_saved(save_btn, then=prompt_dlg.accept)
+    save_btn.clicked.connect(_save_prompt)
+    btn_row.addWidget(save_btn)
+
+    cancel_btn = QPushButton("Cancel")
+    cancel_btn.setStyleSheet(
+        "QPushButton { background-color: #6c757d; color: white; padding: 6px 14px; "
+        "border-radius: 3px; } "
+        "QPushButton:hover { background-color: #5a6268; }"
+    )
+    cancel_btn.clicked.connect(prompt_dlg.reject)
+    btn_row.addWidget(cancel_btn)
+
+    playout.addLayout(btn_row)
+    prompt_dlg.show()
+    return prompt_dlg

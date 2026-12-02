@@ -12919,6 +12919,15 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                 return
             log(f"   ✅ AI truncation detection complete: {_ai_checked} checked, {_ai_flagged} flagged")
 
+    # ---- AI image review of the Interactive Images pictures (optional; the AI truncation checker's keys) ----
+    if qa_settings.get('check_ai_image_review', False) and not should_stop():
+        try:
+            from qa_image_review_core import run_scan_step as _run_image_review
+            _run_image_review(folder_path, qa_settings, log, should_stop, force_stopped,
+                              overrides_env=_qa_api_overrides_env, config_path=_scan_config_json_path())
+        except Exception as e:
+            log(f"   ⚠️ AI image review failed: {e}")
+
     if qa_settings.get('check_glossary_names', False) and not should_stop():
         try:
             run_glossary_name_check(folder_path, results, qa_settings, log, epub_path=epub_path,

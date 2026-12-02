@@ -184,6 +184,8 @@ def default_qa_scan_settings():
         "truncation_embed_threshold": 30,
         "check_ai_truncation_detection": False,
         "ai_truncation_tail_chars": 400,
+        "check_ai_image_review": False,
+        "ai_image_review_redo": True,
         "check_word_count_ratio": True,
         "check_multiple_headers": True,
         "warn_name_mismatch": True,

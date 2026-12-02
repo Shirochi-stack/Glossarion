@@ -21,7 +21,8 @@ import interactive_images_core as core
 PROGRESS_VERSION = 1
 
 #: Stored statuses; ``stale`` and ``not_built`` are derived.
-STORED_STATUSES = ('pending', 'in_progress', 'completed', 'css_only', 'partial', 'failed', 'rejected', 'skipped')
+STORED_STATUSES = ('pending', 'in_progress', 'completed', 'css_only', 'partial', 'failed', 'rejected', 'skipped',
+                   'qa_failed')
 
 STATUS_ICONS = {
     'completed': '✅',
@@ -29,6 +30,7 @@ STATUS_ICONS = {
     'partial': '⚠️',
     'failed': '❌',
     'rejected': '🚫',
+    'qa_failed': '🔍',
     'skipped': '⏭️',
     'in_progress': '🔄',
     'pending': '❓',
@@ -41,6 +43,7 @@ STATUS_LABELS = {
     'partial': 'Partial',
     'failed': 'Failed',
     'rejected': 'Rejected (text changed)',
+    'qa_failed': 'QA failed',
     'skipped': 'Skipped',
     'in_progress': 'In Progress',
     'pending': 'Pending',
@@ -54,6 +57,7 @@ STATUS_COLORS = {
     'partial': 'orange',
     'failed': 'red',
     'rejected': 'red',
+    'qa_failed': '#e67e22',
     'skipped': '#9aa0a6',
     'in_progress': 'orange',
     'pending': 'white',
@@ -68,6 +72,7 @@ STATUS_GROUPS = {
     'stale': ('stale',),
     'failed': ('failed',),
     'rejected': ('rejected',),
+    'qa_failed': ('qa_failed',),
     'not_built': ('not_built', 'pending', 'in_progress'),
 }
 #: The stats chips, in order: (group, label, colour) (desktop tab and mobile Images tab).
@@ -78,6 +83,7 @@ STAT_CHIPS = (
     ('stale', "🕒 Stale", '#d69e2e'),
     ('failed', "❌ Failed", '#e74c3c'),
     ('rejected', "🚫 Rejected", '#e74c3c'),
+    ('qa_failed', "🔍 QA failed", '#e67e22'),
     ('not_built', "⬜ Not built", '#5a9fd4'),
 )
 #: Statuses "Build pending" leaves alone (when not stale).
@@ -439,7 +445,7 @@ def entry_status(model, chapter, entry=None):
     if not isinstance(entry, dict):
         return 'not_built', False
     status = str(entry.get('status') or 'pending')
-    if status in ('completed', 'css_only', 'partial') and entry.get('source_hash'):
+    if status in ('completed', 'css_only', 'partial', 'qa_failed') and entry.get('source_hash'):
         if model.current_hash(chapter) != entry.get('source_hash'):
             return 'stale', True
         # rewritten with the same text (a retranslation that came out identical): the insertions are gone
@@ -832,7 +838,7 @@ def delete_gallery_images(output_dir, items):
 
 
 #: Statuses "Retry failed" rebuilds.
-RETRY_STATUSES = ('failed', 'partial', 'rejected')
+RETRY_STATUSES = ('failed', 'partial', 'rejected', 'qa_failed')
 
 #: Row actions of the Progress Manager tab (desktop context menu) and the mobile Images tab (row sheet /
 #: selection bar), in menu order: id -> label.
