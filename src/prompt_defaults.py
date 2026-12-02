@@ -129,6 +129,29 @@ CSS only: no JavaScript, no @import, no external URLs.
 Every selector starts with .glx-book or a .glx- class; @keyframes names start with glx-.
 Reply with the stylesheet in one css code block."""
 
+# AI image QA review (QA Scanner settings; qa_image_review_core). DRAFT wording, pending the owner's approval.
+# One request per chapter: {pictures} is one "picture text" per picture of the chapter, the images follow the
+# request (the reference images, then the pictures in the same order). A line that holds a placeholder is removed
+# when the placeholder expands to nothing.
+DEFAULT_QA_IMAGE_REVIEW_PROMPT = """Review the pictures drawn for the novel chapter "{chapter_title}".
+Images attached: the character references first, then the pictures, in the order listed below.
+{reference_list}
+Flag a picture if a character does not match the profile and references (hair, eyes, clothes, build) unless the scene or text calls for it, or if the drawing is wrong: missing, extra or merged fingers, extra knees or toes, broken limbs.
+{glossary_entries}
+{character_profiles}
+{pictures}
+Reply with JSON only: {"results":[{"file":"file name","passed":true,"issues":["what is wrong"]}]}"""
+
+DEFAULT_QA_IMAGE_REVIEW_PICTURE_PROMPT = """Picture {n}: {file}
+Scene: {scene_prompt}
+Characters: {characters}
+Text around it:
+{context}"""
+
+DEFAULT_QA_IMAGE_REDO_PROMPT = """Redo this picture and fix these problems: {issues}
+Keep everything else the same.
+{reference_list}"""
+
 # "Fix this image" presets (Gallery: right-click a picture > Fix this image): (name, text). The first one is the
 # default. The chosen text, as the user leaves it in the dialog, is the whole text of the image-edit request (the
 # current picture goes with it, last); nothing is added to it. {reference_list} lists the character reference
@@ -337,6 +360,30 @@ PROMPT_INPUT_PLACEHOLDERS = {
         'translated_text': "the translated chapter text of each mapped pair.",
         'raw_filename': "the raw HTML file name of each mapped pair.",
         'translated_filename': "the translated HTML file name of each mapped pair.",
+    },
+    # the AI image QA review prompts (QA Scanner settings), by the settings key
+    'qa_scanner_settings.ai_image_review_prompt': {
+        'chapter_title': "the title of the chapter the pictures belong to.",
+        'reference_list': "one line per attached character reference image (the Interactive Images reference "
+                          "line text); removed when there are none.",
+        'glossary_entries': "the glossary line of each character in the pictures (removed when there is none).",
+        'character_profiles': "the profile of each character in the pictures (removed when there is none).",
+        'pictures': "one picture text (the picture prompt) for each picture of the chapter, in the order of the "
+                    "attached pictures.",
+    },
+    'qa_scanner_settings.ai_image_review_picture_prompt': {
+        'n': "the number of the picture in the request (1, 2, ...).",
+        'file': "the picture's file name; the reply names each picture by it.",
+        'scene_prompt': "what the Interactive Images planner asked this picture to show.",
+        'characters': "the characters in this picture.",
+        'context': "the chapter paragraphs around the picture.",
+    },
+    'qa_scanner_settings.ai_image_redo_prompt': {
+        'issues': "what the review found wrong with the picture.",
+        'scene_prompt': "what the Interactive Images planner asked this picture to show.",
+        'characters': "the characters in this picture.",
+        'reference_list': "one line per character reference image sent before the picture (removed when there "
+                          "are none).",
     },
 }
 

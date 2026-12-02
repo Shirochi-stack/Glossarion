@@ -306,6 +306,7 @@ app_files = [
     ('interactive_css_presets.py', '.'),
     ('interactive_images_core.py', '.'),
     ('interactive_images_progress_core.py', '.'),
+    ('qa_image_review_core.py', '.'),
     ('interactive_images_runner.py', '.'),
     ('interactive_images_gui.py', '.'),
     # Mobile rewrite U6: the Glossary Editor document, the main window's glossary file actions and the
@@ -552,6 +553,7 @@ app_modules = [
     'interactive_css_presets',
     'interactive_images_core',
     'interactive_images_progress_core',
+    'qa_image_review_core',
     'interactive_images_runner',
     'interactive_images_gui',
     # Mobile rewrite U6: the Glossary Editor document, the main window's glossary file actions and the

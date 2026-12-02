@@ -6470,6 +6470,379 @@ _LONG_DECODE_SCHEMA = {'src/settings_schema_data.py': [("     'var_names': ('fuz
 # gemini_policy.new_gemini_api_client, pinned to the v1beta Developer API version
 _GENAI3_BATCH_CLIENT = [('\n                client = genai.Client(api_key=api_key)\n', '\n                from gemini_policy import new_gemini_api_client\n                client = new_gemini_api_client(api_key, genai)\n'), ('\n            client = genai.Client(api_key=api_key)\n', '\n            from gemini_policy import new_gemini_api_client\n            client = new_gemini_api_client(api_key, genai)\n')]
 
+# 2026-12-02 AI image QA review (QA Scanner, optional): check_ai_image_review / ai_image_review_redo and the three prompts
+# (ai_image_review_prompt, ai_image_review_picture_prompt, ai_image_redo_prompt); the AI truncation prompt dialog became
+# qt_widget_helpers.open_qa_prompt_editor (shared with the new prompts)
+_QA_IMAGE_REVIEW_GUI = [((
+  '\n'
+  '            def _open_prompt_editor():\n'
+  '                prompt_dlg = QDialog(dialog)\n'
+  '                prompt_dlg.setWindowTitle("AI Truncation Detection — Edit Prompt")\n'
+  '                prompt_dlg.resize(620, 400)\n'
+  '                prompt_dlg.setStyleSheet("background-color: #1e1e1e; color: white;")\n'
+  '                playout = QVBoxLayout(prompt_dlg)\n'
+  '                playout.setContentsMargins(12, 12, 12, 12)\n'
+  '\n'
+  '                # ─── Prompt role toggle (System / User) ───\n'
+  '                role_row = QWidget()\n'
+  '                role_h = QHBoxLayout(role_row)\n'
+  '                role_h.setContentsMargins(0, 0, 0, 6)\n'
+  '                role_h.setSpacing(12)\n'
+  '\n'
+  '                role_label = QLabel("Send prompt as:")\n'
+  "                role_label.setFont(QFont('Arial', 9))\n"
+  '                role_label.setStyleSheet("color: #9ca3af;")\n'
+  '                role_h.addWidget(role_label)\n'
+  '\n'
+  '                _radio_style = """\n'
+  '                    QRadioButton {\n'
+  '                        color: #e0e0e0;\n'
+  '                        font-size: 9pt;\n'
+  '                        spacing: 4px;\n'
+  '                    }\n'
+  '                    QRadioButton::indicator {\n'
+  '                        width: 14px;\n'
+  '                        height: 14px;\n'
+  '                    }\n'
+  '                    QRadioButton::indicator:checked {\n'
+  '                        background-color: #4a90d9;\n'
+  '                        border: 2px solid #6bade0;\n'
+  '                        border-radius: 7px;\n'
+  '                    }\n'
+  '                    QRadioButton::indicator:unchecked {\n'
+  '                        background-color: #353535;\n'
+  '                        border: 2px solid #555;\n'
+  '                        border-radius: 7px;\n'
+  '                    }\n'
+  '                """\n'
+  '\n'
+  '                system_radio = QRadioButton("System prompt")\n'
+  '                system_radio.setStyleSheet(_radio_style)\n'
+  '                system_radio.setToolTip(\n'
+  '                    "The prompt is sent as a system message (role=\'system\').\\n"\n'
+  '                    "Best for models that support system instructions."\n'
+  '                )\n'
+  '                user_radio = QRadioButton("User prompt")\n'
+  '                user_radio.setStyleSheet(_radio_style)\n'
+  '                user_radio.setToolTip(\n'
+  '                    "The prompt is prepended to the user message (role=\'user\').\\n"\n'
+  '                    "Use this for models that ignore or don\'t support system prompts."\n'
+  '                )\n'
+  '\n'
+  "                if _ai_trunc_prompt_role_holder[0] == 'user':\n"
+  '                    user_radio.setChecked(True)\n'
+  '                else:\n'
+  '                    system_radio.setChecked(True)\n'
+  '\n'
+  '                role_group = QButtonGroup(prompt_dlg)\n'
+  '                role_group.addButton(system_radio, 0)\n'
+  '                role_group.addButton(user_radio, 1)\n'
+  '                role_h.addWidget(system_radio)\n'
+  '                role_h.addWidget(user_radio)\n'
+  '                role_h.addStretch()\n'
+  '                playout.addWidget(role_row)\n'
+  '\n'
+  '                plabel = QLabel("Prompt sent to your AI model for each chapter check:")\n'
+  "                plabel.setFont(QFont('Arial', 9))\n"
+  '                plabel.setStyleSheet("color: #9ca3af;")\n'
+  '                playout.addWidget(plabel)\n'
+  '\n'
+  '                p_edit = QTextEdit()\n'
+  '                p_edit.setPlainText(_ai_trunc_prompt_holder[0])\n'
+  "                p_edit.setFont(QFont('Consolas', 10))\n"
+  '                p_edit.setStyleSheet("""\n'
+  '                    QTextEdit {\n'
+  '                        background-color: #2d2d2d;\n'
+  '                        color: #e0e0e0;\n'
+  '                        border: 1px solid #4a5568;\n'
+  '                        border-radius: 3px;\n'
+  '                        padding: 6px;\n'
+  '                    }\n'
+  '                """)\n'
+  '                playout.addWidget(p_edit)\n'
+  '\n'
+  '                btn_row = QHBoxLayout()\n'
+  '                reset_btn = QPushButton("🔄 Reset to Default")\n'
+  '                reset_btn.setStyleSheet(\n'
+  '                    "QPushButton { background-color: #ffc107; color: black; padding: 6px 14px; "\n'
+  '                    "border-radius: 3px; font-weight: bold; } "\n'
+  '                    "QPushButton:hover { background-color: #e0a800; }"\n'
+  '                )\n'
+  '                def _reset_all_defaults():\n'
+  '                    reply = QMessageBox.question(\n'
+  '                        prompt_dlg, "Confirm Reset",\n'
+  '                        "Are you sure you want to reset the prompt to its default?\\nThis action cannot be undone.",\n'
+  '                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No\n'
+  '                    )\n'
+  '                    if reply == QMessageBox.Yes:\n'
+  '                        p_edit.setPlainText(_ai_trunc_default_prompt)\n'
+  '                        system_radio.setChecked(True)\n'
+  '                reset_btn.clicked.connect(_reset_all_defaults)\n'
+  '                btn_row.addWidget(reset_btn)\n'
+  '                btn_row.addStretch()\n'
+  '\n'
+  '                save_btn = QPushButton("💾 Save")\n'
+  '                save_btn.setStyleSheet(\n'
+  '                    "QPushButton { background-color: #28a745; color: white; padding: 6px 14px; "\n'
+  '                    "border-radius: 3px; font-weight: bold; } "\n'
+  '                    "QPushButton:hover { background-color: #218838; }"\n'
+  '                )\n'
+  '                def _save_prompt():\n'
+  '                    _ai_trunc_prompt_holder[0] = p_edit.toPlainText().strip()\n'
+  "                    _ai_trunc_prompt_role_holder[0] = 'user' if user_radio.isChecked() else 'system'\n"
+  '                    # Update status label\n'
+  "                    if _ai_trunc_prompt_holder[0] != _ai_trunc_default_prompt or _ai_trunc_prompt_role_holder[0] != 'system':\n"
+  '                        prompt_status_label.setText(f"(custom prompt, {_ai_trunc_prompt_role_holder[0]} role)")\n'
+  '                        prompt_status_label.setStyleSheet("color: #f0ad4e;")\n'
+  '                    else:\n'
+  '                        prompt_status_label.setText("(using default prompt)")\n'
+  '                        prompt_status_label.setStyleSheet("color: #808080;")\n'
+  '                    prompt_dlg.accept()\n'
+  '                save_btn.clicked.connect(_save_prompt)\n'
+  '                btn_row.addWidget(save_btn)\n'
+  '\n'
+  '                cancel_btn = QPushButton("Cancel")\n'
+  '                cancel_btn.setStyleSheet(\n'
+  '                    "QPushButton { background-color: #6c757d; color: white; padding: 6px 14px; "\n'
+  '                    "border-radius: 3px; } "\n'
+  '                    "QPushButton:hover { background-color: #5a6268; }"\n'
+  '                )\n'
+  '                cancel_btn.clicked.connect(prompt_dlg.reject)\n'
+  '                btn_row.addWidget(cancel_btn)\n'
+  '\n'
+  '                playout.addLayout(btn_row)\n'
+  '                prompt_dlg.show()\n'
+  '\n'
+  '            edit_prompt_btn.clicked.connect(_open_prompt_editor)\n'),
+  (
+  '\n'
+  '            def _open_prompt_editor():\n'
+  '                from qt_widget_helpers import open_qa_prompt_editor\n'
+  '                def _save(new_text, new_role):\n'
+  '                    _ai_trunc_prompt_holder[0] = new_text\n'
+  '                    _ai_trunc_prompt_role_holder[0] = new_role\n'
+  "                    if new_text != _ai_trunc_default_prompt or new_role != 'system':\n"
+  '                        prompt_status_label.setText(f"(custom prompt, {new_role} role)")\n'
+  '                        prompt_status_label.setStyleSheet("color: #f0ad4e;")\n'
+  '                    else:\n'
+  '                        prompt_status_label.setText("(using default prompt)")\n'
+  '                        prompt_status_label.setStyleSheet("color: #808080;")\n'
+  '\n'
+  '                open_qa_prompt_editor(\n'
+  '                    dialog, "AI Truncation Detection — Edit Prompt",\n'
+  '                    "Prompt sent to your AI model for each chapter check:",\n'
+  '                    _ai_trunc_prompt_holder[0], _ai_trunc_default_prompt, _save,\n'
+  '                    role=_ai_trunc_prompt_role_holder[0])\n'
+  '\n'
+  '            edit_prompt_btn.clicked.connect(_open_prompt_editor)\n')),
+ ((
+  '            ai_api_group.setContentsMargins(20, 0, 0, 0)\n'
+  '            additional_layout.addWidget(ai_api_group)\n'
+  '\n'
+  '            scroll_layout.addSpacing(20)\n'),
+  (
+  '            ai_api_group.setContentsMargins(20, 0, 0, 0)\n'
+  '            additional_layout.addWidget(ai_api_group)\n'
+  '\n'
+  '            yield\n'
+  "            # ---- AI Image Review (Interactive Images pictures): the AI truncation detector's model and keys ----\n"
+  '            additional_layout.addSpacing(10)\n'
+  '            check_ai_image_review_checkbox = self._create_styled_checkbox(\n'
+  '                "AI Image Review (checks the Interactive Images pictures against the characters and for drawing mistakes)"\n'
+  '            )\n'
+  "            check_ai_image_review_checkbox.setChecked(qa_settings.get('check_ai_image_review', False))\n"
+  '            additional_layout.addWidget(check_ai_image_review_checkbox)\n'
+  '\n'
+  '            ai_image_review_desc = QLabel(\n'
+  '                "Sends each chapter\'s Interactive Images pictures to your AI model with their scene prompt, the text around\\n"\n'
+  '                "them, each character\'s glossary line and profile, and the character reference images, and asks which\\n"\n'
+  '                "pictures show a character that does not match, or anatomy errors (fingers, knees, toes, limbs).\\n"\n'
+  '                "A failed picture is marked QA failed in the Progress Manager\'s Interactive Images tab and redone once.\\n"\n'
+  '                "Uses the AI Truncation Detector API Settings above (model, key, key pool, endpoint); no other key settings."\n'
+  '            )\n'
+  "            ai_image_review_desc.setFont(QFont('Arial', 9))\n"
+  '            ai_image_review_desc.setStyleSheet("color: gray;")\n'
+  '            ai_image_review_desc.setWordWrap(True)\n'
+  '            ai_image_review_desc.setMaximumWidth(700)\n'
+  '            ai_image_review_desc.setContentsMargins(20, 0, 0, 0)\n'
+  '            additional_layout.addWidget(ai_image_review_desc)\n'
+  '\n'
+  '            ai_image_redo_checkbox = self._create_styled_checkbox("Redo failed pictures once (the Fix this image request)")\n'
+  "            ai_image_redo_checkbox.setChecked(bool(qa_settings.get('ai_image_review_redo', True)))\n"
+  '            ai_image_redo_row = QHBoxLayout()\n'
+  '            ai_image_redo_row.setContentsMargins(20, 2, 0, 0)\n'
+  '            ai_image_redo_row.addWidget(ai_image_redo_checkbox)\n'
+  '            ai_image_redo_row.addStretch()\n'
+  '            additional_layout.addLayout(ai_image_redo_row)\n'
+  '\n'
+  '            from prompt_defaults import (DEFAULT_QA_IMAGE_REVIEW_PROMPT, DEFAULT_QA_IMAGE_REVIEW_PICTURE_PROMPT,\n'
+  '                                         DEFAULT_QA_IMAGE_REDO_PROMPT, PROMPT_INPUT_PLACEHOLDERS)\n'
+  '            _ai_image_default_prompt = DEFAULT_QA_IMAGE_REVIEW_PROMPT\n'
+  '            _ai_image_picture_default_prompt = DEFAULT_QA_IMAGE_REVIEW_PICTURE_PROMPT\n'
+  '            _ai_image_redo_default_prompt = DEFAULT_QA_IMAGE_REDO_PROMPT\n'
+  "            _ai_image_prompt_holder = [qa_settings.get('ai_image_review_prompt', _ai_image_default_prompt)]\n"
+  '            _ai_image_picture_prompt_holder = [qa_settings.get(\n'
+  "                'ai_image_review_picture_prompt', _ai_image_picture_default_prompt)]\n"
+  "            _ai_image_redo_prompt_holder = [qa_settings.get('ai_image_redo_prompt', _ai_image_redo_default_prompt)]\n"
+  '\n'
+  '            ai_image_btn_row = QWidget()\n'
+  '            ai_image_btn_layout = QHBoxLayout(ai_image_btn_row)\n'
+  '            ai_image_btn_layout.setContentsMargins(20, 2, 0, 0)\n'
+  '            ai_image_btn_layout.setSpacing(8)\n'
+  '            ai_image_prompt_buttons = []\n'
+  '            for _btn_text, _btn_title, _btn_label, _btn_holder, _btn_default, _btn_key in (\n'
+  '                ("✏️  Review Prompt", "AI Image Review — Edit Review Prompt",\n'
+  '                 "Prompt sent to your AI model for each chapter\'s pictures (the pictures follow it):",\n'
+  "                 _ai_image_prompt_holder, _ai_image_default_prompt, 'ai_image_review_prompt'),\n"
+  '                ("✏️  Picture Prompt", "AI Image Review — Edit Picture Prompt",\n'
+  '                 "Text of each picture inside the review prompt ({pictures}):",\n'
+  "                 _ai_image_picture_prompt_holder, _ai_image_picture_default_prompt, 'ai_image_review_picture_prompt'),\n"
+  '                ("✏️  Redo Prompt", "AI Image Review — Edit Redo Prompt",\n'
+  '                 "Fix this image request that redoes a failed picture (the picture follows it):",\n'
+  "                 _ai_image_redo_prompt_holder, _ai_image_redo_default_prompt, 'ai_image_redo_prompt'),\n"
+  '            ):\n'
+  '                _image_prompt_btn = QPushButton(_btn_text)\n'
+  '                _image_prompt_btn.setFixedWidth(150)\n'
+  '                _image_prompt_btn.setStyleSheet(edit_prompt_btn.styleSheet())\n'
+  '                _image_prompt_btn.setToolTip("Edit this prompt; placeholders show what they are filled with on hover.")\n'
+  '\n'
+  '                def _open_image_prompt_editor(_checked=False, t=_btn_title, lab=_btn_label, holder=_btn_holder,\n'
+  '                                              default=_btn_default, key=_btn_key):\n'
+  '                    from qt_widget_helpers import open_qa_prompt_editor\n'
+  '                    def _save(new_text, _role):\n'
+  '                        holder[0] = new_text\n'
+  '                    open_qa_prompt_editor(\n'
+  '                        dialog, t, lab, holder[0], default, _save,\n'
+  "                        placeholders=PROMPT_INPUT_PLACEHOLDERS['qa_scanner_settings.' + key])\n"
+  '                _image_prompt_btn.clicked.connect(_open_image_prompt_editor)\n'
+  '                ai_image_btn_layout.addWidget(_image_prompt_btn)\n'
+  '                ai_image_prompt_buttons.append(_image_prompt_btn)\n'
+  '            ai_image_btn_layout.addStretch()\n'
+  '            additional_layout.addWidget(ai_image_btn_row)\n'
+  '\n'
+  '            def _toggle_ai_image_review(checked):\n'
+  '                ai_image_redo_checkbox.setEnabled(checked)\n'
+  '                for _image_prompt_btn in ai_image_prompt_buttons:\n'
+  '                    _image_prompt_btn.setEnabled(checked)\n'
+  '\n'
+  '            def _persist_ai_image_review_toggle(checked):\n'
+  '                """Persist the toggle on click (see _persist_ai_truncation_toggle)."""\n'
+  '                try:\n'
+  "                    qa_cfg = self.config.setdefault('qa_scanner_settings', {})\n"
+  "                    qa_cfg['check_ai_image_review'] = bool(checked)\n"
+  "                    qa_settings['check_ai_image_review'] = bool(checked)\n"
+  '                    try:\n'
+  "                        os.environ['QA_SCANNER_SETTINGS_JSON'] = self._get_qa_scanner_settings_json()\n"
+  '                    except Exception:\n'
+  "                        os.environ['QA_SCANNER_SETTINGS_JSON'] = json.dumps(qa_cfg, ensure_ascii=False)\n"
+  '                    self.save_config(show_message=False)\n'
+  '                except Exception:\n'
+  '                    pass\n'
+  '\n'
+  '            def _sync_ai_api_section(_checked=False):\n'
+  '                # the API settings above serve the AI truncation detector and the image review\n'
+  '                _toggle_ai_api_section(check_ai_truncation_checkbox.isChecked()\n'
+  '                                       or check_ai_image_review_checkbox.isChecked())\n'
+  '\n'
+  '            check_ai_image_review_checkbox.toggled.connect(_toggle_ai_image_review)\n'
+  '            check_ai_image_review_checkbox.toggled.connect(_persist_ai_image_review_toggle)\n'
+  '            check_ai_image_review_checkbox.toggled.connect(_sync_ai_api_section)\n'
+  '            check_ai_truncation_checkbox.toggled.connect(_sync_ai_api_section)\n'
+  '            _toggle_ai_image_review(check_ai_image_review_checkbox.isChecked())\n'
+  '            _sync_ai_api_section()\n'
+  '\n'
+  '            scroll_layout.addSpacing(20)\n')),
+ ((
+  "                        'ai_truncation_endpoint_url': (ai_url_entry, lambda x: x.text().strip()),\n"
+  "                        'ai_truncation_disable_thinking': (ai_disable_thinking_check, lambda x: x.isChecked()),\n"
+  "                        'word_count_min_ratio': (ratio_min_spin, lambda x: x.currentText()),\n"
+  "                        'word_count_max_ratio': (ratio_max_spin, lambda x: x.currentText()),\n"),
+  (
+  "                        'ai_truncation_endpoint_url': (ai_url_entry, lambda x: x.text().strip()),\n"
+  "                        'ai_truncation_disable_thinking': (ai_disable_thinking_check, lambda x: x.isChecked()),\n"
+  "                        'check_ai_image_review': (check_ai_image_review_checkbox, lambda x: x.isChecked()),\n"
+  "                        'ai_image_review_redo': (ai_image_redo_checkbox, lambda x: x.isChecked()),\n"
+  "                        'ai_image_review_prompt': (_ai_image_prompt_holder, lambda x: x[0]),\n"
+  "                        'ai_image_review_picture_prompt': (_ai_image_picture_prompt_holder, lambda x: x[0]),\n"
+  "                        'ai_image_redo_prompt': (_ai_image_redo_prompt_holder, lambda x: x[0]),\n"
+  "                        'word_count_min_ratio': (ratio_min_spin, lambda x: x.currentText()),\n"
+  "                        'word_count_max_ratio': (ratio_max_spin, lambda x: x.currentText()),\n")),
+ ((
+  "                    ('ai_truncation_endpoint_url', ai_url_entry, ''),\n"
+  "                    ('ai_truncation_disable_thinking', ai_disable_thinking_check, False),\n"
+  "                    ('word_count_min_ratio', ratio_min_spin, 'Auto'),\n"
+  "                    ('word_count_max_ratio', ratio_max_spin, 'Auto'),\n"),
+  (
+  "                    ('ai_truncation_endpoint_url', ai_url_entry, ''),\n"
+  "                    ('ai_truncation_disable_thinking', ai_disable_thinking_check, False),\n"
+  "                    ('check_ai_image_review', check_ai_image_review_checkbox, False),\n"
+  "                    ('ai_image_review_redo', ai_image_redo_checkbox, True),\n"
+  "                    ('word_count_min_ratio', ratio_min_spin, 'Auto'),\n"
+  "                    ('word_count_max_ratio', ratio_max_spin, 'Auto'),\n")),
+ ((
+  '                _apply(lambda: _ai_trunc_prompt_role_holder.__setitem__(\n'
+  "                    0, s.get('ai_truncation_prompt_role', _ai_trunc_prompt_role_holder[0])))\n"
+  '\n'
+  '                # --- Per-cache size spinboxes ---\n'),
+  (
+  '                _apply(lambda: _ai_trunc_prompt_role_holder.__setitem__(\n'
+  "                    0, s.get('ai_truncation_prompt_role', _ai_trunc_prompt_role_holder[0])))\n"
+  '                # --- AI image review prompt holders (edited via sub-dialogs) ---\n'
+  "                for _holder, _key in ((_ai_image_prompt_holder, 'ai_image_review_prompt'),\n"
+  "                                      (_ai_image_picture_prompt_holder, 'ai_image_review_picture_prompt'),\n"
+  "                                      (_ai_image_redo_prompt_holder, 'ai_image_redo_prompt')):\n"
+  '                    _apply(lambda h=_holder, k=_key: h.__setitem__(0, s.get(k, h[0])))\n'
+  '\n'
+  '                # --- Per-cache size spinboxes ---\n')),
+ ((
+  '                    _ai_trunc_prompt_holder[0] = _ai_trunc_default_prompt\n'
+  "                    _ai_trunc_prompt_role_holder[0] = 'system'\n"
+  "                    ai_key_entry.setText('')\n"
+  "                    ai_model_combo.setCurrentText('')\n"),
+  (
+  '                    _ai_trunc_prompt_holder[0] = _ai_trunc_default_prompt\n'
+  "                    _ai_trunc_prompt_role_holder[0] = 'system'\n"
+  '                    check_ai_image_review_checkbox.setChecked(False)\n'
+  '                    ai_image_redo_checkbox.setChecked(True)\n'
+  '                    _ai_image_prompt_holder[0] = _ai_image_default_prompt\n'
+  '                    _ai_image_picture_prompt_holder[0] = _ai_image_picture_default_prompt\n'
+  '                    _ai_image_redo_prompt_holder[0] = _ai_image_redo_default_prompt\n'
+  "                    ai_key_entry.setText('')\n"
+  "                    ai_model_combo.setCurrentText('')\n"))]
+
+_QA_IMAGE_REVIEW_SCANNER = [((
+  '            log(f"   ✅ AI truncation detection complete: {_ai_checked} checked, {_ai_flagged} flagged")\n'
+  '\n'
+  "    if qa_settings.get('check_glossary_names', False) and not should_stop():\n"
+  '        try:\n'),
+  (
+  '            log(f"   ✅ AI truncation detection complete: {_ai_checked} checked, {_ai_flagged} flagged")\n'
+  '\n'
+  "    # ---- AI image review of the Interactive Images pictures (optional; the AI truncation checker's keys) ----\n"
+  "    if qa_settings.get('check_ai_image_review', False) and not should_stop():\n"
+  '        try:\n'
+  '            from qa_image_review_core import run_scan_step as _run_image_review\n'
+  '            _run_image_review(folder_path, qa_settings, log, should_stop, force_stopped,\n'
+  '                              overrides_env=_qa_api_overrides_env, config_path=_scan_config_json_path())\n'
+  '        except Exception as e:\n'
+  '            log(f"   ⚠️ AI image review failed: {e}")\n'
+  '\n'
+  "    if qa_settings.get('check_glossary_names', False) and not should_stop():\n"
+  '        try:\n'))]
+
+_QA_IMAGE_REVIEW_RUNTIME = [((
+  '        "check_ai_truncation_detection": False,\n'
+  '        "ai_truncation_tail_chars": 400,\n'
+  '        "check_word_count_ratio": True,\n'
+  '        "check_multiple_headers": True,\n'),
+  (
+  '        "check_ai_truncation_detection": False,\n'
+  '        "ai_truncation_tail_chars": 400,\n'
+  '        "check_ai_image_review": False,\n'
+  '        "ai_image_review_redo": True,\n'
+  '        "check_word_count_ratio": True,\n'
+  '        "check_multiple_headers": True,\n'))]
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -8251,6 +8624,20 @@ APPROVED = (
                 "through gemini_policy.new_gemini_api_client",
         "source": {
             "src/async_api_processor.py": _GENAI3_BATCH_CLIENT,
+        },
+        "values": {},
+    },
+    {
+        "date": "2026-12-02",
+        "what": "New QA Scanner step 'AI Image Review' (check_ai_image_review, off; ai_image_review_redo, on; the "
+                "prompts ai_image_review_prompt / ai_image_review_picture_prompt / ai_image_redo_prompt): the "
+                "Interactive Images pictures are reviewed by the AI truncation checker's model and keys, failed ones "
+                "marked QA failed and redone once. The AI truncation prompt editor is qt_widget_helpers."
+                "open_qa_prompt_editor (the same dialog, now also saving with the Save sound)",
+        "source": {
+            "src/QA_Scanner_GUI.py": _QA_IMAGE_REVIEW_GUI,
+            "src/qa_scan_runtime.py": _QA_IMAGE_REVIEW_RUNTIME,
+            "src/scan_html_folder.py": _QA_IMAGE_REVIEW_SCANNER,
         },
         "values": {},
     },
