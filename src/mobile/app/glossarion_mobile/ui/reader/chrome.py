@@ -22,6 +22,7 @@ glossary · Ask in chat.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from typing import Any, Callable, Mapping, Optional
 
 import flet as ft
@@ -78,6 +79,9 @@ def _icon_button(icon: Any, tooltip: str, handler: Callable[..., Any], key: str)
     return ft.IconButton(icon=icon, tooltip=tooltip, on_click=handler, size_constraints=HIT_TARGET, key=key)
 
 
+AUTO_HIDE_SECONDS = 1.0  # the bars fade out this long after the last interaction (a tap, a swipe, a control)
+
+
 class ReaderChrome:
     def __init__(
         self,
@@ -94,11 +98,21 @@ class ReaderChrome:
         on_slider: Callable[[int], Any],
         narrow: bool = False,
         on_details: Optional[Callable[..., Any]] = None,
+        auto_hide: Optional[float] = AUTO_HIDE_SECONDS,
+        can_hide: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.on_mode = on_mode
         self.on_slider = on_slider
         self.visible = True
+        self.auto_hide = auto_hide  # seconds after the last interaction; None turns the auto-hide off
+        self.can_hide = can_hide  # False while something else (a selection, a loading book) needs the bars
+        self.held = False  # a finger is on a bar (a press, a slider drag): the bars stay up
+        self._hide_task: Optional[asyncio.Future] = None
         self._fade_task: Optional[asyncio.Task] = None
+        on_back, on_search, on_more, on_prev, on_next, on_chapters, on_aa, on_translate = (
+            self._touching(h) for h in (on_back, on_search, on_more, on_prev, on_next, on_chapters, on_aa,
+                                        on_translate))
+        on_details = self._touching(on_details)
         self.narrow = narrow
         self.chapter_title = ft.Text("", theme_style=ft.TextThemeStyle.TITLE_SMALL, max_lines=1,
                                      overflow=ft.TextOverflow.ELLIPSIS, key="reader-chapter-title")
@@ -118,6 +132,7 @@ class ReaderChrome:
         # ⓘ stays tappable when the book has no Book page: the tap says why (an unavailable row's InfoSheet)
         self.details_button = _icon_button(ft.Icons.INFO_OUTLINE, DETAILS_TOOLTIP, on_details, "reader-details") \
             if on_details is not None else None
+        self.toc_button = _icon_button(ft.Icons.TOC, "Chapters", on_chapters, "reader-toc")
         self.search_button = _icon_button(ft.Icons.SEARCH, "Search", on_search, "reader-search")
         self.more_button = _icon_button(ft.Icons.MORE_VERT, "More", on_more, "reader-more")
         self.top = ft.Container(
@@ -126,12 +141,15 @@ class ReaderChrome:
             animate_opacity=FADE_MS,
             opacity=1.0,
             content=ft.SafeArea(
-                content=ft.Column(
+                content=self._press_guard(ft.Column(
                     [
                         ft.Row(
                             [
                                 _icon_button(ft.Icons.ARROW_BACK, "Back", on_back, "reader-back"),
                                 ft.Column([self.chapter_title, self.book_title], spacing=0, expand=True, tight=True),
+                                # the Chapters list from the top bar at every width (a drawer, or the side panel
+                                # on a wide screen), like the e-reader apps; the bottom row keeps its ☰ too
+                                self.toc_button,
                                 *([self.details_button] if self.details_button is not None else []),
                                 self.search_button,
                                 self.more_button,
@@ -143,12 +161,13 @@ class ReaderChrome:
                     ],
                     spacing=2,
                     tight=True,
-                ),
+                )),
                 avoid_intrusions_bottom=False,
             ),
             key="reader-top",
         )
         self.slider = ft.Slider(min=0, max=1, value=0, divisions=1, expand=True, label="{value}",
+                                on_change_start=self._on_slider_start, on_change=self._on_slider_move,
                                 on_change_end=self._on_slider, key="reader-slider")
         self.progress_text = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_MEDIUM, max_lines=1,
                                      overflow=ft.TextOverflow.ELLIPSIS, expand=True, key="reader-progress")
@@ -174,7 +193,7 @@ class ReaderChrome:
             animate_opacity=FADE_MS,
             opacity=1.0,
             content=ft.SafeArea(
-                content=ft.Column(
+                content=self._press_guard(ft.Column(
                     [
                         ft.Row([self.slider]),
                         ft.Row([self.progress_text, self.page_text], spacing=8,
@@ -183,7 +202,7 @@ class ReaderChrome:
                     ],
                     spacing=0,
                     tight=True,
-                ),
+                )),
                 avoid_intrusions_top=False,
             ),
             key="reader-bottom",
@@ -280,8 +299,91 @@ class ReaderChrome:
                 bar.opacity = 0.0
                 bar.ignore_interactions = True
         self._push(self.top, self.bottom)
-        if not self.visible:
+        if self.visible:
+            self.arm()
+        else:
+            self.held = False
+            self._cancel_auto_hide()
             self._schedule_hide()
+
+    # ---- auto-hide ---------------------------------------------------------------------------
+    # The bars fade out ``auto_hide`` seconds after the last interaction, however they came up (a
+    # centre tap, after a page swipe, on opening): every control press, slider drag and page turn
+    # (``touch``) starts the wait again, and a finger on a bar (``hold``) pauses it.
+
+    def _touching(self, handler: Optional[Callable[..., Any]]) -> Optional[Callable[..., Any]]:
+        """``handler`` that first restarts the auto-hide wait (a coroutine function stays one)."""
+        if handler is None:
+            return None
+        if inspect.iscoroutinefunction(handler):
+            async def wrapped_async(*args: Any) -> Any:
+                self.touch()
+                return await handler(*args)
+
+            return wrapped_async
+
+        def wrapped(*args: Any) -> Any:
+            self.touch()
+            return handler(*args)
+
+        return wrapped
+
+    def _press_guard(self, content: ft.Control) -> ft.Control:
+        """A finger down anywhere on a bar keeps the bars up until it lifts (a long press on a button)."""
+        return ft.GestureDetector(content=content, on_tap_down=lambda e=None: self.hold(),
+                                  on_tap_up=lambda e=None: self.release(),
+                                  on_tap_cancel=lambda e=None: self.release())
+
+    def touch(self) -> None:
+        """An interaction with the bars or the page: the auto-hide wait starts again."""
+        if self.visible:
+            self.arm()
+
+    def hold(self) -> None:
+        self.held = True
+        self._cancel_auto_hide()
+
+    def release(self) -> None:
+        self.held = False
+        if self.visible:
+            self.arm()
+
+    def arm(self) -> None:
+        """Hide the bars ``auto_hide`` seconds from now (unless something touches them first)."""
+        self._cancel_auto_hide()
+        if not self.visible or self.held or self.auto_hide is None:
+            return
+        try:
+            self._hide_task = asyncio.ensure_future(self._hide_after(float(self.auto_hide)))
+        except RuntimeError:  # no running loop (a bare unit test): nothing to wait on
+            self._hide_task = None
+
+    def _cancel_auto_hide(self) -> None:
+        task, self._hide_task = self._hide_task, None
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+
+    async def _hide_after(self, seconds: float) -> None:
+        await asyncio.sleep(max(0.0, seconds))
+        if not self.visible or self.held:
+            return
+        try:
+            allowed = self.can_hide is None or bool(self.can_hide())
+        except Exception:
+            allowed = True
+        if allowed:
+            self.set_visible(False)
+
+    def _on_slider_start(self, e: Any = None) -> None:
+        self.hold()
+
+    def _on_slider_move(self, e: Any = None) -> None:
+        self.hold()
 
     def _schedule_hide(self) -> None:
         async def hide_later() -> None:
@@ -300,10 +402,12 @@ class ReaderChrome:
     # ---- events -------------------------------------------------------------------------------
 
     def _on_mode(self, e: Any) -> None:
+        self.touch()
         selected = next(iter(getattr(e.control, "selected", None) or [rm.TRANSLATED]))
         call_handler(self.on_mode, selected)
 
     def _on_slider(self, e: Any) -> None:
+        self.release()
         try:
             index = int(round(float(e.control.value)))
         except (TypeError, ValueError):
