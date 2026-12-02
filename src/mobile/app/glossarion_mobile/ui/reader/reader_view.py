@@ -1753,7 +1753,10 @@ class ReaderScreen(Screen):
                 self.webview.bgcolor = self.theme.get("bg")
             self._spawn(self._js(bridge.js_call("applyStyle", rm.override_css(self.theme, self.settings,
                                                                                layout=self.layout,
-                                                                               font_faces=self.font_faces))))
+                                                                               font_faces=self.font_faces,
+                                                                               book_style=bool(
+                                                                                   self.builder is not None
+                                                                                   and self.builder.has_book_style())))))
         else:
             self._spawn(self.render(self.index, hint={"fraction": self.fraction}))
         self._refresh_chrome()

@@ -383,11 +383,15 @@ def _css_color(value: Any, fallback: str) -> str:
 
 
 def override_css(theme: Mapping[str, Any], settings: ReaderSettings, *, layout: Optional[str] = None,
-                 font_faces: Optional[Mapping[str, str]] = None) -> str:
+                 font_faces: Optional[Mapping[str, str]] = None, book_style: bool = False) -> str:
     """The live ``<style id="glrdr-live">`` text: theme colours + typography + page margins.
 
     Applied with ``GLRDR.applyStyle(css)`` on every Aa change (no reload) and baked into
     every new document, so a re-rendered chapter looks like the live preview.
+
+    ``book_style``: the book carries its own interactive style (``glossarion_interactive.css``), so the
+    theme's colours (page, headings, links) are left out: this style comes after the book's and its
+    ``!important`` colours would repaint the style. Typography and margins still follow Aa.
     """
     layout = layout or settings.layout
     bg = _css_color(theme.get("bg"), "#1e1e1e")
@@ -404,20 +408,21 @@ def override_css(theme: Mapping[str, Any], settings: ReaderSettings, *, layout: 
     typography = f"font-size: {px}px !important; line-height: {spacing} !important;"
     if stack:
         typography += f" font-family: {stack} !important;"
-    rules = [
+    rules = [] if book_style else [
         f"html, body {{ background: {bg} !important; color: {fg} !important; }}",
     ]
     face = font_face_css(settings.font_family, font_faces)
     if face:
         rules.insert(0, face)
-    rules += [
-        f"{text_target} {{ {typography} }}",
-        f"h1, h2, h3, h4, h5, h6 {{ color: {heading} !important; }}",
-        f"a {{ color: {link} !important; }}",
-        f"code {{ background: {code_bg} !important; }}",
-        f"hr {{ border-color: {border} !important; }}",
-        "mark.glrdr-hit { background: #ffd54f; color: #000; border-radius: 2px; }",
-    ]
+    rules.append(f"{text_target} {{ {typography} }}")
+    if not book_style:
+        rules += [
+            f"h1, h2, h3, h4, h5, h6 {{ color: {heading} !important; }}",
+            f"a {{ color: {link} !important; }}",
+            f"code {{ background: {code_bg} !important; }}",
+            f"hr {{ border-color: {border} !important; }}",
+        ]
+    rules.append("mark.glrdr-hit { background: #ffd54f; color: #000; border-radius: 2px; }")
     # Page margins never go inside the device's safe area (notches, rounded corners).
     sides = (f"padding-left: max({margin}px, env(safe-area-inset-left)) !important; "
              f"padding-right: max({margin}px, env(safe-area-inset-right)) !important;")
