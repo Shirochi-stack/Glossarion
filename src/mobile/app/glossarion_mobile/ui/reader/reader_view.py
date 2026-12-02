@@ -91,9 +91,12 @@ POSITION_SAVE_DELAY = 1.0
 STYLE_SAVE_DELAY = 0.4
 WEB_ERROR_GRACE = 4.0  # seconds the page has to report in after a WebView resource error
 LIVE_FINAL_DRAIN = 0.3  # seconds for the dispatcher to deliver a finished job's last log lines
-CHROME_AUTO_HIDE = 2.5  # seconds the chrome stays up after the first chapter appears
+CHROME_AUTO_HIDE = 1.0  # seconds the chrome stays up after the last interaction (and after the book opens)
 TOC_PANEL_WIDTH = 320  # UI_SPEC §3.11: the chapters list as a side panel on tablet
-TOC_PANEL_MIN_WIDTH = 900  # the shell's tablet class (persistent sidebar)
+# From this width the chapters list is a side panel the ☰ button shows and hides (below it, a drawer). Lower
+# than the shell's 900 dp tablet class so an unfolded foldable (an 800 dp inner screen) is not a phone here:
+# the panel leaves the page at least 400 dp.
+TOC_PANEL_MIN_WIDTH = 720
 SLIDE_SHIFT = 0.24  # a native chapter turn: the new page starts this share of its width to the side
 SLIDE_SETTLE = 0.034  # seconds between placing the page off to the side and sliding it in (two frames)
 PREFETCH_DELAY = 0.4  # seconds after a page is up before the neighbour chapter is prepared
@@ -455,6 +458,8 @@ class ReaderScreen(Screen):
             on_translate=lambda e=None: self._spawn(self.translate_chapter()),
             on_slider=lambda index: self._spawn(self.go_chapter(index)),
             narrow=width < 400,
+            auto_hide=CHROME_AUTO_HIDE,
+            can_hide=lambda: self.state == "ready" and not self.selection.visible and not self.disposed,
         )
         self._fit_chrome()
         self.selection = SelectionChipRow(
@@ -860,7 +865,7 @@ class ReaderScreen(Screen):
         self.text_size_hint()
         if not custom_family:
             self._spawn(self.load_custom_fonts())  # the Aa list, off the first render's path
-        self._spawn(self._auto_hide_chrome())
+        self.chrome.arm()  # the bars are up while the book opens; they fade out once the reader has had a look
         self._lookup_details()  # ⓘ Book Details: which Book page this book has (off the first page's path)
         if offer is not None:
             self.offer_resume(offer)
@@ -870,12 +875,6 @@ class ReaderScreen(Screen):
             self._rejoin_live()
         except Exception:
             log.exception("rejoining the live translate failed")
-
-    async def _auto_hide_chrome(self) -> None:
-        """The chrome is up while the book opens; it fades out once the reader has had a look."""
-        await asyncio.sleep(CHROME_AUTO_HIDE)
-        if not self.disposed and self.state == "ready" and self.chrome.visible and not self.selection.visible:
-            self.chrome.set_visible(False)
 
     async def _open_chapter_file(self, session: ReaderSession) -> ReaderSession:
         """The workspace opened for a chapter file: remember that file's chapter; a file that is not
@@ -1416,6 +1415,8 @@ class ReaderScreen(Screen):
         kind = event.type
         if kind == "page" and event.page or kind == "scroll" and (event.fraction or 0) > 0:
             self._release_position_hold()  # the reader paged / scrolled away from the start
+        if kind in ("page", "scroll", "edge"):
+            self.chrome.touch()  # a swipe / scroll while the bars are up: the wait starts again
         if kind in ("ready", "page"):
             if event.count is not None:
                 self.page_count = event.count

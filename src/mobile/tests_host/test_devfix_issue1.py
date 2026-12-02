@@ -990,6 +990,7 @@ def test_owner_report_1_every_chapter_change_turns_the_page(phone, platform):
         client = _attach_webview(phone, engine)
         try:
             screen = await _open(phone, chapter=0)
+            screen.chrome.auto_hide = None  # this test drives the bars by taps; the auto-hide is test_reader_menus_foldable's
             session = screen.session
             assert screen.renderer == "webview" and session.plan.mode == "dual" and session.count == CHAPTERS
             assert phone.app.reader.server is not None and screen.webview.url.startswith(
@@ -1216,6 +1217,7 @@ def test_owner_report_1_lightweight_reader_turns_chapters_at_the_list_edges(phon
         try:
             screen = await _open(phone, chapter=0)
             holder["screen"] = screen
+            screen.chrome.auto_hide = None  # the bars follow the taps here, not the auto-hide
             session = screen.session
             assert screen.renderer == "native" and screen.webview is None
             assert screen.page_slot.content is screen.fallback.control

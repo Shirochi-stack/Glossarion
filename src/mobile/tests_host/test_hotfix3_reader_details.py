@@ -315,7 +315,7 @@ def _reader_app(tmp_path, books, *, scanned=True):
 
 
 def _top_keys(screen) -> list:
-    row = screen.chrome.top.content.content.controls[0]
+    row = screen.chrome.top.content.content.content.controls[0]  # SafeArea > press guard > Column
     return [getattr(c, "key", None) for c in row.controls]
 
 
@@ -347,9 +347,10 @@ def test_reader_top_bar_and_menu_open_the_book_details_of_a_file_opened_by_path(
     async def scenario():
         screen = await _open_screen(env, path=str(books.golf_compiled))
         assert screen.bid != golf_bid and screen.details == (golf_bid, "")
-        # ⓘ sits in the top bar, between the titles and search, at full strength
+        # ⓘ sits in the top bar, between the Chapters button and search, at full strength
         keys = _top_keys(screen)
-        assert keys[0] == "reader-back" and keys[2:] == ["reader-details", "reader-search", "reader-more"], keys
+        assert keys[0] == "reader-back" and keys[2:] == ["reader-toc", "reader-details", "reader-search",
+                                                         "reader-more"], keys
         button = screen.chrome.details_button
         assert button.tooltip == DETAILS_TOOLTIP and button.icon_color is None and not button.disabled
         # the tap: the book's Book page (its Overview: no tab), the reading position saved first
@@ -475,6 +476,7 @@ async def _show_chrome(uf, reader) -> None:
     """The bars after the Reader's auto-hide (patched to 0 s, so it cannot fire between this and a tap): a
     centre tap shows them again; past the fade's late hide."""
     assert await uf._wait(lambda: not reader.chrome.visible, timeout=10), "the bars never auto-hid"
+    reader.chrome.auto_hide = None  # shown again for the test to use; the auto-hide is test_reader_menus_foldable's
     reader.chrome.set_visible(True)
     await asyncio.sleep(0.25)
     assert reader.chrome.visible and reader.chrome.top.visible
