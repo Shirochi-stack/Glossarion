@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
@@ -28,7 +29,7 @@ from glossarion_mobile.ui.library.common import LibraryContext
 from glossarion_mobile.ui.theme import HIT_TARGET, icon_data
 
 __all__ = ["ChoiceDialog", "JobWatch", "ToolsContext", "action_button", "ask", "card", "failed_job_card", "hint_text",
-           "job_failed", "kv_line", "schema_tiles", "section_header"]
+           "job_failed", "kv_line", "recall_workspace", "remember_workspace", "schema_tiles", "section_header"]
 
 log = logging.getLogger("glossarion.tools")
 
@@ -275,6 +276,31 @@ class JobWatch:
 
 
 # ---- widgets -------------------------------------------------------------------------------------
+
+
+def recall_workspace(prefs: Any, key: str, valid: Optional[Callable[[Any], bool]] = None) -> Optional[dict]:
+    """The workspace a tool showed last (``prefs[key]``: ``{"folder", ..., "at"}``) when its folder is still
+    ``valid`` (default: a directory); None otherwise. The SDLXLIFF reviewer and Interactive Images open on it."""
+    try:
+        saved = prefs.get(key, None) if prefs is not None else None
+    except Exception:
+        return None
+    check = valid or (lambda folder: bool(folder) and os.path.isdir(str(folder)))
+    if isinstance(saved, dict) and check(saved.get("folder")):
+        return saved
+    return None
+
+
+def remember_workspace(prefs: Any, key: str, folder: str, **extra: Any) -> bool:
+    """Keep ``folder`` (and ``extra``, e.g. title / source / piece) as the workspace the tool opens on next time."""
+    if prefs is None or not folder:
+        return False
+    try:
+        prefs.set(key, {"folder": str(folder), **extra, "at": time.time()})
+        return True
+    except Exception:
+        log.debug("remembering the %s workspace failed", key, exc_info=True)
+        return False
 
 
 def section_header(text: str, *, key: Optional[str] = None) -> ft.Text:

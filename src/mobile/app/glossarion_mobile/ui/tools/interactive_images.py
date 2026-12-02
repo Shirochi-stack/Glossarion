@@ -45,7 +45,8 @@ from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET, toggle
 from glossarion_mobile.ui.tools import targets as tg
-from glossarion_mobile.ui.tools.common import JobWatch, ask, card, hint_text, schema_tiles
+from glossarion_mobile.ui.tools.common import (JobWatch, ask, card, hint_text, recall_workspace, remember_workspace,
+                                               schema_tiles)
 from glossarion_mobile.ui.tools.review import ReviewProfileSource
 
 __all__ = ["FILTER_KEYS", "GENERATE_CHOICES", "InteractiveImagesProfileSource", "InteractiveImagesScreen",
@@ -55,6 +56,8 @@ __all__ = ["FILTER_KEYS", "GENERATE_CHOICES", "InteractiveImagesProfileSource", 
 log = logging.getLogger("glossarion.tools.interactive_images")
 
 KIND = "interactive_images"
+#: Prefs: the book the screen showed last, ``{"folder", "title", "source", "at"}`` (the SDLXLIFF reviewer's mechanism)
+LAST_PREF = "interactive_images_last"
 TABS = ("profile", "models", "characters", "styles")
 _TAB_LABELS = {"profile": "Profile", "models": "Models", "characters": "Characters", "styles": "Styles"}
 #: the References tab became Characters: links and ``?tab=references`` still open it
@@ -445,6 +448,10 @@ class InteractiveImagesScreen(Screen):
 
     def _on_tab(self, e: Any = None) -> None:
         self.sync_from_config()   # a switch changed on another tab (or in Settings) shows here
+        if self.current_tab == "characters" and self.folder and not self.refs_loading:
+            # a run (here or from the chat) may have written references.json since the cards were drawn; unsaved
+            # profile edits are the ``drafts`` the cards are built from, so the reload keeps them
+            self.ctx.spawn(self.load_references())
         if self.current_tab == "styles":
             self.preview.activate()
 
@@ -490,6 +497,8 @@ class InteractiveImagesScreen(Screen):
             self.ctx.spawn(self.preselect_book(out))
         elif self.target is not None:
             self.ctx.spawn(self.load_references())
+        else:
+            self.ctx.spawn(self.open_last())
         if self.bar is not None:
             self.bar.load()
         self._render_book()
@@ -542,6 +551,39 @@ class InteractiveImagesScreen(Screen):
             self.set_target(target)
         return target
 
+    def _saved_target(self, saved: dict) -> Optional[tg.ToolTarget]:
+        """Blocking: the target of the last book (its Library row when it still has one)."""
+        folder = str(saved.get("folder") or "")
+        key = os.path.normcase(os.path.abspath(folder))
+        service = getattr(self.ctx, "service", None)
+        try:
+            for target in tg.library_targets(service) if service is not None else ():
+                if target.folder and os.path.normcase(os.path.abspath(target.folder)) == key:
+                    return target
+        except Exception:
+            log.debug("listing the Library for the last book failed", exc_info=True)
+        source = str(saved.get("source") or "")
+        source = source if source and os.path.isfile(source) else ""
+        bid = ""
+        try:
+            bid = str(self.ctx.bid_for_folder(folder) or "")
+        except Exception:
+            log.debug("no Library id for the last book", exc_info=True)
+        return tg.ToolTarget(title=str(saved.get("title") or os.path.basename(os.path.normpath(folder))),
+                             folder=folder, source=source, origin="recent", bid=bid,
+                             kind=tg.workspace_kind(folder, source))
+
+    async def open_last(self) -> Optional[tg.ToolTarget]:
+        """No book chosen yet this session: the one the screen showed last (as the SDLXLIFF reviewer does)."""
+        saved = await self.ctx.io(recall_workspace, getattr(self.ctx, "prefs", None), LAST_PREF)
+        if saved is None or self.target is not None:
+            return None
+        target = await self.ctx.io(self._saved_target, saved)
+        if target is None or self.target is not None:
+            return None
+        self.set_target(target, remember=False)
+        return target
+
     def open_picker(self) -> Any:
         from glossarion_mobile.ui.tools.source_picker import SourcePicker
 
@@ -557,10 +599,13 @@ class InteractiveImagesScreen(Screen):
             picker.show(self.ctx.page)
         return picker
 
-    def set_target(self, target: tg.ToolTarget) -> None:
+    def set_target(self, target: tg.ToolTarget, *, remember: bool = True) -> None:
         self.target = target
         self.state["target"] = target
-        self.ctx.remember_source("tools.interactive-images", target.title)
+        if remember:
+            self.ctx.remember_source("tools.interactive-images", target.title)
+            remember_workspace(getattr(self.ctx, "prefs", None), LAST_PREF, target.folder,
+                               title=target.title, source=target.source)
         self._render_book()
         self.ctx.spawn(self.load_references())
 
@@ -601,6 +646,8 @@ class InteractiveImagesScreen(Screen):
             self._references_done(snap)
             self._render_book()
             return
+        if self.folder:
+            self.ctx.spawn(self.load_references())   # the run wrote characters, profiles and pictures
         result = dict(getattr(snap, "result", None) or {})
         css = result.get("interactive_css")
         if isinstance(css, dict) and getattr(snap, "id", None) == self.last_css_job:
@@ -968,6 +1015,7 @@ class InteractiveImagesScreen(Screen):
         self.card_states: dict = {}
         self.refs_job: Optional[str] = None
         self.refs_loading = False
+        self.refs_folder = ""   # the folder the cards were last drawn for
         self.generate_button = ft.FilledButton(content="✨ Generate references…", key="ix-refs-generate",
                                                on_click=lambda e: self.ctx.spawn(self.choose_generate()))
         self.redraw_button = ft.FilledTonalButton(
@@ -1060,6 +1108,7 @@ class InteractiveImagesScreen(Screen):
             return self.refs
         self.refs_loading = True
         saves = self.refs_saves
+        shown = (self.refs, self.glossary_file, self.glossary_entries, set(self.thumbs), self.refs_folder)
         try:
             refs, self.glossary_file, self.glossary_entries, self.thumbs = \
                 await self.ctx.io(self._read_characters, folder)
@@ -1068,6 +1117,9 @@ class InteractiveImagesScreen(Screen):
         if saves == self.refs_saves:
             self.refs = refs   # (else a save landed meanwhile: this read is older than what the screen holds)
         self.glossary_names = tuple(core.character_names(self.glossary_entries))
+        self.refs_folder = folder
+        if shown == (self.refs, self.glossary_file, self.glossary_entries, set(self.thumbs), folder):
+            return self.refs   # nothing new on disk: the cards (and a profile box being typed in) stay as they are
         self._render_refs()
         return self.refs
 
@@ -1177,7 +1229,7 @@ class InteractiveImagesScreen(Screen):
             pictures.append(ft.Container(
                 content=image, tooltip=("drawn by Glossarion" if rel in drawn else "your image")
                 + " · tap: full size · hold: remove", key=f"ix-ref-thumb-{name}-{os.path.basename(rel)}",
-                on_click=lambda e, r=rel: self.open_reference_image(r),
+                on_click=lambda e, r=rel: self.open_reference_image(r, name),
                 on_long_press=lambda e, r=rel: self.ctx.spawn(self.remove_image(r)), ink=True))
         entry = core.character_entry_text(self.glossary_entries, name, self.character_settings())
         profile_field = ft.TextField(
@@ -1230,15 +1282,21 @@ class InteractiveImagesScreen(Screen):
         ], spacing=4, tight=True), padding=ft.Padding.symmetric(horizontal=10, vertical=8),
             bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"], key=f"ix-ref-{name}")
 
-    def open_reference_image(self, rel: str) -> Any:
-        """Tap a thumbnail: the picture at full size (the Book page's image viewer sheet)."""
-        from glossarion_mobile.ui.library.images_tab import ImagesSheet
+    def open_reference_image(self, rel: str, name: str = "") -> Any:
+        """Tap a thumbnail: the picture at full size (the chapter Gallery's viewer)."""
+        from types import SimpleNamespace
 
-        sheet = ImagesSheet([os.path.join(_core().interactive_dir(self.folder), rel)])
-        self.sheet = sheet
+        from glossarion_mobile.ui.library.images_gallery import ImageViewer
+
+        user, drawn = _core().character_images(self.refs, name) if name else ((), ())
+        image = SimpleNamespace(path=os.path.join(_core().interactive_dir(self.folder), rel), prompt="",
+                                aspect_ratio="", caption=(f"{name} - " if name else "")
+                                + ("drawn by Glossarion" if rel in drawn else "your image"))
+        viewer = ImageViewer(self.ctx, image, key="ix-ref")
+        self.sheet = viewer
         if self.ctx.page is not None:
-            sheet.show(self.ctx.page)
-        return sheet
+            viewer.show(self.ctx.page)
+        return viewer
 
     def profile_changed(self, name: str, text: str) -> None:
         """Typing in a profile field: a draft until 💾 Save (the desktop's ``draft_changed``)."""

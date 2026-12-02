@@ -157,8 +157,8 @@ def test_character_cards_show_art_glossary_line_and_profile_from_the_book(tmp_pa
             assert _find(tomas, "ix-ref-art-Tomas").content == "Generate art"
             assert screen.card_states["Tomas"].value == "no profile"
             # tapping the picture opens the full-size viewer
-            sheet = screen.open_reference_image(core.character_images(screen.refs, "Mira")[1][0])
-            assert sheet.paths and sheet.paths[0].endswith(".png")
+            viewer = screen.open_reference_image(core.character_images(screen.refs, "Mira")[1][0], "Mira")
+            assert viewer.image.path.endswith(".png") and "Mira" in viewer.image.caption
             assert "glossary.csv" in screen.glossary_note.value
         finally:
             screen.dispose()
@@ -669,5 +669,108 @@ def test_the_parallel_image_requests_dropdown_is_auto_and_writes_the_key(tmp_pat
             assert dropdown.value == "3"
         finally:
             screen.dispose()
+
+    asyncio.run(scenario())
+
+def test_tapping_a_thumbnail_opens_the_chapter_gallery_viewer(tmp_path):
+    """The viewer is the gallery's own ``ImageViewer`` (one class), shown on the page, with Close and no Delete."""
+    from glossarion_mobile.ui.library.images_gallery import ImageViewer
+
+    folder = _book_with_references(tmp_path)
+
+    async def scenario():
+        screen, ctx, _store, _jobs = _screen(tmp_path, folder)
+        try:
+            await screen.load_references()
+            shown: list = []
+            ctx.page = types.SimpleNamespace(show_dialog=shown.append, pop_dialog=lambda: None, update=lambda: None)
+            mira = screen.refs_list.controls[0]
+            thumb = _find(mira, "ix-ref-pictures-Mira").controls[0]
+            thumb.on_click(None)   # what a tap does
+            assert len(shown) == 1 and isinstance(screen.sheet, ImageViewer) and shown[0] is screen.sheet.sheet
+            assert _find(screen.sheet.sheet.content, "ix-ref-viewer-image") is not None
+            assert _find(screen.sheet.sheet.content, "ix-ref-viewer-delete").visible is False
+            assert _find(screen.sheet.sheet.content, "ix-ref-viewer-chapter").visible is False
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def _job_snap(job_id):
+    return types.SimpleNamespace(id=job_id, result={}, error=None, phase="")
+
+
+def test_characters_appear_after_a_run_finishes_and_when_the_tab_is_shown_and_keep_drafts(tmp_path):
+    base = _base()
+    folder = base._book(tmp_path)
+    (folder / "glossary.csv").write_text(GLOSSARY, encoding="utf-8")
+
+    async def scenario():
+        screen, _ctx, _store, _jobs = _screen(tmp_path, folder)
+        try:
+            await screen.load_references()
+            assert [k for k in _keys(screen)] == ["ix-ref-Mira", "ix-ref-Tomas"]
+            assert core.get_profile(screen.refs, "Mira") is None
+            # the user starts typing a profile ...
+            screen.profile_changed("Mira", "My own draft")
+            # ... while a run writes profiles and pictures to references.json
+            refs = core.empty_references()
+            core.set_profile(refs, "Mira", "Tall, brass lamp.", "auto")
+            core.add_generated_image(str(folder), refs, "Mira", base._png())
+            core.save_references(str(folder), refs)
+            # a run (the Build pending job) ends
+            screen._on_job_end(_job_snap("job-1"))
+            await asyncio.sleep(0.2)
+            assert core.get_profile(screen.refs, "Mira") is not None
+            mira = screen.refs_list.controls[0]
+            assert len(_find(mira, "ix-ref-pictures-Mira").controls) == 1
+            assert _find(mira, "ix-ref-text-Mira").value == "My own draft"   # the unsaved edit survived
+            assert screen.drafts["Mira"] == "My own draft"
+            # the chat run changed the file with no job watched here: showing the tab reads it again
+            core.set_profile(refs, "Tomas", "Short, dark coat.", "auto")
+            core.save_references(str(folder), refs)
+            screen.set_tab("characters")
+            await asyncio.sleep(0.2)
+            assert core.get_profile(screen.refs, "Tomas") is not None
+            assert _find(screen.refs_list.controls[1], "ix-ref-text-Tomas").value == "Short, dark coat."
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_the_last_book_opens_again_through_the_shared_workspace_prefs(tmp_path):
+    from glossarion_mobile.ui.tools import interactive_images as ix
+    from glossarion_mobile.ui.tools import targets as tg
+    from glossarion_mobile.ui.tools.common import recall_workspace, remember_workspace
+
+    folder = _book_with_references(tmp_path)
+
+    async def scenario():
+        screen, ctx, _store, _jobs = _screen(tmp_path, folder)
+        try:
+            saved = recall_workspace(ctx.prefs, ix.LAST_PREF)
+            assert saved["folder"] == str(folder) and saved["title"] == "Lantern"
+        finally:
+            screen.dispose()
+        # a new screen (the app was restarted): no book, the saved one is chosen and its cards load
+        from glossarion_mobile.ui.router import parse_route
+
+        fresh = ix.InteractiveImagesScreen(parse_route("/tools/interactive-images"), ctx)
+        ctx.tool_state.clear()
+        fresh.target = None
+        try:
+            fresh.build_body()
+            target = await fresh.open_last()
+            assert target is not None and fresh.folder == str(folder) and fresh.target.title == "Lantern"
+            await asyncio.sleep(0.2)
+            assert "ix-ref-Mira" in [c.key for c in fresh.refs_list.controls]
+        finally:
+            fresh.dispose()
+        # a folder that is gone is not restored
+        remember_workspace(ctx.prefs, ix.LAST_PREF, str(tmp_path / "gone"), title="x")
+        assert recall_workspace(ctx.prefs, ix.LAST_PREF) is None
+        assert tg.ToolTarget  # (import used)
 
     asyncio.run(scenario())
