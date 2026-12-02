@@ -272,6 +272,8 @@ class Owner:
         assert screen.session.flavor == mode and screen.chrome.mode_buttons.selected == [mode]
         self.note("opened", index, mode, shown)
         assert await D1._wait(lambda: not screen.chrome.visible, 10)  # the first-open fade (shortened)
+        # from here the bars follow the owner's taps; their 1 s auto-hide is test_reader_menus_foldable's
+        screen.chrome.auto_hide = None
 
     async def change(self, action: Any, index: int, mode: str, what: str = "chapter") -> dict:
         """``action`` changes the page: exactly one ``load_request`` (on the wire, same WebView) and the

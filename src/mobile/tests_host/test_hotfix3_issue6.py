@@ -202,6 +202,9 @@ async def _show_bars(run, reader) -> None:
     assert await run.until(lambda: not reader.chrome.visible, 10), "the Reader's bars never auto-hid"
     assert await run.until(lambda: not reader.chrome.top.visible, 5)
     assert await run.driver.count(key="reader-details") == 0  # hidden with the bars, like search and ⋯
+    # from here the bars stay up for the ⓘ tap and the way back; their 1 s auto-hide is
+    # test_reader_menus_foldable's
+    reader.chrome.auto_hide = None
     reader.handle_payload({"type": "tap", "seq": next(_SEQ), "zone": "center", "chapter": reader.index,
                            "doc": reader.current_doc})
     assert reader.chrome.visible and reader.chrome.top.visible
