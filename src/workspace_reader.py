@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Dict, List
 
 from output_workspace import read_workspace_source_path, source_format_label
+from reader_overlay import reader_image_dirs
 
 
 _HTML_EXTENSIONS = {".html", ".htm", ".xhtml"}
@@ -133,14 +134,7 @@ def build_workspace_reader_manifest(
 
     metadata = _load_json(Path(workspace) / "metadata.json", {}) or {}
     title = str(metadata.get("title") or os.path.basename(workspace)).strip()
-    image_dirs = [
-        path
-        for path in (
-            os.path.join(workspace, "images"),
-            os.path.join(workspace, "translated_images"),
-        )
-        if os.path.isdir(path)
-    ]
+    image_dirs = reader_image_dirs(workspace)
     css_dirs = []
     css_subdir = os.path.join(workspace, "css")
     if os.path.isdir(css_subdir):

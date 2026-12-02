@@ -300,6 +300,14 @@ class DocumentBuilder:
         doc._show_raw = flavor == rm.ORIGINAL
         return doc
 
+    def has_book_style(self) -> bool:
+        """True when the page on screen carries the book's own interactive style (Aa then leaves its colours alone)."""
+        try:
+            return bool(self.document(self.session.flavor)._get_interactive_css())
+        except Exception:
+            log.debug("looking up the book's interactive style failed", exc_info=True)
+            return False
+
     def close(self) -> None:
         with self._lock:
             docs, self._docs = list(self._docs.values()), {}
@@ -379,7 +387,8 @@ class DocumentBuilder:
                                    turn=turn if paged else None)
         has_shell = bridge.has_shell_bridge(page)
         html = bridge.inject_extras(page, cfg, live_css=rm.override_css(theme, settings, layout=layout,
-                                                                       font_faces=self.font_faces))
+                                                                       font_faces=self.font_faces,
+                                                                       book_style=bool(doc._get_interactive_css())))
         # Book scripts are gone (sanitize_book_html, inert_css, defang_book_scripts): every <script>
         # left is the page's own.
         nonce = secrets.token_urlsafe(18)

@@ -2139,6 +2139,77 @@ class ReaderDocMixin:
         setattr(self, cache_attr, (cache_key, css_text))
         return css_text
 
+    def _interactive_css_dirs(self) -> list[str]:
+        """Folders that may hold the book's ``glossarion_interactive.css``: the translated CSS folders, the extra image
+        folders and the ``Interactive_Images`` folder beside each of them (an output folder's ``images`` /
+        ``translated_images`` / ``css`` siblings), in that order."""
+        from interactive_css_presets import INTERACTIVE_FOLDER
+
+        dirs: list[str] = []
+        listed = (list(getattr(self, "_translated_css_dirs", None) or [])
+                  + list(getattr(self, "_extra_image_dirs", None) or []))
+        for folder in listed:
+            folder = str(folder or "")
+            if not folder:
+                continue
+            candidates = [folder]
+            if os.path.basename(os.path.normpath(folder)).lower() != INTERACTIVE_FOLDER.lower():
+                candidates.append(os.path.join(os.path.dirname(os.path.normpath(folder)), INTERACTIVE_FOLDER))
+                candidates.append(os.path.join(folder, INTERACTIVE_FOLDER))
+            for candidate in candidates:
+                if candidate not in dirs:
+                    dirs.append(candidate)
+        return dirs
+
+    def _get_interactive_css(self) -> str:
+        """The book's interactive stylesheet (``Interactive_Images/glossarion_interactive.css``), or ''.
+
+        Read from the output folder when the reader knows it (translated view over the workspace: the file the
+        Interactive Images step wrote last), else from the EPUB itself (a compiled book carries it as
+        ``css/glossarion_interactive.css``). Never in the Raw view (the source book has none). ``_wrap_html`` puts
+        it after the reader's own rules, so the style's page colors and animations win over the theme."""
+        if getattr(self, "_show_raw", False):
+            return ""
+        from interactive_css_presets import STYLESHEET_FILENAME
+
+        disk = ""
+        for folder in self._interactive_css_dirs():
+            candidate = os.path.join(folder, STYLESHEET_FILENAME)
+            if os.path.isfile(candidate):
+                disk = candidate
+                break
+        epub = str(getattr(self, "_epub_path", "") or "")
+        try:
+            stamp = (os.stat(disk).st_mtime_ns, os.stat(disk).st_size) if disk else (
+                (os.stat(epub).st_mtime_ns, os.stat(epub).st_size) if epub and os.path.isfile(epub) else None)
+        except OSError:
+            stamp = None
+        key = (disk, epub if not disk else "", stamp)
+        cached = getattr(self, "_interactive_css_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
+            return cached[1]
+        css = ""
+        if disk:
+            try:
+                with open(disk, "r", encoding="utf-8", errors="replace") as handle:
+                    css = handle.read()
+            except OSError:
+                css = ""
+        elif epub and stamp is not None and epub.lower().endswith(".epub"):
+            import zipfile
+
+            try:
+                with zipfile.ZipFile(epub, "r") as zf:
+                    for entry in zf.namelist():
+                        if os.path.basename(entry).lower() == STYLESHEET_FILENAME:
+                            css = zf.read(entry).decode("utf-8", errors="replace")
+                            break
+            except Exception:
+                css = ""
+        css = css.replace("<", "\\3C ")  # book text inside the page's <style>: never closes it
+        self._interactive_css_cache = (key, css)
+        return css
+
     def _resolve_attach_css_to_chapters(self) -> bool:
         """Return the effective Attach CSS setting for reader CSS handling."""
         env = os.environ.get("ATTACH_CSS_TO_CHAPTERS", "").strip().lower()
@@ -2181,6 +2252,7 @@ class ReaderDocMixin:
         # 1pt = 1/72 inch, 1px = 1/96 inch → px = pt * 96/72.
         _font_px = int(round(self._font_size * 96 / 72))
         _has_embedded_css = bool(_use_embedded and _embedded_css_block)
+        _interactive_css_block = self._get_interactive_css()
         # Older PDF extraction output used <h3> for every body text block.
         # Browser defaults make those paragraphs bold even though the source
         # PDF is regular weight. Scope the compatibility rule to translated
@@ -2265,6 +2337,8 @@ class ReaderDocMixin:
                 f"p {{ margin: 0.6em 0; orphans: 2; widows: 2; }}"
                 f"a {{ color: {t['link']}; }}"
                 f"code {{ background: {t['code_bg']}; padding: 1px 4px; border-radius: 3px; }}"
+                # The book's interactive style comes last: its page colors and animations win over the theme.
+                f"{_interactive_css_block}"
                 f"</style>"
                 f"<script>"
                 f"var _PAGE_W = 0;"
@@ -2379,6 +2453,7 @@ class ReaderDocMixin:
                 f"::-webkit-scrollbar {{ width: 8px; }}"
                 f"::-webkit-scrollbar-track {{ background: {t['bg']}; }}"
                 f"::-webkit-scrollbar-thumb {{ background: {t['border']}; border-radius: 4px; }}"
+                f"{_interactive_css_block}"
                 f"</style></head><body>{body_html}</body></html>"
             )
 

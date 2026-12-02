@@ -7582,13 +7582,10 @@ class BookDetailsMixin:
                 # mistake every on-disk response for a completed chapter.
                 "status": str(ci.get("status") or "").strip().lower(),
             }
-        extra_dirs: list[str] = []
+        from reader_overlay import reader_image_dirs
+
         output_folder = self._book.get("output_folder")
-        if output_folder and os.path.isdir(output_folder):
-            for sub in ("images", "translated_images", "Interactive_Images"):
-                candidate = os.path.join(output_folder, sub)
-                if os.path.isdir(candidate):
-                    extra_dirs.append(candidate)
+        extra_dirs = reader_image_dirs(output_folder) if output_folder and os.path.isdir(output_folder) else []
         return overlay, extra_dirs
 
     def _translated_css_dirs(self) -> list[str]:

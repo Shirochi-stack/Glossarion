@@ -142,8 +142,16 @@ METHOD_EDITS = {
     ],
     # Interactive Images: the reader resolves Interactive_Images/Glossarion_* and reads the interactive styles
     ("library_core", "BookDetailsMixin", "_build_translated_overlay"): [
-        ("for sub in ('images', 'translated_images'):",
-         "for sub in ('images', 'translated_images', 'Interactive_Images'):"),
+        ("    extra_dirs: list[str] = []\n"
+         "    output_folder = self._book.get('output_folder')\n"
+         "    if output_folder and os.path.isdir(output_folder):\n"
+         "        for sub in ('images', 'translated_images'):\n"
+         "            candidate = os.path.join(output_folder, sub)\n"
+         "            if os.path.isdir(candidate):\n"
+         "                extra_dirs.append(candidate)\n",
+         "    from reader_overlay import reader_image_dirs\n"
+         "    output_folder = self._book.get('output_folder')\n"
+         "    extra_dirs = reader_image_dirs(output_folder) if output_folder and os.path.isdir(output_folder) else []\n"),
     ],
     ("library_core", "BookDetailsMixin", "_translated_css_dirs"): [
         ("\n    return dirs",

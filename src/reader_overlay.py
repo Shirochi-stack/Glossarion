@@ -27,6 +27,22 @@ def _chapter_name(value):
     return name
 
 
+#: Output subfolders that hold pictures the translated chapters point at (``Interactive_Images`` holds the
+#: ``Glossarion_chNNN_k`` pictures the Interactive Images step inserts as ``<figure class="glx-figure">``).
+READER_IMAGE_SUBDIRS = ("images", "translated_images", "Interactive_Images")
+
+
+def reader_image_dirs(output_dir):
+    """The existing image folders of a translation output folder, in lookup order. One list for every reader
+    entry point (Book Details, the Library, a chat's "Open in reader", PDF workspaces), so a picture one of
+    them shows is shown by all of them."""
+    if not output_dir:
+        return []
+    output_dir = os.path.abspath(os.fspath(output_dir))
+    return [path for path in (os.path.join(output_dir, sub) for sub in READER_IMAGE_SUBDIRS)
+            if os.path.isdir(path)]
+
+
 def make_epub_overlay_provider(output_dir, source_filenames, *, initial_overlay=None):
     """Return a reader poll callback using source filenames and fresh disk state.
 
@@ -133,12 +149,6 @@ def make_epub_overlay_provider(output_dir, source_filenames, *, initial_overlay=
                     status = effective_parent_status(status, chunk_entry)
                 overlay[source_key] = {"path": path, "status": status}
                 break
-        extra_dirs = [
-            path for path in (
-                os.path.join(output_dir, "images"),
-                os.path.join(output_dir, "translated_images"),
-            ) if os.path.isdir(path)
-        ]
-        return overlay, extra_dirs
+        return overlay, reader_image_dirs(output_dir)
 
     return _provider

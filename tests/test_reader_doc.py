@@ -116,6 +116,14 @@ METHOD_EDITS = {
         ("QUrl.fromLocalFile(img_path).toString()", "self._reader_file_url(img_path)"),
         _QURL_SCHEME,
     ],
+    # Interactive Images: the book's glossarion_interactive.css goes last in both page styles.
+    ("ReaderDocMixin", "_wrap_html"): [
+        ("_has_embedded_css = bool(_use_embedded and _embedded_css_block)\n",
+         "_has_embedded_css = bool(_use_embedded and _embedded_css_block)\n"
+         "    _interactive_css_block = self._get_interactive_css()\n"),
+        ("</style><script>", "{_interactive_css_block}</style><script>"),
+        ("</style></head><body>{body_html}", "{_interactive_css_block}</style></head><body>{body_html}"),
+    ],
     # Reader load speed (2026-10-20, DISCREPANCIES "Reader load speed and page turns"): a plain
     # <title> / first h1-h3 is read without a BeautifulSoup parse; the soup decides everything else.
     ("EpubLoaderMixin", "run"): [(
@@ -589,7 +597,8 @@ def test_reader_threads_match_the_plain_api(legacy, tmp_path, monkeypatch):
 # 3. the page builder: legacy methods vs the new desktop class vs ReaderDocument
 # =============================================================================================
 
-_STUB_METHODS = READER_DOC_METHODS + ("_reader_file_url", "_all_chapters_html")
+_STUB_METHODS = READER_DOC_METHODS + ("_reader_file_url", "_all_chapters_html",
+                                      "_get_interactive_css", "_interactive_css_dirs")
 
 
 def reader_stub(cls, state: dict):
