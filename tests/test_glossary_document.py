@@ -632,13 +632,18 @@ REWIRE_SPANS = (
     (1800, 1799, 404),  # Relations Tracker
     (1800, 1810, 3),
     # U9 gap closures: Entry Type Configuration / Custom Fields call the glossary_document rules
+    # Glossary Settings: a tab that fails to build shows its error and the other tabs are still built;
+    # a window whose build stopped part-way is built again instead of reused
+    (1913, 1912, 29), (1915, 1914, 11),
     (1934, 1933, 2),  # Relations Tracker + Minimal Include Relations Column
     (1941, 1940, 6),  # Relations Tracker
+    (2371, 2371, 1), (2380, 2380, 1),  # ... the tab loop builds each tab through that helper
     (2454, 2453, 1),  # Minimal Include Relations Column
     (2461, 2460, 1),  # Relations Tracker
     (2524, 2523, 3),  # Minimal Include Relations Column
     (2538, 2537, 3),  # Relations Tracker
     (2599, 2607, 1),  # the refinement type-list read is _checked_glossary_refinement_types (placeholder links)
+    (2805, 2805, 3),  # ... and marks the window complete once it is built to the end
     (2845, 2850, 1), (2891, 2893, 1), (2963, 2965, 4), (2967, 2977, 1), (2993, 2994, 3), (3093, 3093, 6),
     (3106, 3106, 0),  # the stray second "Additional fields to extract" label (it floated over the box) is gone
     (3137, 3139, 4),  # Relations Tracker
