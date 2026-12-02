@@ -2264,8 +2264,48 @@ class GlossaryManagerMixin:
         except Exception:
             pass
 
+    def _build_glossary_settings_tab(self, tab_name, setup_method, parent):
+        """Build one Glossary Settings tab. A tab whose setup raises keeps what it built, gets the
+        error at its end and is logged, so the other tabs are still built and shown."""
+        try:
+            setup_method(parent)
+            return True
+        except Exception:
+            import traceback
+            details = traceback.format_exc()
+            message = f"❌ Glossary Settings: the {tab_name} tab failed to build:\n{details}"
+            print(message)
+            try:
+                if hasattr(self, 'append_log'):
+                    self.append_log(message)
+            except Exception:
+                pass
+            try:
+                layout = parent.layout()
+                if layout is None:
+                    layout = QVBoxLayout(parent)
+                label = QLabel(message)
+                label.setWordWrap(True)
+                label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                label.setStyleSheet("color: #ff6b6b;")
+                layout.addWidget(label)
+            except Exception:
+                pass
+            return False
+
     def glossary_manager(self, *args, show=True):
         """Open comprehensive glossary management dialog"""
+        # A window whose build stopped part-way (an error after the first tabs) is thrown
+        # away and built again, instead of coming back with only the tabs it got to.
+        _old_dialog = getattr(self, '_glossary_dialog', None)
+        if _old_dialog is not None:
+            try:
+                if not getattr(_old_dialog, '_glossary_build_complete', False):
+                    self._glossary_dialog = None
+                    _old_dialog.hide()
+                    _old_dialog.deleteLater()
+            except RuntimeError:
+                self._glossary_dialog = None
         # Reuse existing dialog if it hasn't been destroyed
         if hasattr(self, '_glossary_dialog') and self._glossary_dialog is not None:
             try:
@@ -2730,7 +2770,7 @@ class GlossaryManagerMixin:
             if is_editor:
                 tab_widget = QWidget()
                 notebook.addTab(tab_widget, tab_name)
-                setup_method(tab_widget)
+                self._build_glossary_settings_tab(tab_name, setup_method, tab_widget)
                 tab_pages[setup_method] = tab_widget
             else:
                 tab_scroll = QScrollArea()
@@ -2739,7 +2779,7 @@ class GlossaryManagerMixin:
                 tab_inner = QWidget()
                 tab_scroll.setWidget(tab_inner)
                 notebook.addTab(tab_scroll, tab_name)
-                setup_method(tab_inner)
+                self._build_glossary_settings_tab(tab_name, setup_method, tab_inner)
                 tab_pages[setup_method] = tab_scroll
 
         # General Settings holds the mode selector, so it is shown first. It is still built
@@ -3164,7 +3204,9 @@ class GlossaryManagerMixin:
         cancel_button.clicked.connect(dialog.hide)
         cancel_button.setStyleSheet("background-color: #6c757d; color: white; padding: 8px;")
         control_layout.addWidget(cancel_button)
-        
+        # Only a window built to the end is reused; see the reuse check at the top.
+        dialog._glossary_build_complete = True
+
         if not show:
             self._prewarm_glossary_settings_tabs(dialog, notebook)
             dialog.hide()
