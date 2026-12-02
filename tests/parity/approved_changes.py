@@ -6843,6 +6843,200 @@ _QA_IMAGE_REVIEW_RUNTIME = [((
   '        "check_word_count_ratio": True,\n'
   '        "check_multiple_headers": True,\n'))]
 
+# 2026-12-02 the AI truncation checker builds its client with qa_scan_client (shared with the AI image review)
+_QA_SCAN_CLIENT_SCANNER = [
+ ((
+  '        _ai_client = None\n'
+  '        try:\n'
+  '            from unified_api_client import UnifiedClient\n'
+  '            from extract_glossary_from_epub import create_client_with_multi_key_support\n'
+  '\n'
+  '            # Use the live decrypted config injected by QA_Scanner_GUI\n'
+  '            # (config.json on disk is encrypted, so we MUST use the injected values)\n'
+  "            _ai_config = qa_settings.get('_live_config', {})\n"
+  '            if not _ai_config:\n'
+  '                # Fallback: try to load and decrypt config from file\n'
+  '                _config_path = _scan_config_json_path()\n'
+  '                if os.path.exists(_config_path):\n'
+  '                    try:\n'
+  '                        from api_key_encryption import decrypt_config\n'
+  "                        with open(_config_path, 'r', encoding='utf-8') as _cf:\n"
+  '                            _ai_config = decrypt_config(json.load(_cf))\n'
+  '                    except Exception:\n'
+  '                        _ai_config = {}\n'
+  '\n'
+  '            # Dedicated AI truncation API settings (from QA Scanner settings dialog)\n'
+  "            _dedicated_key = qa_settings.get('ai_truncation_api_key', '').strip()\n"
+  "            _dedicated_model = qa_settings.get('ai_truncation_model', '').strip()\n"
+  "            _dedicated_url = qa_settings.get('ai_truncation_endpoint_url', '').strip()\n"
+  '\n'
+  "            _ai_pool_enabled = bool(_ai_config.get('use_ai_truncation_detection_keys', False))\n"
+  "            _ai_pool_keys = _ai_config.get('ai_truncation_detection_keys', [])\n"
+  '            if not isinstance(_ai_pool_keys, list):\n'
+  '                _ai_pool_keys = []\n'
+  "            # Multi-instance: only the scanning instance's keys; with none of them the pool is off\n"
+  '            # for it (its Translation keys do the work)\n'
+  '            from instance_plan import scope_keys\n'
+  '            _ai_pool_scoped = scope_keys(_ai_pool_keys)\n'
+  '            if _ai_pool_scoped is not _ai_pool_keys:\n'
+  '                _ai_pool_keys = _ai_pool_scoped\n'
+  '                _ai_pool_enabled = _ai_pool_enabled and any(\n'
+  "                    isinstance(key, dict) and key.get('enabled', True) and key.get('model')\n"
+  '                    for key in _ai_pool_keys\n'
+  '                )\n'
+  '            _ai_pool_usable_keys = [\n'
+  '                key for key in _ai_pool_keys\n'
+  '                if isinstance(key, dict)\n'
+  "                and key.get('enabled', True)\n"
+  "                and key.get('model')\n"
+  '            ]\n'
+  '            if _ai_pool_enabled:\n'
+  '                if not _ai_pool_usable_keys:\n'
+  '                    raise RuntimeError(\n'
+  '                        "AI truncation detection key pool is enabled but has no usable enabled keys; refusing to use the main GUI key"\n'
+  '                    )\n'
+  '                log(\n'
+  '                    f"   🔑 AI truncation detection key pool enabled "\n'
+  '                    f"({len(_ai_pool_usable_keys)} usable key(s)); main GUI key will not be used"\n'
+  '                )\n'
+  '\n'
+  '            # Priority: dedicated key > live main key > config key > env\n'
+  "            _api_key = _dedicated_key or qa_settings.get('_live_api_key', '') or _ai_config.get('api_key', '') or os.getenv('API_KEY', os.getenv('GEMINI_API_KEY', ''))\n"
+  "            _model = _dedicated_model or qa_settings.get('_live_model', '') or _ai_config.get('model', '') or os.getenv('MODEL', 'gemini-2.0-flash')\n"
+  '            if _ai_pool_enabled:\n'
+  '                _seed_key = _ai_pool_usable_keys[0]\n'
+  "                _api_key = _seed_key.get('api_key') or 'dummy-key-for-dedicated-endpoint'\n"
+  "                _model = _seed_key.get('model') or _model\n"
+  '            _output_dir = folder_path\n'
+  '\n'
+  "            os.environ['USE_AI_TRUNCATION_DETECTION_KEYS'] = '1' if _ai_pool_enabled else '0'\n"
+  "            os.environ['AI_TRUNCATION_DETECTION_API_KEYS'] = json.dumps(_ai_pool_keys)\n"
+  '\n'
+  '            # Apply QA scan key environment variables if enabled in config\n'
+  "            if _ai_config.get('use_qa_scan_keys', False):\n"
+  "                os.environ['USE_QA_SCAN_KEYS'] = '1'\n"
+  "                qa_keys = _ai_config.get('qa_scan_keys', [])\n"
+  '                if qa_keys:\n'
+  "                    os.environ['QA_SCAN_API_KEYS'] = json.dumps(qa_keys)\n"
+  '                    UnifiedClient.set_in_memory_qa_scan_keys(\n'
+  '                        qa_keys,\n'
+  "                        force_rotation=_ai_config.get('force_key_rotation', True),\n"
+  "                        rotation_frequency=_ai_config.get('rotation_frequency', 1)\n"
+  '                    )\n'
+  '            else:\n'
+  "                os.environ['USE_QA_SCAN_KEYS'] = '0'\n"
+  '\n'
+  '            # Apply custom endpoint URL override for local LLM support\n'
+  '            if _dedicated_url:\n'
+  "                _ai_config = dict(_ai_config)  # Don't mutate the original\n"
+  "                _ai_config['use_custom_openai_endpoint'] = True\n"
+  "                _ai_config['openai_base_url'] = _dedicated_url\n"
+  '                log(f"   🔗 Using custom endpoint: {_dedicated_url}")\n'
+  '\n'
+  '            _client_config = dict(_ai_config)\n'
+  '            if _ai_pool_enabled:\n'
+  "                _client_config['use_multi_api_keys'] = False\n"
+  "                _client_config['multi_api_keys'] = []\n"
+  '\n'
+  '            _ai_client = create_client_with_multi_key_support(_api_key, _model, _output_dir, _client_config)\n'
+  "            _ai_client.context = 'qa_truncation'\n"
+  "            # Wire QA scanner's force stop into the client so in-flight API calls\n"
+  '            # abort immediately on it. A graceful stop lets them finish.\n'
+  '            _ai_client._stop_callback = force_stopped\n'
+  '\n'
+  "            _ai_uses_dedicated_qa_pool = bool(_ai_config.get('use_ai_truncation_detection_keys', False))\n"
+  '            _ai_worker_clients = _threading_ai.local()\n'
+  '\n'
+  '            def _ai_client_for_worker():\n'
+  '                # Check ALL stop flags before creating or returning a client\n'
+  '                if should_stop():\n'
+  '                    return None\n'
+  '                import os as _os\n'
+  "                if _os.environ.get('TRANSLATION_CANCELLED') == '1':\n"
+  '                    return None\n'
+  "                if _os.environ.get('GRACEFUL_STOP') == '1':\n"
+  '                    return None\n'
+  '                if not _ai_uses_dedicated_qa_pool:\n'
+  '                    return _ai_client\n'
+  "                worker_client = getattr(_ai_worker_clients, 'client', None)\n"
+  '                if worker_client is None:\n'
+  '                    # Re-check stop before expensive client creation\n'
+  "                    if should_stop() or _os.environ.get('TRANSLATION_CANCELLED') == '1':\n"
+  '                        return None\n'
+  '                    worker_client = create_client_with_multi_key_support(_api_key, _model, _output_dir, _client_config)\n'
+  "                    worker_client.context = 'qa_truncation'\n"
+  '                    worker_client._stop_callback = force_stopped\n'
+  '                    _ai_worker_clients.client = worker_client\n'
+  '                return worker_client\n'),
+ (
+  '        _ai_client = None\n'
+  '        try:\n'
+  '            from qa_scan_client import build_ai_truncation_client, ai_truncation_send_params\n'
+  '\n'
+  '            # The AI Truncation Detection client: dedicated key / model / endpoint, key pool, QA scan keys\n'
+  '            _ai_built = build_ai_truncation_client(\n'
+  '                qa_settings, folder_path, log, force_stopped, config_path=_scan_config_json_path())\n'
+  '            _ai_client = _ai_built.client\n'
+  '            _ai_config = _ai_built.config\n'
+  '\n'
+  "            _ai_uses_dedicated_qa_pool = bool(_ai_config.get('use_ai_truncation_detection_keys', False))\n"
+  '            _ai_worker_clients = _threading_ai.local()\n'
+  '\n'
+  '            def _ai_client_for_worker():\n'
+  '                # Check ALL stop flags before creating or returning a client\n'
+  '                if should_stop():\n'
+  '                    return None\n'
+  '                import os as _os\n'
+  "                if _os.environ.get('TRANSLATION_CANCELLED') == '1':\n"
+  '                    return None\n'
+  "                if _os.environ.get('GRACEFUL_STOP') == '1':\n"
+  '                    return None\n'
+  '                if not _ai_uses_dedicated_qa_pool:\n'
+  '                    return _ai_client\n'
+  "                worker_client = getattr(_ai_worker_clients, 'client', None)\n"
+  '                if worker_client is None:\n'
+  '                    # Re-check stop before expensive client creation\n'
+  "                    if should_stop() or _os.environ.get('TRANSLATION_CANCELLED') == '1':\n"
+  '                        return None\n'
+  '                    worker_client = _ai_built.new_client()\n'
+  '                    _ai_worker_clients.client = worker_client\n'
+  '                return worker_client\n')),
+ ((
+  '                        pass\n'
+  '\n'
+  '                    # Read temperature: dedicated setting (-1 = global, else use value)\n'
+  "                    _dedicated_temp = float(qa_settings.get('ai_truncation_temperature', 0.0))\n"
+  '                    if _dedicated_temp < 0:\n'
+  '                        # -1 means use global temperature\n'
+  '                        try:\n'
+  "                            _ai_temperature = float(_ai_config.get('translation_temperature', 0.3))\n"
+  '                        except (ValueError, TypeError):\n'
+  '                            _ai_temperature = 0.3\n'
+  '                    else:\n'
+  '                        _ai_temperature = _dedicated_temp\n'
+  '\n'
+  '                    # Read max_tokens: dedicated setting (-1 = global, else use value)\n'
+  "                    _dedicated_tokens = int(qa_settings.get('ai_truncation_max_tokens', 2000))\n"
+  '                    if _dedicated_tokens < 0:\n'
+  '                        # -1 means use global output token limit\n'
+  '                        try:\n'
+  "                            _ai_max_tokens = int(_ai_config.get('max_output_tokens', 128000))\n"
+  '                        except (ValueError, TypeError):\n'
+  '                            _ai_max_tokens = 128000\n'
+  '                    else:\n'
+  '                        _ai_max_tokens = _dedicated_tokens if _dedicated_tokens > 0 else 2000\n'
+  '\n'
+  '                    # Read delay: dedicated setting (-1 = global, else use value)\n'),
+ (
+  '                        pass\n'
+  '\n'
+  '                    # temperature / max_tokens: the dedicated settings (-1 = the global ones)\n'
+  '                    _ai_temperature, _ai_max_tokens = ai_truncation_send_params(qa_settings, _ai_config)\n'
+  '\n'
+  '                    # Read delay: dedicated setting (-1 = global, else use value)\n')),
+]
+
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -8638,6 +8832,16 @@ APPROVED = (
             "src/QA_Scanner_GUI.py": _QA_IMAGE_REVIEW_GUI,
             "src/qa_scan_runtime.py": _QA_IMAGE_REVIEW_RUNTIME,
             "src/scan_html_folder.py": _QA_IMAGE_REVIEW_SCANNER,
+        },
+        "values": {},
+    },
+    {
+        "date": "2026-12-02",
+        "what": "QA scanner: the AI truncation checker's client setup (key priority, key pool, QA scan keys, "
+                "endpoint, force stop) and its temperature / token reading moved verbatim to qa_scan_client, "
+                "which the AI image review now also uses; no behaviour change",
+        "source": {
+            "src/scan_html_folder.py": _QA_SCAN_CLIENT_SCANNER,
         },
         "values": {},
     },
