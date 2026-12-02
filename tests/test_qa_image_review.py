@@ -421,15 +421,116 @@ def test_the_new_step_is_wired_into_the_scan_after_the_ai_truncation_check():
     assert "from qa_image_review_core import run_scan_step" in source
 
 
-def test_the_review_client_is_built_from_the_truncation_checkers_settings():
-    # the dedicated key / model / endpoint, the key pool and the QA scan keys: the same names the scanner reads
-    source = (SRC / 'qa_image_review_core.py').read_text(encoding='utf-8')
-    for name in ("ai_truncation_api_key", "ai_truncation_model", "ai_truncation_endpoint_url",
-                 "use_ai_truncation_detection_keys", "ai_truncation_detection_keys", "use_qa_scan_keys",
-                 "_live_api_key", "_live_model"):
-        assert name in source
-    assert "client.context = CONTEXT" in source and qir.CONTEXT == 'qa_truncation'
+def test_the_truncation_checker_and_the_review_build_their_client_with_one_shared_function():
+    # qa_scan_client holds the setup (key priority, key pool, QA scan keys, endpoint); neither caller keeps a copy
+    scan = (SRC / 'scan_html_folder.py').read_text(encoding='utf-8')
+    review = (SRC / 'qa_image_review_core.py').read_text(encoding='utf-8')
+    for source in (scan, review):
+        assert "from qa_scan_client import build_ai_truncation_client" in source
+        assert "ai_truncation_send_params" in source
+        for copy_marker in ("ai_truncation_detection_keys', [])", "set_in_memory_qa_scan_keys",
+                            "os.getenv('API_KEY'", "create_client_with_multi_key_support("):
+            assert copy_marker not in source
+    assert qir.CONTEXT == 'qa_truncation'
 
+
+class _MadeClient:
+    def __init__(self, api_key, model, output_dir, config):
+        self.api_key, self.model, self.output_dir, self.config = api_key, model, output_dir, config
+
+
+@pytest.fixture
+def made_clients(monkeypatch):
+    import extract_glossary_from_epub
+    import unified_api_client
+
+    made = []
+
+    def create(api_key, model, output_dir, config):
+        made.append(_MadeClient(api_key, model, output_dir, config))
+        return made[-1]
+
+    monkeypatch.setattr(extract_glossary_from_epub, 'create_client_with_multi_key_support', create)
+    monkeypatch.setattr(unified_api_client.UnifiedClient, 'set_in_memory_qa_scan_keys',
+                        staticmethod(lambda *a, **k: made.append(('qa_keys', a, k))), raising=False)
+    for name in ('USE_AI_TRUNCATION_DETECTION_KEYS', 'AI_TRUNCATION_DETECTION_API_KEYS', 'USE_QA_SCAN_KEYS',
+                 'QA_SCAN_API_KEYS'):
+        monkeypatch.delenv(name, raising=False)
+    return made
+
+
+def test_the_review_client_uses_the_dedicated_key_model_and_endpoint_and_keeps_the_live_config(made_clients):
+    live = {'api_key': 'main-key', 'model': 'main-model', 'openai_base_url': ''}
+    qa = {'_live_config': live, '_live_api_key': 'gui-key', '_live_model': 'gui-model',
+          'ai_truncation_api_key': ' qa-key ', 'ai_truncation_model': 'qa-model',
+          'ai_truncation_endpoint_url': 'http://local:1234/v1'}
+    stop = lambda: False  # noqa: E731
+    client, config = qir.build_scan_client(qa, 'C:/book', lambda _m: None, stop)
+    assert (client.api_key, client.model, client.output_dir) == ('qa-key', 'qa-model', 'C:/book')
+    assert client.config['use_custom_openai_endpoint'] is True
+    assert client.config['openai_base_url'] == 'http://local:1234/v1'
+    assert client.context == 'qa_truncation' and client._stop_callback is stop
+    # the config the review (and its redo image client) use is the live one, without the review's endpoint
+    assert config == live and 'use_custom_openai_endpoint' not in config
+    assert os.environ['USE_AI_TRUNCATION_DETECTION_KEYS'] == '0' and os.environ['USE_QA_SCAN_KEYS'] == '0'
+
+
+def test_the_review_client_falls_back_to_the_gui_key_and_uses_the_key_pool_and_qa_scan_keys(made_clients):
+    import qa_scan_client
+
+    pool = [{'api_key': 'pool-key', 'model': 'pool-model', 'enabled': True}]
+    live = {'use_ai_truncation_detection_keys': True, 'ai_truncation_detection_keys': pool,
+            'use_qa_scan_keys': True, 'qa_scan_keys': [{'api_key': 'scan'}], 'use_multi_api_keys': True}
+    built = qa_scan_client.build_ai_truncation_client({'_live_config': live, '_live_api_key': 'gui-key'}, 'out',
+                                                      lambda _m: None)
+    assert (built.client.api_key, built.client.model) == ('pool-key', 'pool-model')
+    assert built.client.config['use_multi_api_keys'] is False and built.client.config['multi_api_keys'] == []
+    assert os.environ['USE_AI_TRUNCATION_DETECTION_KEYS'] == '1'
+    assert json.loads(os.environ['AI_TRUNCATION_DETECTION_API_KEYS']) == pool
+    assert os.environ['USE_QA_SCAN_KEYS'] == '1' and json.loads(os.environ['QA_SCAN_API_KEYS']) == [{'api_key': 'scan'}]
+    assert any(isinstance(m, tuple) and m[0] == 'qa_keys' for m in made_clients)
+    worker = built.new_client()
+    assert worker is not built.client and (worker.api_key, worker.model) == ('pool-key', 'pool-model')
+    # without a pool: the live main GUI key and model
+    built = qa_scan_client.build_ai_truncation_client(
+        {'_live_config': {'model': 'cfg-model'}, '_live_api_key': 'gui-key', '_live_model': 'gui-model'}, 'out',
+        lambda _m: None)
+    assert (built.client.api_key, built.client.model) == ('gui-key', 'gui-model')
+    with pytest.raises(RuntimeError):
+        qa_scan_client.build_ai_truncation_client(
+            {'_live_config': {'use_ai_truncation_detection_keys': True, 'ai_truncation_detection_keys': [
+                {'api_key': 'x', 'enabled': False, 'model': 'm'}]}}, 'out', lambda _m: None)
+
+
+@pytest.mark.parametrize('qa, config, expected', [
+    ({'ai_truncation_temperature': 0, 'ai_truncation_max_tokens': 2000}, {}, (0.0, 2000)),
+    ({'ai_truncation_temperature': 0.0}, {'translation_temperature': 0.9}, (0.0, 2000)),
+    ({'ai_truncation_temperature': -1, 'ai_truncation_max_tokens': -1},
+     {'translation_temperature': 0.7, 'max_output_tokens': 64000}, (0.7, 64000)),
+    ({'ai_truncation_temperature': 0.4, 'ai_truncation_max_tokens': 0}, {}, (0.4, 2000)),
+])
+def test_the_review_reads_the_truncation_checkers_temperature_and_token_settings(qa, config, expected):
+    import qa_scan_client
+
+    assert qa_scan_client.ai_truncation_send_params(qa, config) == expected
+    assert qir._send_params(qa, config) == (expected[0], max(expected[1], 1000))
+
+
+def test_a_truncation_temperature_of_zero_is_sent_as_zero(book):
+    reviewer = Reviewer(lambda _t: _verdicts((PICS[0], True, []), (PICS[1], True, [])))
+    config = dict(CONFIG, translation_temperature=0.8)
+    qir.review_book(str(book), config, {qir.ENABLED_KEY: True, 'ai_truncation_temperature': 0}, reviewer,
+                    log=lambda _m: None)
+    assert reviewer.sent and all(sent['temperature'] == 0.0 for sent in reviewer.sent)
+
+
+@pytest.mark.parametrize('value, expected', [(0, 0.0), (0.0, 0.0), ('0', 0.0), (0.5, 0.5), (None, 0.3), ('', 0.3),
+                                             ('missing', 0.3)])
+def test_the_runner_sends_an_explicit_temperature_of_zero_and_falls_back_only_when_it_is_missing(value, expected):
+    reviewer = Reviewer(lambda _t: 'ok')
+    config = {} if value == 'missing' else {'temperature': value}
+    assert runner._send(reviewer, [{'role': 'user', 'content': 'hi'}], config, 'ctx') == 'ok'
+    assert reviewer.sent[0]['temperature'] == expected
 
 # ---------------------------------------------------------------------------------------------
 # The desktop prompt editor (the dialog the AI truncation prompt had, now shared)

@@ -12601,101 +12601,13 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
         # Create a UnifiedClient shared across threads (thread-safe via internal locking)
         _ai_client = None
         try:
-            from unified_api_client import UnifiedClient
-            from extract_glossary_from_epub import create_client_with_multi_key_support
+            from qa_scan_client import build_ai_truncation_client, ai_truncation_send_params
 
-            # Use the live decrypted config injected by QA_Scanner_GUI
-            # (config.json on disk is encrypted, so we MUST use the injected values)
-            _ai_config = qa_settings.get('_live_config', {})
-            if not _ai_config:
-                # Fallback: try to load and decrypt config from file
-                _config_path = _scan_config_json_path()
-                if os.path.exists(_config_path):
-                    try:
-                        from api_key_encryption import decrypt_config
-                        with open(_config_path, 'r', encoding='utf-8') as _cf:
-                            _ai_config = decrypt_config(json.load(_cf))
-                    except Exception:
-                        _ai_config = {}
-
-            # Dedicated AI truncation API settings (from QA Scanner settings dialog)
-            _dedicated_key = qa_settings.get('ai_truncation_api_key', '').strip()
-            _dedicated_model = qa_settings.get('ai_truncation_model', '').strip()
-            _dedicated_url = qa_settings.get('ai_truncation_endpoint_url', '').strip()
-
-            _ai_pool_enabled = bool(_ai_config.get('use_ai_truncation_detection_keys', False))
-            _ai_pool_keys = _ai_config.get('ai_truncation_detection_keys', [])
-            if not isinstance(_ai_pool_keys, list):
-                _ai_pool_keys = []
-            # Multi-instance: only the scanning instance's keys; with none of them the pool is off
-            # for it (its Translation keys do the work)
-            from instance_plan import scope_keys
-            _ai_pool_scoped = scope_keys(_ai_pool_keys)
-            if _ai_pool_scoped is not _ai_pool_keys:
-                _ai_pool_keys = _ai_pool_scoped
-                _ai_pool_enabled = _ai_pool_enabled and any(
-                    isinstance(key, dict) and key.get('enabled', True) and key.get('model')
-                    for key in _ai_pool_keys
-                )
-            _ai_pool_usable_keys = [
-                key for key in _ai_pool_keys
-                if isinstance(key, dict)
-                and key.get('enabled', True)
-                and key.get('model')
-            ]
-            if _ai_pool_enabled:
-                if not _ai_pool_usable_keys:
-                    raise RuntimeError(
-                        "AI truncation detection key pool is enabled but has no usable enabled keys; refusing to use the main GUI key"
-                    )
-                log(
-                    f"   🔑 AI truncation detection key pool enabled "
-                    f"({len(_ai_pool_usable_keys)} usable key(s)); main GUI key will not be used"
-                )
-
-            # Priority: dedicated key > live main key > config key > env
-            _api_key = _dedicated_key or qa_settings.get('_live_api_key', '') or _ai_config.get('api_key', '') or os.getenv('API_KEY', os.getenv('GEMINI_API_KEY', ''))
-            _model = _dedicated_model or qa_settings.get('_live_model', '') or _ai_config.get('model', '') or os.getenv('MODEL', 'gemini-2.0-flash')
-            if _ai_pool_enabled:
-                _seed_key = _ai_pool_usable_keys[0]
-                _api_key = _seed_key.get('api_key') or 'dummy-key-for-dedicated-endpoint'
-                _model = _seed_key.get('model') or _model
-            _output_dir = folder_path
-
-            os.environ['USE_AI_TRUNCATION_DETECTION_KEYS'] = '1' if _ai_pool_enabled else '0'
-            os.environ['AI_TRUNCATION_DETECTION_API_KEYS'] = json.dumps(_ai_pool_keys)
-
-            # Apply QA scan key environment variables if enabled in config
-            if _ai_config.get('use_qa_scan_keys', False):
-                os.environ['USE_QA_SCAN_KEYS'] = '1'
-                qa_keys = _ai_config.get('qa_scan_keys', [])
-                if qa_keys:
-                    os.environ['QA_SCAN_API_KEYS'] = json.dumps(qa_keys)
-                    UnifiedClient.set_in_memory_qa_scan_keys(
-                        qa_keys,
-                        force_rotation=_ai_config.get('force_key_rotation', True),
-                        rotation_frequency=_ai_config.get('rotation_frequency', 1)
-                    )
-            else:
-                os.environ['USE_QA_SCAN_KEYS'] = '0'
-
-            # Apply custom endpoint URL override for local LLM support
-            if _dedicated_url:
-                _ai_config = dict(_ai_config)  # Don't mutate the original
-                _ai_config['use_custom_openai_endpoint'] = True
-                _ai_config['openai_base_url'] = _dedicated_url
-                log(f"   🔗 Using custom endpoint: {_dedicated_url}")
-
-            _client_config = dict(_ai_config)
-            if _ai_pool_enabled:
-                _client_config['use_multi_api_keys'] = False
-                _client_config['multi_api_keys'] = []
-
-            _ai_client = create_client_with_multi_key_support(_api_key, _model, _output_dir, _client_config)
-            _ai_client.context = 'qa_truncation'
-            # Wire QA scanner's force stop into the client so in-flight API calls
-            # abort immediately on it. A graceful stop lets them finish.
-            _ai_client._stop_callback = force_stopped
+            # The AI Truncation Detection client: dedicated key / model / endpoint, key pool, QA scan keys
+            _ai_built = build_ai_truncation_client(
+                qa_settings, folder_path, log, force_stopped, config_path=_scan_config_json_path())
+            _ai_client = _ai_built.client
+            _ai_config = _ai_built.config
 
             _ai_uses_dedicated_qa_pool = bool(_ai_config.get('use_ai_truncation_detection_keys', False))
             _ai_worker_clients = _threading_ai.local()
@@ -12716,9 +12628,7 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                     # Re-check stop before expensive client creation
                     if should_stop() or _os.environ.get('TRANSLATION_CANCELLED') == '1':
                         return None
-                    worker_client = create_client_with_multi_key_support(_api_key, _model, _output_dir, _client_config)
-                    worker_client.context = 'qa_truncation'
-                    worker_client._stop_callback = force_stopped
+                    worker_client = _ai_built.new_client()
                     _ai_worker_clients.client = worker_client
                 return worker_client
         except Exception as _client_err:
@@ -12788,27 +12698,8 @@ def scan_html_folder(folder_path, log=print, stop_flag=None, mode='quick-scan', 
                     except Exception:
                         pass
 
-                    # Read temperature: dedicated setting (-1 = global, else use value)
-                    _dedicated_temp = float(qa_settings.get('ai_truncation_temperature', 0.0))
-                    if _dedicated_temp < 0:
-                        # -1 means use global temperature
-                        try:
-                            _ai_temperature = float(_ai_config.get('translation_temperature', 0.3))
-                        except (ValueError, TypeError):
-                            _ai_temperature = 0.3
-                    else:
-                        _ai_temperature = _dedicated_temp
-
-                    # Read max_tokens: dedicated setting (-1 = global, else use value)
-                    _dedicated_tokens = int(qa_settings.get('ai_truncation_max_tokens', 2000))
-                    if _dedicated_tokens < 0:
-                        # -1 means use global output token limit
-                        try:
-                            _ai_max_tokens = int(_ai_config.get('max_output_tokens', 128000))
-                        except (ValueError, TypeError):
-                            _ai_max_tokens = 128000
-                    else:
-                        _ai_max_tokens = _dedicated_tokens if _dedicated_tokens > 0 else 2000
+                    # temperature / max_tokens: the dedicated settings (-1 = the global ones)
+                    _ai_temperature, _ai_max_tokens = ai_truncation_send_params(qa_settings, _ai_config)
 
                     # Read delay: dedicated setting (-1 = global, else use value)
                     # a range (min, max): the dedicated one, or -1 = the global delay and its range

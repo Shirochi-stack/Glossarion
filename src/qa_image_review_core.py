@@ -427,27 +427,12 @@ def _no_env(**_kwargs):
 
 
 def _send_params(qa_settings, config):
-    """``(temperature, max_tokens)`` of the AI truncation checker's settings (-1 = the global ones)."""
-    qa = qa_settings or {}
-    try:
-        temperature = float(qa.get('ai_truncation_temperature', 0.0))
-    except (TypeError, ValueError):
-        temperature = 0.0
-    if temperature < 0:
-        try:
-            temperature = float(config.get('translation_temperature', 0.3))
-        except (TypeError, ValueError):
-            temperature = 0.3
-    try:
-        tokens = int(qa.get('ai_truncation_max_tokens', 2000))
-    except (TypeError, ValueError):
-        tokens = 2000
-    if tokens < 0:
-        try:
-            tokens = int(config.get('max_output_tokens', 8192))
-        except (TypeError, ValueError):
-            tokens = 8192
-    return temperature, max(tokens, 1000) if tokens else 2000
+    """``(temperature, max_tokens)`` of the AI truncation checker's settings (-1 = the global ones), read the way
+    the truncation checker reads them; the token limit is kept at 1000 or more for the several-picture reply."""
+    from qa_scan_client import ai_truncation_send_params
+
+    temperature, tokens = ai_truncation_send_params(qa_settings or {}, config or {})
+    return temperature, max(tokens, 1000)
 
 
 def review_book(output_dir, config, qa_settings, client, *, log=None, stop=None, fix_client_factory=None,
@@ -539,77 +524,13 @@ def review_book(output_dir, config, qa_settings, client, *, log=None, stop=None,
 # ---------------------------------------------------------------------------------------------
 
 def build_scan_client(qa_settings, folder_path, log, force_stopped=None, config_path=None):
-    """``(client, config)``: the client the AI truncation checker would use (its dedicated key / model /
-    endpoint, else the live main GUI key and model; its key pool or the QA scan keys when on) and the live
-    config it was built from. The same settings and priority as the scanner's AI Truncation Detection."""
-    import json as _json
-    from extract_glossary_from_epub import create_client_with_multi_key_support
-    from unified_api_client import UnifiedClient
+    """``(client, config)``: the client the AI truncation checker uses (``qa_scan_client``) with this step's
+    request context, and the live config it was built from."""
+    from qa_scan_client import build_ai_truncation_client
 
-    qa = qa_settings
-    config = qa.get('_live_config', {})
-    if not config and config_path and os.path.exists(config_path):
-        try:
-            from api_key_encryption import decrypt_config
-            with open(config_path, 'r', encoding='utf-8') as handle:
-                config = decrypt_config(_json.load(handle))
-        except Exception:
-            config = {}
-    config = dict(config or {})
-    dedicated_key = str(qa.get('ai_truncation_api_key', '') or '').strip()
-    dedicated_model = str(qa.get('ai_truncation_model', '') or '').strip()
-    dedicated_url = str(qa.get('ai_truncation_endpoint_url', '') or '').strip()
-
-    pool_enabled = bool(config.get('use_ai_truncation_detection_keys', False))
-    pool_keys = config.get('ai_truncation_detection_keys', [])
-    if not isinstance(pool_keys, list):
-        pool_keys = []
-    from instance_plan import scope_keys
-    scoped = scope_keys(pool_keys)
-    if scoped is not pool_keys:
-        pool_keys = scoped
-        pool_enabled = pool_enabled and any(
-            isinstance(key, dict) and key.get('enabled', True) and key.get('model') for key in pool_keys)
-    usable = [key for key in pool_keys if isinstance(key, dict) and key.get('enabled', True) and key.get('model')]
-    if pool_enabled:
-        if not usable:
-            raise RuntimeError("AI truncation detection key pool is enabled but has no usable enabled keys; "
-                               "refusing to use the main GUI key")
-        log(f"   🔑 AI image review: the AI truncation detection key pool ({len(usable)} usable key(s)); "
-            "main GUI key will not be used")
-
-    api_key = (dedicated_key or qa.get('_live_api_key', '') or config.get('api_key', '')
-               or os.getenv('API_KEY', os.getenv('GEMINI_API_KEY', '')))
-    model = (dedicated_model or qa.get('_live_model', '') or config.get('model', '')
-             or os.getenv('MODEL', 'gemini-2.0-flash'))
-    if pool_enabled:
-        api_key = usable[0].get('api_key') or 'dummy-key-for-dedicated-endpoint'
-        model = usable[0].get('model') or model
-    os.environ['USE_AI_TRUNCATION_DETECTION_KEYS'] = '1' if pool_enabled else '0'
-    os.environ['AI_TRUNCATION_DETECTION_API_KEYS'] = _json.dumps(pool_keys)
-    if config.get('use_qa_scan_keys', False):
-        os.environ['USE_QA_SCAN_KEYS'] = '1'
-        qa_keys = config.get('qa_scan_keys', [])
-        if qa_keys:
-            os.environ['QA_SCAN_API_KEYS'] = _json.dumps(qa_keys)
-            UnifiedClient.set_in_memory_qa_scan_keys(
-                qa_keys, force_rotation=config.get('force_key_rotation', True),
-                rotation_frequency=config.get('rotation_frequency', 1))
-    else:
-        os.environ['USE_QA_SCAN_KEYS'] = '0'
-    client_config = dict(config)
-    if dedicated_url:
-        client_config['use_custom_openai_endpoint'] = True
-        client_config['openai_base_url'] = dedicated_url
-        log(f"   🔗 Using custom endpoint: {dedicated_url}")
-    if pool_enabled:
-        client_config['use_multi_api_keys'] = False
-        client_config['multi_api_keys'] = []
-    client = create_client_with_multi_key_support(api_key, model, folder_path, client_config)
-    client.context = CONTEXT
-    if force_stopped is not None:
-        client._stop_callback = force_stopped
-    return client, config
+    built = build_ai_truncation_client(qa_settings, folder_path, log, force_stopped, config_path=config_path,
+                                       context=CONTEXT)
+    return built.client, dict(built.live_config or {})
 
 
 def run_scan_step(folder_path, qa_settings, log, should_stop=None, force_stopped=None, *, overrides_env=None,

@@ -462,7 +462,10 @@ def _data_url(path):
 def _send(client, messages, config, context, max_tokens=None, stop_event=None):
     """One request. ``stop_event`` is bound as the client's request-local cancel check (the hook translation and
     glossary extraction use), so Stop also ends a request that is waiting or retrying inside the client."""
-    temperature = float(config.get('temperature', 0.3) or 0.3)
+    temperature = config.get('temperature')
+    if temperature is None or (isinstance(temperature, str) and not temperature.strip()):
+        temperature = 0.3  # only a missing value falls back; an explicit 0 / 0.0 is sent as 0
+    temperature = float(temperature)
     if max_tokens is None:
         max_tokens = int(config.get('max_output_tokens', config.get('max_tokens', 8192)) or 8192)
     tls, previous = None, None
