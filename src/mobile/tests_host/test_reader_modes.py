@@ -80,10 +80,8 @@ def _in_progress_book(folder: Path) -> dict:
 
 async def _press(phone, screen: Any, mode: str) -> None:
     """A SegmentedButton tap as Flutter sends it: ``selected`` patched first, then the ``change`` event."""
-    buttons = screen.chrome.mode_buttons
-    assert phone.session.index.get(buttons._i) is buttons, "the mode segments are not on screen"
-    phone.session.apply_patch(buttons._i, {"selected": [mode]})
-    await phone.session.dispatch_event(buttons._i, "change", [mode])
+    item = screen.chrome.mode_items[mode]
+    await D1._fire(phone, item, "click")
 
 
 def _page_html(url: str) -> str:
@@ -104,7 +102,7 @@ async def _switch(phone, client, screen, turns, mode: str, index: int) -> dict:
     assert _kinds(shown["text"], index) == expected, (mode, sorted(D1._marks(shown["text"])))
     html = _page_html(client.shown_url)
     assert ("glr-bi" in html) == (mode == BILINGUAL)
-    assert screen.chrome.mode_buttons.selected == [mode] and screen.session.flavor == mode
+    assert screen.chrome.mode == mode and screen.session.flavor == mode
     assert not screen._mode_busy
     return shown
 
@@ -126,7 +124,7 @@ def test_owner_report_11_every_segment_shows_its_own_text(phone, kind):
             session = screen.session
             assert screen.renderer == "webview"
             assert session.plan.mode == ("dual" if kind == "completed" else "overlay")
-            assert screen.chrome.mode_buttons.visible and session.flavor == TRANSLATED
+            assert screen.chrome.mode_button.visible and session.flavor == TRANSLATED
             assert session.available_modes(0) == {ORIGINAL: True, TRANSLATED: True, BILINGUAL: True}
             turns = D1.Turns(phone, client, screen)
             await turns.page_ready(set(), 0)
@@ -140,7 +138,7 @@ def test_owner_report_11_every_segment_shows_its_own_text(phone, kind):
             await D1._leave(phone, screen)
             screen = await D1._open(phone, chapter=0)
             session = screen.session
-            assert session.flavor == ORIGINAL and screen.chrome.mode_buttons.selected == [ORIGINAL]
+            assert session.flavor == ORIGINAL and screen.chrome.mode == ORIGINAL
             turns = D1.Turns(phone, client, screen)
             await turns.page_ready(set(), 0)
             await _switch(phone, client, screen, turns, TRANSLATED, 0)
@@ -154,13 +152,13 @@ def test_owner_report_11_every_segment_shows_its_own_text(phone, kind):
 
                 shown = await turns.turn(slide, untranslated, mode="RAW")
                 assert _kinds(shown["text"], untranslated) == {"RAW"}
-                assert screen.chrome.segments[BILINGUAL].disabled is True
+                assert screen.chrome.mode_items[BILINGUAL].disabled is True
                 assert session.available_modes(untranslated)[BILINGUAL] is False
                 await _switch(phone, client, screen, turns, ORIGINAL, untranslated)
                 # Translated without a translation shows the raw text too (the overlay falls back, desktop parity)
                 shown = await turns.turn(lambda: _press(phone, screen, TRANSLATED), untranslated, mode="RAW")
                 assert _kinds(shown["text"], untranslated) == {"RAW"} and session.flavor == TRANSLATED
-                assert screen.chrome.mode_buttons.selected == [TRANSLATED]
+                assert screen.chrome.mode == TRANSLATED
             assert engine.exceptions == [], engine.exceptions
         finally:
             await phone.stop()
@@ -208,11 +206,11 @@ def test_a_switch_that_cannot_load_the_original_keeps_the_translation(phone, mon
                 assert notes[-1].startswith("Could not switch")
                 await asyncio.sleep(0.3)
                 assert len(client.loads) == loads and screen.current_doc == doc  # the translation stays
-                assert session.flavor == TRANSLATED and screen.chrome.mode_buttons.selected == [TRANSLATED]
+                assert session.flavor == TRANSLATED and screen.chrome.mode == TRANSLATED
                 assert os.path.normcase(os.path.abspath(session.active_path)) != raw
                 assert _kinds((await turns.shown())["text"], 0) == {"EN"}
-            shown = await turns.turn(lambda: D1._fire(phone, screen.chrome.next_button, "click"), 1)
-            assert _kinds(shown["text"], 1) == {"EN"} and screen.chrome.mode_buttons.selected == [TRANSLATED]
+            shown = await turns.turn(lambda: D1._slide_to(phone, screen, 1), 1)
+            assert _kinds(shown["text"], 1) == {"EN"} and screen.chrome.mode == TRANSLATED
             await D1._leave(phone, screen)
 
             # a book saved / opened in Original whose raw EPUB no longer loads opens on its translation
@@ -229,7 +227,7 @@ def test_a_switch_that_cannot_load_the_original_keeps_the_translation(phone, mon
             reopened = await D1._open(phone, chapter=1, mode=ORIGINAL)
             assert "The original could not be opened; showing the translation" in said
             assert reopened.state == "ready" and reopened.session.flavor == TRANSLATED
-            assert reopened.chrome.mode_buttons.selected == [TRANSLATED]
+            assert reopened.chrome.mode == TRANSLATED
             turns = D1.Turns(phone, client, reopened)
             await turns.page_ready(set(), 1)
             assert _kinds((await turns.check_shown(1))["text"], 1) == {"EN"}
@@ -271,12 +269,12 @@ def test_one_switch_at_a_time_while_the_original_loads(phone, monkeypatch):
                 assert screen._mode_busy
                 await _press(phone, screen, TRANSLATED)
                 # snapped back to the version that is loading (no second switch starts)
-                assert await D1._wait(lambda: screen.chrome.mode_buttons.selected == [ORIGINAL], 5)
+                assert await D1._wait(lambda: screen.chrome.mode == ORIGINAL, 5)
                 assert screen._mode_busy and screen.session.flavor == ORIGINAL
 
             shown = await turns.turn(two_taps, 0, mode="RAW")
             assert _kinds(shown["text"], 0) == {"RAW"}
-            assert screen.session.flavor == ORIGINAL and screen.chrome.mode_buttons.selected == [ORIGINAL]
+            assert screen.session.flavor == ORIGINAL and screen.chrome.mode == ORIGINAL
             assert os.path.normcase(os.path.abspath(screen.session.active_path)) == raw
             await _switch(phone, client, screen, turns, TRANSLATED, 0)
         finally:
@@ -304,7 +302,7 @@ def test_lightweight_reader_shows_each_version(phone):
             for mode, expected in ((ORIGINAL, {"RAW"}), (BILINGUAL, {"RAW", "EN"}), (TRANSLATED, {"EN"})):
                 await _press(phone, screen, mode)
                 assert await D1._wait(lambda: shows(expected) and not screen._mode_busy, 10), mode
-                assert screen.chrome.mode_buttons.selected == [mode] and screen.session.flavor == mode
+                assert screen.chrome.mode == mode and screen.session.flavor == mode
         finally:
             await phone.stop()
 

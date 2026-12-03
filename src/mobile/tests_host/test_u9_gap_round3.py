@@ -623,7 +623,6 @@ def test_aa_sheet_lists_imported_fonts():
 
     sheet = AaSheet(rm.ReaderSettings(), [{"name": "Dark", "bg": "#000", "fg": "#fff"}],
                     extra_families=["Nanum Myeongjo"])
-    sheet._text_tab()
     assert [o.key for o in sheet.family.options][-1] == "Nanum Myeongjo"
 
 

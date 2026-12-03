@@ -71,6 +71,7 @@ LINK_TARGET = 5  # chapter 1 links to chapter 5 (index 4)
 MARK = re.compile(r"\b(EN|RAW)-MARK-(\d\d)\b")
 ISOLATED_ENV = ("GLOSSARION_LIBRARY_DIR", "OUTPUT_DIRECTORY", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
 RIGHT, LEFT, CENTRE, TAP_Y = WIDTH - 12, 12, WIDTH // 2, 430
+TAP_ZONES_ON = {"tap_zones": True, "version": 2}  # edge taps turn pages: off by default, these tests tap the edges
 
 
 def _has(module: str) -> bool:
@@ -800,11 +801,8 @@ def phone(tmp_path, monkeypatch):
             monkeypatch.setattr(module, "_default_store", None)
         if hasattr(module, "_account_stores"):
             monkeypatch.setattr(module, "_account_stores", {})
-    (tmp_path / "storage" / "data" / "mobile_state.json").write_text(json.dumps({"welcome_completed": True}),
+    (tmp_path / "storage" / "data" / "mobile_state.json").write_text(json.dumps({"welcome_completed": True, "reader_prefs": TAP_ZONES_ON}),
                                                                        encoding="utf-8")
-    from glossarion_mobile.ui.reader import reader_view
-
-    monkeypatch.setattr(reader_view, "CHROME_AUTO_HIDE", 0.05)  # the first-open chrome fade, out of the way
     book = _owner_book(tmp_path / "books")
     state = types.SimpleNamespace(tmp=tmp_path, book=book, helpers=helpers, app=None, conn=None, session=None,
                                   page=None, closers=[], monkeypatch=monkeypatch)
@@ -892,6 +890,17 @@ async def _fire(phone, control: Any, event: str, data: Any = None) -> None:
     await phone.session.dispatch_event(control._i, event, data)
 
 
+async def _slide_to(phone, screen, index: int) -> None:
+    """The chapter slider released on ``index`` (the bars have no previous / next buttons any more)."""
+    screen.chrome.slider.value = index
+    await _fire(phone, screen.chrome.slider, "change_end", index)
+
+
+def _flow_tile(aa: Any, layout: str) -> Any:
+    """The settings panel's Flow tile for ``layout``."""
+    return next(t for t in aa.flow_row.controls if t.key == f"aa-flow-{layout}")
+
+
 # =====================================================================================
 # Issue 1 with the page view (the default on Android)
 # =====================================================================================
@@ -931,7 +940,7 @@ class Turns:
         assert {i for kind, i in _marks(shown["text"]) if kind == mode} == {index}
         assert screen.index == index
         assert screen.chrome.chapter_title.value == session.chapter_title(index)
-        assert screen.chrome.progress_text.value.startswith(f"Ch {index + 1}/{session.count}")
+        assert screen.chrome.slider.value == index and screen.chrome.slider.max == session.count - 1
         assert await _wait(lambda: screen.page_no == max(0, shown["page"]), 5)
         saved = screen.save_position()
         assert saved is not None and saved["href"] == session.filenames[index] and saved["chapter"] == index
@@ -970,7 +979,7 @@ class Turns:
         for page in range(shown["page"] + 1, count):
             await self.tap(RIGHT)
             assert await _wait(lambda: screen.page_no == page, 10), f"page {page + 1}/{count} never arrived"
-            assert screen.chrome.page_text.value == f"Page {page + 1}/{count}"
+            assert screen.chrome.page_text.value == f"{page + 1}/{count}"
             assert (await self.shown())["page"] == page
         return count
 
@@ -990,7 +999,6 @@ def test_owner_report_1_every_chapter_change_turns_the_page(phone, platform):
         client = _attach_webview(phone, engine)
         try:
             screen = await _open(phone, chapter=0)
-            screen.chrome.auto_hide = None  # this test drives the bars by taps; the auto-hide is test_reader_menus_foldable's
             session = screen.session
             assert screen.renderer == "webview" and session.plan.mode == "dual" and session.count == CHAPTERS
             assert phone.app.reader.server is not None and screen.webview.url.startswith(
@@ -1019,7 +1027,7 @@ def test_owner_report_1_every_chapter_change_turns_the_page(phone, platform):
 
             # the outgoing page's late events are dropped; the page on screen's events are handled
             stale_doc = screen.current_doc
-            await turns.turn(lambda: _fire(phone, screen.chrome.next_button, "click"), 3)            # ▶
+            await turns.turn(lambda: _slide_to(phone, screen, 3), 3)                                  # slider (next)
             screen.chrome.set_visible(True)
             events = len(screen.events)
             client.deliver(screen.webview._i, "GLRDR:" + json.dumps(
@@ -1032,9 +1040,8 @@ def test_owner_report_1_every_chapter_change_turns_the_page(phone, platform):
             assert await _wait(lambda: not screen.chrome.visible, 10), "a centre tap on the new page was dropped"
             assert screen.events[-1].type == "tap" and screen.events[-1].chapter == 3
 
-            await turns.turn(lambda: _fire(phone, screen.chrome.prev_button, "click"), 2)            # ◀
-            screen.chrome.slider.value = 5                                                            # slider
-            await turns.turn(lambda: _fire(phone, screen.chrome.slider, "change_end", 5), 5)
+            await turns.turn(lambda: _slide_to(phone, screen, 2), 2)                                  # slider (previous)
+            await turns.turn(lambda: _slide_to(phone, screen, 5), 5)                                  # slider
             tile = screen.toc.list_view.controls[0]                                                   # Chapters
             await turns.turn(lambda: _fire(phone, tile, "click"), 0)
             await turns.turn(lambda: client.do("click_link", f"chapter{LINK_TARGET:04d}"), LINK_TARGET - 1)  # link
@@ -1047,19 +1054,15 @@ def test_owner_report_1_every_chapter_change_turns_the_page(phone, platform):
             await turns.turn(lambda: _fire(phone, sheet.results.controls[0], "click"), 3)
             assert await _wait(lambda: any(e.type == "found" and e.ok for e in turns.accepted_since(before)), 10)
 
-            screen.chrome.mode_buttons.selected = ["original"]                                        # Original
-            await turns.turn(lambda: _fire(phone, screen.chrome.mode_buttons, "change"), 3, mode="RAW")
+            await turns.turn(lambda: _fire(phone, screen.chrome.mode_items["original"], "click"), 3, mode="RAW")  # Original
             assert session.flavor == "original"
-            screen.chrome.mode_buttons.selected = ["translated"]
-            await turns.turn(lambda: _fire(phone, screen.chrome.mode_buttons, "change"), 3)
+            await turns.turn(lambda: _fire(phone, screen.chrome.mode_items["translated"], "click"), 3)
 
             screen.open_aa()                                                                          # Aa layout
             aa = screen.aa_sheet
-            aa.layout_buttons.selected = ["scroll"]
-            shown = await turns.turn(lambda: _fire(phone, aa.layout_buttons, "change"), 3)
+            shown = await turns.turn(lambda: _fire(phone, _flow_tile(aa, "scroll"), "click"), 3)
             assert not shown["paged"] and screen.layout == "scroll"
-            aa.layout_buttons.selected = ["single_page"]
-            await turns.turn(lambda: _fire(phone, aa.layout_buttons, "change"), 3)
+            await turns.turn(lambda: _fire(phone, _flow_tile(aa, "single_page"), "click"), 3)
             aa.zones_switch.value = False                                                             # tap edges off
             await turns.turn(lambda: _fire(phone, aa.zones_switch, "change"), 3)
             screen.chrome.set_visible(False)
@@ -1153,7 +1156,7 @@ def test_owner_report_1_a_refused_load_or_quick_taps_still_end_on_the_right_page
             old = screen.webview
             client.fail_loads = 1
             before = {id(e) for e in screen.events}
-            await _fire(phone, screen.chrome.next_button, "click")
+            await _slide_to(phone, screen, 1)
             assert await _wait(lambda: screen.webview is not old and client.loads[-1][2] == "init", 10)
             new = screen.webview
             assert len(client.failed) == 1 and new._i != old._i and new.key != old.key
@@ -1161,13 +1164,13 @@ def test_owner_report_1_a_refused_load_or_quick_taps_still_end_on_the_right_page
             turns.webview = new
             await turns.page_ready(before, 1)
             await turns.check_shown(1)
-            await turns.turn(lambda: _fire(phone, screen.chrome.next_button, "click"), 2)
+            await turns.turn(lambda: _slide_to(phone, screen, 2), 2)
 
             loads = len(client.loads)
             before = {id(e) for e in screen.events}
-            await _fire(phone, screen.chrome.next_button, "click")
+            await _slide_to(phone, screen, 3)
             await asyncio.sleep(0.05)  # a quick second tap (the first chapter change has started)
-            await _fire(phone, screen.chrome.next_button, "click")
+            await _slide_to(phone, screen, 4)
             await turns.page_ready(before, 4)
             await asyncio.sleep(0.3)
             assert 1 <= len(client.loads) - loads <= 2
@@ -1197,7 +1200,7 @@ def test_owner_report_1_lightweight_reader_turns_chapters_at_the_list_edges(phon
 
     async def scenario():
         await phone.start()
-        phone.app.prefs.set("reader_prefs", {"lightweight": True})
+        phone.app.prefs.set("reader_prefs", {**TAP_ZONES_ON, "lightweight": True})
         sheets: list = []
         show = ActionSheet.show
 
@@ -1217,7 +1220,6 @@ def test_owner_report_1_lightweight_reader_turns_chapters_at_the_list_edges(phon
         try:
             screen = await _open(phone, chapter=0)
             holder["screen"] = screen
-            screen.chrome.auto_hide = None  # the bars follow the taps here, not the auto-hide
             session = screen.session
             assert screen.renderer == "native" and screen.webview is None
             assert screen.page_slot.content is screen.fallback.control
@@ -1308,7 +1310,7 @@ def test_owner_report_1_lightweight_reader_turns_chapters_at_the_list_edges(phon
             turns = Turns(phone, client, screen)
             await turns.page_ready(set(), LONG)
             await turns.check_shown(LONG)
-            await turns.turn(lambda: _fire(phone, screen.chrome.next_button, "click"), 2)
+            await turns.turn(lambda: _slide_to(phone, screen, 2), 2)
             screen.dispose()
         finally:
             await phone.stop()

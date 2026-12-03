@@ -695,6 +695,10 @@ class AppShell:
             # showing it again would reload a hidden page (the Book page under the Reader).
             if entry is new_stack[-1] or any(entry is new for new in created):
                 entry.screen.did_show()
+            else:  # covered by the new top: a screen holding app-wide state for itself gives it back
+                cover = getattr(entry.screen, "did_cover", None)
+                if callable(cover):
+                    cover()
         return changed
 
     def show_sheet(self, match: RouteMatch) -> InfoSheet:
@@ -718,7 +722,16 @@ class AppShell:
                 self._close_unpinned_panel()
             self.stack.pop().screen.dispose()
         self._install_views()
+        self._uncover_top()
         return self.current_route
+
+    def _uncover_top(self) -> None:
+        """The screen now on top was covered (``did_cover``) and is shown again by a pop."""
+        if self.overlays or not self.stack:
+            return
+        uncover = getattr(self.stack[-1].screen, "did_uncover", None)
+        if callable(uncover):
+            uncover()
 
     def pop_view(self, view: Any, *, keep_above: bool = False) -> str:
         """``page.on_view_pop``: drop ``view`` (and anything above it). ``keep_above``: drop only that
@@ -740,6 +753,7 @@ class AppShell:
                 elif self.stack:
                     self.stack.pop().screen.dispose()
         self._install_views()
+        self._uncover_top()
         return self.current_route
 
     def push_overlay(self, view: ft.View) -> None:

@@ -21,17 +21,17 @@ every place the owner can open an EPUB in the Reader:
   is not in the Library (Open with: ``ReaderFeature.open_file``); a Markdown file.
 
 For each: the Reader is moved to another chapter and page (a page event from the page script, as the WebView
-sends it), the bars come back with a centre tap (they fade out after the book opens), and ONE tap on the top
-bar's ⓘ "Book Details" (a real click event through the Flet session) shows that book's Book page (Overview,
+sends it), the bars are up (they stay until a centre tap), and ONE tap on ⋯ › "Open Book Details" (a real
+click event through the Flet session; the top bar has no ⓘ any more) shows that book's Book page (Overview,
 fully loaded, no error). Android Back (``view_pop`` of the Book page's View) then returns to the SAME Reader
 object at the same chapter, page and fraction, with the page not reloaded (no new WebView ``load_request``:
-a reload would restart the chapter on the phone) and the position saved. ⋯ › "Open Book Details" does the
-same. A Reader opened from the Book page itself returns to that Book page (the shell never stacks a second
-copy of a screen; UI_SPEC §1.2), its position saved, and the Book page's Continue reopens it at that place.
-A file with no Book page of its own (Markdown) keeps ⓘ visible, dimmed, and its tap says why. Last, on
+a reload would restart the chapter on the phone) and the position saved. A Reader opened from the Book page
+itself returns to that Book page (the shell never stacks a second copy of a screen; UI_SPEC §1.2), its
+position saved, and the Book page's Continue reopens it at that place.
+A file with no Book page of its own (Markdown) has the ⋯ row dimmed with the reason. Last, on
 ``test_hotfix3_sheets.FlutterModel`` (the Flet client's view / sheet behaviour, dismiss events included, as on
 the phone): ⋯ › Open Book Details leaves no sheet over or under the Book page, Back brings no sheet back, and
-the reason sheet closes with Close Menu ✕ and with a swipe.
+the ⋯ sheet of a Markdown file closes with Close Menu ✕ and with a swipe.
 
 Real data is never touched: FLET_APP_STORAGE_* (and so HOME, OUTPUT_DIRECTORY, GLOSSARION_LIBRARY_DIR,
 GLOSSARION_DATA_DIR, CONFIG_FILE) come from ``app_env`` under ``tmp_path``; USERPROFILE, APPDATA and
@@ -114,8 +114,7 @@ def _norm(path) -> str:
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     """Every user folder in tmp_path (the app's bootstrap then moves HOME, the Library, Output and its data
-    into its own tmp storage); the Reader's bars hide at once (CHROME_AUTO_HIDE 0: no 2.5 s wait per open, and
-    the hide cannot land between the centre tap and the ⓘ tap); src/config.json is never written."""
+    into its own tmp storage); src/config.json is never written."""
     before = _md5(CONFIG_JSON)
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
         folder = tmp_path / "env" / key.lower()
@@ -126,9 +125,6 @@ def isolated(tmp_path, monkeypatch):
         (tmp_path / "pre" / name).mkdir(parents=True, exist_ok=True)
         monkeypatch.setenv(key, str(tmp_path / "pre" / name))
     monkeypatch.setenv("GLOSSARION_HTTP_LOG", "0")
-    from glossarion_mobile.ui.reader import reader_view
-
-    monkeypatch.setattr(reader_view, "CHROME_AUTO_HIDE", 0.0)
     # the app's start patches flet classes for the whole process (the sheets' Close Menu strip, the views
     # guard): undone after the test, as in test_hotfix3_sheets
     import flet as ft
@@ -197,18 +193,23 @@ async def _read_to(run, reader, chapter: int) -> None:
 
 
 async def _show_bars(run, reader) -> None:
-    """The bars fade out once the book is up; a tap in the middle of the page brings them back (the page
-    script's ``tap`` event, what the WebView sends for a centre tap)."""
-    assert await run.until(lambda: not reader.chrome.visible, 10), "the Reader's bars never auto-hid"
-    assert await run.until(lambda: not reader.chrome.top.visible, 5)
-    assert await run.driver.count(key="reader-details") == 0  # hidden with the bars, like search and ⋯
-    # from here the bars stay up for the ⓘ tap and the way back; their 1 s auto-hide is
-    # test_reader_menus_foldable's
-    reader.chrome.auto_hide = None
-    reader.handle_payload({"type": "tap", "seq": next(_SEQ), "zone": "center", "chapter": reader.index,
-                           "doc": reader.current_doc})
+    """The bars stay up from the moment the book opens (no auto-hide). A centre tap hides them and the next
+    one brings them back (the page script's ``tap`` event, what the WebView sends for a centre tap)."""
     assert reader.chrome.visible and reader.chrome.top.visible
+    for _ in range(2):
+        reader.handle_payload({"type": "tap", "seq": next(_SEQ), "zone": "center", "chapter": reader.index,
+                               "doc": reader.current_doc})
+        assert await run.until(lambda: not reader.chrome.top.visible or reader.chrome.visible, 5)
+    assert reader.chrome.visible and reader.chrome.top.visible
+    assert await run.driver.count(key="reader-more") == 1  # ⋯ holds Book Details now
+    assert await run.driver.count(key="reader-details") == 0  # there is no ⓘ in the top bar any more
 
+
+async def _tap_details(run) -> None:
+    """ONE row tap on ⋯ › Open Book Details (the ⋯ sheet opens first)."""
+    await run.driver.tap(key="reader-more", timeout=15)
+    await run.driver.wait(text="Open Book Details", timeout=15)
+    await run.driver.tap(key="reader-more-details", timeout=15)
 
 def _spot(reader) -> tuple:
     """Where the Reader is and what its page shows (a reload would start a new document)."""
@@ -230,25 +231,14 @@ class Visit:
         self.spot, self.loads, self.stack = spot, loads, stack
 
 
-async def _open_details(run, reader, bid: str, *, via: str = "button") -> Visit:
-    """ONE tap (``via`` "button": ⓘ in the top bar; "menu": ⋯ › Open Book Details) shows the Book page ``bid``
-    over the Reader, fully loaded, on its Overview."""
+async def _open_details(run, reader, bid: str) -> Visit:
+    """ONE row tap on ⋯ › Open Book Details shows the Book page ``bid`` over the Reader, fully loaded, on its
+    Overview."""
     from glossarion_mobile.ui.library.book_page import BookPageScreen
-    from glossarion_mobile.ui.reader.chrome import DETAILS_TOOLTIP
-    from glossarion_mobile.ui.reader.reader_view import DETAILS_LABEL
 
     assert reader.details == (bid, ""), (reader.details, bid)
     stack, loads, spot = _stack(run), len(_reader_loads(run)), _spot(reader)
-    button = reader.chrome.details_button
-    assert button is not None and button.tooltip == DETAILS_TOOLTIP and button.icon_color is None
-    assert await run.driver.count(key="reader-details") == 1  # on screen, in the top bar
-    assert await run.driver.count(tooltip=DETAILS_TOOLTIP) == 1  # labelled "Book Details"
-    if via == "button":
-        await run.driver.tap(key="reader-details", timeout=15)
-    else:
-        await run.driver.tap(key="reader-more", timeout=15)
-        await run.driver.wait(text=DETAILS_LABEL, timeout=15)
-        await run.driver.tap(key="reader-more-details", timeout=15)
+    await _tap_details(run)
     assert await run.until(lambda: isinstance(run.app.shell.top_screen, BookPageScreen)
                            and run.app.shell.top_screen.bid == bid, 15), (_stack(run), bid)
     book_page = run.app.shell.top_screen
@@ -271,18 +261,18 @@ async def _back_to_reader(visit: Visit) -> None:
     assert not reader.disposed and _spot(reader) == visit.spot, (_spot(reader), visit.spot)
     assert len(_reader_loads(run)) == visit.loads, "the Reader's page was reloaded (the chapter would restart)"
     assert _saved(run, reader) == (visit.spot[0], READ_PAGE, 0.5)
-    assert reader.chrome.visible  # the bars as they were: ⋯ / ⓘ one tap away again
+    assert reader.chrome.visible  # the bars as they were: ⋯ one tap away again
 
 
 async def _round_trip(run, reader, bid: str, chapter: int, *, both: bool = True):
-    """Read on, ⓘ › the Book page › Back; then ⋯ › Open Book Details › Back. Returns the last Book page."""
+    """Read on, ⋯ › Open Book Details › Back, twice. Returns the last Book page."""
     await _read_to(run, reader, chapter)
     await _show_bars(run, reader)
     visit = await _open_details(run, reader, bid)
     book_page = visit.book_page
     await _back_to_reader(visit)
     if both:
-        visit = await _open_details(run, reader, bid, via="menu")
+        visit = await _open_details(run, reader, bid)
         await _back_to_reader(visit)
     return book_page
 
@@ -384,7 +374,7 @@ def test_library_and_completed_book_readers_jump_to_the_book_page_and_back(app_e
         assert _norm(book_page.workspace) == _norm(seeds["alpha_ws"])
         await _leave(run, reader)
 
-        # ---- a completed book's Book page › Start reading › ⓘ: back on THAT Book page --------------------
+        # ---- a completed book's Book page › Start reading › ⋯ › Open Book Details: back on THAT Book page --------------------
         book_page, bid = await d2.open_book_page(run, alpha, shelf="completed")
         assert bid == alpha_bid
         previous = reader
@@ -394,7 +384,7 @@ def test_library_and_completed_book_readers_jump_to_the_book_page_and_back(app_e
         assert _stack(run) == ["/library", f"/library/book/{alpha_bid}", f"/reader/{alpha_bid}"]
         await _read_to(run, reader, 3)
         await _show_bars(run, reader)
-        await run.driver.tap(key="reader-details", timeout=15)
+        await _tap_details(run)
         assert await run.until(lambda: app.shell.top_screen is book_page and reader.disposed, 15), _stack(run)
         assert _stack(run) == ["/library", f"/library/book/{alpha_bid}"]  # one Book page, never two copies
         assert _saved(run, reader) == (3, READ_PAGE, 0.5)
@@ -507,7 +497,6 @@ def test_chat_attachment_readers_jump_to_the_book_page_and_back(app_env, tmp_pat
 
 def test_file_path_readers_jump_to_the_book_page_and_the_fallbacks(app_env, tmp_path):
     from glossarion_mobile.ui.components.dialogs import close_dialog
-    from glossarion_mobile.ui.reader.chrome import DETAILS_TOOLTIP
     from glossarion_mobile.ui.reader.feature import DETAILS_NOT_A_BOOK
     from glossarion_mobile.ui.reader.reader_view import DETAILS_LABEL
     from glossarion_mobile.ui.screens.files import FileBrowserScreen
@@ -558,7 +547,7 @@ def test_file_path_readers_jump_to_the_book_page_and_the_fallbacks(app_env, tmp_
         assert _norm(book_page.book["path"]) == _norm(text) and book_page.book.get("type") == "txt"
         await _leave(run, reader)
 
-        # ---- a Markdown file (Files › Reader): no Book page; ⓘ stays, dimmed, and says why ------------------
+        # ---- a Markdown file (Files › Reader): no Book page; the ⋯ row is dimmed and says why ------------------
         notes = tmp_path / "Shared" / "notes.md"
         notes.write_text("# Notes\n\nSome text.\n", encoding="utf-8")
         previous = reader
@@ -566,18 +555,16 @@ def test_file_path_readers_jump_to_the_book_page_and_the_fallbacks(app_env, tmp_
         reader = await _new_reader(run, previous)
         assert reader.details == (None, DETAILS_NOT_A_BOOK)
         await _show_bars(run, reader)
-        button = reader.chrome.details_button
-        assert await run.driver.count(key="reader-details") == 1 and not button.disabled
-        assert button.tooltip == DETAILS_NOT_A_BOOK and button.icon_color is not None  # dimmed, reason as tooltip
         stack = _stack(run)
-        await run.driver.tap(key="reader-details", timeout=15)
+        await run.driver.tap(key="reader-more", timeout=15)  # ⋯: the row is dimmed and says why
         assert await run.until(lambda: any(getattr(d, "open", False) for d in run.page._dialogs.controls), 10)
-        assert await run.driver.count(text=DETAILS_TOOLTIP) >= 1 and await run.driver.count(text=DETAILS_NOT_A_BOOK) >= 1
+        assert await run.driver.count(text=DETAILS_LABEL) >= 1 and await run.driver.count(text=DETAILS_NOT_A_BOOK) >= 1
         assert _stack(run) == stack and app.shell.top_screen is reader  # nothing opened behind the sheet
         for dialog in [d for d in run.page._dialogs.controls if getattr(d, "open", False)]:
             close_dialog(run.page, dialog)
         sheet = reader.open_more()
-        assert sheet.items[0].label == DETAILS_LABEL and sheet.items[0].disabled_reason == DETAILS_NOT_A_BOOK
+        row = next(i for i in sheet.items if i.label == DETAILS_LABEL)
+        assert row.disabled_reason == DETAILS_NOT_A_BOOK
         sheet.close()
         await _leave(run, reader)
 
@@ -633,12 +620,6 @@ def test_menu_row_and_reason_sheet_on_the_phone_client_model(app_env, tmp_path):
         assert model.modals() == [] and app.shell.top_screen is reader
         assert _spot(reader) == spot and len(_reader_loads(run)) == loads
 
-        # ⓘ the same way
-        await model.tap(reader.chrome.details_button)
-        assert await model.wait_until(lambda: model.top() == ("page", book_route), 6), model.top()
-        await model.back()
-        assert await model.wait_until(lambda: model.top() == ("page", reader_route), 6), model.top()
-        assert model.modals() == [] and _spot(reader) == spot and len(_reader_loads(run)) == loads
         await _leave(run, reader)
         await model.settle()
 
@@ -654,15 +635,23 @@ def test_menu_row_and_reason_sheet_on_the_phone_client_model(app_env, tmp_path):
         assert reader.details == (None, DETAILS_NOT_A_BOOK)
         await _show_bars(run, reader)
         for close in ("button", "swipe"):
-            await model.tap(reader.chrome.details_button)
+            await model.tap(reader.chrome.more_button)  # ⋯: Book Details is dimmed with its reason
             assert await model.wait_until(lambda: model.top()[0] == "modal"), model.top()
+            more = model.top()[1]
+            row = sheets._find(more.content, lambda c: getattr(c, "key", None) == "reader-more-details")
+            assert row is not None, "the ⋯ sheet has no Book Details row"
+            await model.tap(row)  # the dimmed row says why: the reason sheet opens over the ⋯ sheet
+            assert await model.wait_until(lambda: model.top()[1] is not more), model.top()
             info = model.top()[1]
-            assert DETAILS_NOT_A_BOOK in str(sheets._find(
-                info.content, lambda c: getattr(c, "value", None) == DETAILS_NOT_A_BOOK).value)
-            if close == "button":
-                await model.tap(sheets.close_button(info))
-            else:
-                await model.drag_down(info)
+            assert sheets._find(info.content, lambda c: DETAILS_NOT_A_BOOK in str(getattr(c, "value", None) or
+                                                                                  getattr(c, "label", None) or
+                                                                                  "")) is not None
+            for sheet in (info, more):  # the reason sheet closes first, then the ⋯ sheet under it
+                if close == "button":
+                    await model.tap(sheets.close_button(sheet))
+                else:
+                    await model.drag_down(sheet)
+                await model.settle()
             assert await model.wait_until(lambda: model.top() == ("page", reader_route), 6), (close, model.top())
             assert model.modals() == [] and app.shell.top_screen is reader and not reader.disposed
         await _leave(run, reader)

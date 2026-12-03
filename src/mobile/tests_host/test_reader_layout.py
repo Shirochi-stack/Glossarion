@@ -80,6 +80,8 @@ needs_cores = pytest.mark.skipif(not all(_has(m) for m in ("reader_doc", "librar
 
 SCREEN = (412.0, 915.0)
 INSETS = (0.0, 52.0, 0.0, 48.0)  # status bar (with a cutout) and a 3-button navigation bar
+TOP_BAR, BOTTOM_BAR = 84.0, 76.0  # the Reader's bars (chrome.TOP_BAR_HEIGHT / BOTTOM_BAR_HEIGHT): the page stays between them
+BARS = TOP_BAR + BOTTOM_BAR
 ROUTE = "/reader/ab12cd34ef56"
 
 
@@ -145,8 +147,8 @@ def test_page_sits_in_a_safe_area_and_the_chrome_stays_edge_to_edge():
     top_safe, bottom_safe = screen.chrome.top.content, screen.chrome.bottom.content
     assert isinstance(top_safe, ft.SafeArea) and top_safe.avoid_intrusions_bottom is False
     assert isinstance(bottom_safe, ft.SafeArea) and bottom_safe.avoid_intrusions_top is False
-    assert screen.stack.controls[1:] == [screen.top_slot, screen.bottom_slot, screen.selection.container,
-                                         screen.loading]
+    assert screen.stack.controls[1:] == [screen.settings_scrim, screen.top_slot, screen.bottom_slot,
+                                         screen.settings_slot, screen.selection.container, screen.loading]
     # every page the Reader shows goes into page_slot, so it is always inside the SafeArea
     screen._show_error("x")
     assert screen.stack.controls[0] is area and area.content is screen.page_slot
@@ -157,30 +159,32 @@ def test_page_area_size_follows_the_insets_the_tablet_panel_and_the_shell():
     from glossarion_mobile.ui.reader.reader_view import TOC_PANEL_WIDTH
 
     screen = _bare_screen()
-    assert screen._page_insets() == (0.0, 0.0, 0.0, 0.0)  # not on screen yet: nothing is inset
+    assert screen._system_insets() == (0.0, 0.0, 0.0, 0.0)  # not on screen yet: nothing is inset ...
+    assert screen._page_insets() == (0.0, TOP_BAR, 0.0, BOTTOM_BAR)  # ... but the bars
     screen.build_view(ROUTE)
-    assert screen._page_insets() == INSETS
-    assert screen._page_size() == (412.0, 815.0)
+    assert screen._system_insets() == INSETS
+    assert screen._page_insets() == (0.0, 52.0 + TOP_BAR, 0.0, 48.0 + BOTTOM_BAR)
+    assert screen._page_size() == (412.0, 815.0 - BARS)
     # a width / rotation change: the native page gets the page area, the chapters drawer the full height
     screen.session, screen.state = types.SimpleNamespace(), "ready"
     screen.layout = screen._effective_layout()
     screen._on_width()
-    assert (screen.fallback.width, screen.fallback.height) == (412.0, 815.0)
+    assert (screen.fallback.width, screen.fallback.height) == (412.0, 815.0 - BARS)
     assert screen.toc.box.height == 915.0  # the drawer / side panel sit outside the page area (own SafeArea)
     # landscape with a cutout on the left
     screen.page.width, screen.page.height = 915.0, 412.0
     screen.page.media.padding = type(screen.page.media.padding)(left=48, top=24, right=0, bottom=0)
     screen._on_width()
-    assert (screen.fallback.width, screen.fallback.height) == (867.0, 388.0)
+    assert (screen.fallback.width, screen.fallback.height) == (867.0, 388.0 - BARS)
     # tablet: the open chapters panel takes its 320 dp from the page area
     screen.page.width, screen.page.height = 1280.0, 800.0
     screen.page.media.padding = type(screen.page.media.padding)(left=0, top=24, right=0, bottom=48)
     screen.toggle_side_panel(True)
-    assert screen.panel_open and screen._page_size() == (1280.0 - TOC_PANEL_WIDTH, 728.0)
-    assert screen.fallback.width == 1280.0 - TOC_PANEL_WIDTH and screen.fallback.height == 728.0
+    assert screen.panel_open and screen._page_size() == (1280.0 - TOC_PANEL_WIDTH, 728.0 - BARS)
+    assert screen.fallback.width == 1280.0 - TOC_PANEL_WIDTH and screen.fallback.height == 728.0 - BARS
     # without the Reader's own View the shell's SafeArea already holds the body: no second inset
     shell_screen = _bare_screen()
-    assert shell_screen._page_size() == SCREEN
+    assert shell_screen._page_size() == (SCREEN[0], SCREEN[1] - BARS)
 
 
 @needs_flet
@@ -193,19 +197,20 @@ def test_selection_chips_float_next_to_the_selection_on_the_inset_page():
     screen.build_view(ROUTE)
     rect = (0.1, 0.5, 0.4, 0.05)
     mapped = screen._stack_rect(rect)
-    assert mapped == pytest.approx((0.1, (52 + 0.5 * 815) / 915, 0.4, 0.05 * 815 / 915))
-    assert SelectionChipRow._top_for(mapped, 915) == pytest.approx(52 + 0.5 * 815 - 60)
+    top, height = 52 + TOP_BAR, 815 - BARS  # the page area: below the status bar and the top bar
+    assert mapped == pytest.approx((0.1, (top + 0.5 * height) / 915, 0.4, 0.05 * height / 915))
+    assert SelectionChipRow._top_for(mapped, 915, top) == pytest.approx(top + 0.5 * height - 60)
     # the page's events: the selection, then its rect (the extras stamp their page id)
     screen.current_doc = "d1"
     screen.deduper.set_document("d1", 0)
     screen.handle_payload({"type": "sel", "seq": 1, "text": "검", "chapter": 0})
     assert screen.selection.visible
     screen.handle_payload({"t": "selrect", "seq": 2, "doc": "d1", "x": 0.1, "y": 0.9, "w": 0.4, "h": 0.03})
-    selection_bottom = 52 + 0.93 * 815
-    assert screen.selection.container.top == pytest.approx(52 + 0.9 * 815 - 60)
+    selection_bottom = top + 0.93 * height
+    assert screen.selection.container.top == pytest.approx(top + 0.9 * height - 60)
     assert screen.selection.container.top < selection_bottom < 915 - 48  # above the navigation bar
     screen.handle_payload({"t": "selrect", "seq": 3, "doc": "d1", "x": 0, "y": 0.01, "w": 1, "h": 0.04})
-    assert screen.selection.container.top == pytest.approx(52 + 0.05 * 815 + 12)  # below a selection at the top
+    assert screen.selection.container.top == pytest.approx(top + 0.05 * height + 12)  # below a selection at the top
 
 
 @needs_flet
@@ -301,7 +306,7 @@ def test_reader_in_the_app_shell_puts_only_the_page_in_a_safe_area(phone):
                 [type(c).__name__ for c in path]
             assert _path_to(screen.page_area, screen.fallback.control) is not None
             assert isinstance(screen.page_area, ft.SafeArea) and screen.stack.controls[0] is screen.page_area
-            assert (screen.fallback.width, screen.fallback.height) == (412.0, 815.0)
+            assert (screen.fallback.width, screen.fallback.height) == (412.0, 815.0 - BARS)
         finally:
             await phone.stop()
 

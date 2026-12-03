@@ -97,6 +97,14 @@ class Screen:
     def did_show(self) -> None:
         """Called after the screen's View/body is on the page."""
 
+    def did_cover(self) -> None:
+        """Called when another screen opened over this one (it stays in the stack, hidden): a screen that set
+        app-wide state for itself (the Reader's status bar style) gives it back here; ``did_show`` follows when
+        it is on top again (``did_uncover`` after a pop)."""
+
+    def did_uncover(self) -> None:
+        """Called when the screen above this one was popped and this one is on top again (after ``did_cover``)."""
+
     def app_resumed(self) -> None:
         """Called when the app comes back to the foreground (lifecycle "resume") while this screen is
         on top: a screen showing system state the user may have changed meanwhile (the notification

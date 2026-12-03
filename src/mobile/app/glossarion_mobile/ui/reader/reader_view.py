@@ -23,10 +23,22 @@ while the Reader is on screen. Reading positions are saved to Prefs
 ``reader_positions`` (1 s debounce, and when the Reader closes); bookmarks to
 ``reader_bookmarks``.
 
-"🌐 Translate" runs a ``single_chapter`` job (``force_stream_all``) and opens
-the native ``LivePanel`` fed from the job's log buffer.
+⋯ › Translate this chapter runs a ``single_chapter`` job (``force_stream_all``) and opens
+the native ``LivePanel`` fed from the job's log buffer (⋯ › Live view while it runs).
 
-ⓘ in the top bar and ⋯ › Open Book Details (hotfix 3 issue 6) open the book's Book page (the desktop Book
+The top bar follows the Lithium reader (back, mode menu, search, settings, chapters, ⋯); the settings
+icon opens the compact settings panel under it (``AaSheet``). The bars stay until a centre tap, and pages
+turn by swiping (a side tap only turns a page with "Tap edges to turn pages" on).
+
+The page sits between the bars at all times (``page_slot`` keeps a top and bottom inset of the bar heights,
+filled with the page colour): the bars never cover the page's heading or last lines, and showing or hiding
+them never resizes the page, so the reading position cannot move. (Re-fitting the page on every toggle was
+tried against the page's own resize handler: it maps the page number proportionally, which on a 4-5 page
+chapter lands a page off after two toggles.) The bars, the settings card and the system status bar icons take
+the colours of the page in use (``_page_colours``: the forced preset, else the book's own style, else the
+reader theme); the app's normal status bar style comes back when the Reader closes.
+
+⋯ › Open Book Details (hotfix 3 issue 6) opens the book's Book page (the desktop Book
 Details) over the Reader, so Back returns to the same page: the Library row the Reader was opened on, the row
 a file opened by path belongs to, else the EPUB / TXT / workspace's own page (``ReaderFeature.book_details``,
 looked up once the first chapter is up).
@@ -50,8 +62,8 @@ from glossarion_mobile.ui.components.dialogs import ConfirmDialog
 from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.reader import bridge
 from glossarion_mobile.ui.reader import model as rm
-from glossarion_mobile.ui.reader.aa_sheet import SCOPE_ALL, SCOPE_BOOK, AaSheet
-from glossarion_mobile.ui.reader.chrome import DETAILS_TOOLTIP, ReaderChrome, SelectionChipRow
+from glossarion_mobile.ui.reader.aa_sheet import PANEL_WIDTH, SCOPE_ALL, SCOPE_BOOK, AaSheet
+from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT, ReaderChrome, SelectionChipRow
 from glossarion_mobile.ui.reader.document import EMPTY_CHAPTER_TEXT, DocumentBuilder, blocks_empty, build_native_blocks
 from glossarion_mobile.ui.reader.fallback_view import PAGE_EDGE, FallbackPage
 from glossarion_mobile.ui.reader.live import (
@@ -91,7 +103,6 @@ POSITION_SAVE_DELAY = 1.0
 STYLE_SAVE_DELAY = 0.4
 WEB_ERROR_GRACE = 4.0  # seconds the page has to report in after a WebView resource error
 LIVE_FINAL_DRAIN = 0.3  # seconds for the dispatcher to deliver a finished job's last log lines
-CHROME_AUTO_HIDE = 1.0  # seconds the chrome stays up after the last interaction (and after the book opens)
 TOC_PANEL_WIDTH = 320  # UI_SPEC §3.11: the chapters list as a side panel on tablet
 # From this width the chapters list is a side panel the ☰ button shows and hides (below it, a drawer). Lower
 # than the shell's 900 dp tablet class so an unfolded foldable (an 800 dp inner screen) is not a phone here:
@@ -108,6 +119,7 @@ OPEN_LINK_TITLE = "Open link?"
 ALREADY_RUNNING = ("A translation is already running.\n"
                    "Please wait for it to finish (or stop it) first.")
 #: ⋯ › the Book page (the Library card ⋯ "📑 Open Book Details", the desktop context menu's label)
+DETAILS_TOOLTIP = "Book Details"  # the title of the explanation shown when the book has no Book page
 DETAILS_LABEL = "Open Book Details"
 NOT_A_LIBRARY_BOOK = "Not a Library book"
 IMAGE_UNAVAILABLE = "This image cannot be shown full screen"
@@ -292,7 +304,13 @@ class ReaderScreen(Screen):
         self.http_off_doc = ""  # the page whose fetch fallback was switched off
         self.view: Optional[ft.View] = None
         self.edge_to_edge = False  # the Reader built its own View (``build_view``): no SafeArea around the body
+        self._preset_colours_for: tuple = ("", None)  # (preset name, its page colours) of ``_preset_colours``
         self._painted_bg: Any = None  # the theme background last given to the body / View (``_paint_background``)
+        self._book_colours: Optional[tuple] = None  # (page, text) of the book's own style on the page on screen
+        self._overlay: Any = None  # (page themes before, themes set, dark) while the Reader styles the status bar
+        self._palette: Any = None  # the nested theme in the page's colours (bars, settings card): ``_page_palette``
+        self._palette_dark = False
+        self._covered = False  # another screen is over the Reader (``did_cover``): the app's status bar style
         self._mode_busy = False  # a flavour switch is loading (one at a time, ``set_mode``)
         self.panel_open = False  # tablet: the chapters side panel is shown
         self.image_viewer: Any = None  # the full-screen MediaViewer of a page image (``view_image``)
@@ -315,6 +333,8 @@ class ReaderScreen(Screen):
         self._pending_scope = SCOPE_ALL
         self._unsubs: list = []
         self._wakelock: Any = None
+        self._screen_brightness: Any = None  # ft.ScreenBrightness (Android / iOS), made when the panel first needs it
+        self._brightness_set = False  # this Reader changed the app's brightness: give it back when it closes
         self._web_error_check: Any = None
         self._selection_rect: Optional[tuple] = None
         self._pinch_steps = 0
@@ -325,7 +345,7 @@ class ReaderScreen(Screen):
         self._motion_unsub: Optional[Callable[[], None]] = None  # Reduce motion flips the page-turn slide
         self._target_book: dict = {}
         self._target_path = ""  # the file / workspace the Reader opened when it has no Library row
-        # ⓘ Book Details: (Book page route id, "") or (None, reason) once looked up (``_lookup_details``)
+        # ⋯ › Book Details: (Book page route id, "") or (None, reason) once looked up (``_lookup_details``)
         self.details: Optional[tuple] = None
         self._details_task: Any = None
         # Files › Open with › Reader on a chapter file of a translation workspace: the workspace opens
@@ -381,8 +401,22 @@ class ReaderScreen(Screen):
         return dict(entry) if isinstance(entry, Mapping) else {}
 
     def _resolve_settings(self) -> rm.ReaderSettings:
-        return rm.resolve_settings(self._config_get, self._book_overrides(), self._prefs_get(MOBILE_PREFS_KEY, {}),
+        return rm.resolve_settings(self._config_get, self._book_overrides(), self._reader_prefs(),
                                    theme_count=max(1, len(self.themes)))
+
+    def _reader_prefs(self) -> dict:
+        """Prefs ``reader_prefs``, migrated once (``model.migrate_reader_prefs``: tap-zone paging is opt-in now)."""
+        stored = dict(self._prefs_get(MOBILE_PREFS_KEY, {}) or {})
+        migrated = rm.migrate_reader_prefs(stored)
+        if migrated is None:
+            return stored
+        prefs = self.deps.prefs
+        if prefs is not None:
+            try:
+                prefs.set(MOBILE_PREFS_KEY, migrated)
+            except Exception:
+                log.exception("migrating the reader prefs failed")
+        return migrated
 
     def _app_dark(self) -> Optional[bool]:
         try:
@@ -394,13 +428,31 @@ class ReaderScreen(Screen):
 
     @property
     def theme(self) -> dict:
-        return rm.theme_for(self.themes, self.settings, app_dark=self._app_dark())
+        theme = rm.theme_for(self.themes, self.settings, app_dark=self._app_dark())
+        colours = self._preset_colours()
+        # a forced style preset paints the page: the strips around it (and the bars' scrim) take its colours
+        return dict(theme, bg=colours[0], fg=colours[1]) if colours else theme
+
+    def _preset_colours(self) -> Optional[tuple]:
+        """``(page, text)`` colours of the forced style preset, ``None`` without one."""
+        name = self.settings.style_preset
+        if not name:
+            return None
+        if self._preset_colours_for[0] != name:
+            self._preset_colours_for = (name, rm.page_colours(rm.preset_stylesheet(self._config_snapshot(), name)))
+        return self._preset_colours_for[1]
 
     def _size(self) -> tuple:
         page = self.page
         return float(getattr(page, "width", 0) or 412), float(getattr(page, "height", 0) or 860)
 
     def _page_insets(self) -> tuple:
+        """(left, top, right, bottom) of the page area inside the full-screen Stack: the system insets
+        (``_system_insets``) plus the top and bottom bars, which the page always stays clear of."""
+        left, top, right, bottom = self._system_insets()
+        return left, top + TOP_BAR_HEIGHT, right, bottom + BOTTOM_BAR_HEIGHT
+
+    def _system_insets(self) -> tuple:
         """(left, top, right, bottom): what the page's SafeArea keeps it away from (the system bars and
         cutouts, ``page.media.padding``). Zero while the shell's own SafeArea holds the whole body
         (no ``build_view``: ``_adopt_view``), where the page area is the full Stack."""
@@ -416,7 +468,8 @@ class ReaderScreen(Screen):
         return tuple(insets)
 
     def _page_size(self) -> tuple:
-        """The page area's size: the screen less the insets and, on a tablet, the open chapters panel."""
+        """The page area's size: the screen less the insets (system bars, the Reader's bars) and, on a tablet,
+        the open chapters panel."""
         width, height = self._size()
         left, top, right, bottom = self._page_insets()
         if self.panel_open:
@@ -450,18 +503,10 @@ class ReaderScreen(Screen):
             on_mode=self._on_mode,
             on_search=lambda e=None: self.open_search(),
             on_more=lambda e=None: self.open_more(),
-            on_details=lambda e=None: self._spawn(self.open_book_details()),
-            on_prev=lambda e=None: self._spawn(self.go_chapter(self.index - 1, enter=-1)),
-            on_next=lambda e=None: self._spawn(self.go_chapter(self.index + 1, enter=1)),
             on_chapters=lambda e=None: self._spawn(self.open_chapters()),
-            on_aa=lambda e=None: self.open_aa(),
-            on_translate=lambda e=None: self._spawn(self.translate_chapter()),
+            on_settings=lambda e=None: self.toggle_aa(),
             on_slider=lambda index: self._spawn(self.go_chapter(index)),
-            narrow=width < 400,
-            auto_hide=CHROME_AUTO_HIDE,
-            can_hide=lambda: self.state == "ready" and not self.selection.visible and not self.disposed,
         )
-        self._fit_chrome()
         self.selection = SelectionChipRow(
             on_copy=self._copy, on_translate=self._google_translate, on_define=self._define,
             on_glossary=self._add_to_glossary, on_chat=self._ask_in_chat,
@@ -475,7 +520,10 @@ class ReaderScreen(Screen):
             on_image=lambda data: self._spawn(self.view_image(data)),
         )
         self.fallback.set_size(*self._page_size())
-        self.page_slot = ft.Container(expand=True, content=None, bgcolor=self.theme.get("bg"))
+        # The page sits between the bars, shown or not: their heights stay as a top / bottom inset in the page
+        # colour, so the bars never cover a heading or the last lines and a toggle never resizes the page.
+        self.page_slot = ft.Container(expand=True, content=None, bgcolor=self._page_bg(),
+                                      padding=ft.Padding.only(top=TOP_BAR_HEIGHT, bottom=BOTTOM_BAR_HEIGHT))
         # The page layer never lies under the status / navigation bar or a cutout (the app runs edge to
         # edge on Android 15+): the WebView's viewport, and so its paged columns, is the area the reader
         # sees. ``page_slot`` stays the swap target (WebView, native page, empty state).
@@ -491,8 +539,15 @@ class ReaderScreen(Screen):
         )
         self.top_slot = ft.Container(content=self.chrome.top, left=0, right=0, top=0)
         self.bottom_slot = ft.Container(content=self.chrome.bottom, left=0, right=0, bottom=0)
+        # The settings panel hangs under the top bar; the scrim below the bars takes a tap outside it (it
+        # draws nothing: the page stays undimmed and previews every change).
+        self.settings_scrim = ft.GestureDetector(content=ft.Container(expand=True), on_tap=lambda e=None: self.close_aa(),
+                                                 visible=False, left=0, right=0, top=0, bottom=0,
+                                                 key="reader-settings-scrim")
+        self.settings_slot = ft.Container(visible=False, key="reader-settings-slot")
         self.stack = ft.Stack(
-            controls=[self.page_area, self.top_slot, self.bottom_slot, self.selection.container, self.loading],
+            controls=[self.page_area, self.settings_scrim, self.top_slot, self.bottom_slot, self.settings_slot,
+                      self.selection.container, self.loading],
             expand=True,
             key="reader-stack",
         )
@@ -502,9 +557,10 @@ class ReaderScreen(Screen):
                                        key="reader-toc-panel")
         self.body_row = ft.Row([ft.Container(content=self.stack, expand=True), self.side_panel], spacing=0,
                                expand=True, vertical_alignment=ft.CrossAxisAlignment.STRETCH, key="reader-body")
+        self._paint_bars(*self._page_colours(), status=False)  # the status bar follows once on screen (did_show)
 
     def build_body(self) -> ft.Control:
-        return ft.Container(content=self.body_row, expand=True, bgcolor=self.theme.get("bg"))
+        return ft.Container(content=self.body_row, expand=True, bgcolor=self._page_bg())
 
     # ---- tablet chapters panel (UI_SPEC §3.11) -----------------------------------------------------------
 
@@ -519,18 +575,6 @@ class ReaderScreen(Screen):
         self._apply_side_panel()
         return self.panel_open
 
-    def _fit_chrome(self) -> None:
-        """The chrome bars span the Stack; their own SafeAreas keep the side insets clear, so the room
-        inside them is the page area's width: the action row goes icon-only where its labels would not
-        fit (``ReaderChrome.fit``)."""
-        from glossarion_mobile.ui.text_scale import effective
-
-        try:
-            scale = effective((self.deps.extras or {}).get("state"))
-        except Exception:
-            scale = 1.0
-        self.chrome.fit(self._page_size()[0], scale)
-
     def _apply_side_panel(self) -> None:
         box = self.toc.box
         if self.panel_open:
@@ -544,7 +588,6 @@ class ReaderScreen(Screen):
             if box not in (self.toc.drawer.controls or []):
                 self.toc.drawer.controls = [box]
         self.fallback.set_size(*self._page_size())
-        self._fit_chrome()
         for control in (self.body_row, self.toc.drawer):
             try:
                 control.update()
@@ -554,12 +597,11 @@ class ReaderScreen(Screen):
     def build_view(self, route: str) -> ft.View:
         """The full-screen View (no app bar; ``base.build_screen_view`` uses this when present). It is
         edge to edge: the chrome bars reach under the system bars, the page sits in its SafeArea."""
-        view = ft.View(route=route, padding=0, spacing=0, controls=[self.get_body()], bgcolor=self.theme.get("bg"),
+        view = ft.View(route=route, padding=0, spacing=0, controls=[self.get_body()], bgcolor=self._page_bg(),
                        end_drawer=self.toc.drawer, can_pop=False, on_confirm_pop=self._on_confirm_pop)
         self.view = view
         self.edge_to_edge = True
-        self._painted_bg = self.theme.get("bg")
-        self._fit_chrome()  # the side insets now apply
+        self._painted_bg = self._page_bg()
         return view
 
     def _adopt_view(self) -> None:
@@ -570,7 +612,7 @@ class ReaderScreen(Screen):
             if getattr(view, "route", None) == self.route:
                 view.appbar = None
                 view.padding = 0
-                view.bgcolor = self.theme.get("bg")
+                view.bgcolor = self._page_bg()
                 view.end_drawer = self.toc.drawer
                 view.can_pop = False
                 view.on_confirm_pop = self._on_confirm_pop
@@ -585,6 +627,8 @@ class ReaderScreen(Screen):
 
     def did_show(self) -> None:
         self._adopt_view()
+        self._covered = False
+        self._style_status_bar(rm.colour_is_dark(self._page_bg()))
         if self.session is None and self.state == "loading":
             self._spawn(self.open())
         if self._motion_unsub is None:
@@ -595,6 +639,15 @@ class ReaderScreen(Screen):
                 self._unsubs.append(signal.subscribe(self._on_width))
             except Exception:
                 pass
+
+    def did_cover(self) -> None:
+        """A screen opened over the Reader (Book Details): it gets the app's own status bar style."""
+        self._covered = True
+        self._restore_status_bar()
+
+    def did_uncover(self) -> None:
+        self._covered = False
+        self._style_status_bar(rm.colour_is_dark(self._page_bg()))
 
     def dispose(self) -> None:
         if self.disposed:
@@ -625,6 +678,8 @@ class ReaderScreen(Screen):
             self.live.panel.close()
             self._detach_live_listeners(self.live)
         self._set_wakelock(False)
+        self._reset_brightness()
+        self._restore_status_bar()
         builder, self.builder = self.builder, None
         if builder is not None:
             builder.close()
@@ -641,6 +696,9 @@ class ReaderScreen(Screen):
         if self.selection.visible:
             self.selection.hide()
             await self._js(bridge.js_call("clearSelection"))
+            should_pop = False
+        elif self.aa_sheet is not None:
+            self.close_aa()
             should_pop = False
         elif self.chrome.visible and self.state == "ready":
             self.chrome.set_visible(False)
@@ -708,10 +766,45 @@ class ReaderScreen(Screen):
             except Exception:
                 pass
 
+    def _page_colours(self) -> tuple:
+        """``(page, text)`` colours of the page in use: the forced style preset, else the book's own interactive
+        style on the page on screen (the Book circle's colours), else the reader theme."""
+        colours = self._preset_colours() or self._book_colours
+        if colours:
+            return colours[0], colours[1]
+        theme = rm.theme_for(self.themes, self.settings, app_dark=self._app_dark())
+        return theme.get("bg") or "#1e1e1e", theme.get("fg") or "#d4d4d4"
+
+    def _page_bg(self) -> str:
+        return self._page_colours()[0]
+
+    def _note_book_colours(self) -> None:
+        """The book's own style colours for the page now on screen (a WebView page; the native page uses the theme)."""
+        builder = self.builder
+        css = builder.book_css() if builder is not None and self.renderer == "webview" else ""
+        self._book_colours = rm.page_colours(css) if css else None
+
+    def _page_palette(self, bg: str, dark: bool) -> Any:
+        """A nested theme in the page's colours for the bars and the settings card: the app theme (text styles,
+        density) seeded from the page colour, its surfaces the bar colour."""
+        import dataclasses
+
+        from glossarion_mobile.ui.theme import build_theme
+
+        page = self.page
+        base = getattr(page, "dark_theme" if dark else "theme", None)
+        if not isinstance(base, ft.Theme):
+            base = build_theme(dark=dark)
+        card = rm.bar_colours(bg)[0]
+        shade = rm.bar_colours(card)[0]
+        scheme = ft.ColorScheme(surface=card, surface_container_high=card, surface_container_highest=shade,
+                                surface_container=card, surface_container_low=card)
+        return dataclasses.replace(base, color_scheme_seed=bg, color_scheme=scheme, system_overlay_style=None)
+
     def _paint_background(self) -> None:
-        """The theme background on the page slot and, beside the page's SafeArea (the strips under
-        the system bars), on the body and the View."""
-        bg = self.theme.get("bg")
+        """The page colour on the page slot and, beside the page's SafeArea (the strips under the system bars),
+        on the body and the View; the bars, the settings card and the status bar icons follow it."""
+        bg, fg = self._page_colours()
         self.page_slot.bgcolor = bg
         controls: list = [self.page_slot]
         if bg != self._painted_bg:
@@ -721,6 +814,57 @@ class ReaderScreen(Screen):
                     control.bgcolor = bg
                     controls.append(control)
         self._update(*controls)
+        self._paint_bars(bg, fg)
+
+    def _paint_bars(self, bg: str, fg: str, *, status: bool = True) -> None:
+        bar, ink = rm.bar_colours(bg, fg)
+        dark = rm.colour_is_dark(bg)
+        if self.chrome.colours != (bar, ink):
+            self._palette = self._page_palette(bg, dark)
+            self._palette_dark = dark
+        self.chrome.set_colours(bar, ink, self._palette, dark=dark)
+        if self.aa_sheet is not None:
+            self.aa_sheet.set_colours(bar, ink, self._palette, dark=dark)
+        if status:
+            self._style_status_bar(dark)
+
+    # ---- the system status bar (UI_SPEC §3.11: it follows the page) ------------------------------------------
+
+    def _style_status_bar(self, dark: bool) -> None:
+        """Light status / navigation bar icons on a dark page, dark ones on a light page. Flet 1.0.3 reads the
+        page theme's ``system_overlay_style`` for a View without an app bar (an ``AnnotatedRegion`` around the
+        Reader's Scaffold), so both page themes get it while the Reader is open; ``_restore_status_bar`` puts the
+        app's own themes back."""
+        page = self.page
+        if self.disposed or self._covered or not hasattr(page, "theme"):
+            return
+        if self._overlay is not None and self._overlay[2] == dark:
+            return
+        import dataclasses
+
+        icons = ft.Brightness.LIGHT if dark else ft.Brightness.DARK
+        style = ft.SystemOverlayStyle(status_bar_color=ft.Colors.TRANSPARENT, status_bar_icon_brightness=icons,
+                                      status_bar_brightness=ft.Brightness.DARK if dark else ft.Brightness.LIGHT,
+                                      system_navigation_bar_icon_brightness=icons)
+        before = self._overlay[0] if self._overlay is not None else (page.theme, getattr(page, "dark_theme", None))
+        themes = tuple(dataclasses.replace(t if isinstance(t, ft.Theme) else ft.Theme(), system_overlay_style=style)
+                       for t in before)
+        page.theme, page.dark_theme = themes
+        self._overlay = (before, themes, dark)
+        self._update(page)
+
+    def _restore_status_bar(self) -> None:
+        overlay, self._overlay = self._overlay, None
+        if overlay is None:
+            return
+        page = self.page
+        before, themes, _dark = overlay
+        # the app's appearance changed while the Reader was open (new themes): those are the ones to keep
+        if page.theme is themes[0]:
+            page.theme = before[0]
+        if getattr(page, "dark_theme", None) is themes[1]:
+            page.dark_theme = before[1]
+        self._update(page)
 
     def _set_loading(self, text: Optional[str]) -> None:
         self.loading.visible = text is not None
@@ -865,8 +1009,7 @@ class ReaderScreen(Screen):
         self.text_size_hint()
         if not custom_family:
             self._spawn(self.load_custom_fonts())  # the Aa list, off the first render's path
-        self.chrome.arm()  # the bars are up while the book opens; they fade out once the reader has had a look
-        self._lookup_details()  # ⓘ Book Details: which Book page this book has (off the first page's path)
+        self._lookup_details()  # ⋯ › Book Details: which Book page this book has (off the first page's path)
         if offer is not None:
             self.offer_resume(offer)
         if session.plan.mode == MODE_OVERLAY:
@@ -961,7 +1104,7 @@ class ReaderScreen(Screen):
             url=url,
             key=f"reader-webview-{self.webview_serial}",
             expand=True,
-            bgcolor=self.theme.get("bg"),
+            bgcolor=self._page_bg(),
             on_console_message=self._on_console,
             on_web_resource_error=self._on_web_error,
             # The page only ever navigates to the in-app server (http://127.0.0.1); book links are
@@ -974,7 +1117,7 @@ class ReaderScreen(Screen):
         """Put a WebView built with ``url`` into the page slot (it loads the page itself)."""
         self.webview = self._make_webview(url)
         self.page_slot.content = self.webview
-        self.page_slot.bgcolor = self.theme.get("bg")
+        self.page_slot.bgcolor = self._page_bg()
         self._set_slot_motion(False)
         self._update(self.page_slot)
 
@@ -986,7 +1129,7 @@ class ReaderScreen(Screen):
         if webview is None or self.page_slot.content is not webview:
             self._mount_webview(url)
             return True
-        webview.bgcolor = self.theme.get("bg")
+        webview.bgcolor = self._page_bg()
         try:
             await navigate_webview(webview, url)
         except Exception as exc:
@@ -1040,6 +1183,8 @@ class ReaderScreen(Screen):
                 return
             if generation != self.render_generation or self.disposed:
                 return
+            self._note_book_colours()  # the book's own style is known now: the bars and strips take its colours
+            self._paint_background()
             url = server.publish(built.html, script_nonce=built.nonce or None) + (
                 f"#{built.fragment}" if built.fragment else "")
             self.current_doc = doc_id
@@ -1060,6 +1205,9 @@ class ReaderScreen(Screen):
                 blocks, images = [], {}
             if generation != self.render_generation or self.disposed:
                 return
+            if self._book_colours is not None:  # the native page draws in the reader theme
+                self._book_colours = None
+                self._paint_background()
             self.deduper.set_document("", None if self.layout == rm.LAYOUT_ALL else index)
             if blocks_empty(blocks):
                 # UI_SPEC §7.4 Reader Empty state (not a blank page); the chrome stays for ◀ ▶ / Chapters
@@ -1067,7 +1215,7 @@ class ReaderScreen(Screen):
 
                 self.page_slot.content = EmptyState(icon="AUTO_STORIES", title=EMPTY_CHAPTER_TEXT,
                                                     body="Use ◀ ▶ or Chapters to move on.", key=f"reader-empty-{index}")
-                self.page_slot.bgcolor = self.theme.get("bg")
+                self.page_slot.bgcolor = self._page_bg()
                 self._set_slot_motion(True)  # shown in place (an interrupted turn may have hidden the slot)
                 self._update(self.page_slot)
                 self.toc.set_current(index)
@@ -1083,7 +1231,7 @@ class ReaderScreen(Screen):
             self.fallback.render(blocks, theme=self.theme, settings=self.settings, images=images,
                                  keep_offset=not fresh)
             self.fallback_generation = generation
-            self.page_slot.bgcolor = self.theme.get("bg")
+            self.page_slot.bgcolor = self._page_bg()
             # a chapter turn: the new chapter starts off to the side it comes from, hidden ...
             sliding = self._set_slot_motion(True, enter=enter if fresh else 0)
             self._update(self.page_slot)
@@ -1147,20 +1295,15 @@ class ReaderScreen(Screen):
         if session is None:
             return
         index = self.index
-        info = session.chapter_info(index)
-        self._fit_chrome()  # the text scale may have changed since the last chapter
         self.chrome.set_titles(session.chapter_title(index), session.plan.title)
         modes = session.available_modes(index)
         reason = "" if modes.get(rm.BILINGUAL) else (
             "Needs both versions of this chapter" if session.has_alternate else "")
         self.chrome.set_modes(modes, session.flavor, show=session.has_alternate, bilingual_reason=reason)
         percent = rm.book_percent(index, self.fraction, session.count)
-        self.chrome.set_progress(index=index, total=session.count, display_number=info.number, percent=percent,
-                                 page=self.page_no, count=self.page_count, paged=rm.is_paged(self.layout),
+        self.chrome.set_progress(index=index, total=session.count, percent=percent, page=self.page_no,
+                                 count=self.page_count, paged=rm.is_paged(self.layout),
                                  show_percent=self.settings.show_progress)
-        live = self.live is not None and self.live.active
-        _epub, _name, reason = session.translate_target(index)
-        self.chrome.set_translate(visible=session.translate_visible(index) and not reason, live=live, reason=reason)
 
     def _refresh_toc(self) -> None:
         session = self.session
@@ -1415,8 +1558,6 @@ class ReaderScreen(Screen):
         kind = event.type
         if kind == "page" and event.page or kind == "scroll" and (event.fraction or 0) > 0:
             self._release_position_hold()  # the reader paged / scrolled away from the start
-        if kind in ("page", "scroll", "edge"):
-            self.chrome.touch()  # a swipe / scroll while the bars are up: the wait starts again
         if kind in ("ready", "page"):
             if event.count is not None:
                 self.page_count = event.count
@@ -1451,6 +1592,7 @@ class ReaderScreen(Screen):
         elif kind == "selrect":
             self._selection_rect = event.rect
             if self.selection.visible and event.rect is not None:
+                self.selection.min_top = self._page_insets()[1]
                 self.selection.place(self._stack_rect(event.rect), self._size()[1])
         elif kind == "pinch":
             for _ in range(abs(event.step)):
@@ -1483,6 +1625,7 @@ class ReaderScreen(Screen):
             return
         session = self.session
         original = session is not None and session.flavor == rm.ORIGINAL
+        self.selection.min_top = self._page_insets()[1]
         self.selection.show(text, original_mode=original, target_language=self._target_language(),
                             rect=self._stack_rect(self._selection_rect), height=self._size()[1])
 
@@ -1657,15 +1800,104 @@ class ReaderScreen(Screen):
     def _default_scope(self) -> str:
         return SCOPE_BOOK if self.settings.overridden else SCOPE_ALL
 
+    def toggle_aa(self) -> None:
+        """The settings icon: open the panel, or close it when it is open."""
+        if self.aa_sheet is not None:
+            self.close_aa()
+        else:
+            self.open_aa()
+
     def open_aa(self) -> None:
+        """The settings panel under the top bar, top right (most of the width on a phone); the page stays
+        undimmed behind it and a tap outside closes it (``settings_scrim``)."""
+        if self.aa_sheet is not None:
+            return
         width, height = self._size()
+        insets = self._system_insets()
+        top = insets[1] + TOP_BAR_HEIGHT + 4
+        wide = width >= PANEL_WIDTH + 32
+        book_css = self.builder.book_css() if self.builder is not None else ""
         sheet = AaSheet(self.settings, self.themes, scope=self._default_scope(),
                         double_allowed=rm.double_page_allowed(width, height),
-                        on_change=lambda changes, scope: self._apply_settings(changes, scope),
-                        on_scope=self._on_scope, height=height,
-                        extra_families=[family for family, _path in self.custom_families])
+                        on_change=lambda changes, scope: self._on_panel_change(changes, scope),
+                        on_scope=self._on_scope, width=PANEL_WIDTH if wide else None,
+                        max_height=max(240.0, height - top - 24 - insets[3]),
+                        extra_families=[family for family, _path in self.custom_families],
+                        presets=rm.style_preset_choices(self._config_snapshot()),
+                        has_book_style=bool(book_css), book_colours=rm.page_colours(book_css),
+                        on_brightness=self._on_brightness if self._brightness_service() is not None else None,
+                        card_width=PANEL_WIDTH if wide else width - 16 - insets[0] - insets[2])
+        sheet.set_colours(*self.chrome.colours, self._palette, dark=self._palette_dark)
         self.aa_sheet = sheet
-        sheet.show(self.page)
+        slot = self.settings_slot
+        slot.content = sheet.container
+        slot.top = top
+        slot.right = 8 + insets[2]
+        slot.left = None if wide else 8 + insets[0]
+        slot.visible = True
+        self.settings_scrim.visible = True
+        self._update(self.settings_scrim, slot)
+        self._spawn(sheet.reveal_selected())
+        if sheet.brightness_row is not None:
+            self._spawn(self._show_brightness(sheet))
+
+    def _brightness_service(self) -> Any:
+        """Flet's ``ScreenBrightness`` service on Android / iOS (the app's window brightness: no permission, no
+        native code of ours), else None: the panel then has no Brightness row."""
+        platform = getattr(getattr(self.page, "platform", None), "value", None)
+        if platform not in ("android", "ios") or getattr(self.page, "web", False):
+            return None
+        if self._screen_brightness is None:
+            try:
+                self._screen_brightness = ft.ScreenBrightness()
+            except Exception:
+                log.debug("screen brightness unavailable", exc_info=True)
+                return None
+        return self._screen_brightness
+
+    async def _show_brightness(self, sheet: AaSheet) -> None:
+        """The slider starts at the brightness in use."""
+        service = self._screen_brightness
+        try:
+            value = float(await service.get_application_screen_brightness())
+        except Exception:
+            log.debug("reading the screen brightness failed", exc_info=True)
+            return
+        if self.aa_sheet is sheet and sheet.brightness_row is not None:
+            sheet.brightness_slider.value = max(0.05, min(1.0, value))
+            self._update(sheet.brightness_slider)
+
+    def _on_brightness(self, value: float) -> None:
+        service = self._screen_brightness
+        if service is None:
+            return
+        self._brightness_set = True
+        self._spawn(service.set_application_screen_brightness(max(0.05, min(1.0, float(value)))))
+
+    def _reset_brightness(self) -> None:
+        """Leaving the Reader gives the system's brightness back."""
+        service = self._screen_brightness
+        if service is None or not self._brightness_set:
+            return
+        self._brightness_set = False
+        try:
+            self._spawn(service.reset_application_screen_brightness())
+        except Exception:
+            log.debug("resetting the screen brightness failed", exc_info=True)
+
+    def close_aa(self) -> None:
+        if self.aa_sheet is None:
+            return
+        self.aa_sheet = None
+        self.settings_slot.visible = False
+        self.settings_slot.content = None
+        self.settings_scrim.visible = False
+        self._update(self.settings_scrim, self.settings_slot)
+
+    def _on_panel_change(self, changes: Mapping[str, Any], scope: str) -> None:
+        self._apply_settings(changes, scope)
+        if self.aa_sheet is not None:
+            self.aa_sheet.apply_settings(self.settings)
 
     async def load_custom_fonts(self) -> list:
         """Aa › Text families from the Converter's "Load Font…" folder (``compile_model.custom_fonts_dir``,
@@ -1732,8 +1964,9 @@ class ReaderScreen(Screen):
             self._apply_turn()
             if set(cleaned) == {"page_turn"}:
                 return  # nothing to restyle or re-render
+        # a forced style preset is part of the page itself (it replaces the book's stylesheet): the page is built again
         relayout = (old.layout != new.layout or old.embedded_css != new.embedded_css
-                    or old.lightweight != new.lightweight)
+                    or old.lightweight != new.lightweight or old.style_preset != new.style_preset)
         if "keep_screen_on" in cleaned:
             self._set_wakelock(new.keep_screen_on)
         if old.lightweight != new.lightweight:
@@ -1751,13 +1984,12 @@ class ReaderScreen(Screen):
             return
         if self.renderer == "webview":
             if self.webview is not None:
-                self.webview.bgcolor = self.theme.get("bg")
+                self.webview.bgcolor = self._page_bg()
+            in_force = self.builder is not None and self.builder.style_in_force()
             self._spawn(self._js(bridge.js_call("applyStyle", rm.override_css(self.theme, self.settings,
                                                                                layout=self.layout,
                                                                                font_faces=self.font_faces,
-                                                                               book_style=bool(
-                                                                                   self.builder is not None
-                                                                                   and self.builder.has_book_style())))))
+                                                                               book_style=in_force))))
         else:
             self._spawn(self.render(self.index, hint={"fraction": self.fraction}))
         self._refresh_chrome()
@@ -1801,7 +2033,7 @@ class ReaderScreen(Screen):
             except Exception:
                 log.exception("saving the reader settings failed")
         if mobile_names and prefs is not None:
-            data = dict(self._prefs_get(MOBILE_PREFS_KEY, {}) or {})
+            data = self._reader_prefs()
             data.update(mobile_names)
             try:
                 prefs.set(MOBILE_PREFS_KEY, data)
@@ -1860,7 +2092,6 @@ class ReaderScreen(Screen):
             log.debug("wakelock unavailable", exc_info=True)
 
     def _on_width(self, _value: Any = None) -> None:
-        self._fit_chrome()
         if self.session is None or self.state != "ready":
             return
         layout = self._effective_layout()
@@ -1998,6 +2229,7 @@ class ReaderScreen(Screen):
             entry = session.overlay_entry(self.index)
             share_path = str(entry.get("path") or "")
         items = [
+            *self._translate_items(),
             ActionItem(DETAILS_LABEL, lambda: self._spawn(self.open_book_details()), icon="INFO_OUTLINE",
                        disabled_reason=details_reason, key="reader-more-details"),
             ActionItem("Bookmarks", lambda: self.open_bookmarks(), icon="BOOKMARKS"),
@@ -2013,7 +2245,23 @@ class ReaderScreen(Screen):
         sheet.show(self.page)
         return sheet
 
-    # ---- ⓘ Book Details (hotfix 3 issue 6) -----------------------------------------------------------------
+    def _translate_items(self) -> list:
+        """⋯ › Live view while a live run is open, else Translate this chapter (where this book offers it; a
+        reason makes the row unavailable and says why)."""
+        session = self.session
+        if session is None:
+            return []
+        live = self.live is not None and self.live.active
+        if live:
+            return [ActionItem("Live view", lambda: self._spawn(self.translate_chapter()), icon="SATELLITE_ALT",
+                               key="reader-more-live")]
+        if not session.translate_visible(self.index):
+            return []
+        _epub, _name, reason = session.translate_target(self.index)
+        return [ActionItem("Translate this chapter", lambda: self._spawn(self.translate_chapter()), icon="TRANSLATE",
+                           disabled_reason=reason or None, key="reader-more-translate")]
+
+    # ---- ⋯ › Book Details (hotfix 3 issue 6) -----------------------------------------------------------------
 
     def _details_target(self) -> Optional[dict]:
         """What the Reader opened: its Library row, else the file / workspace (None before ``_plan`` ran)."""
@@ -2024,7 +2272,7 @@ class ReaderScreen(Screen):
         return None
 
     async def _resolve_details(self) -> tuple:
-        """Ask the app which Book page this book has; remembers and shows the answer (ⓘ, ⋯)."""
+        """Ask the app which Book page this book has; remembers the answer (⋯ › Open Book Details)."""
         try:
             target = self._details_target()
             if target is None:  # the book did not open (error state): the route's own target
@@ -2045,7 +2293,6 @@ class ReaderScreen(Screen):
         details = (str(bid), "") if bid else (None, str(reason or NOT_A_LIBRARY_BOOK))
         if not self.disposed:
             self.details = details
-            self.chrome.set_details(bool(details[0]), details[1])
         return details
 
     def _lookup_details(self, *, fresh: bool = False) -> Any:
@@ -2058,7 +2305,7 @@ class ReaderScreen(Screen):
         return task
 
     async def open_book_details(self) -> Optional[str]:
-        """ⓘ / ⋯ › Open Book Details: the book's Book page over the Reader (Back returns to this page; the
+        """⋯ › Open Book Details: the book's Book page over the Reader (Back returns to this page; the
         position is saved first). A lookup that found no page is tried again (the Library may have scanned
         since), then its reason is shown. Returns the Book page's route id."""
         details = self.details

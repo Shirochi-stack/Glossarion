@@ -508,10 +508,9 @@ async def _turn(turns, client, action, index: int, **kwargs: Any) -> dict:
 
 
 async def _press(phone, screen: Any, mode: str) -> None:
-    """A SegmentedButton tap as Flutter sends it: ``selected`` patched first, then the ``change`` event."""
-    buttons = screen.chrome.mode_buttons
-    phone.session.apply_patch(buttons._i, {"selected": [mode]})
-    await phone.session.dispatch_event(buttons._i, "change", [mode])
+    """A row of the mode menu tapped, as Flutter sends it (a ``click`` event)."""
+    item = screen.chrome.mode_items[mode]
+    await phone.session.dispatch_event(item._i, "click", None)
 
 
 class _HeldEvents(list):
@@ -564,6 +563,7 @@ async def _run_screen(phone, client, width: int, height: int, dpr: float) -> tup
     """Every scenario on one phone size: (failures, stats)."""
     from glossarion_mobile.ui.reader import model as rm
     from glossarion_mobile.ui.reader.aa_sheet import SCOPE_ALL
+    from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT
 
     failures: list = []
     stats = collections.Counter()
@@ -572,8 +572,10 @@ async def _run_screen(phone, client, width: int, height: int, dpr: float) -> tup
         screen, view, turns = await _open_on(phone, client, (width, height), insets, screen)
         _assert_page_layers(screen, view)
         box = _webview_box(view, screen.webview, (width, height), insets)
-        expected = (float(insets[0]), float(insets[1]), float(width - insets[0] - insets[2]),
-                    float(height - insets[1] - insets[3]))
+        # the page sits in its SafeArea and between the Reader's bars (shown or hidden, the same box)
+        bars = TOP_BAR_HEIGHT + BOTTOM_BAR_HEIGHT
+        expected = (float(insets[0]), float(insets[1] + TOP_BAR_HEIGHT), float(width - insets[0] - insets[2]),
+                    float(height - insets[1] - insets[3] - bars))
         assert box == expected, (name, box, expected)
         assert screen._page_size() == box[2:], "the Reader's page area (native page, selection chips)"
         covered = _bars_over(box, (width, height), insets)
@@ -728,9 +730,9 @@ def test_the_measurement_sees_the_owners_u8_clipping(phone):
         insets = (0, STATUS_BAR, 0, NAV_BAR)
         try:
             screen, view, turns = await _open_on(phone, client, (width, height), insets)
-            # U8: the page filled the screen under the bars, its WebView reporting no inset
-            full = _webview_box(view, screen.webview, (width, height), insets, safe_areas=False)
-            assert full == (0.0, 0.0, float(width), float(height))
+            # U8: the page filled the screen under the bars, its WebView reporting no inset (today the page also
+            # keeps clear of the Reader's bars, so the U8 box is the whole screen, not a layout of today's View)
+            full = (0.0, 0.0, float(width), float(height))
             covered = _bars_over(full, (width, height), insets)
             assert covered == (float(STATUS_BAR), float(NAV_BAR))
             await _size_webview(client, full, (0, 0), dpr)

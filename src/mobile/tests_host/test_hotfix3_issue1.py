@@ -1322,14 +1322,11 @@ def _library_cores() -> bool:
 @pytest.mark.parametrize("schedule", SCHEDULES)
 def test_library_reader_and_glossary_sheets(app_env, monkeypatch, tmp_path, schedule):
     """Library: Filter, ⋮ › Library settings, a book's actions (and its rows that open a screen or swap the sheet
-    for another one); Reader: ⋯, Aa, search, ⋯ › Bookmarks, ⋯ › Open Book Details; Glossaries: a glossary's
+    for another one); Reader: ⋯, search, ⋯ › Bookmarks, ⋯ › Open Book Details; Glossaries: a glossary's
     actions. Each closes with ✕ and with a swipe, nothing is left under any screen, and Back walks out screen by
     screen (the Reader asks before it pops)."""
     import library_core as lc
 
-    from glossarion_mobile.ui.reader import reader_view
-
-    monkeypatch.setattr(reader_view, "CHROME_AUTO_HIDE", 3600.0)  # the Reader's bars stay up for the taps
     runs = HeldRuns(monkeypatch, ("direct_text",))
     _fake_backend(monkeypatch, tmp_path)
     client = PhoneClient(schedule=schedule)
@@ -1427,8 +1424,7 @@ def test_library_reader_and_glossary_sheets(app_env, monkeypatch, tmp_path, sche
             assert await client.until(lambda: reader.state == "ready", 30), reader.state
             reader.chrome.set_visible(True)
             assert await client.until(lambda: client.find(lambda n: client.key_of(n) == "reader-more"), 10)
-            for key, what in (("reader-more", "Reader ⋯ sheet"), ("reader-aa", "Reader Aa sheet"),
-                              ("reader-search", "Reader search sheet")):
+            for key, what in (("reader-more", "Reader ⋯ sheet"), ("reader-search", "Reader search sheet")):
                 await open_and_close_twice(phone, lambda k=key: client.tap(key=k), lambda: _top_dialog(page),
                                            what=what)
             # Android back with ⋯ open: the Reader asks before it pops, so only the sheet closes

@@ -203,7 +203,7 @@ def test_document_builder_prefetch_warms_the_next_chapter(novel):
 
     before = processed()
     assert builder.prefetch(1, rm.LAYOUT_SINGLE) and builder.prefetched == [1] and processed() == before + 1
-    builder.build(1, settings=rm.ReaderSettings(), layout=rm.LAYOUT_SINGLE, theme=R.DESKTOP_THEMES[0],
+    builder.build(1, settings=rm.ReaderSettings(tap_zones=True), layout=rm.LAYOUT_SINGLE, theme=R.DESKTOP_THEMES[0],
                   doc_id="d1", event_url="/t/__ev")
     assert processed() == before + 1  # the page wrapped the cached body (no second conversion)
     assert not builder.prefetch(1, rm.LAYOUT_ALL) and not builder.prefetch(session.count, rm.LAYOUT_SINGLE)
@@ -372,7 +372,7 @@ def test_paged_page_slides_on_turns_and_enters_from_the_turned_side(tmp_path, no
     session = R._overlay_session(novel)
     builder = DocumentBuilder(session, lambda key, source=None: "/t/img/x")
     turn = bridge.turn_config(rm.PAGE_TURN_MS, enter=1, has_next=True, has_prev=True)
-    built = builder.build(1, settings=rm.ReaderSettings(), layout=rm.LAYOUT_SINGLE, theme=R.DESKTOP_THEMES[0],
+    built = builder.build(1, settings=rm.ReaderSettings(tap_zones=True), layout=rm.LAYOUT_SINGLE, theme=R.DESKTOP_THEMES[0],
                           doc_id="d1", event_url="/t/__ev", turn=turn)
     assert '"turn":{"ms":260,"enter":1,"next":true,"prev":true}' in built.html
     path = tmp_path / "turns.js"
@@ -537,7 +537,7 @@ def test_paged_turn_from_the_chapters_last_or_first_page_always_turns_the_chapte
     session = R._overlay_session(novel)
     builder = DocumentBuilder(session, lambda key, source=None: "/t/img/x")
     turn = bridge.turn_config(rm.PAGE_TURN_MS, enter=1, has_next=True, has_prev=True)
-    built = builder.build(1, settings=rm.ReaderSettings(), layout=rm.LAYOUT_SINGLE, theme=R.DESKTOP_THEMES[0],
+    built = builder.build(1, settings=rm.ReaderSettings(tap_zones=True), layout=rm.LAYOUT_SINGLE, theme=R.DESKTOP_THEMES[0],
                           doc_id="d1", event_url="/t/__ev", turn=turn)
     out = _run_node(tmp_path, built, _NODE_EDGE_SCENARIO)
     # (a) the columns were still sliding onto the last page (not at its place yet) when the flick began:
@@ -575,7 +575,7 @@ def test_scroll_layout_turns_scroll_a_screen_and_turn_the_chapter_at_its_ends(tm
 
     session = R._overlay_session(novel)
     builder = DocumentBuilder(session, lambda key, source=None: "/t/img/x")
-    built = builder.build(1, settings=rm.ReaderSettings(), layout=rm.LAYOUT_SCROLL, theme=R.DESKTOP_THEMES[0],
+    built = builder.build(1, settings=rm.ReaderSettings(tap_zones=True), layout=rm.LAYOUT_SCROLL, theme=R.DESKTOP_THEMES[0],
                           doc_id="d1", event_url="/t/__ev", hint={"last": True})
     out = _run_node(tmp_path, built, _NODE_SCROLL_SCENARIO)
     assert out["start"] == 2200 and out["afterLoad"] == 2700 and out["afterTouch"] == 2700
@@ -585,7 +585,7 @@ def test_scroll_layout_turns_scroll_a_screen_and_turn_the_chapter_at_its_ends(tm
     assert out["mid"] == {"y": 1720, "events": []} and out["midBack"] == 1000 and out["midSwipe"] == 1720
     assert out["top"] == ["edge:start", "edge:start", "tap:center"]
     # Scroll all is the whole book: its end only stops; "Tap edges" off: a side tap is a centre tap
-    built = builder.build(1, settings=rm.ReaderSettings(), layout=rm.LAYOUT_ALL, theme=R.DESKTOP_THEMES[0],
+    built = builder.build(1, settings=rm.ReaderSettings(tap_zones=True), layout=rm.LAYOUT_ALL, theme=R.DESKTOP_THEMES[0],
                           doc_id="d2", event_url="/t/__ev")
     out = _run_node(tmp_path, built, _NODE_SCROLL_OTHER)
     assert out["events"] == [] and out["y"] == 2200
@@ -678,11 +678,11 @@ def test_reader_turn_directions_setting_and_reduce_motion(novel, monkeypatch):
         screen.handle_payload({"type": "edge", "seq": 2, "edge": "start", "chapter": 2})
         await asyncio.sleep(0.3)
         assert renders[-1] == (1, -1) and screen.last_page
-        # the chrome's ◀ ▶ turn chapters with the same directions; the chapters list does not slide
-        screen.chrome.next_button.on_click(None)
+        # the chapter slider turns chapters with the same directions; the chapters list does not slide
+        await screen.go_chapter(2, enter=1)
         await asyncio.sleep(0.3)
         assert renders[-1] == (2, 1)
-        screen.chrome.prev_button.on_click(None)
+        await screen.go_chapter(1, enter=-1)
         await asyncio.sleep(0.3)
         assert renders[-1] == (1, -1)
         await screen.go_chapter(0)
@@ -773,11 +773,8 @@ def test_aa_sheet_has_the_page_turn_switch():
     from glossarion_mobile.ui.reader.aa_sheet import AaSheet
 
     emitted: list = []
-    sheet = AaSheet.__new__(AaSheet)
-    sheet.settings = rm.ReaderSettings(page_turn=False)
-    sheet.double_allowed = False
-    sheet._emit = emitted.append
-    sheet._layout_tab()
+    sheet = AaSheet(rm.ReaderSettings(page_turn=False), R.DESKTOP_THEMES, double_allowed=False,
+                    on_change=lambda changes, scope: emitted.append(changes))
     assert sheet.turn_switch.label == "Page turn animation" and sheet.turn_switch.value is False
     sheet.turn_switch.on_change(type("E", (), {"control": type("C", (), {"value": True})()})())
     assert emitted == [{"page_turn": True}]

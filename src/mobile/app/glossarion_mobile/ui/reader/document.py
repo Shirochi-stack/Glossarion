@@ -251,6 +251,9 @@ class DocumentBuilder:
         self.session = session
         self.registrar = ImageRegistrar(register_image, session)
         self.font_faces: dict = {}  # imported Aa families -> served URL (ReaderScreen sets it)
+        # An interactive style preset forced over the book's own (``rm.preset_stylesheet``; '' = the book's own):
+        # the pages carry it instead of the book's ``glossarion_interactive.css``.
+        self.forced_style = ""
         self._docs: dict = {}
         self._lock = threading.Lock()
         # one page at a time per builder: a background prefetch and a turn share the documents
@@ -290,7 +293,10 @@ class DocumentBuilder:
                 )
                 # The book's stylesheet sits inside the page's <style>: keep it from closing it.
                 embedded = doc._get_embedded_css
-                doc._get_embedded_css = lambda embedded=embedded: inert_css(embedded())
+                doc._get_embedded_css = lambda doc=doc, embedded=embedded: inert_css(
+                    self._without_own_style(doc, embedded()))
+                doc._get_interactive_css = lambda doc=doc: (  # a preset gets the same "<" escape as the book's own style
+                    self.forced_style.replace("<", "\\3C ") or self._own_style(doc))
                 self._docs[key] = doc
         # State that changes while the session is open (the overlay refresh swaps images /
         # image folders; the desktop dialog updates the same attributes on itself).
@@ -300,13 +306,34 @@ class DocumentBuilder:
         doc._show_raw = flavor == rm.ORIGINAL
         return doc
 
-    def has_book_style(self) -> bool:
-        """True when the page on screen carries the book's own interactive style (Aa then leaves its colours alone)."""
+    @staticmethod
+    def _own_style(doc: Any) -> str:
+        """The book's own interactive style text (``ReaderDocument._get_interactive_css`` before ``document`` replaced it)."""
+        return str(type(doc)._get_interactive_css(doc) or "")
+
+    def _without_own_style(self, doc: Any, css: str) -> str:
+        """The embedded CSS with the book's own interactive style cut out while a preset is forced (an EPUB's
+        embedded CSS holds every ``.css`` in it, that file too): the preset replaces it instead of adding to it."""
+        if not self.forced_style:
+            return css
+        own = self._own_style(doc).replace("\\3C ", "<")  # ``_get_interactive_css`` escapes "<"
+        return css.replace(own, "") if own else css
+
+    def book_css(self) -> str:
+        """The book's own interactive style text for the page on screen ('' when it has none; a forced preset does not count)."""
         try:
-            return bool(self.document(self.session.flavor)._get_interactive_css())
+            return self._own_style(self.document(self.session.flavor))
         except Exception:
             log.debug("looking up the book's interactive style failed", exc_info=True)
-            return False
+            return ""
+
+    def has_book_style(self) -> bool:
+        """True when the page on screen carries the book's own interactive style."""
+        return bool(self.book_css())
+
+    def style_in_force(self) -> bool:
+        """True when an interactive style (the book's or a forced preset) paints the page: the theme's colours stay out."""
+        return bool(self.forced_style) or self.has_book_style()
 
     def close(self) -> None:
         with self._lock:
@@ -356,6 +383,7 @@ class DocumentBuilder:
                anchor: Optional[str], turn: Optional[Mapping[str, Any]]) -> BuiltDocument:
         session = self.session
         flavor = session.flavor
+        self.forced_style = rm.preset_stylesheet(session.engine.config, settings.style_preset)
         if session.plan.mode == MODE_WORKSPACE and flavor in (rm.ORIGINAL, rm.BILINGUAL):
             for row in (range(session.count) if layout == rm.LAYOUT_ALL else (index,)):
                 session.ensure_workspace_raw(row)
