@@ -111,6 +111,12 @@ GET_APP_DIR_EDITS = (
     ("        return os.path.dirname(os.path.abspath(__file__))",
      "        return data_dir(os.path.dirname(os.path.abspath(__file__)))"),
 )
+#: 2026-12-03: ``_natural_sort_key`` is image_sort_core.natural_sort_key (manga_files_core imports
+#: it), shared with the image ZIP order dialog; it also accepts non-str names.
+NATURAL_SORT_KEY_EDITS = (
+    ("def _natural_sort_key(text):", "def natural_sort_key(text):"),
+    ("re.split('([0-9]+)', text)", "re.split('([0-9]+)', str(text))"),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +438,15 @@ def test_module_helpers_are_verbatim():
                 return None
             new = find(tree, text)
             old = find(legacy_tree, legacy)
+            if name == "_natural_sort_key":
+                assert "from image_sort_core import natural_sort_key as _natural_sort_key" in text
+                shared = _module_text("image_sort_core")
+                name = "natural_sort_key"
+                new = find(ast.parse(shared), shared)
+                name = "_natural_sort_key"
+                for before, after in NATURAL_SORT_KEY_EDITS:
+                    assert old.count(before) == 1, before
+                    old = old.replace(before, after)
             if name in ("_lower_current_thread_priority_and_affinity", "_demote_non_main_threads", "_IS_WINDOWS"):
                 continue  # inside the Windows block: checked below
             assert new is not None and old is not None, name

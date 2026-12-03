@@ -117,6 +117,7 @@ jobs:
           tests/test_missing_tag_bracket.py \
           tests/test_glossary_progress_core.py \
           tests/test_progress_manager_window.py \
+          tests/test_image_zip_progress.py \
           tests/test_interactive_images_core.py \
           tests/test_interactive_images_progress_core.py \
           tests/test_interactive_css_presets.py \

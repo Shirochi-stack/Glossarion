@@ -23669,6 +23669,11 @@ If you see multiple p-b cookies, use the one with the longest value."""
         if not self._require_model_selection('starting translation'):
             return
         
+        # An image-only ZIP asks for its reading order the first time it runs; the
+        # order is saved as <book>.content.opf beside its EPUB and reused later.
+        if not self._confirm_image_zip_order():
+            return
+
         # The run set-up and the worker thread body are shared with the mobile JobService
         # (translation_pipeline.TranslationPipelineMixin).
         request = self._prepare_translation_run()
@@ -23693,6 +23698,31 @@ If you see multiple p-b cookies, use the one with the longest value."""
         self.update_run_button()
         
         self.append_log("🟡 Thread started...")
+
+    def _confirm_image_zip_order(self):
+        """Run Translation: the order dialog for each new image-only ZIP (False = cancelled)."""
+        files = list(getattr(self, 'selected_files', None) or [])
+        if not files:
+            entry = getattr(self, 'entry_epub', None)
+            text = entry.text().strip() if entry is not None else ''
+            if text and os.path.isfile(text):
+                files = [text]
+        if not any(str(f).lower().endswith(('.zip', '.cbz')) for f in files):
+            return True
+        try:
+            from image_order_dialog import confirm_image_zip_orders
+        except Exception as exc:
+            self.append_log(f"⚠️ Image order dialog unavailable: {exc}")
+            return True
+        try:
+            confirmed = confirm_image_zip_orders(
+                self, files, getattr(self, '_direct_text_archive_conversion_dir', '') or '')
+        except Exception as exc:
+            self.append_log(f"⚠️ Could not read the image ZIP order: {exc}")
+            return True
+        if not confirmed:
+            self.append_log("⏹️ Translation not started: the image order was not confirmed.")
+        return confirmed
 
     def run_glossary_extraction_thread(self):
         """Start glossary extraction in a background worker (ThreadPoolExecutor)"""

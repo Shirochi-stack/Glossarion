@@ -125,6 +125,8 @@ from progress_core import (  # noqa: F401 -- moved in U5; re-exported for deskto
     _progress_snapshot_listing,
     _progress_status_hides_model_for_display,
     _progress_total_label,
+    progress_image_row_count,
+    progress_pending_translation_count,
     _qa_value_has_llm_token_issue,
     _qa_value_has_missing_image_issue,
     _restore_pending_mark_record,
@@ -162,6 +164,7 @@ from progress_actions import (  # noqa: F401 -- moved in U5; re-exported for des
     _without_missing_image_qa,
     clear_chunk_row_qa_mark,
     clear_progress_entry_qa_mark,
+    collapse_image_page_rows,
     find_row_audio,
     insert_missing_images,
     plan_remove_qa_marks,
@@ -174,6 +177,7 @@ from progress_actions import (  # noqa: F401 -- moved in U5; re-exported for des
     apply_retranslation,
     plan_retranslation,
     prepare_single_qa_resolution,
+    retranslate_rows,
     retranslation_result_message,
     _find_progress_entry as _progress_find_progress_entry,
     _normalize_filename as _progress_normalize_filename,
@@ -12759,7 +12763,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         # Create labels (outside the if/else so they always appear)
         stats_font = QFont('Arial', 9)
         
-        lbl_total = QLabel(_progress_total_label(total_chapters, chunk_count))
+        lbl_total = QLabel(_progress_total_label(
+            total_chapters, chunk_count, progress_image_row_count(chapter_display_info)))
         lbl_total.setFont(stats_font)
         title_layout.insertWidget(1, lbl_total)
         
@@ -12794,6 +12799,18 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         stats_layout.addWidget(lbl_pending)
         if pending == 0:
             lbl_pending.setVisible(False)
+
+        # Pending translation: an image-only ZIP page that is OCR'd but not
+        # translated yet (always create, hide if 0)
+        pending_translation = progress_pending_translation_count(self, chapter_display_info, built)
+        lbl_pending_translation = QLabel(f"📝 Pending translation: {pending_translation} | ")
+        lbl_pending_translation.setFont(stats_font)
+        lbl_pending_translation.setStyleSheet("color: #e0b84c;")
+        lbl_pending_translation.setCursor(Qt.PointingHandCursor)
+        lbl_pending_translation.setToolTip("Images that are OCR'd but not translated yet.")
+        stats_layout.addWidget(lbl_pending_translation)
+        if pending_translation == 0:
+            lbl_pending_translation.setVisible(False)
         
         # Not Translated: unique emoji/color (distinct from failures)
         _current_output_mode = self._current_progress_output_mode({'prog': prog})
@@ -12894,6 +12911,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         lbl_completed.mousePressEvent   = _make_cycle_handler(('completed',))
         lbl_in_progress.mousePressEvent = _make_cycle_handler(('in_progress',))
         lbl_pending.mousePressEvent     = _make_cycle_handler(('pending',))
+        lbl_pending_translation.mousePressEvent = _make_cycle_handler(('pending_translation',))
         lbl_missing.mousePressEvent     = _make_cycle_handler(('not_translated', 'not_refined', 'no_tts'))
         lbl_failed.mousePressEvent      = _make_cycle_handler(('failed', 'qa_failed', 'refine_failed'))
         lbl_skipped.mousePressEvent     = _make_cycle_handler(('skipped',))
@@ -13048,9 +13066,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 return
 
             selected_indices = [data['listbox'].row(item) for item in selected_items]
-            selected_chapters = [
+            # Image rows of an image ZIP chapter act on their chapter (once)
+            selected_chapters = collapse_image_page_rows([
                 data['chapter_display_info'][i] for i in selected_indices
-            ]
+            ], data['chapter_display_info'])
             in_progress_chapters = [ch for ch in selected_chapters if ch.get('status') == 'in_progress']
 
             if not in_progress_chapters:
@@ -13107,9 +13126,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             
 
             selected_indices = [data['listbox'].row(item) for item in selected_items]
-            selected_chapters = [
+            # Image rows of an image ZIP chapter act on their chapter (once)
+            selected_chapters = collapse_image_page_rows([
                 data['chapter_display_info'][i] for i in selected_indices
-            ]
+            ], data['chapter_display_info'])
 
             failed_chapters = plan_remove_qa_marks(data['prog'], selected_chapters)
 
@@ -14718,6 +14738,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         selected_infos.append(wrapper.get('info', {}))
                 except RuntimeError:
                     selected_infos = [display_info]
+                # Image rows of an image ZIP chapter act on their chapter (once)
+                selected_infos = collapse_image_page_rows(
+                    selected_infos, data.get('chapter_display_info') or [])
                 # Every selected row with an image QA mark (missing, extra,
                 # changed references) or a link target mark: Resolve QA
                 # issue repairs their image links and linked pictures.
@@ -14929,6 +14952,76 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         btn_cancel.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 6px 16px; font-weight: bold; font-size: 10pt; }")
         btn_cancel.clicked.connect(lambda: data['dialog'].close() if data.get('dialog') else None)
         button_layout.addWidget(btn_cancel, 1, 4, 1, 1)
+
+        # A book converted from an image-only ZIP: reopen its reading-order dialog
+        # (the order saved in <book>.content.opf; confirming rebuilds the EPUB).
+        try:
+            from image_order_dialog import image_order_available, reopen_image_order
+        except Exception:
+            image_order_available = reopen_image_order = None
+        if image_order_available and image_order_available(str(data.get('file_path') or '')):
+            btn_image_order = QPushButton("🖼️ Image Order")
+            btn_image_order.setMinimumHeight(32)
+            btn_image_order.setToolTip("Review or change the reading order of this book's images.")
+            btn_image_order.setStyleSheet("QPushButton { background-color: #5a67d8; color: white; padding: 6px 16px; font-weight: bold; font-size: 10pt; }")
+
+            def _image_order_run_active():
+                for thread_name in ('translation_thread', 'glossary_thread'):
+                    thread = getattr(self, thread_name, None)
+                    try:
+                        if thread is not None and thread.is_alive():
+                            return True
+                    except Exception:
+                        pass
+                try:
+                    from instance_runs import run_active
+                    return run_active(self, 'translation') or run_active(self, 'glossary')
+                except Exception:
+                    return False
+
+            def _reset_image_order_progress():
+                # The book's chapters go back to pending like Retranslate Selected
+                infos = data.get('chapter_display_info') or []
+                parent_keys = {
+                    info.get('parent_progress_key') for info in infos
+                    if isinstance(info, dict) and info.get('is_image_page')
+                }
+                rows = [
+                    index for index, info in enumerate(infos)
+                    if isinstance(info, dict) and not info.get('is_image_page')
+                    and not info.get('is_chunk_progress')
+                    and info.get('progress_key') in parent_keys
+                    and info.get('status') not in ('pending', 'not_translated')
+                ]
+                if not rows:
+                    return
+                _plan, result = retranslate_rows(
+                    data, rows, {'manual_editing': False},
+                    linked_choice='selected_only', owner=self)
+                merged = getattr(result, 'merged_progress', None)
+                if isinstance(merged, dict):
+                    data['prog'].clear()
+                    data['prog'].update(merged)
+
+            def _reopen_image_order():
+                if _image_order_run_active():
+                    self._styled_msgbox(
+                        QMessageBox.Information, data.get('dialog', self), "Process Running",
+                        "Wait for the current translation or glossary process to finish first.")
+                    return
+                if reopen_image_order(
+                    data.get('dialog') or self, data.get('file_path'),
+                    output_dir=data.get('output_dir') or '',
+                    reset_progress=_reset_image_order_progress,
+                ):
+                    data.pop('_image_archive_pages_cache', None)
+                    data['_prefetch_dirty'] = True
+                    refresh = data.get('refresh_func')
+                    if callable(refresh):
+                        refresh()
+
+            btn_image_order.clicked.connect(_reopen_image_order)
+            button_layout.addWidget(btn_image_order, 1, 5, 1, 1)
 
         # The builder has just read and matched this progress snapshot, so an
         # immediate second full refresh only duplicates large-EPUB work.  The
@@ -15481,6 +15574,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                             labels['in_progress'] = child
                         elif text.startswith('❓ Pending:'):
                             labels['pending'] = child
+                        elif text.startswith('📝 Pending translation:'):
+                            labels['pending_translation'] = child
                         elif text.startswith('⬜ Not Translated:') or text.startswith('✨ Not Refined:') or text.startswith('🔊 No TTS:'):
                             labels['missing'] = child
                         elif text.startswith('❌ Failed:') or text.startswith('💀 Refine Failed:'):
@@ -15501,6 +15596,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             # Recalculate statistics from chapter_display_info (works for both OPF and non-OPF)
             (total_chapters, chunk_count, completed, merged, in_progress, pending,
              missing, failed, skipped, mode) = self._progress_statistics(data)
+            _rows = data.get('chapter_display_info', [])
+            image_rows = progress_image_row_count(_rows)
+            pending_translation = progress_pending_translation_count(self, _rows, data) if image_rows else 0
             stats_fingerprint = (
                 total_chapters,
                 chunk_count,
@@ -15512,6 +15610,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 failed,
                 skipped,
                 mode,
+                image_rows,
+                pending_translation,
             )
             if stats_fingerprint == data.get('_stats_fingerprint'):
                 return
@@ -15519,7 +15619,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
             # Update labels
             if 'total' in stats_labels:
-                stats_labels['total'].setText(_progress_total_label(total_chapters, chunk_count))
+                stats_labels['total'].setText(_progress_total_label(total_chapters, chunk_count, image_rows))
             if 'completed' in stats_labels:
                 stats_labels['completed'].setText(f"✅ Completed: {completed} | ")
             if 'merged' in stats_labels:
@@ -15540,6 +15640,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     stats_labels['pending'].setVisible(True)
                 else:
                     stats_labels['pending'].setVisible(False)
+            if 'pending_translation' in stats_labels:
+                stats_labels['pending_translation'].setText(f"📝 Pending translation: {pending_translation} | ")
+                stats_labels['pending_translation'].setVisible(pending_translation > 0)
             missing_label, failed_icon, failed_label, failed_color = progress_stats_labels(mode)
             if 'missing' in stats_labels:
                 stats_labels['missing'].setText(f"{missing_label}: {missing} | ")
