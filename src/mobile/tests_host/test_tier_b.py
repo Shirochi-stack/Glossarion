@@ -372,11 +372,11 @@ print("PROBE " + json.dumps(out))
 
 
 @pytest.mark.parametrize("mobile", [True, False])
-def test_grpc_sdks_are_imported_on_first_use_on_mobile_only(isolated, mobile):
-    """The launch warm import (runtime_bootstrap.WARM_IMPORT_MODULES) imports unified_api_client; on
-    mobile it must not pull grpcio in through the two opt-in routes (grpc_gemini_client: ~110
+def test_grpc_sdks_are_imported_on_first_use(isolated, mobile):
+    """The launch warm import (runtime_bootstrap.WARM_IMPORT_MODULES) imports unified_api_client; it
+    must not pull grpcio in through the two opt-in routes (grpc_gemini_client: ~110
     google.ai.generativelanguage modules; google.cloud.translate_v2: the gRPC translate_v3 package).
-    The first request that uses one imports it. Desktop keeps the import-time imports."""
+    The first request that uses one imports it. Desktop defers them too (faster source start)."""
     _require_tier_b()
     env = dict(os.environ, GLOSSARION_HTTP_LOG="0", PYTHONIOENCODING="utf-8")
     for name in ("GLOSSARION_MOBILE", "GLOSSARION_NO_PROCESSES"):
@@ -388,11 +388,8 @@ def test_grpc_sdks_are_imported_on_first_use_on_mobile_only(isolated, mobile):
     assert out.returncode == 0, out.stderr[-3000:]
     probe = json.loads(next(line for line in out.stdout.splitlines() if line.startswith("PROBE "))[6:])
     everything = {"grpc": True, "translate": True, "generativelanguage": True}
-    if mobile:
-        assert probe["import"] == {"grpc": False, "translate": False, "generativelanguage": False}
-        assert probe["flags"] == [False, False]
-    else:
-        assert probe["import"] == everything and probe["flags"] == [True, True]
+    assert probe["import"] == {"grpc": False, "translate": False, "generativelanguage": False}
+    assert probe["flags"] == [False, False]
     assert probe["ensure"] == [True, True] and probe["after"] == everything and probe["client"] is True
 
 
