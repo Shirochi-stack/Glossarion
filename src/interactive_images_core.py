@@ -727,8 +727,16 @@ REFERENCE_IMAGE_LIMITS = (
 
 
 def reference_limit(model):
-    """How many reference images ``model`` takes (None = no known limit)."""
+    """How many reference images ``model`` takes (None = no known limit). A model sent to a custom endpoint
+    (a custom prefix route such as ``localimg/gpt-image-local``, or the custom OpenAI base URL) has no known
+    limit: its name says nothing about what the server behind it takes."""
     value = str(model or '')
+    try:
+        from unified_api_client import UnifiedClient
+        if UnifiedClient._model_uses_custom_image_endpoint(value):
+            return None
+    except Exception:
+        pass
     for pattern, limit in REFERENCE_IMAGE_LIMITS:
         if pattern.search(value):
             return limit

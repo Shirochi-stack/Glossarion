@@ -47,8 +47,8 @@ log = logging.getLogger("glossarion.endpoints")
 
 #: (title, keys) in the order of the desktop section.
 ENDPOINT_SECTIONS = (
-    ("Custom OpenAI endpoint", ("use_custom_openai_endpoint", "openai_base_url", "azure_api_version",
-                                "override_gemma_for_custom_endpoint")),
+    ("Custom OpenAI endpoint", ("use_custom_openai_endpoint", "openai_base_url", "openai_endpoint_type",
+                                "azure_api_version", "override_gemma_for_custom_endpoint")),
     ("Gemini custom endpoint", ("use_gemini_openai_endpoint", "gemini_openai_endpoint")),
     ("Anthropic custom endpoint", ("force_native_anthropic", "anthropic_base_url")),
     ("Custom image edit endpoint", ("use_custom_image_edit_endpoint", "custom_image_edit_endpoint")),

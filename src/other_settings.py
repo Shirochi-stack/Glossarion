@@ -14430,6 +14430,39 @@ def _create_custom_api_endpoints_section(self, parent_frame):
     openai_h.addWidget(self.openai_clear_button)
     section_v.addWidget(openai_row)
 
+    # Endpoint Type of the custom OpenAI endpoint: the same choices and dropdown as a custom prefix route
+    from qt_widget_helpers import fill_endpoint_type_combo
+    openai_type_row = QWidget()
+    openai_type_h = QHBoxLayout(openai_type_row)
+    openai_type_h.setContentsMargins(0, 0, 0, 5)
+    openai_type_label = QLabel("Endpoint Type:")
+    openai_type_label.setToolTip(
+        "What the Override API Endpoint is sent, as for a custom prefix route: /chat/completions (chat requests), "
+        "/images/generations or /images/edits (image requests: /images/edits with the attached images, "
+        "/images/generations without), /v1/messages, /v1/ocr, /{model_id}, or a path of your own.\n"
+        "It applies to every OpenAI-provider request while the custom endpoint is on (translation too), "
+        "so pick an images type only when that endpoint serves images; Azure endpoints keep their own requests."
+    )
+    openai_type_h.addWidget(openai_type_label)
+    self.openai_endpoint_type_var = self.config.get('openai_endpoint_type', '/chat/completions')
+    self.openai_endpoint_type_combo = fill_endpoint_type_combo(
+        QComboBox(), self.openai_endpoint_type_var, self._CUSTOM_PREFIX_ENDPOINT_TYPES,
+        self._normalize_custom_prefix_endpoint_type,
+    )
+    self.openai_endpoint_type_combo.setFixedWidth(200)
+    self._add_combobox_arrow(self.openai_endpoint_type_combo)
+    self._disable_combobox_mousewheel(self.openai_endpoint_type_combo)
+    def _on_openai_endpoint_type_changed(text):
+        try:
+            self.openai_endpoint_type_var = text
+            os.environ['OPENAI_CUSTOM_ENDPOINT_TYPE'] = self._normalize_custom_prefix_endpoint_type(text)
+        except Exception:
+            pass
+    self.openai_endpoint_type_combo.currentTextChanged.connect(_on_openai_endpoint_type_changed)
+    openai_type_h.addWidget(self.openai_endpoint_type_combo)
+    openai_type_h.addStretch()
+    section_v.addWidget(openai_type_row)
+
     self.use_custom_image_edit_endpoint_var = self.config.get(
         'use_custom_image_edit_endpoint',
         False
@@ -15253,7 +15286,9 @@ def toggle_custom_endpoint_ui(self, user_interaction=False):
             self.openai_base_url_entry.setEnabled(enabled)
         if hasattr(self, 'openai_clear_button'):
             self.openai_clear_button.setEnabled(enabled)
-        
+        if hasattr(self, 'openai_endpoint_type_combo'):
+            self.openai_endpoint_type_combo.setEnabled(enabled)
+
         if enabled:
             # Check if it's Azure
             url = self.openai_base_url_var

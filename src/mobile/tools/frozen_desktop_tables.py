@@ -195,6 +195,7 @@ class FrozenDesktopTables:
             ('assistant_prompt', ['assistant_prompt'], '', str),  # Optional assistant prefill
             ('vertex_ai_location', ['vertex_location_entry', 'vertex_location_var'], 'global', str),
             ('openai_base_url', ['openai_base_url_var'], '', str),
+            ('openai_endpoint_type', ['openai_endpoint_type_var'], '/chat/completions', str),
             ('custom_image_edit_endpoint', ['custom_image_edit_endpoint_var'], '', str),
             ('custom_image_edit_system_prompt', ['custom_image_edit_system_prompt_var'], '', str),
             ('custom_image_edit_user_prompt', ['custom_image_edit_user_prompt_var'], '', str),

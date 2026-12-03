@@ -68,7 +68,8 @@ READY_TEXT = "Ready to poll online catalogs\n✓ marks models confirmed within 7
 RESET_TEXT = ("Replace the current list with the built-in default model catalog?\n\n"
               "Any custom models you added will be lost.")
 WHEEL_REASON = "Desktop mouse-wheel guard; touch screens have no wheel. The setting is kept."
-ENDPOINT_TYPES_FALLBACK = ("/chat/completions", "/images/generations", "/v1/messages", "/v1/ocr", "/{model_id}")
+ENDPOINT_TYPES_FALLBACK = ("/chat/completions", "/images/generations", "/images/edits", "/v1/messages", "/v1/ocr",
+                           "/{model_id}")
 #: UI_SPEC §4.11 / §7.3: a model row is about 1 KB on the wire, so the list mounts 100 rows at a time and at
 #: most 500 (the page selector moves between windows of 500).
 LIST_STEP = 100

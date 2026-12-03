@@ -393,6 +393,7 @@ def print_env_var_status():
     # API endpoints
     api_vars = {
         'OPENAI_CUSTOM_BASE_URL': 'Custom OpenAI base URL',
+        'OPENAI_CUSTOM_ENDPOINT_TYPE': 'Custom OpenAI endpoint type',
         'GROQ_API_URL': 'Groq API base URL',
         'FIREWORKS_API_URL': 'Fireworks API base URL',
         'USE_CUSTOM_OPENAI_ENDPOINT': 'Use custom OpenAI-compatible endpoint',

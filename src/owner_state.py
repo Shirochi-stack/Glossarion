@@ -651,6 +651,7 @@ Text to analyze:
         
         # Initialize custom API endpoint variables
         self.openai_base_url_var = self.config.get('openai_base_url', '')
+        self.openai_endpoint_type_var = self.config.get('openai_endpoint_type', '/chat/completions')
         self.custom_image_edit_endpoint_var = self.config.get('custom_image_edit_endpoint', '')
         self.custom_image_edit_system_prompt_var = self.config.get(
             'custom_image_edit_system_prompt',

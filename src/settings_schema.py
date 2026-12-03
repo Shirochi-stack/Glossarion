@@ -725,6 +725,11 @@ CHOICES_OVERRIDES = {
     # Parallel image requests (interactive_images_core.IMAGE_WORKERS_OPTIONS; pinned equal by a test): stored as
     # text, 'auto' or 1..16
     "interactive_images_image_workers": (("auto", "Auto"),) + tuple((str(n), str(n)) for n in range(1, 17)),
+    # Other Settings › Custom API Endpoints › Endpoint Type (an editable combo filled by
+    # qt_widget_helpers.fill_endpoint_type_combo from RunEnvMixin._CUSTOM_PREFIX_ENDPOINT_TYPES, pinned equal by
+    # tests/test_custom_image_references.py); a path of the user's own stays shown as custom
+    "openai_endpoint_type": ("/chat/completions", "/images/generations", "/images/edits", "/v1/messages", "/v1/ocr",
+                             "/{model_id}"),
 }
 
 # U9: types the generator inferred from a text widget although the stored value is structured
@@ -1020,6 +1025,8 @@ LABEL_OVERRIDES = {
     "interactive_images_reference_custom_types": "Custom character entry types",
     "interactive_images_reference_min_chars": "Minimum letters in the name",
     "interactive_images_skip_without_glossary": "Skip chapters with no glossary",
+    # Other Settings › Custom API Endpoints: a combo built by qt_widget_helpers.fill_endpoint_type_combo
+    "openai_endpoint_type": "Endpoint Type",
 }
 
 

@@ -2146,6 +2146,7 @@ class UnifiedClient:
     _CUSTOM_PREFIX_ENDPOINT_TYPES = (
         "/chat/completions",
         "/images/generations",
+        "/images/edits",
         "/v1/messages",
         "/v1/ocr",
         "/{model_id}",
@@ -4064,10 +4065,12 @@ class UnifiedClient:
             '': '/chat/completions',
             'openai_chat': '/chat/completions',
             'openai_images': '/images/generations',
+            'openai_image_edits': '/images/edits',
             'anthropic_messages': '/v1/messages',
             'mistral_ocr': '/v1/ocr',
             '{base_url}/chat/completions': '/chat/completions',
             '{base_url}/images/generations': '/images/generations',
+            '{base_url}/images/edits': '/images/edits',
             '{base_url}/v1/messages': '/v1/messages',
             '{base_url}/v1/ocr': '/v1/ocr',
             '{base_url}/{model_id}': '/{model_id}',
@@ -7307,6 +7310,92 @@ class UnifiedClient:
             pass
         return os.getenv("IMAGE_OUTPUT_ASPECT_RATIO", default)
 
+    @staticmethod
+    def _is_official_openai_images_base(base_url: str) -> bool:
+        """True for official OpenAI (api.openai.com) and Azure OpenAI hosts; any other base URL is custom."""
+        try:
+            from urllib.parse import urlsplit
+            value = str(base_url or '').strip()
+            if value and '://' not in value:
+                value = 'https://' + value
+            host = (urlsplit(value).hostname or '').lower()
+        except Exception:
+            return False
+        return (
+            host == 'api.openai.com'
+            or host.endswith('.openai.azure.com')
+            or host.endswith('.cognitiveservices.azure.com')
+        )
+
+    @classmethod
+    def _model_uses_custom_image_endpoint(cls, model: str) -> bool:
+        """True when ``model``'s image requests go to a custom endpoint: a custom prefix route, or an
+        OpenAI model while the custom OpenAI base URL is on (and is not official OpenAI)."""
+        try:
+            value = str(model or '').strip()
+            if not value:
+                return False
+            route = cls._get_custom_prefix_route_for_model(value)
+            if route:
+                return not cls._is_official_openai_images_base(route.get('routing', ''))
+            base = os.getenv('OPENAI_CUSTOM_BASE_URL', '').strip()
+            if os.getenv('USE_CUSTOM_OPENAI_ENDPOINT', '0') == '1' and base and not cls._is_official_openai_images_base(base):
+                return cls._provider_from_model_name(value) == 'openai' or value.lower().startswith('dall-e')
+        except Exception:
+            return False
+        return False
+
+    @staticmethod
+    def _image_size_for_aspect(aspect_ratio: Any, resolution: Any = '1K', max_side: int = 2048) -> str:
+        """``WIDTHxHEIGHT`` for an aspect ratio ('3:4') at a resolution tier ('1K', '2K', '4K', or a side in
+        pixels): the tier's square area in that shape, sides rounded to multiples of 16, scaled down so the
+        longer side is at most ``max_side`` (most OpenAI-compatible servers take 64-2048). '' for 'auto' or
+        an unreadable ratio."""
+        import math
+        ratio = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*', str(aspect_ratio or ''))
+        if not ratio:
+            return ''
+        width_part, height_part = float(ratio.group(1)), float(ratio.group(2))
+        if width_part <= 0 or height_part <= 0:
+            return ''
+        text = str(resolution or '').strip().lower()
+        tier = re.fullmatch(r'(\d+(?:\.\d+)?)\s*k', text)
+        if tier:
+            side = float(tier.group(1)) * 1024
+        elif re.fullmatch(r'\d+', text):
+            side = float(text)
+        else:
+            side = 1024.0
+        shape = width_part / height_part
+        width = side * math.sqrt(shape)
+        height = side / math.sqrt(shape)
+        longest = max(width, height)
+        if max_side and longest > max_side:
+            width, height = width * max_side / longest, height * max_side / longest
+
+        def _side(value):
+            value = int(round(value / 16)) * 16
+            if max_side:
+                value = min(value, int(max_side) // 16 * 16)
+            return max(64, value)
+
+        return f"{_side(width)}x{_side(height)}"
+
+    @staticmethod
+    def _is_image_size_error(status_code: int, error_text: Any) -> bool:
+        """True when an images request was rejected for its ``size`` value (not the image files): such an
+        error is not a sign that the server takes only one reference image."""
+        if status_code == 413:
+            return False
+        text = str(error_text or '').lower()
+        return bool(re.search(r'\bsize\b', text)) and 'file' not in text and 'payload' not in text
+
+    def _custom_images_endpoint_memory(self, kind: str) -> set:
+        """Base URLs (lower case) of custom image servers found without /images/edits (``'no_edits'``) or
+        taking one image only (``'one_image'``); kept on this client so later requests skip the failing one."""
+        memory = self.__dict__.setdefault('_custom_images_endpoint_limits', {})
+        return memory.setdefault(kind, set())
+
     def _suppress_custom_image_edit_endpoint(self) -> bool:
         try:
             return self._should_suppress_custom_image_edit_endpoint()
@@ -8267,6 +8356,7 @@ class UnifiedClient:
             temp._force_image_output_mode = getattr(self, '_force_image_output_mode', False)
             temp._text_output_only = getattr(self, '_text_output_only', False)
             temp._forced_image_output_resolution = getattr(self, '_forced_image_output_resolution', None)
+            temp._forced_image_output_aspect_ratio = getattr(self, '_forced_image_output_aspect_ratio', None)
             temp._suppress_custom_image_edit_endpoint = getattr(self, '_suppress_custom_image_edit_endpoint', False)
             temp._disable_internal_retry = getattr(self, '_disable_internal_retry', False)
             # Carry the QA truncation delay override onto the dedicated temp
@@ -12839,6 +12929,9 @@ class UnifiedClient:
         forced_resolution = getattr(self, '_forced_image_output_resolution', None)
         if forced_resolution:
             temp_client._forced_image_output_resolution = forced_resolution
+        forced_aspect_ratio = getattr(self, '_forced_image_output_aspect_ratio', None)
+        if forced_aspect_ratio:
+            temp_client._forced_image_output_aspect_ratio = forced_aspect_ratio
         if self._should_suppress_custom_image_edit_endpoint():
             temp_client._suppress_custom_image_edit_endpoint = True
         if getattr(self, '_ignore_graceful_stop', False):
@@ -25548,6 +25641,12 @@ class UnifiedClient:
                 print(f"🔄 Custom endpoint enabled: Overriding {provider} endpoint")
                 print(f"   New endpoint: {custom_base_url}")
                 base_url = custom_base_url
+                custom_endpoint_type = self._custom_openai_base_endpoint_type()
+                if custom_endpoint_type != '/chat/completions':
+                    return self._send_by_custom_endpoint_type(
+                        messages, temperature, max_tokens, response_name, custom_endpoint_type,
+                        str(custom_base_url).rstrip('/'), effective_model, full_model=effective_model,
+                    )
                 
                 # Check if it's Azure
                 if '.azure.com' in custom_base_url or '.cognitiveservices' in custom_base_url:
@@ -28399,6 +28498,14 @@ class UnifiedClient:
             use_custom_endpoint = os.getenv('USE_CUSTOM_OPENAI_ENDPOINT', '0') == '1'
             if custom_base_url and use_custom_endpoint:
                 base_url = custom_base_url
+                endpoint_type = self._custom_openai_base_endpoint_type()
+                is_azure_base = '.azure.com' in custom_base_url or '.cognitiveservices' in custom_base_url
+                if endpoint_type != '/chat/completions' and not is_azure_base:
+                    return self._send_by_custom_endpoint_type(
+                        messages, temperature, max_tokens if not max_completion_tokens else max_completion_tokens,
+                        response_name, endpoint_type, str(base_url).rstrip('/'), str(self.model or ''),
+                        full_model=str(self.model or ''),
+                    )
             else:
                 base_url = 'https://api.openai.com/v1'
 
@@ -28415,8 +28522,11 @@ class UnifiedClient:
                 or os.getenv('OPENAI_IMAGE_EDIT_BASE_URL', '')
             ).strip()
             image_endpoint_enabled = (not self._should_suppress_custom_image_edit_endpoint()) and os.getenv('USE_CUSTOM_IMAGE_EDIT_ENDPOINT', '1' if image_base_url else '0') == '1'
+            custom_endpoint = None
             if image_endpoint_enabled and image_base_url:
                 base_url = image_base_url
+                # the separate custom image edit endpoint (manga image edit) keeps the official request rules
+                custom_endpoint = False
             if not self._is_stop_requested():
                 reason = 'model name' if _image_in_name else 'ENABLE_IMAGE_OUTPUT_MODE flag'
                 print(f"\U0001f5bc\ufe0f [OpenAI] Image generation detected ({reason}) \u2013 routing to images API")
@@ -28424,6 +28534,7 @@ class UnifiedClient:
                 messages=messages,
                 base_url=base_url,
                 response_name=response_name,
+                custom_endpoint=custom_endpoint,
             )
 
         # For OpenAI, we need to handle max_completion_tokens properly
@@ -28606,7 +28717,8 @@ class UnifiedClient:
             error_type='api_error',
         )
 
-    def _send_openai_images_api(self, messages, base_url, response_name, model_override=None) -> UnifiedResponse:
+    def _send_openai_images_api(self, messages, base_url, response_name, model_override=None,
+                                custom_endpoint=None) -> UnifiedResponse:
         """Call OpenAI Images API for GPT image models (gpt-image-1, chatgpt-image-latest, dall-e-3, etc.).
 
         If the messages contain an embedded input image (base64 image_url part from
@@ -28615,6 +28727,13 @@ class UnifiedClient:
 
         If no input image is found, falls back to POST /v1/images/generations
         for pure text-to-image generation.
+
+        ``custom_endpoint`` (None = any base URL other than official OpenAI / Azure OpenAI): a custom
+        prefix route or custom OpenAI base URL. There every attached image is sent to /images/edits
+        whatever the model is named (one as ``image``, several as repeated ``image[]``, OpenAI's
+        documented field), ``size`` also comes from the image output aspect ratio and resolution, the
+        app's own timeout settings apply, and a server that has no /images/edits or takes only one
+        image gets a fallback with a warning naming how many references were not used.
         """
         import requests as _req
         import io as _io
@@ -28631,6 +28750,9 @@ class UnifiedClient:
                 or lower_base.startswith('[')
             ) else 'https://'
             base_url = scheme + base_url
+        if custom_endpoint is None:
+            custom_endpoint = not self._is_official_openai_images_base(base_url)
+        custom_endpoint = bool(custom_endpoint)
 
         # Strip any routing prefix (nan/, eh/, etc.) – keep bare model name
         effective_model = str(model_name or '').strip()
@@ -28644,10 +28766,9 @@ class UnifiedClient:
                 effective_model = effective_model[len(pfx):]
                 break
 
-        # ── Extract prompt and input image from messages ─────────────────────
+        # ── Extract prompt and input images from messages ────────────────────
         prompt = ''
-        input_image_b64 = None   # raw base64 string (no data: prefix)
-        input_image_mime = None   # e.g. "image/png"
+        input_images = []   # [(mime, raw base64 string without the data: prefix)] in message order
 
         for msg in reversed(messages):
             if msg.get('role') == 'user':
@@ -28660,17 +28781,19 @@ class UnifiedClient:
                             continue
                         if part.get('type') == 'text' and not prompt:
                             prompt = part.get('text', '')
-                        elif part.get('type') == 'image_url' and input_image_b64 is None:
+                        elif part.get('type') == 'image_url' and (custom_endpoint or not input_images):
                             img_url = part.get('image_url', {})
                             url_str = img_url.get('url', '') if isinstance(img_url, dict) else str(img_url)
                             if url_str.startswith('data:'):
                                 # data:<mime>;base64,<data>
                                 try:
                                     header, b64_data = url_str.split(',', 1)
-                                    input_image_mime = header.split(';')[0].replace('data:', '')
-                                    input_image_b64 = b64_data
+                                    input_images.append((header.split(';')[0].replace('data:', ''), b64_data))
                                 except Exception:
                                     pass
+                            elif custom_endpoint and url_str and not self._is_stop_requested():
+                                print(f"⚠️ [OpenAI Images] a reference image given as a URL is not sent "
+                                      f"(only embedded images are uploaded): {url_str[:80]}")
                 break
 
         if not prompt:
@@ -28693,7 +28816,16 @@ class UnifiedClient:
         else:
             default_size = 'auto'
 
-        image_size = os.getenv('OPENAI_IMAGE_SIZE', default_size)
+        if custom_endpoint:
+            # an explicit OPENAI_IMAGE_SIZE wins; else the image output aspect ratio + resolution
+            image_size = (
+                os.getenv('OPENAI_IMAGE_SIZE', '').strip()
+                or self._image_size_for_aspect(self._get_image_output_aspect_ratio('auto'),
+                                               self._get_image_output_resolution('1K'))
+                or default_size
+            )
+        else:
+            image_size = os.getenv('OPENAI_IMAGE_SIZE', default_size)
         image_n    = int(os.getenv('OPENAI_IMAGE_N', '1'))
 
         if is_gpt_image:
@@ -28704,18 +28836,120 @@ class UnifiedClient:
             image_quality = None  # dall-e-2 has no quality param
 
         # ── Decide endpoint: /images/edits (has input image) vs /images/generations ──
-        has_input_image = input_image_b64 is not None
-        use_edits = has_input_image and (is_gpt_image or is_dalle2)  # dall-e-3 doesn't support edits
-
-        if use_edits:
-            url = f"{base_url.rstrip('/')}/images/edits"
+        total_refs = len(input_images)
+        base_key = base_url.rstrip('/').lower()
+        if custom_endpoint:
+            sent_images = list(input_images)
+            if total_refs and base_key in self._custom_images_endpoint_memory('no_edits'):
+                if not self._is_stop_requested():
+                    print(f"⚠️ [OpenAI Images] {base_url} has no /images/edits: {total_refs} reference "
+                          f"image(s) were not used; sending /images/generations with the text only")
+                sent_images = []
+            elif total_refs > 1 and base_key in self._custom_images_endpoint_memory('one_image'):
+                if not self._is_stop_requested():
+                    print(f"⚠️ [OpenAI Images] {base_url} takes one image: {total_refs - 1} reference "
+                          f"image(s) were not used; sending the first one")
+                sent_images = sent_images[:1]
+            use_edits = bool(sent_images)
+            try:
+                connect_timeout, read_timeout = self._get_timeouts()
+            except Exception:
+                connect_timeout, read_timeout = 10.0, None
+            edits_timeout = generations_timeout = (connect_timeout, read_timeout)
         else:
-            url = f"{base_url.rstrip('/')}/images/generations"
+            sent_images = input_images[:1]
+            has_input_image = bool(sent_images)
+            use_edits = has_input_image and (is_gpt_image or is_dalle2)  # dall-e-3 doesn't support edits
+            edits_timeout, generations_timeout = 300, 180
 
-        # Auth header (Content-Type is set automatically for multipart)
-        headers = {
-            'Authorization': f'Bearer {self.api_key}',
-        }
+        def _endpoint_url(edits):
+            return f"{base_url.rstrip('/')}/images/edits" if edits else f"{base_url.rstrip('/')}/images/generations"
+
+        url = _endpoint_url(use_edits)
+
+        def _post(edits, images):
+            # Auth header (Content-Type is set automatically for multipart)
+            headers = {
+                'Authorization': f'Bearer {self.api_key}',
+            }
+            request_url = _endpoint_url(edits)
+            if edits:
+                # ── /images/edits: multipart/form-data with the image file(s) ──
+                ext_map = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif'}
+                uploads = []
+                for index, (image_mime, image_b64) in enumerate(images):
+                    image_bytes = base64.b64decode(image_b64)
+                    mime = image_mime or 'image/png'
+                    ext = ext_map.get(image_mime, 'png')
+                    name = f'input.{ext}' if len(images) == 1 else f'input{index + 1}.{ext}'
+                    uploads.append((name, image_bytes, mime))
+
+                if not self._is_stop_requested():
+                    total_kb = sum(len(item[1]) for item in uploads) / 1024
+                    mimes = ', '.join(sorted({item[2] for item in uploads}))
+                    count = f"{len(uploads)} images, " if len(uploads) > 1 else ''
+                    print(f"\U0001f5bc\ufe0f [OpenAI Images Edit] {effective_model} | size={image_size} | input={count}{total_kb:.0f}KB ({mimes})")
+
+                if custom_endpoint:
+                    field = 'image' if len(uploads) == 1 else 'image[]'
+                    files = [(field, (name, _io.BytesIO(data), mime)) for name, data, mime in uploads]
+                else:
+                    name, data, mime = uploads[0]
+                    files = {
+                        'image': (name, _io.BytesIO(data), mime),
+                    }
+                form_data: dict = {
+                    'model':  effective_model,
+                    'prompt': prompt,
+                    'n':      str(image_n),
+                }
+                # size
+                if image_size and image_size != 'auto':
+                    form_data['size'] = image_size
+                elif is_gpt_image:
+                    form_data['size'] = 'auto'
+                elif is_dalle:
+                    form_data['size'] = '1024x1024'
+
+                # quality (GPT-image only)
+                if image_quality:
+                    form_data['quality'] = image_quality
+
+                return _req.post(request_url, headers=headers, data=form_data, files=files, timeout=edits_timeout)
+
+            # ── /images/generations: JSON payload (no input image) ──
+            headers['Content-Type'] = 'application/json'
+            payload: dict = {
+                'model':  effective_model,
+                'prompt': prompt,
+                'n':      image_n,
+            }
+            # size
+            if image_size and image_size != 'auto':
+                payload['size'] = image_size
+            elif is_gpt_image:
+                payload['size'] = 'auto'
+            elif is_dalle:
+                payload['size'] = '1024x1024'
+            # quality
+            if image_quality:
+                payload['quality'] = image_quality
+            # response_format: ONLY for DALL-E; GPT-image series rejects this parameter
+            if is_dalle:
+                payload['response_format'] = 'url'
+
+            if not self._is_stop_requested():
+                print(f"\U0001f5bc\ufe0f [OpenAI Images] {effective_model} | size={payload.get('size','auto')} | n={image_n}")
+
+            return _req.post(request_url, json=payload, headers=headers, timeout=generations_timeout)
+
+        def _error_text(resp):
+            err = resp.text[:500]
+            try:
+                err = resp.json().get('error', {}).get('message', err)
+            except Exception:
+                pass
+            return err
 
         max_retries = self._get_max_retries()
         for attempt in range(max_retries):
@@ -28723,65 +28957,38 @@ class UnifiedClient:
                 if self._is_stop_requested():
                     raise UnifiedClientError('Operation cancelled by user', error_type='cancelled')
 
-                if use_edits:
-                    # ── /images/edits: multipart/form-data with image file ──
-                    image_bytes = base64.b64decode(input_image_b64)
+                resp = _post(use_edits, sent_images)
 
-                    # Determine file extension from MIME
-                    ext_map = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif'}
-                    ext = ext_map.get(input_image_mime, 'png')
-                    mime = input_image_mime or 'image/png'
+                if (
+                    custom_endpoint and use_edits and len(sent_images) > 1
+                    and resp.status_code in (400, 413, 415, 422)
+                    and not self._is_image_size_error(resp.status_code, _error_text(resp))
+                ):
+                    # several images rejected: the first one only (the single-image ``image`` field)
+                    print(f"⚠️ [OpenAI Images] {url} rejected {len(sent_images)} images "
+                          f"(HTTP {resp.status_code}: {_error_text(resp)}): {total_refs - 1} reference image(s) "
+                          f"were not used; retrying with the first one")
+                    sent_images = sent_images[:1]
+                    if self._is_stop_requested():
+                        raise UnifiedClientError('Operation cancelled by user', error_type='cancelled')
+                    resp = _post(use_edits, sent_images)
+                    if resp.status_code in (200, 201):
+                        # remembered only once one image worked: later requests send one at once
+                        self._custom_images_endpoint_memory('one_image').add(base_key)
 
-                    if not self._is_stop_requested():
-                        print(f"\U0001f5bc\ufe0f [OpenAI Images Edit] {effective_model} | size={image_size} | input={len(image_bytes)/1024:.0f}KB ({mime})")
-
-                    files = {
-                        'image': (f'input.{ext}', _io.BytesIO(image_bytes), mime),
-                    }
-                    form_data: dict = {
-                        'model':  effective_model,
-                        'prompt': prompt,
-                        'n':      str(image_n),
-                    }
-                    # size
-                    if image_size and image_size != 'auto':
-                        form_data['size'] = image_size
-                    elif is_gpt_image:
-                        form_data['size'] = 'auto'
-                    elif is_dalle:
-                        form_data['size'] = '1024x1024'
-
-                    # quality (GPT-image only)
-                    if image_quality:
-                        form_data['quality'] = image_quality
-
-                    resp = _req.post(url, headers=headers, data=form_data, files=files, timeout=300)
-                else:
-                    # ── /images/generations: JSON payload (no input image) ──
-                    headers['Content-Type'] = 'application/json'
-                    payload: dict = {
-                        'model':  effective_model,
-                        'prompt': prompt,
-                        'n':      image_n,
-                    }
-                    # size
-                    if image_size and image_size != 'auto':
-                        payload['size'] = image_size
-                    elif is_gpt_image:
-                        payload['size'] = 'auto'
-                    elif is_dalle:
-                        payload['size'] = '1024x1024'
-                    # quality
-                    if image_quality:
-                        payload['quality'] = image_quality
-                    # response_format: ONLY for DALL-E; GPT-image series rejects this parameter
-                    if is_dalle:
-                        payload['response_format'] = 'url'
-
-                    if not self._is_stop_requested():
-                        print(f"\U0001f5bc\ufe0f [OpenAI Images] {effective_model} | size={payload.get('size','auto')} | n={image_n}")
-
-                    resp = _req.post(url, json=payload, headers=headers, timeout=180)
+                if custom_endpoint and use_edits and resp.status_code in (404, 405):
+                    # no /images/edits on this server: a text-only /images/generations request
+                    print(f"⚠️ [OpenAI Images] {base_url} has no /images/edits (HTTP {resp.status_code}): "
+                          f"{total_refs} reference image(s) were not used; sending /images/generations "
+                          f"with the text only")
+                    use_edits, sent_images = False, []
+                    url = _endpoint_url(False)
+                    if self._is_stop_requested():
+                        raise UnifiedClientError('Operation cancelled by user', error_type='cancelled')
+                    resp = _post(use_edits, sent_images)
+                    if resp.status_code in (200, 201):
+                        # remembered only once /images/generations worked (a wrong base URL fails both)
+                        self._custom_images_endpoint_memory('no_edits').add(base_key)
 
                 if resp.status_code == 429:
                     wait = self._respect_retry_after_wait(min(2 ** attempt + random.uniform(0, 1), 30), response=resp, label='OpenAI Images')
@@ -28791,13 +28998,8 @@ class UnifiedClient:
                     continue
 
                 if resp.status_code not in (200, 201):
-                    err = resp.text[:500]
-                    try:
-                        err = resp.json().get('error', {}).get('message', err)
-                    except Exception:
-                        pass
                     raise UnifiedClientError(
-                        f'OpenAI Images API error ({resp.status_code}): {err}',
+                        f'OpenAI Images API error ({resp.status_code}): {_error_text(resp)}',
                         error_type='api_error',
                     )
 
@@ -28821,7 +29023,9 @@ class UnifiedClient:
 
                 if not self._is_stop_requested():
                     endpoint_label = 'Edit' if use_edits else 'Generated'
-                    print(f"\u2705 [OpenAI Images] {endpoint_label} {len(urls)} image(s)")
+                    refs_note = (f" from {len(sent_images)} reference image(s)"
+                                 if custom_endpoint and use_edits else '')
+                    print(f"\u2705 [OpenAI Images] {endpoint_label} {len(urls)} image(s){refs_note}")
 
                 return UnifiedResponse(
                     content=content_out,
@@ -32817,6 +33021,80 @@ class UnifiedClient:
             raw_response=json_resp,
         )
 
+    def _custom_openai_base_endpoint_type(self) -> str:
+        """The Endpoint Type of the custom OpenAI base URL (Other Settings, ``OPENAI_CUSTOM_ENDPOINT_TYPE``):
+        the custom prefix route choices, normalized the same way; '/chat/completions' (today's requests) when
+        the custom endpoint is off or has no URL."""
+        if os.getenv('USE_CUSTOM_OPENAI_ENDPOINT', '0') != '1' or not os.getenv('OPENAI_CUSTOM_BASE_URL', '').strip():
+            return '/chat/completions'
+        return self._normalize_custom_prefix_endpoint_type(os.getenv('OPENAI_CUSTOM_ENDPOINT_TYPE', '/chat/completions'))
+
+    def _send_by_custom_endpoint_type(self, messages, temperature, max_tokens, response_name, endpoint_type,
+                                      base_url, effective_model, full_model='', custom_endpoint=None) -> UnifiedResponse:
+        """Send to ``base_url`` the request an Endpoint Type other than /chat/completions stands for: a custom
+        prefix route of that type, or the custom OpenAI base URL with that type (``custom_endpoint`` as in
+        ``_send_openai_images_api``)."""
+        if endpoint_type == '/{model_id}':
+            if '/' not in effective_model and '/' in str(full_model or ''):
+                effective_model = str(full_model or '').strip()
+            return self._send_fal_model_api(
+                messages=messages,
+                base_url=base_url,
+                response_name=response_name,
+                model_override=effective_model,
+            )
+        if endpoint_type in ('/images/generations', '/images/edits'):
+            # input images -> /images/edits (every reference), none -> /images/generations
+            if self._is_fal_model_base_url(base_url):
+                raise UnifiedClientError(
+                    "fal.ai native endpoints use Endpoint Type /{model_id}. "
+                    "Choose /{model_id} from the custom prefix dropdown for queue.fal.run/fal.run routes.",
+                    error_type='validation',
+                )
+            return self._send_openai_images_api(
+                messages=messages,
+                base_url=base_url,
+                response_name=response_name,
+                model_override=effective_model,
+                custom_endpoint=custom_endpoint,
+            )
+        if endpoint_type == '/v1/messages':
+            img_b64 = self._extract_first_image_base64(messages)
+            if img_b64:
+                return self._send_anthropic_image(
+                    messages=messages,
+                    image_base64=img_b64,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_name=response_name,
+                    base_url_override=base_url,
+                    model_override=effective_model,
+                )
+            return self._send_anthropic(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_name=response_name,
+                base_url_override=base_url,
+                model_override=effective_model,
+            )
+        if endpoint_type == '/v1/ocr':
+            return self._send_mistral_ocr_api(
+                messages=messages,
+                base_url=base_url,
+                response_name=response_name,
+                model_override=effective_model,
+            )
+        return self._send_custom_openai_path_api(
+            messages=messages,
+            base_url=base_url,
+            endpoint_path=endpoint_type,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            response_name=response_name,
+            model_override=effective_model,
+        )
+
     def _send_custom_openai_path_api(
         self,
         messages,
@@ -32829,7 +33107,7 @@ class UnifiedClient:
     ) -> UnifiedResponse:
         """Send an OpenAI-chat-shaped payload to a user-defined endpoint path."""
         endpoint_path = self._normalize_custom_prefix_endpoint_type(endpoint_path)
-        if endpoint_path in ('/chat/completions', '/images/generations', '/v1/messages', '/v1/ocr', '/{model_id}'):
+        if endpoint_path in ('/chat/completions', '/images/generations', '/images/edits', '/v1/messages', '/v1/ocr', '/{model_id}'):
             raise UnifiedClientError(
                 f"Internal routing error: preset endpoint {endpoint_path} reached generic custom path sender.",
                 error_type="validation",
@@ -32930,64 +33208,10 @@ class UnifiedClient:
                     response_name=response_name,
                     model_override=effective_model,
                 )
-            if endpoint_type == '/{model_id}':
-                if '/' not in effective_model and '/' in str(getattr(self, 'model', '') or ''):
-                    effective_model = str(getattr(self, 'model', '') or '').strip()
-                return self._send_fal_model_api(
-                    messages=messages,
-                    base_url=base_url,
-                    response_name=response_name,
-                    model_override=effective_model,
-                )
-            if endpoint_type == '/images/generations':
-                if self._is_fal_model_base_url(base_url):
-                    raise UnifiedClientError(
-                        "fal.ai native endpoints use Endpoint Type /{model_id}. "
-                        "Choose /{model_id} from the custom prefix dropdown for queue.fal.run/fal.run routes.",
-                        error_type='validation',
-                    )
-                return self._send_openai_images_api(
-                    messages=messages,
-                    base_url=base_url,
-                    response_name=response_name,
-                    model_override=effective_model,
-                )
-            if endpoint_type == '/v1/messages':
-                img_b64 = self._extract_first_image_base64(messages)
-                if img_b64:
-                    return self._send_anthropic_image(
-                        messages=messages,
-                        image_base64=img_b64,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        response_name=response_name,
-                        base_url_override=base_url,
-                        model_override=effective_model,
-                    )
-                return self._send_anthropic(
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    response_name=response_name,
-                    base_url_override=base_url,
-                    model_override=effective_model,
-                )
-            if endpoint_type == '/v1/ocr':
-                return self._send_mistral_ocr_api(
-                    messages=messages,
-                    base_url=base_url,
-                    response_name=response_name,
-                    model_override=effective_model,
-                )
             if endpoint_type != '/chat/completions':
-                return self._send_custom_openai_path_api(
-                    messages=messages,
-                    base_url=base_url,
-                    endpoint_path=endpoint_type,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    response_name=response_name,
-                    model_override=effective_model,
+                return self._send_by_custom_endpoint_type(
+                    messages, temperature, max_tokens, response_name, endpoint_type, base_url, effective_model,
+                    full_model=str(getattr(self, 'model', '') or ''),
                 )
             return self._send_openai_compatible(
                 messages=messages,
