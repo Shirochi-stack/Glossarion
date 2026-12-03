@@ -3190,7 +3190,11 @@ def test_bindings_match_the_shared_core_contracts():
             "_is_manually_skipped_processing_file", "_visible_range_skipped_keys", "_prune_skipped_processing_files",
             "_get_manga_output_path_for_file", "_manga_ocr_output_dir", "_manga_ocr_timestamped_export_filename"}
     assert used <= moved, sorted(used - moved)
-    assert {"FileListShim", "_natural_sort_key"} <= set(files_core[""])
+    assert "FileListShim" in files_core[""]
+    # _natural_sort_key: the shared image_sort_core.natural_sort_key, imported under the old name
+    # (services/manga.py reads it with core_attr)
+    assert "from image_sort_core import natural_sort_key as _natural_sort_key" in (
+        (SRC_DIR / "manga_files_core.py").read_text(encoding="utf-8-sig"))
     assert {"default_manga_ocr_prompt", "default_full_page_context_prompt", "default_manga_glossary_prompt",
             "default_custom_image_edit_system_prompt"} <= set(env[""])
     assert _takes(env[""]["import_ocr_session"], "state", "path", "files", "merge", strict=True)
