@@ -694,6 +694,7 @@ def ordered_groups(names: Sequence[str]) -> list[str]:
 HEADING_OVERRIDES = {
     "use_custom_openai_endpoint": "Custom OpenAI endpoint",
     "openai_base_url": "Custom OpenAI endpoint",
+    "openai_endpoint_type": "Custom OpenAI endpoint",
     "azure_api_version": "Custom OpenAI endpoint",
     "override_gemma_for_custom_endpoint": "Custom OpenAI endpoint",
     "use_gemini_openai_endpoint": "Gemini custom endpoint",

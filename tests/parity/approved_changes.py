@@ -7057,6 +7057,64 @@ _SHARED_IMAGE_ORDER_WIDGETS = [
      '        if source_row < 0:\n            return False\n\n        # Same moves as the image ZIP order dialog (image_sort_core)\n        from image_sort_core import move_item\n        moved = move_item(files, source_row, direction)\n        if moved is None:\n            return False\n        files, destination_row = moved\n        moved_path = files[destination_row]\n'),
 ]
 
+# 2026-12-03 Other Settings › Custom API Endpoints › Endpoint Type (openai_endpoint_type /
+# OPENAI_CUSTOM_ENDPOINT_TYPE): bounded (row before + row after) hunks, one per pinned legacy file
+_OPENAI_ENDPOINT_TYPE_SETTING = {
+    'src/owner_state.py': [
+        ("        self.openai_base_url_var = self.config.get('openai_base_url', '')\n        self.custom_image_edit_endpoint_var = self.config.get('custom_image_edit_endpoint', '')\n",
+         "        self.openai_base_url_var = self.config.get('openai_base_url', '')\n        self.openai_endpoint_type_var = self.config.get('openai_endpoint_type', '/chat/completions')\n        self.custom_image_edit_endpoint_var = self.config.get('custom_image_edit_endpoint', '')\n"),
+    ],
+    'src/run_env.py': [
+        ('        "/images/generations",\n        "/v1/messages",\n',
+         '        "/images/generations",\n        "/images/edits",\n        "/v1/messages",\n'),
+        ("            'openai_images': '/images/generations',\n            'anthropic_messages': '/v1/messages',\n",
+         "            'openai_images': '/images/generations',\n            'openai_image_edits': '/images/edits',\n            'anthropic_messages': '/v1/messages',\n"),
+        ("            '{base_url}/images/generations': '/images/generations',\n            '{base_url}/v1/messages': '/v1/messages',\n",
+         "            '{base_url}/images/generations': '/images/generations',\n            '{base_url}/images/edits': '/images/edits',\n            '{base_url}/v1/messages': '/v1/messages',\n"),
+        ("            'OPENAI_CUSTOM_BASE_URL': self.openai_base_url_var if self.openai_base_url_var else '',\n            'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',\n",
+         "            'OPENAI_CUSTOM_BASE_URL': self.openai_base_url_var if self.openai_base_url_var else '',\n            'OPENAI_CUSTOM_ENDPOINT_TYPE': self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions')),\n            'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',\n"),
+        ("            'OPENAI_CUSTOM_BASE_URL': 'Custom OpenAI API base URL',\n            'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': 'Use custom image/video output and manga image edit endpoint',\n",
+         "            'OPENAI_CUSTOM_BASE_URL': 'Custom OpenAI API base URL',\n            'OPENAI_CUSTOM_ENDPOINT_TYPE': 'Custom OpenAI endpoint type',\n            'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': 'Use custom image/video output and manga image edit endpoint',\n"),
+        ("                ('OPENAI_CUSTOM_BASE_URL', getattr(self, 'openai_base_url_var', '')),\n                ('USE_CUSTOM_IMAGE_EDIT_ENDPOINT', '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0'),\n",
+         "                ('OPENAI_CUSTOM_BASE_URL', getattr(self, 'openai_base_url_var', '')),\n                ('OPENAI_CUSTOM_ENDPOINT_TYPE', self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions'))),\n                ('USE_CUSTOM_IMAGE_EDIT_ENDPOINT', '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0'),\n"),
+        ("            'OPENAI_CUSTOM_BASE_URL': getattr(self, 'openai_base_url_var', '') or '',\n            'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',\n",
+         "            'OPENAI_CUSTOM_BASE_URL': getattr(self, 'openai_base_url_var', '') or '',\n            'OPENAI_CUSTOM_ENDPOINT_TYPE': self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions')),\n            'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',\n"),
+    ],
+    'src/settings_persistence.py': [
+        ("            ('openai_base_url', ['openai_base_url_var'], '', str),\n            ('custom_image_edit_endpoint', ['custom_image_edit_endpoint_var'], '', str),\n",
+         "            ('openai_base_url', ['openai_base_url_var'], '', str),\n            ('openai_endpoint_type', ['openai_endpoint_type_var'], '/chat/completions', str),\n            ('custom_image_edit_endpoint', ['custom_image_edit_endpoint_var'], '', str),\n"),
+    ],
+    'src/translator_gui.py': [
+        ('        "/images/generations",\n        "/v1/messages",\n',
+         '        "/images/generations",\n        "/images/edits",\n        "/v1/messages",\n'),
+        ("        self.openai_base_url_var = self.config.get('openai_base_url', '')\n        self.custom_image_edit_endpoint_var = self.config.get('custom_image_edit_endpoint', '')\n",
+         "        self.openai_base_url_var = self.config.get('openai_base_url', '')\n        self.openai_endpoint_type_var = self.config.get('openai_endpoint_type', '/chat/completions')\n        self.custom_image_edit_endpoint_var = self.config.get('custom_image_edit_endpoint', '')\n"),
+        ("            'openai_images': '/images/generations',\n            'anthropic_messages': '/v1/messages',\n",
+         "            'openai_images': '/images/generations',\n            'openai_image_edits': '/images/edits',\n            'anthropic_messages': '/v1/messages',\n"),
+        ("            '{base_url}/images/generations': '/images/generations',\n            '{base_url}/v1/messages': '/v1/messages',\n",
+         "            '{base_url}/images/generations': '/images/generations',\n            '{base_url}/images/edits': '/images/edits',\n            '{base_url}/v1/messages': '/v1/messages',\n"),
+        ("            'OPENAI_CUSTOM_BASE_URL': self.openai_base_url_var if self.openai_base_url_var else '',\n            'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',\n",
+         "            'OPENAI_CUSTOM_BASE_URL': self.openai_base_url_var if self.openai_base_url_var else '',\n            'OPENAI_CUSTOM_ENDPOINT_TYPE': self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions')),\n            'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',\n"),
+        ("                    'OPENAI_CUSTOM_BASE_URL': getattr(self, 'openai_base_url_var', '') or '',\n                    'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',\n",
+         "                    'OPENAI_CUSTOM_BASE_URL': getattr(self, 'openai_base_url_var', '') or '',\n                    'OPENAI_CUSTOM_ENDPOINT_TYPE': self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions')),\n                    'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',\n"),
+        ("                ('openai_base_url', ['openai_base_url_var'], '', str),\n                ('custom_image_edit_endpoint', ['custom_image_edit_endpoint_var'], '', str),\n",
+         "                ('openai_base_url', ['openai_base_url_var'], '', str),\n                ('openai_endpoint_type', ['openai_endpoint_type_var'], '/chat/completions', str),\n                ('custom_image_edit_endpoint', ['custom_image_edit_endpoint_var'], '', str),\n"),
+        ("            'OPENAI_CUSTOM_BASE_URL': 'Custom OpenAI API base URL',\n            'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': 'Use custom image/video output and manga image edit endpoint',\n",
+         "            'OPENAI_CUSTOM_BASE_URL': 'Custom OpenAI API base URL',\n            'OPENAI_CUSTOM_ENDPOINT_TYPE': 'Custom OpenAI endpoint type',\n            'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': 'Use custom image/video output and manga image edit endpoint',\n"),
+        ("                ('OPENAI_CUSTOM_BASE_URL', getattr(self, 'openai_base_url_var', '')),\n                ('USE_CUSTOM_IMAGE_EDIT_ENDPOINT', '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0'),\n",
+         "                ('OPENAI_CUSTOM_BASE_URL', getattr(self, 'openai_base_url_var', '')),\n                ('OPENAI_CUSTOM_ENDPOINT_TYPE', self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions'))),\n                ('USE_CUSTOM_IMAGE_EDIT_ENDPOINT', '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0'),\n"),
+    ],
+    'src/settings_schema_data.py': [
+        (" 'openai_base_url',\n 'custom_image_edit_endpoint',\n",
+         " 'openai_base_url',\n 'openai_endpoint_type',\n 'custom_image_edit_endpoint',\n"),
+        (" ('openai_base_url', ('openai_base_url_var',), ('value', ''), ('str',)),\n ('custom_image_edit_endpoint', ('custom_image_edit_endpoint_var',), ('value', ''), ('str',)),\n",
+         " ('openai_base_url', ('openai_base_url_var',), ('value', ''), ('str',)),\n ('openai_endpoint_type', ('openai_endpoint_type_var',), ('value', '/chat/completions'), ('str',)),\n ('custom_image_edit_endpoint', ('custom_image_edit_endpoint_var',), ('value', ''), ('str',)),\n"),
+        ("     'var_names': ('openai_base_url_var',)},\n    'openai_tts_endpoint': {'converter': ('str',),\n",
+         "     'var_names': ('openai_base_url_var',)},\n    'openai_endpoint_type': {'converter': ('str',),\n     'default': '/chat/completions',\n     'default_source': 'init',\n     'dialog_default': '/chat/completions',\n     'env': (('OPENAI_CUSTOM_ENDPOINT_TYPE', 'translation', '/chat/completions'),\n             ('OPENAI_CUSTOM_ENDPOINT_TYPE', 'glossary', '/chat/completions'),\n             ('OPENAI_CUSTOM_ENDPOINT_TYPE', 'startup', '/chat/completions')),\n     'init_default': '/chat/completions',\n     'origins': ('settings_map', 'init', 'dialog', 'env'),\n     'save_default': '/chat/completions',\n     'type': 'str',\n     'ui_sites': ('other.endpoints',),\n     'var_names': ('openai_endpoint_type_var',)},\n    'openai_tts_endpoint': {'converter': ('str',),\n"),
+    ],
+}
+
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -8873,6 +8931,15 @@ APPROVED = (
         "source": {
             "src/manga_integration.py": _SHARED_IMAGE_ORDER_WIDGETS,
         },
+        "values": {},
+    },
+    {
+        "date": "2026-12-03",
+        "what": "New Other Settings dropdown 'Endpoint Type' for the custom OpenAI endpoint (openai_endpoint_type / "
+                "OPENAI_CUSTOM_ENDPOINT_TYPE, default /chat/completions = today's requests): the custom prefix "
+                "routes' endpoint types (now with /images/edits), normalized the same way; the custom base URL "
+                "sends a request of that type as a prefix route of that type does",
+        "source": _OPENAI_ENDPOINT_TYPE_SETTING,
         "values": {},
     },
 )

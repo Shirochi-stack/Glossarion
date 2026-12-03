@@ -33,18 +33,41 @@ def _get_bubble_detector_class():
     return BubbleDetector
 from TransateKRtoEN import send_with_interrupt
 
-# Google Cloud Vision imports
-try:
-    from google.cloud import vision
-    GOOGLE_CLOUD_VISION_AVAILABLE = True
-except ImportError:
-    try:
-        # REST fallback (mobile, U8): same surface, used only when the SDK is not installed
-        from google_vision_rest import vision
-        GOOGLE_CLOUD_VISION_AVAILABLE = True
-    except ImportError:
-        GOOGLE_CLOUD_VISION_AVAILABLE = False
-        print("Warning: Google Cloud Vision not installed. Install with: pip install google-cloud-vision")
+# Google Cloud Vision: imported on first use. Importing google.cloud.vision runs google.api_core's
+# Python version check, which reads the file list of every installed package (about 4 s per import on
+# a desktop source install), so the module only checks here that one of the two is installed.
+def _find_vision_module():
+    import importlib.util
+    for name in ("google.cloud.vision", "google_vision_rest"):
+        try:
+            if importlib.util.find_spec(name) is not None:
+                return name
+        except (ImportError, ValueError):
+            continue
+    return None
+
+
+class _LazyVision:
+    """``vision``: google.cloud.vision, or the REST fallback (mobile, U8) used only when the SDK is not
+    installed, imported by the first attribute access."""
+
+    _module = None
+
+    def __getattr__(self, attr):
+        module = type(self)._module
+        if module is None:
+            try:
+                from google.cloud import vision as module
+            except ImportError:
+                from google_vision_rest import vision as module
+            type(self)._module = module
+        return getattr(module, attr)
+
+
+GOOGLE_CLOUD_VISION_AVAILABLE = _find_vision_module() is not None
+vision = _LazyVision() if GOOGLE_CLOUD_VISION_AVAILABLE else None
+if not GOOGLE_CLOUD_VISION_AVAILABLE:
+    print("Warning: Google Cloud Vision not installed. Install with: pip install google-cloud-vision")
 
 
 def _manga_print_hijack_enabled():

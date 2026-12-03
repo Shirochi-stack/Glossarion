@@ -10,6 +10,10 @@ if __name__ == '__main__':
         _console_window.attach_worker()
     except Exception:
         pass
+    try:
+        _console_window.harden_worker_streams()
+    except Exception:
+        pass
 
     try:
         multiprocessing.freeze_support()
@@ -18303,15 +18307,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         endpoint_type_options = list(self._CUSTOM_PREFIX_ENDPOINT_TYPES)
 
         def _make_endpoint_type_combo(endpoint_type="/chat/completions"):
-            combo = QComboBox()
-            combo.setEditable(True)
-            combo.addItems(endpoint_type_options)
-            normalized_type = self._normalize_custom_prefix_endpoint_type(endpoint_type)
-            idx = combo.findText(normalized_type)
-            if idx >= 0:
-                combo.setCurrentIndex(idx)
-            else:
-                combo.setEditText(normalized_type)
+            from qt_widget_helpers import fill_endpoint_type_combo
+            combo = fill_endpoint_type_combo(QComboBox(), endpoint_type, endpoint_type_options,
+                                             self._normalize_custom_prefix_endpoint_type)
             combo.installEventFilter(prefix_field_filter)
             try:
                 combo.lineEdit().installEventFilter(prefix_field_filter)

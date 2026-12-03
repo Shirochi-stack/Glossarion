@@ -187,6 +187,7 @@ jobs:
           tests/test_gemini_long_decode.py \
           tests/test_webtoon_run_fixes.py \
           tests/test_console_window.py \
+          tests/test_console_window_worker_streams.py \
           tests/test_relations_tracking.py \
           tests/test_relations_extraction.py \
           tests/test_relations_translation.py \
@@ -194,6 +195,7 @@ jobs:
           tests/test_glossary_placeholder_texts.py \
           tests/test_placeholder_links.py \
           tests/test_custom_endpoint_discovery.py \
+          tests/test_custom_image_references.py \
           tests/parity/test_u9_extractions.py \
           tests/parity/test_u9_gap_moves.py \
           tests/parity/test_u9_gap_round3.py \

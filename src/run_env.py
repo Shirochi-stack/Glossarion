@@ -100,6 +100,7 @@ class RunEnvMixin:
     _CUSTOM_PREFIX_ENDPOINT_TYPES = (
         "/chat/completions",
         "/images/generations",
+        "/images/edits",
         "/v1/messages",
         "/v1/ocr",
         "/{model_id}",
@@ -399,10 +400,12 @@ class RunEnvMixin:
             '': '/chat/completions',
             'openai_chat': '/chat/completions',
             'openai_images': '/images/generations',
+            'openai_image_edits': '/images/edits',
             'anthropic_messages': '/v1/messages',
             'mistral_ocr': '/v1/ocr',
             '{base_url}/chat/completions': '/chat/completions',
             '{base_url}/images/generations': '/images/generations',
+            '{base_url}/images/edits': '/images/edits',
             '{base_url}/v1/messages': '/v1/messages',
             '{base_url}/v1/ocr': '/v1/ocr',
             '{base_url}/{model_id}': '/{model_id}',
@@ -1710,6 +1713,7 @@ class RunEnvMixin:
             'OPENROUTER_PREFERRED_PROVIDER': self.config.get('openrouter_preferred_provider', 'Auto'),
             # Custom API endpoints
             'OPENAI_CUSTOM_BASE_URL': self.openai_base_url_var if self.openai_base_url_var else '',
+            'OPENAI_CUSTOM_ENDPOINT_TYPE': self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions')),
             'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',
             'CUSTOM_IMAGE_EDIT_BASE_URL': getattr(self, 'custom_image_edit_endpoint_var', '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '',
             'OPENAI_IMAGE_EDIT_BASE_URL': getattr(self, 'custom_image_edit_endpoint_var', '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '',
@@ -2089,6 +2093,7 @@ class RunEnvMixin:
             
             # API Endpoints
             'OPENAI_CUSTOM_BASE_URL': 'Custom OpenAI API base URL',
+            'OPENAI_CUSTOM_ENDPOINT_TYPE': 'Custom OpenAI endpoint type',
             'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': 'Use custom image/video output and manga image edit endpoint',
             'CUSTOM_IMAGE_EDIT_BASE_URL': 'Custom image/video output and manga image edit base URL',
             'OPENAI_IMAGE_EDIT_BASE_URL': 'Alias for custom image edit base URL',
@@ -2794,6 +2799,7 @@ class RunEnvMixin:
 
                 # Custom API endpoints
                 ('OPENAI_CUSTOM_BASE_URL', getattr(self, 'openai_base_url_var', '')),
+                ('OPENAI_CUSTOM_ENDPOINT_TYPE', self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions'))),
                 ('USE_CUSTOM_IMAGE_EDIT_ENDPOINT', '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0'),
                 ('CUSTOM_IMAGE_EDIT_BASE_URL', getattr(self, 'custom_image_edit_endpoint_var', '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else ''),
                 ('OPENAI_IMAGE_EDIT_BASE_URL', getattr(self, 'custom_image_edit_endpoint_var', '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else ''),
@@ -3196,6 +3202,7 @@ class RunEnvMixin:
             'OVERRIDE_GEMMA_FOR_CUSTOM_ENDPOINT': '1' if getattr(self, 'override_gemma_for_custom_endpoint_var', True) else '0',
             'USE_CUSTOM_OPENAI_ENDPOINT': '1' if getattr(self, 'use_custom_openai_endpoint_var', False) else '0',
             'OPENAI_CUSTOM_BASE_URL': getattr(self, 'openai_base_url_var', '') or '',
+            'OPENAI_CUSTOM_ENDPOINT_TYPE': self._normalize_custom_prefix_endpoint_type(getattr(self, 'openai_endpoint_type_var', '/chat/completions')),
             'USE_CUSTOM_IMAGE_EDIT_ENDPOINT': '1' if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '0',
             'CUSTOM_IMAGE_EDIT_BASE_URL': (getattr(self, 'custom_image_edit_endpoint_var', '') or '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '',
             'OPENAI_IMAGE_EDIT_BASE_URL': (getattr(self, 'custom_image_edit_endpoint_var', '') or '') if getattr(self, 'use_custom_image_edit_endpoint_var', False) else '',
