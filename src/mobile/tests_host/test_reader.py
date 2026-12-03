@@ -1364,7 +1364,9 @@ def test_fallback_page_live_panel_aa_sheet_and_drawer():
     assert changes == [({"font_size": 32}, "all"),
                        ({"theme": 5, "follow_app_theme": False, "style_preset": ""}, "all")]
     assert [t.key for t in sheet.flow_row.controls] == ["aa-flow-single_page", "aa-flow-scroll", "aa-flow-all_scroll"]
-    assert len(sheet.swatch_row.controls) == 6 and sheet.swatch_row.controls[5].bgcolor == "#2e1a2e"
+    assert [c.key for c in sheet.swatch_row.controls] == ["aa-theme-book"]  # no presets given: Book only
+    styled = AaSheet(rm.ReaderSettings(), DESKTOP_THEMES, presets=[{"name": "Rose", "bg": "#2e1a2e", "fg": "#fff"}])
+    assert len(styled.swatch_row.controls) == 2 and styled.swatch_row.controls[1].bgcolor == "#2e1a2e"
     tablet = AaSheet(rm.ReaderSettings(), DESKTOP_THEMES, double_allowed=True)
     assert "aa-flow-double_page" in [t.key for t in tablet.flow_row.controls]
 
