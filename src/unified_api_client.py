@@ -1406,13 +1406,13 @@ print = _gui_print
 # On desktop the extra class is ImportError again, i.e. nothing extra.
 _MOBILE_IMPORT_FAILURE = Exception if _is_mobile_runtime() else ImportError
 
-# Glossarion Mobile (U9 Tier B) defers the two optional SDKs that pull grpcio in at import time:
-# grpc_gemini_client (grpc + ~110 google.ai.generativelanguage modules) and google.cloud.translate_v2
-# (its package imports the gRPC translate_v3 client). Every app launch warm-imports this module while
-# both routes are opt-in, so on mobile the first request that uses one imports it
-# (_ensure_grpc_gemini / _ensure_google_translate). On desktop this is False and both imports below
-# run at import time as before.
-_DEFER_GRPC_SDKS = _is_mobile_runtime()
+# The two optional SDKs that pull grpcio in at import time are imported by the first request that
+# uses them (_ensure_grpc_gemini / _ensure_google_translate): grpc_gemini_client (grpc + ~110
+# google.ai.generativelanguage modules) and google.cloud.translate_v2 (its package imports the gRPC
+# translate_v3 client). Every app launch imports this module while both routes are opt-in, and each
+# of them runs google.api_core's Python version check, which reads the file list of every installed
+# package (about 4 s per import on a desktop source install). Mobile (U9 Tier B) deferred them first.
+_DEFER_GRPC_SDKS = True
 
 # OpenAI SDK
 try:
@@ -1455,7 +1455,7 @@ def new_gemini_api_client(api_key):
 # Gemini gRPC client (optional - raw gRPC transport for maximum performance)
 try:
     if _DEFER_GRPC_SDKS:
-        raise ImportError("grpc_gemini_client is imported on first use on mobile (_ensure_grpc_gemini)")
+        raise ImportError("grpc_gemini_client is imported on first use (_ensure_grpc_gemini)")
     from grpc_gemini_client import GrpcGeminiClient, GrpcGeminiError, GrpcGeminiResponse, GRPC_AVAILABLE as GEMINI_GRPC_AVAILABLE
 except (ImportError, _MOBILE_IMPORT_FAILURE):
     GrpcGeminiClient = None
@@ -1505,22 +1505,21 @@ except (ImportError, _MOBILE_IMPORT_FAILURE):
 
 try:
     if _DEFER_GRPC_SDKS:
-        raise ImportError("google.cloud.translate_v2 is imported on first use on mobile (_ensure_google_translate)")
+        raise ImportError("google.cloud.translate_v2 is imported on first use (_ensure_google_translate)")
     from google.cloud import translate_v2 as google_translate
     GOOGLE_TRANSLATE_AVAILABLE = True
 except (ImportError, _MOBILE_IMPORT_FAILURE):
     google_translate = None
     GOOGLE_TRANSLATE_AVAILABLE = False
 
-# Mobile only (_DEFER_GRPC_SDKS): the deferred imports above, done once by the first request that
-# needs them. On desktop nothing is pending and these return the import-time availability.
+# The deferred imports above, done once by the first request that needs them.
 _GRPC_GEMINI_PENDING = _DEFER_GRPC_SDKS
 _GOOGLE_TRANSLATE_PENDING = _DEFER_GRPC_SDKS
 _DEFERRED_SDK_LOCK = threading.Lock()
 
 
 def _ensure_grpc_gemini():
-    """GEMINI_GRPC_AVAILABLE, after importing grpc_gemini_client if mobile deferred it."""
+    """GEMINI_GRPC_AVAILABLE, after importing grpc_gemini_client on first use."""
     global _GRPC_GEMINI_PENDING, GrpcGeminiClient, GrpcGeminiError, GrpcGeminiResponse, GEMINI_GRPC_AVAILABLE
     if _GRPC_GEMINI_PENDING:
         with _DEFERRED_SDK_LOCK:
@@ -1539,7 +1538,7 @@ def _ensure_grpc_gemini():
 
 
 def _ensure_google_translate():
-    """GOOGLE_TRANSLATE_AVAILABLE, after importing google.cloud.translate_v2 if mobile deferred it."""
+    """GOOGLE_TRANSLATE_AVAILABLE, after importing google.cloud.translate_v2 on first use."""
     global _GOOGLE_TRANSLATE_PENDING, google_translate, GOOGLE_TRANSLATE_AVAILABLE
     if _GOOGLE_TRANSLATE_PENDING:
         with _DEFERRED_SDK_LOCK:
