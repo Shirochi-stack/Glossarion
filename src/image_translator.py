@@ -26,6 +26,10 @@ import uuid
 import sys
 import unicodedata
 from difflib import SequenceMatcher
+
+#: Vision OCR request budget of the current scheduler worker thread (ImageTranslator.vision_ocr_worker).
+_VISION_OCR_WORKER_BUDGET = threading.local()
+
 # OpenCV availability check
 try:
     import cv2
@@ -3753,24 +3757,64 @@ class ImageTranslator(ImageChunkPlanner):
         # Default: use existing method without compression
         return self._image_to_bytes(img)
 
+    @staticmethod
+    def vision_ocr_worker(fn, budget):
+        """Wrap a scheduler's worker so Vision OCR it starts uses at most *budget* requests.
+
+        A page worker that meets a tall image OCRs its chunks in parallel, and a
+        chapter worker may run a page scheduler; without this every level would get
+        the whole batch budget (5 pages x 5 chunks = 25 requests with BATCH_SIZE 5).
+        Schedulers pass their own budget divided by their worker count.
+        """
+        budget = max(1, int(budget or 1))
+
+        def run(*args, **kwargs):
+            previous = getattr(_VISION_OCR_WORKER_BUDGET, "value", None)
+            _VISION_OCR_WORKER_BUDGET.value = budget
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _VISION_OCR_WORKER_BUDGET.value = previous
+
+        return run
+
+    def _vision_ocr_batch_size(self) -> int:
+        size = self._vision_ocr_batch_size_for_run()
+        share = getattr(_VISION_OCR_WORKER_BUDGET, "value", None)
+        if share:
+            return max(1, min(size, int(share)))
+        return size
+
     def _vision_ocr_batch_enabled(self) -> bool:
         return os.getenv("VISION_OCR_BATCH_TRANSLATION", "1").strip().lower() in ("1", "true", "yes", "on")
 
-    def _vision_ocr_batch_size(self) -> int:
+    @staticmethod
+    def _vision_ocr_chapter_workers(batch_size: int) -> int:
+        """Chapter workers that share the batch's request budget right now.
+
+        The chapter schedulers set VISION_OCR_CHAPTER_WORKERS to the number of
+        chapter workers they actually run (min(BATCH_SIZE, chapters)). Without it
+        every one of BATCH_SIZE workers is assumed busy, as before.
+        """
+        try:
+            workers = int(os.getenv("VISION_OCR_CHAPTER_WORKERS", "") or batch_size)
+        except (TypeError, ValueError):
+            workers = batch_size
+        return max(1, min(batch_size, workers))
+
+    def _vision_ocr_batch_size_for_run(self) -> int:
         def _batch_translation_size() -> int:
             batch_enabled = os.getenv("BATCH_TRANSLATION", "0").strip().lower() in ("1", "true", "yes", "on")
             if not batch_enabled:
                 return 1
             try:
                 batch_size = max(1, int(os.getenv("BATCH_SIZE", "1") or "1"))
-                # When batch translation is active, chapter-level parallelism
-                # already creates BATCH_SIZE workers. Returning BATCH_SIZE here
-                # would cause multiplication (3 chapters × 3 OCR = 9 requests).
-                # Return 1 so each chapter processes its vision OCR sequentially;
-                # total concurrency = BATCH_SIZE chapter workers × 1 = BATCH_SIZE.
-                if batch_size > 1:
-                    return 1
-                return batch_size
+                # Chapter-level parallelism already runs up to BATCH_SIZE chapter
+                # workers; split the BATCH_SIZE request budget between the chapter
+                # workers that are actually running so the total stays BATCH_SIZE
+                # (3 chapters × 3 OCR would be 9 requests). One chapter (an
+                # image-only ZIP becomes one EPUB chapter) gets all BATCH_SIZE.
+                return max(1, batch_size // self._vision_ocr_chapter_workers(batch_size))
             except Exception:
                 return 1
 
@@ -3786,7 +3830,8 @@ class ImageTranslator(ImageChunkPlanner):
         batch_enabled = os.getenv("BATCH_TRANSLATION", "0").strip().lower() in ("1", "true", "yes", "on")
         if batch_enabled:
             try:
-                chapter_workers = max(1, int(os.getenv("BATCH_SIZE", "1") or "1"))
+                batch_size = max(1, int(os.getenv("BATCH_SIZE", "1") or "1"))
+                chapter_workers = self._vision_ocr_chapter_workers(batch_size)
                 if chapter_workers > 1:
                     return max(1, requested // chapter_workers)
             except Exception:
@@ -3932,22 +3977,9 @@ class ImageTranslator(ImageChunkPlanner):
 
     def _safe_ocr_stem(self, image_basename=None, image_idx=None, chapter_num=None):
         image_basename = image_basename or os.path.basename(getattr(self, 'current_image_path', 'image'))
-        stem, _ = os.path.splitext(image_basename)
-        stem = re.sub(r'[<>:"/\\|?*\x00-\x1F]', '_', stem).strip(' ._') or 'image'
-        if sys.platform == "darwin":
-            stem = unicodedata.normalize("NFC", stem)
-            encoded = stem.encode("utf-8", errors="ignore")
-            if len(encoded) > 180:
-                digest = hashlib.sha1(encoded).hexdigest()[:10]
-                trimmed = []
-                byte_count = 0
-                for char in stem:
-                    char_bytes = char.encode("utf-8", errors="ignore")
-                    if byte_count + len(char_bytes) > 160:
-                        break
-                    trimmed.append(char)
-                    byte_count += len(char_bytes)
-                stem = (''.join(trimmed).rstrip(' ._') or 'image') + f"_{digest}"
+        # Shared with the Progress Manager's per-image OCR state (image_archive_epub)
+        from image_archive_epub import safe_ocr_stem
+        stem = safe_ocr_stem(image_basename)
         chapter_num = chapter_num if chapter_num is not None else getattr(self, 'current_chapter_num', None)
         image_idx = image_idx if image_idx is not None else getattr(self, 'current_image_index', None)
         parts = []

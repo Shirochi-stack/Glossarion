@@ -145,6 +145,11 @@ CORE_MODULE_NAMES = (
 
 #: Documented edits of moved bodies (DISCREPANCIES.md, U5).
 CORE_MODULE_EDITS = {
+    # 2026-12-03 image-only ZIP books: the total counts image rows
+    "_progress_total_label": [
+        ('def _progress_total_label(total, chunks):\n',
+         'def _progress_total_label(total, chunks, images=0):\n    if images:\n        parts = [f"{total - chunks - images} chapters"]\n        if chunks:\n            parts.append(f"{chunks} chunks")\n        parts.append(f"{images} images")\n        return f"Total: {total} ({\' + \'.join(parts)})"\n'),
+    ],
     "_persist_progress_manager_source_link": [
         ("def _persist_progress_manager_source_link(file_path, output_dir):",
          "def _persist_progress_manager_source_link(file_path, output_dir, registry_cb=None):"),
@@ -196,6 +201,34 @@ MIXIN_EDITS = {
         "config.get('skip_pdf_title_translation', True)",
     )],
 }
+#: 2026-12-03 image-only ZIP books: one row per image (by original filename) instead of
+#: chunk rows, with its own status (chapter translation state, else OCR state).
+_IMAGE_ZIP_ROW_EDITS = {
+    '_append_chunk_progress_display_info': [
+        ('    chapters = prog.get("chapters", {})\n    if not isinstance(chapter_chunks, dict) or not chapter_chunks:\n        return\n',
+         '    chapters = prog.get("chapters", {})\n    # An EPUB built from an image-only ZIP lists its images (by original\n    # filename) under each chapter instead of the chapter\'s text chunks.\n    image_pages = self._image_archive_pages_for_view(data)\n    if (not isinstance(chapter_chunks, dict) or not chapter_chunks) and not image_pages:\n        return\n    if not isinstance(chapter_chunks, dict):\n        chapter_chunks = {}\n'),
+        ('            or parent.get("pdf_ocr")\n',
+         '            or parent.get("pdf_ocr")\n            or parent.get("is_image_page")\n'),
+        ('        ):\n            continue\n',
+         '        ):\n            continue\n        parent_images = image_pages.get(\n            _normalize_progress_match_name(parent.get("original_filename") or "")\n        ) if image_pages else None\n'),
+        ('        chunk_entry = chapter_chunks.get(chunk_key)\n',
+         '        chunk_entry = chapter_chunks.get(chunk_key)\n        if parent_images:\n            if is_multi_chunk_entry(chunk_entry):\n                ensure_chunk_entry_schema(chunk_entry)\n                parent["status"] = effective_parent_status(\n                    parent.get("status"),\n                    chunk_entry,\n                )\n            self._append_image_archive_page_rows(\n                data, parent, parent_key, parent_entry, parent_images, expanded\n            )\n            continue\n'),
+    ],
+    '_progress_display_status': [
+        ('    """Derive the status shown in Progress Manager for post-processing modes."""\n',
+         '    """Derive the status shown in Progress Manager for post-processing modes."""\n    # Image rows of an image-only ZIP book carry their own status\n    # (chapter translation state, else whether the image is OCR\'d).\n    if isinstance(info, dict) and info.get(\'is_image_page\'):\n        return str(info.get(\'status\') or \'pending\')\n'),
+    ],
+    '_update_chapter_status_info': [
+        ("    for info in data['chapter_display_info']:\n",
+         '    for info in data[\'chapter_display_info\']:\n        if info.get("is_image_page"):\n            # Rebuilt with their chapter (_append_chunk_progress_display_info).\n            continue\n'),
+    ],
+    '_progress_list_item_key': [
+        ('        )\n',
+         '        )\n    if info.get("is_image_page"):\n        return str(info.get(\'key\'))\n'),
+    ],
+}
+for _name, _edits in _IMAGE_ZIP_ROW_EDITS.items():
+    MIXIN_EDITS[_name] = MIXIN_EDITS.get(_name, []) + _edits
 #: Methods covered by behavior tests after the original extraction.
 SPLIT_METHODS = {"_progress_list_display_text", "_append_image_gen_display_info"}
 
@@ -336,6 +369,15 @@ def test_split_refresh_and_stats_hold_the_frozen_blocks():
          "        elif info.get('image_gen'):\n"
          "            display = f\"{output_file} | {icon} {status_label}\"\n"
          "        elif info.get('pdf_ocr'):"),
+        # 2026-12-03 image-only ZIP books: an image row shows its index, original filename and status
+        ('        if info.get("is_chunk_progress"):\n',
+         '        if info.get("is_image_page"):\n'
+         '            display = (\n'
+         '                f"   ↳ [{int(info.get(\'image_index\') or 0):03d}] "\n'
+         '                f"{info.get(\'image_name\') or info.get(\'original_filename\', \'\')} | "\n'
+         '                f"{icon} {status_label}"\n'
+         '            )\n'
+         '        elif info.get("is_chunk_progress"):\n'),
     ])
 
 
@@ -1036,7 +1078,7 @@ def test_status_vocabulary_is_the_desktop_one():
     rg = pl.legacy_rg()
     owner = rg.RetranslationMixin()
     for status, (icon, label, colour) in pc.STATUS_VOCAB.items():
-        if status == "file_missing":
+        if status in ("file_missing", "pending_translation"):  # pending_translation: image ZIP rows only
             continue
         info = {"num": 1, "output_file": "a.html", "status": status, "info": {},
                 "opf_position": 0, "original_filename": "a.xhtml"}

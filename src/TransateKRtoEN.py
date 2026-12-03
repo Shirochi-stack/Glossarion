@@ -16283,7 +16283,10 @@ def _process_chapter_images_vision_ocr_combined(
 
     ocr_by_index = {}
     batch_enabled = bool(getattr(image_translator, "_vision_ocr_batch_enabled", lambda: False)())
-    batch_size = min(len(jobs), int(getattr(image_translator, "_vision_ocr_batch_size", lambda: 1)())) if batch_enabled and jobs else 1
+    ocr_budget = int(getattr(image_translator, "_vision_ocr_batch_size", lambda: 1)()) if batch_enabled and jobs else 1
+    batch_size = min(len(jobs), ocr_budget) if batch_enabled and jobs else 1
+    # Tall images OCR their chunks inside a page worker: keep that within this budget
+    _page_ocr_worker = _vision_ocr_scheduler_worker(image_translator, _ocr_page_image, ocr_budget, batch_size)
     previous_batch_env = os.environ.get("BATCH_TRANSLATION")
     previous_suppress_detail_logs = getattr(image_translator, "_suppress_image_detail_logs", False)
     image_translator._suppress_image_detail_logs = True
@@ -16309,7 +16312,7 @@ def _process_chapter_images_vision_ocr_combined(
                         if next_job_idx >= len(jobs):
                             return False
                         job = jobs[next_job_idx]
-                        active_futures[executor.submit(_ocr_page_image, job)] = job
+                        active_futures[executor.submit(_page_ocr_worker, job)] = job
                         next_job_idx += 1
                         return True
 
@@ -16359,7 +16362,7 @@ def _process_chapter_images_vision_ocr_combined(
                     executor = ThreadPoolExecutor(max_workers=min(batch_size, len(current_group)))
                     force_cancelled = False
                     try:
-                        pending = {executor.submit(_ocr_page_image, job) for job in current_group}
+                        pending = {executor.submit(_page_ocr_worker, job) for job in current_group}
                         while pending:
                             done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
                             for future in done:
@@ -16808,7 +16811,9 @@ def ocr_chapter_images_for_vision_glossary(
 
     ocr_by_index = {}
     batch_enabled = bool(getattr(image_translator, "_vision_ocr_batch_enabled", lambda: False)())
-    batch_size = min(len(jobs), int(getattr(image_translator, "_vision_ocr_batch_size", lambda: 1)())) if batch_enabled and jobs else 1
+    ocr_budget = int(getattr(image_translator, "_vision_ocr_batch_size", lambda: 1)()) if batch_enabled and jobs else 1
+    batch_size = min(len(jobs), ocr_budget) if batch_enabled and jobs else 1
+    _glossary_ocr_worker = _vision_ocr_scheduler_worker(image_translator, _glossary_ocr_job, ocr_budget, batch_size)
     if batch_enabled and batch_size > 1 and len(jobs) > 1:
         if log_batch:
             print(f"   Vision glossary OCR batch mode enabled: {batch_size} parallel OCR workers")
@@ -16824,7 +16829,7 @@ def ocr_chapter_images_for_vision_glossary(
                 if next_job_idx >= len(jobs):
                     return False
                 job = jobs[next_job_idx]
-                pending[executor.submit(_glossary_ocr_job, job)] = job
+                pending[executor.submit(_glossary_ocr_worker, job)] = job
                 next_job_idx += 1
                 return True
 
@@ -16940,6 +16945,23 @@ def _set_image_translator_chapter_progress_context(image_translator, chapter, ch
         os.environ["CURRENT_CHAPTER_FILE"] = str(chapter_file or "")
         os.environ["CURRENT_CHAPTER_NUM"] = str(actual_num)
     return progress_ref
+
+
+def _vision_ocr_scheduler_worker(image_translator, fn, budget, workers):
+    """*fn* limited to its share (budget // workers) of the Vision OCR request budget.
+
+    Vision OCR started inside the worker (tall-image chunks, a nested page
+    scheduler) then stays within the scheduler's budget instead of taking the
+    whole batch budget again in every worker (ImageTranslator.vision_ocr_worker).
+    """
+    wrap = getattr(image_translator, "vision_ocr_worker", None)
+    if not inspect.isfunction(wrap):  # a stand-in translator without the budget hook
+        return fn
+    try:
+        share = max(1, int(budget or 1) // max(1, int(workers or 1)))
+    except (TypeError, ValueError):
+        share = 1
+    return wrap(fn, share)
 
 
 def _clone_image_translator_for_vision_ocr(parent):
@@ -17197,6 +17219,46 @@ def _vision_ocr_glossary_should_skip_special_chapter(chapter):
     return any(stem in special_exact or any(kw in stem for kw in special_keywords) for stem in stems)
 
 
+def _vision_image_chapter_count(chapters):
+    """Chapters of *chapters* that hold images (Vision OCR work); ``(idx, chapter)``
+    pairs are accepted. A chapter without image metadata counts as one with images."""
+    count = 0
+    for item in chapters or []:
+        chapter = item[-1] if isinstance(item, tuple) and item else item
+        if not isinstance(chapter, dict):
+            count += 1
+            continue
+        has_images = chapter.get('has_images')
+        image_count = chapter.get('image_count')
+        if has_images is None and image_count is None and not chapter.get('images'):
+            count += 1
+            continue
+        try:
+            images_counted = int(image_count or 0) > 0
+        except (TypeError, ValueError):
+            images_counted = False
+        if str(has_images).strip().lower() in ('1', 'true', 'yes') or images_counted or chapter.get('images'):
+            count += 1
+    return count
+
+
+def _vision_ocr_batch_chapter_workers(batch_size, unit_count):
+    """Chapter workers of a translation batch that share the Vision OCR budget.
+
+    Every queued unit (text chapters make API calls too) up to BATCH_SIZE, so the
+    image chapters' OCR requests plus the text chapters' calls stay <= BATCH_SIZE.
+    """
+    try:
+        batch_size = max(1, int(batch_size or 1))
+    except (TypeError, ValueError):
+        batch_size = 1
+    try:
+        unit_count = max(1, int(unit_count or 1))
+    except (TypeError, ValueError):
+        unit_count = 1
+    return min(batch_size, unit_count)
+
+
 def run_vision_ocr_source_epub_prepass(chapters, image_translator, input_path, output_dir=None, check_stop_fn=None):
     """OCR the EPUB into this book's output/OCR *_OCR.epub before translation/glossary compression."""
     if not _vision_ocr_mode_enabled():
@@ -17355,6 +17417,13 @@ def run_vision_ocr_source_epub_prepass(chapters, image_translator, input_path, o
     chapter_workers = min(len(chapter_jobs), max(1, requested_chapter_workers)) if chapter_batch_enabled else 1
     if chapter_workers > 1:
         print(f"📖 Vision OCR source EPUB chapter batch enabled: {chapter_workers} parallel chapter worker(s)")
+    # The OCR workers of each chapter share the batch budget with the chapter
+    # workers that actually run (one chapter: all BATCH_SIZE OCR requests).
+    previous_chapter_workers_env = os.environ.get("VISION_OCR_CHAPTER_WORKERS")
+    # Text-only chapters (nav, title pages) need no OCR, so only image chapters count.
+    os.environ["VISION_OCR_CHAPTER_WORKERS"] = str(
+        max(1, min(chapter_workers, _vision_image_chapter_count([c for _i, c in chapter_jobs]) or 1))
+    )
 
     try:
         if chapter_workers > 1 and len(chapter_jobs) > 1:
@@ -17389,6 +17458,10 @@ def run_vision_ocr_source_epub_prepass(chapters, image_translator, input_path, o
     finally:
         image_translator._suppress_ocr_save_logs = previous_suppress_save
         image_translator._suppress_vision_ocr_summary_log = previous_suppress_summary
+        if previous_chapter_workers_env is None:
+            os.environ.pop("VISION_OCR_CHAPTER_WORKERS", None)
+        else:
+            os.environ["VISION_OCR_CHAPTER_WORKERS"] = previous_chapter_workers_env
 
     if not chapter_text_by_filename:
         print("⚠️ Vision OCR source EPUB prepass found no OCR/text content")
@@ -17816,7 +17889,8 @@ def run_vision_ocr_source_pdf_prepass(image_translator, input_path, output_dir, 
     try:
         if workers > 1 and len(jobs) > 1:
             with ThreadPoolExecutor(max_workers=workers) as executor:
-                future_to_job = {executor.submit(_ocr_pdf_image, job): job for job in jobs}
+                _pdf_ocr_worker = _vision_ocr_scheduler_worker(image_translator, _ocr_pdf_image, requested_workers, workers)
+                future_to_job = {executor.submit(_pdf_ocr_worker, job): job for job in jobs}
                 for future in as_completed(future_to_job):
                     job_idx, job_image_path = future_to_job[future]
                     try:
@@ -18310,8 +18384,10 @@ def run_vision_glossary_prepass(chapters, image_translator, check_stop_fn=None):
             group_results = []
             if batch_enabled and chapter_batch_size > 1 and len(group) > 1:
                 executor = ThreadPoolExecutor(max_workers=min(chapter_batch_size, len(group)))
+                _merge_chapter_worker = _vision_ocr_scheduler_worker(
+                    image_translator, _ocr_merge_chapter_job, requested_workers, min(chapter_batch_size, len(group)))
                 try:
-                    future_to_job = {executor.submit(_ocr_merge_chapter_job, job): job for job in group}
+                    future_to_job = {executor.submit(_merge_chapter_worker, job): job for job in group}
                     while future_to_job:
                         done, _ = wait(future_to_job.keys(), timeout=0.5, return_when=FIRST_COMPLETED)
                         if not done:
@@ -18463,13 +18539,15 @@ def run_vision_glossary_prepass(chapters, image_translator, check_stop_fn=None):
                 return order, bool(result)
 
             executor = ThreadPoolExecutor(max_workers=workers)
+            _nonmerge_glossary_worker = _vision_ocr_scheduler_worker(
+                image_translator, _run_nonmerge_glossary_job, nonmerge_batch_size, workers)
             future_to_job = {}
             try:
                 for job in chapter_jobs:
                     if check_stop_fn and check_stop_fn():
                         stopped = True
                         break
-                    future_to_job[executor.submit(_run_nonmerge_glossary_job, job)] = job
+                    future_to_job[executor.submit(_nonmerge_glossary_worker, job)] = job
                 while future_to_job:
                     done, _ = wait(future_to_job.keys(), timeout=0.5, return_when=FIRST_COMPLETED)
                     if not done:
@@ -25433,6 +25511,7 @@ def main(log_callback=None, stop_callback=None):
     STOP_LOGGED = False
     _stop_requested = False  # Reset stop flag for new translation instance
     os.environ.pop('TRANSLATION_CANCELLED', None)
+    os.environ.pop('VISION_OCR_CHAPTER_WORKERS', None)  # set again by this run's chapter batch
     os.environ['GRACEFUL_STOP'] = '0'
     os.environ['GRACEFUL_STOP_COMPLETED'] = '0'
     os.environ['WAIT_FOR_CHUNKS'] = '0'
@@ -30510,7 +30589,13 @@ def main(log_callback=None, stop_callback=None):
         
         total_to_process = len(chapters_to_translate)
         processed = 0
-        
+        # Vision OCR inside a chapter splits the batch budget with the chapter
+        # workers this batch actually runs (image_translator._vision_ocr_batch_size).
+        # Text chapters make API calls too, so every queued unit counts.
+        os.environ["VISION_OCR_CHAPTER_WORKERS"] = str(
+            _vision_ocr_batch_chapter_workers(config.BATCH_SIZE, len(units_to_process) or len(chapters_to_translate))
+        )
+
         # ==========================
         # Batching mode selection
         # ==========================
@@ -30561,6 +30646,8 @@ def main(log_callback=None, stop_callback=None):
                 # the executor's remaining queued futures merely because the
                 # context manager is exiting.
                 executor.shutdown(wait=True, cancel_futures=cancel_queued)
+                # The chapter worker count only holds for this batch.
+                os.environ.pop("VISION_OCR_CHAPTER_WORKERS", None)
                 # Worker stop updates were intentionally memory-only.  Flush
                 # the fully settled mapping exactly once here.
                 progress_manager.save()

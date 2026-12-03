@@ -67,14 +67,9 @@ def _translation_run_token_matches(current_token, event_token) -> bool:
     """Return whether a lifecycle event belongs to the active manga run."""
     return event_token is None or event_token == current_token
 
-def _natural_sort_key(text):
-    """Generate a key for natural/numerical sorting.
-    Converts numeric portions to integers for proper ordering.
-    Examples: '1.png', '2.png', '10.png' -> sorted correctly as 1, 2, 10
-    """
-    def convert(part):
-        return (0, int(part)) if part.isdigit() else (1, part.lower())
-    return [convert(c) for c in re.split('([0-9]+)', text)]
+# Natural/numerical sort key ('1.png', '2.png', '10.png' -> 1, 2, 10), shared with the
+# image ZIP order dialog (image_sort_core)
+from image_sort_core import natural_sort_key as _natural_sort_key
 
 _MANGA_SKIP_PREFIX = "⏭️ "
 
@@ -781,24 +776,16 @@ class MangaFilesMixin:
             ),
             -1,
         )
-        if source_row < 0 or len(files) < 2:
+        if source_row < 0:
             return False
 
-        if direction == 'up':
-            destination_row = max(0, source_row - 1)
-        elif direction == 'down':
-            destination_row = min(len(files) - 1, source_row + 1)
-        elif direction == 'top':
-            destination_row = 0
-        elif direction == 'bottom':
-            destination_row = len(files) - 1
-        else:
+        # Same moves as the image ZIP order dialog (image_sort_core)
+        from image_sort_core import move_item
+        moved = move_item(files, source_row, direction)
+        if moved is None:
             return False
-        if destination_row == source_row:
-            return False
-
-        moved_path = files.pop(source_row)
-        files.insert(destination_row, moved_path)
+        files, destination_row = moved
+        moved_path = files[destination_row]
         self.selected_files = files
         self._manga_file_sort = None
         self._rebuild_manga_file_listbox(current_path=moved_path)
@@ -953,16 +940,12 @@ class MangaFilesMixin:
         if not sort_state or not self.selected_files:
             return
         sort_type, reverse = sort_state
-        if sort_type == 'numeric':
-            key = lambda path: _natural_sort_key(os.path.basename(path))
-        elif sort_type == 'name':
-            key = lambda path: os.path.basename(path).lower()
-        elif sort_type == 'date':
-            key = lambda path: os.path.getmtime(path) if os.path.exists(path) else 0
-        else:
+        if sort_type not in ('numeric', 'name', 'date'):
             return
         previous_order = list(self.selected_files)
-        self.selected_files.sort(key=key, reverse=reverse)
+        # Same sort as the image ZIP order dialog (image_sort_core)
+        from image_sort_core import sort_paths
+        self.selected_files[:] = sort_paths(self.selected_files, sort_type, reverse=reverse)
         if self.selected_files != previous_order:
             self._rebuild_manga_file_listbox()
 
@@ -989,18 +972,10 @@ class MangaFilesMixin:
         except Exception:
             pass
         
-        # Sort based on type
-        if sort_type == 'reverse':
-            self.selected_files.reverse()
-        elif sort_type == 'name':
-            # Alphabetical sort by filename
-            self.selected_files.sort(key=lambda x: os.path.basename(x).lower(), reverse=reverse)
-        elif sort_type == 'numeric':
-            # Natural/numerical sort
-            self.selected_files.sort(key=lambda x: _natural_sort_key(os.path.basename(x)), reverse=reverse)
-        elif sort_type == 'date':
-            # Sort by file modification date
-            self.selected_files.sort(key=lambda x: os.path.getmtime(x) if os.path.exists(x) else 0, reverse=reverse)
+        # Sort based on type: name (A-Z), numeric (natural), date (mtime) or
+        # reverse, the same sort as the image ZIP order dialog (image_sort_core)
+        from image_sort_core import sort_paths
+        self.selected_files[:] = sort_paths(self.selected_files, sort_type, reverse=reverse)
 
         self._manga_file_sort = None if sort_type == 'reverse' else (sort_type, reverse)
         

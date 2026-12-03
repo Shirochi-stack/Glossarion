@@ -10,9 +10,15 @@ import mimetypes
 import os
 import posixpath
 import re
+import sys
 import time
+import unicodedata
 from typing import Callable
+from urllib.parse import quote, unquote
+import xml.etree.ElementTree as ET
 import zipfile
+
+from image_sort_core import natural_sort_key
 
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".avif")
@@ -60,8 +66,8 @@ def _check_cancelled(should_stop: Callable[[], bool] | None = None) -> None:
 
 
 def _natural_sort_key(value: str):
-    parts = re.split(r"(\d+)", str(value).replace("\\", "/"))
-    return [int(part) if part.isdigit() else part.casefold() for part in parts]
+    # The manga Files list and the image ZIP order dialog sort with the same key.
+    return natural_sort_key(str(value).replace("\\", "/"))
 
 
 def _zip_name(name: str) -> str:
@@ -122,6 +128,9 @@ def is_epub_zip(path: str) -> bool:
 
 def needs_image_archive_group_rebuild(path: str) -> bool:
     """Return True for older generated image EPUBs with one XHTML per image."""
+    # A reading order confirmed after the last build (the order dialog) rebuilds too.
+    if image_order_needs_rebuild(path):
+        return True
     try:
         with zipfile.ZipFile(path, "r") as zf:
             names = {_zip_name(name) for name in zf.namelist()}
@@ -699,6 +708,352 @@ def expected_image_archive_chapter_count(
     return len(_image_groups(images, nested_count)) if images else 0
 
 
+# ---------------------------------------------------------------------------
+# Reading order: <book>.content.opf next to the generated EPUB
+# ---------------------------------------------------------------------------
+#
+# The order a user confirmed for an image-only ZIP is kept as a small OPF
+# package beside the generated EPUB (manifest = the archive's images, spine =
+# reading order). The conversion builds the EPUB in that order and records which
+# EPUB image each archive image became, so the Progress Manager can show the
+# original filenames.
+
+_OPF_NS = "http://www.idpf.org/2007/opf"
+_DC_NS = "http://purl.org/dc/elements/1.1/"
+_GLOSSARION_NS = "urn:glossarion:image-order"
+IMAGE_ORDER_SUFFIX = ".content.opf"
+
+
+def image_order_epub_path(archive_path: str, conversion_dir: str = "") -> str:
+    """The EPUB path resolve_input_to_epub gives an archive (input_preparation)."""
+    output_name = os.path.splitext(os.path.basename(str(archive_path or "")))[0] + ".epub"
+    conversion_dir = str(conversion_dir or "").strip()
+    if conversion_dir:
+        return os.path.join(conversion_dir, output_name)
+    return os.path.join(os.path.dirname(str(archive_path or "")), output_name)
+
+
+def image_order_sidecar_path(epub_path: str) -> str:
+    """``<book>.content.opf`` beside the generated ``<book>.epub``."""
+    return os.path.splitext(str(epub_path or ""))[0] + IMAGE_ORDER_SUFFIX
+
+
+def _order_digest(order) -> str:
+    joined = "\n".join(str(name) for name in (order or []))
+    return hashlib.sha1(joined.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def archive_image_names(archive_path: str, max_depth: int = 4) -> list[str]:
+    """The archive's images in the default (natural) order, as archive member names."""
+    images, _unsupported, _nested = collect_image_archive_entries(archive_path, max_depth=max_depth)
+    return [image.source_name for image in images]
+
+
+def archive_image_dates(archive_path: str) -> dict[str, float]:
+    """Archive member name -> its stored timestamp (for the Date sort)."""
+    dates: dict[str, float] = {}
+    try:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                try:
+                    dates[_zip_name(info.filename)] = time.mktime(tuple(info.date_time) + (0, 0, -1))
+                except Exception:
+                    dates[_zip_name(info.filename)] = 0.0
+    except (OSError, zipfile.BadZipFile):
+        pass
+    return dates
+
+
+def read_image_order(sidecar_path: str) -> dict | None:
+    """Parse a ``.content.opf`` order file.
+
+    Returns ``{'archive': path, 'sort': label, 'order': [member names],
+    'built_digest': str, 'epub_hrefs': {member: 'images/...'}}`` or None.
+    """
+    if not sidecar_path or not os.path.isfile(sidecar_path):
+        return None
+    try:
+        root = ET.parse(sidecar_path).getroot()
+    except Exception:
+        return None
+    ns = {"opf": _OPF_NS}
+    metas = {}
+    for meta in root.findall(".//opf:metadata/opf:meta", ns):
+        prop = meta.get("property") or ""
+        if prop.startswith("glossarion:"):
+            metas[prop.split(":", 1)[1]] = (meta.text or "").strip()
+    items = {}
+    epub_hrefs = {}
+    for item in root.findall(".//opf:manifest/opf:item", ns):
+        item_id = item.get("id")
+        href = unquote(item.get("href") or "")
+        if not item_id or not href:
+            continue
+        items[item_id] = href
+        epub_href = item.get(f"{{{_GLOSSARION_NS}}}epub-href")
+        if epub_href:
+            epub_hrefs[href] = unquote(epub_href)
+    order = []
+    for itemref in root.findall(".//opf:spine/opf:itemref", ns):
+        href = items.get(itemref.get("idref") or "")
+        if href:
+            order.append(href)
+    if not order:
+        return None
+    return {
+        "archive": metas.get("source-archive", ""),
+        "sort": metas.get("sort", ""),
+        "order": order,
+        "built_digest": metas.get("built-order", ""),
+        "epub_hrefs": epub_hrefs,
+    }
+
+
+def write_image_order(
+    sidecar_path: str,
+    archive_path: str,
+    order,
+    sort_label: str = "numeric",
+    built_digest: str | None = None,
+    epub_hrefs: dict | None = None,
+) -> str:
+    """Write the reading order of an image archive as an OPF package (atomic)."""
+    order = [str(name) for name in (order or [])]
+    previous = read_image_order(sidecar_path) or {}
+    if built_digest is None:
+        built_digest = previous.get("built_digest", "")
+    if epub_hrefs is None:
+        epub_hrefs = previous.get("epub_hrefs") or {}
+    title = os.path.splitext(os.path.basename(str(archive_path or sidecar_path)))[0]
+    identifier = hashlib.sha1(os.path.abspath(str(archive_path or sidecar_path)).encode("utf-8", errors="ignore")).hexdigest()
+    lines = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        f'<package xmlns="{_OPF_NS}" xmlns:glossarion="{_GLOSSARION_NS}" unique-identifier="bookid" version="3.0">',
+        f'  <metadata xmlns:dc="{_DC_NS}">',
+        f'    <dc:identifier id="bookid">urn:glossarion:image-order:{identifier}</dc:identifier>',
+        f'    <dc:title>{_safe_xml_text(title)}</dc:title>',
+        '    <dc:language>und</dc:language>',
+        f'    <meta property="dcterms:modified">{time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}</meta>',
+        f'    <meta property="glossarion:source-archive">{_safe_xml_text(os.path.abspath(str(archive_path or "")))}</meta>',
+        f'    <meta property="glossarion:sort">{_safe_xml_text(sort_label or "custom")}</meta>',
+        f'    <meta property="glossarion:built-order">{_safe_xml_text(built_digest or "")}</meta>',
+        '  </metadata>',
+        '  <manifest>',
+    ]
+    for idx, name in enumerate(order, 1):
+        ext = os.path.splitext(name)[1].lower()
+        epub_href = epub_hrefs.get(name)
+        extra = f' glossarion:epub-href="{_safe_xml_text(quote(epub_href, safe="/"))}"' if epub_href else ""
+        lines.append(
+            f'    <item id="page_{idx:05d}" href="{_safe_xml_text(quote(name, safe="/"))}" '
+            f'media-type="{_safe_xml_text(_media_type_for(ext))}"{extra}/>'
+        )
+    lines.append('  </manifest>')
+    lines.append('  <spine>')
+    for idx in range(1, len(order) + 1):
+        lines.append(f'    <itemref idref="page_{idx:05d}"/>')
+    lines.append('  </spine>')
+    lines.append('</package>')
+    os.makedirs(os.path.dirname(os.path.abspath(sidecar_path)), exist_ok=True)
+    tmp_path = f"{sidecar_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp_path, sidecar_path)
+    return sidecar_path
+
+
+def image_order_needs_rebuild(epub_path: str) -> bool:
+    """True when the order file changed after the EPUB was last built from it."""
+    doc = read_image_order(image_order_sidecar_path(epub_path))
+    if not doc:
+        return False
+    return _order_digest(doc["order"]) != (doc.get("built_digest") or "")
+
+
+def _apply_image_order(images: list[ArchiveImage], order) -> list[ArchiveImage]:
+    position = {str(name): idx for idx, name in enumerate(order or [])}
+    known = [image for image in images if image.source_name in position]
+    unknown = [image for image in images if image.source_name not in position]
+    known.sort(key=lambda image: position[image.source_name])
+    return known + unknown
+
+
+def _groups_in_reading_order(groups, images):
+    """Keep detected chapter groups, but order pages and groups by the confirmed order."""
+    position = {image.source_name: idx for idx, image in enumerate(images)}
+    ordered = []
+    for title, group_images in groups:
+        group_images = sorted(group_images, key=lambda image: position.get(image.source_name, len(position)))
+        ordered.append((title, group_images))
+    ordered.sort(key=lambda group: min((position.get(i.source_name, len(position)) for i in group[1]), default=len(position)))
+    return ordered
+
+
+def safe_ocr_stem(image_basename: str) -> str:
+    """The image part of an OCR text filename (ImageTranslator._safe_ocr_stem)."""
+    stem, _ext = os.path.splitext(str(image_basename or ""))
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1F]', '_', stem).strip(' ._') or 'image'
+    if sys.platform == "darwin":
+        stem = unicodedata.normalize("NFC", stem)
+        encoded = stem.encode("utf-8", errors="ignore")
+        if len(encoded) > 180:
+            digest = hashlib.sha1(encoded).hexdigest()[:10]
+            trimmed = []
+            byte_count = 0
+            for char in stem:
+                char_bytes = char.encode("utf-8", errors="ignore")
+                if byte_count + len(char_bytes) > 160:
+                    break
+                trimmed.append(char)
+                byte_count += len(char_bytes)
+            stem = (''.join(trimmed).rstrip(' ._') or 'image') + f"_{digest}"
+    return stem
+
+
+def ocr_text_image_stems(filenames) -> set[str]:
+    """Image stems (lower case) of OCR text files named ``[chNNN_][imgNN_]<stem>.txt``."""
+    stems: set[str] = set()
+    for name in filenames or []:
+        name = str(name)
+        if not name.lower().endswith(".txt"):
+            continue
+        base = name[:-4]
+        stems.add(base.lower())
+        rest = re.sub(r"^ch\d+_", "", base, flags=re.IGNORECASE)
+        stems.add(rest.lower())
+        rest = re.sub(r"^img\d+_", "", rest, flags=re.IGNORECASE)
+        stems.add(rest.lower())
+    return stems
+
+
+#: OCR folders whose text files are keyed by page position (ImageTranslator).
+_POSITION_KEYED_OCR_DIRS = ("single", "chunks", "combined", "chapters", "full")
+
+
+def image_order_outputs_exist(output_dir: str) -> bool:
+    """True when a book's output folder holds OCR text or translation progress."""
+    output_dir = str(output_dir or "")
+    for name in _POSITION_KEYED_OCR_DIRS:
+        folder = os.path.join(output_dir, "OCR", name)
+        if os.path.isdir(folder) and any(os.scandir(folder)):
+            return True
+    return os.path.isfile(os.path.join(output_dir, "translation_progress.json"))
+
+
+def clear_image_order_outputs(output_dir: str) -> list[str]:
+    """Remove a book's page-position keyed outputs after its image order changed.
+
+    OCR text (OCR/single, chunks, combined, chapters, full), the OCR EPUB
+    (OCR/*_OCR.epub), the extracted images named in image_rename_map.json, that
+    map and the extraction markers (the next run extracts the rebuilt EPUB again).
+    Translated chapters are reset by the caller (Progress Manager retranslation).
+    Returns the removed paths.
+    """
+    output_dir = os.path.abspath(str(output_dir or ""))
+    removed: list[str] = []
+
+    def _inside(path: str) -> bool:
+        path = os.path.abspath(path)
+        return path.startswith(output_dir + os.sep)
+
+    def _remove_file(path: str) -> None:
+        if _inside(path) and os.path.isfile(path):
+            try:
+                os.remove(path)
+                removed.append(path)
+            except OSError:
+                pass
+
+    ocr_dir = os.path.join(output_dir, "OCR")
+    for name in _POSITION_KEYED_OCR_DIRS:
+        folder = os.path.join(ocr_dir, name)
+        if not os.path.isdir(folder):
+            continue
+        for root, dirs, files in os.walk(folder, topdown=False):
+            for filename in files:
+                _remove_file(os.path.join(root, filename))
+            for dirname in dirs:
+                try:
+                    os.rmdir(os.path.join(root, dirname))
+                except OSError:
+                    pass
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+    if os.path.isdir(ocr_dir):
+        for filename in os.listdir(ocr_dir):
+            if filename.lower().endswith("_ocr.epub"):
+                _remove_file(os.path.join(ocr_dir, filename))
+    rename_map_path = os.path.join(output_dir, "image_rename_map.json")
+    try:
+        import json
+        with open(rename_map_path, "r", encoding="utf-8") as handle:
+            rename_map = json.load(handle)
+    except (OSError, ValueError):
+        rename_map = {}
+    if isinstance(rename_map, dict):
+        for extracted in rename_map.values():
+            _remove_file(os.path.join(output_dir, "images", os.path.basename(str(extracted or ""))))
+    for name in ("image_rename_map.json", ".resources_extracted", ".chapters_extracted"):
+        _remove_file(os.path.join(output_dir, name))
+    return removed
+
+
+def image_archive_epub_pages(epub_path: str) -> list[dict]:
+    """Pages of a generated image EPUB per chapter, in reading order.
+
+    Returns ``[{'chapter_file': 'chapter_0001.xhtml', 'images': [{'basename':
+    'chapter_0001_src_0001_001.jpg', 'name': '001.jpg', 'source': 'dir/001.jpg'}]}]``;
+    empty for any other EPUB. ``name`` is the original archive filename (from the
+    order file, else recovered from the generated name).
+    """
+    try:
+        with zipfile.ZipFile(epub_path, "r") as zf:
+            names = {_zip_name(name) for name in zf.namelist()}
+            if "OEBPS/content.opf" not in names:
+                return []
+            opf = zf.read("OEBPS/content.opf").decode("utf-8", errors="ignore")
+            if "urn:glossarion:image-archive:" not in opf:
+                return []
+            root = ET.fromstring(opf)
+            ns = {"opf": _OPF_NS}
+            manifest = {
+                item.get("id"): unquote(item.get("href") or "")
+                for item in root.findall(".//opf:manifest/opf:item", ns)
+            }
+            chapter_hrefs = [
+                manifest.get(itemref.get("idref"))
+                for itemref in root.findall(".//opf:spine/opf:itemref", ns)
+            ]
+            doc = read_image_order(image_order_sidecar_path(epub_path)) or {}
+            source_by_href = {href: source for source, href in (doc.get("epub_hrefs") or {}).items()}
+            pages = []
+            for chapter_href in chapter_hrefs:
+                if not chapter_href:
+                    continue
+                member = posixpath.normpath(posixpath.join("OEBPS", chapter_href))
+                if member not in names:
+                    continue
+                text = zf.read(member).decode("utf-8", errors="ignore")
+                images = []
+                for src in re.findall(r'<img\b[^>]*\bsrc="([^"]+)"', text, flags=re.IGNORECASE):
+                    src = html.unescape(src)
+                    image_href = posixpath.normpath(posixpath.join(posixpath.dirname(chapter_href), src))
+                    basename = posixpath.basename(image_href)
+                    source = source_by_href.get(image_href, "")
+                    if source:
+                        name = posixpath.basename(source)
+                    else:
+                        match = re.match(r"^chapter_\d+_src_\d+_(.+)$", basename)
+                        name = match.group(1) if match else basename
+                    images.append({"basename": basename, "href": image_href, "name": name, "source": source})
+                pages.append({"chapter_file": posixpath.basename(chapter_href), "images": images})
+            return pages
+    except Exception:
+        return []
+
+
 def generated_image_epub_chapter_count(path: str) -> int:
     try:
         with zipfile.ZipFile(path, "r") as zf:
@@ -827,8 +1182,14 @@ def convert_image_archive_to_epub(
     max_depth: int = 4,
     allow_unsupported: bool = False,
     should_stop: Callable[[], bool] | None = None,
+    image_order=None,
 ) -> ImageArchiveEpubResult:
-    """Convert an image-only ZIP/CBZ archive into a valid EPUB package."""
+    """Convert an image-only ZIP/CBZ archive into a valid EPUB package.
+
+    ``image_order`` (archive member names) sets the reading order; without it the
+    order saved in ``<book>.content.opf`` is used, else the natural filename order.
+    The order used and the EPUB name of every image are written back to that file.
+    """
     if not archive_path or not os.path.isfile(archive_path):
         raise FileNotFoundError(archive_path)
 
@@ -853,7 +1214,20 @@ def convert_image_archive_to_epub(
     chapter_items: list[tuple[str, str, str]] = []
     image_payloads: list[tuple[tuple[str, ...], str]] = []
     chapter_payloads: list[tuple[str, bytes]] = []
+    sidecar_path = image_order_sidecar_path(epub_path)
+    saved_order = read_image_order(sidecar_path) or {}
+    if image_order is None:
+        image_order = saved_order.get("order")
+    default_order = [image.source_name for image in images]
+    custom_order = bool(image_order) and list(_apply_image_order(images, image_order)) != list(images)
+    if custom_order:
+        images = _apply_image_order(images, image_order)
     groups = _image_groups(images, nested_count)
+    if custom_order:
+        groups = _groups_in_reading_order(groups, images)
+        # Pages stay in their folder's chapter: the order actually built is saved back
+        images = [image for _title, group_images in groups for image in group_images]
+    epub_hrefs: dict[str, str] = {}
     image_idx = 0
 
     for chapter_idx, (group_title, group_images) in enumerate(groups, 1):
@@ -873,6 +1247,7 @@ def convert_image_archive_to_epub(
             image_items.append((f"img_{image_idx:05d}", image_href, image.media_type))
             image_payloads.append((image.member_chain, f"OEBPS/{image_href}"))
             chapter_image_hrefs.append(f"../{image_href}")
+            epub_hrefs[image.source_name] = image_href
 
         chapter_payloads.append(
             (
@@ -926,6 +1301,19 @@ def convert_image_archive_to_epub(
         except Exception:
             pass
         raise
+    used_order = [image.source_name for image in images] if custom_order else default_order
+    try:
+        write_image_order(
+            sidecar_path,
+            archive_path,
+            used_order,
+            sort_label=(saved_order.get("sort") or ("custom" if custom_order else "numeric")),
+            built_digest=_order_digest(used_order),
+            epub_hrefs=epub_hrefs,
+        )
+    except Exception:
+        # The EPUB is valid without the order file; the next run writes it again.
+        pass
     return ImageArchiveEpubResult(
         epub_path=epub_path,
         image_count=len(images),

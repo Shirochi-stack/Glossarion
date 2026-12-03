@@ -672,6 +672,12 @@ def test_desktop_run_translation_thread_is_preflight_plus_the_shared_pipeline(le
          "                or (self.glossary_future and not self.glossary_future.done())):", 1),
     ], "preflight")
     expected = preflight + "\n" + (
+        # 2026-12-03: an image-only ZIP confirms its reading order before the first run
+        "        # An image-only ZIP asks for its reading order the first time it runs; the\n"
+        "        # order is saved as <book>.content.opf beside its EPUB and reused later.\n"
+        "        if not self._confirm_image_zip_order():\n"
+        "            return\n"
+        "\n"
         "        # The run set-up and the worker thread body are shared with the mobile JobService\n"
         "        # (translation_pipeline.TranslationPipelineMixin).\n"
         "        request = self._prepare_translation_run()\n"

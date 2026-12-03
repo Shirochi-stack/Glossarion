@@ -124,10 +124,29 @@ _LINK_TARGET_QA_RE = re.compile(
 )
 
 
-def _progress_total_label(total, chunks):
+def _progress_total_label(total, chunks, images=0):
+    if images:
+        parts = [f"{total - chunks - images} chapters"]
+        if chunks:
+            parts.append(f"{chunks} chunks")
+        parts.append(f"{images} images")
+        return f"Total: {total} ({' + '.join(parts)})"
     if chunks:
         return f"Total: {total} ({total - chunks} chapters + {chunks} chunks)"
     return f"Total: {total}"
+
+
+def progress_image_row_count(rows):
+    """Image rows (one per image of an image-only ZIP book) among Progress Manager rows."""
+    return sum(1 for info in rows or [] if isinstance(info, dict) and info.get('is_image_page'))
+
+
+def progress_pending_translation_count(owner, rows, data=None):
+    """Rows whose image is OCR'd but not translated yet (the 'Pending translation' legend)."""
+    return sum(
+        1 for info in rows or []
+        if isinstance(info, dict) and owner._progress_display_status(info, data) == 'pending_translation'
+    )
 
 
 def _sync_parent_chunk_qa_summary(prog, parent_key, chunk_key, output_dir=None):
@@ -960,6 +979,7 @@ PM_STATUS_ICONS = {
     'refine_failed': '💀',
     'in_progress': '🔄',
     'pending': '❓',
+    'pending_translation': '📝',
     'not_translated': '⬜',
     'not_refined': '✨',
     'no_tts': '🔊',
@@ -975,6 +995,7 @@ PM_STATUS_LABELS = {
     'refine_failed': 'Refine Failed',
     'in_progress': 'In Progress',
     'pending': 'Pending',
+    'pending_translation': 'Pending translation',
     'not_translated': 'Not Translated',
     'not_refined': 'Not Refined',
     'no_tts': 'No TTS',
@@ -993,6 +1014,8 @@ PM_STATUS_COLORS = {
     'no_tts': '#8a63d2',
     'skipped': '#9aa0a6',
     'in_progress': 'orange',
+    # an image-only ZIP page that is OCR'd but not translated yet
+    'pending_translation': '#e0b84c',
 }
 #: (icon, label, colour) per display status: the vocabulary every surface binds to.
 STATUS_VOCAB = {
@@ -1006,6 +1029,7 @@ STATUS_GROUPS = {
     'merged': ('merged',),
     'in_progress': ('in_progress',),
     'pending': ('pending',),
+    'pending_translation': ('pending_translation',),
     'missing': ('not_translated', 'not_refined', 'no_tts'),
     'failed': ('failed', 'qa_failed', 'refine_failed'),
     'skipped': ('skipped',),
@@ -4990,8 +5014,13 @@ class ProgressViewMixin:
             return
         chapter_chunks = prog.get("chapter_chunks", {})
         chapters = prog.get("chapters", {})
-        if not isinstance(chapter_chunks, dict) or not chapter_chunks:
+        # An EPUB built from an image-only ZIP lists its images (by original
+        # filename) under each chapter instead of the chapter's text chunks.
+        image_pages = self._image_archive_pages_for_view(data)
+        if (not isinstance(chapter_chunks, dict) or not chapter_chunks) and not image_pages:
             return
+        if not isinstance(chapter_chunks, dict):
+            chapter_chunks = {}
 
         expanded = []
         for parent in list(chapter_display_info or []):
@@ -4999,10 +5028,14 @@ class ProgressViewMixin:
             if (
                 parent.get("is_subtitle")
                 or parent.get("pdf_ocr")
+                or parent.get("is_image_page")
                 or self._is_metadata_progress_info(parent)
                 or self._is_translation_artifact_progress_info(parent)
             ):
                 continue
+            parent_images = image_pages.get(
+                _normalize_progress_match_name(parent.get("original_filename") or "")
+            ) if image_pages else None
             parent_key = parent.get("progress_key")
             if not parent_key:
                 fallback_key = parent.get("key")
@@ -5023,6 +5056,17 @@ class ProgressViewMixin:
                 or ""
             )
             chunk_entry = chapter_chunks.get(chunk_key)
+            if parent_images:
+                if is_multi_chunk_entry(chunk_entry):
+                    ensure_chunk_entry_schema(chunk_entry)
+                    parent["status"] = effective_parent_status(
+                        parent.get("status"),
+                        chunk_entry,
+                    )
+                self._append_image_archive_page_rows(
+                    data, parent, parent_key, parent_entry, parent_images, expanded
+                )
+                continue
             if not is_multi_chunk_entry(chunk_entry):
                 continue
             ensure_chunk_entry_schema(chunk_entry)
@@ -5063,6 +5107,116 @@ class ProgressViewMixin:
                     ),
                 })
         chapter_display_info[:] = expanded
+
+    # -- image-only ZIP books: one row per image ------------------------------
+
+    def _image_archive_pages_for_view(self, data):
+        """Images per chapter of an EPUB generated from an image-only ZIP.
+
+        Returns ``{normalized chapter name: [image dicts]}`` (image_archive_epub
+        .image_archive_epub_pages), cached on *data* until the EPUB or its
+        ``.content.opf`` order file changes; ``{}`` for every other source.
+        """
+        if not isinstance(data, dict):
+            return {}
+        file_path = str(data.get('file_path') or '')
+        if not file_path.lower().endswith('.epub') or not os.path.isfile(file_path):
+            return {}
+        try:
+            from image_archive_epub import image_archive_epub_pages, image_order_sidecar_path
+        except Exception:
+            return {}
+        sidecar = image_order_sidecar_path(file_path)
+        try:
+            signature = (
+                file_path,
+                os.path.getmtime(file_path),
+                os.path.getmtime(sidecar) if os.path.isfile(sidecar) else None,
+            )
+        except OSError:
+            return {}
+        cached = data.get('_image_archive_pages_cache')
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == signature:
+            return cached[1]
+        pages = {}
+        for page in image_archive_epub_pages(file_path):
+            if page.get('images'):
+                pages[_normalize_progress_match_name(page.get('chapter_file') or '')] = page['images']
+        data['_image_archive_pages_cache'] = (signature, pages)
+        return pages
+
+    def _image_archive_ocr_done_stems(self, data):
+        """Image stems with saved Vision OCR text (OCR/single, OCR/combined)."""
+        # OCR files are named [chNNN_][imgNN_]<ImageTranslator._safe_ocr_stem>.txt
+        from image_archive_epub import ocr_text_image_stems
+        output_dir = str((data or {}).get('output_dir') or '')
+        names = []
+        for kind in ('single', 'combined'):
+            try:
+                names.extend(os.listdir(os.path.join(output_dir, 'OCR', kind)))
+            except OSError:
+                continue
+        return ocr_text_image_stems(names)
+
+    def _image_archive_rename_map(self, data):
+        """EPUB image name -> extracted image name (image_rename_map.json of the output folder)."""
+        path = os.path.join(str((data or {}).get('output_dir') or ''), 'image_rename_map.json')
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                mapping = json.load(handle)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(mapping, dict):
+            return {}
+        return {os.path.basename(str(k)): os.path.basename(str(v)) for k, v in mapping.items() if k and v}
+
+    def _image_archive_page_status(self, parent_status, ocr_done):
+        """Status of one image: its chapter's translation state, else its OCR state."""
+        if parent_status in ('completed', 'merged', 'skipped', 'failed', 'qa_failed', 'refine_failed'):
+            return parent_status
+        return 'pending_translation' if ocr_done else 'pending'
+
+    def _append_image_archive_page_rows(self, data, parent, parent_key, parent_entry, images, expanded):
+        """Rows for each image of *parent* (an image ZIP chapter), in reading order."""
+        parent_status = self._progress_display_status(parent, data)
+        from image_archive_epub import safe_ocr_stem
+        ocr_stems = self._image_archive_ocr_done_stems(data)
+        renamed = self._image_archive_rename_map(data)
+        total = len(images)
+        for index, image in enumerate(images, 1):
+            basename = str(image.get('basename') or '')
+            # EPUB extraction may rename the image (image_rename_map.json); OCR files use that name
+            stems = {safe_ocr_stem(name).lower() for name in (basename, renamed.get(basename, '')) if name}
+            ocr_done = bool(stems & ocr_stems)
+            status = self._image_archive_page_status(parent_status, ocr_done)
+            name = str(image.get('name') or basename)
+            row_info = {
+                'status': status,
+                'is_image_page': True,
+                'image_name': name,
+                'image_basename': basename,
+                'ocr_done': ocr_done,
+            }
+            expanded.append({
+                'key': f"image:{parent_key or parent.get('original_filename', '')}:{basename}",
+                'num': parent.get('num'),
+                'display_num': parent.get('display_num', parent.get('num')),
+                'info': row_info,
+                'output_file': parent.get('output_file', ''),
+                'status': status,
+                'duplicate_count': 1,
+                'entries': [],
+                'original_filename': name,
+                'is_special': False,
+                'is_image_page': True,
+                'image_index': index,
+                'total_images': total,
+                'image_name': name,
+                'image_basename': basename,
+                'parent_progress_key': parent_key,
+                'parent_info': parent_entry,
+                'parent_original_filename': parent.get('original_filename', ''),
+            })
 
     def _append_pdf_ocr_display_info(self, data, chapter_display_info):
         """Add a lightweight summary row for PDF Vision OCR progress."""
@@ -5549,6 +5703,10 @@ class ProgressViewMixin:
 
     def _progress_display_status(self, info, data=None):
         """Derive the status shown in Progress Manager for post-processing modes."""
+        # Image rows of an image-only ZIP book carry their own status
+        # (chapter translation state, else whether the image is OCR'd).
+        if isinstance(info, dict) and info.get('is_image_page'):
+            return str(info.get('status') or 'pending')
         # Generated translation artifacts are translation phases, not chapter
         # post-processing items. Keep their own status in TTS/refine views.
         if (
@@ -5646,6 +5804,9 @@ class ProgressViewMixin:
         """Update chapter status information after refresh"""
         # Re-check file existence and update status for each chapter
         for info in data['chapter_display_info']:
+            if info.get("is_image_page"):
+                # Rebuilt with their chapter (_append_chunk_progress_display_info).
+                continue
             if info.get("is_chunk_progress"):
                 chunk_entry = data.get("prog", {}).get(
                     "chapter_chunks", {}
@@ -5837,6 +5998,8 @@ class ProgressViewMixin:
                 f"chunk:{info.get('chunk_progress_key')}:"
                 f"{info.get('chunk_index')}"
             )
+        if info.get("is_image_page"):
+            return str(info.get('key'))
         # A progress_key is transient for OPF rows: it appears when a chapter
         # enters progress and may disappear when its progress entry is removed.
         # Base identity on the source row so a status change never looks like a
@@ -5969,7 +6132,13 @@ class ProgressViewMixin:
         status_label = _parts['status_label']
         chapter_info = _parts['chapter_info']
 
-        if info.get("is_chunk_progress"):
+        if info.get("is_image_page"):
+            display = (
+                f"   ↳ [{int(info.get('image_index') or 0):03d}] "
+                f"{info.get('image_name') or info.get('original_filename', '')} | "
+                f"{icon} {status_label}"
+            )
+        elif info.get("is_chunk_progress"):
             try:
                 if info.get("pdf_toc_section"):
                     pdf_parent = float(chapter_num)
@@ -6318,6 +6487,8 @@ class RowPresentation:
 
 
 def _row_kind(owner, info):
+    if info.get('is_image_page'):
+        return 'image_page'
     if info.get('is_chunk_progress'):
         return 'chunk'
     if owner._is_metadata_progress_info(info):
@@ -6512,6 +6683,9 @@ class ProgressStats:
     failed_icon: str
     failed_label: str
     failed_color: str
+    #: image rows of an image-only ZIP book, and those OCR'd but not translated yet
+    images: int = 0
+    pending_translation: int = 0
 
     @property
     def done_fraction(self):
@@ -6525,6 +6699,8 @@ def compute_stats(owner, data):
     (total_chapters, chunk_count, completed, merged, in_progress, pending,
      missing, failed, skipped, mode) = owner._progress_statistics(data)
     missing_label, failed_icon, failed_label, failed_color = progress_stats_labels(mode)
+    rows = data.get('chapter_display_info', []) if isinstance(data, dict) else []
+    images = progress_image_row_count(rows)
     return ProgressStats(
         total=total_chapters,
         chunks=chunk_count,
@@ -6536,11 +6712,13 @@ def compute_stats(owner, data):
         failed=failed,
         skipped=skipped,
         mode=mode,
-        total_label=_progress_total_label(total_chapters, chunk_count),
+        total_label=_progress_total_label(total_chapters, chunk_count, images),
         missing_label=missing_label,
         failed_icon=failed_icon,
         failed_label=failed_label,
         failed_color=failed_color,
+        images=images,
+        pending_translation=progress_pending_translation_count(owner, rows, data) if images else 0,
     )
 
 

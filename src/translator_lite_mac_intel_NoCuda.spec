@@ -111,6 +111,8 @@ app_files = [
     # File processors
     ('epub_converter.py', '.'),
     ('image_archive_epub.py', '.'),
+    ('image_sort_core.py', '.'),
+    ('image_order_dialog.py', '.'),
     ('html_archive_epub.py', '.'),
     ('html_tag_entities.py', '.'),
     ('emoticon_patterns.py', '.'),
@@ -436,6 +438,8 @@ app_modules = [
     'PatternManager',
     'epub_converter',
     'image_archive_epub',
+    'image_sort_core',
+    'image_order_dialog',
     'html_archive_epub',
     'html_tag_entities',
     'emoticon_patterns',

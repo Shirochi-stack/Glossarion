@@ -3273,48 +3273,19 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         file_frame_layout.setContentsMargins(10, 10, 10, 8)
         file_frame_layout.setSpacing(6)
         
-        # Sorting buttons (first row - above file list)
-        sort_btn_frame = QWidget()
-        sort_btn_layout = QHBoxLayout(sort_btn_frame)
-        sort_btn_layout.setContentsMargins(0, 0, 0, 0)
-        sort_btn_layout.setSpacing(4)
-        
-        sort_label = QLabel("Sort:")
-        sort_label.setStyleSheet("color: #e0e0e0; font-weight: bold;")
-        sort_btn_layout.addWidget(sort_label)
-        
+        # Sorting buttons (first row - above file list): the shared image order
+        # sort bar (image_order_dialog; the image ZIP order dialog uses it too)
+        from image_order_dialog import build_sort_bar
+        from image_sort_core import INITIAL_SORT_ASCENDING
+
         # Number starts sorted ascending, so its next click reverses the order.
-        self._sort_ascending = {'name': True, 'numeric': False, 'date': True}
-        
-        # Name sort button
-        self.sort_name_btn = QPushButton("↑ Name")
-        self.sort_name_btn.setToolTip("Sort by filename (A-Z). Click again to reverse.")
-        self.sort_name_btn.clicked.connect(lambda: self._toggle_sort('name'))
-        self.sort_name_btn.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 4px 8px; font-size: 9pt; } QPushButton:hover { background-color: #5a6268; }")
-        sort_btn_layout.addWidget(self.sort_name_btn)
-        
-        # Numeric sort button
-        self.sort_numeric_btn = QPushButton("↑ Number")
-        self.sort_numeric_btn.setToolTip("Sorted numerically (1, 2, 10). Click to reverse.")
-        self.sort_numeric_btn.clicked.connect(lambda: self._toggle_sort('numeric'))
-        self.sort_numeric_btn.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 4px 8px; font-size: 9pt; } QPushButton:hover { background-color: #5a6268; }")
-        sort_btn_layout.addWidget(self.sort_numeric_btn)
-        
-        # Date sort button
-        self.sort_date_btn = QPushButton("↑ Date")
-        self.sort_date_btn.setToolTip("Sort by file date (oldest first). Click again to reverse.")
-        self.sort_date_btn.clicked.connect(lambda: self._toggle_sort('date'))
-        self.sort_date_btn.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 4px 8px; font-size: 9pt; } QPushButton:hover { background-color: #5a6268; }")
-        sort_btn_layout.addWidget(self.sort_date_btn)
-        
-        # Reverse button
-        reverse_btn = QPushButton("⇅ Reverse")
-        reverse_btn.setToolTip("Reverse current order")
-        reverse_btn.clicked.connect(lambda: self._sort_files('reverse'))
-        reverse_btn.setStyleSheet("QPushButton { background-color: #6c757d; color: white; padding: 4px 8px; font-size: 9pt; } QPushButton:hover { background-color: #5a6268; }")
-        sort_btn_layout.addWidget(reverse_btn)
-        
-        sort_btn_layout.addStretch()
+        self._sort_ascending = dict(INITIAL_SORT_ASCENDING)
+
+        sort_btn_frame, sort_buttons = build_sort_bar(
+            self._toggle_sort, lambda: self._sort_files('reverse'))
+        self.sort_name_btn = sort_buttons['name']
+        self.sort_numeric_btn = sort_buttons['numeric']
+        self.sort_date_btn = sort_buttons['date']
         file_frame_layout.addWidget(sort_btn_frame)
 
         range_frame = QWidget()
@@ -3434,29 +3405,11 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         file_frame_layout.addWidget(grouping_frame)
 
         # File listbox (QListWidget handles scrolling automatically)
-        self.file_listbox = QListWidget()
-        self.file_listbox.setSelectionMode(QListWidget.ExtendedSelection)
+        # Style + drag and drop reordering: the shared image order list (image_order_dialog)
+        from image_order_dialog import configure_order_list
+        self.file_listbox = configure_order_list(QListWidget())
         self.file_listbox.setMinimumHeight(250)
-        self.file_listbox.setStyleSheet(
-            "QListWidget { background-color: #17191c; color: #d8dee7; "
-            "border: 1px solid #3a4149; border-radius: 4px; outline: none; }"
-            "QListWidget[mangaDropActive=\"true\"] { background-color: #1b2730; "
-            "border: 2px dashed #62c8ff; }"
-            "QListWidget::item { background-color: #23262a; color: #d8dee7; "
-            "padding: 1px 8px; border-left: 4px solid transparent; "
-            "border-bottom: 1px solid #17191c; }"
-            "QListWidget::item:hover:!selected { background-color: #30363d; color: #ffffff; }"
-            "QListWidget::item:selected { background-color: #175f86; color: #ffffff; "
-            "border-left: 4px solid #62c8ff; font-weight: bold; }"
-            "QListWidget::item:selected:!active { background-color: #175f86; color: #ffffff; "
-            "border-left: 4px solid #62c8ff; }"
-        )
-        # Enable drag and drop reordering
-        self.file_listbox.setDragDropMode(QListWidget.InternalMove)
-        self.file_listbox.setDefaultDropAction(Qt.MoveAction)
-        self.file_listbox.setAcceptDrops(True)
         self.file_listbox.installEventFilter(self)
-        self.file_listbox.viewport().setAcceptDrops(True)
         self.file_listbox.viewport().installEventFilter(self)
         self._manga_drop_targets = {
             file_frame,
@@ -7314,27 +7267,12 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
             action.triggered.connect(lambda checked=False, path=filepath: self._toggle_skip_processing_for_path(path))
 
             menu.addSeparator()
-            can_reorder = bool(getattr(self, '_file_selection_editing_enabled', True))
-            last_row = max(0, len(self.selected_files) - 1)
-            move_up_action = menu.addAction("↑ Move Up One")
-            move_up_action.setEnabled(can_reorder and row > 0)
-            move_up_action.triggered.connect(
-                lambda checked=False, path=filepath: self._move_manga_file_entry(path, 'up')
-            )
-            move_down_action = menu.addAction("↓ Move Down One")
-            move_down_action.setEnabled(can_reorder and row < last_row)
-            move_down_action.triggered.connect(
-                lambda checked=False, path=filepath: self._move_manga_file_entry(path, 'down')
-            )
-            move_top_action = menu.addAction("⇈ Move to Top")
-            move_top_action.setEnabled(can_reorder and row > 0)
-            move_top_action.triggered.connect(
-                lambda checked=False, path=filepath: self._move_manga_file_entry(path, 'top')
-            )
-            move_bottom_action = menu.addAction("⇊ Move to Bottom")
-            move_bottom_action.setEnabled(can_reorder and row < last_row)
-            move_bottom_action.triggered.connect(
-                lambda checked=False, path=filepath: self._move_manga_file_entry(path, 'bottom')
+            # Move Up One / Down One / to Top / to Bottom, shared with the image ZIP order dialog
+            from image_order_dialog import add_move_actions
+            add_move_actions(
+                menu, row, len(self.selected_files),
+                lambda direction, path=filepath: self._move_manga_file_entry(path, direction),
+                enabled=bool(getattr(self, '_file_selection_editing_enabled', True)),
             )
             menu.exec(self.file_listbox.mapToGlobal(position))
         except Exception as e:
@@ -10650,19 +10588,12 @@ class MangaTranslationTab(MangaRunMixin, MangaOcrSessionMixin, MangaEnvMixin, Ma
         
         # Toggle the state for next click
         self._sort_ascending[sort_type] = not is_ascending
-        
-        # Update button text to show current direction
-        arrow = "↓" if not is_ascending else "↑"  # Down arrow for descending, up for ascending
-        
-        if sort_type == 'name':
-            self.sort_name_btn.setText(f"{arrow} Name")
-            self.sort_name_btn.setToolTip(f"Sort by filename ({'Z-A' if not is_ascending else 'A-Z'}). Click to switch.")
-        elif sort_type == 'numeric':
-            self.sort_numeric_btn.setText(f"{arrow} Number")
-            self.sort_numeric_btn.setToolTip(f"Sort numerically ({'10, 2, 1' if not is_ascending else '1, 2, 10'}). Click to switch.")
-        elif sort_type == 'date':
-            self.sort_date_btn.setText(f"{arrow} Date")
-            self.sort_date_btn.setToolTip(f"Sort by date ({'newest first' if not is_ascending else 'oldest first'}). Click to switch.")
+
+        # Update button text to show current direction (shared with the image ZIP order dialog)
+        from image_order_dialog import apply_sort_button_text
+        apply_sort_button_text(
+            {'name': self.sort_name_btn, 'numeric': self.sort_numeric_btn, 'date': self.sort_date_btn},
+            sort_type, is_ascending)
 
     def _on_files_reordered(self, parent, start, end, destination, row):
         """Handle drag-and-drop reordering of files in the listbox.

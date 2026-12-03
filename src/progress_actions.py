@@ -1916,6 +1916,40 @@ def _retranslation_book(book, owner=None):
     return (owner if owner is not None else book.owner), book.data
 
 
+def collapse_image_page_rows(infos, all_infos):
+    """*infos* with every image row (``is_image_page``) replaced by its chapter row.
+
+    An image ZIP chapter lists one row per image; those rows share the chapter's
+    progress entry and output file, so every action works on the chapter. Each
+    chapter appears once, in first-selected order; an image row whose chapter row
+    is not in *all_infos* is dropped.
+    """
+    parents_by_key = {}
+    parents_by_name = {}
+    for info in all_infos or []:
+        if not isinstance(info, dict) or info.get('is_image_page') or info.get('is_chunk_progress'):
+            continue
+        if info.get('progress_key'):
+            parents_by_key.setdefault(info.get('progress_key'), info)
+        if info.get('original_filename'):
+            parents_by_name.setdefault(info.get('original_filename'), info)
+    out = []
+    seen = set()
+    for info in infos or []:
+        if isinstance(info, dict) and info.get('is_image_page'):
+            info = (
+                parents_by_key.get(info.get('parent_progress_key'))
+                or parents_by_name.get(info.get('parent_original_filename'))
+            )
+            if info is None:
+                continue
+        if id(info) in seen:
+            continue
+        seen.add(id(info))
+        out.append(info)
+    return out
+
+
 def _retranslation_rows(data, rows):
     """Selected rows as ``chapter_display_info`` dicts, in the given order.
 
@@ -1933,7 +1967,8 @@ def _retranslation_rows(data, rows):
             out.append(row)
         elif isinstance(getattr(row, 'info', None), dict):
             out.append(row.info)
-    return out
+    # Image rows of an image ZIP chapter retranslate their chapter (once).
+    return collapse_image_page_rows(out, infos)
 
 
 def plan_retranslation(book, rows, settings=None, *, owner=None):
@@ -3148,6 +3183,7 @@ __all__ = [
     'llm_token_repair_summary',
     'qa_issue_search_target',
     'plan_remove_qa_marks',
+    'collapse_image_page_rows',
     'plan_retranslation',
     'prepare_single_qa_resolution',
     'refinement_status_keys',
