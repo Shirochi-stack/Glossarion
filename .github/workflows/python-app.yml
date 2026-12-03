@@ -193,6 +193,7 @@ jobs:
           tests/test_glossary_placeholder_texts.py \
           tests/test_placeholder_links.py \
           tests/test_custom_endpoint_discovery.py \
+          tests/test_custom_image_references.py \
           tests/parity/test_u9_extractions.py \
           tests/parity/test_u9_gap_moves.py \
           tests/parity/test_u9_gap_round3.py \

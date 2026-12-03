@@ -82,6 +82,21 @@ def style_combo(combo, extra=""):
         pass
 
 
+def fill_endpoint_type_combo(combo, endpoint_type, options, normalize):
+    """The Endpoint Type dropdown of the custom prefix routes (model manager) and of the custom OpenAI endpoint
+    (Other Settings): editable, the preset types (``_CUSTOM_PREFIX_ENDPOINT_TYPES``), the saved value normalized
+    (``_normalize_custom_prefix_endpoint_type``); a user-defined path is shown as typed text. Returns ``combo``."""
+    combo.setEditable(True)
+    combo.addItems(list(options))
+    normalized_type = normalize(endpoint_type)
+    idx = combo.findText(normalized_type)
+    if idx >= 0:
+        combo.setCurrentIndex(idx)
+    else:
+        combo.setEditText(normalized_type)
+    return combo
+
+
 class NavComboRow(QWidget):
     """``label`` ◀ combo ▶: the arrows wrap around and show only when there is more than one item;
     the mouse wheel does not change the selection."""

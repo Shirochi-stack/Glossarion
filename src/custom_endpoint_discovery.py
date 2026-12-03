@@ -53,7 +53,7 @@ TEXT_ENDPOINT_TYPES = ('/v1/messages', '/chat/completions', '/v1/chat/completion
 PROBE_TIMEOUT = (4, 8)  # (connect, read) seconds for one probe or confirm request
 
 #: Route table presets that are not text requests: never searched for an alternative type.
-_NON_TEXT_ENDPOINTS = frozenset({'/images/generations', '/v1/ocr', '/{model_id}'})
+_NON_TEXT_ENDPOINTS = frozenset({'/images/generations', '/images/edits', '/v1/ocr', '/{model_id}'})
 _VERSION_TAIL = re.compile(r'/v(\d+)$', re.IGNORECASE)
 _ENDPOINT_VERSION_HEAD = re.compile(r'^/v\d+/', re.IGNORECASE)
 #: Second-level labels that make ``example.co.uk`` the registrable domain, not ``co.uk``.
