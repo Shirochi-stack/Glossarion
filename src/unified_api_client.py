@@ -7322,7 +7322,11 @@ class UnifiedClient:
             host = (urlsplit(value).hostname or '').lower()
         except Exception:
             return False
-        return host == 'api.openai.com' or host.endswith('.openai.azure.com')
+        return (
+            host == 'api.openai.com'
+            or host.endswith('.openai.azure.com')
+            or host.endswith('.cognitiveservices.azure.com')
+        )
 
     @classmethod
     def _model_uses_custom_image_endpoint(cls, model: str) -> bool:
@@ -7332,8 +7336,9 @@ class UnifiedClient:
             value = str(model or '').strip()
             if not value:
                 return False
-            if cls._get_custom_prefix_route_for_model(value):
-                return True
+            route = cls._get_custom_prefix_route_for_model(value)
+            if route:
+                return not cls._is_official_openai_images_base(route.get('routing', ''))
             base = os.getenv('OPENAI_CUSTOM_BASE_URL', '').strip()
             if os.getenv('USE_CUSTOM_OPENAI_ENDPOINT', '0') == '1' and base and not cls._is_official_openai_images_base(base):
                 return cls._provider_from_model_name(value) == 'openai' or value.lower().startswith('dall-e')
@@ -7342,10 +7347,11 @@ class UnifiedClient:
         return False
 
     @staticmethod
-    def _image_size_for_aspect(aspect_ratio: Any, resolution: Any = '1K') -> str:
+    def _image_size_for_aspect(aspect_ratio: Any, resolution: Any = '1K', max_side: int = 2048) -> str:
         """``WIDTHxHEIGHT`` for an aspect ratio ('3:4') at a resolution tier ('1K', '2K', '4K', or a side in
-        pixels): the tier's square area in that shape, sides rounded to multiples of 16. '' for 'auto' or an
-        unreadable ratio."""
+        pixels): the tier's square area in that shape, sides rounded to multiples of 16, scaled down so the
+        longer side is at most ``max_side`` (most OpenAI-compatible servers take 64-2048). '' for 'auto' or
+        an unreadable ratio."""
         import math
         ratio = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*', str(aspect_ratio or ''))
         if not ratio:
@@ -7364,7 +7370,26 @@ class UnifiedClient:
         shape = width_part / height_part
         width = side * math.sqrt(shape)
         height = side / math.sqrt(shape)
-        return f"{max(64, int(round(width / 16)) * 16)}x{max(64, int(round(height / 16)) * 16)}"
+        longest = max(width, height)
+        if max_side and longest > max_side:
+            width, height = width * max_side / longest, height * max_side / longest
+
+        def _side(value):
+            value = int(round(value / 16)) * 16
+            if max_side:
+                value = min(value, int(max_side) // 16 * 16)
+            return max(64, value)
+
+        return f"{_side(width)}x{_side(height)}"
+
+    @staticmethod
+    def _is_image_size_error(status_code: int, error_text: Any) -> bool:
+        """True when an images request was rejected for its ``size`` value (not the image files): such an
+        error is not a sign that the server takes only one reference image."""
+        if status_code == 413:
+            return False
+        text = str(error_text or '').lower()
+        return bool(re.search(r'\bsize\b', text)) and 'file' not in text and 'payload' not in text
 
     def _custom_images_endpoint_memory(self, kind: str) -> set:
         """Base URLs (lower case) of custom image servers found without /images/edits (``'no_edits'``) or
@@ -28475,7 +28500,8 @@ class UnifiedClient:
             if custom_base_url and use_custom_endpoint:
                 base_url = custom_base_url
                 endpoint_type = self._custom_openai_base_endpoint_type()
-                if endpoint_type != '/chat/completions':
+                is_azure_base = '.azure.com' in custom_base_url or '.cognitiveservices' in custom_base_url
+                if endpoint_type != '/chat/completions' and not is_azure_base:
                     return self._send_by_custom_endpoint_type(
                         messages, temperature, max_tokens if not max_completion_tokens else max_completion_tokens,
                         response_name, endpoint_type, str(base_url).rstrip('/'), str(self.model or ''),
@@ -28497,8 +28523,11 @@ class UnifiedClient:
                 or os.getenv('OPENAI_IMAGE_EDIT_BASE_URL', '')
             ).strip()
             image_endpoint_enabled = (not self._should_suppress_custom_image_edit_endpoint()) and os.getenv('USE_CUSTOM_IMAGE_EDIT_ENDPOINT', '1' if image_base_url else '0') == '1'
+            custom_endpoint = None
             if image_endpoint_enabled and image_base_url:
                 base_url = image_base_url
+                # the separate custom image edit endpoint (manga image edit) keeps the official request rules
+                custom_endpoint = False
             if not self._is_stop_requested():
                 reason = 'model name' if _image_in_name else 'ENABLE_IMAGE_OUTPUT_MODE flag'
                 print(f"\U0001f5bc\ufe0f [OpenAI] Image generation detected ({reason}) \u2013 routing to images API")
@@ -28506,6 +28535,7 @@ class UnifiedClient:
                 messages=messages,
                 base_url=base_url,
                 response_name=response_name,
+                custom_endpoint=custom_endpoint,
             )
 
         # For OpenAI, we need to handle max_completion_tokens properly
@@ -28930,7 +28960,11 @@ class UnifiedClient:
 
                 resp = _post(use_edits, sent_images)
 
-                if custom_endpoint and use_edits and len(sent_images) > 1 and resp.status_code in (400, 413, 415, 422):
+                if (
+                    custom_endpoint and use_edits and len(sent_images) > 1
+                    and resp.status_code in (400, 413, 415, 422)
+                    and not self._is_image_size_error(resp.status_code, _error_text(resp))
+                ):
                     # several images rejected: the first one only (the single-image ``image`` field)
                     print(f"⚠️ [OpenAI Images] {url} rejected {len(sent_images)} images "
                           f"(HTTP {resp.status_code}: {_error_text(resp)}): {total_refs - 1} reference image(s) "
@@ -33178,7 +33212,7 @@ class UnifiedClient:
             if endpoint_type != '/chat/completions':
                 return self._send_by_custom_endpoint_type(
                     messages, temperature, max_tokens, response_name, endpoint_type, base_url, effective_model,
-                    full_model=str(getattr(self, 'model', '') or ''), custom_endpoint=True,
+                    full_model=str(getattr(self, 'model', '') or ''),
                 )
             return self._send_openai_compatible(
                 messages=messages,

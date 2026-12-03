@@ -69,7 +69,8 @@ def _parse_multipart(content_type, body):
 
 
 class FakeImageServer:
-    """An OpenAI Images API server on 127.0.0.1. ``edits``: 'ok', '404', '405', or 'one_image_only'."""
+    """An OpenAI Images API server on 127.0.0.1. ``edits``: 'ok', '404', '405', 'one_image_only' or
+    'size_rejected'."""
 
     def __init__(self, edits="ok"):
         self.edits = edits
@@ -108,6 +109,8 @@ class FakeImageServer:
                         return self._reply(int(owner.edits), {"error": {"message": "Not Found"}})
                     if owner.edits == "one_image_only" and sum(len(v) for v in record["files"].values()) > 1:
                         return self._reply(400, {"error": {"message": "only one image is supported"}})
+                    if owner.edits == "size_rejected":
+                        return self._reply(400, {"error": {"message": "Invalid size: sides must be 64-2048"}})
                 elif self.path.endswith("/chat/completions"):
                     return self._reply(200, {
                         "id": "chat-1", "object": "chat.completion", "created": 1,
@@ -471,3 +474,115 @@ def test_endpoint_type_dropdown_is_the_prefix_route_dropdown_with_the_halgakos_a
     assert "self._disable_combobox_mousewheel(self.openai_endpoint_type_combo)" in block
     for widget in (combo, custom):
         widget.deleteLater()
+
+
+# --------------------------------------------------------------------------- review follow-ups
+
+@pytest.mark.parametrize("aspect,resolution,expected", [
+    ("16:9", "2K", "2048x1152"),
+    ("1:1", "4K", "2048x2048"),
+    ("9:16", "4K", "1152x2048"),
+    ("21:9", "4K", "2048x880"),
+])
+def test_size_from_large_resolution_tiers_stays_within_2048(monkeypatch, tmp_path, aspect, resolution, expected):
+    with FakeImageServer() as server:
+        _route(monkeypatch, server.base)
+        client = _image_client("localimg/qwen-image-2.1", tmp_path, aspect=aspect, resolution=resolution)
+        _send(client, _messages(3))
+    assert [r["path"] for r in server.requests] == ["/v1/images/edits"]
+    assert server.requests[0]["fields"]["size"] == [expected]
+    width, height = (int(side) for side in expected.split("x"))
+    assert 64 <= width <= 2048 and 64 <= height <= 2048
+
+
+def test_a_size_error_is_not_taken_for_several_images_rejected(monkeypatch, tmp_path, capsys, caplog):
+    assert UnifiedClient._is_image_size_error(400, "Invalid size 4096x4096: sides must be 64-2048")
+    assert not UnifiedClient._is_image_size_error(400, "only one image is supported")
+    assert not UnifiedClient._is_image_size_error(413, "payload size too large")
+    assert not UnifiedClient._is_image_size_error(400, "total file size too large")
+    monkeypatch.setenv("OPENAI_IMAGE_SIZE", "4096x4096")
+    with FakeImageServer(edits="size_rejected") as server:
+        _route(monkeypatch, server.base)
+        client = _image_client("localimg/qwen-image-2.1", tmp_path)
+        try:
+            _send(client, _messages(3))
+        except Exception:
+            pass
+    # one request with all three images, no retry with one image and no "not used" warning
+    assert [r["path"] for r in server.requests] == ["/v1/images/edits"]
+    assert _image_files(server.requests[0]) == {"image[]": 3}
+    assert "not used" not in _output(capsys, caplog)
+
+
+def _record_requests_post(monkeypatch):
+    import requests
+
+    posted = []
+
+    class Response:
+        status_code = 200
+        text = ""
+
+        @staticmethod
+        def json():
+            return {"data": [{"b64_json": PNG_B64}]}
+
+    def fake_post(url, **kwargs):
+        files = kwargs.get("files")
+        posted.append({"url": url, "files": [f[0] for f in files] if isinstance(files, list)
+                       else sorted(files or {}), "json": kwargs.get("json"), "data": kwargs.get("data"),
+                       "timeout": kwargs.get("timeout")})
+        return Response()
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    return posted
+
+
+@pytest.mark.parametrize("endpoint_type", ["/images/generations", "/images/edits"])
+def test_prefix_route_to_official_openai_keeps_the_official_rules(monkeypatch, tmp_path, endpoint_type):
+    import interactive_images_core as core
+
+    posted = _record_requests_post(monkeypatch)
+    official = "https://api.openai.com/v1"
+    _route(monkeypatch, official, endpoint_type=endpoint_type, prefix="oai/")
+    assert not UnifiedClient._model_uses_custom_image_endpoint("oai/gpt-image-1")
+    assert core.reference_limit("oai/gpt-image-1") == 1
+    _send(_image_client("oai/gpt-image-1", tmp_path, aspect="16:9", resolution="1K"), _messages(3))
+    _send(_image_client("oai/dall-e-3", tmp_path, aspect="16:9", resolution="1K"), _messages(2))
+    assert [p["url"] for p in posted] == [official + "/images/edits", official + "/images/generations"]
+    assert posted[0]["files"] == ["image"] and posted[0]["data"]["size"] == "auto"
+    assert posted[0]["timeout"] == 300 and posted[1]["timeout"] == 180
+    assert posted[1]["json"]["size"] == "1024x1024"
+
+
+def test_custom_image_edit_endpoint_keeps_the_official_rules(monkeypatch, tmp_path):
+    with FakeImageServer() as server:
+        monkeypatch.setenv("CUSTOM_IMAGE_EDIT_BASE_URL", server.base)
+        monkeypatch.setenv("USE_CUSTOM_IMAGE_EDIT_ENDPOINT", "1")
+        client = _image_client("gpt-image-1", tmp_path, aspect="16:9", resolution="1K")
+        client._suppress_custom_image_edit_endpoint = False  # manga image edit, not Interactive Images
+        _send(client, _messages(2))
+    # the first image only, the single "image" field, no size from the aspect ratio (as before)
+    assert [r["path"] for r in server.requests] == ["/v1/images/edits"]
+    assert _image_files(server.requests[0]) == {"image": 1}
+    assert server.requests[0]["fields"]["size"] == ["auto"]
+
+
+@pytest.mark.parametrize("base", ["https://my.openai.azure.com", "https://my.cognitiveservices.azure.com"])
+def test_azure_custom_base_url_keeps_its_own_path(monkeypatch, tmp_path, base):
+    assert UnifiedClient._is_official_openai_images_base(base)
+    _custom_base(monkeypatch, base, "/images/edits")
+    client = UnifiedClient(model="gpt-4o-mini", api_key="any-key", output_dir=str(tmp_path))
+    calls = []
+
+    def endpoint_type_path(*args, **kwargs):
+        raise AssertionError("an Azure base URL must not take the Endpoint Type path")
+
+    def compatible(**kwargs):
+        calls.append(kwargs["base_url"])
+        return "compatible"
+
+    monkeypatch.setattr(client, "_send_by_custom_endpoint_type", endpoint_type_path)
+    monkeypatch.setattr(client, "_send_openai_compatible", compatible)
+    assert client._send_openai([{"role": "user", "content": "Hello"}], 0.3, 100, None, "test") == "compatible"
+    assert calls == [base]

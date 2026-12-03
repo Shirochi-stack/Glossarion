@@ -14439,7 +14439,9 @@ def _create_custom_api_endpoints_section(self, parent_frame):
     openai_type_label.setToolTip(
         "What the Override API Endpoint is sent, as for a custom prefix route: /chat/completions (chat requests), "
         "/images/generations or /images/edits (image requests: /images/edits with the attached images, "
-        "/images/generations without), /v1/messages, /v1/ocr, /{model_id}, or a path of your own."
+        "/images/generations without), /v1/messages, /v1/ocr, /{model_id}, or a path of your own.\n"
+        "It applies to every OpenAI-provider request while the custom endpoint is on (translation too), "
+        "so pick an images type only when that endpoint serves images; Azure endpoints keep their own requests."
     )
     openai_type_h.addWidget(openai_type_label)
     self.openai_endpoint_type_var = self.config.get('openai_endpoint_type', '/chat/completions')
