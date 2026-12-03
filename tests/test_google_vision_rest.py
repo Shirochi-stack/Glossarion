@@ -305,7 +305,8 @@ _MANGA_PROBE = textwrap.dedent(r"""
     if block:
         sys.modules['google.cloud.vision'] = None
     import manga_translator, google_vision_rest
-    out = {'rest': manga_translator.vision is google_vision_rest.vision,
+    manga_translator.vision.Image  # vision is imported on first use; this loads it
+    out = {'rest': manga_translator._LazyVision._module is google_vision_rest.vision,
            'available': manga_translator.GOOGLE_CLOUD_VISION_AVAILABLE}
     if block:
         mt = object.__new__(manga_translator.MangaTranslator)

@@ -16,6 +16,11 @@ IF NOT EXIST "%SYSTEM_PYTHON%" (
 REM Add MSYS2 DLLs to PATH for WeasyPrint (PREPEND to override Tesseract-OCR's incompatible DLLs)
 SET PATH=C:\msys64\mingw64\bin;%PATH%
 
+REM Compile changed modules first, in parallel (-j 0). Python would otherwise compile them inside
+REM the startup threads, one at a time, which takes about 14 s after an update; with nothing
+REM changed this takes about half a second. -l: this folder only, not mobile\.venv or worktrees.
+"%SYSTEM_PYTHON%" -m compileall -q -l -j 0 . >nul 2>&1
+
 REM Launch with the exact interpreter whose packages were restored.
 "%SYSTEM_PYTHON%" translator_gui.py
 
