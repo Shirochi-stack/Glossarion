@@ -10,6 +10,10 @@ if __name__ == '__main__':
         _console_window.attach_worker()
     except Exception:
         pass
+    try:
+        _console_window.harden_worker_streams()
+    except Exception:
+        pass
 
     try:
         multiprocessing.freeze_support()

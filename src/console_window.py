@@ -423,6 +423,37 @@ def attach_worker(argv=None):
             return False
 
 
+def harden_worker_streams(argv=None):
+    """A multiprocessing child of the compiled GUI: printing or logging must never kill it.
+
+    The child's std streams can be None (no console) or a console stream in the system code page
+    (cp932 on a Japanese Windows), and a module that sets up logging at import (local_inpainter) then
+    fails on its first non-ASCII line; logging's own error report hit the same code page error and
+    escaped, so the worker died on every start. Missing streams get the console stand-ins, real
+    ones replace characters they cannot encode, and logging stops raising its own errors."""
+    if not getattr(sys, "frozen", False):
+        return False
+    args = list(sys.argv if argv is None else argv)[1:]
+    if "--multiprocessing-fork" not in args:
+        return False
+    try:
+        import logging
+        logging.raiseExceptions = False
+    except Exception:
+        pass
+    with _lock:
+        _install_streams()
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if isinstance(stream, _ConsoleStream):
+            continue
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except Exception:
+            pass
+    return True
+
+
 def set_show_cmd(enabled):
     """"Show CMD" was toggled: show (opening it if needed) or hide the console right away."""
     with _lock:
