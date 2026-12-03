@@ -122,7 +122,7 @@ def test_the_chapters_button_is_in_the_top_bar_at_every_width(name, width, heigh
     assert keys[0] == "reader-back" and "reader-search" in keys and "reader-more" in keys
     assert isinstance(chrome.top.content, ft.SafeArea)
     # the bottom bar: the chapter title and page text, and the slider under them
-    assert chrome.slider in chrome.bottom.content.content.controls[1].controls
+    assert chrome.slider in chrome.bottom.content.content.controls[1].content.controls
 
 
 @needs_flet

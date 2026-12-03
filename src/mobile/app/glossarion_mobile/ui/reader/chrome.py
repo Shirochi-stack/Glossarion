@@ -8,7 +8,9 @@ more menu. Bottom bar: one compact strip, the chapter title with the page positi
 layouts, the book percent in scroll layouts) and the chapter ``Slider`` under it. Previous / next
 chapter are a swipe past the chapter's edge, the slider and the Chapters list.
 
-The bars stay until the next centre tap (``toggle``), which fades both out or in over 150 ms.
+The bars stay until the next centre tap (``toggle``), which fades both out or in over 150 ms. Both have a fixed
+height (``TOP_BAR_HEIGHT`` / ``BOTTOM_BAR_HEIGHT`` below / above the system bars): the Reader keeps the page
+between them at all times. ``set_colours`` paints them from the page in use (``model.bar_colours``).
 
 ``SelectionChipRow`` floats above (or below) the page selection: Copy ·
 Google Translate → {language} (Original mode) or Define on web · Add to
@@ -27,13 +29,18 @@ from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.reader import model as rm
 from glossarion_mobile.ui.theme import HIT_TARGET
 
-__all__ = ["BAR_PADDING", "ReaderChrome", "SelectionChipRow", "TOP_BAR_HEIGHT"]
+__all__ = ["BAR_PADDING", "BOTTOM_BAR_HEIGHT", "ReaderChrome", "SelectionChipRow", "TOP_BAR_HEIGHT"]
 
 FADE_MS = tokens.MOTION["state_ms"]  # 150 ms
 BAR_PADDING = 4  # the bars' left / right padding
 BOOK_TITLE_HEIGHT = 28  # the book title row under the icon row
 #: The top bar below the status bar: padding, the 48 dp icon row, the title row (the settings panel hangs under it).
 TOP_BAR_HEIGHT = 2 * BAR_PADDING + int(tokens.SIZES["hit_target"]) + BOOK_TITLE_HEIGHT
+BOTTOM_TOP_PADDING = 8
+TITLE_ROW_HEIGHT = 24  # the chapter title + page position row
+SLIDER_ROW_HEIGHT = 44  # the chapter slider row
+#: The bottom bar above the navigation bar: padding, the title row, the slider row.
+BOTTOM_BAR_HEIGHT = BOTTOM_TOP_PADDING + TITLE_ROW_HEIGHT + SLIDER_ROW_HEIGHT
 MODE_ICON = ft.Icons.TRANSLATE
 MODE_TOOLTIP = "Original / Translated / Bilingual"
 
@@ -79,6 +86,7 @@ class ReaderChrome:
         self.settings_button = _icon_button(ft.Icons.FORMAT_SIZE, "Reader settings", on_settings, "reader-settings")
         self.toc_button = _icon_button(ft.Icons.FORMAT_LIST_BULLETED, "Chapters", on_chapters, "reader-toc")
         self.more_button = _icon_button(ft.Icons.MORE_VERT, "More", on_more, "reader-more")
+        self.colours: tuple = (None, None)  # (bar colour, icon / text colour) from ``set_colours``
         self.top = ft.Container(
             bgcolor=ft.Colors.SURFACE,
             padding=ft.Padding.only(left=BAR_PADDING, right=BAR_PADDING, top=BAR_PADDING, bottom=BAR_PADDING),
@@ -109,15 +117,16 @@ class ReaderChrome:
                                  max_lines=1, key="reader-page")
         self.bottom = ft.Container(
             bgcolor=ft.Colors.SURFACE,
-            padding=ft.Padding.only(left=12, right=12, top=8, bottom=0),
+            padding=ft.Padding.only(left=12, right=12, top=BOTTOM_TOP_PADDING, bottom=0),
             animate_opacity=FADE_MS,
             opacity=1.0,
             content=ft.SafeArea(
                 content=ft.Column(
                     [
-                        ft.Row([self.chapter_title, self.page_text], spacing=12,
-                               vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                        ft.Row([self.slider]),
+                        ft.Container(content=ft.Row([self.chapter_title, self.page_text], spacing=12,
+                                                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                                     height=TITLE_ROW_HEIGHT),
+                        ft.Container(content=ft.Row([self.slider]), height=SLIDER_ROW_HEIGHT),
                     ],
                     spacing=0,
                     tight=True,
@@ -128,6 +137,29 @@ class ReaderChrome:
         )
 
     # ---- state -----------------------------------------------------------------------------
+
+    def set_colours(self, bg: str, fg: str, theme: Optional[ft.Theme] = None, *, dark: bool = False) -> None:
+        """Paint both bars ``bg`` (opaque) with ``fg`` icons and text. ``theme`` (the page's palette) goes on the bars
+        as a nested theme for what they hold beyond that (the slider, the mode menu)."""
+        if self.colours == (bg, fg):
+            return
+        self.colours = (bg, fg)
+        mode = ft.ThemeMode.DARK if dark else ft.ThemeMode.LIGHT
+        for bar in (self.top, self.bottom):
+            bar.bgcolor = bg
+            bar.theme = theme
+            bar.dark_theme = theme
+            bar.theme_mode = mode if theme is not None else None
+        for button in (self.back_button, self.search_button, self.settings_button, self.toc_button, self.more_button,
+                       self.mode_button):
+            button.icon_color = fg
+        self.book_title.color = fg
+        self.chapter_title.color = fg
+        self.page_text.color = ft.Colors.with_opacity(0.75, fg)
+        self.slider.active_color = fg
+        self.slider.thumb_color = fg
+        self.slider.inactive_color = ft.Colors.with_opacity(0.25, fg)
+        self._push(self.top, self.bottom)
 
     def set_titles(self, chapter: str, book: str) -> None:
         self.chapter_title.value = chapter
@@ -232,6 +264,7 @@ class SelectionChipRow:
     ) -> None:
         self.text = ""
         self.original_mode = False
+        self.min_top = 80.0  # the page area's top in the Stack (the Reader sets it): the row never covers the top bar
         self.handlers = {"copy": on_copy, "translate": on_translate, "define": on_define, "glossary": on_glossary,
                          "chat": on_chat}
         self.copy_chip = ft.Chip(label=ft.Text("Copy"), leading=ft.Icon(ft.Icons.CONTENT_COPY, size=16),
@@ -266,22 +299,24 @@ class SelectionChipRow:
         if isinstance(label, ft.Text):
             label.value = f"Google Translate → {target_language}" if original_mode else "Define on web"
         self.web_chip.leading = ft.Icon(ft.Icons.TRANSLATE if original_mode else ft.Icons.MENU_BOOK, size=16)
-        self.container.top = self._top_for(rect, height)
+        self.container.top = self._top_for(rect, height, self.min_top)
         self.container.visible = True
         self._push()
 
     @staticmethod
-    def _top_for(rect: Optional[tuple], height: float) -> float:
+    def _top_for(rect: Optional[tuple], height: float, min_top: float = 80.0) -> float:
+        """The row's top: above the selection when that leaves it below ``min_top`` (the page area's top, under
+        the top bar), else below the selection."""
         height = max(200.0, float(height or 800))
-        top = 80.0
+        top = float(min_top)
         if rect is not None:
             y, h = float(rect[1]) * height, float(rect[3]) * height
-            top = y - 60 if y > 140 else y + h + 12
-        return max(56.0, min(top, height - 140))
+            top = y - 60 if y - 60 > min_top else y + h + 12
+        return max(float(min_top) - 24.0, min(top, height - 140))
 
     def place(self, rect: Optional[tuple], height: float) -> None:
         """Move the row next to the selection (the page reports the rect separately)."""
-        self.container.top = self._top_for(rect, height)
+        self.container.top = self._top_for(rect, height, self.min_top)
         self._push()
 
     def hide(self) -> None:

@@ -11,12 +11,14 @@ a tap outside it or on the settings icon again closes it. From the top:
   preset (``interactive_css_presets``, filled with the preset's page colour), a check on the one in use;
   ⋯ opens the named list (Book, the presets, the plain reader colours), Follow app theme and the scope
   switch **This book · All books**. Picking a preset forces it over the book's own CSS (the Reader
-  re-renders the page); picking a plain colour theme clears the preset;
+  re-renders the page); picking a plain colour theme clears the preset. When the card opens, the row scrolls only
+  when the circle in use would be off its first screen (``reveal_offset``), so Book stays in view otherwise;
 * Text size: a percent (14 pt = 100 %) with − and +;
 * a chevron expands the rest: font family, line spacing, page margins, page turn animation, tap edges
   to turn pages, keep screen on, show progress %, and the theme extras.
 
-Every change calls ``on_change({name: value})``; the Reader applies it with ``GLRDR.applyStyle`` (no
+The card takes the colours of the page in use (``set_colours``, like the Reader's bars). Every change calls
+``on_change({name: value})``; the Reader applies it with ``GLRDR.applyStyle`` (no
 reload) or re-renders for layout and family changes, and saves it for the chosen scope
 (``model.config_updates`` for All books, Prefs ``reader_book_settings`` for This book).
 """
@@ -32,13 +34,16 @@ from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.reader import model as rm
 from glossarion_mobile.ui.theme import HIT_TARGET, toggle
 
-__all__ = ["AaSheet", "FLOW_TILES", "PANEL_WIDTH", "SCOPE_ALL", "SCOPE_BOOK"]
+__all__ = ["AaSheet", "FLOW_TILES", "PANEL_WIDTH", "SCOPE_ALL", "SCOPE_BOOK", "circles_in_view", "reveal_offset"]
 
 SCOPE_BOOK = "book"
 SCOPE_ALL = "all"
 SCOPE_LABELS = {SCOPE_BOOK: "This book", SCOPE_ALL: "All books"}
 PANEL_WIDTH = 360  # dp: the card's width on a screen wider than this plus its margins
 CIRCLE = 40  # dp: a theme circle
+CIRCLE_GAP = 8  # dp: between two circles (the row's spacing)
+CARD_PADDING = 16  # dp: the card's left / right padding
+ROW_GAP = 10  # dp: Flet's default Row spacing, between the circle row and ⋯
 LIST_HEIGHT = 220  # dp: the named theme list (it scrolls)
 #: layout -> (tile label, icon)
 FLOW_TILES = {
@@ -47,6 +52,22 @@ FLOW_TILES = {
     rm.LAYOUT_SCROLL: ("Scrolled", ft.Icons.SWAP_VERT),
     rm.LAYOUT_ALL: ("Scroll all", ft.Icons.VIEW_STREAM),
 }
+
+
+def circles_in_view(card_width: float) -> int:
+    """How many theme circles the row shows whole before it scrolls, on a card ``card_width`` wide (the row is what
+    the card's padding and the ⋯ button leave)."""
+    row = float(card_width) - 2 * CARD_PADDING - HIT_TARGET.min_width - ROW_GAP
+    return max(1, int((row + CIRCLE_GAP) // (CIRCLE + CIRCLE_GAP)))
+
+
+def reveal_offset(index: int, card_width: float) -> Optional[float]:
+    """Where the circle row scrolls to when the card opens: ``None`` (stay at the start, Book in view) while circle
+    ``index`` is whole on the first screen, else the offset that brings it to the row's end."""
+    shown = circles_in_view(card_width)
+    if index < shown:
+        return None
+    return float((index - shown + 1) * (CIRCLE + CIRCLE_GAP))
 
 
 class AaSheet:
@@ -67,6 +88,7 @@ class AaSheet:
         has_book_style: bool = False,
         brightness: Optional[float] = None,
         on_brightness: Optional[Callable[[float], Any]] = None,
+        card_width: Optional[float] = None,
     ) -> None:
         self.settings = settings
         self.extra_families = [str(f) for f in extra_families or () if f]  # imported fonts (Load Font…)
@@ -80,6 +102,8 @@ class AaSheet:
         self.on_scope = on_scope
         self.on_brightness = on_brightness
         self.max_height = float(max_height or 560)
+        self.card_width = float(card_width or width or PANEL_WIDTH)  # the card's real width (the circle row's room)
+        self.colours: tuple = (None, None)  # (card colour, text colour) from ``set_colours``
         self.expanded = False
         self.extras_open = False
         self.changes: list[dict] = []  # every change emitted (tests, diagnostics)
@@ -95,7 +119,8 @@ class AaSheet:
         self.theme_more = ft.IconButton(icon=ft.Icons.MORE_HORIZ, tooltip="More theme options",
                                         size_constraints=HIT_TARGET, on_click=lambda e: self._toggle_extras(),
                                         key="aa-theme-more")
-        self.swatch_row = ft.Row(self._circles(), scroll=ft.ScrollMode.AUTO, spacing=8, expand=True, key="aa-swatches")
+        self.swatch_row = ft.Row(self._circles(), scroll=ft.ScrollMode.AUTO, spacing=CIRCLE_GAP, expand=True,
+                                 key="aa-swatches")
         self.scope_buttons = ft.SegmentedButton(
             segments=[ft.Segment(value=k, label=ft.Text(v)) for k, v in SCOPE_LABELS.items()],
             selected=[self.scope],
@@ -135,7 +160,7 @@ class AaSheet:
             rows += [ft.Text("Brightness", theme_style=label, color=ft.Colors.ON_SURFACE_VARIANT), self.brightness_row]
         rows += [
             ft.Text("Theme", theme_style=label, color=ft.Colors.ON_SURFACE_VARIANT),
-            ft.Row([self.swatch_row, self.theme_more], vertical_alignment=ft.CrossAxisAlignment.START),
+            ft.Row([self.swatch_row, self.theme_more], vertical_alignment=ft.CrossAxisAlignment.START, spacing=ROW_GAP),
             self.theme_extras,
             ft.Row([ft.Text("Text size", theme_style=label, color=ft.Colors.ON_SURFACE_VARIANT, expand=True),
                     self.smaller, ft.Container(self.size_pill, width=64, alignment=ft.Alignment.CENTER),
@@ -148,7 +173,7 @@ class AaSheet:
         self.container = ft.Container(
             content=self.column,
             width=width,
-            padding=ft.Padding.only(left=16, right=16, top=12, bottom=4),
+            padding=ft.Padding.only(left=CARD_PADDING, right=CARD_PADDING, top=12, bottom=4),
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border_radius=20,
             shadow=ft.BoxShadow(blur_radius=16, color=ft.Colors.with_opacity(0.3, ft.Colors.BLACK),
@@ -295,17 +320,34 @@ class AaSheet:
              self.progress_switch],
             spacing=4, visible=False, key="aa-rest")
 
+    def selected_index(self) -> int:
+        """The circle with the check (0 = Book)."""
+        return next((i for i, c in enumerate(self.swatch_row.controls)
+                     if isinstance(c.content, ft.Icon) and c.content.icon == ft.Icons.CHECK), 0)
+
     async def reveal_selected(self) -> None:
-        """Scroll the circle row so the circle in use is in view (the row is longer than the card is wide)."""
-        index = next((i for i, c in enumerate(self.swatch_row.controls)
-                      if isinstance(c.content, ft.Icon) and c.content.icon == ft.Icons.CHECK), 0)
-        if index < 3:
+        """Scroll the circle row only when the circle in use would be off its first screen (``reveal_offset``):
+        otherwise the row stays at its start and Book stays in view."""
+        offset = reveal_offset(self.selected_index(), self.card_width)
+        if offset is None:
             return
         await asyncio.sleep(0.15)  # the card has to be on screen first
         try:
-            await self.swatch_row.scroll_to(offset=float((index - 2) * (CIRCLE + 8)), duration=0)
+            await self.swatch_row.scroll_to(offset=offset, duration=0)
         except Exception:
             pass
+
+    def set_colours(self, bg: str, fg: str, theme: Optional[ft.Theme] = None, *, dark: bool = False) -> None:
+        """The card in the colours of the page in use (the Reader's bar colour); ``theme`` is the page's palette as a
+        nested theme for everything on the card (labels, tiles, switches, sliders)."""
+        if self.colours == (bg, fg):
+            return
+        self.colours = (bg, fg)
+        self.container.bgcolor = bg
+        self.container.theme = theme
+        self.container.dark_theme = theme
+        self.container.theme_mode = (ft.ThemeMode.DARK if dark else ft.ThemeMode.LIGHT) if theme is not None else None
+        self._push(self.container)
 
     # ---- events --------------------------------------------------------------------------------
 

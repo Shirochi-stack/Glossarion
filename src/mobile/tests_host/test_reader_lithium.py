@@ -551,3 +551,192 @@ def test_a_preset_with_a_closing_style_tag_cannot_break_out_of_the_pages_style_b
     assert "#123456" in html and "<b id=x>" not in html
     assert html.count("</style>") == html.count("<style")  # only the page's own tags
     assert "\\3C /style>" in html
+
+
+# ---- v2: the bars take the page's colours, the status bar follows, the page sits between the bars ------------
+
+
+def test_bar_colours_shift_the_page_colour_and_keep_its_text_colour():
+    bar, ink = rm.bar_colours("#0b0b12", "#d9e6f2")  # Cyberpunk Neon: a little lighter, still dark
+    assert ink == "#d9e6f2" and bar != "#0b0b12" and rm.colour_is_dark(bar) and bar > "#0b0b12"
+    bar, ink = rm.bar_colours("#fbf8f1", "#2b2620")  # Classic Book: a little darker, still light
+    assert ink == "#2b2620" and bar < "#fbf8f1" and not rm.colour_is_dark(bar)
+    assert rm.bar_colours("#ffffff")[1] == "#000000" and rm.bar_colours("#000000")[1] == "#ffffff"  # no text colour
+    assert rm.bar_colours("#1f1418cc", "#f6e7eacc") == (rm.bar_colours("#1f1418")[0], "#f6e7ea")  # opaque
+    assert len(rm.bar_colours("junk")[0]) == 7
+
+
+class _ThemedPage(types.SimpleNamespace):
+    def update(self):
+        self.updates = getattr(self, "updates", 0) + 1
+
+
+def _themed(screen):
+    import flet as ft
+
+    from glossarion_mobile.ui.theme import build_theme
+
+    light, dark = build_theme(dark=False), build_theme(dark=True)
+    page = _ThemedPage(**vars(screen.page), theme=light, dark_theme=dark, theme_mode=ft.ThemeMode.LIGHT)
+    screen.page = page
+    return page, light, dark
+
+
+@needs_flet
+def test_the_bars_and_the_card_take_the_colours_of_a_preset_the_book_style_and_the_theme(novel):
+    from test_reader import _screen
+
+    async def scenario():
+        screen = _screen(novel, route="/reader/ab12cd34ef56?ch=1")
+        await screen.open()
+        screen.get_body()
+        chrome = screen.chrome
+        # the reader theme (no preset, no book style): the theme's bg / fg
+        theme = DESKTOP_THEMES[screen.settings.theme]
+        assert chrome.colours == rm.bar_colours(theme["bg"], theme["fg"])
+        assert chrome.top.bgcolor == chrome.bottom.bgcolor == chrome.colours[0]
+        assert chrome.back_button.icon_color == chrome.colours[1] and chrome.book_title.color == chrome.colours[1]
+        assert chrome.top.theme is not None and chrome.top.theme.color_scheme_seed == theme["bg"]
+        # a preset picked in the card: bars, card and strips take its page colour live
+        screen.open_aa()
+        sheet = screen.aa_sheet
+        assert sheet.colours == chrome.colours and sheet.container.bgcolor == chrome.colours[0]
+        names = [p["name"] for p in sheet.presets]
+        sheet.swatch_row.controls[1 + names.index("Cyberpunk Neon")].on_click(None)
+        await asyncio.sleep(0.05)
+        neon = rm.bar_colours("#0b0b12", "#d9e6f2")
+        assert chrome.colours == neon and chrome.top.bgcolor == neon[0] and chrome.chapter_title.color == neon[1]
+        assert chrome.top.theme_mode.value == "dark" and chrome.slider.active_color == neon[1]
+        assert sheet.colours == neon and sheet.container.theme_mode.value == "dark"
+        assert screen.page_slot.bgcolor == "#0b0b12" and screen.body.bgcolor == "#0b0b12"
+        sheet.swatch_row.controls[1 + names.index("Classic Book")].on_click(None)
+        await asyncio.sleep(0.05)
+        assert chrome.colours == rm.bar_colours("#fbf8f1", "#2b2620") and chrome.top.theme_mode.value == "light"
+        # back to Book on a book with its own style (the Book circle colour): the bars take the book's colours
+        sheet.swatch_row.controls[0].on_click(None)
+        await asyncio.sleep(0.05)
+        assert chrome.colours == rm.bar_colours(theme["bg"], theme["fg"])
+        screen.renderer = "webview"
+        screen.builder = types.SimpleNamespace(book_css=lambda: ".glx-book { background: #1f1418; color: #f6e7ea; }",
+                                               close=lambda: None)
+        screen._note_book_colours()
+        screen._paint_background()
+        assert screen._page_colours() == ("#1f1418", "#f6e7ea")
+        assert chrome.colours == rm.bar_colours("#1f1418", "#f6e7ea") and screen.page_slot.bgcolor == "#1f1418"
+        # a forced preset still wins over the book's own style
+        sheet.swatch_row.controls[1 + names.index("Classic Book")].on_click(None)
+        await asyncio.sleep(0.05)
+        assert screen._page_colours() == ("#fbf8f1", "#2b2620")
+        screen.builder = None
+        screen.renderer = "native"
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_the_status_bar_icons_follow_the_page_and_the_apps_style_comes_back(novel):
+    import flet as ft
+
+    from test_reader import _screen
+
+    async def scenario():
+        screen = _screen(novel, route="/reader/ab12cd34ef56?ch=1")
+        page, light, dark = _themed(screen)
+        await screen.open()
+        screen.did_show()
+        style = page.theme.system_overlay_style
+        dark_page = rm.colour_is_dark(screen._page_bg())
+        assert style is not None and page.dark_theme.system_overlay_style == style
+        assert style.status_bar_icon_brightness == (ft.Brightness.LIGHT if dark_page else ft.Brightness.DARK)
+        assert page.theme.text_theme == light.text_theme  # only the overlay style changed
+        screen._apply_settings({"style_preset": "Classic Book"}, "all", save=False)  # a light page: dark icons
+        assert page.theme.system_overlay_style.status_bar_icon_brightness == ft.Brightness.DARK
+        assert page.theme.system_overlay_style.status_bar_brightness == ft.Brightness.LIGHT
+        screen._apply_settings({"style_preset": "Cyberpunk Neon"}, "all", save=False)  # a dark page: light icons
+        assert page.theme.system_overlay_style.status_bar_icon_brightness == ft.Brightness.LIGHT
+        assert page.theme.system_overlay_style.system_navigation_bar_icon_brightness == ft.Brightness.LIGHT
+        screen.did_cover()  # Book Details over the Reader: the app's own style
+        assert page.theme is light and page.dark_theme is dark
+        screen._apply_settings({"style_preset": "Classic Book"}, "all", save=False)
+        assert page.theme is light  # covered: nothing set until it is on top again
+        screen.did_uncover()
+        assert page.theme.system_overlay_style.status_bar_icon_brightness == ft.Brightness.DARK
+        screen.dispose()  # the Reader closes: the app's own themes again
+        assert page.theme is light and page.dark_theme is dark and light.system_overlay_style is None
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_the_page_sits_between_the_bars_and_a_toggle_never_resizes_it(novel):
+    import flet as ft
+
+    from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT
+    from test_reader import _screen
+
+    async def scenario():
+        screen = _screen(novel, route="/reader/ab12cd34ef56?ch=1")
+        await screen.open()
+        assert BOTTOM_BAR_HEIGHT == 76 and TOP_BAR_HEIGHT == 84
+        slot = screen.page_slot
+        assert slot.padding == ft.Padding.only(top=TOP_BAR_HEIGHT, bottom=BOTTOM_BAR_HEIGHT)
+        bottom_rows = screen.chrome.bottom.content.content.controls
+        assert sum(c.height for c in bottom_rows) + screen.chrome.bottom.padding.top == BOTTOM_BAR_HEIGHT
+        width, height = screen._size()
+        size = screen._page_size()
+        assert size == (width, height - TOP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT)
+        assert (screen.fallback.width, screen.fallback.height) == size
+        hint = rm.capture_hint(screen.page_no, screen.page_count)
+        for _ in range(2):  # the bars hide and show again: same page area, same position, no re-render
+            screen.chrome.toggle()
+            assert slot.padding == ft.Padding.only(top=TOP_BAR_HEIGHT, bottom=BOTTOM_BAR_HEIGHT)
+            assert screen._page_size() == size
+        assert rm.capture_hint(screen.page_no, screen.page_count) == hint and screen.chrome.visible
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_the_theme_row_scrolls_only_when_the_selected_circle_is_off_its_first_screen():
+    from glossarion_mobile.ui.reader.aa_sheet import CIRCLE, CIRCLE_GAP, PANEL_WIDTH, circles_in_view, reveal_offset
+
+    shown = circles_in_view(PANEL_WIDTH)
+    assert shown == 5  # 360 dp card: padding, the ⋯ button, five whole circles
+    assert circles_in_view(412 - 16) == 6 and circles_in_view(100) == 1
+    for index in range(shown):
+        assert reveal_offset(index, PANEL_WIDTH) is None  # Book stays in view
+    assert reveal_offset(shown, PANEL_WIDTH) == CIRCLE + CIRCLE_GAP  # one step: the selection at the row's end
+    assert reveal_offset(shown + 3, PANEL_WIDTH) == 4 * (CIRCLE + CIRCLE_GAP)
+
+
+@needs_flet
+def test_the_card_scrolls_its_theme_row_only_for_a_selection_past_the_first_screen(novel):
+    from test_reader import _screen
+
+    async def scenario():
+        screen = _screen(novel, route="/reader/ab12cd34ef56?ch=1")
+        await screen.open()
+        scrolls = []
+
+        async def record(self, **kwargs):
+            scrolls.append(kwargs)
+
+        names = [p["name"] for p in rm.style_preset_choices({})]
+        for name, expected in (("Cyberpunk Neon", []), ("Gothic Horror", [{"offset": 4 * 48.0, "duration": 0}])):
+            screen._apply_settings({"style_preset": name}, "all", save=False)
+            screen.open_aa()
+            sheet = screen.aa_sheet
+            assert sheet.card_width == 360 and sheet.selected_index() == 1 + names.index(name)
+            sheet.swatch_row.scroll_to = types.MethodType(record, sheet.swatch_row)
+            await sheet.reveal_selected()
+            assert scrolls == expected, name
+            scrolls.clear()
+            screen.close_aa()
+        screen.page.width = 380  # a narrow phone: the card is the screen less its margins
+        screen.open_aa()
+        assert screen.aa_sheet.card_width == 380 - 16 and screen.aa_sheet.container.width is None
+        screen.close_aa()
+        screen.dispose()
+
+    asyncio.run(scenario())

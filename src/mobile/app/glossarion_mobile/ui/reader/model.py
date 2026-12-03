@@ -85,6 +85,8 @@ __all__ = [
     "style_preset_choices",
     "preset_stylesheet",
     "page_colours",
+    "bar_colours",
+    "colour_is_dark",
     "BASE_FONT_SIZE",
     "READER_PREFS_VERSION",
     "override_css",
@@ -436,6 +438,31 @@ def _hex_colour(value: Any) -> Optional[str]:
 def _contrast(colour: str) -> str:
     red, green, blue = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
     return "#000000" if (red * 299 + green * 587 + blue * 114) / 1000 > 140 else "#ffffff"
+
+
+def colour_is_dark(colour: Any) -> bool:
+    """True for a dark page colour (the one ``_contrast`` gives white text); a colour we cannot read counts as dark."""
+    text = _hex_colour(colour)
+    return text is None or _contrast(text[:7]) == "#ffffff"
+
+
+def _mix(colour: str, target: int, amount: float) -> str:
+    channels = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return "#" + "".join(f"{round(c + (target - c) * amount):02x}" for c in channels)
+
+
+#: How far the bars move from the page colour: towards white on a dark page, towards black on a light one.
+BAR_SHIFT_DARK = 0.07
+BAR_SHIFT_LIGHT = 0.05
+
+
+def bar_colours(page: Any, text: Any = None) -> tuple:
+    """``(bar colour, icon / text colour)`` for the Reader's bars over a page in ``page`` / ``text``: the page
+    colour shifted a little (so the bars still read as bars) and the page's own text colour. Opaque ``#rrggbb``."""
+    bg = (_hex_colour(page) or "#1e1e1e")[:7]
+    fg = (_hex_colour(text) or _contrast(bg))[:7]
+    dark = colour_is_dark(bg)
+    return _mix(bg, 255 if dark else 0, BAR_SHIFT_DARK if dark else BAR_SHIFT_LIGHT), fg
 
 
 def page_colours(css: str) -> Optional[tuple]:

@@ -1100,7 +1100,11 @@ def test_reader_screen_opens_natively_and_handles_page_events(novel):
         assert screen.selection.visible and screen.selection.text == "rain"
         assert screen.selection.web_chip.label.value == "Define on web"
         screen.handle_payload({"type": "selrect", "seq": 6, "doc": "d1", "x": 0.2, "y": 0.5, "w": 0.1, "h": 0.03})
-        assert screen.selection.container.top == pytest.approx(0.5 * 860 - 60)
+        from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT
+
+        # the page area sits between the bars: the rect is a fraction of it, moved down by the top bar
+        page_height = 860 - TOP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT
+        assert screen.selection.container.top == pytest.approx(TOP_BAR_HEIGHT + 0.5 * page_height - 60)
         screen.handle_payload({"type": "selection", "seq": 7, "text": "", "doc": "d1"})
         assert not screen.selection.visible
         screen.handle_payload({"type": "scale", "seq": 8, "scale": 1.3, "chapter": 1})  # +2 pt, saved
@@ -1902,6 +1906,7 @@ def test_native_reader_edge_taps_turn_chapters(novel, monkeypatch):
     import flet as ft
 
     from glossarion_mobile.ui.reader import fallback_view as fv
+    from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT
 
     monkeypatch.setattr(fv, "PAGE_SCROLL_MS", 5)
     monkeypatch.setattr(fv, "PAGE_SETTLE", 0.01)
@@ -1942,7 +1947,8 @@ def test_native_reader_edge_taps_turn_chapters(novel, monkeypatch):
         screen.settings = screen.settings.with_changes(tap_zones=True)  # the reader turned "Tap edges" on
         screen._on_fallback_tap("next")                     # a short chapter: the first tap turns it
         assert await settle(shown(1))
-        assert (None, 0.9 * 860) in list_state["calls"]
+        page_height = 860 - TOP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT  # the page area between the bars
+        assert (None, 0.9 * page_height) in list_state["calls"]
         # a second quick tap while the next chapter is still being drawn never skips that chapter
         task = asyncio.ensure_future(screen.go_chapter(2))
         await asyncio.sleep(0)
@@ -1957,7 +1963,7 @@ def test_native_reader_edge_taps_turn_chapters(novel, monkeypatch):
         list_state["extent"] = 5000.0                       # a long chapter: the tap scrolls a screen
         screen._on_fallback_tap("next")
         await asyncio.sleep(0.2)
-        assert screen.index == 1 and list_state["pixels"] == pytest.approx(774.0)
+        assert screen.index == 1 and list_state["pixels"] == pytest.approx(0.9 * page_height)
         list_state["pixels"] = 5000.0                       # the reader reached its end
         screen.fallback._on_scroll(types.SimpleNamespace(pixels=5000.0, min_scroll_extent=0.0,
                                                          max_scroll_extent=5000.0))

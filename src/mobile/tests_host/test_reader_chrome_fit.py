@@ -99,7 +99,7 @@ def test_there_is_no_bottom_action_row_and_no_separate_progress_lines():
         assert not hasattr(chrome, name), name
     column = chrome.bottom.content.content
     assert len(column.controls) == 2  # the title / page strip and the slider under it
-    strip, slider_row = column.controls
+    strip, slider_row = (c.content for c in column.controls)  # each row in a fixed-height box (BOTTOM_BAR_HEIGHT)
     assert strip.controls == [chrome.chapter_title, chrome.page_text] and slider_row.controls == [chrome.slider]
 
 
