@@ -80,10 +80,16 @@ __all__ = [
     "font_stack",
     "is_paged",
     "mode_availability",
+    "migrate_reader_prefs",
+    "percent_for_size",
+    "style_preset_choices",
+    "preset_stylesheet",
+    "page_colours",
+    "BASE_FONT_SIZE",
+    "READER_PREFS_VERSION",
     "override_css",
     "page_from_hint",
-    "page_label",
-    "progress_label",
+    "page_position",
     "py_round",
     "resolve_settings",
     "resume_label",
@@ -182,7 +188,8 @@ DEFAULTS = {
 #: Mobile-only reader switches (Prefs ``reader_prefs``; never written to config.json).
 MOBILE_DEFAULTS = {
     "follow_app_theme": False,
-    "tap_zones": True,
+    "style_preset": "",  # an interactive style preset forced over the book's own CSS ("" = the Book's own)
+    "tap_zones": False,  # pages turn by swiping; a side tap only shows / hides the bars unless this is on
     "page_turn": True,  # slide the page on a turn (UI "Page turn animation"; off under Reduce motion too)
     "keep_screen_on": False,
     "show_progress": True,
@@ -190,6 +197,8 @@ MOBILE_DEFAULTS = {
     "margins": 16,  # dp of horizontal page padding (UI_SPEC: 16-20 dp)
 }
 MARGIN_RANGE = (8, 40)
+READER_PREFS_VERSION = 2  # 2: tap-zone paging became opt-in (see ``migrate_reader_prefs``)
+BASE_FONT_SIZE = 14  # pt; the text-size control shows the size as a percent of this (14 pt = 100 %)
 #: One page turn's slide (the paged page, and a chapter page entering from the side it was turned from).
 PAGE_TURN_MS = 260
 
@@ -240,6 +249,7 @@ class ReaderSettings:
     show_raw: bool = DEFAULTS["show_raw"]
     native_toc: bool = DEFAULTS["native_toc"]
     follow_app_theme: bool = MOBILE_DEFAULTS["follow_app_theme"]
+    style_preset: str = MOBILE_DEFAULTS["style_preset"]
     tap_zones: bool = MOBILE_DEFAULTS["tap_zones"]
     page_turn: bool = MOBILE_DEFAULTS["page_turn"]
     keep_screen_on: bool = MOBILE_DEFAULTS["keep_screen_on"]
@@ -276,6 +286,8 @@ def coerce_setting(key: str, value: Any, theme_count: int = 6) -> Any:
         return value if value in LAYOUTS else LAYOUT_SINGLE
     if key == "margins":
         return _clamp_margin(value)
+    if key == "style_preset":
+        return str(value or "").strip()
     return bool(value)
 
 
@@ -307,6 +319,30 @@ def resolve_settings(
         values[name] = coerce_setting(name, raw, theme_count)
     overridden = frozenset(k for k in overrides if k in CONFIG_KEYS or k in MOBILE_DEFAULTS)
     return ReaderSettings(**values, overridden=overridden)
+
+
+def migrate_reader_prefs(data: Optional[Mapping[str, Any]]) -> Optional[dict]:
+    """One-time migration of Prefs ``reader_prefs``: the new dict when it has to be saved, else ``None``.
+
+    Tap-zone paging used to be on by default and turned a page on any side tap. It is off by default
+    now, so a stored ``tap_zones: true`` from before this version is dropped once (the reader can turn
+    it on again; the choice is kept from then on).
+    """
+    stored = dict(data or {})
+    try:
+        version = int(stored.get("version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    if version >= READER_PREFS_VERSION:
+        return None
+    stored.pop("tap_zones", None)
+    stored["version"] = READER_PREFS_VERSION
+    return stored
+
+
+def percent_for_size(font_size: Any) -> int:
+    """The text-size control's value: ``font_size`` pt as a percent of ``BASE_FONT_SIZE``."""
+    return int(round(clamp_font_size(font_size) * 100 / BASE_FONT_SIZE))
 
 
 def config_updates(changes: Mapping[str, Any], *, theme_count: int = 6) -> dict:
@@ -382,6 +418,54 @@ def _css_color(value: Any, fallback: str) -> str:
     return fallback
 
 
+def _presets() -> Any:
+    """The desktop's ``interactive_css_presets`` (bundled with the app; imported when first needed)."""
+    import interactive_css_presets
+
+    return interactive_css_presets
+
+
+def _hex_colour(value: Any) -> Optional[str]:
+    """``#rrggbb`` (or ``#rrggbbaa``) for a CSS hex colour, else ``None`` (names, ``rgb()`` and gradients are not read)."""
+    text = _css_color(value, "")
+    if len(text) in (4, 5):  # #rgb / #rgba
+        text = "#" + "".join(c * 2 for c in text[1:])
+    return text or None
+
+
+def _contrast(colour: str) -> str:
+    red, green, blue = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return "#000000" if (red * 299 + green * 587 + blue * 114) / 1000 > 140 else "#ffffff"
+
+
+def page_colours(css: str) -> Optional[tuple]:
+    """``(page colour, text colour)`` of an interactive style (its ``.glx-book`` rule), or ``None`` when it sets no page colour."""
+    page, text = _presets().page_colours(css)
+    page, text = _hex_colour(page), _hex_colour(text)
+    return (page, text or _contrast(page)) if page else None
+
+
+def style_preset_choices(config: Optional[Mapping[str, Any]] = None) -> list:
+    """The interactive style presets (built-in, then the user's own) as ``[{"name", "bg", "fg"}]``: each preset's
+    page colour and text colour, for the theme circles. ``config`` is read for the user's presets."""
+    presets = _presets()
+    out = []
+    for name in presets.preset_names(config):
+        css = presets.preset_css(config, name) or ""
+        colours = page_colours(presets.stylesheet_text(css)[0])
+        out.append({"name": name, "bg": colours[0] if colours else "#808080",
+                    "fg": colours[1] if colours else "#ffffff"})
+    return out
+
+
+def preset_stylesheet(config: Optional[Mapping[str, Any]], name: str) -> str:
+    """The text a page carries when preset ``name`` is forced over the book's own style (what a book's
+    ``glossarion_interactive.css`` would hold); '' for no name or an unknown one."""
+    presets = _presets()
+    css = presets.preset_css(config, name) if name else None
+    return presets.stylesheet_text(css)[0] if css else ""
+
+
 def override_css(theme: Mapping[str, Any], settings: ReaderSettings, *, layout: Optional[str] = None,
                  font_faces: Optional[Mapping[str, str]] = None, book_style: bool = False) -> str:
     """The live ``<style id="glrdr-live">`` text: theme colours + typography + page margins.
@@ -389,9 +473,10 @@ def override_css(theme: Mapping[str, Any], settings: ReaderSettings, *, layout: 
     Applied with ``GLRDR.applyStyle(css)`` on every Aa change (no reload) and baked into
     every new document, so a re-rendered chapter looks like the live preview.
 
-    ``book_style``: the book carries its own interactive style (``glossarion_interactive.css``), so the
-    theme's colours (page, headings, links) are left out: this style comes after the book's and its
-    ``!important`` colours would repaint the style. Typography and margins still follow Aa.
+    ``book_style``: an interactive style is in force: the book's own (``glossarion_interactive.css``) or a
+    preset forced over it (``settings.style_preset``). The theme's colours (page, headings, links) are
+    left out: this style comes after the style's and its ``!important`` colours would repaint it.
+    Typography and margins still follow Aa.
     """
     layout = layout or settings.layout
     bg = _css_color(theme.get("bg"), "#1e1e1e")
@@ -567,15 +652,10 @@ def book_percent(index: int, fraction: float, total: int) -> int:
     return max(0, min(100, int(math.floor(value * 100 + 1e-9))))
 
 
-def progress_label(display_number: Any, total: int, percent: int) -> str:
-    """Bottom bar: ``"Ch 12/48 · 43%"``."""
-    return f"Ch {display_number}/{total} · {percent}%"
-
-
-def page_label(page: int, count: int, spread: int = 1) -> str:
-    """Paged layouts: ``"Page 3/9"`` (1-based; a spread shows its first page)."""
+def page_position(page: int, count: int) -> str:
+    """Bottom bar, paged layouts: ``"3/9"`` (1-based; a spread shows its first page)."""
     count = max(1, int(count or 1))
-    return f"Page {min(count, max(0, int(page or 0)) + 1)}/{count}"
+    return f"{min(count, max(0, int(page or 0)) + 1)}/{count}"
 
 
 def resume_label(display_number: Any, percent: int) -> str:

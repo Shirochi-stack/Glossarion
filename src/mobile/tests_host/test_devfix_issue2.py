@@ -410,7 +410,7 @@ def test_library_txt_books_open_in_the_reader(app_env, tmp_path):
             assert [r.title for r in screen.toc.rows] == session.titles()
             assert len(screen.toc.list_view.controls) == count
             assert screen.chrome.book_title.value and screen.chrome.chapter_title.value == "Section 1"
-            assert screen.chrome.progress_text.value.startswith(f"Ch 1/{count}")
+            assert screen.chrome.slider.value == 0 and screen.chrome.slider.max == count - 1
             # the page the WebView loaded is the first section, decoded
             shown = await run.shown_text(screen)
             assert "제1화 기사의 귀환 (1)" in shown and "[1-1]" in shown and REPLACEMENT not in shown
@@ -422,7 +422,7 @@ def test_library_txt_books_open_in_the_reader(app_env, tmp_path):
                                    "paginated": True})
             screen.handle_payload({"type": "page", "seq": 2, "page": 3, "count": 6, "chapter": 0, "reason": "next"})
             assert (screen.page_no, screen.page_count) == (3, 6)
-            assert screen.chrome.page_text.value == "Page 4/6"
+            assert screen.chrome.page_text.value == "4/6"
             # past the last page: the next section loads into the same WebView
             webview = screen.webview
             shown = await run.turn(screen, lambda: screen.handle_payload(
@@ -431,9 +431,9 @@ def test_library_txt_books_open_in_the_reader(app_env, tmp_path):
             assert "[1-1]" not in shown and screen.chrome.chapter_title.value == "Section 2"
             second = _plain(session.chapter_html(1))
             assert second.split()[0] in shown
-            # ▶ (the bottom bar) -> Section 3
+            # the next chapter (a swipe past the edge, the slider) -> Section 3
             screen.chrome.set_visible(True)
-            await run.turn(screen, lambda: run.driver.tap(key="reader-next"), 2)
+            await run.turn(screen, lambda: screen.go_chapter(2, enter=1), 2)
             # a Chapters row -> the last section
             last = count - 1
             await run.turn(screen, lambda: screen._on_toc_row(screen.toc.rows[last]), last)
@@ -490,7 +490,7 @@ def test_library_txt_books_open_in_the_reader(app_env, tmp_path):
             cp_all = " ".join(_plain(cp_session.chapter_html(i)) for i in range(cp_session.count))
             assert REPLACEMENT not in cp_all and "똠방각하의 하루" in cp_all and "쀍 햏" in cp_all
             assert "똠방각하의 하루" in await run.shown_text(cp_screen)
-            assert cp_screen.chrome.mode_buttons.visible is False  # plain text: no Original / Bilingual
+            assert cp_screen.chrome.mode_button.visible is False  # plain text: no Original / Bilingual
             assert cp_session.available_modes(0)[rm.TRANSLATED]
             cp_screen.dispose()
             await run.back()
@@ -640,7 +640,7 @@ def test_txt_translation_workspace_reads_translated_original_and_bilingual(app_e
             assert session.plan.mode == "workspace" and session.plan.source_kind == "txt"
             assert session.count == len(sections)
             assert session.filenames == [s["filename"] for s in sections]
-            assert session.has_alternate and screen.chrome.mode_buttons.visible
+            assert session.has_alternate and screen.chrome.mode_button.visible
             # the text-mode position (Section 2 of the Reader's own layout) maps to the same place
             position = await asyncio.to_thread(session.position_from_pref, saved)
             wanted = rm.book_percent(1, float(saved["fraction"]), text_count)

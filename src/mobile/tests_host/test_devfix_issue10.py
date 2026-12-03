@@ -508,10 +508,9 @@ async def _turn(turns, client, action, index: int, **kwargs: Any) -> dict:
 
 
 async def _press(phone, screen: Any, mode: str) -> None:
-    """A SegmentedButton tap as Flutter sends it: ``selected`` patched first, then the ``change`` event."""
-    buttons = screen.chrome.mode_buttons
-    phone.session.apply_patch(buttons._i, {"selected": [mode]})
-    await phone.session.dispatch_event(buttons._i, "change", [mode])
+    """A row of the mode menu tapped, as Flutter sends it (a ``click`` event)."""
+    item = screen.chrome.mode_items[mode]
+    await phone.session.dispatch_event(item._i, "click", None)
 
 
 class _HeldEvents(list):

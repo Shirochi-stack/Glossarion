@@ -8,18 +8,16 @@ Output, Files › Reader, a chat's raw attachment, Open with - even when that fi
 EPUB, raw EPUB or the Library EPUB itself (``reader_view.open_more``: ``not self.args.get("path")`` and
 ``ReaderFeature.has_book_page``).
 
-Now the top bar has ⓘ Book Details (key ``reader-details``) next to search, and ⋯ starts with "Open Book
-Details" (the Library card ⋯ / desktop label). Both open the book's Book page over the Reader, so Back returns
-to the same page: the Library row the Reader was opened on, else the row a file opened by path belongs to
+Now ⋯ has "Open Book Details" (the Library card ⋯ / desktop label; the top bar's ⓘ moved into it with the
+Lithium-style bars). It opens the book's Book page over the Reader, so Back returns to the same page: the Library row the Reader was opened on, else the row a file opened by path belongs to
 (``library.feature.library_book_for_path``: its own file / workspace, compiled output, a file in its workspace,
 its raw), else an EPUB / TXT / workspace's own Book page (the Library synthesises its row: the EPUB's
-details). A file with no Book page (a single HTML / Markdown file) keeps ⓘ visible, dimmed; the tap and the
-⋯ row say why. A Library that was never scanned is scanned quietly first. On a tablet the Book page is a
+details). A file with no Book page (a single HTML / Markdown file) has the ⋯ row dimmed with the reason. A Library that was never scanned is scanned quietly first. On a tablet the Book page is a
 main-area screen, so the full-screen Reader closes first.
 
 The real-app test drives the app on the fake Flet session (real LibraryService, Library scan, Reader, Book
-page) like the phone: Reader on a compiled EPUB by path › tap ⓘ › the book's Book page › Back › the same
-Reader at the same chapter; a loose EPUB's ⓘ shows that EPUB's details. Real data is never touched (storage,
+page) like the phone: Reader on a compiled EPUB by path › ⋯ › Open Book Details › the book's Book page › Back › the same
+Reader at the same chapter; a loose EPUB's row shows that EPUB's details. Real data is never touched (storage,
 Library, Output, HOME / USERPROFILE / APPDATA / LOCALAPPDATA under tmp_path; GLOSSARION_HTTP_LOG=0).
 
 Run from src/mobile (mobile venv):
@@ -273,7 +271,7 @@ def test_open_book_details_pushes_the_book_page_and_closes_the_reader_first_on_a
 
 
 # =====================================================================================
-# The Reader screen: ⓘ in the top bar and ⋯ › Open Book Details
+# The Reader screen: ⋯ › Open Book Details
 # =====================================================================================
 
 
@@ -315,7 +313,7 @@ def _reader_app(tmp_path, books, *, scanned=True):
 
 
 def _top_keys(screen) -> list:
-    row = screen.chrome.top.content.content.content.controls[0]  # SafeArea > press guard > Column
+    row = screen.chrome.top.content.content.controls[0]  # SafeArea > Column
     return [getattr(c, "key", None) for c in row.controls]
 
 
@@ -333,11 +331,10 @@ async def _open_screen(env, book=None, path=None):
 
 
 @needs_flet
-def test_reader_top_bar_and_menu_open_the_book_details_of_a_file_opened_by_path(tmp_path, reader_cores):
+def test_reader_menu_opens_the_book_details_of_a_file_opened_by_path(tmp_path, reader_cores):
     """The owner's case: the Reader on a Library book's compiled EPUB, opened by path (the card ⋯ "📖 Open
-    Translated EPUB", Book page › Output). Before the fix: no top-bar control, and ⋯ › "Open Book page" was
-    disabled "Not a Library book"."""
-    from glossarion_mobile.ui.reader.chrome import DETAILS_TOOLTIP
+    Translated EPUB", Book page › Output). Before the fix ⋯ › "Open Book page" was disabled "Not a Library
+    book"."""
     from glossarion_mobile.ui.reader.reader_view import DETAILS_LABEL
 
     books = _books(tmp_path)
@@ -347,27 +344,19 @@ def test_reader_top_bar_and_menu_open_the_book_details_of_a_file_opened_by_path(
     async def scenario():
         screen = await _open_screen(env, path=str(books.golf_compiled))
         assert screen.bid != golf_bid and screen.details == (golf_bid, "")
-        # ⓘ sits in the top bar, between the Chapters button and search, at full strength
-        keys = _top_keys(screen)
-        assert keys[0] == "reader-back" and keys[2:] == ["reader-toc", "reader-details", "reader-search",
-                                                         "reader-more"], keys
-        button = screen.chrome.details_button
-        assert button.tooltip == DETAILS_TOOLTIP and button.icon_color is None and not button.disabled
-        # the tap: the book's Book page (its Overview: no tab), the reading position saved first
-        env.navigated.clear()
-        button.on_click(None)
-        assert await _wait(lambda: env.navigated, 5)
-        assert env.navigated == [("library.book", {"bid": golf_bid})]
-        assert env.app.prefs.reader_position(screen.bid) is not None
-        # ⋯ starts with "Open Book Details" (the Library card ⋯ label), available
+        # the top bar has no ⓘ any more: Book Details is a row of ⋯
+        assert "reader-details" not in _top_keys(screen)
+        # ⋯ has "Open Book Details" (the Library card ⋯ label), available
         menu = screen.open_more()
-        first = menu.items[0]
-        assert first.label == DETAILS_LABEL and first.disabled_reason is None
+        first = next(item for item in menu.items if item.label == DETAILS_LABEL)
+        assert first.disabled_reason is None
         assert "Open Book page" not in [item.label for item in menu.items]
+        # the tap: the book's Book page (its Overview: no tab), the reading position saved first
         env.navigated.clear()
         menu._on_select(None, first)
         assert await _wait(lambda: env.navigated, 5)
         assert env.navigated == [("library.book", {"bid": golf_bid})]
+        assert env.app.prefs.reader_position(screen.bid) is not None
         screen.dispose()
 
         # a Library row (the card's ▶ Continue, the Book page's Start reading): its own Book page
@@ -385,9 +374,9 @@ def test_reader_top_bar_and_menu_open_the_book_details_of_a_file_opened_by_path(
 
 
 @needs_flet
-def test_a_file_without_a_book_page_keeps_the_button_and_says_why(tmp_path, reader_cores):
-    from glossarion_mobile.ui.reader.chrome import DETAILS_TOOLTIP
+def test_a_file_without_a_book_page_dims_the_row_and_says_why(tmp_path, reader_cores):
     from glossarion_mobile.ui.reader.feature import DETAILS_NOT_A_BOOK
+    from glossarion_mobile.ui.reader.reader_view import DETAILS_LABEL, DETAILS_TOOLTIP
 
     books = _books(tmp_path)
     env = _reader_app(tmp_path, books)
@@ -395,11 +384,9 @@ def test_a_file_without_a_book_page_keeps_the_button_and_says_why(tmp_path, read
     async def scenario():
         screen = await _open_screen(env, path=str(books.loose_md))
         assert screen.details == (None, DETAILS_NOT_A_BOOK)
-        button = screen.chrome.details_button
-        assert "reader-details" in _top_keys(screen) and not button.disabled  # visible, tappable
-        assert button.tooltip == DETAILS_NOT_A_BOOK and button.icon_color is not None  # dimmed
+        assert "reader-details" not in _top_keys(screen)
         menu = screen.open_more()
-        assert menu.items[0].disabled_reason == DETAILS_NOT_A_BOOK
+        assert next(i for i in menu.items if i.label == DETAILS_LABEL).disabled_reason == DETAILS_NOT_A_BOOK
         shown = len(env.app.page.dialogs)
         assert await screen.open_book_details() is None
         assert env.navigated == []
@@ -413,8 +400,10 @@ def test_a_file_without_a_book_page_keeps_the_button_and_says_why(tmp_path, read
 
 @needs_flet
 def test_a_tap_before_the_lookup_finished_waits_for_it(tmp_path, reader_cores):
-    """ⓘ right after the book opened, while an unscanned Library is still being scanned: the tap waits for
+    """⋯ › Open Book Details right after the book opened, while an unscanned Library is still being scanned: the tap waits for
     the lookup (no second scan) and opens the book's Book page."""
+    from glossarion_mobile.ui.reader.reader_view import DETAILS_LABEL
+
     books = _books(tmp_path)
     env = _reader_app(tmp_path, books, scanned=False)
     gate = asyncio.Event
@@ -439,7 +428,7 @@ def test_a_tap_before_the_lookup_finished_waits_for_it(tmp_path, reader_cores):
         env.navigated.clear()  # the Reader's own route
         assert await _wait(lambda: state["scans"] == 1, 5)
         assert screen.details is None  # still looking: the ⋯ row stays available
-        assert screen.open_more().items[0].disabled_reason is None
+        assert next(i for i in screen.open_more().items if i.label == DETAILS_LABEL).disabled_reason is None
         tap = asyncio.ensure_future(screen.open_book_details())
         await asyncio.sleep(0.1)
         assert not tap.done() and env.navigated == []
@@ -473,19 +462,15 @@ def _texts(control, out=None) -> list:
 
 
 async def _show_chrome(uf, reader) -> None:
-    """The bars after the Reader's auto-hide (patched to 0 s, so it cannot fire between this and a tap): a
-    centre tap shows them again; past the fade's late hide."""
-    assert await uf._wait(lambda: not reader.chrome.visible, timeout=10), "the bars never auto-hid"
-    reader.chrome.auto_hide = None  # shown again for the test to use; the auto-hide is test_reader_menus_foldable's
-    reader.chrome.set_visible(True)
+    """The bars are up from the moment the book opens and stay (no auto-hide): let the first render settle."""
     await asyncio.sleep(0.25)
     assert reader.chrome.visible and reader.chrome.top.visible
 
 
-def _no_auto_hide_delay(monkeypatch) -> None:
-    from glossarion_mobile.ui.reader import reader_view
-
-    monkeypatch.setattr(reader_view, "CHROME_AUTO_HIDE", 0.0)
+async def _tap_details(driver) -> None:
+    """ONE row tap on ⋯ › Open Book Details, through the Flet session (the ⋯ sheet opens first)."""
+    await driver.tap(key="reader-more", timeout=15)
+    await driver.tap(key="reader-more-details", timeout=15)
 
 
 def _foundations():
@@ -512,7 +497,6 @@ def test_reader_book_details_in_the_real_app_and_back_returns_to_the_same_page(a
     import library_core as lc
 
     _isolate(monkeypatch, tmp_path)
-    _no_auto_hide_delay(monkeypatch)
     uf = _foundations()
     d5 = _devfix5()
     from host_tester import PyTester
@@ -552,7 +536,7 @@ def test_reader_book_details_in_the_real_app_and_back_returns_to_the_same_page(a
             await reader.go_chapter(1)
             assert await uf._wait(lambda: reader.index == 1, timeout=10)
             reader_routes = [e.route for e in app.shell.stack]
-            await driver.tap(key="reader-details", timeout=15)  # a real click through the Flet session
+            await _tap_details(driver)  # real clicks through the Flet session
             assert await uf._wait(lambda: isinstance(app.shell.top_screen, BookPageScreen), timeout=15), \
                 [e.route for e in app.shell.stack]
             book_page = app.shell.top_screen
@@ -564,7 +548,7 @@ def test_reader_book_details_in_the_real_app_and_back_returns_to_the_same_page(a
             await d5._back_once(app, session, page)
             assert await uf._wait(lambda: app.shell.top_screen is reader, timeout=10), [e.route for e in app.shell.stack]
             assert not reader.disposed and reader.index == 1 and reader.state == "ready"
-            # ⋯ › Open Book Details (the sheet's first row) does the same
+            # ⋯ › Open Book Details by its label does the same
             assert reader.chrome.visible
             await driver.tap(key="reader-more", timeout=15)
             await driver.tap(text=DETAILS_LABEL, timeout=15)
@@ -581,7 +565,7 @@ def test_reader_book_details_in_the_real_app_and_back_returns_to_the_same_page(a
             # ---- a loose EPUB (no Library book): its own Book page shows that EPUB's details ---------------
             reader = await open_reader(loose)
             assert reader.details == (reader.bid, "")
-            await driver.tap(key="reader-details", timeout=15)
+            await _tap_details(driver)
             assert await uf._wait(lambda: isinstance(app.shell.top_screen, BookPageScreen), timeout=15)
             book_page = app.shell.top_screen
             assert book_page.bid == reader.bid and _norm(book_page.book["path"]) == _norm(loose)
@@ -593,7 +577,7 @@ def test_reader_book_details_in_the_real_app_and_back_returns_to_the_same_page(a
             await d5._back_once(app, session, page)
             assert await uf._wait(lambda: reader.disposed, timeout=10)
 
-            # ---- Book page › Start reading › ⓘ: the Book page under the Reader is the one shown ----------------
+            # ---- Book page › Start reading › ⋯ › Open Book Details: the Book page under the Reader is the one shown ----------------
             # (the shell returns to a screen already on the stack, UI_SPEC §1.2; the position is saved)
             app.navigate_to("library.book", {"bid": alpha_bid})
             assert await uf._wait(lambda: isinstance(app.shell.top_screen, BookPageScreen), timeout=15)
@@ -605,7 +589,7 @@ def test_reader_book_details_in_the_real_app_and_back_returns_to_the_same_page(a
             assert await uf._wait(lambda: reader.state == "ready" and reader.details is not None, timeout=30)
             assert reader.details == (alpha_bid, "")
             await _show_chrome(uf, reader)
-            await driver.tap(key="reader-details", timeout=15)
+            await _tap_details(driver)
             assert await uf._wait(lambda: app.shell.top_screen is book_page and reader.disposed, timeout=15), \
                 [e.route for e in app.shell.stack]
             assert [e.route for e in app.shell.stack].count(f"/library/book/{alpha_bid}") == 1
@@ -618,14 +602,13 @@ def test_reader_book_details_in_the_real_app_and_back_returns_to_the_same_page(a
 
 @needs_session
 def test_on_a_tablet_the_reader_makes_way_for_the_book_page(app_env, tmp_path, monkeypatch):
-    """1280 dp: the Book page is a main-area screen and the Reader a full-screen View over it, so ⓘ closes the
+    """1280 dp: the Book page is a main-area screen and the Reader a full-screen View over it, so ⋯ › Open Book Details closes the
     Reader (its position saved) and the Book page is what the reader sees - not a page behind the Reader."""
     if not all(_has(m) for m in ("library_core", "reader_doc", "progress_core", "ebooklib")):
         pytest.skip("the shared Library / Reader cores are not importable here")
     import library_core as lc
 
     _isolate(monkeypatch, tmp_path)
-    _no_auto_hide_delay(monkeypatch)
     uf = _foundations()
     d5 = _devfix5()
     from host_tester import PyTester
@@ -648,7 +631,7 @@ def test_on_a_tablet_the_reader_makes_way_for_the_book_page(app_env, tmp_path, m
             service = app.library
             alpha = next(b for b in service.snapshot.all_books() if _norm(b.get("output_folder") or "") == _norm(alpha_ws))
             driver = UiDriver(PyTester(session, page), poll_ms=50, log=lambda *_a: None)
-            await driver.tap(key="reader-details", timeout=15)
+            await _tap_details(driver)
             assert await uf._wait(lambda: isinstance(app.shell.top_screen, BookPageScreen), timeout=15)
             book_page = app.shell.top_screen
             assert book_page.bid == service.bid_for(alpha) and reader.disposed

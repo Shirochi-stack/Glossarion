@@ -185,6 +185,24 @@ def test_page_rule_takes_the_last_glx_book_colors_and_ignores_images_and_other_r
     assert presets.page_rule('') == ''
 
 
+def test_page_colors_are_the_last_glx_book_background_and_text_color_or_none():
+    css = ".glx-book { background-color: #102030; color: #eee; }\n.glx-book { background: #405060; }"
+    assert presets.page_colours(css) == ('#405060', '#eee')
+    assert presets.page_colours(".glx-book { background-image: linear-gradient(#000, #111); }") == (None, None)
+    assert presets.page_colours('') == (None, None)
+    assert presets.page_colours(presets.scope_css(presets.BUILTIN_PRESETS['Halgakos Rose'])[0]) == ('#1f1418', '#f6e7ea')
+
+
+def test_stylesheet_text_is_the_scoped_style_plus_the_reader_rules_a_book_file_holds(tmp_path):
+    css = presets.BUILTIN_PRESETS['Classic Book']
+    text, warnings = presets.stylesheet_text(css)
+    scoped = presets.scope_css(css)[0]
+    assert not warnings and text == scoped + presets.reader_rules(scoped)
+    path, _ = presets.write_book_stylesheet(str(tmp_path), css)
+    with open(path, encoding='utf-8') as handle:
+        assert handle.read() == text
+
+
 def test_a_user_style_written_to_a_book_also_gets_its_page_rule(tmp_path):
     path, warnings = presets.write_book_stylesheet(str(tmp_path), "body { background: #102030; color: #f0f0f0; }")
     written = Path(path).read_text(encoding='utf-8')

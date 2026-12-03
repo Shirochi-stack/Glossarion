@@ -1038,12 +1038,10 @@ def book_stylesheet_path(output_dir):
 _PAGE_COLOR_TOKEN_RE = re.compile(r'^(?:#[0-9A-Fa-f]{3,8}|(?:rgb|rgba|hsl|hsla)\([^()]*\)|[A-Za-z]+)$')
 
 
-def page_rule(css):
-    """The page around the chapters: ``html, body`` get the background color and text color of the ``.glx-book``
-    rule (the last one that sets them). Paged e-book readers (Calibre, Apple Books...) paint their page margins with
-    the body's background, so without it a style shows as a box inside the reader's own page color; a chapter the
-    step left unmarked (no ``glx-book`` wrapper) still gets readable text on that page. '' when the stylesheet sets
-    neither. ``css`` is a scoped stylesheet (``scope_css``)."""
+def page_colours(css):
+    """``(background color, text color)`` of the ``.glx-book`` rule (the last one that sets each), ``None`` for one the
+    style does not set. A background that is an image or a gradient does not count. ``css`` is a scoped stylesheet
+    (``scope_css``)."""
     background = color = None
     for prelude, body in _parse_blocks(_COMMENT_RE.sub('', str(css or ''))):
         if body is None or prelude.startswith('@'):
@@ -1061,6 +1059,16 @@ def page_rule(css):
                 background = value
             elif prop == 'color':
                 color = value
+    return background, color
+
+
+def page_rule(css):
+    """The page around the chapters: ``html, body`` get the background color and text color of the ``.glx-book``
+    rule (the last one that sets them). Paged e-book readers (Calibre, Apple Books...) paint their page margins with
+    the body's background, so without it a style shows as a box inside the reader's own page color; a chapter the
+    step left unmarked (no ``glx-book`` wrapper) still gets readable text on that page. '' when the stylesheet sets
+    neither. ``css`` is a scoped stylesheet (``scope_css``)."""
+    background, color = page_colours(css)
     decls = ([f"background-color: {background}"] if background else []) + ([f"color: {color}"] if color else [])
     return _format_rule(['html', 'body'], decls) if decls else ''
 
@@ -1141,12 +1149,19 @@ def reader_rules(css):
     return page_rule(css) + dark_reader_rules(css)
 
 
+def stylesheet_text(css):
+    """``(text, warnings)``: what a book's ``glossarion_interactive.css`` holds for ``css`` — the scoped stylesheet followed by
+    ``reader_rules`` (the page rule and the dark-theme copies: the only rules outside ``.glx-``, made by Glossarion from
+    the style's own colors). A reader that forces a style over a book's own uses the same text."""
+    scoped, warnings = scope_css(css)
+    return scoped + reader_rules(scoped), warnings
+
+
 def write_book_stylesheet(output_dir, css):
     """Write the scoped ``css`` as the book's interactive stylesheet (atomic), followed by ``reader_rules`` (the page
     rule and the dark-theme copies: the only rules outside ``.glx-``, made by Glossarion from the style's own colors).
     Returns ``(path, warnings)``."""
-    scoped, warnings = scope_css(css)
-    scoped += reader_rules(scoped)
+    scoped, warnings = stylesheet_text(css)
     path = book_stylesheet_path(output_dir)
     folder = os.path.dirname(path)
     os.makedirs(folder, exist_ok=True)
@@ -1251,7 +1266,7 @@ __all__ = [
     'INTERACTIVE_FOLDER', 'PLACEHOLDER_IMAGE_URI', 'PRESET_KEY', 'SAMPLE_CHAPTER_HTML', 'STRUCTURAL_CLASSES',
     'STYLESHEET_FILENAME', 'USER_PRESETS_KEY', 'active_preset_name', 'assignable_classes', 'book_stylesheet_path',
     'css_problems', 'defined_classes', 'delete_user_preset', 'duplicate_name', 'extract_css_block',
-    'is_builtin_preset', 'page_rule', 'preset_css', 'preset_name_for_request',
+    'is_builtin_preset', 'page_colours', 'page_rule', 'preset_css', 'preset_name_for_request',
     'preset_names', 'preview_document', 'read_book_stylesheet', 'remove_book_stylesheet', 'save_user_preset',
-    'scope_css', 'unique_preset_name', 'user_presets', 'write_book_stylesheet',
+    'scope_css', 'stylesheet_text', 'unique_preset_name', 'user_presets', 'write_book_stylesheet',
 ]

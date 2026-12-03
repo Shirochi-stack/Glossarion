@@ -1513,15 +1513,13 @@ The job has origin = book. Progress shows on the Book page summary strip, the Jo
 - for the "Lightweight reader" setting;
 - on WebView failures.
 
-**Chrome.** Tapping the centre toggles it, with a 150 ms fade.
-- **Top bar** (translucent `surface` at 92%):
-  - back, then the chapter title over the book title;
-  - **`SegmentedButton` Original · Translated · Bilingual** ("Orig · Trans · Both" under 400 dp);
-  - ⓘ **Book Details** (`reader-details`): the book's Book page (the desktop Book Details), pushed over the Reader so Back returns to the same page. The page is the Library row the Reader was opened on, else the row a file opened by path belongs to (its own file or workspace, compiled EPUB, a file in its workspace, its raw; `library.feature.library_book_for_path`), else an EPUB / TXT / workspace's own Book page. A Library never scanned is scanned quietly first. A single HTML / Markdown file keeps ⓘ visible but dimmed; the tap says why. A Book page already under the Reader is the one shown (§1.2). On a tablet the Reader closes first, so the Book page is not left behind it. Hotfix 3 issue 6: before it, the only route was ⋯ › "Open Book page", disabled for every book opened by path;
-  - search; ⋯ (Open Book Details, Bookmarks, Add bookmark here, Lightweight reader, Share chapter).
-- **Bottom bar:**
-  - chapter `Slider` with haptic ticks, plus "Ch 12/48 · 43%" and "Page 3/9" in paged mode;
-  - icons ◀ prev chapter · ☰ **Chapters** · **Aa** · 🌐 **Translate** · ▶ next chapter.
+**Chrome** (laid out like the Lithium EPUB reader). Tapping the centre toggles it, with a 150 ms fade. The bars stay until the next centre tap: nothing hides them by itself (v9.15.26 had a 1 s auto-hide; the owner rejected it). Pages turn by swiping; a side tap turns a page only with "Tap edges to turn pages" on (off by default; with it off a side tap is a centre tap).
+- **Top bar** (translucent `surface`, opaque): row 1 is back on the left and, on the right, icon buttons at 48 dp:
+  - **Original / Translated / Bilingual** (`reader-mode`, `translate` icon; a `PopupMenuButton` with a check on the current mode, shown only when the book has a second flavour; Bilingual is dimmed with its reason when the chapter lacks a version);
+  - search (`reader-search`); **Reader settings** (`reader-settings`, `format_size` icon: the settings panel below); **Chapters** (`reader-toc`, list icon: the drawer, or the side panel from 720 dp); ⋯ (`reader-more`).
+  - Row 2 is the book title in the title style.
+  - ⋯ lists: Live view (while a live run is open) or Translate this chapter (where the book offers it; a reason dims the row), Open Book Details (the book's Book page, the desktop Book Details, pushed over the Reader so Back returns to the same page; the page is the Library row the Reader was opened on, else the row a file opened by path belongs to, else an EPUB / TXT / workspace's own Book page; a Library never scanned is scanned quietly first; a single HTML / Markdown file has the row dimmed with its reason; on a tablet the Reader closes first), Bookmarks, Add bookmark here, Lightweight reader, Share chapter.
+- **Bottom bar:** one compact strip: the chapter title on the left, the page position on the right ("3/9" in paged layouts, the book percent in scroll layouts when "Show progress %" is on) and the chapter `Slider` under it. Previous / next chapter are a swipe past the chapter's edge, the slider and the Chapters list.
 
 **Modes** (from `library_core.plan_open_reader`, the desktop Book Details decision): plain · overlay (in-progress raw + translated response files; refreshed every 3 s only while a job for this book runs) · dual-path (compiled + raw) · PDF workspace · text (`.txt`, mobile `ui/reader/text_book.py`: the sections of a compiled `_translated.txt`, split on the translation's separator, or ~20k-character paragraph-bounded sections; decoded by BOM, else strict UTF-8, else the CJK code page chardet / charset_normalizer pick among the ones that read it: CP949, GB18030 / GBK, Shift-JIS / CP932, Big5, EUC-JP) · TXT workspace (the translation split's `word_count` sections + their translated response files paired by content hash; Original / Translated / Bilingual; an untranslated section shows "This section has not been translated yet." above its raw text). A saved position or bookmark from the other TXT section layout restores at the same book percent (`ReaderSession.position_from_pref`). The desktop opens TXT in an external editor (DISCREPANCIES "Device fixes 2026-10-08").
 
@@ -1537,16 +1535,17 @@ The job has origin = book. Progress shows on the Book page summary strip, the Jo
 - "Native TOC" switch (TOC.txt → sidecar toc.ncx → EPUB toc.ncx);
 - "Show special files".
 
-**Aa sheet** (`BottomSheet`, ≤ 75% height, `barrier_color` transparent so the page previews live):
-- `TabBar` **Text · Theme · Layout**.
-- **Text:** font family (Embedded CSS / Serif / Sans / Mono / imported fonts) · size `Slider` with A− / A+ and a value pill (pt) · line spacing 1.0–3.0 · margins.
-- **Pinch** on the page changes the Aa font size.
+**Reader settings panel** (`AaSheet`, `reader/aa_sheet.py`): a card under the top bar at the top right (most of the width on a phone, 360 dp wide on a wider screen). The page is not dimmed, so every change previews live; a tap outside the card, the settings icon again or Android back closes it. From the top:
+- **Flow:** icon tiles Paged / Scrolled / Scroll all (Double page only on tablets in landscape); the current one is filled with the primary container.
+- **Brightness:** not offered unless the Reader can set the screen brightness.
+- **Theme:** the themes are interactive style presets (`interactive_css_presets`: the 23 built-in ones and the user's own). A row of round circles scrolls sideways: **Book** first (the book's own CSS, nothing forced; filled with its page colour, or with the plain reader colour of a book with no style), then one circle per preset filled with that preset's page colour, a check on the one in use. The trailing ⋯ opens the named list inside the card (Book, the presets, then the plain reader colours Dark, Light, Sepia, Midnight, Forest, Rose, which still only colour a book that has no style of its own), "Follow app theme" and the scope switch **This book · All books**. Picking a preset forces it: the page is built again with that preset's stylesheet in place of the book's own `glossarion_interactive.css` (a book with no style gets it too), and the theme's plain colours stay out of the page. Picking Book, a plain colour or Follow app theme clears it. The choice lives in Prefs `reader_prefs.style_preset` (or the per-book override), never in config.json (`epub_reader_theme` and `interactive_css_preset` are shared with the desktop app), and the EPUB and the book's output folder are not touched.
+- **Text size:** a percent with − and + (14 pt = 100%; the stored `epub_reader_font_size` stays in pt).
+- A chevron expands the rest: font family (Embedded CSS / Serif / Sans / Mono / imported fonts), line spacing 1.0–3.0, margins, page turn animation, tap edges to turn pages, keep screen on, show progress %, and the theme extras.
+- **Pinch** on the page changes the font size.
   - Page JS posts two-finger scale events (not for a pinch that starts on a picture: that opens the image viewer); the native fallback uses `GestureDetector(on_scale_update)`.
-  - Each step gives a `selection_click` haptic tick, and the value pill flashes.
-- **Theme:** 6 swatch cards — Dark, Light, Sepia, Midnight, Forest, Rose (exact `READER_THEMES` colours) — and "Follow app theme".
-- **Layout:** Single page / Scroll / Scroll all; Double page appears only on tablets in landscape. Also tap-zone paging on/off, keep screen on, show progress %.
-- **Scope switch** at the top: **This book · All books**. "All books" writes `epub_reader_font_size`, `_line_spacing`, `_theme`, `_font_family`, `_layout`; "This book" overrides go to Prefs.
-- Changes are applied with `run_javascript` (CSS variables), with no reload.
+  - Each step gives a `selection_click` haptic tick.
+- "All books" writes `epub_reader_font_size`, `_line_spacing`, `_theme`, `_font_family`, `_layout`; "This book" overrides go to Prefs. Mobile-only switches live in Prefs `reader_prefs`; its `version` 2 migration dropped a stored `tap_zones: true` once.
+- Changes are applied with `run_javascript` (CSS), with no reload.
 
 **Search.** A sheet with the field "Search across book…".
 - Results stream in batches of 120 (`search_chapters` in io_pool, 650 ms debounce) as rows with chapter title + excerpt (±34 characters).
@@ -1558,14 +1557,14 @@ The job has origin = book. Progress shows on the Book page summary strip, the Jo
 - **Add to glossary** (new; EntrySheet prefilled with the raw term)
 - **Ask in chat** (new; opens a chat with the quoted text)
 
-**Live "Translate this chapter"** (🌐):
+**Live "Translate this chapter"** (⋯):
 1. If the chapter is completed, confirm "“{title}” is already translated…".
 2. `mark_chapter_pending_for_retranslation`, then a SINGLE_CHAPTER job.
 3. A native **LivePanel** opens: a draggable sheet, *not* inside the WebView. It is only as tall as its lines until the first streamed text arrives, then half the screen: no empty space while the model thinks.
    - Status line "🛰️ Translating “f” — waiting for stream…" (Streaming off: "🛰️ Translating “f” — Streaming is off: the chapter appears when it is done"; the job then does not force streaming, §4.15), "🛰️ Translating “f”" once text streams, "🛰️ “f” — queued" while the job waits, "⏹ Stopping…" for a Stop from here or from the Jobs page.
    - Under it, the job's line as the Jobs page shows it ("Translating • 168/177 · 9 failed").
    - Content is a `Markdown` / `Text` column fed by `LiveLineClassifier` (90 ms drain).
-   - Buttons "🧠 Thinking (n)" (expands the thinking log, at the log size §6.2), "⏹ Stop", "✕ Hide" (the job continues; the 🌐 icon becomes "🛰️ Live view"). A Reader opened on this book while its job runs has the same "🛰️ Live view", with what the job logged so far.
+   - Buttons "🧠 Thinking (n)" (expands the thinking log, at the log size §6.2), "⏹ Stop", "✕ Hide" (the job continues; ⋯ shows "Live view" instead of "Translate this chapter"). A Reader opened on this book while its job runs has the same "🛰️ Live view", with what the job logged so far.
 4. The outcome uses the exact strings:
    - "✅ Translation finished — loading the translated chapter…"
    - "⏹ Translation stopped — incomplete output cleared."
@@ -2268,7 +2267,7 @@ Long-press resets to default. Every tile is built on `ListTile(on_long_press=…
 | `ReaderView` (`reader/reader_view.py`) | WebView page (or the native fallback) + chrome | loading · ready · chrome visible · live panel open · fallback | `View`, `Stack`, `flet_webview.WebView(on_console_message=…)` + `run_javascript`. Fallback: a `ListView` of `Text` / `Image` from `reader_doc.html_to_blocks()`, with `GestureDetector(on_scale_update=…)` for pinch |
 | `ReaderChrome` (`reader/chrome.py`) | Translucent top bar (back, titles, Original · Translated · Bilingual, search, ⋯) + bottom bar (chapter slider, Ch / %, ◀ ☰ Aa 🌐 ▶) | visible · hidden (150 ms fade) | `Container` (surface at 92%), `SegmentedButton`, `Slider`, `IconButton` |
 | `ChaptersDrawer` (`reader/toc_drawer.py`) | Chapter list with status icons · Native TOC switch · Show special files | — | the View's `end_drawer` (`NavigationDrawer`) on phone; a 320 dp panel on tablet |
-| `AaSheet` (`reader/aa_sheet.py`) | Scope switch · tabs Text / Theme / Layout | live preview (no scrim) | `BottomSheet(barrier_color=TRANSPARENT)`, `Tabs`, `Slider`, swatch `Container`s, `SegmentedButton`, `Dropdown` |
+| `AaSheet` (`reader/aa_sheet.py`) | Flow tiles · theme circles · text size · expandable rest | live preview (no scrim) | card `Container` in the Reader's `Stack` under the top bar, `Slider`, colour-circle `Container`s, `SegmentedButton`, `Dropdown` |
 | `SelectionChipRow` (`reader/chrome.py`) | Copy · Google Translate / Define · Add to glossary · Ask in chat | shown while a selection exists | a `Row` of `Chip`s in the `Stack`; `Clipboard`, `UrlLauncher(mode=IN_APP_BROWSER_VIEW)` |
 | `LivePanel` (`reader/live_panel.py`) | Status line · streamed text · 🧠 Thinking (n) · ⏹ Stop · ✕ Hide | waiting · streaming · finished · stopped · failed | `BottomSheet(draggable=True)`, `Markdown`, `ExpansionTile`, `FilledTonalButton` |
 | `ReaderSearchSheet` (`reader/search_sheet.py`) | Field + streamed results (chapter title + excerpt) | searching · results · none | `BottomSheet`, `TextField`, `ListView` |
@@ -2417,7 +2416,7 @@ Reader typography is independent (§3.11). CJK uses system fallback fonts.
 |---|---|
 | A single decision or short form (≤ 6 controls): mode, policy, model, Aa, action menus, confirmations with choices, filters | Long text editing (prompts, outputs, glossary raw, metadata form, composer > 6 lines) |
 | A quick look that returns to context: footnotes, request stream, job detail on phone | Lists over 50 rows that need search or selection: Chapters, glossary editor, keys, model manager |
-| A live preview of the page underneath: Aa sheet without a scrim | Multi-step flows: Welcome, Delete-with-keyword, Scan for raw, Parallel pair |
+| A live preview of the page underneath: the reader settings panel without a scrim | Multi-step flows: Welcome, Delete-with-keyword, Scan for raw, Parallel pair |
 
 On tablets, sheets become SidePanel content (persistent tasks) or centered dialogs with a 560 dp max width (confirmations).
 
