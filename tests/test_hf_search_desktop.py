@@ -1,0 +1,413 @@
+"""Desktop Hugging Face search (hf_search_dialog), the model dropdown's "🔍 Search Hugging Face…" entry
+(translator_gui) and the welcome dialog's compact model page (welcome_model_page), against a local fake
+Hugging Face and a fake main window (no network, no real TranslatorGUI)."""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("GLOSSARION_HTTP_LOG", "0")
+
+import pytest
+
+pytest.importorskip("PySide6")
+
+from PySide6.QtCore import QCoreApplication, QEvent, Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QLabel, QLineEdit, QPushButton, QWidget  # noqa: E402
+
+import hf_search_core as hf  # noqa: E402
+import hf_search_dialog as hsd  # noqa: E402
+import welcome_model_page as wmp  # noqa: E402
+from test_hf_search_core import FakeHub  # noqa: E402
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+GIB = 1024 ** 3
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def delete_widgets_after_test(qapp):
+    """Dialogs built directly must be deleted before the QApplication (Linux CI crashes at exit otherwise)."""
+    before = list(qapp.topLevelWidgets())
+    yield
+    for widget in qapp.topLevelWidgets():
+        if any(widget is known for known in before):
+            continue
+        widget.close()
+        widget.deleteLater()
+    for _ in range(3):
+        qapp.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+@pytest.fixture(autouse=True)
+def no_local_probes(monkeypatch):
+    """Ollama's status (it asks GitHub for the latest release) and the hardware probe are canned."""
+    import ollama_settings_dialog
+    import ollamapull
+
+    monkeypatch.setattr(ollamapull, "get_status", lambda *a, **k: {
+        "installed": True, "server_running": True, "installed_version": "0.40.17"})
+    monkeypatch.setattr(ollama_settings_dialog, "_hardware_status", lambda: {
+        "ram": "32.0 GiB total", "gpu": "Test GPU", "vram": "8.0 GiB total", "cpu": "Test CPU",
+        "ram_total_bytes": 32 * GIB, "vram_total_bytes": 8 * GIB})
+
+
+@pytest.fixture
+def hub(monkeypatch):
+    fake = FakeHub()
+    monkeypatch.setattr(hf, "HF_ENDPOINT", fake.url)
+    monkeypatch.setattr(hf, "TIMEOUT", 5.0)
+    yield fake
+    fake.close()
+
+
+def wait_for(predicate, timeout=10.0):
+    """Process Qt events (with real sleeps, so the pool's threads get the GIL) until ``predicate()``."""
+    end = time.time() + timeout
+    while time.time() < end:
+        QApplication.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+# ---- the search dialog -------------------------------------------------------------------------------
+
+
+def test_search_lists_results_and_uses_the_chosen_quant_with_ollama(qapp, hub):
+    used = []
+    dialog = hsd.HfSearchDialog(None, on_use=used.append, query="qwen", auto_search=False)
+    dialog.search()
+    assert wait_for(lambda: dialog.results.topLevelItemCount() == 3)
+    repos = [dialog.results.topLevelItem(i).data(0, Qt.UserRole + 1) for i in range(3)]
+    assert repos == ["unsloth/Qwen3.5-2B-GGUF", "bartowski/gated-GGUF", "ggml-org/tiny-GGUF"]
+    assert dialog.more_button.isEnabled()
+    # the first repo is selected; its listing arrives and Q4_K_M (the usual pick) is preselected
+    assert dialog.selected_repo() == "unsloth/Qwen3.5-2B-GGUF"
+    assert wait_for(lambda: dialog.selected_file() is not None)
+    assert dialog.files.topLevelItemCount() == 2  # the vision projector is not a model
+    assert dialog.selected_file().name == "Qwen3.5-2B-Q4_K_M.gguf"
+    assert wait_for(lambda: dialog._hardware.get("vram_total_bytes"))
+    item = dialog.files.currentItem()
+    assert item.text(0) == "Q4_K_M" and item.text(1) == "1.2 GB" and item.text(2) == "Fits in GPU memory"
+    assert "8.0 GB" in dialog.hardware_label.text()
+    assert dialog.use_button.isEnabled()
+    model = dialog.use_selected()
+    assert model == "ollamapull/hf.co/unsloth/Qwen3.5-2B-GGUF:Q4_K_M"
+    assert used == [model] and dialog.chosen_model == model and dialog.result() == QDialog.Accepted
+
+
+def test_gated_repository_cannot_be_used(qapp, hub):
+    dialog = hsd.HfSearchDialog(None, query="qwen", auto_search=False)
+    dialog.search()
+    assert wait_for(lambda: dialog.results.topLevelItemCount() == 3)
+    gated = next(dialog.results.topLevelItem(i) for i in range(3)
+                 if dialog.results.topLevelItem(i).data(0, Qt.UserRole + 1) == "bartowski/gated-GGUF")
+    assert "🔒" in gated.text(0)
+    dialog.results.setCurrentItem(gated)
+    assert wait_for(lambda: dialog.selected_file() is not None or dialog.files.topLevelItemCount() == 2)
+    dialog.files.setCurrentItem(dialog.files.topLevelItem(0))
+    assert not dialog.use_button.isEnabled()
+    assert "Gated" in dialog.use_button.toolTip()
+    assert dialog.use_selected() is None
+
+
+def test_load_more_appends_the_next_page_and_errors_show(qapp, hub):
+    dialog = hsd.HfSearchDialog(None, auto_search=False)
+    dialog.search()
+    assert wait_for(lambda: dialog.results.topLevelItemCount() == 3)
+    dialog.load_more()
+    assert wait_for(lambda: dialog.results.topLevelItemCount() == 4)
+    assert not dialog.more_button.isEnabled()
+    hub.status = 429
+    dialog.search()
+    assert wait_for(lambda: "rate limiting" in dialog.status_label.text())
+
+
+def test_open_hf_search_puts_the_model_in_the_main_window(qapp, monkeypatch):
+    owner = FakeOwner()
+
+    def fake_exec(self):
+        self.chosen_model = "ollamapull/hf.co/a/b-GGUF:Q4_K_M"
+        return QDialog.Accepted
+
+    monkeypatch.setattr(hsd.HfSearchDialog, "exec", fake_exec)
+    monkeypatch.setattr(hsd.HfSearchDialog, "search", lambda self: None)
+    assert hsd.open_hf_search(owner) == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"
+    assert owner.model_combo.currentText() == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"
+    assert any("ollamapull/hf.co/a/b-GGUF:Q4_K_M" in line for line in owner.logs)
+
+    monkeypatch.setattr(hsd.HfSearchDialog, "exec", lambda self: QDialog.Rejected)
+    assert hsd.open_hf_search(owner) is None
+    assert owner.model_combo.currentText() == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"  # unchanged
+
+
+def test_is_hf_model():
+    assert hsd.is_hf_model("ollamapull/hf.co/unsloth/Qwen3.5-2B-GGUF:Q4_K_M")
+    assert hsd.is_hf_model("ollamapull/https://huggingface.co/unsloth/x-GGUF")
+    assert not hsd.is_hf_model("ollamapull/qwen3.5:2b")
+    assert not hsd.is_hf_model("hf.co/unsloth/x")  # not an ollamapull model
+    assert not hsd.is_hf_model("gpt-5")
+
+
+# ---- the dropdown entry --------------------------------------------------------------------------------
+
+
+def _combo(items, text):
+    combo = QComboBox()
+    combo.setEditable(True)
+    combo.addItems(items)
+    combo.setCurrentText(text)
+    return combo
+
+
+ITEMS = ["gpt-5", "claude-sonnet-5", "ollamapull/qwen3.5:2b", "ollamapull/gemma4:e4b", "ollama/qwen3.5:2b"]
+
+
+def test_entry_sits_at_the_head_of_the_ollamapull_group_only_while_open(qapp):
+    combo = _combo(ITEMS, "gpt-5")
+    item = hsd.HfSearchComboItem(combo, lambda: None, lambda: "gpt-5")
+    assert combo.count() == len(ITEMS) and item.index() == -1
+    item.ensure_present()
+    assert item.index() == 2 and combo.itemText(2) == hsd.SEARCH_ITEM_TEXT
+    assert combo.currentText() == "gpt-5"
+    item.ensure_present()  # once
+    assert combo.count() == len(ITEMS) + 1
+    item.remove()
+    assert [combo.itemText(i) for i in range(combo.count())] == ITEMS and combo.currentText() == "gpt-5"
+
+
+def test_entry_comes_first_when_a_hugging_face_model_is_selected(qapp):
+    combo = _combo(ITEMS, "ollamapull/hf.co/unsloth/Qwen3.5-2B-GGUF:Q4_K_M")
+    item = hsd.HfSearchComboItem(combo, lambda: None, lambda: "")
+    item.ensure_present()
+    assert item.index() == 0
+    assert combo.currentText() == "ollamapull/hf.co/unsloth/Qwen3.5-2B-GGUF:Q4_K_M"
+    item.remove()
+    no_local = _combo(["gpt-5", "claude-sonnet-5"], "gpt-5")
+    other = hsd.HfSearchComboItem(no_local, lambda: None, lambda: "")
+    other.ensure_present()
+    assert other.index() == 2  # the end of a list without ollamapull/ models
+
+
+def test_choosing_the_entry_restores_the_model_and_opens_the_search(qapp):
+    opened = []
+    combo = _combo(ITEMS, "claude-sonnet-5")
+    item = hsd.HfSearchComboItem(combo, lambda: opened.append(True), lambda: "claude-sonnet-5")
+    item.ensure_present()
+    combo.setCurrentIndex(item.index())  # what a click on the entry does
+    assert item.is_search_index(combo.currentIndex()) and item.is_search_text(combo.currentText())
+    item.chosen()
+    assert wait_for(lambda: opened == [True], 2)
+    assert combo.currentText() == "claude-sonnet-5" and item.index() == -1
+
+
+def test_main_window_handlers_ignore_the_entry_and_redirect_to_the_search(qapp):
+    import translator_gui
+
+    gui = SimpleNamespace(model_var="claude-sonnet-5", _update_ollama_settings_button=lambda text: None)
+    chosen = []
+    gui._hf_search_item = SimpleNamespace(is_search_text=hsd.HfSearchComboItem.is_search_text,
+                                          is_search_index=lambda index: index == 3,
+                                          chosen=lambda: chosen.append(True))
+    translator_gui.TranslatorGUI._on_model_text_changed(gui, hsd.SEARCH_ITEM_TEXT)
+    assert gui.model_var == "claude-sonnet-5"  # never a model
+    translator_gui.TranslatorGUI._on_model_index_changed(gui, 3)
+    assert wait_for(lambda: chosen == [True], 2)
+    assert gui.model_var == "claude-sonnet-5"
+
+
+def test_main_window_wires_the_entry_and_its_opener():
+    source = (SRC / "translator_gui.py").read_text(encoding="utf-8-sig")
+    assert "HfSearchComboItem(\n            self.model_combo, self._open_hf_search" in source.replace("\r\n", "\n")
+    assert "from hf_search_dialog import open_hf_search" in source
+    # the long provider-prefix card list is gone from the welcome dialog
+    assert "prefix_data" not in source and "WelcomeModelPage(self)" in source
+
+
+# ---- the welcome page ----------------------------------------------------------------------------------
+
+
+class FakeOwner(QWidget):
+    """The parts of TranslatorGUI the welcome page and the search use."""
+
+    def __init__(self, model="gpt-5", models=None):
+        super().__init__()
+        self.base_dir = str(SRC)
+        self.config = {"glossary_mode_dialog_shown": False}
+        self._model_all_values = list(models or [
+            "gpt-5", "gpt-5-mini", "claude-sonnet-5", "gemini-3-pro", "or/deepseek/deepseek-v3.2",
+            "authgpt/gpt-6-luna", "authcd/claude-sonnet-5", "authgem/gemini-4-neon", "authgem-vertex/gemini-3-flash",
+            "authchatgpt/auto", "search/gemini", "autharena/claude", "ollamapull/qwen3.5:2b",
+        ])
+        self.model_combo = QComboBox(self)
+        self.model_combo.setEditable(True)
+        self.model_combo.addItems(self._model_all_values)
+        self.model_combo.setCurrentText(model)
+        self.model_var = model
+        self.model_combo.currentTextChanged.connect(lambda t: setattr(self, "model_var", t))
+        self.api_key_entry = QLineEdit(self)
+        self.logs, self.saves, self.clicked = [], [], []
+        for _key, label, _route, attr, handler in wmp.SIGN_INS:
+            button = QPushButton(f"🔐 {label} Login", self)
+            setattr(self, attr, button)
+            if handler:
+                setattr(self, handler, lambda h=handler: self.clicked.append(h))
+            else:
+                button.clicked.connect(lambda _c=False, a=attr: self.clicked.append(a))
+
+    def save_config(self, show_message=True):
+        self.saves.append(show_message)
+        return True
+
+    def append_log(self, text):
+        self.logs.append(text)
+
+    def _set_scan_phase_enabled(self, value):
+        self.config["scan_phase_enabled"] = value
+
+
+def test_sign_in_uses_a_route_model_then_the_main_window_sign_in(qapp):
+    owner = FakeOwner()
+    page = wmp.WelcomeModelPage(owner)
+    assert page.stack.currentIndex() == 0
+    assert page.sign_in("authcd")
+    assert owner.model_combo.currentText() == "authcd/claude-sonnet-5"
+    assert owner.clicked == ["_authcd_login_clicked"]
+    page.sign_in("autharena")  # Arena's shared login controls: its button is clicked
+    assert owner.clicked[-1] == "autharena_login_btn" and owner.model_var == "autharena/claude"
+    owner.authgpt_login_btn.setText("✅ ChatGPT")
+    page._mirror_sign_ins()
+    assert page.sign_in_buttons["authgpt"].text() == "✓ ChatGPT"
+    assert page.use_keyless("authchatgpt/") == "authchatgpt/auto"
+    assert "authchatgpt/auto" in page.current_label.text()
+
+
+def test_api_key_saves_the_model_and_key_into_the_main_window(qapp):
+    owner = FakeOwner(model="claude-sonnet-5")
+    page = wmp.WelcomeModelPage(owner)
+    providers = [page.provider_combo.itemData(i) for i in range(page.provider_combo.count())]
+    assert providers[:3] == ["openai", "anthropic", "gemini"] and "openrouter" in providers
+    assert "authgpt" not in providers and "ollamapull" not in providers
+    assert page.provider_combo.currentData() == "anthropic"  # the current model's provider
+    page.provider_combo.setCurrentIndex(page.provider_combo.findData("openai"))
+    assert [page.key_model_combo.itemText(i) for i in range(page.key_model_combo.count())] == ["gpt-5", "gpt-5-mini"]
+    page.key_model_combo.setCurrentText("gpt-5-mini")
+    page.key_edit.setText("sk-test-not-a-real-key")
+    assert page.key_edit.echoMode() == QLineEdit.Password
+    assert page.save_api_key()
+    assert owner.model_combo.currentText() == "gpt-5-mini"
+    assert owner.api_key_entry.text() == "sk-test-not-a-real-key"
+    assert owner.saves == [False]
+    assert not any("sk-test" in line for line in owner.logs)
+
+
+def test_local_checks_suggest_a_fitting_ollama_model(qapp, monkeypatch):
+    owner = FakeOwner()
+    page = wmp.WelcomeModelPage(owner)
+    page.show_tab(2)
+    assert wait_for(lambda: page._hardware and page._ollama_status is not None)
+    assert page.check_labels["ollama"].text().startswith("✓")
+    assert page.check_labels["ram"].text() == "32.0 GB" and page.check_labels["vram"].text() == "8.0 GB"
+    tags = [page.local_combo.itemData(i) for i in range(page.local_combo.count())]
+    assert tags and all(t.split(":")[0] in wmp.SUGGESTED_FAMILIES for t in tags)
+    # the largest qwen3.5 that fits 8 GB of GPU memory
+    assert page.local_combo.currentData() == "qwen3.5:9b"
+    assert "Fits in GPU memory" in page.local_combo.currentText()
+    assert page.use_local() == "ollamapull/qwen3.5:9b" and owner.model_var == "ollamapull/qwen3.5:9b"
+    assert page.ollama_button.isVisible() or not page.isVisible()
+    opened = []
+    monkeypatch.setattr(hsd, "open_hf_search", lambda o, parent=None: opened.append(o) or None)
+    page.open_hf_search()
+    assert opened == [owner]
+
+
+def test_suggestion_rules():
+    tags = wmp.suggested_tags(("qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "phi4:14b", "gemma4:e4b"))
+    assert tags == ["qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "gemma4:e4b"]
+    assert wmp.tag_billions("gemma4:e4b") == 4 and wmp.tag_billions("qwen3:0.6b") == 0.6
+    assert wmp.pick_suggestion(tags) == "qwen3.5:4b"  # memory unknown
+    assert wmp.pick_suggestion(tags, ram=8 * GIB) == "qwen3.5:4b"
+    assert wmp.pick_suggestion(tags, ram=4 * GIB) == "qwen3.5:2b"
+    assert wmp.pick_suggestion(tags, ram=64 * GIB, vram=24 * GIB) == "qwen3.5:9b"
+
+
+# ---- the welcome dialog itself ---------------------------------------------------------------------------
+
+
+def _run_welcome(monkeypatch, drive):
+    import translator_gui
+
+    owner = FakeOwner()
+    seen = {}
+
+    def fake_exec(dialog):
+        dialog.show()
+        QApplication.processEvents()
+        seen["result"] = drive(dialog, owner, seen)
+        wait_for(lambda: False, 0.7)  # the dialog's 0.5 s double-click lock ends before the dialog goes
+        dialog.close()
+        return 0
+
+    monkeypatch.setattr(QDialog, "exec", fake_exec)
+    translator_gui.TranslatorGUI._show_glossary_mode_welcome(owner)
+    return owner, seen
+
+
+def _next(dialog):
+    button = next(b for b in dialog.findChildren(QPushButton) if b.text().startswith(("Next", "✅ Get Started")))
+    wait_for(lambda: button.isEnabled(), 2)
+    button.click()
+    QApplication.processEvents()
+
+
+def test_welcome_page_four_is_the_compact_model_page_and_skip_still_works(qapp, monkeypatch):
+    def drive(dialog, owner, seen):
+        start_height = dialog.height()
+        for _ in range(3):
+            _next(dialog)
+        page = dialog.findChild(wmp.WelcomeModelPage)
+        seen["page_visible"] = page.isVisible()
+        seen["title"] = next(l.text() for l in dialog.findChildren(QLabel) if "AI Model" in l.text())
+        seen["shrunk"] = dialog.height() < start_height
+        seen["prefix_cards"] = [l.text() for l in dialog.findChildren(QLabel) if l.text() == "<code>lr/</code>"]
+        skip = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Skip Welcome Setup")
+        wait_for(lambda: skip.isEnabled(), 2)
+        skip.click()
+        seen["armed_only"] = owner.config["glossary_mode_dialog_shown"]
+        skip.click()
+        wait_for(lambda: False, 2.7)  # the "Click again to skip" reset timer fires while the dialog lives
+        return dialog.result()
+
+    owner, seen = _run_welcome(monkeypatch, drive)
+    assert seen["page_visible"] and seen["title"] == "🤖 Choose Your AI Model"
+    assert seen["shrunk"]
+    assert seen["prefix_cards"] == []
+    assert seen["armed_only"] is False
+    assert owner.config["glossary_mode_dialog_shown"] is True and owner.saves
+    assert seen["result"] == QDialog.Accepted
+
+
+def test_welcome_get_started_saves_and_keeps_the_page_four_model(qapp, monkeypatch):
+    def drive(dialog, owner, seen):
+        for _ in range(3):
+            _next(dialog)
+        dialog.findChild(wmp.WelcomeModelPage).use_keyless("search/gemini")
+        _next(dialog)
+        _next(dialog)  # Get Started
+        return dialog.result()
+
+    owner, seen = _run_welcome(monkeypatch, drive)
+    assert owner.config["glossary_mode_dialog_shown"] is True
+    assert owner.config["auto_glossary_mode"] == "balanced"
+    assert owner.model_var == "search/gemini" and owner.saves

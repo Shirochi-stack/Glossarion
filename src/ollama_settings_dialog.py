@@ -232,8 +232,12 @@ def _size_gib(value: int) -> str:
     return f"{value / (1024 ** 3):.1f} GiB"
 
 
-def _hardware_status() -> dict[str, str]:
-    """Best-effort local hardware snapshot; called only from a background job."""
+def _hardware_status() -> dict:
+    """Best-effort local hardware snapshot; called only from a background job.
+
+    The ``ram`` / ``vram`` / ``gpu`` / ``cpu`` texts are what the dialog shows; ``ram_total_bytes`` and
+    ``vram_total_bytes`` (the largest NVIDIA GPU) are the measured numbers when known (the Hugging Face
+    search's fit hint, ``hf_search_core.fit_hint``)."""
     result = {"ram": "Unavailable", "gpu": "Unavailable", "vram": "Unavailable", "cpu": "Unavailable"}
     system = platform.system()
     cpu_name = platform.processor().strip()
@@ -283,6 +287,7 @@ def _hardware_status() -> dict[str, str]:
         import psutil
         memory = psutil.virtual_memory()
         result["ram"] = f"{_size_gib(memory.total)} total · {_size_gib(memory.available)} available"
+        result["ram_total_bytes"] = int(memory.total)
     except (ImportError, AttributeError, OSError):
         if system == "Windows":
             class MemoryStatus(ctypes.Structure):
@@ -297,11 +302,13 @@ def _hardware_status() -> dict[str, str]:
             memory.dwLength = ctypes.sizeof(memory)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
                 result["ram"] = f"{_size_gib(memory.ullTotalPhys)} total · {_size_gib(memory.ullAvailPhys)} available"
+                result["ram_total_bytes"] = int(memory.ullTotalPhys)
         elif system == "Linux":
             try:
                 with open("/proc/meminfo", encoding="utf-8") as stream:
                     fields = {key.rstrip(":"): int(value.split()[0]) * 1024 for key, value in (line.split(":", 1) for line in stream if ":" in line)}
                 result["ram"] = f"{_size_gib(fields['MemTotal'])} total · {_size_gib(fields['MemAvailable'])} available"
+                result["ram_total_bytes"] = int(fields["MemTotal"])
             except (OSError, KeyError, ValueError):
                 pass
         elif system == "Darwin":
@@ -312,6 +319,7 @@ def _hardware_status() -> dict[str, str]:
                 )
                 if process.returncode == 0:
                     result["ram"] = f"{_size_gib(int(process.stdout.strip()))} total"
+                    result["ram_total_bytes"] = int(process.stdout.strip())
             except (OSError, subprocess.SubprocessError, ValueError):
                 pass
 
@@ -330,6 +338,7 @@ def _hardware_status() -> dict[str, str]:
                     f"{float(row[1]) / 1024:.1f} GiB total · {float(row[2]) / 1024:.1f} GiB free"
                     for row in devices if len(row) >= 3
                 )
+                result["vram_total_bytes"] = int(max(float(row[1]) for row in devices if len(row) >= 3) * 1024 ** 2)
                 return result
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
