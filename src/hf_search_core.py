@@ -33,7 +33,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import re
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
 __all__ = [
@@ -551,13 +551,15 @@ def size_text(size: Any) -> str:
     return f"{value / _GIB:.1f} GB"
 
 
-def size_range(files: Iterable[HfFile]) -> str:
+def size_range(files: Iterable[HfFile], fmt: Optional[Callable[[Any], str]] = None) -> str:
     """The smallest and largest model of a listing (``0.5–1.5 GB``; a split GGUF counts all its shards);
-    "—" without sized files."""
+    "—" without sized files. ``fmt`` formats one size (default ``size_text``; the phone passes its own, so a
+    screen never mixes units)."""
+    fmt = fmt or size_text
     sizes = sorted(s for s in (getattr(f, "model_size", getattr(f, "size", 0)) for f in files) if s)
     if not sizes:
         return "—"
-    low, high = size_text(sizes[0]), size_text(sizes[-1])
+    low, high = fmt(sizes[0]), fmt(sizes[-1])
     return low if low == high else f"{low} – {high}"
 
 

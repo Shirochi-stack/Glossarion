@@ -25,7 +25,7 @@ from typing import Any, Callable, Optional
 
 import flet as ft
 
-from glossarion_mobile.services.local_llm import hf, presets
+from glossarion_mobile.services.local_llm import downloads as dl, hf, presets
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.dialogs import close_dialog
 from glossarion_mobile.ui.components.sheet import bottom_sheet, scroll_column, sheet_frame
@@ -74,7 +74,10 @@ class HfSearchSheet:
                                                             on_click=lambda e: self.flow.spawn(self.search()))],
                                  spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         self.controls_box = ft.Column([self.search_row, self.sort], spacing=8, tight=True, key="hf-search-controls")
-        self.body = ft.Column([], spacing=6, tight=True, key="hf-search-body")
+        # STRETCH: the body is as wide as the sheet allows, so the (loosely constrained) sheet keeps its width when
+        # a repository shows only a line or two (it shrank to the text and jumped sideways); buttons sit in Rows
+        self.body = ft.Column([], spacing=6, tight=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                              key="hf-search-body")
         self.dialog = bottom_sheet(sheet_frame(scroll_column([
             ft.Text(SEARCH_TITLE, theme_style=ft.TextThemeStyle.TITLE_MEDIUM, weight=ft.FontWeight.W_600,
                     key="hf-search-title"),
@@ -222,8 +225,8 @@ class HfSearchSheet:
 
     def _error(self, text: str, key: str, retry: Callable[[], Any]) -> list:
         return [ft.Text(text, color=ft.Colors.ERROR, theme_style=ft.TextThemeStyle.BODY_SMALL, selectable=True, key=key),
-                ft.FilledTonalButton(content="Try again", icon=ft.Icons.REFRESH, key=f"{key}-retry",
-                                     on_click=lambda e: self.flow.spawn(retry()))]
+                ft.Row([ft.FilledTonalButton(content="Try again", icon=ft.Icons.REFRESH, key=f"{key}-retry",
+                                             on_click=lambda e: self.flow.spawn(retry()))])]
 
     def _result_controls(self) -> list:
         controls: list = [self._result_row(i, m) for i, m in enumerate(self.results)]
@@ -235,8 +238,8 @@ class HfSearchSheet:
             controls.append(_small(f"No GGUF models match “{self.query()}”." if self.query() else "No GGUF models found.",
                                    key="hf-search-empty"))
         elif self.next_url:
-            controls.append(ft.TextButton(content="Load more", icon=ft.Icons.EXPAND_MORE, key="hf-search-more",
-                                          on_click=lambda e: self.flow.spawn(self.search(more=True))))
+            controls.append(ft.Row([ft.TextButton(content="Load more", icon=ft.Icons.EXPAND_MORE, key="hf-search-more",
+                                                  on_click=lambda e: self.flow.spawn(self.search(more=True)))]))
         return controls
 
     def _facts(self, model: hf.HfModel) -> str:
@@ -245,7 +248,8 @@ class HfSearchSheet:
             facts.append(model.updated)
         listing = self.listings.get(model.repo)
         if listing is not None:
-            facts.append(hf.size_range(f for f in listing.files if not f.split))
+            # the quant rows' own units (decimal MB/GB, downloads.format_bytes), not the desktop's
+            facts.append(hf.size_range((f for f in listing.files if not f.split), dl.format_bytes))
         return " · ".join(facts)
 
     def _result_row(self, index: int, model: hf.HfModel) -> ft.Control:
@@ -268,7 +272,8 @@ class HfSearchSheet:
     def _repo_controls(self) -> list:
         model = self.repo
         controls: list = [
-            ft.TextButton(content="Results", icon=ft.Icons.ARROW_BACK, key="hf-repo-back", on_click=lambda e: self.back()),
+            ft.Row([ft.TextButton(content="Results", icon=ft.Icons.ARROW_BACK, key="hf-repo-back",
+                                  on_click=lambda e: self.back())]),
             ft.Text(model.repo, weight=ft.FontWeight.W_600, selectable=True, key="hf-repo-name"),
             _small(self._facts(model), key="hf-repo-facts"),
         ]

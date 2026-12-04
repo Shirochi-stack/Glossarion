@@ -191,8 +191,9 @@ def test_a_repository_lists_its_quants_with_size_and_ram_hint_and_back_returns(t
         assert [t for t in _texts(keys["hf-quant-0"])][0] == "Q4_K_M"
         assert keys["hf-quant-facts-0"].value == f"{dl.format_bytes(len(SMALL))} · ✓ fits this phone"
         assert _texts(keys["hf-quant-1"])[0] == "Q8_0" and keys["hf-quant-0"].on_click is not None
-        # the result row now carries the size range too
-        assert sheet._facts(sheet.repo).endswith(hf.size_range(sheet.listing().files))
+        # the result row now carries the size range too, in the quant rows' own units (decimal MB/GB)
+        assert sheet._facts(sheet.repo).endswith(hf.size_range(sheet.listing().files, dl.format_bytes))
+        assert sheet._facts(sheet.repo).split(" · ")[-1].startswith(dl.format_bytes(len(SMALL)))
         keys["hf-repo-back"].on_click(None)
         assert sheet.repo is None and sheet.controls_box.visible and "hf-result-0" in _by_key(sheet.body)
         requests = len(fake_hf.requests)
@@ -305,6 +306,8 @@ def test_model_manager_button_opens_the_search_with_typed_words_only(tmp_path, f
 
 
 def test_model_picker_rows_redirect_to_the_search(tmp_path, fake_hf):
+    import flet as ft
+
     from glossarion_mobile.ui.sheets import model_sheet as ms
 
     prefs = fakes.FakePrefs()
@@ -317,7 +320,8 @@ def test_model_picker_rows_redirect_to_the_search(tmp_path, fake_hf):
     flow.spawn_fn = lambda coro: coro.close()
     keys = _by_key(*sheet.ondevice_list.controls)
     row = keys["ondevice-hf-search"]
-    assert row.title.value == ms.HF_SEARCH_LABEL == "🔍 Search Hugging Face…"
+    assert row.title.value == ms.HF_SEARCH_LABEL == "Search Hugging Face…"
+    assert row.leading.icon == ft.Icons.SEARCH and "🔍" not in row.title.value  # one search glass, not two
     row.on_click(None)
     from glossarion_mobile.ui.screens.hf_search import HfSearchSheet
 
@@ -418,3 +422,22 @@ def test_a_full_presets_list_still_downloads_and_uses_the_pick_without_a_preset(
     assert asked and stem and used == [f"local/{stem}"] and picked == [f"local/{stem}"]
     assert presets.load_presets(prefs) == full  # nothing added, nothing refused
     assert any("not saved as one" in s for s in said) and not any("Keep it to" in s for s in said)
+
+
+def test_the_sheet_keeps_its_width_and_its_buttons_their_own(tmp_path, fake_hf):
+    """A repository showing a line or two shrank the (loosely constrained) sheet to the text on the emulator: the
+    body stretches to the sheet's width; its buttons sit in Rows so they are not stretched with it."""
+    import flet as ft
+
+    flow, *_rest = _flow(tmp_path)
+
+    async def scenario():
+        sheet, _tasks = await _run(flow, lambda: flow.open_hf_search())
+        assert sheet.body.horizontal_alignment == ft.CrossAxisAlignment.STRETCH
+        assert any(isinstance(c, ft.Row) and c.controls[0].key == "hf-search-more" for c in sheet.body.controls)
+        await _run(flow, lambda: _by_key(sheet.body)["hf-result-0"].on_click(None))
+        back_row = sheet.body.controls[0]
+        assert isinstance(back_row, ft.Row) and back_row.controls[0].key == "hf-repo-back"
+        flow.service.stop()
+
+    asyncio.run(scenario())

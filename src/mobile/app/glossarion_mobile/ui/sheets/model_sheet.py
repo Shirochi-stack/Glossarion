@@ -301,8 +301,9 @@ REQUEST_QUEUE_KEY = "request_queue_schedule"
 #: the On-device tab's segment label and the link under its rows
 ONDEVICE_TAB_LABEL = "On-device"
 ONDEVICE_MANAGER_LABEL = "Model manager › On-device"
-#: the On-device tab's and the Local group's row opening the Hugging Face search sheet
-HF_SEARCH_LABEL = "🔍 Search Hugging Face…"
+#: the On-device tab's and the Local group's row opening the Hugging Face search sheet (its leading icon is the
+#: search glass, so the text carries no 🔍 of its own; like the On-device manager's "Search Hugging Face…")
+HF_SEARCH_LABEL = "Search Hugging Face…"
 #: the diameter of the Halgakos avatar leading that row (the 24 px of a ListTile's leading icon)
 ONDEVICE_MANAGER_AVATAR = 24
 
