@@ -661,7 +661,7 @@ def fill_placeholders(template, values, drop_empty=()):
 FIGURE_TEMPLATE = '<figure class="glx-figure" data-glx="img"><img class="glx-illustration" src="{src}" alt=""/></figure>'
 _FIGURE_RE = re.compile(r'<figure\b[^>]*\bdata-glx\s*=\s*["\']img["\'][^>]*>.*?</figure>', re.S | re.I)
 AUDIO_TEMPLATE = '<audio class="glx-audio" data-glx="audio" controls="controls" preload="none" src="{src}"></audio>'
-_AUDIO_RE = re.compile(r'<audio\b[^>]*\bdata-glx\s*=\s*["\']audio["\'][^>]*>.*?</audio>\s*', re.S | re.I)
+_AUDIO_RE = re.compile(r'<audio\b[^>]*\bdata-glx\s*=\s*["\']audio["\'][^>]*>.*?</audio>', re.S | re.I)
 _ATTR_RE_T = r'(\s{name}\s*=\s*)(["\'])(.*?)\2'
 
 

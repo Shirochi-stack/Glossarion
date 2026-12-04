@@ -79,6 +79,23 @@ VIDEO_SETTINGS = {
 }
 
 
+def set_tts_voice(owner, text):
+    """The shared TTS voice (``tts_voice`` in the config, the env the TTS request reads, and Other Settings' own
+    field when that window is open): one setting, whichever screen changes it."""
+    text = str(text or '')
+    try:
+        _config(owner)['tts_voice'] = text
+        os.environ['TTS_VOICE'] = text
+        owner.tts_voice_var = text
+        entry = getattr(owner, 'tts_voice_entry', None)
+        if entry is not None and entry.text() != text:
+            entry.blockSignals(True)
+            entry.setText(text)
+            entry.blockSignals(False)
+    except Exception:
+        pass
+
+
 def video_setting(owner, key):
     """The current value of a shared video setting: the owner's variable (Other Settings' own state) when it exists,
     else the saved config, else the GIF fallback; always a valid choice."""
@@ -1273,6 +1290,34 @@ class InteractiveImagesDialog(QDialog):
             lambda text: set_video_setting(owner, core.VIDEO_DURATION_KEY, text))
         self.video_resolution_combo.currentTextChanged.connect(
             lambda text: set_video_setting(owner, core.VIDEO_RESOLUTION_KEY, text))
+        # Enable TTS (optional, off): each chapter also gets a narration file made through the Audio / TTS key
+        # pool (the Audio output mode's text-to-speech); the voice is the shared TTS voice setting, the model /
+        # endpoint / provider live on the pool's keys. The readers read a chapter without a file live.
+        tts_row = QHBoxLayout()
+        self.tts_cb = _create_styled_checkbox(owner, "Enable TTS")
+        self.tts_cb.setChecked(bool(config.get('interactive_images_tts', False)))
+        self.tts_cb.setToolTip("Also make a narration audio file (MP3) for each chapter through the Audio / TTS key "
+                               "pool and embed it in the EPUB. A chapter without a file is read aloud live by the "
+                               "reader.")
+        tts_row.addWidget(self.tts_cb)
+        tts_row.addWidget(QLabel("TTS voice:"))
+        self.tts_voice_edit = QLineEdit(str(_config(owner).get('tts_voice') or ''))   # (the shared setting: Other Settings' own row)
+        self.tts_voice_edit.setPlaceholderText("e.g. community-5fwhmdpiq45g (Inworld), alloy, a local speaker name")
+        self.tts_voice_edit.setToolTip("The voice id or name: the shared TTS voice setting (Other Settings > TTS "
+                                       "Voice/File). A key in the Audio / TTS pool can carry its own voice.")
+        self.tts_voice = self.tts_voice_edit
+        self.tts_voice_edit.textChanged.connect(lambda text: set_tts_voice(owner, text))
+        tts_row.addWidget(self.tts_voice_edit, 1)
+        try:
+            from multi_api_key_manager import create_preview_pool_button
+            self.tts_keys_btn = create_preview_pool_button(
+                self, owner, 'tts', "🔑 TTS Keys",
+                "Open the Multi API Key Manager focused on the Audio/TTS key pool: Inworld, OpenAI-compatible or "
+                "local servers, Gemini, Google Cloud.")
+            tts_row.addWidget(self.tts_keys_btn)
+        except Exception:
+            self.tts_keys_btn = None
+        grid.addLayout(tts_row)
         self.ref_warning = QLabel("")
         self.ref_warning.setStyleSheet("color: #f6ad55; font-size: 9pt;")
         self.ref_warning.setWordWrap(True)
@@ -1594,6 +1639,7 @@ class InteractiveImagesDialog(QDialog):
             config[core.GIF_SKIP_RANGE_KEY] = gif_range[core.GIF_SKIP_RANGE_KEY]
             config[core.GIF_SKIP_RANGE_MAX_KEY] = gif_range[core.GIF_SKIP_RANGE_MAX_KEY]
         config['interactive_images_media'] = core.normalize_media(self.media.currentText())
+        config['interactive_images_tts'] = bool(self.tts_cb.isChecked())
         config['interactive_images_video_model'] = self.video_model.currentText().strip()
         set_video_setting(self.owner, core.VIDEO_DURATION_KEY, self.video_duration.currentText())
         set_video_setting(self.owner, core.VIDEO_RESOLUTION_KEY, self.video_resolution.currentText())

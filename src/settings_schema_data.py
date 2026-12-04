@@ -6517,6 +6517,16 @@ SETTINGS = {
      'type': 'str',
      'ui_group': 'Models',
      'ui_sites': ('other.meta_data',)},
+    'interactive_images_tts': {'default': False,
+     'default_source': 'dialog',
+     'dialog_default': False,
+     'origins': ('dialog',),
+     'tooltip': 'Also make a narration audio file (MP3) for each chapter through the Audio / TTS '
+                'key pool and embed it in the EPUB. A chapter without a file is read aloud live by '
+                'the reader.',
+     'type': 'bool',
+     'ui_group': 'Models',
+     'ui_sites': ('other.meta_data',)},
     'interactive_images_video_model': {'default': '',
      'default_source': 'dialog',
      'dialog_default': '',
