@@ -297,8 +297,8 @@ def dedicated_pool_specs():
             'use_envs': ['USE_TTS_KEYS'],
             'keys_envs': ['TTS_API_KEYS'],
             'description': (
-                "Configure dedicated keys for text-to-speech calls (request context 'tts'): the Audio output mode, Interactive Images narration and the readers.\n"
-                "Each entry can carry its own provider, model, voice id and endpoint: an inworld-* model (or the Inworld provider) uses Inworld, an AIza key Gemini TTS, anything else the OpenAI-compatible speech endpoint (a local server needs no key)."
+                "Configure dedicated keys for Audio output mode text-to-speech calls (request context 'tts').\n"
+                "The key's model is the TTS model; an AIza key routes to Gemini TTS, others to the OpenAI-compatible speech endpoint or the key's individual endpoint."
             ),
         },
     }

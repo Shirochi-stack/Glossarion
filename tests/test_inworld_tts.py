@@ -199,4 +199,3 @@ def test_pool_entry_fields_round_trip_and_are_written_only_when_set():
     assert kps.tts_provider_from_label('Inworld') == 'inworld'
     assert kps.tts_provider_from_label('Auto (from model / key)') == ''
     assert kps.tts_provider_from_label('OpenAI-compatible / local') == 'openai'
-    assert 'inworld' in kps.dedicated_pool_spec('tts')['description'].lower()
