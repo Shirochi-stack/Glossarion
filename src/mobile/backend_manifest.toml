@@ -93,6 +93,9 @@ modules = [
   # worker the mobile DONE hook runs. (library_cloud is the desktop's store and stays out.)
   "share_hosting", "share_hosting_gofile", "share_hosting_litterbox", "share_hosting_pixeldrain", "share_hosting_send",
   "share_hosting_transferit", "google_drive_core", "drive_sync_core",
+  # Hugging Face GGUF search + repo listing (the on-device downloads' services/local_llm/hf is this module;
+  # the desktop Hugging Face search dialog uses it too).
+  "hf_search_core",
 ]
 # New shared modules from the plan that do not exist yet. They become entries automatically
 # once the file exists (the report then asks to move them into `modules`).

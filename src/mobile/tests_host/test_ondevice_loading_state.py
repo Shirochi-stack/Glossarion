@@ -273,7 +273,8 @@ def test_welcome_run_on_dropdown_has_room_above_it(tmp_path):
     welcome = screen(local_engine=lambda: service, prefs=service.prefs)
     keys = by_key(welcome.page_area.content)
     box = keys["welcome-run-mode-box"]
-    assert box.content is keys["welcome-run-mode"] and box.padding.top == welcome_mod.RUN_MODE_GAP >= 8
+    # the dropdown (with the 48 dp "🔍 Hugging Face" link beside it) under the gap
+    assert box.content.controls[0].content is keys["welcome-run-mode"] and box.padding.top == welcome_mod.RUN_MODE_GAP >= 8
     welcome.dispose()
     # the Model manager's own dropdown is unchanged (no box around it)
     panel = lmp.LocalModelsPanel(service=service, prefs=service.prefs)

@@ -430,9 +430,10 @@ def is_gpu_quant(file: Any) -> bool:
 
 
 def file_quant(file: Any) -> str:
-    """The quant a GGUF file name ends with (``Qwen3.5-2B-UD-Q4_K_XL.gguf`` -> ``Q4_K_XL``), else ""."""
-    match = re.search(r"(?:^|[-_.])((?:I)?Q\d+(?:_[A-Z0-9]+)*|BF16|F16|F32)\.gguf$", str(file or ""), re.IGNORECASE)
-    return match.group(1).upper() if match else ""
+    """The quant a GGUF file name carries, read by ``hf.quant_label`` (the one parser the desktop search uses
+    too) without Unsloth's dynamic-quant mark: ``Qwen3.5-2B-UD-Q4_K_XL.gguf`` -> ``Q4_K_XL``; else ""."""
+    quant = hf.quant_label(file)
+    return quant[3:] if quant.startswith("UD-") else quant
 
 
 def is_no_quant(file: Any) -> bool:
@@ -478,6 +479,14 @@ def custom_row(size: dict, file: Any, projector: Any = None) -> dict:
         row["mmproj"], row["mmproj_size"] = projector.path, int(projector.size or 0)
         if projector.sha256:
             row["mmproj_sha256"] = projector.sha256
+    return row
+
+
+def search_row(repo: str, file: Any, projector: Any = None) -> dict:
+    """The preset row of a file chosen in the Hugging Face search: ``custom_row`` of that repository (named
+    after it, the quant after a dot), its note the repository."""
+    row = custom_row({"name": str(repo).split("/", 1)[-1], "repo": repo}, file, projector)
+    row["note"] = str(repo)
     return row
 
 
