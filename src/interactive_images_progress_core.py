@@ -1174,7 +1174,7 @@ def open_targets(output_dir, row):
     videos = []
     for image in entry.get('images') or ():
         name = os.path.basename(str(image.get('video') or ''))
-        if name and image.get('status') == 'completed':
+        if name:   # a clip whose GIF conversion failed is kept too: it can still be exported
             full = os.path.join(core.videos_dir(output_dir), name)
             if os.path.isfile(full):
                 videos.append(full)

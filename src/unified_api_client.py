@@ -8375,6 +8375,7 @@ class UnifiedClient:
             temp._forced_video_duration = getattr(self, '_forced_video_duration', None)
             temp._forced_video_resolution = getattr(self, '_forced_video_resolution', None)
             temp._forced_video_aspect_ratio = getattr(self, '_forced_video_aspect_ratio', None)
+            temp._video_log = getattr(self, '_video_log', None)
             temp._suppress_custom_image_edit_endpoint = getattr(self, '_suppress_custom_image_edit_endpoint', False)
             temp._disable_internal_retry = getattr(self, '_disable_internal_retry', False)
             # Carry the QA truncation delay override onto the dedicated temp
@@ -13079,6 +13080,7 @@ class UnifiedClient:
             temp_client._forced_video_duration = getattr(self, '_forced_video_duration', None)
             temp_client._forced_video_resolution = getattr(self, '_forced_video_resolution', None)
             temp_client._forced_video_aspect_ratio = getattr(self, '_forced_video_aspect_ratio', None)
+            temp_client._video_log = getattr(self, '_video_log', None)
         if self._should_suppress_custom_image_edit_endpoint():
             temp_client._suppress_custom_image_edit_endpoint = True
         if getattr(self, '_ignore_graceful_stop', False):
@@ -32902,8 +32904,15 @@ class UnifiedClient:
         digits = re.sub(r"\D", "", text)
         wanted = 2160 if text == "4k" else (int(digits) if digits else 720)
         nearest = min(cls._NANOGPT_VIDEO_RESOLUTIONS, key=lambda item: (abs(int(item[:-1]) - wanted), int(item[:-1])))
-        print(f"   ⚠️ NanoGPT video: resolution {value} is not offered, using {nearest}")
         return nearest
+
+    def _video_note(self, text) -> None:
+        """A route note: into the Interactive Images log when a GIF run set one on this client, else the console."""
+        sink = getattr(self, '_video_log', None)
+        try:
+            (sink or print)(text)
+        except Exception:
+            print(text)
 
     def _send_nanogpt_video(self, messages, model, base_url, api_key, response_name) -> UnifiedResponse:
         """POST /api/generate-video on nano-gpt.com, then poll until COMPLETED.
@@ -32916,6 +32925,15 @@ class UnifiedClient:
         # Extract text prompt from messages (ignore image_url parts — video source
         # is too large for JSON; we extract metadata from the local file instead)
         prompt = ""
+        reference_image = ""   # a GIF client's reference picture goes along as the image-to-video input
+        if getattr(self, '_force_video_output_mode', False):
+            for msg in reversed(messages):
+                if msg.get("role") == "user" and isinstance(msg.get("content"), list):
+                    for part in msg["content"]:
+                        if isinstance(part, dict) and part.get("type") == "image_url":
+                            reference_image = str((part.get("image_url") or {}).get("url") or "")
+                            break
+                    break
         for msg in reversed(messages):
             if msg.get("role") == "user":
                 content = msg.get("content", "")
@@ -32934,8 +32952,14 @@ class UnifiedClient:
         # the client's own values first (Interactive Images GIF mode), then the process environment (Video mode)
         duration     = getattr(self, '_forced_video_duration', None) or os.getenv("NANOGPT_VIDEO_DURATION", "60s")
         aspect_ratio = getattr(self, '_forced_video_aspect_ratio', None) or os.getenv("NANOGPT_VIDEO_ASPECT_RATIO", "16:9")
-        resolution   = self._clamp_nanogpt_video_resolution(
-            getattr(self, '_forced_video_resolution', None) or os.getenv("NANOGPT_VIDEO_RESOLUTION", "720p"))
+        resolution   = getattr(self, '_forced_video_resolution', None) or os.getenv("NANOGPT_VIDEO_RESOLUTION", "720p")
+        if getattr(self, '_force_video_output_mode', False):
+            # a GIF client asks for the shared list (240p ... 2160p): the nearest one NanoGPT offers is used. The
+            # Video output mode sends its own choice as it always did.
+            clamped = self._clamp_nanogpt_video_resolution(resolution)
+            if clamped != str(resolution).strip().lower():
+                self._video_note(f"⚠️ NanoGPT video: resolution {resolution} is not offered, using {clamped}")
+            resolution = clamped
 
         gen_url    = f"{base_url}/api/generate-video"
         # Poll URL per NanoGPT spec: /api/generate-video/status?runId=...&modelSlug=...
@@ -32951,6 +32975,10 @@ class UnifiedClient:
             "aspect_ratio": aspect_ratio,
             "resolution":   resolution,
         }
+
+        if reference_image:
+            payload["imageDataUrl"] = reference_image
+            self._video_note("🖼 NanoGPT video: the reference image is sent as the clip's first frame (image-to-video)")
 
         # If there's a source video file, extract its metadata so the API has
         # videoDuration / videoResolution without us embedding the huge file.

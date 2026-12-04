@@ -743,7 +743,9 @@ class InteractiveImagesScreen(Screen):
                           "(the reference images still come from the image model) and it is converted to a GIF, "
                           "which is what the book embeds. Mixed: chapters the image skip range picks get an image, "
                           "chapters the GIF skip range picks get a GIF instead (the GIF wins where both pick one); a "
-                          "blank GIF range means no GIFs in Mixed and every chapter with GIFs."),
+                          "blank GIF range means no GIFs in Mixed and every chapter with GIFs. Every picture of a "
+                          "GIF chapter is a paid clip (images per chapter = clips). Chapters already built keep what "
+                          "they have: mark them to rebuild after switching."),
                 ft.Row([self.per_chapter, self.auto_limit,
                         hint_text("Auto = one per character the chapter mentions, up to the limit. 0 = styles only: "
                                   "classes from the book's interactive stylesheet, no image model")],
@@ -992,7 +994,7 @@ class InteractiveImagesScreen(Screen):
 
         settings = core.settings_from_config(self.ctx.config_snapshot())
         self.video_model = ModelPicker(value=str(self.ctx.config_snapshot().get(VIDEO_MODEL_KEY) or ""),
-                                       label="Video model (empty = the main model when it is a video model)",
+                                       label="Video model (empty = main model)",
                                        env=env, on_change=lambda v: self.set_value(VIDEO_MODEL_KEY, v),
                                        key="ix-video-model")
         self.video_duration = ft.Dropdown(
@@ -1056,8 +1058,13 @@ class InteractiveImagesScreen(Screen):
             self.ctx.push(card_control)
 
     def set_value(self, key: str, value: Any) -> Any:
-        value = _core().coerce_setting(key, value)
+        core = _core()
+        value = core.coerce_setting(key, value)
         self.ctx.set_cfg(key, value)
+        if key in (core.VIDEO_DURATION_KEY, core.VIDEO_RESOLUTION_KEY):   # picked on purpose (shared with Video mode)
+            chosen = list(self.ctx.cfg(core.VIDEO_CHOSEN_KEY, []) or [])
+            if key not in chosen:
+                self.ctx.set_cfg(core.VIDEO_CHOSEN_KEY, chosen + [key])
         if key == MEDIA_KEY:
             self._sync_media()
         if key == "interactive_images_image_model":

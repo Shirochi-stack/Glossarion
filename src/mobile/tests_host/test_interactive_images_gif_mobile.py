@@ -165,6 +165,27 @@ def test_duration_and_resolution_are_the_video_output_mode_keys_in_both_directio
     asyncio.run(scenario())
 
 
+def test_video_modes_own_defaults_are_not_the_gif_length_until_chosen(tmp_path):
+    async def scenario():
+        screen, ctx, store = _screen(tmp_path)
+        try:
+            # a config that holds the Video mode's own 60 s / 720p (a desktop settings save writes them): the screen
+            # shows what the runner reads, the GIF default
+            store.set(("nanogpt_video_duration",), "60")
+            store.set(("nanogpt_video_resolution",), "720p")
+            screen.sync_from_config()
+            settings = core.settings_from_config(ctx.config_snapshot())
+            assert (screen.video_duration.value, screen.video_resolution.value) == ("5", "480p")
+            assert (settings.video_duration, settings.video_resolution) == ("5", "480p")
+            # choosing 60 s here is a choice: the runner reads 60 s
+            screen.set_value(core.VIDEO_DURATION_KEY, "60")
+            settings = core.settings_from_config(ctx.config_snapshot())
+            assert (settings.video_duration, settings.video_resolution) == ("60", "480p")
+        finally:
+            screen.dispose()
+    asyncio.run(scenario())
+
+
 def test_video_model_and_the_video_keys_button(tmp_path):
     async def scenario():
         screen, ctx, store = _screen(tmp_path)

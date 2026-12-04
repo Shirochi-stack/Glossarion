@@ -245,7 +245,7 @@ CURATED_SECTIONS: tuple = (
                                 "interactive_images_skip_range", "interactive_images_skip_range_max",
                                 # Media (Images / GIFs / Mixed) with its GIF skip range and video model; the
                                 # clip length / resolution are the Video output mode's tiles (shared keys)
-                                "interactive_images_media", "interactive_images_gif_skip_range",
+                                "interactive_images_gif_skip_range",
                                 "interactive_images_gif_skip_range_max", "interactive_images_video_model",
                                 # Enable TTS: a narration file per chapter (the voice / pool are the TTS tiles)
                                 "interactive_images_tts")),

@@ -111,8 +111,20 @@ def set_tts_setting(owner, key, env, text):
 
 
 def video_setting(owner, key):
-    """The current value of a shared video setting: the owner's variable (Other Settings' own state) when it exists,
-    else the saved config, else the GIF fallback; always a valid choice."""
+    """What GIF mode uses for a shared video setting (what its dialog shows): the owner's variable (Other Settings'
+    own state, which holds the Video mode's 60 s / 720p until someone picks a value) counts only when it was chosen
+    or differs from the Video mode's default, else the GIF default 5 s / 480p; always a valid choice."""
+    attr = VIDEO_SETTINGS[key][0]
+    config = dict(_config(owner))
+    value = getattr(owner, attr, None)
+    if value not in (None, ''):
+        config[key] = value
+    return core.video_value(config, key)
+
+
+def video_mode_setting(owner, key):
+    """The value the Video output mode itself has for a shared setting (Other Settings' combo): the owner's
+    variable, else the saved config, else the GIF default."""
     attr, _combo, fallback = VIDEO_SETTINGS[key]
     value = getattr(owner, attr, None)
     if value in (None, ''):
@@ -126,6 +138,7 @@ def set_video_setting(owner, key, value):
     attr, _combo, _fallback = VIDEO_SETTINGS[key]
     value = core.coerce_setting(key, value)
     _config(owner)[key] = value
+    core.mark_video_chosen(_config(owner), key)   # picked on purpose: counts for GIFs even when it equals 60 s / 720p
     try:
         setattr(owner, attr, value)
     except Exception:
@@ -138,11 +151,12 @@ def sync_video_widgets(owner):
     dialog = getattr(owner, '_interactive_images_dialog', None)
     targets = []
     for key, (_attr, combo_attr, _fallback) in VIDEO_SETTINGS.items():
-        shown = video_setting(owner, key)
-        targets.append((getattr(owner, combo_attr, None), shown))
+        # Other Settings' combo shows the Video mode's own value, the dialog's what GIF mode uses; they are the same
+        # value once either was changed (and differ only for a setting nobody has touched)
+        targets.append((getattr(owner, combo_attr, None), video_mode_setting(owner, key)))
         if dialog is not None:
             targets.append((getattr(dialog, 'video_duration_combo' if key == core.VIDEO_DURATION_KEY
-                                    else 'video_resolution_combo', None), shown))
+                                    else 'video_resolution_combo', None), video_setting(owner, key)))
     for combo, shown in targets:
         if combo is None:
             continue
@@ -1099,6 +1113,8 @@ class InteractiveImagesDialog(QDialog):
                               "Mixed: images, with a GIF instead on the chapters the GIF skip range picks.")
         media_row.addWidget(self.media)
         media_hint = QLabel("GIFs and Mixed are experimental and expensive: every GIF is a paid video request")
+        media_hint.setToolTip("Every picture of a GIF chapter is a paid clip (images per chapter = clips).\n"
+                              "Chapters already built keep what they have: mark them to rebuild after switching.")
         media_hint.setStyleSheet("color: #f6ad55; font-size: 9pt;")
         media_hint.setWordWrap(True)
         media_row.addWidget(media_hint, 1)
@@ -1115,7 +1131,7 @@ class InteractiveImagesDialog(QDialog):
             core.SKIP_RANGE_KEY: config.get('interactive_images_skip_range', ''),
             core.SKIP_RANGE_MAX_KEY: config.get('interactive_images_skip_range_max', '')}))
         self.skip_range_edit.setPlaceholderText("every chapter")
-        self.skip_range_edit.setFixedWidth(80)
+        self.skip_range_edit.setFixedWidth(104)
         self.skip_range_edit.setToolTip("Blank = an image in every chapter.\n"
                                         "3 = only every 3rd chapter gets images.\n"
                                         "A range like 3-7 makes the gap to the next chapter with images random "
@@ -1142,7 +1158,7 @@ class InteractiveImagesDialog(QDialog):
             core.GIF_SKIP_RANGE_MAX_KEY: config.get('interactive_images_gif_skip_range_max', '')},
             core.GIF_SKIP_RANGE_KEY))
         self.gif_skip_range_edit.setPlaceholderText("blank")
-        self.gif_skip_range_edit.setFixedWidth(80)
+        self.gif_skip_range_edit.setFixedWidth(104)
         self.gif_skip_range_edit.setToolTip("Which chapters get a GIF.\n"
                                             "GIFs: blank = a GIF in every chapter; 10 = every 10th chapter only.\n"
                                             "Mixed: blank = no GIFs; 10 = a GIF instead of the image in every "
@@ -1681,8 +1697,8 @@ class InteractiveImagesDialog(QDialog):
         config['tts_model'] = self.tts_model.text().strip()
         config['tts_audio_format'] = self.tts_format.currentText().strip().lower()
         config['interactive_images_video_model'] = self.video_model.currentText().strip()
-        set_video_setting(self.owner, core.VIDEO_DURATION_KEY, self.video_duration.currentText())
-        set_video_setting(self.owner, core.VIDEO_RESOLUTION_KEY, self.video_resolution.currentText())
+        # the clip length / resolution are written by their combos' own change handlers (set_video_setting): saving
+        # in Images mode must not touch the Video output mode's values
 
     def _save_all(self):
         if core.skip_range_values(self.skip_range_edit.text()) is None:

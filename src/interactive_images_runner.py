@@ -971,11 +971,6 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
         log("❌ Interactive Images: no text model (set one, or the main translation model)")
         result.errors.append('no text model')
         return result
-    if wants_images and core.makes_gifs(settings.media) and not video_model:
-        log("❌ Interactive Images: GIF mode needs a video model (set the Video model, or use a video model as the "
-            "main model)")
-        result.errors.append('no video model')
-        return result
     if wants_images and not image_model:
         result.no_image_model = (f"no image-capable model found: no Interactive Images image model, no Image Gen / Edit "
                                  f"pool model, and the text model {text_model} is text-only. Set an image model, or "
@@ -1036,6 +1031,12 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     wanted.difference_update(ranged)
     media_plan = ipc.chapter_media(model)   # chapter key -> 'image' | 'gif' (the same rows the views show)
     work = [chapter for chapter in chapters if chapter.key in wanted]
+    if wants_images and not video_model and any(media_plan.get(chapter.key) == 'gif' for chapter in work):
+        # (Mixed with a blank GIF range has no GIF chapter: it needs no video model)
+        log("❌ Interactive Images: GIF mode needs a video model (set the Video model, or use a video model as the "
+            "main model)")
+        result.errors.append('no video model')
+        return result
     if keys is None:
         for chapter in skipped_here:
             log(f"⏭️ Interactive Images {chapter.key} skipped: {chapter.skip_reason}")
@@ -1494,6 +1495,10 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         def request():
             with dispatcher.request('video'), clients.checkout('video') as video_client:
                 _set_video_aspect(video_client, ratio)
+                try:
+                    video_client._video_log = log   # the route's notes (clamped resolution ...) reach this log
+                except Exception:
+                    pass
                 reply = _send(video_client, _messages('', content), config, VIDEO_CONTEXT, stop_event=stop_event)
                 return _video_from_response(video_client, reply, core.videos_dir(output_dir), stem)
 
@@ -1506,7 +1511,9 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         target = os.path.join(folder, name)
         try:
             info = iim.video_to_gif(video_path, target, settings.video_resolution, log=log)
-        except iim.GifConversionUnavailable as exc:
+        except Exception as exc:
+            # the paid clip stays (Export videos lists it): say where it is
+            log(f"⚠️ {chapter.key}: the clip is kept as {record['video']} but the GIF could not be made ({exc})")
             raise RuntimeError(str(exc))
         for other in core.chapter_images_on_disk(output_dir, chapter.position):
             if other != name and other.rsplit('.', 1)[0] == stem:
@@ -1611,6 +1618,10 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         error = '; '.join(record['error'] for record in records if record['error'])[:500]
         ipc.set_status(path, chapter.key, 'failed', error or 'no image was generated')
         log(f"❌ {chapter.key}: no image was generated; the chapter is unchanged")
+        for record in records:
+            if record.get('video'):   # a paid clip whose GIF could not be made: it is still on disk
+                clip = os.path.join(core.videos_dir(output_dir), os.path.basename(record['video']))
+                log(f"ℹ️ {chapter.key}: the clip {clip} was kept")
         return 'failed'
     # images of an earlier run that this run does not have any more (and the clips of GIFs that are gone)
     for other in core.chapter_images_on_disk(output_dir, chapter.position):
