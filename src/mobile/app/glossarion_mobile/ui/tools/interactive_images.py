@@ -990,7 +990,7 @@ class InteractiveImagesScreen(Screen):
 
         settings = core.settings_from_config(self.ctx.config_snapshot())
         self.video_model = ModelPicker(value=str(self.ctx.config_snapshot().get(VIDEO_MODEL_KEY) or ""),
-                                       label="Video model (empty = the main model when it is a video model)",
+                                       label="Video model (empty = main model)",
                                        env=env, on_change=lambda v: self.set_value(VIDEO_MODEL_KEY, v),
                                        key="ix-video-model")
         self.video_duration = ft.Dropdown(

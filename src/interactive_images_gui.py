@@ -1100,7 +1100,7 @@ class InteractiveImagesDialog(QDialog):
             core.SKIP_RANGE_KEY: config.get('interactive_images_skip_range', ''),
             core.SKIP_RANGE_MAX_KEY: config.get('interactive_images_skip_range_max', '')}))
         self.skip_range_edit.setPlaceholderText("every chapter")
-        self.skip_range_edit.setFixedWidth(80)
+        self.skip_range_edit.setFixedWidth(104)
         self.skip_range_edit.setToolTip("Blank = an image in every chapter.\n"
                                         "3 = only every 3rd chapter gets images.\n"
                                         "A range like 3-7 makes the gap to the next chapter with images random "
@@ -1127,7 +1127,7 @@ class InteractiveImagesDialog(QDialog):
             core.GIF_SKIP_RANGE_MAX_KEY: config.get('interactive_images_gif_skip_range_max', '')},
             core.GIF_SKIP_RANGE_KEY))
         self.gif_skip_range_edit.setPlaceholderText("blank")
-        self.gif_skip_range_edit.setFixedWidth(80)
+        self.gif_skip_range_edit.setFixedWidth(104)
         self.gif_skip_range_edit.setToolTip("Which chapters get a GIF.\n"
                                             "GIFs: blank = a GIF in every chapter; 10 = every 10th chapter only.\n"
                                             "Mixed: blank = no GIFs; 10 = a GIF instead of the image in every "
