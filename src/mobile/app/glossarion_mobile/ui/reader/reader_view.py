@@ -842,6 +842,7 @@ class ReaderScreen(Screen):
             self._palette_dark = dark
         self.chrome.set_colours(bar, ink, self._palette, dark=dark)
         self.toc.set_colours(bar, ink, self._palette, dark=dark)
+        self.selection.set_colours(bar, self._palette, dark=dark)
         if self.side_panel.bgcolor != bar:
             self.side_panel.bgcolor = bar
             self._update(self.side_panel)

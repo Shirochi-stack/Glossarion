@@ -1100,11 +1100,13 @@ def test_reader_screen_opens_natively_and_handles_page_events(novel):
         assert screen.selection.visible and screen.selection.text == "rain"
         assert screen.selection.web_chip.label.value == "Define on web"
         screen.handle_payload({"type": "selrect", "seq": 6, "doc": "d1", "x": 0.2, "y": 0.5, "w": 0.1, "h": 0.03})
-        from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT
+        from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, SEL_HANDLE_CLEARANCE, TOP_BAR_HEIGHT
 
-        # the page area sits between the bars: the rect is a fraction of it, moved down by the top bar
+        # the page area sits between the bars: the rect is a fraction of it, moved down by the top bar; the chips
+        # go under the selection (the system text toolbar takes the space above it)
         page_height = 860 - TOP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT
-        assert screen.selection.container.top == pytest.approx(TOP_BAR_HEIGHT + 0.5 * page_height - 60)
+        assert screen.selection.container.top == pytest.approx(TOP_BAR_HEIGHT + 0.53 * page_height
+                                                               + SEL_HANDLE_CLEARANCE)
         screen.handle_payload({"type": "selection", "seq": 7, "text": "", "doc": "d1"})
         assert not screen.selection.visible
         screen.handle_payload({"type": "scale", "seq": 8, "scale": 1.3, "chapter": 1})  # +2 pt, saved

@@ -30,7 +30,7 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.reader import model as rm
 from glossarion_mobile.ui.reader.annotations import DEFAULT_COLOUR, HIGHLIGHT_COLOURS
-from glossarion_mobile.ui.reader.sheets import colour_dot
+from glossarion_mobile.ui.reader.sheets import colour_dot, paint_page_colours
 from glossarion_mobile.ui.theme import HIT_TARGET
 
 __all__ = ["BAR_PADDING", "BOTTOM_BAR_HEIGHT", "ReaderChrome", "SelectionChipRow", "TOP_BAR_HEIGHT"]
@@ -45,6 +45,9 @@ TITLE_ROW_HEIGHT = 24  # the chapter title + page position row
 SLIDER_ROW_HEIGHT = 44  # the chapter slider row
 #: The bottom bar above the navigation bar: padding, the title row, the slider row.
 BOTTOM_BAR_HEIGHT = BOTTOM_TOP_PADDING + TITLE_ROW_HEIGHT + SLIDER_ROW_HEIGHT
+SEL_HANDLE_CLEARANCE = 32  # below the selection: the system's drag handles hang about 24 dp under it
+SEL_SYSTEM_TOOLBAR_CLEARANCE = 64  # above the selection: the system text toolbar (48 dp + its gap) sits there
+SEL_ROW_HEIGHT = 56  # the selection chip row (chips + padding)
 MODE_ICON = ft.Icons.TRANSLATE
 MODE_TOOLTIP = "Original / Translated / Bilingual"
 
@@ -333,13 +336,16 @@ class SelectionChipRow:
 
     @staticmethod
     def _top_for(rect: Optional[tuple], height: float, min_top: float = 80.0) -> float:
-        """The row's top: above the selection when that leaves it below ``min_top`` (the page area's top, under
-        the top bar), else below the selection."""
+        """The row's top: below the selection, clear of its drag handles, because the system's own text toolbar
+        (Copy · Share · Select all) floats just above the selection and covered the row there. Near the bottom
+        it goes above the selection, high enough to clear that toolbar too; never above ``min_top`` (the page
+        area's top, under the top bar) by more than a little."""
         height = max(200.0, float(height or 800))
         top = float(min_top)
         if rect is not None:
             y, h = float(rect[1]) * height, float(rect[3]) * height
-            top = y - 60 if y - 60 > min_top else y + h + 12
+            below = y + h + SEL_HANDLE_CLEARANCE
+            top = below if below <= height - 140 else y - SEL_SYSTEM_TOOLBAR_CLEARANCE - SEL_ROW_HEIGHT
         return max(float(min_top) - 24.0, min(top, height - 140))
 
     def place(self, rect: Optional[tuple], height: float) -> None:
@@ -357,6 +363,14 @@ class SelectionChipRow:
     @property
     def visible(self) -> bool:
         return bool(self.container.visible)
+
+    def set_colours(self, bg: str, theme: Optional[ft.Theme] = None, *, dark: bool = False) -> None:
+        """The row in the page's colours, like the bars and the settings card (``paint_page_colours``)."""
+        if self.container.bgcolor == bg and self.container.theme is theme:
+            return
+        paint_page_colours(self.container, bg, theme, dark=dark)
+        if self.container.visible:
+            self._push()
 
     def _fire(self, name: str) -> None:
         text = self.text

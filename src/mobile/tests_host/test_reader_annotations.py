@@ -859,6 +859,31 @@ def test_reader_sheets_take_the_page_colours_and_dots_have_a_full_tap_area():
 
 
 @needs_flet
+def test_selection_chips_take_the_page_colours_and_clear_the_system_text_toolbar():
+    """Seen on the emulator: Android's own Copy · Share · Select all toolbar floats right above the selection and hid
+    the highlight dots of a row placed there; the row goes under the selection's drag handles instead, and above
+    the selection only when there is no room below, clear of that toolbar. It is painted like the bars."""
+    import flet as ft
+    from glossarion_mobile.ui.reader.chrome import (SEL_HANDLE_CLEARANCE, SEL_ROW_HEIGHT,
+                                                    SEL_SYSTEM_TOOLBAR_CLEARANCE, SelectionChipRow)
+
+    height, min_top = 900.0, 140.0
+    y, h = 400.0, 30.0
+    top = SelectionChipRow._top_for((0.1, y / height, 0.3, h / height), height, min_top)
+    assert top == pytest.approx(y + h + SEL_HANDLE_CLEARANCE) and top >= y + h + 24  # under the handles
+    low = 720.0  # no room below: above, with the system toolbar (48 dp + gap) between the row and the selection
+    top = SelectionChipRow._top_for((0.1, low / height, 0.3, h / height), height, min_top)
+    assert top == pytest.approx(low - SEL_SYSTEM_TOOLBAR_CLEARANCE - SEL_ROW_HEIGHT)
+    assert top + SEL_ROW_HEIGHT + 48 <= low
+    chips = SelectionChipRow(on_copy=print, on_translate=print, on_define=print, on_glossary=print, on_chat=print,
+                             on_highlight=print)
+    palette = ft.Theme(color_scheme_seed="#335577")
+    chips.set_colours("#2a2026", palette, dark=True)
+    assert chips.container.bgcolor == "#2a2026" and chips.container.theme is palette
+    assert chips.container.theme_mode == ft.ThemeMode.DARK
+
+
+@needs_flet
 def test_a_users_preset_named_default_is_marked_on_the_card(monkeypatch):
     from glossarion_mobile.ui.reader.aa_sheet import AaSheet
 
