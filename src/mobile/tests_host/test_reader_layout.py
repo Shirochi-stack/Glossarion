@@ -148,7 +148,8 @@ def test_page_sits_in_a_safe_area_and_the_chrome_stays_edge_to_edge():
     assert isinstance(top_safe, ft.SafeArea) and top_safe.avoid_intrusions_bottom is False
     assert isinstance(bottom_safe, ft.SafeArea) and bottom_safe.avoid_intrusions_top is False
     assert screen.stack.controls[1:] == [screen.settings_scrim, screen.top_slot, screen.bottom_slot,
-                                         screen.settings_slot, screen.selection.container, screen.loading]
+                                         screen.settings_slot, screen.selection.container, screen.loading,
+                                         screen.page_layer]  # the full-screen pages (Settings, Themes, Search) last
     # every page the Reader shows goes into page_slot, so it is always inside the SafeArea
     screen._show_error("x")
     assert screen.stack.controls[0] is area and area.content is screen.page_slot

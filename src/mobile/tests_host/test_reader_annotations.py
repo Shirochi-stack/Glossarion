@@ -1,6 +1,6 @@
 """Reader bookmarks and highlights, the compact chapters drawer and the theme row (owner request, v9.15.x).
 
-1. The theme row of the reader settings card scrolls sideways with no scrollbar drawn.
+1. The theme row of the reader settings card shows as many circles as fit (no sideways scrolling).
 2. "Native TOC" and "Show special files" are one dense row of small toggle chips in the drawer.
 3. The drawer has Lithium-style tabs, Contents · Bookmarks · Highlights; bookmarks reuse ``reader_bookmarks``
    (the list is shared: ``sheets.BookmarkList``), highlights are new (Prefs ``reader_highlights``, anchored by
@@ -58,16 +58,15 @@ def _panel(settings=None, **kw):
 
 
 @needs_flet
-def test_the_theme_row_scrolls_with_a_transparent_scrollbar():
-    """Flet's own ``ScrollMode.HIDDEN`` (``Scrollbar(thickness=0)``, as ui/chat/output_mode_row.py uses): the row
-    still swipes, nothing is drawn. The selection chip row is the same; no parallel helper is left."""
+def test_the_theme_row_never_scrolls_and_the_chip_row_swipes_with_no_scrollbar():
+    """The card shows as many theme circles as fit (⋯ opens the Themes page for the rest): no sideways scrolling,
+    so no scrollbar workaround. The selection chip row still swipes with Flet's own ``ScrollMode.HIDDEN``."""
     import flet as ft
     from glossarion_mobile.ui import theme
     from glossarion_mobile.ui.reader.chrome import SelectionChipRow
 
     sheet, _ = _panel()
-    assert sheet.swatch_row.scroll == ft.ScrollMode.HIDDEN
-    assert len(sheet.swatch_row.controls) > 1
+    assert sheet.swatch_row.scroll is None and len(sheet.swatch_row.controls) > 1
     chips = SelectionChipRow(on_copy=print, on_translate=print, on_define=print, on_glossary=print, on_chat=print)
     assert chips.row.scroll == ft.ScrollMode.HIDDEN
     assert not hasattr(theme, "hidden_scrollbar")
@@ -82,9 +81,7 @@ def test_the_first_theme_circle_is_called_default_and_old_values_still_map_to_it
     first = sheet.swatch_row.controls[0]
     assert DEFAULT_STYLE_LABEL == "Default" and first.tooltip == "Default" and first.key == "aa-theme-book"
     assert sheet.selected_index() == 0
-    tiles = [t for t in sheet.theme_list.controls if isinstance(t, ft.ListTile)]
-    assert tiles[0].title.value == "Default"
-    assert "Book" not in [getattr(t.title, "value", "") for t in tiles]
+    assert "Book" not in [c.tooltip for c in sheet.swatch_row.controls]
     first.on_click(None)
     assert changes == [({"style_preset": ""}, "all")]  # the stored value is still '' (backward compatible)
     for stored in ("", "Book", "Default"):  # '' and a stray old label both show Default checked
@@ -319,38 +316,16 @@ def test_the_reader_bookmarks_the_page_from_the_drawer_and_shows_the_state(novel
         assert len(marks) == 1 and screen.chrome.bookmarked and screen.bookmark_here() == 0
         assert screen.toc.bookmark_button.content == "Remove bookmark"
         assert screen.toc.bookmarks.items == marks  # the tab lists Prefs reader_bookmarks (the shared list)
-        labels = [i.label for i in _more_items(screen)]
-        assert "Remove bookmark here" in labels and "Bookmarks" in labels
-        sheet = screen.open_bookmarks()  # ⋯ › Bookmarks: the same shared list in a sheet
-        from glossarion_mobile.ui.reader.sheets import BookmarkList
-
-        assert isinstance(sheet.list, BookmarkList) and type(sheet.list) is type(screen.toc.bookmarks)
-        assert sheet.list.items == marks and sheet.button.content == "Remove bookmark"
+        assert screen.chrome.bookmark_item.content == "Remove bookmark"  # ⋮ says so too
+        screen.toc.select_tab("contents")
+        assert screen.open_bookmarks()  # the drawer's Bookmarks tab (no separate bookmarks sheet any more)
+        await asyncio.sleep(0.01)
+        assert screen.toc.tab == "bookmarks"
         screen.toggle_bookmark()  # again: removes it
         assert screen.deps.prefs.bookmarks("ab12cd34ef56") == [] and not screen.chrome.bookmarked
         screen.dispose()
 
     asyncio.run(scenario())
-
-
-def _more_items(screen):
-    from glossarion_mobile.ui.components import action_sheet
-
-    captured = []
-    real = action_sheet.ActionSheet
-
-    class Spy(real):
-        def show(self, page):
-            captured.append(self)
-
-    import glossarion_mobile.ui.reader.reader_view as rv
-
-    rv.ActionSheet, old = Spy, rv.ActionSheet
-    try:
-        screen.open_more()
-    finally:
-        rv.ActionSheet = old
-    return captured[0].items
 
 
 @needs_flet
@@ -835,17 +810,18 @@ def test_highlights_resolve_like_bookmarks_and_belong_to_their_text(novel):
 def test_reader_sheets_take_the_page_colours_and_dots_have_a_full_tap_area():
     import flet as ft
     from glossarion_mobile.ui.reader.aa_sheet import preset_label
-    from glossarion_mobile.ui.reader.sheets import DOT, DOT_TAP, BookmarksSheet, HighlightEditSheet, colour_dot
+    from glossarion_mobile.ui.reader import sheets
+    from glossarion_mobile.ui.reader.sheets import DOT, DOT_TAP, HighlightEditSheet, colour_dot
 
     palette = ft.Theme(color_scheme_seed="#335577")
     edit = HighlightEditSheet({"id": "h1", "text": "sang", "colour": "pink"}, on_save=print, on_delete=print,
                               bg="#223344", theme=palette, dark=True)
     assert edit.sheet.bgcolor == "#223344" and edit.sheet.content.theme is palette
     assert edit.sheet.content.theme_mode == ft.ThemeMode.DARK
-    marks = BookmarksSheet([], label_for=str, on_open=print, on_remove=print, on_toggle=print, bg="#f4ecd8",
-                           theme=palette)
-    assert marks.sheet.bgcolor == "#f4ecd8" and marks.sheet.content.bgcolor == "#f4ecd8"
-    assert marks.sheet.content.theme_mode == ft.ThemeMode.LIGHT
+    light = HighlightEditSheet({"id": "h2", "text": "sang"}, on_save=print, on_delete=print, bg="#f4ecd8",
+                               theme=palette)
+    assert light.sheet.bgcolor == "#f4ecd8" and light.sheet.content.theme_mode == ft.ThemeMode.LIGHT
+    assert not hasattr(sheets, "BookmarksSheet")  # the drawer's Bookmarks tab replaced it
     plain = HighlightEditSheet({"id": "h1", "text": "sang"}, on_save=print, on_delete=print)
     assert plain.sheet.bgcolor == ft.Colors.SURFACE_CONTAINER_HIGH  # before any page is painted
     dot = colour_dot("green", on_click=print, key="k")
@@ -888,6 +864,7 @@ def test_a_users_preset_named_default_is_marked_on_the_card(monkeypatch):
     from glossarion_mobile.ui.reader.aa_sheet import AaSheet
 
     presets = rm.style_preset_choices({}) + [{"name": "Default", "bg": "#000000", "fg": "#ffffff"}]
-    sheet = AaSheet(rm.ReaderSettings(), DESKTOP_THEMES, presets=presets, on_change=lambda c, s: None)
+    sheet = AaSheet(rm.ReaderSettings(), DESKTOP_THEMES, presets=presets, on_change=lambda c, s: None,
+                    recent=[rm.style_token("p", "Default")])
     tips = [c.tooltip for c in sheet.swatch_row.controls]
-    assert tips[0] == "Default" and tips.count("Default") == 1 and tips[-1] == "Default (custom)"
+    assert tips[0] == "Default" and tips.count("Default") == 1 and "Default (custom)" in tips[1:3]

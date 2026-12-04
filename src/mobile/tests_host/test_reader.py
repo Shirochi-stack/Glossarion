@@ -1171,8 +1171,10 @@ def test_reader_settings_scopes_and_resume(novel):
         assert screen.deps.prefs.reader_book_settings("ab12cd34ef56") == {"line_spacing": 2.4}
         screen._apply_settings({"tap_zones": False, "keep_screen_on": False}, "all")
         screen._flush_style()
-        assert screen.deps.prefs.get("reader_prefs") == {"version": rm.READER_PREFS_VERSION, "tap_zones": False,
-                                                         "keep_screen_on": False}
+        stored = dict(screen.deps.prefs.get("reader_prefs"))
+        # the card's recent circles (the colour themes picked above, newest first) live beside the switches
+        assert stored.pop("recent_styles") == ["t:Sepia", "t:Forest"]
+        assert stored == {"version": rm.READER_PREFS_VERSION, "tap_zones": False, "keep_screen_on": False}
         await screen.set_mode(rm.TRANSLATED)
         assert screen.session.flavor == rm.TRANSLATED and screen.index == 1  # stays on the resumed chapter
         screen.dispose()
@@ -1370,9 +1372,11 @@ def test_fallback_page_live_panel_aa_sheet_and_drawer():
     assert changes == [({"font_size": 32}, "all"),
                        ({"theme": 5, "follow_app_theme": False, "style_preset": ""}, "all")]
     assert [t.key for t in sheet.flow_row.controls] == ["aa-flow-single_page", "aa-flow-scroll", "aa-flow-all_scroll"]
-    assert [c.key for c in sheet.swatch_row.controls] == ["aa-theme-book"]  # no presets given: Book only
-    styled = AaSheet(rm.ReaderSettings(), DESKTOP_THEMES, presets=[{"name": "Rose", "bg": "#2e1a2e", "fg": "#fff"}])
-    assert len(styled.swatch_row.controls) == 2 and styled.swatch_row.controls[1].bgcolor == "#2e1a2e"
+    # no presets and no book style: Default (the first colour theme), then the other colour themes that fit
+    assert [c.key for c in sheet.swatch_row.controls] == ["aa-theme-book"] + [f"aa-theme-{i}" for i in range(1, 5)]
+    styled = AaSheet(rm.ReaderSettings(style_preset="Rose"), DESKTOP_THEMES,
+                     presets=[{"name": "Rose", "bg": "#2e1a2e", "fg": "#fff"}])
+    assert len(styled.swatch_row.controls) == 5 and styled.swatch_row.controls[1].bgcolor == "#2e1a2e"
     tablet = AaSheet(rm.ReaderSettings(), DESKTOP_THEMES, double_allowed=True)
     assert "aa-flow-double_page" in [t.key for t in tablet.flow_row.controls]
 

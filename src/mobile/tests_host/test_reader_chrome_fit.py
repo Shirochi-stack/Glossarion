@@ -1,8 +1,8 @@
 """The Reader's bars (Lithium layout) fit every phone and carry the right controls.
 
 Owner request (v9.15.26): lay the bars out like the Lithium EPUB reader, with proper icons and without the
-redundant bottom row. Top bar: back, then (right) the mode menu, search, reader settings, chapters and
-more, with the book title under them. Bottom bar: one strip with the chapter title, the page position
+redundant bottom row. Top bar: back, then (right) search, the mode menu, reader settings (TT with a cog),
+chapters and more, with the book title under them. Bottom bar: one strip with the chapter title, the page position
 and the chapter slider. There is no previous / Chapters / Aa / Translate / next row any more.
 
 These tests build the real ReaderScreen on a stand-in page at each width and check that the icon row's
@@ -67,17 +67,20 @@ def _icon_row(chrome: Any) -> Any:
 
 
 @needs_flet
-def test_the_top_bar_is_back_then_mode_search_settings_chapters_more_over_the_book_title():
+def test_the_top_bar_is_back_then_search_mode_settings_chapters_more_over_the_book_title():
     import flet as ft
 
     screen = _screen(412, 915, (0, 52, 0, 48))
     chrome = screen.chrome
     row = _icon_row(chrome)
     keys = [getattr(c, "key", None) for c in row.controls]
-    assert keys == ["reader-back", None, "reader-mode", "reader-search", "reader-settings", "reader-toc",
+    # search left of the translate (mode) icon (owner request)
+    assert keys == ["reader-back", None, "reader-search", "reader-mode", "reader-settings", "reader-toc",
                     "reader-more"], keys
     assert isinstance(row.controls[1], ft.Container) and row.controls[1].expand  # pushes the rest to the right
-    assert chrome.settings_button.icon == ft.Icons.FORMAT_SIZE
+    glyph = chrome.settings_button.icon  # TT with a small cog over its corner
+    assert isinstance(glyph, ft.Stack) and glyph.controls[0].icon == ft.Icons.FORMAT_SIZE
+    assert chrome.settings_badge.content.icon == ft.Icons.SETTINGS
     assert chrome.toc_button.icon == ft.Icons.FORMAT_LIST_BULLETED
     assert chrome.more_button.icon == ft.Icons.MORE_VERT and chrome.mode_button.icon == ft.Icons.TRANSLATE
     # row 2 is the book title, in a title style
@@ -85,9 +88,9 @@ def test_the_top_bar_is_back_then_mode_search_settings_chapters_more_over_the_bo
     assert title_row.content is chrome.book_title
     assert chrome.book_title.theme_style == ft.TextThemeStyle.TITLE_MEDIUM
     # proper icons everywhere: icon buttons with a tooltip, no emoji text labels
-    for button in (chrome.back_button, chrome.search_button, chrome.settings_button, chrome.toc_button,
-                   chrome.more_button):
+    for button in (chrome.back_button, chrome.search_button, chrome.settings_button, chrome.toc_button):
         assert isinstance(button, ft.IconButton) and button.tooltip
+    assert isinstance(chrome.more_button, ft.PopupMenuButton) and chrome.more_button.tooltip
 
 
 @needs_flet

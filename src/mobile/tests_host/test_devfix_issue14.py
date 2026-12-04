@@ -561,7 +561,7 @@ async def _book_job(app, path: Path, kind: str = "translate"):
 
 
 async def _reader_translate(app, tester, path: Path, index: int = 1):
-    """Reader on the raw EPUB › ⋯ › Translate this chapter (the More sheet's ``reader-more-translate`` row: the live "Translate this
+    """Reader on the raw EPUB › ⋮ › Settings › Translate this chapter (the Settings page's ``reader-more-translate`` row: the live "Translate this
     chapter"); wait for the job."""
     from glossarion_mobile.ui.reader.reader_view import ReaderScreen
 
@@ -573,11 +573,11 @@ async def _reader_translate(app, tester, path: Path, index: int = 1):
     if screen.index != index:
         await screen.render(index)
     await _until(lambda: screen.index == index, 10, "the chapter")
-    sheet = screen.open_more()  # ⋯ › Translate this chapter
-    item = next((i for i in sheet.items if i.label == "Translate this chapter"), None)
-    assert item is not None and item.disabled_reason is None, [i.label for i in sheet.items]
-    sheet.close()
-    item.on_select()  # the finger tap (the sheet runs the row after it closes)
+    settings = screen.open_settings_page()  # ⋮ › Settings › Translate this chapter
+    item = next((i for i in settings.items if i.label == "Translate this chapter"), None)
+    assert item is not None and item.disabled_reason is None, [i.label for i in settings.items]
+    settings._on_action(item)  # the finger tap (the Settings page makes way for the live panel)
+    assert not screen.pages
     await _until(lambda: screen.live is not None, 15, "the live translation to start")
     live = screen.live
     status_at_start = live.panel.status.value

@@ -617,13 +617,13 @@ def test_reader_server_serves_fonts_only(tmp_path):
 
 
 @needs_flet
-def test_aa_sheet_lists_imported_fonts():
+def test_reader_settings_page_lists_imported_fonts():
     from glossarion_mobile.ui.reader import model as rm
-    from glossarion_mobile.ui.reader.aa_sheet import AaSheet
+    from glossarion_mobile.ui.reader.settings_page import ReaderSettingsPage
 
-    sheet = AaSheet(rm.ReaderSettings(), [{"name": "Dark", "bg": "#000", "fg": "#fff"}],
-                    extra_families=["Nanum Myeongjo"])
-    assert [o.key for o in sheet.family.options][-1] == "Nanum Myeongjo"
+    page = ReaderSettingsPage(rm.ReaderSettings(), extra_families=["Nanum Myeongjo"])
+    assert [value for value, _label in page.family.data["options"]][-1] == "Nanum Myeongjo"
+    assert page.family.items[-1].key == "rs-family-Nanum Myeongjo"
 
 
 def test_text_size_hint_at_large_text(monkeypatch):

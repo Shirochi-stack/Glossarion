@@ -1,8 +1,7 @@
 """Reader lists and small sheets: the Bookmarks and Highlights lists, the highlight editor, the glossary stub.
 
-* ``BookmarkList`` lists Prefs ``reader_bookmarks`` for the book: tap jumps, the trailing icon removes. The
-  chapters drawer's Bookmarks tab and ``BookmarksSheet`` (⋯ › Bookmarks) both show this one list.
-* ``BookmarksSheet``: the list in a bottom sheet with "Bookmark this page" / "Remove bookmark".
+* ``BookmarkList`` lists Prefs ``reader_bookmarks`` for the book (the chapters drawer's Bookmarks tab): tap
+  jumps, the trailing icon removes.
 * ``HighlightList`` lists Prefs ``reader_highlights`` (the Highlights tab): the colour, the highlighted text, the
   chapter and the note; tap jumps to it, the trailing icons edit the note / colour and remove it.
 * ``HighlightEditSheet`` is what a tap on a highlight (in the page or ✎ in the list) and the selection's "Note"
@@ -32,7 +31,7 @@ from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.reader.annotations import DEFAULT_COLOUR, HIGHLIGHT_COLOURS, highlight_snippet
 from glossarion_mobile.ui.theme import HIT_TARGET
 
-__all__ = ["BookmarkList", "BookmarksSheet", "GlossaryEntryStub", "HighlightEditSheet", "HighlightList", "colour_dot",
+__all__ = ["BookmarkList", "GlossaryEntryStub", "HighlightEditSheet", "HighlightList", "colour_dot",
            "paint_page_colours"]
 
 DOT = 28  # dp: a highlight colour dot
@@ -143,55 +142,6 @@ class BookmarkList:
             for index, mark in enumerate(self.items)
         ]
         _push(self.list_view, self.empty)
-
-
-class BookmarksSheet(_Sheet):
-    """⋯ › Bookmarks: the shared ``BookmarkList`` in a sheet, with the button for the page on screen."""
-
-    def __init__(
-        self,
-        bookmarks: Sequence[dict],
-        *,
-        label_for: Callable[[dict], str],
-        on_open: Callable[[dict], Any],
-        on_remove: Callable[[int], Any],
-        on_toggle: Callable[[], Any],
-        here: bool = False,
-        bg: Optional[str] = None,
-        theme: Optional[ft.Theme] = None,
-        dark: bool = False,
-    ) -> None:
-        self.on_open = on_open
-        self.list = BookmarkList(bookmarks, label_for=label_for, on_open=self._open, on_remove=on_remove)
-        self.button = ft.FilledTonalButton(content="", on_click=lambda e: call_handler(on_toggle), key="bookmark-add")
-        self.set_here(here)
-        body = ft.Container(
-            padding=ft.Padding.only(left=16, right=16, bottom=8),
-            content=ft.Column(
-                [ft.Row([ft.Text("Bookmarks", theme_style=ft.TextThemeStyle.TITLE_MEDIUM, expand=True), self.button]),
-                 self.list.control],
-                spacing=8,
-                expand=True,
-            ),
-        )
-        box = ft.Container(content=body, height=420)
-        if bg:
-            paint_page_colours(box, bg, theme, dark=dark)
-        self.sheet = ft.BottomSheet(content=box, show_drag_handle=True, bgcolor=bg or ft.Colors.SURFACE_CONTAINER_HIGH)
-
-    def set_here(self, here: bool) -> None:
-        self.button.content = "Remove bookmark" if here else "Bookmark this page"
-        self.button.icon = ft.Icons.BOOKMARK_REMOVE if here else ft.Icons.BOOKMARK_ADD
-        _push(self.button)
-
-    def set_items(self, bookmarks: Sequence[dict], *, here: Optional[bool] = None) -> None:
-        self.list.set_items(bookmarks)
-        if here is not None:
-            self.set_here(here)
-
-    def _open(self, mark: dict) -> None:
-        self.close()
-        call_handler(self.on_open, mark)
 
 
 class HighlightList:

@@ -1,16 +1,20 @@
 """ReaderChrome + SelectionChipRow (UI_SPEC §3.11 "Chrome" / "Selection", §5.8).
 
-Laid out like the Lithium EPUB reader. Top bar: back arrow on the left; on the right Original /
+Laid out like the Lithium EPUB reader. Top bar: back arrow on the left; on the right search, Original /
 Translated / Bilingual (a translate icon opening a small menu with a check on the current mode; shown
-only when the book has a second flavour, like the desktop Raw pill), search, reader settings, Chapters
-and more (⋮); under them the book title. Book Details, Translate this chapter and Live view are in the
-more menu. Bottom bar: one compact strip, the chapter title with the page position ("3/9" in paged
-layouts, the book percent in scroll layouts) and the chapter ``Slider`` under it. Previous / next
-chapter are a swipe past the chapter's edge, the slider and the Chapters list.
+only when the book has a second flavour, like the desktop Raw pill), reader settings (TT with a small cog
+over its corner), Chapters and more (⋮); under them the book title. ⋮ opens a small menu anchored at the
+top right, over the bar: Add bookmark (Remove bookmark while the page on screen has one) and Settings (the
+Reader's full-screen Settings page). Bottom bar: one compact strip, the chapter title with the page position
+("3/9" in paged layouts, the book percent in scroll layouts) and the chapter ``Slider`` under it. Previous /
+next chapter are a swipe past the chapter's edge, the slider and the Chapters list.
 
-The bars stay until the next centre tap (``toggle``), which fades both out or in over 150 ms. Both have a fixed
-height (``TOP_BAR_HEIGHT`` / ``BOTTOM_BAR_HEIGHT`` below / above the system bars): the Reader keeps the page
-between them at all times. ``set_colours`` paints them from the page in use (``model.bar_colours``).
+A centre tap shows / hides both bars (``toggle``: a 150 ms fade). The Reader hides them by itself after a few
+seconds without a tap (Settings › Navigation › Hide bars after); every use of a bar control reports to
+``on_interaction`` so that wait starts again, and ``menu_open`` / ``slider_dragging`` say a menu or the slider
+is in use (the bars never hide then). Both bars have a fixed height (``TOP_BAR_HEIGHT`` / ``BOTTOM_BAR_HEIGHT``
+below / above the system bars): the Reader keeps the page between them at all times. ``set_colours`` paints
+them from the page in use (``model.bar_colours``).
 
 A small bookmark icon leads the bottom strip while the page on screen has a bookmark (``set_bookmarked``).
 
@@ -33,7 +37,8 @@ from glossarion_mobile.ui.reader.annotations import DEFAULT_COLOUR, HIGHLIGHT_CO
 from glossarion_mobile.ui.reader.sheets import colour_dot, paint_page_colours
 from glossarion_mobile.ui.theme import HIT_TARGET
 
-__all__ = ["BAR_PADDING", "BOTTOM_BAR_HEIGHT", "ReaderChrome", "SelectionChipRow", "TOP_BAR_HEIGHT"]
+__all__ = ["BAR_PADDING", "BOTTOM_BAR_HEIGHT", "MENU_ITEM_HEIGHT", "ReaderChrome", "SelectionChipRow",
+           "TOP_BAR_HEIGHT", "settings_glyph"]
 
 FADE_MS = tokens.MOTION["state_ms"]  # 150 ms
 BAR_PADDING = 4  # the bars' left / right padding
@@ -50,10 +55,35 @@ SEL_SYSTEM_TOOLBAR_CLEARANCE = 64  # above the selection: the system text toolba
 SEL_ROW_HEIGHT = 56  # the selection chip row (chips + padding)
 MODE_ICON = ft.Icons.TRANSLATE
 MODE_TOOLTIP = "Original / Translated / Bilingual"
+ICON_SIZE = 24  # Material's icon size in a 48 dp IconButton
+BADGE_SIZE = 11  # the cog over the TT icon (about 45 % of the icon)
+MENU_ITEM_HEIGHT = 40  # ⋮ menu rows (compact; Material's default is 48)
+ADD_BOOKMARK = "Add bookmark"
+REMOVE_BOOKMARK = "Remove bookmark"
+SETTINGS_LABEL = "Settings"
 
 
 def _icon_button(icon: Any, tooltip: str, handler: Callable[..., Any], key: str) -> ft.IconButton:
     return ft.IconButton(icon=icon, tooltip=tooltip, on_click=handler, size_constraints=HIT_TARGET, key=key)
+
+
+def settings_glyph() -> tuple:
+    """The reader settings icon: TT (``FORMAT_SIZE``) with a small cog over its top-right corner, one glyph at the
+    normal icon size (both take the button's icon colour). Returns ``(glyph, badge holder)``: the holder's
+    background is the bar colour (``set_colours``), so the cog reads as cut into the TT."""
+    badge = ft.Container(
+        content=ft.Icon(ft.Icons.SETTINGS, size=BADGE_SIZE),
+        width=BADGE_SIZE + 2,
+        height=BADGE_SIZE + 2,
+        border_radius=(BADGE_SIZE + 2) / 2,
+        alignment=ft.Alignment.CENTER,
+        right=-3,
+        top=-3,
+        key="reader-settings-badge",
+    )
+    glyph = ft.Stack([ft.Icon(ft.Icons.FORMAT_SIZE, size=ICON_SIZE), badge], width=ICON_SIZE, height=ICON_SIZE,
+                     clip_behavior=ft.ClipBehavior.NONE, key="reader-settings-glyph")
+    return glyph, badge
 
 
 class ReaderChrome:
@@ -63,14 +93,21 @@ class ReaderChrome:
         on_back: Callable[..., Any],
         on_mode: Callable[[str], Any],
         on_search: Callable[..., Any],
-        on_more: Callable[..., Any],
         on_chapters: Callable[..., Any],
         on_settings: Callable[..., Any],
         on_slider: Callable[[int], Any],
+        on_bookmark: Optional[Callable[..., Any]] = None,
+        on_open_settings: Optional[Callable[..., Any]] = None,
+        on_interaction: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.on_mode = on_mode
         self.on_slider = on_slider
+        self.on_bookmark = on_bookmark
+        self.on_open_settings = on_open_settings
+        self.on_interaction = on_interaction
         self.visible = True
+        self.menu_open = False  # the ⋮ menu or the mode menu is up
+        self.slider_dragging = False
         self._fade_task: Optional[asyncio.Task] = None
         self.chapter_title = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_LARGE, max_lines=1,
                                      overflow=ft.TextOverflow.ELLIPSIS, expand=True, key="reader-chapter-title")
@@ -86,13 +123,33 @@ class ReaderChrome:
             tooltip=MODE_TOOLTIP,
             items=[self.mode_items[m] for m in (rm.ORIGINAL, rm.TRANSLATED, rm.BILINGUAL)],
             visible=False,
+            on_open=lambda e: self._menu(True),
+            on_cancel=lambda e: self._menu(False),
             key="reader-mode",
         )
         self.back_button = _icon_button(ft.Icons.ARROW_BACK, "Back", on_back, "reader-back")
-        self.search_button = _icon_button(ft.Icons.SEARCH, "Search", on_search, "reader-search")
-        self.settings_button = _icon_button(ft.Icons.FORMAT_SIZE, "Reader settings", on_settings, "reader-settings")
-        self.toc_button = _icon_button(ft.Icons.FORMAT_LIST_BULLETED, "Chapters", on_chapters, "reader-toc")
-        self.more_button = _icon_button(ft.Icons.MORE_VERT, "More", on_more, "reader-more")
+        self.search_button = _icon_button(ft.Icons.SEARCH, "Search", self._wrap(on_search), "reader-search")
+        glyph, self.settings_badge = settings_glyph()
+        self.settings_button = _icon_button(glyph, "Reader settings", self._wrap(on_settings), "reader-settings")
+        self.toc_button = _icon_button(ft.Icons.FORMAT_LIST_BULLETED, "Chapters", self._wrap(on_chapters),
+                                       "reader-toc")
+        self.bookmark_item = ft.PopupMenuItem(content=ADD_BOOKMARK, icon=ft.Icons.BOOKMARK_ADD_OUTLINED,
+                                              height=MENU_ITEM_HEIGHT, on_click=self._on_bookmark_item,
+                                              key="reader-more-bookmark")
+        self.settings_item = ft.PopupMenuItem(content=SETTINGS_LABEL, icon=ft.Icons.SETTINGS_OUTLINED,
+                                              height=MENU_ITEM_HEIGHT, on_click=self._on_settings_item,
+                                              key="reader-more-settings")
+        # ⋮: a small menu over the top bar's right end (Material's popup menu opens over its button)
+        self.more_button = ft.PopupMenuButton(
+            icon=ft.Icons.MORE_VERT,
+            tooltip="More",
+            items=[self.bookmark_item, self.settings_item],
+            menu_position=ft.PopupMenuPosition.OVER,
+            menu_padding=ft.Padding.symmetric(vertical=4),
+            on_open=lambda e: self._menu(True),
+            on_cancel=lambda e: self._menu(False),
+            key="reader-more",
+        )
         self.colours: tuple = (None, None)  # (bar colour, icon / text colour) from ``set_colours``
         self.top = ft.Container(
             bgcolor=ft.Colors.SURFACE,
@@ -103,7 +160,7 @@ class ReaderChrome:
                 content=ft.Column(
                     [
                         ft.Row(
-                            [self.back_button, ft.Container(expand=True), self.mode_button, self.search_button,
+                            [self.back_button, ft.Container(expand=True), self.search_button, self.mode_button,
                              self.settings_button, self.toc_button, self.more_button],
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             spacing=0,
@@ -119,7 +176,8 @@ class ReaderChrome:
             key="reader-top",
         )
         self.slider = ft.Slider(min=0, max=1, value=0, divisions=1, expand=True, label="{value}",
-                                on_change_end=self._on_slider, key="reader-slider")
+                                on_change_start=self._on_slider_start, on_change_end=self._on_slider,
+                                key="reader-slider")
         self.page_text = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_LARGE, color=ft.Colors.ON_SURFACE_VARIANT,
                                  max_lines=1, key="reader-page")
         self.bookmark_icon = ft.Icon(ft.Icons.BOOKMARK, size=16, visible=False, tooltip="This page has a bookmark",
@@ -149,7 +207,7 @@ class ReaderChrome:
 
     def set_colours(self, bg: str, fg: str, theme: Optional[ft.Theme] = None, *, dark: bool = False) -> None:
         """Paint both bars ``bg`` (opaque) with ``fg`` icons and text. ``theme`` (the page's palette) goes on the bars
-        as a nested theme for what they hold beyond that (the slider, the mode menu)."""
+        as a nested theme for what they hold beyond that (the slider, the menus)."""
         if self.colours == (bg, fg):
             return
         self.colours = (bg, fg)
@@ -162,6 +220,9 @@ class ReaderChrome:
         for button in (self.back_button, self.search_button, self.settings_button, self.toc_button, self.more_button,
                        self.mode_button):
             button.icon_color = fg
+        self.settings_badge.bgcolor = bg  # the cog sits on a disc of the bar colour, cut into the TT
+        for menu in (self.more_button, self.mode_button):
+            menu.bgcolor = bg
         self.book_title.color = fg
         self.chapter_title.color = fg
         self.bookmark_icon.color = fg
@@ -172,7 +233,13 @@ class ReaderChrome:
         self._push(self.top, self.bottom)
 
     def set_bookmarked(self, bookmarked: bool) -> None:
-        """The bookmark icon at the strip's start: shown while the page on screen has a bookmark."""
+        """The bookmark icon at the strip's start (shown while the page on screen has a bookmark) and the ⋮ menu's
+        Add bookmark / Remove bookmark row."""
+        label = REMOVE_BOOKMARK if bookmarked else ADD_BOOKMARK
+        if self.bookmark_item.content != label:
+            self.bookmark_item.content = label
+            self.bookmark_item.icon = ft.Icons.BOOKMARK_REMOVE if bookmarked else ft.Icons.BOOKMARK_ADD_OUTLINED
+            self._push(self.more_button)
         if self.bookmark_icon.visible == bool(bookmarked):
             return
         self.bookmark_icon.visible = bool(bookmarked)
@@ -224,6 +291,9 @@ class ReaderChrome:
 
     def set_visible(self, visible: bool) -> None:
         self.visible = bool(visible)
+        if not self.visible:
+            self.menu_open = False  # a hidden bar's menu is gone with it
+            self.slider_dragging = False
         for bar in (self.top, self.bottom):
             if self.visible:
                 bar.visible = True
@@ -252,10 +322,40 @@ class ReaderChrome:
 
     # ---- events -------------------------------------------------------------------------------
 
+    def _touched(self) -> None:
+        call_handler(self.on_interaction)
+
+    def _wrap(self, handler: Callable[..., Any]) -> Callable[..., Any]:
+        """A bar button's handler, after telling the Reader the bars are in use."""
+        def run(e: Any = None) -> Any:
+            self._touched()
+            return handler(e)
+
+        return run
+
+    def _menu(self, opened: bool) -> None:
+        self.menu_open = bool(opened)
+        self._touched()
+
+    def _on_bookmark_item(self, e: Any = None) -> None:
+        self._menu(False)
+        call_handler(self.on_bookmark)
+
+    def _on_settings_item(self, e: Any = None) -> None:
+        self._menu(False)
+        call_handler(self.on_open_settings)
+
     def _on_mode(self, mode: str) -> None:
+        self._menu(False)
         call_handler(self.on_mode, mode)
 
+    def _on_slider_start(self, e: Any = None) -> None:
+        self.slider_dragging = True
+        self._touched()
+
     def _on_slider(self, e: Any) -> None:
+        self.slider_dragging = False
+        self._touched()
         try:
             index = int(round(float(e.control.value)))
         except (TypeError, ValueError):

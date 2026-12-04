@@ -206,8 +206,9 @@ async def _show_bars(run, reader) -> None:
 
 
 async def _tap_details(run) -> None:
-    """ONE row tap on ⋯ › Open Book Details (the ⋯ sheet opens first)."""
+    """⋮ › Settings › Open Book Details (the ⋮ menu, then the Reader's Settings page with the row)."""
     await run.driver.tap(key="reader-more", timeout=15)
+    await run.driver.tap(key="reader-more-settings", timeout=15)
     await run.driver.wait(text="Open Book Details", timeout=15)
     await run.driver.tap(key="reader-more-details", timeout=15)
 
@@ -556,16 +557,16 @@ def test_file_path_readers_jump_to_the_book_page_and_the_fallbacks(app_env, tmp_
         assert reader.details == (None, DETAILS_NOT_A_BOOK)
         await _show_bars(run, reader)
         stack = _stack(run)
-        await run.driver.tap(key="reader-more", timeout=15)  # ⋯: the row is dimmed and says why
-        assert await run.until(lambda: any(getattr(d, "open", False) for d in run.page._dialogs.controls), 10)
+        await run.driver.tap(key="reader-more", timeout=15)  # ⋮ › Settings: the row is dimmed and says why
+        await run.driver.tap(key="reader-more-settings", timeout=15)
+        assert await run.until(lambda: reader.settings_page is not None, 10)
         assert await run.driver.count(text=DETAILS_LABEL) >= 1 and await run.driver.count(text=DETAILS_NOT_A_BOOK) >= 1
-        assert _stack(run) == stack and app.shell.top_screen is reader  # nothing opened behind the sheet
+        assert _stack(run) == stack and app.shell.top_screen is reader  # nothing opened behind the page
         for dialog in [d for d in run.page._dialogs.controls if getattr(d, "open", False)]:
             close_dialog(run.page, dialog)
-        sheet = reader.open_more()
-        row = next(i for i in sheet.items if i.label == DETAILS_LABEL)
+        row = next(i for i in reader.reader_actions() if i.label == DETAILS_LABEL)
         assert row.disabled_reason == DETAILS_NOT_A_BOOK
-        sheet.close()
+        reader.close_page()
         await _leave(run, reader)
 
     _run_app(scenario)
@@ -578,8 +579,8 @@ def test_file_path_readers_jump_to_the_book_page_and_the_fallbacks(app_env, tmp_
 
 def test_menu_row_and_reason_sheet_on_the_phone_client_model(app_env, tmp_path):
     """``test_hotfix3_sheets.FlutterModel`` (what the Flet 1.0.3 client does with views and sheets, frame by
-    frame, dismiss events included): ⋯ › Open Book Details closes the ⋯ sheet and the Book page comes up with
-    no sheet left over it or stranded under it; Back shows the Reader at the same place, no sheet coming back.
+    frame, dismiss events included): ⋮ › Settings › Open Book Details closes the Settings page and the Book
+    page comes up with no sheet left over it or stranded under it; Back shows the Reader at the same place, no sheet coming back.
     The "Book Details" reason sheet of a Markdown file closes with Close Menu ✕ and with a swipe down."""
     sheets = _load("_glossarion_sheets_hotfix3_issue6", "test_hotfix3_sheets.py")
     from glossarion_mobile.ui.library.book_page import BookPageScreen
@@ -603,16 +604,17 @@ def test_menu_row_and_reason_sheet_on_the_phone_client_model(app_env, tmp_path):
         await _show_bars(run, reader)
         spot, loads = _spot(reader), len(_reader_loads(run))
 
-        # ⋯ › Open Book Details
-        await model.tap(reader.chrome.more_button)
-        assert await model.wait_until(lambda: model.top()[0] == "modal"), model.top()
-        menu = model.top()[1]
-        row = sheets._find(menu.content, lambda c: getattr(c, "key", None) == "reader-more-details")
-        assert row is not None, "the ⋯ sheet has no Open Book Details row"
+        # ⋮ › Settings › Open Book Details: a popup menu and the Reader's own Settings page (no sheet at all)
+        await model.tap(reader.chrome.settings_item)
+        assert await model.wait_until(lambda: reader.settings_page is not None), model.top()
+        assert model.top() == ("page", reader_route) and model.modals() == []
+        settings = reader.settings_page
+        row = sheets._find(settings.control, lambda c: getattr(c, "key", None) == "reader-more-details")
+        assert row is not None, "the Settings page has no Open Book Details row"
         await model.tap(row)
         book_route = f"/library/book/{alpha_bid}"
         assert await model.wait_until(lambda: model.top() == ("page", book_route), 6), (model.top(), _stack(run))
-        assert model.modals() == [] and menu not in run.page._dialogs.controls  # nothing left over or under it
+        assert model.modals() == [] and not reader.pages  # nothing left over or under it
         book_page = app.shell.top_screen
         assert isinstance(book_page, BookPageScreen) and book_page.bid == alpha_bid
         await model.back()  # Android Back
@@ -635,25 +637,26 @@ def test_menu_row_and_reason_sheet_on_the_phone_client_model(app_env, tmp_path):
         assert reader.details == (None, DETAILS_NOT_A_BOOK)
         await _show_bars(run, reader)
         for close in ("button", "swipe"):
-            await model.tap(reader.chrome.more_button)  # ⋯: Book Details is dimmed with its reason
+            await model.tap(reader.chrome.settings_item)  # ⋮ › Settings: Book Details is dimmed with its reason
+            assert await model.wait_until(lambda: reader.settings_page is not None), model.top()
+            settings = reader.settings_page
+            row = sheets._find(settings.control, lambda c: getattr(c, "key", None) == "reader-more-details")
+            assert row is not None, "the Settings page has no Book Details row"
+            await model.tap(row)  # the dimmed row says why: the reason sheet opens over the page
             assert await model.wait_until(lambda: model.top()[0] == "modal"), model.top()
-            more = model.top()[1]
-            row = sheets._find(more.content, lambda c: getattr(c, "key", None) == "reader-more-details")
-            assert row is not None, "the ⋯ sheet has no Book Details row"
-            await model.tap(row)  # the dimmed row says why: the reason sheet opens over the ⋯ sheet
-            assert await model.wait_until(lambda: model.top()[1] is not more), model.top()
             info = model.top()[1]
             assert sheets._find(info.content, lambda c: DETAILS_NOT_A_BOOK in str(getattr(c, "value", None) or
                                                                                   getattr(c, "label", None) or
                                                                                   "")) is not None
-            for sheet in (info, more):  # the reason sheet closes first, then the ⋯ sheet under it
-                if close == "button":
-                    await model.tap(sheets.close_button(sheet))
-                else:
-                    await model.drag_down(sheet)
-                await model.settle()
+            if close == "button":
+                await model.tap(sheets.close_button(info))
+            else:
+                await model.drag_down(info)
+            await model.settle()
             assert await model.wait_until(lambda: model.top() == ("page", reader_route), 6), (close, model.top())
             assert model.modals() == [] and app.shell.top_screen is reader and not reader.disposed
+            assert reader.settings_page is settings  # the Settings page is still there under the sheet
+            reader.close_page()
         await _leave(run, reader)
 
     _run_app(scenario)

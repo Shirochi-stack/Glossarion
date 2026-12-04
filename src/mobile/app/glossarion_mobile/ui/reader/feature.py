@@ -367,6 +367,8 @@ class ReaderFeature:
         opener = getattr(app, "opener", None)
         state = getattr(app, "state", None)
         extras["state"] = state  # the effective text scale (the Reader's "Text size in Aa" hint)
+        # the app's settings context: the Reader Settings page shows the app's Reader settings rows (make_tile)
+        extras["settings_ctx"] = lambda: getattr(getattr(app, "settings", None), "ctx", None)
         server = self.ensure_server() if webview_supported(page) else None
         # The jobs feature owns the one platform wakelock (reference-counted, services.wakelock).
         wakelock_owner = getattr(getattr(app, "jobs", None), "wakelock_owner", None)
