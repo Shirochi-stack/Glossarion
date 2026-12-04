@@ -119,6 +119,10 @@ diffusers>=0.36.0
 accelerate
 huggingface-hub<1.0.0
 hf-xet>=1.2.0
+# The local Halgakos read-aloud voice (src/halgakos_local_voice.py) runs on faster-qwen3-tts==0.5.4 (CUDA) or the
+# qwen-tts-hf package it is built on (CPU). Not listed here yet: both need transformers>=5.15.1 and
+# huggingface-hub>=1.5, which conflict with the pins above (and qwen-tts-hf pins accelerate==1.12.0 and pulls gradio).
+# The NoCuda specs bundle them automatically once they are installed in the build Python.
 
 # Encryption/Decryption
 cryptography>=50.0.2

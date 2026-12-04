@@ -1,0 +1,595 @@
+"""Read-aloud quick setup and lite playback: the "choose a voice" popup (the Halgakos voice on Inworld, the local
+Halgakos voice on PyTorch builds, the TTS key pool), the pool entries it adds, the local engine's dispatch route and
+the playback backend chain for readers without WebEngine / QtMultimedia. Every network / model call is a fake."""
+import ast
+import base64
+import os
+import sys
+import wave
+from pathlib import Path
+
+import pytest
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+os.environ.setdefault("GLOSSARION_HTTP_LOG", "0")
+
+import tts_core  # noqa: E402
+import tts_playback  # noqa: E402
+import tts_voice_setup as setup  # noqa: E402
+
+KEY = base64.b64encode(b"id:secret").decode()
+HTML = ("<html><body><h1>Chapter One</h1><p>First paragraph of text.</p><p>Second paragraph of text.</p>"
+        "</body></html>")
+
+
+# ---- when the popup shows, and the entries ----------------------------------------------------------------------
+
+def test_setup_is_needed_only_without_any_tts_model():
+    assert setup.tts_setup_needed({})
+    assert setup.tts_setup_needed({'api_key': 'sk-main'})             # the main key is not a voice
+    assert setup.tts_setup_needed({'use_tts_keys': False, 'tts_keys': [{'model': 'x', 'enabled': True}]})
+    assert setup.tts_setup_needed({'use_tts_keys': True, 'tts_keys': [{'model': 'x', 'enabled': False}]})
+    assert not setup.tts_setup_needed({'use_tts_keys': True, 'tts_keys': [{'model': 'x', 'enabled': True}]})
+    assert not setup.tts_setup_needed({'tts_model': 'gpt-4o-mini-tts'})
+    assert not setup.tts_setup_needed({'openai_tts_endpoint': 'http://localhost:8000/v1/audio/speech'})
+
+
+def test_the_inworld_entry_uses_the_shared_halgakos_voice_and_never_the_private_one():
+    entry = setup.inworld_entry(f"  {KEY} ")
+    assert entry['api_key'] == KEY and entry['model'] == 'inworld-tts-2' and entry['enabled'] is True
+    assert entry['tts_provider'] == 'inworld' and entry['tts_voice'] == 'community-5fwhmdpiq45g'
+    text = (SRC / 'tts_voice_setup.py').read_text(encoding='utf-8')
+    assert 'Halgakos 19' not in text and 'https://platform.inworld.ai' in text
+    assert setup.inworld_key_error('') and setup.inworld_key_error('sk-not-inworld')
+    assert setup.inworld_key_error(KEY) == '' and setup.inworld_key_error('Basic ' + KEY) == ''
+
+
+def test_adding_an_entry_enables_the_pool_puts_it_first_and_does_not_duplicate():
+    other = {'api_key': 'sk', 'model': 'gpt-4o-mini-tts', 'enabled': True}
+    config = {'use_tts_keys': False, 'tts_keys': [other]}
+    keys, index = setup.add_tts_pool_entry(config, setup.inworld_entry(KEY))
+    assert index == 0 and config['use_tts_keys'] is True and config['tts_keys'] is keys
+    assert keys[0]['tts_voice'] == setup.INWORLD_VOICE_ID and keys[1] == other
+    keys[0]['enabled'] = False
+    keys, _ = setup.add_tts_pool_entry(config, setup.inworld_entry(KEY))
+    assert len(keys) == 2 and keys[0]['enabled'] is True
+    local = setup.local_voice_entry('Qwen/Qwen3-TTS-12Hz-0.6B-Base')
+    keys, _ = setup.add_tts_pool_entry(config, local)
+    assert keys[0]['model'] == 'Qwen/Qwen3-TTS-12Hz-0.6B-Base' and keys[0]['api_key'] == ''
+    assert keys[0]['tts_provider'] == 'halgakos_local' and keys[0]['tts_voice'] == 'halgakos'
+    assert not setup.tts_setup_needed(config)
+
+
+# ---- the local voice gate ---------------------------------------------------------------------------------------
+
+@pytest.fixture
+def gate(monkeypatch, tmp_path):
+    """find_spec answers from ``present``; the asset roots point at a temp folder with (or without) the clip."""
+    present = {'torch', 'faster_qwen3_tts'}
+    monkeypatch.setattr(setup, '_has_module', lambda name: name in present)
+    monkeypatch.setattr(setup, '_is_phone', lambda: False)
+    monkeypatch.delenv(setup.LOCAL_DISABLE_ENV, raising=False)
+    root = tmp_path / 'app'
+    (root / 'local_voice').mkdir(parents=True)
+    (root / 'local_voice' / 'halgakos.wav').write_bytes(b'RIFF')
+    monkeypatch.setattr(setup, '_asset_roots', lambda: [str(root)])
+    return present, root
+
+
+def test_the_local_voice_is_offered_with_torch_and_the_bundled_clip(gate):
+    status = setup.local_voice_status()
+    assert status['offered'] and status['ready'] and status['engine'] == 'faster_qwen3_tts'
+
+
+def test_the_local_voice_falls_back_to_qwen_tts_and_explains_a_missing_engine(gate):
+    present, _root = gate
+    present.discard('faster_qwen3_tts')
+    present.add('qwen_tts')
+    assert setup.local_voice_status()['engine'] == 'qwen_tts'
+    present.discard('qwen_tts')
+    status = setup.local_voice_status()
+    assert status['offered'] and not status['ready'] and 'faster-qwen3-tts==0.5.4' in status['reason']
+
+
+def test_the_local_voice_is_never_offered_without_torch_on_phones_or_lite_builds(gate, monkeypatch):
+    present, root = gate
+    present.discard('torch')
+    assert not setup.local_voice_status()['offered']                    # lite builds: no torch
+    present.add('torch')
+    (root / 'local_voice' / 'halgakos.wav').unlink()
+    assert not setup.local_voice_status()['offered']                    # a build without the clip (Heavy, lite)
+    (root / 'local_voice' / 'halgakos.wav').write_bytes(b'RIFF')
+    monkeypatch.setattr(setup, '_is_phone', lambda: True)
+    assert not setup.local_voice_status()['offered']                    # phones
+    monkeypatch.setattr(setup, '_is_phone', lambda: False)
+    monkeypatch.setenv(setup.LOCAL_DISABLE_ENV, '0')
+    assert not setup.local_voice_status()['offered']
+
+
+def test_the_source_tree_ships_the_reference_clip():
+    assets = setup.local_voice_assets()
+    assert assets and assets[0].endswith(os.path.join('local_voice', 'halgakos.wav')) and os.path.getsize(assets[0])
+    assert assets[1] and Path(assets[1]).read_text(encoding='utf-8').strip()
+
+
+# ---- the local engine and its dispatch route --------------------------------------------------------------------
+
+class FakeVoice:
+    made = []
+
+    def __init__(self, model_id, reference):
+        FakeVoice.made.append((model_id, reference))
+
+    def speak(self, text):
+        import numpy as np
+        return np.zeros(2400, dtype=np.float32) + 0.1, 24000
+
+
+def test_the_local_engine_writes_a_wav_with_the_bundled_clip(tmp_path):
+    import halgakos_local_voice as engine
+    engine.unload()
+    FakeVoice.made.clear()
+    out = engine.synthesize('Hello there.', str(tmp_path / 'a.wav'), 'Qwen/Qwen3-TTS-12Hz-1.7B-Base',
+                            factory=FakeVoice)
+    with wave.open(out, 'rb') as w:
+        assert w.getframerate() == 24000 and w.getnchannels() == 1 and w.getnframes() == 2400
+    assert FakeVoice.made[0][1].endswith('halgakos.wav')
+    engine.synthesize('Again.', str(tmp_path / 'b.wav'), 'Qwen/Qwen3-TTS-12Hz-1.7B-Base', factory=FakeVoice)
+    assert len(FakeVoice.made) == 1                                     # the model stays loaded
+    with pytest.raises(RuntimeError):
+        engine.synthesize('x', str(tmp_path / 'c.wav'), voice='alloy', factory=FakeVoice)
+    engine.unload()
+
+
+def test_the_local_engine_settings_mirror_halgakos_ai():
+    import halgakos_local_voice as engine
+    assert setup.LOCAL_CLONE_MODE == 'xvec' and setup.LOCAL_CHUNK_STEPS == 12
+    assert setup.LOCAL_DEFAULT_MODEL == 'Qwen/Qwen3-TTS-12Hz-1.7B-Base'
+    text = (SRC / 'halgakos_local_voice.py').read_text(encoding='utf-8')
+    assert 'x_vector_only_mode=True' in text and 'chunk_size=setup.LOCAL_CHUNK_STEPS' in text
+    assert engine.speech_language('こんにちは') == 'Japanese' and engine.speech_language('Hello') == 'English'
+    assert engine.speech_language('안녕') == 'Korean' and engine.speech_language('x', ['auto', 'english']) == 'Auto'
+
+
+def test_install_downloads_and_reports_progress(monkeypatch):
+    import halgakos_local_voice as engine
+    seen, asked = [], []
+    monkeypatch.setattr(engine, '_cache_bytes', lambda model_id: 1024)
+    path = engine.install('Qwen/Qwen3-TTS-12Hz-0.6B-Base', progress=lambda d, t: seen.append((d, t)),
+                          download=lambda repo_id: asked.append(repo_id) or '/snap')
+    assert path == '/snap' and asked == ['Qwen/Qwen3-TTS-12Hz-0.6B-Base']
+    total = int(2.5 * 1024 ** 3)
+    assert seen[-1] == (total, total)
+
+
+def test_a_local_pool_entry_needs_no_key_and_routes_to_the_local_engine(monkeypatch, tmp_path):
+    from unified_api_client import UnifiedClient
+    for name in ('TTS_PROVIDER', 'TTS_MODEL', 'TTS_VOICE', 'OPENAI_TTS_ENDPOINT', 'GOOGLE_API_KEY', 'GEMINI_API_KEY'):
+        monkeypatch.delenv(name, raising=False)
+    entry = setup.local_voice_entry()
+    assert UnifiedClient._key_data_needs_api_key(entry, entry['model']) is False
+    assert UnifiedClient._key_data_is_usable(entry)
+    calls = []
+
+    class Engine:
+        @staticmethod
+        def synthesize(text, output_path, model_id, voice, audio_format):
+            calls.append((text, model_id, voice, audio_format))
+            Path(output_path).write_bytes(b'RIFF....WAVE')
+            return output_path
+
+    monkeypatch.setattr(setup, 'local_voice_module', lambda: Engine)
+    monkeypatch.setattr(UnifiedClient, '_tts_post_json', lambda *a, **k: pytest.fail('no HTTP for the local voice'))
+    monkeypatch.setenv('USE_TTS_KEYS', '1')
+    try:
+        assert UnifiedClient.set_in_memory_tts_keys([entry])
+        client = UnifiedClient(model=entry['model'], api_key='', output_dir=str(tmp_path))
+        out = client.text_to_speech('Hello.', str(tmp_path / 'a.wav'), audio_format='wav')
+    finally:
+        UnifiedClient.clear_in_memory_tts_keys()
+    assert Path(out).read_bytes().startswith(b'RIFF')
+    assert calls == [('Hello.', 'Qwen/Qwen3-TTS-12Hz-1.7B-Base', 'halgakos', 'wav')]
+
+
+def test_the_local_provider_writes_wav_and_a_wav_only_player_gets_wav(monkeypatch):
+    config = {'use_tts_keys': True, 'tts_keys': [setup.local_voice_entry()]}
+    assert tts_core.preferred_tts_audio_extension(config, None) == 'wav'
+    import interactive_images_runner as runner
+    monkeypatch.setattr(runner, 'configure_tts_key_pool', lambda *a, **k: None)
+    monkeypatch.setattr(runner, '_default_client_factory', lambda *a, **k: object())
+    inworld = {'use_tts_keys': True, 'tts_keys': [setup.inworld_entry(KEY)]}
+    tts_core._LIVE_SYNTH.clear()
+    _synth, info = tts_core.make_live_synth(inworld, '', formats=frozenset({'wav'}))
+    assert info['ext'] == 'wav'
+    _synth, info = tts_core.make_live_synth(inworld, '', formats=frozenset({'mp3', 'wav'}))
+    assert info['ext'] == 'mp3'
+    tts_core._LIVE_SYNTH.clear()
+
+
+# ---- the playback backend chain ---------------------------------------------------------------------------------
+
+class FakeMci:
+    def __init__(self):
+        self.commands = []
+        self.mode = 'playing'
+
+    def __call__(self, command):
+        self.commands.append(command)
+        if command.startswith('status glxtts mode'):
+            return self.mode
+        if command.startswith('status glxtts position'):
+            return '1500'
+        return ''
+
+
+def test_mci_plays_pauses_resumes_and_reports_the_end():
+    mci = FakeMci()
+    backend = tts_playback.MciBackend(mci)
+    backend.play('C:/clips/a.mp3', 1.25)
+    assert mci.commands[0] == f'open "{os.path.abspath("C:/clips/a.mp3")}" type mpegvideo alias glxtts'
+    assert 'set glxtts speed 1250' in mci.commands and 'play glxtts' in mci.commands
+    assert backend.poll() == ('playing', '') and backend.position() == 1.5
+    backend.pause()
+    assert mci.commands[-1] == 'pause glxtts' and backend.poll()[0] == 'paused'
+    backend.resume()
+    assert mci.commands[-1] == 'resume glxtts'
+    mci.mode = 'stopped'
+    assert backend.poll()[0] == 'ended' and mci.commands[-1] == 'close glxtts'
+
+
+def test_an_mci_error_is_reported_not_raised():
+    def mci(command):
+        if command.startswith('open'):
+            raise tts_playback.MciError('The specified file cannot be played')
+        return ''
+
+    backend = tts_playback.MciBackend(mci)
+    backend.play('x.mp3')
+    state, error = backend.poll()
+    assert state == 'error' and 'cannot be played' in error
+
+
+class FakeProc:
+    def __init__(self, cmd, **kwargs):
+        self.cmd = cmd
+        self.code = None
+        self.signals = []
+
+    def poll(self):
+        return self.code
+
+    def send_signal(self, sig):
+        self.signals.append(sig)
+
+    def terminate(self):
+        self.signals.append('term')
+
+
+def test_the_os_player_chain_on_linux_and_macos():
+    procs = []
+
+    def popen(cmd, **kwargs):
+        procs.append(FakeProc(cmd, **kwargs))
+        return procs[-1]
+
+    backend = tts_playback.make_backend(platform='linux', qt=False, popen=popen,
+                                        which=lambda name: '/usr/bin/paplay' if name == 'paplay' else None)
+    assert backend.name == 'paplay' and backend.formats == frozenset({'wav'})
+    backend.play('/c/a.mp3')
+    assert backend.poll()[0] == 'error' and not procs                  # paplay cannot play MP3
+    backend.play('/c/a.wav')
+    assert procs[-1].cmd == ['/usr/bin/paplay', '/c/a.wav'] and backend.poll()[0] == 'playing'
+    procs[-1].code = 0
+    assert backend.poll()[0] == 'ended'
+    mac = tts_playback.make_backend(platform='darwin', qt=False, popen=popen, which=lambda n: '/usr/bin/' + n)
+    mac.play('/c/a.mp3', 1.5)
+    assert procs[-1].cmd == ['/usr/bin/afplay', '-q', '1', '-r', '1.5', '/c/a.mp3']
+    none = tts_playback.make_backend(platform='linux', qt=False, which=lambda n: None)
+    none.play('/c/a.wav')
+    assert isinstance(none, tts_playback.NullBackend) and 'ffplay' in none.poll()[1]
+
+
+def test_without_qtmultimedia_windows_falls_back_to_mci(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'PySide6.QtMultimedia', None)     # the lite builds strip it
+    backend = tts_playback.make_backend(platform='win32', mci=FakeMci())
+    assert isinstance(backend, tts_playback.MciBackend)
+
+
+# ---- the PySide6 reader: QTextBrowser view, no QtMultimedia, and the popup ---------------------------------------
+
+pyside = pytest.importorskip("PySide6")
+
+
+def _app():
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def qt_cleanup():
+    from PySide6.QtCore import QCoreApplication, QEvent
+    app = _app()
+    before = list(app.topLevelWidgets())
+    yield app
+    for widget in app.topLevelWidgets():
+        if any(widget is known for known in before):
+            continue
+        widget.hide()
+        widget.deleteLater()
+    for _ in range(3):
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+class FakeBackend:
+    name = 'fake'
+    formats = frozenset({'mp3', 'wav'})
+
+    def __init__(self):
+        self.events = []
+        self.state = 'idle'
+
+    def play(self, path, rate=1.0):
+        self.events.append(('play', path))
+        self.state = 'playing'
+
+    def pause(self):
+        self.events.append(('pause',))
+
+    def resume(self):
+        self.events.append(('resume',))
+
+    def stop(self):
+        self.events.append(('stop',))
+        self.state = 'idle'
+
+    def set_rate(self, rate):
+        self.events.append(('rate', rate))
+
+    def position(self):
+        return 0.0
+
+    def poll(self):
+        return self.state, ''
+
+    def close(self):
+        pass
+
+
+def _text_reader(tmp_path, config=None, html=HTML):
+    """The lite reader: a QTextBrowser (no WebEngine page) and the rest of the read-aloud mixin."""
+    from PySide6.QtWidgets import QDialog, QPushButton, QTextBrowser, QVBoxLayout
+    import reader_tts_ui as rtu
+
+    class Dialog(rtu.ReaderTtsMixin, QDialog):
+        def __init__(self):
+            super().__init__()
+            self._config = dict(config or {})
+            self._chapters = [('c1', html)]
+            self._current_row = 0
+            self._reader = QTextBrowser()
+            self._reader.setHtml(html)
+            self._extra_image_dirs = []
+            self._epub_path = ''
+            self._layout = QVBoxLayout(self)
+            self._layout.addWidget(self._reader)
+            self._layout.addWidget(QPushButton('nav'))
+            self._tts_install(self._layout)
+            self._tts_backend = FakeBackend()
+
+        def _make_toolbar_btn(self, text, tip, width=36):
+            return QPushButton(text)
+
+        def _tts_cache_dir(self):
+            return str(tmp_path / 'clips')
+
+    return Dialog()
+
+
+def _wait(predicate, timeout=5.0):
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        _app().processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _synth(calls):
+    def synth(text, out_path):
+        calls.append(text)
+        Path(out_path).write_bytes(b'ID3' + text.encode('utf-8'))
+    return synth
+
+
+def test_the_text_view_reader_plays_through_the_backend_and_marks_the_paragraph(tmp_path, qt_cleanup, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'PySide6.QtMultimedia', None)
+    dialog = _text_reader(tmp_path)
+    calls = []
+    try:
+        dialog._tts_ensure()
+        assert dialog._tts_page() is None
+        dialog._tts_prepare_chapter()
+        dialog._tts_read.configure(_synth(calls), {'ok': True})
+        dialog._tts_start()
+        backend = dialog._tts_backend
+        assert _wait(lambda: any(e[0] == 'play' for e in backend.events))
+        sel = dialog._reader.extraSelections()
+        assert len(sel) == 1 and 'Chapter One' in sel[0].cursor.selectedText()
+        backend.state = 'ended'                                           # the clip played to its end
+        assert _wait(lambda: sum(e[0] == 'play' for e in backend.events) >= 2)
+        assert 'First paragraph' in dialog._reader.extraSelections()[0].cursor.selectedText()
+        dialog._tts_read.pause()
+        _app().processEvents()
+        assert ('pause',) in backend.events
+        dialog._tts_speed.setCurrentIndex(dialog._tts_speed.findData(1.5))
+        assert ('rate', 1.5) in backend.events
+        dialog._tts_read.stop()
+        _app().processEvents()
+        assert ('stop',) in backend.events and dialog._reader.extraSelections() == []
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_the_lite_reader_without_webengine_or_qtmultimedia_gets_an_os_player(tmp_path, qt_cleanup, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'PySide6.QtMultimedia', None)
+    monkeypatch.setitem(sys.modules, 'PySide6.QtWebEngineWidgets', None)
+    dialog = _text_reader(tmp_path)
+    try:
+        dialog._tts_backend = None
+        backend = dialog._tts_playback()
+        assert not isinstance(backend, tts_playback.QtMediaBackend)
+        if sys.platform == 'win32':
+            assert isinstance(backend, tts_playback.MciBackend)
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def _open_setup(dialog, monkeypatch, status):
+    import reader_tts_ui as rtu
+    monkeypatch.setattr(setup, 'local_voice_status', lambda: dict(status))
+    dialog._tts_ensure()
+    dialog._tts_play_pause()
+    _app().processEvents()
+    popup = getattr(dialog, '_tts_setup_dialog', None)
+    assert isinstance(popup, rtu.TtsSetupDialog) and popup.isVisible()
+    return popup
+
+
+def test_no_tts_model_opens_the_popup_and_the_inworld_key_starts_reading(tmp_path, qt_cleanup, monkeypatch):
+    calls, configs = [], []
+
+    def live(config, output_dir='', formats=None):
+        configs.append(dict(config))
+        if not config.get('use_tts_keys'):
+            return None, tts_core.resolve_tts_setup(config)
+        return _synth(calls), {'ok': True, 'ext': 'mp3'}
+
+    monkeypatch.setattr(tts_core, 'make_live_synth', live)
+    dialog = _text_reader(tmp_path)
+    try:
+        popup = _open_setup(dialog, monkeypatch, {'offered': False})
+        assert popup.local_combo is None                                  # not a PyTorch build: no local choice
+        popup.key_edit.setText('not-a-key')
+        popup.inworld_btn.click()
+        assert popup.inworld_error.isVisibleTo(popup) and popup.isVisible()
+        popup.key_edit.setText(KEY)
+        popup.inworld_btn.click()
+        assert not popup.isVisible()
+        entry = dialog._config['tts_keys'][0]
+        assert dialog._config['use_tts_keys'] is True and entry['api_key'] == KEY
+        assert entry['tts_voice'] == 'community-5fwhmdpiq45g' and entry['model'] == 'inworld-tts-2'
+        assert _wait(lambda: any(e[0] == 'play' for e in dialog._tts_backend.events))
+        assert calls and calls[0] == 'Chapter One'
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_the_popup_installs_the_local_voice_and_reads_with_it(tmp_path, qt_cleanup, monkeypatch):
+    import reader_tts_ui as rtu
+    monkeypatch.setattr(tts_core, 'make_live_synth',
+                        lambda config, output_dir='', formats=None: (_synth([]), {'ok': True, 'ext': 'wav'})
+                        if config.get('use_tts_keys') else (None, tts_core.resolve_tts_setup(config)))
+    installed = []
+    real_init = rtu.TtsSetupDialog.__init__
+
+    def init(self, parent=None, **kw):
+        kw['installer'] = lambda model_id, progress: (progress(1, 2), installed.append(model_id))
+        real_init(self, parent, **kw)
+
+    monkeypatch.setattr(rtu.TtsSetupDialog, '__init__', init)
+    dialog = _text_reader(tmp_path)
+    try:
+        popup = _open_setup(dialog, monkeypatch, {'offered': True, 'ready': True, 'engine': 'qwen_tts'})
+        assert popup.local_combo.count() == 2 and 'GB' in popup.local_combo.itemText(0)
+        popup.local_combo.setCurrentIndex(1)
+        popup.local_btn.click()
+        assert _wait(lambda: installed and not popup.isVisible())
+        entry = dialog._config['tts_keys'][0]
+        assert installed == ['Qwen/Qwen3-TTS-12Hz-0.6B-Base'] and entry['model'] == installed[0]
+        assert entry['tts_provider'] == 'halgakos_local' and entry['tts_voice'] == 'halgakos' and entry['enabled']
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_the_local_choice_is_disabled_with_the_reason_when_no_engine(tmp_path, qt_cleanup, monkeypatch):
+    dialog = _text_reader(tmp_path)
+    try:
+        popup = _open_setup(dialog, monkeypatch, {'offered': True, 'ready': False, 'reason': 'pip install x'})
+        assert not popup.local_btn.isEnabled() and 'pip install x' in popup.local_label.text()
+        popup.reject()
+        _app().processEvents()
+        assert dialog._tts_setup_dismissed
+        assert 'No text-to-speech provider' in dialog._tts_status.text()
+        dialog._tts_play_pause()                                          # "Not now" is remembered
+        assert dialog._tts_setup_dialog is popup
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_another_model_opens_the_tts_key_pool(tmp_path, qt_cleanup, monkeypatch):
+    import multi_api_key_manager as manager
+    opened = []
+    monkeypatch.setattr(manager, 'open_multi_api_key_pool_preview', lambda parent, owner, pool: opened.append(pool))
+    dialog = _text_reader(tmp_path)
+    try:
+        popup = _open_setup(dialog, monkeypatch, {'offered': False})
+        popup.other_btn.click()
+        assert opened == ['tts'] and not popup.isVisible()
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_a_configured_voice_never_shows_the_popup(tmp_path, qt_cleanup, monkeypatch):
+    dialog = _text_reader(tmp_path, config={'tts_model': 'gpt-4o-mini-tts'})
+    monkeypatch.setattr(tts_core, 'make_live_synth', lambda *a, **k: (_synth([]), {'ok': True, 'ext': 'mp3'}))
+    try:
+        dialog._tts_ensure()
+        dialog._tts_play_pause()
+        assert getattr(dialog, '_tts_setup_dialog', None) is None
+        assert _wait(lambda: any(e[0] == 'play' for e in dialog._tts_backend.events))
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_the_text_view_reader_hears_of_new_pages():
+    text = (SRC / 'epub_library.py').read_text(encoding='utf-8')
+    assert text.count('self._tts_on_page_loaded()') == 2
+    assert 'if not _HAS_WEBENGINE:\n            # no loadFinished without WebEngine' in text.replace('\r\n', '\n')
+
+
+# ---- packaging ------------------------------------------------------------------------------------------------
+
+def _spec_list(source, name):
+    lines = source.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith(f"{name} = ["))
+    end = next(j for j in range(start + 1, len(lines)) if lines[j].rstrip() == "]")
+    return ast.literal_eval("\n".join(lines[start:end + 1]).split("=", 1)[1].strip())
+
+
+def test_the_specs_ship_the_setup_everywhere_and_the_local_voice_only_in_the_pytorch_nocuda_builds():
+    local_specs = {'translator_NoCuda.spec', 'translator_linux_NoCuda.spec'}
+    specs = sorted(SRC.glob('translator*.spec'))
+    assert len(specs) == 14
+    for spec in specs:
+        source = spec.read_text(encoding='utf-8')
+        files = [Path(entry[0]).stem for entry in _spec_list(source, 'app_files')]
+        modules = _spec_list(source, 'app_modules')
+        for name in ('tts_voice_setup', 'tts_playback'):
+            assert files.count(name) == 1 and modules.count(name) == 1, (spec.name, name)
+        local = spec.name in local_specs
+        assert (files.count('halgakos_local_voice'), modules.count('halgakos_local_voice')) == ((1, 1) if local
+                                                                                                 else (0, 0)), spec.name
+        assert ("'halgakos.wav'), 'local_voice'))" in source) == local, spec.name
