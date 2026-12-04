@@ -1403,6 +1403,8 @@ class ImagesRowVM:
     error: str = ""
     palette: str = "pending"
     raw: Any = None  # interactive_images_progress_core.ImagesRow
+    media: str = ""  # "image" | "gif" | "" (skipped: nothing planned)
+    gifs: int = 0  # how many of ``images`` are GIFs
 
 
 @dataclass(frozen=True)
@@ -1417,6 +1419,7 @@ class ImagesView:
     empty: bool = False
     groups: Mapping[str, tuple] = field(default_factory=dict)
     state: Any = None  # interactive_images_progress_core.ImagesModel
+    gifs: int = 0  # GIFs built in this book (the Export actions show once there is one)
 
 
 def _images_core(service: Any) -> Any:
@@ -1428,12 +1431,26 @@ def _images_core(service: Any) -> Any:
 
 def _images_row_vm(ipc: Any, row: Any) -> ImagesRowVM:
     label = ipc.STATUS_LABELS.get(row.status, row.status)
+    media = str(getattr(row, "media", "") or "")
     count = f"{row.images} image{'s' if row.images != 1 else ''}" if row.images else "no images"
+    if media:   # the type label of the row: the shared text ("2 GIFs", "no GIFs") with its icon
+        count = f"{ipc.MEDIA_ICONS[media]} {ipc.media_text(media, row.images)}"
     title = os.path.splitext(row.key)[0]
     subtitle = " · ".join(part for part in (count, row.error) if part)
     return ImagesRowVM(key=row.key, status=row.status, icon=row.icon, label=label, title=title, subtitle=subtitle,
                        images=int(row.images or 0), stale=bool(row.stale), error=str(row.error or ""),
-                       palette=IMAGES_PALETTE_KEY.get(row.status, "pending"), raw=row)
+                       palette=IMAGES_PALETTE_KEY.get(row.status, "pending"), raw=row, media=media,
+                       gifs=int(getattr(row, "gifs", 0) or 0))
+
+
+def images_total_text(stats: Mapping[str, Any]) -> str:
+    """The Images tab's totals line. Images only (the default) keeps ``Total: n · Images: m``; with GIFs in the book
+    or planned it counts stills and GIFs apart and says how many chapters are each type."""
+    total = f"Total: {stats.get('total', 0)} · Images: "
+    if not (stats.get("gifs") or stats.get("gif_chapters")):
+        return total + str(stats.get("images", 0))
+    return (f"{total}{stats.get('still_images', 0)} · GIFs: {stats.get('gifs', 0)} · "
+            f"Chapters: {stats.get('image_chapters', 0)} image, {stats.get('gif_chapters', 0)} GIF")
 
 
 def _images_chips(ipc: Any, stats: Mapping[str, Any]) -> tuple:
@@ -1483,12 +1500,13 @@ def load_images_view(service: Any, book: Mapping[str, Any], *, previous: Optiona
         output_dir=folder,
         rows=tuple(_images_row_vm(ipc, row) for row in rows),
         chips=_images_chips(ipc, stats),
-        total_text=f"Total: {stats.get('total', 0)} · Images: {stats.get('images', 0)}",
+        total_text=images_total_text(stats),
         tab_count=ipc.tab_count_text(stats),
         signature=ipc.book_signature(folder),
         empty=not rows,
         groups=groups,
         state=model,
+        gifs=int(stats.get("gifs", 0) or 0),
     )
 
 
@@ -1503,7 +1521,38 @@ def images_action_reason(service: Any, view: Optional[ImagesView], action: str, 
         return "Interactive Images is not available in this build"
     if action in ("build", "retry") and not service.has_job_kind(IMAGES_KIND):
         return "The job service is not running"
+    if action in EXPORT_ACTIONS:
+        return None if export_paths(view, action, rows) else EXPORT_ACTIONS[action][1]
     return ipc.action_reason(action, [r.raw for r in rows], running=running)
+
+
+#: Flet-only row actions (the desktop has no share sheet): id -> (label, reason when there is nothing to export)
+EXPORT_ACTIONS = {
+    "export_videos": ("🎬 Export videos", "No video clips kept for the selected chapters"),
+    "export_gifs": ("🎞 Export GIFs", "No GIFs for the selected chapters"),
+}
+
+
+def export_paths(view: Optional[ImagesView], action: str, rows: Sequence[ImagesRowVM]) -> list:
+    """The files an Export action hands to the share sheet: the kept clips (``videos/``, the originals before the
+    GIF conversion; ``videos_for_rows``) or the GIFs of ``rows``. [] without any (the action is then disabled)."""
+    if view is None or not view.output_dir:
+        return []
+    try:
+        import interactive_images_progress_core as ipc
+    except ImportError:
+        return []
+    raws = [r.raw for r in rows if r is not None and r.raw is not None]
+    if action == "export_videos":
+        return ipc.videos_for_rows(view.output_dir, raws)
+    if action == "export_gifs":
+        seen: dict = {}
+        for row in raws:
+            for path in ipc.open_targets(view.output_dir, row)["images"]:
+                if path.lower().endswith(".gif"):
+                    seen[path] = None
+        return list(seen)
+    return []
 
 
 def run_images_action(service: Any, view: ImagesView, action: str, rows: Sequence[ImagesRowVM]) -> Any:

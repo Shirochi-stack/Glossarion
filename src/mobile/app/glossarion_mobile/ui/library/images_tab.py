@@ -41,7 +41,7 @@ SETTINGS_ROUTE = "tools.interactive-images"
 #: action id -> Material icon (the labels are the shared desktop ones)
 ACTION_ICONS = {"build": "IMAGE", "retry": "REPLAY", "mark": "HELP_OUTLINE", "delete": "DELETE_OUTLINE",
                 "open_images": "PHOTO_LIBRARY", "open_chapter": "MENU_BOOK", "show_plan": "LIST_ALT",
-                "open_folder": "FOLDER_OPEN"}
+                "open_folder": "FOLDER_OPEN", "export_videos": "MOVIE", "export_gifs": "GIF_BOX"}
 #: Bulk bar: these first, the rest under More
 PRIMARY_BULK = ("build", "retry", "delete")
 REPLACE_LIMIT = 40
@@ -217,8 +217,8 @@ class ImagesTab:
         self._render_notice()
         for row in rows:
             old = previous.get(row.key)
-            if old is None or (old.status, old.images, old.error, old.subtitle) != (
-                    row.status, row.images, row.error, row.subtitle):
+            if old is None or (old.status, old.images, old.error, old.subtitle, old.media, old.gifs) != (
+                    row.status, row.images, row.error, row.subtitle, row.media, row.gifs):
                 self.rows_list.replace(row)
 
     def _replace_keys(self, keys: Any) -> None:
@@ -351,6 +351,8 @@ class ImagesTab:
             if action == "open_images":
                 label = label.replace("Open", "View")
             out.append((action, label))
+        if self.view is not None and self.view.gifs:   # GIF mode: the clips can leave the app
+            out.extend((action, label) for action, (label, _why) in pm.EXPORT_ACTIONS.items())
         return out
 
     def bulk_actions(self, rows: Sequence[pm.ImagesRowVM]) -> tuple:
@@ -396,6 +398,12 @@ class ImagesTab:
         if reason is not None:
             self.ctx.say(reason)
             return None
+        if action in pm.EXPORT_ACTIONS:
+            from glossarion_mobile.ui.library.media_export import export_files
+
+            if self.selecting:
+                self.exit_selection()
+            return await export_files(self.ctx, pm.export_paths(self.view, action, rows))
         import interactive_images_progress_core as ipc
 
         targets = ipc.action_targets(action, [r.raw for r in rows])

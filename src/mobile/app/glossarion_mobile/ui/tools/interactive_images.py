@@ -10,6 +10,11 @@ Every rule, text and file is the shared modules' (``interactive_images_core``,
   ``InteractiveImagesProfiles``: ＋ New · 💾 Save · 🗑 Delete / ↺ Reset for Default, Illustrated and
   Styles only), images per chapter 0..10 (default 1; 0 = styles only) and the profile's six prompts as
   prompt cards (planner, image, image system, CSS, character profile, character art) with their placeholders.
+* **Media** (Profile tab; main settings only, never the chat plan card or the progress manager): Images (default) /
+  GIFs / Mixed (the last two marked experimental and expensive), the GIF skip range next to the image one, and the GIF
+  prompt among the prompt cards. GIFs are clips of a video model (Models tab: video model, 🔑 Video keys, duration and
+  resolution, the Video output mode's own two settings) converted to GIFs; the EPUB embeds only the GIFs and the
+  Images tab / gallery export the clips.
 * **Models**: the text model (empty = the main model) and the image model (``ModelPicker``), the
   reference-image note of the image model (``reference_note``: a warning when it takes none), the
   Image Gen / Edit key pool (its switch and the pool tile that opens Keys › pool, the desktop
@@ -70,6 +75,7 @@ PROMPT_FIELDS = (
     ("css", "CSS prompt (New from prompt)", "CSS_PLACEHOLDERS", "ix-css-card"),
     ("profile", "Character profile prompt", "PROFILE_PLACEHOLDERS", "ix-char-profile-card"),
     ("reference", "Character art prompt", "REFERENCE_PLACEHOLDERS", "ix-char-art-card"),
+    ("gif", "GIF prompt (video model; GIFs / Mixed)", "GIF_PLACEHOLDERS", "ix-gif-card"),
 )
 #: the Characters tab's filter: the Settings pages' tiles of these schema keys (entry types, custom types, minimum
 #: letters, cap, profile passages, the "make missing ones when a run starts" switch)
@@ -80,6 +86,12 @@ FILTER_KEYS = ("interactive_images_reference_mode", "interactive_images_referenc
 SKIP_KEY = "interactive_images_skip_without_glossary"
 #: "Skip range" (blank / 3 / 3-7): the Settings page's own tile (``tiles.CountRangeTile``, the delay field's rules)
 SKIP_RANGE_KEY = "interactive_images_skip_range"
+GIF_SKIP_RANGE_KEY = "interactive_images_gif_skip_range"
+MEDIA_KEY = "interactive_images_media"
+VIDEO_MODEL_KEY = "interactive_images_video_model"
+#: The video key pool is the main one (the Video output mode has no pool of its own; the desktop 🔑 Video Keys
+#: button opens the main key manager): the router's slug of the main pool
+VIDEO_KEYS_ROUTE = ("settings.keys.pool", {"pool": "translation"})
 #: Generate references…: the choice -> the runner's steps
 GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile", "art")}
 CHARACTER_THUMB = 192
@@ -523,9 +535,18 @@ class InteractiveImagesScreen(Screen):
         tile = getattr(self, "filter_tiles", {}).get(SKIP_KEY)
         if tile is not None:
             tile.refresh()
-        tile = getattr(self, "range_tiles", {}).get(SKIP_RANGE_KEY)
-        if tile is not None:
-            tile.refresh()
+        for range_key in (SKIP_RANGE_KEY, GIF_SKIP_RANGE_KEY):
+            tile = getattr(self, "range_tiles", {}).get(range_key)
+            if tile is not None:
+                tile.refresh()
+        self._sync_media()
+        core = _core()
+        settings = core.settings_from_config(config)   # the Video output mode's sheet may have changed these two
+        for attr, shown in (("video_duration", settings.video_duration), ("video_resolution", settings.video_resolution)):
+            dropdown = getattr(self, attr, None)
+            if dropdown is not None and dropdown.value != shown:
+                dropdown.value = shown
+                self.ctx.push(dropdown)
         workers = getattr(self, "image_workers", None)
         if workers is not None and workers.value != values["interactive_images_image_workers"]:
             workers.value = values["interactive_images_image_workers"]
@@ -696,7 +717,13 @@ class InteractiveImagesScreen(Screen):
                                     on_select=lambda e: self.set_value("interactive_images_subjects", e.control.value))
         self.placeholder_rows = ft.Column(spacing=6, tight=True, key="ix-placeholder-rows")
         self.render_placeholders()
-        range_tiles, self.range_tiles = schema_tiles(self.ctx, (SKIP_RANGE_KEY,))
+        range_tiles, self.range_tiles = schema_tiles(self.ctx, (SKIP_RANGE_KEY, GIF_SKIP_RANGE_KEY))
+        self.media = ft.Dropdown(
+            label="Media", dense=True, width=300, key="ix-media",
+            value=core.normalize_media(self.ctx.config_snapshot().get(MEDIA_KEY)),
+            options=[ft.DropdownOption(key=v, text=label) for v, label in core.MEDIA_OPTIONS],
+            on_select=lambda e: self.set_value(MEDIA_KEY, e.control.value))
+        self._sync_media()
         return self._page([
             card("Characters & scenes", [
                 switch_row(self.gender_switch, "Include gender with character names"),
@@ -709,6 +736,12 @@ class InteractiveImagesScreen(Screen):
             ], icon="FACE", key="ix-subjects-card"),
             card("Profile", [
                 self.bar.control,
+                ft.Row([self.media], wrap=True),
+                hint_text("GIFs and Mixed are experimental and expensive: a video model draws a short clip per scene "
+                          "(the reference images still come from the image model) and it is converted to a GIF, "
+                          "which is what the book embeds. Mixed: chapters the image skip range picks get an image, "
+                          "chapters the GIF skip range picks get a GIF instead (the GIF wins where both pick one); a "
+                          "blank GIF range means no GIFs in Mixed and every chapter with GIFs."),
                 ft.Row([self.per_chapter, self.auto_limit,
                         hint_text("Auto = one per character the chapter mentions, up to the limit. 0 = styles only: "
                                   "classes from the book's interactive stylesheet, no image model")],
@@ -923,6 +956,7 @@ class InteractiveImagesScreen(Screen):
                                   "many image requests run at once, even with Batch Translation off; text requests "
                                   "keep following the batch settings."))
         self._render_model_notes()
+        self.video_card = self._video_card(core, env)
         return self._page([
             card("Models", [
                 self.text_model,
@@ -938,15 +972,70 @@ class InteractiveImagesScreen(Screen):
                 ft.Row([ft.TextButton(content="🔑 Image keys", icon=ft.Icons.KEY, key="ix-image-keys",
                                       on_click=lambda e: self.ctx.go("settings.keys.pool", {"pool": "inpainter"}))]),
             ], icon="KEY", key="ix-keys-card"),
+            self.video_card,
             card("Images", [ft.Row([self.max_refs, self.resolution, self.aspect], wrap=True, spacing=8),
                             self.ratio_hint, self.ratio_row],
                  icon="IMAGE", key="ix-image-card"),
             card("Run", switches, icon="PLAY_CIRCLE", key="ix-run-card"),
         ], "ix-models")
 
+    def _video_card(self, core: Any, env: Any) -> ft.Control:
+        """GIF mode's clips: the video model, the main key pool's button and the clip length / resolution, which are the
+        Video output mode's own settings (``nanogpt_video_duration`` / ``nanogpt_video_resolution``: one key each, so
+        a change here is a change there). A never-set key shows the GIF default (5 s, 480p), as the runner reads it."""
+        import interactive_images_media as iim
+        from glossarion_mobile.ui.sheets.model_sheet import ModelPicker
+
+        settings = core.settings_from_config(self.ctx.config_snapshot())
+        self.video_model = ModelPicker(value=str(self.ctx.config_snapshot().get(VIDEO_MODEL_KEY) or ""),
+                                       label="Video model (empty = the main model when it is a video model)",
+                                       env=env, on_change=lambda v: self.set_value(VIDEO_MODEL_KEY, v),
+                                       key="ix-video-model")
+        self.video_duration = ft.Dropdown(
+            label="Duration (s)", dense=True, width=140, key="ix-video-duration", value=settings.video_duration,
+            options=[ft.DropdownOption(key=str(v), text=str(v)) for v in iim.VIDEO_DURATIONS],
+            on_select=lambda e: self.set_value(core.VIDEO_DURATION_KEY, e.control.value))
+        self.video_resolution = ft.Dropdown(
+            label="Resolution", dense=True, width=140, key="ix-video-resolution", value=settings.video_resolution,
+            options=[ft.DropdownOption(key=v, text=v) for v in iim.VIDEO_RESOLUTIONS],
+            on_select=lambda e: self.set_value(core.VIDEO_RESOLUTION_KEY, e.control.value))
+        card_control = card("Video (GIFs)", [
+            self.video_model,
+            hint_text("Duration and resolution are the Video output mode's settings: changing them here changes them "
+                      "there. Only some routes honour them (NanoGPT clamps to its own resolutions; Gemini and fal "
+                      "ignore both); one reference image goes along where the route takes it."),
+            ft.Row([self.video_duration, self.video_resolution], wrap=True, spacing=8),
+            hint_text("Video requests use the main API key pool (the Video output mode has no pool of its own)."),
+            ft.Row([ft.TextButton(content="🔑 Video keys", icon=ft.Icons.KEY, key="ix-video-keys",
+                                  on_click=lambda e: self.ctx.go(*VIDEO_KEYS_ROUTE))]),
+        ], icon="MOVIE", key="ix-video-card")
+        card_control.visible = core.makes_gifs(self.ctx.config_snapshot().get(MEDIA_KEY))
+        return card_control
+
+    def _sync_media(self) -> None:
+        """Show what the Media mode uses: the image skip range for Images / Mixed, the GIF one for GIFs / Mixed, the
+        Video card for GIFs / Mixed."""
+        core = _core()
+        media = core.normalize_media(self.ctx.config_snapshot().get(MEDIA_KEY))
+        shown = {SKIP_RANGE_KEY: core.makes_images(media), GIF_SKIP_RANGE_KEY: core.makes_gifs(media)}
+        for key, tile in getattr(self, "range_tiles", {}).items():
+            if key in shown and tile.control.visible != shown[key]:
+                tile.control.visible = shown[key]
+                self.ctx.push(tile.control)
+        dropdown = getattr(self, "media", None)
+        if dropdown is not None and dropdown.value != media:
+            dropdown.value = media
+            self.ctx.push(dropdown)
+        card_control = getattr(self, "video_card", None)
+        if card_control is not None and card_control.visible != core.makes_gifs(media):
+            card_control.visible = core.makes_gifs(media)
+            self.ctx.push(card_control)
+
     def set_value(self, key: str, value: Any) -> Any:
         value = _core().coerce_setting(key, value)
         self.ctx.set_cfg(key, value)
+        if key == MEDIA_KEY:
+            self._sync_media()
         if key == "interactive_images_image_model":
             self._render_model_notes()
         elif key in ("interactive_images_aspect_ratio", "interactive_images_aspect_choices"):

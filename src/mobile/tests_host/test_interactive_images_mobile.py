@@ -355,7 +355,7 @@ def test_tools_screen_profile_and_models_write_the_desktop_keys(tmp_path):
             assert [o.text for o in screen.per_chapter.options][:2] == ["Auto", "0"]
             assert [o.key for o in screen.auto_limit.options] == [str(n) for n in range(1, 11)]
             assert screen.auto_limit.value == "3" and screen.auto_limit.disabled     # the limit is only for Auto
-            assert len(screen.prompt_cards.controls) == 6
+            assert len(screen.prompt_cards.controls) == 7
             # images per chapter is the profile's per_chapter field and its runtime key
             assert screen.set_per_chapter("3") is None
             assert store["interactive_images_per_chapter"] == "3"
