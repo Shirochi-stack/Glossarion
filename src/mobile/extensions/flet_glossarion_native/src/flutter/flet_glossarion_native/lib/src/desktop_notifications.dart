@@ -4,6 +4,9 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications_linux/flutter_local_notifications_linux.dart';
+// The custom hints (the progress 'value' hint) are not exported by the package's library file in 8.x.
+// ignore: implementation_imports
+import 'package:flutter_local_notifications_linux/src/model/hint.dart';
 import 'package:flutter_local_notifications_platform_interface/flutter_local_notifications_platform_interface.dart'
     show NotificationResponse, NotificationResponseType;
 import 'package:flutter_local_notifications_windows/flutter_local_notifications_windows.dart';
