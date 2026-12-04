@@ -90,6 +90,8 @@ runs:
     - name: An unlocked login keychain (macOS), as in a desktop session
       if: inputs.platform == 'macos'
       shell: bash
+      env:
+        APP: ${{ steps.app.outputs.path }}
       run: |
         # The app keeps its encryption keys in the login (file-based) keychain (app.py _make_secure_storage). A
         # hosted runner's user has no usable one: the GUI session's write asks "Keychain Not Found" (a modal
@@ -121,23 +123,8 @@ runs:
         echo "login: $(security login-keychain -d user 2>&1)"
         echo "after: default $(security default-keychain -d user)"
         security list-keychains -d user
-        # TEMP diagnostics: can an unsigned process add a legacy keychain item here, and how long does it take?
-        cat > "$RUNNER_TEMP/kc_probe.swift" <<'SWIFT'
-        import Foundation
-        import Security
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "glossarion-ci-probe",
-                                kSecAttrAccount as String: "probe", kSecValueData as String: Data("x".utf8),
-                                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked]
-        let t = Date()
-        let add = SecItemAdd(q as CFDictionary, nil)
-        print("SecItemAdd legacy status \(add) in \(Date().timeIntervalSince(t)) s")
-        SWIFT
-        xcrun swiftc -O -o "$RUNNER_TEMP/kc_probe" "$RUNNER_TEMP/kc_probe.swift" 2>&1 | tail -3
-        "$RUNNER_TEMP/kc_probe" > "$RUNNER_TEMP/kc_probe.txt" 2>&1 &
-        probe=$!; for _ in $(seq 1 30); do kill -0 "$probe" 2>/dev/null || break; sleep 1; done
-        kill -0 "$probe" 2>/dev/null && { echo "probe still waiting after 30 s"; screencapture -x "$RUNNER_TEMP/flet-mini-screen-probe.png"; kill "$probe"; }
-        cat "$RUNNER_TEMP/kc_probe.txt"
-        security add-generic-password -s glossarion-ci-probe2 -a probe -w x 2>&1 && echo "security add-generic-password ok"
+        # TEMP diagnostics: the keychain from a CLI and from ad-hoc signed .app bundles
+        bash src/mobile/ci/macos_keychain_probe.sh "$APP" "$RUNNER_TEMP/kc-probe"
 
     - name: Smoke run (UI ready, backend ready, self-test smoke PASS, no Traceback)
       shell: bash
