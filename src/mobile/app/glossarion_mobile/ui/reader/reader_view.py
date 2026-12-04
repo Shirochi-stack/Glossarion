@@ -71,7 +71,7 @@ import flet as ft
 from glossarion_mobile.services.library import CoreMissing
 from glossarion_mobile.ui import motion
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
-from glossarion_mobile.ui.components.dialogs import ConfirmDialog
+from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
 from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.reader import bridge
 from glossarion_mobile.ui.reader import model as rm
@@ -1478,12 +1478,21 @@ class ReaderScreen(Screen):
             else:
                 self.notify("Open Settings > API keys > Audio / TTS to set a voice.")
 
+        def present_dialog(dialog: Any) -> None:
+            # the "choose a voice" popup (no TTS model set): tts_view.TtsSetupDialog
+            page = self.page
+            if page is not None:
+                page.show_dialog(dialog)
+
+        def dismiss_dialog(dialog: Any) -> None:
+            close_dialog(self.page, dialog)
+
         return ReaderTts(
             chapter_html=self._tts_chapter_html, resolve_audio=self._tts_resolve_audio, mark=self._tts_mark,
             clear_mark=self._tts_clear_mark, post=self._post, spawn=self._spawn, run_io=self._io,
             config_get=self._config_get, config_set=config_set, config_snapshot=self._config_snapshot,
             open_keys=open_keys, next_chapter=next_chapter, update=self._update, notify=self.notify,
-            cache_dir=self.deps.cache_dir)
+            cache_dir=self.deps.cache_dir, present_dialog=present_dialog, dismiss_dialog=dismiss_dialog)
 
     def toggle_read_aloud(self) -> None:
         """The headphones button: show (or close) the read-aloud strip."""

@@ -7,6 +7,11 @@ paragraph by paragraph, the next paragraphs generated ahead. The sound comes fro
 step from Python). The paragraph being read is marked on the page by ``mark(text)``: the WebView bridge
 (``GLRDR.ttsMark``) or the native page (``FallbackPage.set_tts_paragraph``), whichever the Reader is showing.
 
+Read-aloud on a chapter with no audio of its own while no TTS model is set opens ``TtsSetupDialog`` ("choose a
+voice", ``tts_voice_setup``): the Halgakos voice on Inworld with the reader's own key (every build, phones included),
+the local Halgakos voice (only where PyTorch is importable and the build ships the voice clip: never on phones) or
+the Audio / TTS key pool.
+
 ``ReaderTts.strip`` is the floating control strip (previous / play-pause / stop / next, speed, auto-continue,
 TTS keys, close) the Reader's headphones button shows over its bottom bar. Speed and auto-continue are remembered
 in ``epub_reader_tts_speed`` / ``epub_reader_tts_auto_continue`` (the desktop reader's own keys).
@@ -23,10 +28,11 @@ from typing import Any, Callable, Optional
 import flet as ft
 
 import tts_core
+import tts_voice_setup
 
 log = logging.getLogger(__name__)
 
-__all__ = ["AUTO_CONTINUE_KEY", "ReaderAudioPlayer", "ReaderTts", "SPEED_KEY", "TTS_KEYS_ROUTE"]
+__all__ = ["AUTO_CONTINUE_KEY", "ReaderAudioPlayer", "ReaderTts", "SPEED_KEY", "TTS_KEYS_ROUTE", "TtsSetupDialog"]
 
 SPEED_KEY = "epub_reader_tts_speed"
 AUTO_CONTINUE_KEY = "epub_reader_tts_auto_continue"
@@ -132,6 +138,132 @@ class ReaderAudioPlayer:
                 pass
 
 
+class TtsSetupDialog:
+    """"Choose a voice" (``dialog``: an ``ft.AlertDialog``). The reader's choice comes back through ``on_inworld(key)``,
+    ``on_local(model_id)`` (after the download), ``on_other()`` and ``on_cancel()``. ``run_io(fn, *args)`` runs the
+    download off the UI loop, ``post`` brings its progress back, ``installer(model_id, progress)`` downloads
+    (``halgakos_local_voice.install``; tests pass a fake)."""
+
+    def __init__(self, *, on_inworld: Callable[[str], Any], on_local: Callable[[str], Any],
+                 on_other: Callable[[], Any], on_cancel: Callable[[], Any], spawn: Callable[[Any], Any],
+                 run_io: Callable[..., Any], post: Callable[..., Any], update: Callable[..., Any],
+                 local_status: Optional[dict] = None, installer: Optional[Callable[..., Any]] = None) -> None:
+        self.on_inworld, self.on_local, self.on_other, self.on_cancel = on_inworld, on_local, on_other, on_cancel
+        self.spawn, self.run_io, self.post, self.update = spawn, run_io, post, update
+        self.local_status = dict(local_status if local_status is not None else tts_voice_setup.local_voice_status())
+        self.installer = installer
+        self.installing = False
+        small = ft.TextThemeStyle.BODY_SMALL
+        steps = [ft.Text(f"{i}. {text}", theme_style=small) for i, text in enumerate(tts_voice_setup.INWORLD_STEPS, 1)]
+        self.signup = ft.TextButton(content=tts_voice_setup.INWORLD_SIGNUP_URL, url=tts_voice_setup.INWORLD_SIGNUP_URL,
+                                    key="reader-tts-setup-signup")
+        self.key_field = ft.TextField(label="Inworld API key", password=True, can_reveal_password=True, dense=True,
+                                      on_submit=lambda e=None: self.use_inworld(), key="reader-tts-setup-key")
+        self.key_error = ft.Text("", color=ft.Colors.ERROR, theme_style=small, visible=False,
+                                 key="reader-tts-setup-key-error")
+        self.inworld_button = ft.FilledButton(content="Use this voice", on_click=lambda e=None: self.use_inworld(),
+                                              key="reader-tts-setup-inworld")
+        sections = [
+            ft.Text("This chapter has no audio of its own and no text-to-speech voice is set up yet. Pick a voice "
+                    "to read it aloud:"),
+            _section("Halgakos voice on Inworld", [
+                *steps, self.signup,
+                ft.Text(tts_voice_setup.INWORLD_NOTE, theme_style=small, color=ft.Colors.ON_SURFACE_VARIANT),
+                self.key_field, self.key_error, self.inworld_button]),
+        ]
+        self.model_choice = self.local_button = self.local_progress = self.local_label = None
+        if self.local_status.get("offered"):
+            self.model_choice = ft.Dropdown(
+                value=tts_voice_setup.LOCAL_DEFAULT_MODEL, dense=True, key="reader-tts-setup-model",
+                options=[ft.DropdownOption(key=mid, text=f"{label}: about {size:g} GB")
+                         for mid, label, size in tts_voice_setup.LOCAL_MODELS])
+            self.local_button = ft.FilledTonalButton(
+                content="Install and read", on_click=lambda e=None: self.install_local(),
+                disabled=not self.local_status.get("ready"), key="reader-tts-setup-local")
+            self.local_progress = ft.ProgressBar(value=0, visible=False, key="reader-tts-setup-progress")
+            reason = str(self.local_status.get("reason") or "")
+            self.local_label = ft.Text(reason, theme_style=small, color=ft.Colors.ON_SURFACE_VARIANT,
+                                       visible=bool(reason), key="reader-tts-setup-local-status")
+            sections.append(_section("Install the local Halgakos voice", [
+                ft.Text("Runs on this computer, free and offline after a one-time download from Hugging Face. "
+                        "Slow without an NVIDIA graphics card.", theme_style=small),
+                self.model_choice, self.local_button, self.local_progress, self.local_label]))
+        self.other_button = ft.OutlinedButton(content="TTS keys…", icon=ft.Icons.KEY,
+                                              on_click=lambda e=None: self.use_other(), key="reader-tts-setup-other")
+        sections.append(_section("Another TTS model", [
+            ft.Text("OpenAI-compatible or local servers, Gemini, Google Cloud, other Inworld voices.",
+                    theme_style=small), self.other_button]))
+        self.cancel_button = ft.TextButton(content="Not now", on_click=lambda e=None: self.cancel(),
+                                           key="reader-tts-setup-cancel")
+        self.dialog = ft.AlertDialog(
+            title=ft.Text("Read aloud: choose a voice"), modal=True,
+            content=ft.Container(ft.Column(sections, tight=True, spacing=12, scroll=ft.ScrollMode.AUTO), width=460),
+            actions=[self.cancel_button], key="reader-tts-setup")
+
+    def use_inworld(self) -> None:
+        key = str(self.key_field.value or "").strip()
+        error = tts_voice_setup.inworld_key_error(key)
+        self.key_error.value = error
+        self.key_error.visible = bool(error)
+        self.update(self.key_error)
+        if not error:
+            self.on_inworld(key)
+
+    def use_other(self) -> None:
+        self.on_other()
+
+    def cancel(self) -> None:
+        if not self.installing:
+            self.on_cancel()
+
+    def install_local(self) -> None:
+        if self.installing or self.model_choice is None:
+            return
+        self.installing = True
+        model_id = str(self.model_choice.value or tts_voice_setup.LOCAL_DEFAULT_MODEL)
+        for control in (self.local_button, self.model_choice, self.cancel_button):
+            control.disabled = True
+        self.local_progress.visible = True
+        self.local_label.value = f"Downloading {model_id}…"
+        self.local_label.visible = True
+        self.update(self.local_button, self.model_choice, self.cancel_button, self.local_progress, self.local_label)
+        installer = self.installer or (lambda mid, progress: tts_voice_setup.local_voice_module().install(
+            mid, progress=progress))
+
+        def progress(done: float, total: float) -> None:
+            self.post(self._progress, float(done), float(total))
+
+        async def run() -> None:
+            try:
+                await self.run_io(installer, model_id, progress)
+            except Exception as exc:
+                self.installing = False
+                self.local_label.value = f"The download failed: {exc}"
+                for control in (self.local_button, self.model_choice, self.cancel_button):
+                    control.disabled = False
+                self.local_progress.visible = False
+                self.update(self.local_button, self.model_choice, self.cancel_button, self.local_progress,
+                            self.local_label)
+                return
+            self.installing = False
+            self.on_local(model_id)
+
+        self.spawn(run())
+
+    def _progress(self, done: float, total: float) -> None:
+        if self.local_progress is None or total <= 0:
+            return
+        self.local_progress.value = min(1.0, done / total)
+        self.local_label.value = f"Downloading… {done / 1024 ** 3:.2f} of about {total / 1024 ** 3:.1f} GB"
+        self.update(self.local_progress, self.local_label)
+
+
+def _section(title: str, controls: list) -> ft.Container:
+    return ft.Container(
+        content=ft.Column([ft.Text(title, weight=ft.FontWeight.BOLD), *controls], spacing=6, tight=True),
+        padding=ft.Padding.all(10), border_radius=12, bgcolor=ft.Colors.SURFACE_CONTAINER)
+
+
 class ReaderTts:
     """The read-aloud controller and its strip; the Reader supplies what it knows through callables."""
 
@@ -156,6 +288,10 @@ class ReaderTts:
         player_factory: Optional[Callable[..., Any]] = None,
         synth_factory: Optional[Callable[[dict, str], tuple]] = None,
         on_close: Optional[Callable[[], Any]] = None,
+        present_dialog: Optional[Callable[[Any], Any]] = None,
+        dismiss_dialog: Optional[Callable[[Any], Any]] = None,
+        local_status: Optional[Callable[[], dict]] = None,
+        installer: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.chapter_html = chapter_html
         self.resolve_audio = resolve_audio
@@ -172,6 +308,12 @@ class ReaderTts:
         self.update = update
         self.notify = notify
         self.on_close = on_close
+        self.present_dialog = present_dialog
+        self.dismiss_dialog = dismiss_dialog
+        self.local_status = local_status or tts_voice_setup.local_voice_status
+        self.installer = installer
+        self.setup: Optional[TtsSetupDialog] = None
+        self.setup_dismissed = False
         self.cache_dir = cache_dir or os.path.join(tempfile.gettempdir(), "glossarion-reader")
         self.synth_factory = synth_factory or tts_core.make_live_synth
         self.continue_pending = False
@@ -279,11 +421,66 @@ class ReaderTts:
         state = self.read.state
         if state == tts_core.READ_IDLE:
             mode = await self.prepare()
+            if mode == tts_core.MODE_LIVE and self.offer_setup_if_needed():
+                return
             if mode == tts_core.MODE_EMPTY or (mode == tts_core.MODE_LIVE and self.read.synth is None):
                 return
             self.read.start()
         else:
             self.read.toggle()
+
+    # ---- "choose a voice" ------------------------------------------------------------------------------
+
+    def offer_setup_if_needed(self) -> bool:
+        """Show the voice setup when no TTS model is set (once, unless a voice gets added). True: it is shown."""
+        if self.present_dialog is None or self.setup_dismissed or self.setup is not None:
+            return False
+        if not tts_voice_setup.tts_setup_needed(self.config_snapshot()):
+            return False
+        self.setup = TtsSetupDialog(
+            on_inworld=self._use_inworld, on_local=self._use_local, on_other=self._use_other,
+            on_cancel=self._setup_cancelled, spawn=self.spawn, run_io=self.run_io, post=self.post,
+            update=self.update, local_status=self.local_status(), installer=self.installer)
+        self.present_dialog(self.setup.dialog)
+        return True
+
+    def _close_setup(self) -> None:
+        setup, self.setup = self.setup, None
+        if setup is not None and self.dismiss_dialog is not None:
+            try:
+                self.dismiss_dialog(setup.dialog)
+            except Exception:
+                log.debug("closing the voice setup failed", exc_info=True)
+
+    def _setup_cancelled(self) -> None:
+        self._close_setup()
+        self.setup_dismissed = True
+        if self.read.synth is not None:
+            self.read.start()
+
+    def _use_other(self) -> None:
+        self._close_setup()
+        self.open_keys()
+
+    def add_voice(self, entry: dict) -> None:
+        """Add (and enable) ``entry`` in the Audio / TTS key pool; the config store saves (and encrypts) it."""
+        config = self.config_snapshot()
+        keys, _index = tts_voice_setup.add_tts_pool_entry(config, entry)
+        self.config_set("tts_keys", keys)
+        self.config_set("use_tts_keys", True)
+
+    def _read_with_new_voice(self, entry: dict, label: str) -> None:
+        self._close_setup()
+        self.add_voice(entry)
+        self.setup_dismissed = False
+        self.show_status(f"{label} added to the TTS key pool.")
+        self.spawn(self.play_pause())
+
+    def _use_inworld(self, api_key: str) -> None:
+        self._read_with_new_voice(tts_voice_setup.inworld_entry(api_key), "The Halgakos voice on Inworld")
+
+    def _use_local(self, model_id: str) -> None:
+        self._read_with_new_voice(tts_voice_setup.local_voice_entry(model_id), "The local Halgakos voice")
 
     def stop(self) -> None:
         self.continue_pending = False
