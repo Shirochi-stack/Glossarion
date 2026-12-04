@@ -87,6 +87,25 @@ runs:
         app="$(uv run --no-project python src/mobile/ci/flet_mini.py locate --platform "$PLATFORM" --build-dir src/mobile/build)"
         echo "path=$app" | tee -a "$GITHUB_OUTPUT"
 
+    - name: An unlocked default keychain (macOS), as in a desktop session
+      if: inputs.platform == 'macos'
+      shell: bash
+      run: |
+        # The app keeps its encryption keys in the login (file-based) keychain (app.py _make_secure_storage). On
+        # a hosted runner no user has logged in, so the default keychain is not unlocked and a write waits on a
+        # password prompt nobody answers; a desktop user's login keychain is unlocked at login. This gives the
+        # runner's user one the same way (the linux_desktop_session.sh keyring is the Linux counterpart).
+        echo "before: default $(security default-keychain -d user 2>&1)"
+        security show-keychain-info 2>&1 || true
+        kc="$RUNNER_TEMP/glossarion-ci.keychain-db"
+        security create-keychain -p ci "$kc"
+        security set-keychain-settings "$kc"          # no lock timeout, no lock on sleep
+        security unlock-keychain -p ci "$kc"
+        security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+        security default-keychain -d user -s "$kc"
+        echo "after: default $(security default-keychain -d user)"
+        security list-keychains -d user
+
     - name: Smoke run (UI ready, backend ready, self-test smoke PASS, no Traceback)
       shell: bash
       env:

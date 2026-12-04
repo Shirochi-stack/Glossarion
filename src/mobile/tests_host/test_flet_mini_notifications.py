@@ -594,6 +594,19 @@ def test_the_handoff_and_the_restarted_app_never_inherit_the_flet_bridge_ports(m
     assert os.environ["FLET_DART_BRIDGE_PORT"] == "789"  # this process keeps its own
 
 
+def test_the_windows_handoff_gets_a_hidden_console_of_its_own(monkeypatch, tmp_path):
+    """DETACHED_PROCESS (no console at all) left the batch's `tasklist | find` wait hanging in find for good, so
+    the hand-off never got past its first line (CI update end-to-end, reproduced on Windows 11)."""
+    from glossarion_mobile.services import updates as up
+
+    assert up.WINDOWS_HANDOFF_FLAGS == 0x00000200 | 0x08000000 and not up.WINDOWS_HANDOFF_FLAGS & 0x00000008
+    monkeypatch.setattr(up.sys, "platform", "win32")
+    started: list = []
+    monkeypatch.setattr(up.subprocess, "Popen", lambda command, **kwargs: started.append(kwargs))
+    up._launch_detached(["cmd.exe", "/c", str(tmp_path / "update_glossarion.bat")])
+    assert started[0]["creationflags"] == up.WINDOWS_HANDOFF_FLAGS and "start_new_session" not in started[0]
+
+
 # ---------------------------------------------------------------- NPU on the desktop
 
 

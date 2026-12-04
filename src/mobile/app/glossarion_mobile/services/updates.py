@@ -97,6 +97,8 @@ HANDOFF_LOG = "update_handoff.log"
 #: Set by Flet's app host (flet build template, lib/main.dart initBridges) on its own process for the embedded
 #: Python, only when absent: the in-process bridge ports, valid in this process alone.
 FLET_PROCESS_ENV = ("FLET_DART_BRIDGE_PORT", "FLET_DART_BRIDGE_EXIT_PORT")
+#: How Windows starts the hand-off script: CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (see _launch_detached)
+WINDOWS_HANDOFF_FLAGS = 0x00000200 | 0x08000000
 #: Every platform this updater offers files for
 UPDATE_PLATFORMS = ("android", "ios") + DESKTOP_PLATFORMS
 #: The display names (window title, notes): "Glossarion Mobile for Windows" ...
@@ -1088,7 +1090,10 @@ def _launch_detached(command: list) -> Any:
     cwd = os.path.dirname(command[-1]) or None
     env = handoff_env()
     if sys.platform == "win32":
-        flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW: the script gets a console of its own, hidden, which outlives
+        # this process. Never DETACHED_PROCESS: without any console the `tasklist | find` wait never ends (find
+        # waits on its pipe for good) and the script never gets past its first line.
+        flags = WINDOWS_HANDOFF_FLAGS
         return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, creationflags=flags, cwd=cwd, env=env)
     return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
