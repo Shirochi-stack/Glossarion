@@ -1382,6 +1382,39 @@ MEDIA_OPTIONS = ((MEDIA_IMAGES, "Images"), (MEDIA_GIFS, "GIFs (experimental, exp
 #: The Video output mode's own keys: GIF mode shares them, so changing one screen changes the other
 VIDEO_DURATION_KEY = 'nanogpt_video_duration'
 VIDEO_RESOLUTION_KEY = 'nanogpt_video_resolution'
+#: The Video output mode's own defaults (60 s, 720p). Desktop settings saves write them into the config whether or not
+#: anyone chose them, so GIF mode cannot tell "never set" from "chose 60 s" by the key alone: a key counts as chosen
+#: for GIFs when it is listed under VIDEO_CHOSEN_KEY (set by every change in either screen) or differs from these.
+VIDEO_MODE_DEFAULTS = {VIDEO_DURATION_KEY: '60', VIDEO_RESOLUTION_KEY: '720p'}
+VIDEO_GIF_DEFAULTS = {VIDEO_DURATION_KEY: '5', VIDEO_RESOLUTION_KEY: '480p'}
+VIDEO_CHOSEN_KEY = 'interactive_images_video_chosen'
+
+
+def video_value(config, key):
+    """The clip length / resolution GIF mode uses: the shared key's value when someone chose it (changed it in
+    Interactive Images or Other Settings, or it is not the Video mode's own default), else the GIF default
+    (5 s, 480p). Always a valid choice."""
+    config = config or {}
+    raw = config.get(key)
+    default = VIDEO_GIF_DEFAULTS[key]
+    if raw in (None, ''):
+        return coerce_setting(key, default)
+    chosen = config.get(VIDEO_CHOSEN_KEY)
+    if isinstance(chosen, str):
+        chosen = [chosen]
+    if key not in (chosen or ()) and str(raw).strip().lower() == VIDEO_MODE_DEFAULTS[key]:
+        return coerce_setting(key, default)
+    return coerce_setting(key, raw)
+
+
+def mark_video_chosen(config, key):
+    """Record that ``key`` (a shared video setting) was picked on purpose, so a value equal to the Video mode's
+    default still counts for GIFs."""
+    chosen = config.get(VIDEO_CHOSEN_KEY)
+    chosen = [chosen] if isinstance(chosen, str) else list(chosen or ())
+    if key not in chosen:
+        chosen.append(key)
+    config[VIDEO_CHOSEN_KEY] = chosen
 
 
 def normalize_media(value):
@@ -1668,8 +1701,8 @@ def settings_from_config(config):
         gif_prompt=nonblank('interactive_images_gif_prompt', pd.DEFAULT_INTERACTIVE_IMAGES_GIF_PROMPT),
         video_model=str(_cfg(config, 'interactive_images_video_model') or '').strip(),
         # the Video output mode's keys, shared (its default clip is 60 s, a GIF's is 5: never set = 5)
-        video_duration=coerce_setting(VIDEO_DURATION_KEY, (config or {}).get(VIDEO_DURATION_KEY) or '5'),
-        video_resolution=coerce_setting(VIDEO_RESOLUTION_KEY, (config or {}).get(VIDEO_RESOLUTION_KEY) or '480p'),
+        video_duration=video_value(config, VIDEO_DURATION_KEY),
+        video_resolution=video_value(config, VIDEO_RESOLUTION_KEY),
     )
 
 

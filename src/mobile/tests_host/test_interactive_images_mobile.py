@@ -317,8 +317,10 @@ def test_settings_schema_rows_and_the_epub_output_group():
          "interactive_images_profile_max_passages interactive_images_reference_auto "
          "interactive_images_skip_without_glossary interactive_images_image_workers "
          "interactive_images_skip_range interactive_images_skip_range_max "
-             "interactive_images_media interactive_images_gif_skip_range "
-             "interactive_images_gif_skip_range_max interactive_images_video_model").split())
+         "interactive_images_gif_skip_range "
+         "interactive_images_gif_skip_range_max interactive_images_video_model").split())
+    # Media has its one dropdown on the Interactive Images screen: not a second (free text) field here
+    assert "interactive_images_media" not in set(groups["Interactive images"])
     assert any(link[2] == "tools.interactive-images" for link in STATIC_LINKS["epub_output"])
 
 

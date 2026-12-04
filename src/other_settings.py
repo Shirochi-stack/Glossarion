@@ -120,9 +120,16 @@ def _create_preview_pool_button(gui, pool_name: str, text: str, tooltip: str = N
     return create_preview_pool_button(pool_parent, gui, pool_name, text, tooltip)
 
 
-def _sync_interactive_images_video(gui):
+def _sync_interactive_images_video(gui, key=None):
     """Interactive Images' GIF mode shares the video duration and resolution: an open Interactive Images dialog
     follows a change made here (nothing to do when that window was never opened)."""
+    try:
+        # a change made here is a choice for GIF mode too, even when it equals the Video mode's own default
+        import interactive_images_core as _iic
+        if key:
+            _iic.mark_video_chosen(gui.config, key)
+    except Exception:
+        pass
     module = sys.modules.get('interactive_images_gui')
     if module is not None:
         try:
@@ -12888,7 +12895,7 @@ def _create_image_translation_section(self, parent):
             self.config['nanogpt_video_duration'] = text
         except Exception:
             pass
-        _sync_interactive_images_video(self)
+        _sync_interactive_images_video(self, 'nanogpt_video_duration')
     duration_combo.currentTextChanged.connect(_on_duration_changed)
     duration_h.addWidget(duration_combo)
     _dur_unit = QLabel("seconds")
@@ -12931,7 +12938,7 @@ def _create_image_translation_section(self, parent):
             self.config['nanogpt_video_resolution'] = text
         except Exception:
             pass
-        _sync_interactive_images_video(self)
+        _sync_interactive_images_video(self, 'nanogpt_video_resolution')
     vid_res_combo.currentTextChanged.connect(_on_vid_res_changed)
     vid_res_h.addWidget(vid_res_combo)
     vid_res_h.addStretch()

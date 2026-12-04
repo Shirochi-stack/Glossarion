@@ -598,15 +598,18 @@ def test_video_duration_and_resolution_are_shared_with_other_settings(tmp_path, 
     owner.nanogpt_video_resolution_var = '720p'
     dialog = ixg.InteractiveImagesDialog(owner, None, output_dir=str(tmp_path))
     owner._interactive_images_dialog = dialog
-    assert dialog.video_duration_combo.currentText() == '60'                   # the Video mode's value is shared
+    # nobody chose anything: the dialog shows the GIF default and Other Settings keeps the Video mode's own values
+    assert dialog.video_duration_combo.currentText() == '5' and dialog.video_resolution_combo.currentText() == '480p'
+    assert owner.video_duration_combo.currentText() == '5'   # (the test's combo was never synced: untouched)
+    assert (owner.nanogpt_video_duration_var, owner.nanogpt_video_resolution_var) == ('60', '720p')
     assert [dialog.video_resolution_combo.itemText(i) for i in range(dialog.video_resolution_combo.count())] == \
         list(iim.VIDEO_RESOLUTIONS)
     # Interactive Images -> Other Settings
-    dialog.video_duration_combo.setCurrentText('5')
+    dialog.video_duration_combo.setCurrentText('10')
     dialog.video_resolution_combo.setCurrentText('1080p')
-    assert owner.nanogpt_video_duration_var == '5' and owner.nanogpt_video_resolution_var == '1080p'
-    assert owner.config['nanogpt_video_duration'] == '5' and owner.config['nanogpt_video_resolution'] == '1080p'
-    assert owner.video_duration_combo.currentText() == '5' and owner.video_resolution_combo.currentText() == '1080p'
+    assert owner.nanogpt_video_duration_var == '10' and owner.nanogpt_video_resolution_var == '1080p'
+    assert owner.config['nanogpt_video_duration'] == '10' and owner.config['nanogpt_video_resolution'] == '1080p'
+    assert owner.video_duration_combo.currentText() == '10' and owner.video_resolution_combo.currentText() == '1080p'
     # Other Settings -> Interactive Images (the handlers set the owner variable, then sync)
     owner.nanogpt_video_duration_var = '15'
     owner.nanogpt_video_resolution_var = '2160p'
@@ -671,3 +674,123 @@ def test_progress_panel_labels_images_and_gifs_and_counts_each(tmp_path, delete_
     assert {row.media for row in panel._rows} == {'image'}
     panel.deleteLater()
     window.deleteLater()
+
+
+# ---- review fixes: the shared defaults, the Images-mode save, Mixed without a video model, the clip kept ---------
+
+def test_unchosen_video_mode_defaults_do_not_become_the_gif_length():
+    # a desktop settings save writes the Video mode's own 60 s / 720p into the config whether or not anyone chose it
+    saved = {'nanogpt_video_duration': '60', 'nanogpt_video_resolution': '720p'}
+    s = core.settings_from_config(saved)
+    assert (s.video_duration, s.video_resolution) == ('5', '480p')
+    # the same values picked on purpose (either screen marks the key) count
+    chosen = dict(saved)
+    core.mark_video_chosen(chosen, core.VIDEO_DURATION_KEY)
+    s = core.settings_from_config(chosen)
+    assert (s.video_duration, s.video_resolution) == ('60', '480p')            # only the marked key
+    core.mark_video_chosen(chosen, core.VIDEO_RESOLUTION_KEY)
+    assert core.settings_from_config(chosen).video_resolution == '720p'
+    # any other value is a choice
+    assert core.settings_from_config({'nanogpt_video_duration': '10'}).video_duration == '10'
+
+
+def test_dialog_shows_and_runner_reads_the_same_clip_settings_on_a_real_owner(tmp_path, delete_widgets):
+    import interactive_images_gui as ixg
+    owner = _owner({'nanogpt_video_duration': '60', 'nanogpt_video_resolution': '720p'})
+    owner.nanogpt_video_duration_var = '60'
+    owner.nanogpt_video_resolution_var = '720p'
+    dialog = ixg.InteractiveImagesDialog(owner, None, output_dir=str(tmp_path))
+    shown = (dialog.video_duration_combo.currentText(), dialog.video_resolution_combo.currentText())
+    read = core.settings_from_config(owner.config)
+    assert shown == ('5', '480p') == (read.video_duration, read.video_resolution)
+    # saving in Images mode never writes the Video output mode's values
+    dialog.media_combo.setCurrentText('Images')
+    dialog.apply_settings()
+    assert owner.config['nanogpt_video_duration'] == '60' and owner.config['nanogpt_video_resolution'] == '720p'
+    assert (owner.nanogpt_video_duration_var, owner.nanogpt_video_resolution_var) == ('60', '720p')
+    assert core.VIDEO_CHOSEN_KEY not in owner.config
+    # picking 60 s on purpose in the dialog is a choice: the runner reads 60
+    dialog.video_duration_combo.setCurrentText('10')
+    dialog.video_duration_combo.setCurrentText('60')
+    assert core.settings_from_config(owner.config).video_duration == '60'
+    assert core.settings_from_config(owner.config).video_resolution == '480p'
+
+
+def test_other_settings_change_is_a_choice_for_gif_mode():
+    pytest.importorskip("PySide6")
+    import other_settings
+    owner = _owner({'nanogpt_video_duration': '60', 'nanogpt_video_resolution': '720p'})
+    other_settings._sync_interactive_images_video(owner, 'nanogpt_video_resolution')
+    s = core.settings_from_config(owner.config)
+    assert (s.video_duration, s.video_resolution) == ('5', '720p')
+
+
+def test_mixed_with_a_blank_gif_range_needs_no_video_model(tmp_path):
+    out = _book(tmp_path, 2)
+    config = dict(CONFIG, interactive_images_media='mixed', interactive_images_video_model='', model='gpt-test')
+    log = []
+    result, logs = _run(out, config, log, tmp_path)
+    assert not result.errors and 'video' not in _kinds(log) and 'image' in _kinds(log)
+    assert not any('needs a video model' in line for line in logs)
+    # a GIF range that picks a chapter does need it
+    out2 = _book(tmp_path, 2, name='Lantern2')
+    result, logs = _run(out2, dict(config, interactive_images_gif_skip_range=1), [], tmp_path)
+    assert result.errors == ['no video model']
+
+
+def test_a_clip_whose_gif_conversion_failed_is_still_exportable_and_logged(tmp_path, monkeypatch):
+    out = _book(tmp_path, 1)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('unreadable clip')
+
+    monkeypatch.setattr(iim, 'video_to_gif', broken)
+    config = dict(CONFIG, interactive_images_media='gifs', nanogpt_video_resolution='240p')
+    result, logs = _run(out, config, [], scratch)
+    assert (out / 'Interactive_Images' / 'videos' / 'Glossarion_ch001_1.mp4').is_file()
+    assert any('clip is kept as' in line and 'unreadable clip' in line for line in logs)
+    assert any('Glossarion_ch001_1.mp4' in line and 'was kept' in line for line in logs)   # where the clip is
+    # a chapter that has another completed GIF lists the clip of the failed one too (a record with a video)
+    entry = {'chapter': 1, 'status': 'completed', 'images': [
+        {'file': '', 'status': 'failed', 'media': 'gif', 'video': 'videos/Glossarion_ch001_1.mp4'}]}
+    import dataclasses
+    model = ipc.open_progress(str(out), ipc.glossary_skip_rules(config))
+    row = dataclasses.replace(ipc.image_rows(model)[0], entry=entry)
+    assert len(ipc.open_targets(str(out), row)['videos']) == 1
+
+
+def test_nanogpt_gif_client_sends_the_reference_image_and_logs_its_clamp(monkeypatch):
+    import unified_api_client as uac
+
+    sent = {}
+
+    class Stop(Exception):
+        pass
+
+    def post(url, json=None, **kwargs):
+        sent.update(json)
+        raise Stop()
+
+    import requests
+    monkeypatch.setattr(requests, 'post', post)
+    client = object.__new__(uac.UnifiedClient)
+    monkeypatch.setattr(uac.UnifiedClient, '_is_stop_requested', lambda self: False)
+    messages = [{'role': 'user', 'content': [{'type': 'text', 'text': 'a gate'},
+                                             {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}]}]
+    notes = []
+    client._force_video_output_mode = True
+    client._forced_video_duration, client._forced_video_resolution = '5s', '2160p'
+    client._video_log = notes.append
+    with pytest.raises(Exception):
+        client._send_nanogpt_video(messages, 'nan/seedance-video', 'http://x', 'k', 'r')
+    assert sent['imageDataUrl'] == 'data:image/png;base64,AAAA' and sent['resolution'] == '1080p'
+    assert any('using 1080p' in note for note in notes) and any('image-to-video' in note for note in notes)
+    # the Video output mode is unchanged: no image, its own resolution as chosen
+    sent.clear()
+    plain = object.__new__(uac.UnifiedClient)
+    monkeypatch.setenv('NANOGPT_VIDEO_RESOLUTION', '2160p')
+    with pytest.raises(Exception):
+        plain._send_nanogpt_video(messages, 'nan/seedance-video', 'http://x', 'k', 'r')
+    assert 'imageDataUrl' not in sent and sent['resolution'] == '2160p'
