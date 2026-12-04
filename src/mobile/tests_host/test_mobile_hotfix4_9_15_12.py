@@ -163,12 +163,12 @@ def test_the_log_title_shows_the_on_device_status_every_second(monkeypatch):
     extra = ft.Text("status")
     card = SectionCard(title="Log", icon="TERMINAL", title_extra=extra)
     card.init()
-    header = card.content.controls[0]
+    header = card.header.content  # the header strip's row
     title_row = header.controls[1].controls[0]
     assert title_row.controls[-1] is extra and not title_row.tight
     plain = SectionCard(title="Log", icon="TERMINAL")
     plain.init()
-    assert plain.content.controls[0].controls[1].controls[0].tight
+    assert plain.header.content.controls[1].controls[0].tight
 
     rows = {"row": ""}
     seen: list = []

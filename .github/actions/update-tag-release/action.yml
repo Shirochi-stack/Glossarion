@@ -1,0 +1,73 @@
+# Attach built files to the EXISTING GitHub release of a tag. Shared by the update-release jobs of
+# build-mobile.yml (APKs, IPA) and build-flet-mini.yml (the Flet Mini desktop files).
+#
+# It never creates a release: `gh release view` first, and when the tag has no release it writes a notice
+# and uploads nothing. Files of the same name on the release are replaced (gh release upload --clobber).
+# Needs the files downloaded into `dir` earlier in the job and `contents: write` on the job's token.
+name: Update the tag's release
+description: Upload matching files to the release that already exists for a tag (never creates one).
+
+inputs:
+  tag:
+    description: The release tag (github.ref_name on a v* tag push)
+    required: true
+  files:
+    description: File name patterns (find -name), one per line
+    required: true
+  dir:
+    description: The folder holding the downloaded files
+    required: false
+    default: release-files
+  exclude:
+    description: A path pattern (find -path) to leave out, empty for none
+    required: false
+    default: ''
+  what:
+    description: What the files are, for the log
+    required: false
+    default: files
+  token:
+    description: Token with contents write
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Attach them to the existing release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        TAG: ${{ inputs.tag }}
+        REPO: ${{ github.repository }}
+        FILES: ${{ inputs.files }}
+        DIR: ${{ inputs.dir }}
+        EXCLUDE: ${{ inputs.exclude }}
+        WHAT: ${{ inputs.what }}
+      run: |
+        set -euo pipefail
+        if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+          echo "::notice title=No release::No release exists for $TAG yet; nothing was uploaded (this job never creates one)."
+          exit 0
+        fi
+        names=()
+        while IFS= read -r pattern; do
+          pattern="$(printf '%s' "$pattern" | tr -d '[:space:]')"
+          [ -n "$pattern" ] || continue
+          if [ "${#names[@]}" -gt 0 ]; then names+=(-o); fi
+          names+=(-name "$pattern")
+        done <<< "$FILES"
+        if [ "${#names[@]}" -eq 0 ]; then
+          echo "::error title=Update the tag's release::no file name pattern given"
+          exit 1
+        fi
+        skip=()
+        if [ -n "$EXCLUDE" ]; then skip=(-not -path "$EXCLUDE"); fi
+        mkdir -p "$DIR"
+        mapfile -t found < <(find "$DIR" -type f \( "${names[@]}" \) "${skip[@]}" | sort)
+        if [ "${#found[@]}" -eq 0 ]; then
+          echo "::warning::No $WHAT found in the run artifacts"
+          exit 0
+        fi
+        printf 'Uploading %s\n' "${found[@]}"
+        gh release upload "$TAG" "${found[@]}" --repo "$REPO" --clobber

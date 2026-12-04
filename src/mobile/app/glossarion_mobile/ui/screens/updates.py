@@ -5,15 +5,26 @@ release notes · Android: **Download and install** (the APK for this device's AB
 ``_hotfixN`` of the release when there is one: downloaded in the app with progress, size and
 SHA-256 verified, then handed to Android's installer by ``services.updates.ApkInstaller``; the
 first time one tap opens "Install unknown apps" for Glossarion, and coming back installs) with
-the browser link kept as a fallback · iOS: download and verify the IPA, then share or save it.
+the browser link kept as a fallback · iOS: download and verify the IPA, then share or save it ·
+Flet Mini (Windows / macOS / Linux builds of this app): **Download** the file for this platform (verified),
+then **Install and restart** (asks first while a job runs): the app saves its settings and logs, stages the
+new version, closes and restarts on it (``services.updates.DesktopInstaller``).
 The checks are the desktop's (``services.updates.UpdateService`` over ``update_core``).
 
 ``await UpdatesFeature.install(app)`` wires the route into the shell's screen factory, marks
 the page implemented on the Settings home and runs the quiet startup check: once per session,
-after the backend is warm, only in the app on a phone or tablet (never in a desktop window,
-under ``flet test`` or a host test, or with ``GLOSSARION_UPDATE_CHECK=0``), never while a
-self-test runs, and it only speaks up (a snackbar with "View") when a newer release has a file
-for this device.
+after the backend is warm, only in the app on a phone or tablet or in a built Flet Mini app (never in a
+``flet run`` window, under ``flet test`` or a host test, or with ``GLOSSARION_UPDATE_CHECK=0``), never while a
+self-test runs, and it only speaks up (a snackbar with "Update" / "View" and the notification "Glossarion update
+available" with **Update** / **View**) when a newer release has a file for this device. With "Check on startup"
+on, a session that stays open checks again every :data:`RECHECK_INTERVAL` (a computer that runs for days); each
+release is announced once per session.
+
+The download (from the snackbar, the notification or the screen) goes on in the background with its progress in
+the app and in one quiet notification ("Downloading …"), which then says "Update downloaded" (Flet Mini: with
+**Install and restart**; a job that runs opens the screen, which asks first) or "Update failed" with **Retry**.
+The notifications are the job notifications' (``services.notifications.JobNotifications``), so the phone app and
+the built Flet Mini desktop app (real Windows / macOS / Linux notifications) show the same ones.
 """
 
 from __future__ import annotations
@@ -22,6 +33,7 @@ import asyncio
 import datetime as _dt
 import logging
 import os
+import time
 from typing import Any, Callable, Optional
 
 import flet as ft
@@ -32,12 +44,16 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.page_base import PageScreen, section
 
-__all__ = ["ROUTE", "STARTUP_DELAY", "UpdatesFeature", "UpdatesScreen", "describe_checked"]
+__all__ = ["RECHECK_INTERVAL", "ROUTE", "STARTUP_DELAY", "UpdatesFeature", "UpdatesScreen", "describe_checked"]
 
 log = logging.getLogger("glossarion.updates")
 
 ROUTE = "settings.updates"
 STARTUP_DELAY = 20.0  # seconds after the backend is warm
+#: seconds between the checks of a session that stays open (with "Check on startup" on)
+RECHECK_INTERVAL = 12 * 3600.0
+#: the download notification moves at most this often (seconds), and at every 5 %
+PROGRESS_NOTIFY_INTERVAL = 2.0
 #: ``GLOSSARION_UPDATE_CHECK=0`` turns the startup check off for automation (CI, UI tests).
 DISABLE_ENV = "GLOSSARION_UPDATE_CHECK"
 
@@ -111,6 +127,12 @@ class UpdatesScreen(PageScreen):
         platform = str(getattr(self.service, "platform", "") or "")
         if platform == "ios":
             return "Download the verified IPA here, then share it to your sideloading app or save it to Files."
+        if platform in ("windows", "macos", "linux"):
+            if self.installer is not None:
+                return ("Glossarion downloads the update for this computer, checks its size and SHA-256, then "
+                        "closes, replaces the app and starts the new version. A running translation stops and "
+                        "can be resumed.")
+            return "Flet Mini builds are attached to the GitHub releases; the release page has every file."
         if platform == "android":
             return ("Glossarion downloads the update and opens Android's installer. Android always asks you to "
                     "confirm an app update (only the Play Store or a managed phone can update silently), and the "
@@ -141,6 +163,8 @@ class UpdatesScreen(PageScreen):
             rows += self._android_rows(downloads)
         elif downloads is not None and downloads.platform == "ios":
             rows += self._ios_rows(downloads)
+        elif downloads is not None and downloads.platform in ("windows", "macos", "linux"):
+            rows += self._desktop_rows(downloads)
         if downloads is None or not downloads.available:
             rows.append(ft.Text("This release has no file for this device.", theme_style=ft.TextThemeStyle.BODY_SMALL,
                                 color=ft.Colors.ON_SURFACE_VARIANT))
@@ -206,6 +230,19 @@ class UpdatesScreen(PageScreen):
                                         ft.Icons.DOWNLOAD, f"updates-ipa-signed-{self._builds}"))
         return rows
 
+    def _desktop_rows(self, downloads: Any) -> list:
+        """Flet Mini: the in-app install when this is the built app, else the file's browser link."""
+        rows: list[ft.Control] = []
+        offer = self._download_offer()
+        if offer is not None and self.installer is not None:
+            self.install_box = ft.Column(spacing=tokens.SPACING["sm"], key=f"updates-install-{self._builds}")
+            self._fill_install_box(offer)
+            rows.append(self.install_box)
+        elif downloads.desktop is not None:
+            rows.append(self._link_tile(f"{downloads.desktop.name} ({downloads.desktop.size_mb:.0f} MB)",
+                                        downloads.desktop.url, ft.Icons.DOWNLOAD, f"updates-desktop-{self._builds}"))
+        return rows
+
     # ---- Android in-app install (services.updates.ApkInstaller) ------------------------------------
 
     def _download_offer(self) -> Any:
@@ -213,6 +250,9 @@ class UpdatesScreen(PageScreen):
 
     def _is_ios(self) -> bool:
         return getattr(self.service, "platform", None) == "ios"
+
+    def _is_desktop(self) -> bool:
+        return getattr(self.service, "platform", None) in ("windows", "macos", "linux")
 
     def _fill_install_box(self, asset: Any) -> None:
         """The install step for ``asset`` from the installer's state (new keys per fill)."""
@@ -251,6 +291,14 @@ class UpdatesScreen(PageScreen):
                                 on_click=lambda e: self.spawn(self._export_ipa(share=True)), key=f"updates-ipa-share-{n}"),
                 ft.TextButton(content="Save to Files", icon=ft.Icons.FOLDER_OPEN,
                               on_click=lambda e: self.spawn(self._export_ipa(share=False)), key=f"updates-ipa-save-{n}"),
+            ]
+        elif state in ("ready", "installing") and self._is_desktop():
+            text = ("Glossarion closes now and starts the new version in a moment."
+                    if state == "installing" else "Downloaded and verified.")
+            controls += [
+                ft.Text(text, theme_style=ft.TextThemeStyle.BODY_SMALL, key=f"updates-install-ready-text-{n}"),
+                ft.FilledButton(content="Install and restart", icon=ft.Icons.RESTART_ALT, on_click=self._on_install,
+                                disabled=state == "installing", key=f"updates-install-go-{n}"),
             ]
         elif state in ("ready", "installing"):
             text = ("Android's installer is open: tap Update there. Glossarion restarts when it is done."
@@ -328,12 +376,31 @@ class UpdatesScreen(PageScreen):
         return self.spawn(self.install()) if self.installer is not None else None
 
     async def install(self) -> Optional[str]:
+        if self._is_desktop() and not await self.confirm_desktop_install():
+            return "cancelled"
         outcome = await self.installer.install()
         if outcome == "permission":
             await self.installer.allow_installs()  # one tap: straight to the switch
         elif outcome in ("error", "missing") and self.installer.error:
             self.say(self.installer.error)
         return outcome
+
+    async def confirm_desktop_install(self) -> bool:
+        """Flet Mini: installing closes the app, so ask first while a job runs (True: go ahead)."""
+        needs = getattr(self.installer, "needs_confirmation", None)
+        if not callable(needs) or not needs():
+            return True
+        if self.page is None:
+            return False
+        from glossarion_mobile.ui.tools.common import ChoiceDialog
+
+        dialog = ChoiceDialog("Install the update now?",
+                              "A job is running. Glossarion closes to install the update, which stops the job; "
+                              "you can resume it after the restart.",
+                              [("cancel", "Cancel", "text"), ("install", "Install and restart", "filled")],
+                              key="updates-install-confirm")
+        dialog.show(self.page)
+        return await dialog.wait() == "install"
 
     def _on_allow(self, e: Any = None) -> Any:
         return self.spawn(self.installer.allow_installs()) if self.installer is not None else None
@@ -427,16 +494,26 @@ class UpdatesFeature:
     """Installs About › Updates into the app (see the module docstring)."""
 
     def __init__(self, app: Any, *, service: Any = None, startup_delay: float = STARTUP_DELAY,
-                 installer: Any = None) -> None:
+                 installer: Any = None, recheck_interval: float = RECHECK_INTERVAL,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.app = app
         self._service = service
         self._installer = installer
         self.startup_delay = startup_delay
+        self.recheck_interval = recheck_interval
+        self.clock = clock
         self._fallback_factory: Optional[Callable[[RouteMatch], Any]] = None
         self._unsubs: list = []
         self.startup_task: Any = None
+        self.recheck_task: Any = None
         self.startup_result: Any = None
         self.screens_built: list = []
+        #: releases announced in this session (snackbar + notification once per tag)
+        self.announced: set = set()
+        self._watched: Any = None  # the installer whose changes post the download notification
+        self._notified_state = ""
+        self._notified_percent = -1
+        self._notified_at = -1e9
 
     @classmethod
     async def install(cls, app: Any, **kwargs: Any) -> "UpdatesFeature":
@@ -463,8 +540,10 @@ class UpdatesFeature:
         if self._service is None:
             from glossarion_mobile.services.updates import UpdateService
 
+            data = getattr(getattr(self.app, "paths", None), "data", None)
+            record_dir = str(data) if data is not None and self._desktop_build() else None
             self._service = UpdateService(getattr(self.app, "config_store", None), self._current_version(),
-                                          platform=self._platform())
+                                          platform=self._platform(), installed_record_dir=record_dir)
         return self._service
 
     @property
@@ -472,6 +551,18 @@ class UpdatesFeature:
         """The in-app APK install (Android app only: the extension opens the system installer); None
         elsewhere, where the screen keeps the browser link."""
         platform = self._platform()
+        if self._installer is None and platform in ("windows", "macos", "linux") and self._desktop_build():
+            from glossarion_mobile.services.updates import DesktopInstaller, desktop_app_root
+
+            root = desktop_app_root(platform)
+            paths = getattr(self.app, "paths", None)
+            cache = getattr(paths, "cache", None)
+            if root is not None and cache is not None:
+                data = getattr(paths, "data", None)
+                self._installer = DesktopInstaller(self.service, platform, folder=os.path.join(str(cache), "updates"),
+                                                   app_root=root, run_io=self._run_io, jobs_busy=self._jobs_busy,
+                                                   before_exit=self._save_before_exit,
+                                                   record_dir=str(data) if data is not None else None)
         if self._installer is None and platform in ("android", "ios"):
             native = getattr(self.app, "native", None)
             if native is not None and not getattr(native, "is_stub", True):
@@ -479,6 +570,7 @@ class UpdatesFeature:
 
                 downloader = IpaDownloader if platform == "ios" else ApkInstaller
                 self._installer = downloader(self.service, native, run_io=self._run_io)
+        self._watch(self._installer)
         return self._installer
 
     async def _run_io(self, fn: Callable[..., Any], *args: Any) -> Any:
@@ -503,6 +595,41 @@ class UpdatesFeature:
         page = getattr(self.app, "page", None)
         platform = getattr(getattr(page, "platform", None), "value", None)
         return str(platform or "desktop")
+
+    def _jobs_busy(self) -> bool:
+        """A job of any instance runs (Flet Mini asks before an update restart stops it)."""
+        jobs = getattr(self.app, "job_service", None) or getattr(self.app, "jobs", None)
+        return bool(jobs is not None and getattr(jobs, "any_busy", False))
+
+    def _save_before_exit(self) -> None:
+        """Flet Mini, right before the update restart ends the process (``os._exit`` skips the debounced
+        saves): write the settings, preferences, window size and logs now."""
+        app = self.app
+        for name in ("config_store", "prefs"):
+            store = getattr(app, name, None)
+            flush = getattr(store, "flush", None)
+            if callable(flush):
+                try:
+                    flush()
+                except Exception:
+                    log.exception("saving %s before the update restart failed", name)
+        remember = getattr(app, "_remember_window", None)
+        if callable(remember):
+            try:
+                remember(True)
+            except Exception:
+                log.debug("window size not saved", exc_info=True)
+        from glossarion_mobile import runtime_bootstrap as rb
+
+        rb.flush_logs()
+
+    def _desktop_build(self) -> bool:
+        """A built Flet Mini app (``flet build windows|macos|linux``: its client sets ``FLET_PLATFORM``), not a
+        ``flet run`` window or a host test."""
+        from glossarion_mobile.desktop_window import is_desktop_build
+
+        page = getattr(self.app, "page", None)
+        return page is not None and not getattr(page, "test", False) and is_desktop_build(page)
 
     def _ctx(self) -> Any:
         app = self.app
@@ -542,6 +669,10 @@ class UpdatesFeature:
     def _on_backend(self, result: Any) -> None:
         if not result or not result.get("ok") or self.startup_task is not None:
             return
+        selftest = self._update_selftest() if self._desktop_build() else None
+        if selftest is not None:
+            self.startup_task = self._spawn(selftest)
+            return
         if not self._startup_allowed():
             self.startup_task = False
             return
@@ -553,6 +684,10 @@ class UpdatesFeature:
             return False
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return False  # host tests never reach GitHub
+        if getattr(getattr(app, "page", None), "test", False):
+            return False  # `flet test`
+        if self._desktop_build():
+            return True  # Flet Mini: the built desktop app offers its own release file
         if not getattr(app, "is_mobile", False):
             return False  # desktop dev window: no mobile files to offer
         if str(getattr(getattr(app, "paths", None), "platform", "") or "") not in ("android", "ios"):
@@ -560,6 +695,84 @@ class UpdatesFeature:
         if getattr(getattr(app, "page", None), "test", False):
             return False  # `flet test`
         return True
+
+    # ---- CI update end-to-end test (built Flet Mini app only) ---------------------------------------
+
+    def _update_selftest(self) -> Any:
+        """The CI update test (``update_core`` SELFTEST_ENV with its loopback / local feed; driven by
+        src/mobile/ci/updater_e2e.py) in a built Flet Mini app, once the backend is warm: the coroutine of the
+        restarted app (the relaunch record the installing app left in the data folder: write the marker, exit) or
+        of the installing app (:meth:`update_selftest`); None normally."""
+        from glossarion_mobile.services.updates import _core
+
+        core = _core()
+        data = getattr(getattr(self.app, "paths", None), "data", None)
+        record = core.take_relaunch_record(str(data)) if data is not None else None
+        if record is not None:
+            return self._selftest_relaunched(str(record["marker"]), record)
+        marker = core.selftest_marker_path()
+        if marker is None or not core.selftest_requested():
+            return None
+        if os.environ.get(core.SELFTEST_PHASE_ENV) == "relaunched":
+            return self._selftest_relaunched(marker, None)  # restarted without the record: the marker says so
+        return self.update_selftest(marker)
+
+    async def _selftest_relaunched(self, marker: str, record: Optional[dict]) -> None:
+        from glossarion_mobile.services.updates import _core, running_executable
+
+        _core().write_selftest_marker(marker, record, self._current_version(), executable=running_executable(),
+                                      platform=self._platform())
+        self._selftest_exit(0)
+
+    async def update_selftest(self, marker: str) -> None:
+        """The installing app: check (``manual``), the Flet Mini file for this platform, the verified download,
+        then the real "Install and restart" (:class:`DesktopInstaller`), without a prompt. Each step goes to
+        ``<marker>.first.json``; a failed step ends the app with exit code 1."""
+        from glossarion_mobile.services.updates import _core, running_executable
+
+        core = _core()
+        record_path = None
+        try:
+            service = self.service
+            core.selftest_progress(marker, "start", version=service.current_version,
+                                   real_version=self._current_version(), platform=self._platform(),
+                                   executable=running_executable())
+            result = await self._run_io(lambda: service.check(manual=True))
+            asset = getattr(result, "install_asset", None)
+            if asset is None:
+                raise RuntimeError(f"no Flet Mini file to install ({result.status}: {result.message})")
+            installer = self.installer
+            if installer is None or not hasattr(installer, "app_root"):
+                raise RuntimeError("this is not an installed Flet Mini app (no app folder found)")
+            core.selftest_progress(marker, "picked", asset=asset.name, tag=result.tag, app_root=installer.app_root)
+            state = await installer.download(asset)
+            if state != "ready":
+                raise RuntimeError(f"download ended {state}: {installer.error}")
+            core.selftest_progress(marker, "downloaded", path=installer.path)
+            os.environ[core.SELFTEST_PHASE_ENV] = "relaunched"  # an app restarted with this environment never installs
+            data = getattr(getattr(self.app, "paths", None), "data", None)
+            record_path = core.write_relaunch_record(str(data), marker, service.current_version, asset.name, result.tag)
+            installer.handoff_log = marker + ".handoff.log"  # the driver prints it when no restart follows
+            core.selftest_progress(marker, "install", handoff_log=installer.handoff_log)
+            state = await installer.install()  # stages, starts the hand-off and exits the app shortly after
+            if state != "installer":
+                raise RuntimeError(f"install ended {state}: {installer.error}")
+        except Exception as exc:
+            if record_path:
+                try:
+                    os.remove(record_path)
+                except OSError:
+                    pass
+            core.selftest_progress(marker, "failed", error=f"{type(exc).__name__}: {exc}")
+            log.error("update self-test failed: %s", exc)
+            self._selftest_exit(1)
+
+    def _selftest_exit(self, code: int) -> None:
+        try:
+            self._save_before_exit()
+        except Exception:
+            log.debug("flush before the self-test exit failed", exc_info=True)
+        os._exit(code)
 
     def _spawn(self, coro: Any) -> Any:
         dispatcher = getattr(self.app, "dispatcher", None)
@@ -573,9 +786,31 @@ class UpdatesFeature:
 
     async def startup_check(self) -> Any:
         await asyncio.sleep(self.startup_delay)
+        result = await self._quiet_check()
+        if self.recheck_task is None and self.recheck_interval and self.recheck_interval > 0:
+            self.recheck_task = self._spawn(self._recheck_loop())
+        return result
+
+    async def _recheck_loop(self) -> None:
+        """A session that stays open checks again every ``recheck_interval`` (the same "Check on startup"
+        setting; a newer release is announced once)."""
+        try:
+            while True:
+                await asyncio.sleep(self.recheck_interval)
+                await self._quiet_check()
+        except asyncio.CancelledError:
+            pass
+
+    async def _quiet_check(self) -> Any:
+        """One automatic check (``manual=False``: the 30-minute cache and the skipped versions count): adopt a
+        verified download from before, announce a newer release. None when it did not run."""
         state = getattr(self.app, "state", None)
         running = getattr(getattr(state, "selftest_running", None), "value", False)
-        if running or not self.service.startup_enabled():
+        try:
+            enabled = self.service.startup_enabled()
+        except Exception:
+            enabled = False
+        if running or not enabled:
             return None
         dispatcher = getattr(self.app, "dispatcher", None)
         try:
@@ -596,17 +831,118 @@ class UpdatesFeature:
                 log.exception("checking downloaded updates failed")
         downloads = getattr(result, "downloads", None)
         if getattr(result, "status", "") in ("update", "hotfix") and downloads is not None and downloads.available:
-            notify = getattr(self.app, "notify", None)
-            if callable(notify):
-                if installer is not None and asset is not None:
-                    notify(result.message, "Update", lambda e=None: self._start_update(installer, asset))
-                else:
-                    notify(result.message, "View", lambda e=None: self._view())
+            await self._announce(result, installer, asset)
         return result
+
+    async def _announce(self, result: Any, installer: Any, asset: Any) -> None:
+        """A newer release for this device: the snackbar and the notification, once per release and session."""
+        key = str(getattr(result, "tag", "") or "") + "|" + str(getattr(asset, "name", "") or "")
+        if key in self.announced:
+            return
+        self.announced.add(key)
+        can_download = installer is not None and asset is not None
+        notify = getattr(self.app, "notify", None)
+        if callable(notify):
+            if can_download:
+                notify(result.message, "Update", lambda e=None: self._start_update(installer, asset))
+            else:
+                notify(result.message, "View", lambda e=None: self._view())
+        if getattr(installer, "state", "idle") in ("ready", "permission", "installing"):
+            return  # the download notification already says it is downloaded
+        notifications = self._notifications()
+        if notifications is not None:
+            try:
+                await notifications.update_available(str(getattr(result, "message", "") or ""),
+                                                     can_download=can_download)
+            except Exception:
+                log.debug("the update notification failed", exc_info=True)
 
     def _start_update(self, installer: Any, asset: Any) -> Any:
         self._view()
         return self._spawn(installer.download(asset))
+
+    # ---- notifications ---------------------------------------------------------------------
+
+    def _notifications(self) -> Any:
+        """The app's ``JobNotifications`` (the jobs feature owns it), None before it is installed."""
+        return getattr(getattr(self.app, "jobs", None), "notifications", None)
+
+    def on_notification_action(self, action: str) -> Any:
+        """**Update** / **Retry** (download) and **Install and restart** from the update notifications
+        (``JobsFeature._on_notification``): the Updates screen opens either way."""
+        from glossarion_mobile.services.notifications import ACTION_INSTALL
+
+        installer = self.installer
+        self._view()
+        if installer is None:
+            return None
+        if action == ACTION_INSTALL:
+            confirm = getattr(installer, "needs_confirmation", None)
+            if getattr(installer, "state", "") != "ready" or (callable(confirm) and confirm()):
+                return None  # a job runs: the screen's Install and restart asks first
+            return self._spawn(installer.install())
+        result = getattr(self.service, "last", None) or self.startup_result
+        asset = getattr(result, "download_asset", getattr(result, "install_asset", None))
+        if asset is None or getattr(installer, "state", "") in ("downloading", "installing"):
+            return None
+        return self._spawn(installer.download(asset))
+
+    def _watch(self, installer: Any) -> None:
+        """Follow ``installer``'s download in the notifications (once per installer)."""
+        if installer is None or installer is self._watched or not hasattr(installer, "subscribe"):
+            return
+        self._watched = installer
+        installer.subscribe(self._on_installer)
+
+    def _on_installer(self, progress_only: bool = False) -> None:
+        installer = self._watched
+        if installer is None:
+            return
+        state = str(getattr(installer, "state", "") or "")
+        now = self.clock()
+        if state == "downloading":
+            percent = int(getattr(installer, "percent", 0) or 0)
+            moved = percent - self._notified_percent
+            if (self._notified_state == "downloading" and moved < 5 and percent < 100
+                    and now - self._notified_at < PROGRESS_NOTIFY_INTERVAL):
+                return
+            if self._notified_state == "downloading" and percent == self._notified_percent:
+                return
+            self._notified_percent, self._notified_at = percent, now
+        elif state == self._notified_state:
+            return
+        self._notified_state = state
+        if state != "downloading":
+            self._notified_percent = -1
+        asset = getattr(installer, "asset", None)
+        # the values of this change (the post runs later, when the download has moved on)
+        snapshot = {"name": str(getattr(asset, "name", "") or "the update"),
+                    "percent": int(getattr(installer, "percent", 0) or 0),
+                    "done_mb": float(getattr(installer, "done_mb", 0) or 0),
+                    "total_mb": float(getattr(installer, "total_mb", 0) or 0),
+                    "error": str(getattr(installer, "error", "") or ""),
+                    "install_action": hasattr(installer, "needs_confirmation")}
+        self._spawn(self._post_installer(state, snapshot))
+
+    async def _post_installer(self, state: str, snapshot: dict) -> None:
+        notifications = self._notifications()
+        if notifications is None:
+            return
+        name = snapshot["name"]
+        try:
+            if state == "downloading":
+                if snapshot["percent"] == 0 or self._notified_at < 0:
+                    await notifications.cancel_update_available()
+                await notifications.update_progress(name, snapshot["percent"], snapshot["done_mb"],
+                                                    snapshot["total_mb"])
+            elif state in ("ready", "permission"):
+                await notifications.update_downloaded(name, install_action=snapshot["install_action"])
+            elif state == "error":
+                await notifications.update_failed(snapshot["error"])
+            else:  # idle (cancelled), installing (the installer / the restart takes over)
+                await notifications.cancel_update_download()
+        except Exception:
+            log.debug("the update download notification failed", exc_info=True)
 
     def _view(self) -> None:
         navigate = getattr(self.app, "navigate_to", None)

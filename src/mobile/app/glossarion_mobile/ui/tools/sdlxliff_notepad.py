@@ -125,7 +125,7 @@ class NotepadView:
     def __init__(self, *, core: Any, session: Any, piece_index: int, server: Any,
                  io: Callable[..., Any], spawn: Callable[[Any], Any],
                  save: Callable[..., Any], on_saved: Optional[Callable[[str], Any]] = None,
-                 webview_factory: Optional[Callable[..., Any]] = None) -> None:
+                 webview_factory: Optional[Callable[..., Any]] = None, page: Any = None) -> None:
         self.core = core
         self.session = session
         self.piece_index = piece_index
@@ -135,6 +135,7 @@ class NotepadView:
         self.save = save
         self.on_saved = on_saved
         self.webview_factory = webview_factory
+        self.page = page  # the WebView class follows its client (reader_view.webview_class: Windows build too)
         self.prefix = ""
         self.url = ""
         self.control: Optional[ft.Control] = None
@@ -164,6 +165,10 @@ class NotepadView:
 
     def make_control(self) -> ft.Control:
         factory = self.webview_factory
+        if factory is None:
+            from glossarion_mobile.ui.reader.reader_view import webview_class
+
+            factory = webview_class(self.page)
         if factory is None:
             import flet_webview as fwv
 

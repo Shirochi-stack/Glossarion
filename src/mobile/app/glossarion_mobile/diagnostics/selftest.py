@@ -32,7 +32,8 @@ A suite that runs the ``scan_interpreters`` check (smoke) prints its result on a
 ``GLOSSARION_INTERPRETERS {"result":"pass"|"fallback",...}`` (``diagnostics.interpreter_check``): how
 CI shows which of the two a platform got. It does not fail a device that falls back, except on Android.
 
-In strict mode (default on Android/iOS) a missing package is a failure; on the
+In strict mode (default on Android/iOS, and wherever ``GLOSSARION_SELFTEST_STRICT=1``: the Flet Mini
+desktop smoke run in CI) a missing package is a failure; on the
 host (non-strict) checks whose packages are missing are reported as skipped.
 """
 
@@ -847,6 +848,15 @@ def wheels_marker_payload(result: dict[str, Any]) -> Optional[dict[str, Any]]:
     }
 
 
+#: ``1`` makes a self-test strict off a phone too: the Flet Mini desktop smoke run in CI
+#: (``ci/flet_mini.py smoke``), whose built app carries every package
+STRICT_ENV = "GLOSSARION_SELFTEST_STRICT"
+
+
+def strict_from_env() -> bool:
+    return os.environ.get(STRICT_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def run_selftest(
     suite: str = "smoke",
     *,
@@ -859,7 +869,7 @@ def run_selftest(
     with _RUN_LOCK:
         state = rb.get_state()
         if strict is None:
-            strict = bool(state is not None and state.paths.is_device)
+            strict = bool(state is not None and state.paths.is_device) or strict_from_env()
         ctx = Context(strict=strict)
         started = time.time()
         t0 = time.monotonic()

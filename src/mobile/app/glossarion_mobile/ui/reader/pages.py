@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional, Sequence
 import flet as ft
 
 from glossarion_mobile.ui.components._handlers import call_handler
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.reader.sheets import paint_page_colours
 from glossarion_mobile.ui.theme import HIT_TARGET, toggle
 
@@ -91,8 +92,7 @@ class ReaderPage:
 def section_header(text: str, *, key: Optional[str] = None) -> ft.Control:
     """A section title in the accent colour (Lithium: "Navigation", "Accessibility", "Advanced")."""
     return ft.Container(
-        content=ft.Text(text, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                        weight=ft.FontWeight.W_600),
+        content=section_title(text),
         padding=ft.Padding.only(left=16, right=16, top=16, bottom=4),
         key=key,
     )

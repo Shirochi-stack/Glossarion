@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:image_picker/image_picker.dart' as picker;
 
+import 'desktop_notifications.dart';
 import 'task_handler.dart';
 
 const String kGlossarionNativeVersion = '0.1.0';
@@ -97,12 +98,44 @@ class GlossarionNativeService extends FletService {
 
   bool get _isMobile => _isAndroid || _isIOS;
 
+  /// Flet Mini (the desktop builds): notifications and the job notification only
+  /// (desktop_notifications.dart); every other method answers its default.
+  bool get _isDesktop =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.windows ||
+          defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.linux);
+
+  DesktopNotifications? _desktop;
+
   @override
   void init() {
     super.init();
     debugPrint("GlossarionNativeService(${control.id}).init");
     control.addInvokeMethodListener(_invokeMethod);
     GestureBinding.instance.pointerRouter.addGlobalRoute(_onPointer);
+
+    if (_isDesktop) {
+      final DesktopNotifications desktop = DesktopNotifications(
+        channel: _platformChannel,
+        onNotification: (Map<String, dynamic> event) =>
+            control.triggerEvent('notification', event),
+        onForeground: (Map<String, dynamic> event) =>
+            control.triggerEvent('foreground', event),
+      );
+      _desktop = desktop;
+      if (defaultTargetPlatform == TargetPlatform.macOS) {
+        // GlossarionNativeMacPlugin.swift: UserNotifications, taps arrive as 'notification' calls.
+        _active = this;
+        _platformChannel.setMethodCallHandler(_onPlatformCall);
+        unawaited(desktop.attach().whenComplete(() {
+          if (!_ready.isCompleted) _ready.complete();
+        }));
+      } else {
+        _ready.complete();
+      }
+      return;
+    }
 
     if (!_isMobile) {
       _ready.complete();
@@ -129,6 +162,8 @@ class GlossarionNativeService extends FletService {
     control.removeInvokeMethodListener(_invokeMethod);
     GestureBinding.instance.pointerRouter.removeGlobalRoute(_onPointer);
     _focusAtDown = null;
+    _desktop?.dispose();
+    _desktop = null;
     if (_taskCallbackAdded) {
       FlutterForegroundTask.removeTaskDataCallback(_onTaskData);
       _taskCallbackAdded = false;
@@ -201,7 +236,13 @@ class GlossarionNativeService extends FletService {
         return null;
       case 'notification':
         if (args is Map) {
-          control.triggerEvent('notification', _stringMap(args));
+          final DesktopNotifications? desktop = _desktop;
+          if (desktop != null) {
+            // macOS: the job notification's taps and buttons become foreground events.
+            desktop.handlePlatformNotification(_stringMap(args));
+          } else {
+            control.triggerEvent('notification', _stringMap(args));
+          }
         }
         return null;
       case 'background_task':
@@ -274,17 +315,23 @@ class GlossarionNativeService extends FletService {
           return null;
         case 'get_launch_notification':
           await _waitReady();
-          return _launchNotification;
+          return _desktop?.launchNotification ?? _launchNotification;
         case 'init_notifications':
+          if (_desktop != null) return await _desktop!.init(args);
           return _isMobile
               ? (await _platform('init_notifications', args)) == true
               : false;
         case 'show_notification':
+          if (_desktop != null) return await _desktop!.show(args);
           return _isMobile
               ? (await _platform('show_notification', args)) == true
               : false;
         case 'cancel_notification':
-          if (_isMobile) await _platform('cancel_notification', args);
+          if (_desktop != null) {
+            await _desktop!.cancel(args);
+          } else if (_isMobile) {
+            await _platform('cancel_notification', args);
+          }
           return null;
         case 'start_job_service':
           return await _startJobService(args);
@@ -293,6 +340,7 @@ class GlossarionNativeService extends FletService {
         case 'stop_job_service':
           return await _stopJobService();
         case 'is_job_service_running':
+          if (_desktop != null) return _desktop!.jobRunning;
           return _isAndroid ? await FlutterForegroundTask.isRunningService : false;
         case 'move_task_to_back':
           // System back on the chat while a job runs: the task goes to the
@@ -533,10 +581,14 @@ class GlossarionNativeService extends FletService {
           ? 'android'
           : _isIOS
               ? 'ios'
-              : defaultTargetPlatform.name,
+              : defaultTargetPlatform.name.toLowerCase(),
       'extension_version': kGlossarionNativeVersion,
     };
-    if (_isMobile) {
+    if (_desktop != null) {
+      info.addAll(_desktop!.info());
+    }
+    if (_isMobile || (_isDesktop && defaultTargetPlatform == TargetPlatform.macOS)) {
+      // macOS: GlossarionNativeMacPlugin answers the notification permission.
       try {
         final dynamic native = await _platform('get_platform_info', null);
         if (native is Map) {
@@ -575,6 +627,7 @@ class GlossarionNativeService extends FletService {
   // ------------------------------------------ Android foreground service
 
   Future<bool> _startJobService(dynamic args) async {
+    if (_desktop != null) return _desktop!.startJob(args);
     if (!_isAndroid) return false;
     final Map<dynamic, dynamic> a =
         args is Map ? args : const <dynamic, dynamic>{};
@@ -651,6 +704,7 @@ class GlossarionNativeService extends FletService {
   }
 
   Future<bool> _updateJobService(dynamic args) async {
+    if (_desktop != null) return _desktop!.updateJob(args);
     if (!_isAndroid) return false;
     if (!await FlutterForegroundTask.isRunningService) return false;
     final Map<dynamic, dynamic> a =
@@ -663,6 +717,7 @@ class GlossarionNativeService extends FletService {
   }
 
   Future<bool> _stopJobService() async {
+    if (_desktop != null) return _desktop!.stopJob();
     if (!_isAndroid) return false;
     if (!await FlutterForegroundTask.isRunningService) return true;
     final ServiceRequestResult result = await FlutterForegroundTask.stopService();

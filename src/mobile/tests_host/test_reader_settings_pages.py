@@ -131,7 +131,7 @@ def test_the_settings_page_lists_the_reader_options_and_every_row_calls_the_read
         assert page.title_text.value == "Settings" and page.back_button.icon == ft.Icons.ARROW_BACK
         # the former ⋮ rows first, with the Reader's own handlers and reasons
         assert page.lightweight_switch.value is False and page.lightweight_switch.disabled  # no page view here
-        assert page.lightweight_row.subtitle.value == "The page view needs Android, iOS or macOS"
+        assert page.lightweight_row.subtitle.value == "The page view needs Android, iOS, macOS or the Windows app"
         assert [i.label for i in page.items] == ["Translate this chapter", "Open Book Details", "Share chapter"]
         assert [t.key for t in page.action_tiles] == ["reader-more-translate", "reader-more-details",
                                                       "reader-more-share"]

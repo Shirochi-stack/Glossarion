@@ -31,6 +31,7 @@ from glossarion_mobile.ui.responsive import SizeClass, size_class_for
 
 __all__ = [
     "dismiss",
+    "main_width",
     "host_for",
     "hosts",
     "is_tablet",
@@ -78,14 +79,30 @@ def size_class(page: Any) -> SizeClass:
     return size_class_for(getattr(page, "width", None) or 0)
 
 
+def main_width(page: Any) -> float:
+    """The room the shell gives screens: its main area on tablets and desktop windows (the window less the
+    sidebar and an open SidePanel), the window on phones."""
+    host = host_for(page)
+    measure = getattr(host, "main_width", None) if host is not None else None
+    if callable(measure):
+        try:
+            return float(measure())
+        except Exception:
+            pass
+    try:
+        return float(getattr(page, "width", None) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def is_tablet(page: Any) -> bool:
     """A persistent sidebar and the SidePanel (>= 900 dp)."""
     return size_class(page).persistent_sidebar
 
 
 def is_wide(page: Any) -> bool:
-    """Master-detail layouts (>= 1200 dp)."""
-    return size_class(page) is SizeClass.WIDE
+    """Master-detail layouts (>= 1200 dp: wide and extra wide)."""
+    return size_class(page).wide
 
 
 def _sheet_content(dialog: Any) -> Any:

@@ -48,6 +48,8 @@ jobs:
             pkg-config \
             cmake \
             zip \
+            xvfb \
+            xauth \
             libpango1.0-dev \
             libpangocairo-1.0-0 \
             libcairo2-dev \
@@ -229,6 +231,31 @@ jobs:
           path: src/dist/*.zip
           if-no-files-found: error
           compression-level: 0
+
+      - name: Update end-to-end (the built zip updates itself from a feed on 127.0.0.1)
+        working-directory: src
+        env:
+          PACKAGE: dist/${{ steps.package.outputs.name }}.zip
+        run: |
+          # src/mobile/ci/updater_e2e.py: unpacks the zip as the installed old app in a temp folder, serves a release
+          # v<ver+1> on 127.0.0.1 holding the same build renamed to that version (plus the other variants' and
+          # platforms' files as unserved decoys), runs the binary with --update-selftest and update_core's test
+          # feed (check, this variant's file, download, SHA-256, hand-off script, swap, restart), then checks the
+          # new binary is installed and executable, the old one and every staging file are gone and the restarted
+          # binary wrote its marker. The self-test exits before the GUI loads (no OCR models, no network).
+          xvfb-run -a python mobile/ci/updater_e2e.py pyside --platform linux --package "$PACKAGE" \
+            --workdir "$RUNNER_TEMP/update-e2e"
+
+      - name: Upload the update end-to-end records
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-e2e-linux-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/update-e2e/*.json
+            ${{ runner.temp }}/update-e2e/app_output.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload to Release (if tagged)
         if: startsWith(github.ref, 'refs/tags/')

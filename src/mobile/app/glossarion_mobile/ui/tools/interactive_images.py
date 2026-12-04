@@ -39,6 +39,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import flet as ft
 
+from glossarion_mobile.services import platform_caps
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.switch_row import switch_row
 from glossarion_mobile.ui.router import RouteMatch
@@ -89,6 +90,7 @@ STYLE_PREVIEW_GRACE = 8.0
 PREVIEW_DEBOUNCE = 0.3
 NATIVE_NOTE = ("The live preview needs the in-app web view (Android / iOS). Here: the classes this style "
                "defines and its CSS.")
+NATIVE_NOTE_DESKTOP = "The classes this style defines and its CSS."
 IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"]
 
 
@@ -291,9 +293,8 @@ class StylePreview:
             self.show(self.css)
 
     def _show_webview(self) -> None:
-        import flet_webview as fwv
-
         from glossarion_mobile.services.reader_server import ReaderServer
+        from glossarion_mobile.ui.reader.reader_view import make_webview
 
         if self.server is None:
             self.server = ReaderServer()
@@ -302,7 +303,8 @@ class StylePreview:
         url = self.server.publish(self.html, name=f"style-preview-{self.version}.html")
         if self.webview is None or self.renderer != "webview":
             self.page_ready = False
-            self.webview = fwv.WebView(
+            self.webview = make_webview(
+                self.ctx.page,
                 url=url, expand=True, on_page_ended=self._on_loaded,
                 prevent_links=["https:", "intent:", "javascript:", "file:", "content:", "mailto:", "tel:"])
             self.slot.content = self.webview
@@ -352,7 +354,8 @@ class StylePreview:
         presets = _presets()
         classes = presets.defined_classes(self.css)
         self.slot.content = ft.Column([
-            ft.Text(NATIVE_NOTE, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+            ft.Text(NATIVE_NOTE_DESKTOP if platform_caps.is_desktop() else NATIVE_NOTE,
+                    theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                     key=f"{self.key}-note"),
             ft.Text("Classes: " + (", ".join(classes) if classes else "(none)"),
                     theme_style=ft.TextThemeStyle.BODY_SMALL, key=f"{self.key}-classes"),
@@ -1522,6 +1525,9 @@ class InteractiveImagesScreen(Screen):
         if name:
             name = core.lookup_name(self.refs.get("characters", {}), name) or name
         added, refused = [], []
+        # self.refs is edited from here on: a load still reading the file (opening the book starts one) must
+        # not put the older copy back before the save below, or the added images would be dropped
+        self.refs_saves += 1
         for path in paths:
             ok = await self.ctx.io(core.is_reference_image, path)
             if not ok:
@@ -1544,10 +1550,12 @@ class InteractiveImagesScreen(Screen):
         await self.load_references()
 
     async def clear_character(self, name: str) -> None:
+        self.refs_saves += 1   # as in add_image_paths: an older load must not undo this edit
         await self.ctx.io(_core().clear_reference_character, self.folder, self.refs, name)
         await self._save_refs()
 
     async def remove_style(self, rel: str) -> None:
+        self.refs_saves += 1   # as in add_image_paths: an older load must not undo this edit
         await self.ctx.io(_core().remove_reference_image, self.folder, self.refs, rel)
         await self._save_refs()
 

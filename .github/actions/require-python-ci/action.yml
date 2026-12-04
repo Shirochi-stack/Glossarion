@@ -1,0 +1,42 @@
+# Wait for the Python application tests (python-app.yml) on this commit and fail unless they passed.
+# Shared by build-mobile.yml and build-flet-mini.yml: their prepare job runs it when the dispatch input
+# require_python_ci is set, before the prepared bundle is uploaded (so nothing is packaged on a red commit).
+# It reads public run metadata and needs no token.
+name: Require Python CI
+description: Wait for the push run of python-app.yml on this commit and require that it succeeded.
+
+inputs:
+  workflow:
+    description: The workflow file whose push run on this commit must pass
+    required: false
+    default: python-app.yml
+  attempts:
+    description: How many checks, 30 s apart, before giving up
+    required: false
+    default: '20'
+
+runs:
+  using: composite
+  steps:
+    - name: Require successful Python CI on this commit
+      shell: bash
+      env:
+        WORKFLOW: ${{ inputs.workflow }}
+        ATTEMPTS: ${{ inputs.attempts }}
+      run: |
+        # This is public run metadata. The build needs no token to read it.
+        url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW/runs"
+        for _ in $(seq 1 "$ATTEMPTS"); do
+          runs="$(curl --fail --silent --show-error --max-time 15 \
+            "$url?event=push&head_sha=$GITHUB_SHA&per_page=1" || true)"
+          read -r run_id status conclusion <<< "$(jq -r \
+            '.workflow_runs[0] | select(. != null) | [.id,.status,.conclusion] | @tsv' <<< "$runs")"
+          if [ "$status" = completed ]; then
+            echo "Python CI run $run_id finished with $conclusion"
+            test "$conclusion" = success
+            exit "$?"
+          fi
+          sleep 30
+        done
+        echo "::error::Python CI did not finish for $GITHUB_SHA"
+        exit 1

@@ -881,7 +881,8 @@ def test_design_tokens():
 @pytest.mark.parametrize(
     "width, size_class",
     [(None, "phone"), (0, "phone"), (412, "phone"), (599, "phone"), (600, "large_phone"), (899, "large_phone"),
-     (900, "tablet"), (1199, "tablet"), (1200, "wide"), (2000, "wide")],
+     (900, "tablet"), (1199, "tablet"), (1200, "wide"), (1599, "wide"), (1600, "extra_wide"),
+     (2000, "extra_wide")],
 )
 def test_size_classes(width, size_class):
     assert responsive.size_class_for(width).value == size_class

@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import sys
+import threading
 import types
 import urllib.request
 from pathlib import Path
@@ -420,6 +421,61 @@ def test_tools_screen_references_for_a_book(tmp_path):
             await screen.clear_character("Mira")
             assert "Mira" not in core.load_references(str(folder))["characters"]
             assert not (folder / "Interactive_Images" / "references" / "mira_1.png").exists()
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_tools_screen_older_load_does_not_drop_added_images(tmp_path, monkeypatch):
+    # opening a book starts a background load of references.json; when it finishes while images are being
+    # added, it must not put the older copy back (the save after it would then drop the added images)
+    folder = _book(tmp_path)
+    good = tmp_path / "picks" / "mira.png"
+    good.parent.mkdir()
+    good.write_bytes(_png())
+
+    async def scenario():
+        from glossarion_mobile.ui.tools import targets as tg
+
+        screen, _ctx, _store, _jobs = _screen(tmp_path, files=_u7()._tools().FakeFiles(picks=[[str(good)]]))
+        try:
+            screen.set_target(tg.ToolTarget(title="Lantern", folder=str(folder)))
+            await screen.load_references()
+            stale = screen._read_characters(str(folder))   # the file as it was: no Mira
+            copied = threading.Event()
+            loaded = asyncio.Event()
+
+            def read_before_the_copy(path):   # worker thread: hands back the old file once the image is copied
+                copied.wait(10)
+                return stale
+            monkeypatch.setattr(screen, "_read_characters", read_before_the_copy)
+
+            async def older_load():
+                await screen.load_references()
+                loaded.set()
+            loader = asyncio.create_task(older_load())
+            await asyncio.sleep(0)   # the older load is reading now
+            real_add = core.add_reference_image
+
+            def copy_then_let_the_load_land(*args, **kwargs):
+                path = real_add(*args, **kwargs)
+                copied.set()
+                return path
+            monkeypatch.setattr(core, "add_reference_image", copy_then_let_the_load_land)
+            real_save = screen._save_refs
+
+            async def save_after_the_load():
+                await loaded.wait()   # the older load has landed before the save
+                await real_save()
+            monkeypatch.setattr(screen, "_save_refs", save_after_the_load)
+            async def no_reload():   # the re-read after the save would hide what the save wrote
+                return screen.refs
+            monkeypatch.setattr(screen, "load_references", no_reload)
+            added = await screen.add_image_paths("Mira", [str(good)])
+            await loader
+            assert added == ["references/mira_1.png"]
+            assert core.load_references(str(folder))["characters"]["Mira"] == ["references/mira_1.png"]
         finally:
             screen.dispose()
 

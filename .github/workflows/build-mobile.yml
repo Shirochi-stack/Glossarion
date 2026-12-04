@@ -283,40 +283,10 @@ jobs:
           echo "PYTHONPYCACHEPREFIX=$RUNNER_TEMP/pycache" >> "$GITHUB_ENV"
 
       - name: Read version (src/app_version.py)
-        id: version
-        env:
-          GLOSSARION_REBUILD: ${{ inputs.rebuild || '0' }}
-        run: uv run --no-project python src/mobile/tools/version_info.py --github-output
-
-      - name: Build metadata
         id: meta
-        env:
-          VI_BUILD_VERSION: ${{ steps.version.outputs.build_version }}
-          VI_BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
-          VI_ARTIFACT_PREFIX: ${{ steps.version.outputs.artifact_prefix }}
-        run: |
-          if [ -z "$VI_BUILD_VERSION" ] || [ -z "$VI_BUILD_NUMBER" ]; then
-            echo "::error::version_info.py --github-output did not write build_version and build_number."
-            exit 1
-          fi
-          case "$VI_BUILD_NUMBER" in
-            *[!0-9]*) echo "::error::build_number '$VI_BUILD_NUMBER' is not an integer."; exit 1 ;;
-          esac
-          prefix="${VI_ARTIFACT_PREFIX:-Glossarion_v${VI_BUILD_VERSION}}"
-          {
-            echo "build_version=$VI_BUILD_VERSION"
-            echo "build_number=$VI_BUILD_NUMBER"
-            echo "artifact_prefix=$prefix"
-          } | tee -a "$GITHUB_OUTPUT"
-          {
-            echo "## Glossarion Mobile $VI_BUILD_VERSION"
-            echo
-            echo "| Key | Value |"
-            echo "|---|---|"
-            echo "| Build version | \`$VI_BUILD_VERSION\` |"
-            echo "| Build number (versionCode / CFBundleVersion) | \`$VI_BUILD_NUMBER\` |"
-            echo "| Artifact prefix | \`$prefix\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
+        uses: ./.github/actions/mobile-version
+        with:
+          rebuild: ${{ inputs.rebuild || '0' }}
 
       - name: Probe optional signing secrets
         id: probe
@@ -356,28 +326,9 @@ jobs:
           uv run --no-project python tools/check_mobile_wheels.py --wheelhouse-plan --platform "$TARGETS" \
             --report build/wheels_report.md
 
-      - name: Collect backend closure
-        working-directory: src/mobile
-        run: |
-          rc=0
-          uv run --no-project python tools/collect_backend.py --out app/backend --report build/backend_report.md || rc=$?
-          # Show the report in the job summary unless the collector already wrote one.
-          if [ ! -s "$GITHUB_STEP_SUMMARY" ] && [ -f build/backend_report.md ]; then
-            { echo "## Mobile backend bundle"; echo; head -c 900000 build/backend_report.md; } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          exit "$rc"
-
-      - name: Verify collected bundle
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
-
-      - name: Prepare assets (tiktoken cache, self-test EPUB)
-        working-directory: src/mobile
-        run: uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} python tools/prepare_assets.py
-
-      - name: Compile app, tools and CI scripts (Python 3.13 syntax)
-        working-directory: src/mobile
-        run: uv run --no-project python -m compileall -q app tools ci tests_host tests extensions/flet_glossarion_native/src extensions/flet_glossarion_native/tests
+      # Collect backend closure, verify it, prepare assets, compile (shared with build-flet-mini.yml)
+      - name: Backend bundle and assets
+        uses: ./.github/actions/mobile-prepare-bundle
 
       - name: Host import smoke (Android and iOS simulation)
         working-directory: src/mobile
@@ -434,25 +385,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      # Wait for python-app.yml on this commit before anything is packaged (shared with build-flet-mini.yml)
       - name: Require successful Python CI on this commit
         if: inputs.require_python_ci
-        run: |
-          # This is public run metadata. The build needs no token to read it.
-          url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/python-app.yml/runs"
-          for _ in {1..20}; do
-            runs="$(curl --fail --silent --show-error --max-time 15 \
-              "$url?event=push&head_sha=$GITHUB_SHA&per_page=1" || true)"
-            read -r run_id status conclusion <<< "$(jq -r \
-              '.workflow_runs[0] | select(. != null) | [.id,.status,.conclusion] | @tsv' <<< "$runs")"
-            if [ "$status" = completed ]; then
-              echo "Python CI run $run_id finished with $conclusion"
-              test "$conclusion" = success
-              exit "$?"
-            fi
-            sleep 30
-          done
-          echo "::error::Python CI did not finish for $GITHUB_SHA"
-          exit 1
+        uses: ./.github/actions/require-python-ci
 
       - name: Upload backend report
         if: always()
@@ -522,21 +458,9 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
           df -h /
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -967,21 +891,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -1057,21 +969,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -1243,21 +1143,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -1462,28 +1350,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Only for the shared step .github/actions/update-tag-release (a local action needs the repository)
+      - name: Checkout (shared actions)
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions
+
       - name: Download the built files
         uses: actions/download-artifact@v8
         with:
           # X_ (APK, IPA) and Z_ (AAB, simulator) artifacts; the next step keeps the .apk / .ipa files
           pattern: "?_Glossarion-*"
           path: release-files
+      # gh release view gate, then gh release upload --clobber (shared with build-flet-mini.yml)
       - name: Attach them to the existing release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "::notice title=No release::No release exists for $TAG yet; nothing was uploaded (this job never creates one)."
-            exit 0
-          fi
-          mapfile -t files < <(find release-files -type f \( -name '*.apk' -o -name '*.ipa' \) \
-            -not -path '*Simulator*' | sort)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::warning::No APK/IPA found in the run artifacts"
-            exit 0
-          fi
-          printf 'Uploading %s\n' "${files[@]}"
-          gh release upload "$TAG" "${files[@]}" --repo "$REPO" --clobber
+        uses: ./.github/actions/update-tag-release
+        with:
+          tag: ${{ github.ref_name }}
+          files: |
+            *.apk
+            *.ipa
+          exclude: '*Simulator*'
+          what: APK/IPA

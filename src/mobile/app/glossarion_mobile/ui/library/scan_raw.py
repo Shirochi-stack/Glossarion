@@ -29,6 +29,7 @@ from glossarion_mobile.ui.theme import toggle
 
 from glossarion_mobile.services.library import CoreMissing, first_value
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.library.common import LibraryContext
 from glossarion_mobile.ui.screens.base import Screen
@@ -175,14 +176,14 @@ class ScanRawScreen(Screen):
         self.results = ft.Column(spacing=2, key="raw-results")
         return ft.ListView([
             ft.Text(INTRO, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
-            ft.Text("Folder", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY),
+            section_title("Folder"),
             ft.Row(pick_row, wrap=True, spacing=6, run_spacing=6),
             self.folder_text,
-            ft.Text("Match", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY),
+            section_title("Match"),
             self.mode_buttons,
             ft.Row([ft.Text("Similarity"), self.slider, self.threshold_text], spacing=8,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            ft.Text("Extensions", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY),
+            section_title("Extensions"),
             ft.Row([self.auto_switch, *self.ext_chips.values()], wrap=True, spacing=6, run_spacing=6),
             ft.Row([self.scan_button, self.apply_button], spacing=8),
             self.progress,

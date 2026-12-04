@@ -560,6 +560,12 @@ class LibraryScreen(Screen):
         self._render(structural=True)
         self.ctx.push(self.shelf_row, self.list_holder, self.fab, self.count_text)
 
+    def keyboard_search(self) -> Any:
+        """Ctrl+F (``ui.keyboard``): open the search field and focus it."""
+        if not self.searching:
+            self._toggle_search()
+        return self.search_field.focus()
+
     def _toggle_search(self, e: Any = None) -> None:
         self.searching = not self.searching or bool(self.filter.query)
         self.search_field.visible = self.searching

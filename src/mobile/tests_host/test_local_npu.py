@@ -1547,6 +1547,7 @@ def test_self_check_services_share_the_app_markers(tmp_path):
 
 
 def test_npu_backend_check_reads_the_wheel(monkeypatch):
+    monkeypatch.setattr(selfcheck.eng, "npu_platform", lambda *a: True)  # a phone build (Android arm64)
     ext = types.SimpleNamespace(npu_backend_shipped=lambda: True, register_npu_backend=lambda *a: {},
                                 npu_precheck=lambda: {}, npu_skeleton_source=lambda: {}, device_index=lambda n: 0)
     monkeypatch.setattr(selfcheck.importlib, "import_module", lambda name: ext)

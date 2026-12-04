@@ -1,0 +1,45 @@
+# The app's backend bundle and assets for `flet build`: collect the backend closure into
+# src/mobile/app/backend (tools/collect_backend.py, report in the job summary), verify it, prepare the
+# assets (tiktoken cache, self-test EPUB) and compile app, tools and CI scripts with Python 3.13.
+# Shared by build-mobile.yml and build-flet-mini.yml. Needs a checkout and uv (Python 3.13); UV_LOCK_ARG
+# (--locked when src/mobile/uv.lock is committed) and PYTHONPYCACHEPREFIX come from the job's environment.
+name: Mobile prepare bundle
+description: Collect and verify the backend bundle, prepare the assets and compile the app.
+
+inputs:
+  title:
+    description: Heading of the backend report in the job summary
+    required: false
+    default: Mobile backend bundle
+
+runs:
+  using: composite
+  steps:
+    - name: Collect backend closure
+      shell: bash
+      working-directory: src/mobile
+      env:
+        TITLE: ${{ inputs.title }}
+      run: |
+        rc=0
+        uv run --no-project python tools/collect_backend.py --out app/backend --report build/backend_report.md || rc=$?
+        # Show the report in the job summary unless the collector already wrote one.
+        if [ ! -s "$GITHUB_STEP_SUMMARY" ] && [ -f build/backend_report.md ]; then
+          { echo "## $TITLE"; echo; head -c 900000 build/backend_report.md; } >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$rc"
+
+    - name: Verify collected bundle
+      shell: bash
+      working-directory: src/mobile
+      run: uv run --no-project python tools/collect_backend.py --verify
+
+    - name: Prepare assets (tiktoken cache, self-test EPUB)
+      shell: bash
+      working-directory: src/mobile
+      run: uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} python tools/prepare_assets.py
+
+    - name: Compile app, tools and CI scripts (Python 3.13 syntax)
+      shell: bash
+      working-directory: src/mobile
+      run: uv run --no-project python -m compileall -q app tools ci tests_host tests extensions/flet_glossarion_native/src extensions/flet_glossarion_native/tests extensions/flet_glossarion_webview_windows/src

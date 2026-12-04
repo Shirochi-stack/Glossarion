@@ -79,7 +79,7 @@ from glossarion_mobile.ui.reader.annotations import (DEFAULT_COLOUR, MAX_HIGHLIG
                                                       highlight_snippet, new_highlight_id, valid_colour)
 from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT, ReaderChrome, SelectionChipRow
 from glossarion_mobile.ui.reader.document import EMPTY_CHAPTER_TEXT, DocumentBuilder, blocks_empty, build_native_blocks
-from glossarion_mobile.ui.reader.fallback_view import PAGE_EDGE, FallbackPage
+from glossarion_mobile.ui.reader.fallback_view import PAGE_EDGE, TEXT_COLUMN_MAX, FallbackPage
 from glossarion_mobile.ui.reader.live import (
     RETRANSLATE_TITLE,
     LiveFeed,
@@ -108,10 +108,11 @@ from glossarion_mobile.ui.reader.settings_page import ReaderSettingsPage
 from glossarion_mobile.ui.reader.sheets import GlossaryEntryStub, HighlightEditSheet
 from glossarion_mobile.ui.reader.themes_page import TAB_COLOURS, ThemesPage
 from glossarion_mobile.ui.reader.toc_drawer import TAB_BOOKMARKS, TAB_CONTENTS, ChaptersDrawer, TocRow, toc_rows
+from glossarion_mobile.ui.responsive import SizeClass, size_class_for
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
 
-__all__ = ["ReaderDeps", "ReaderScreen", "navigate_webview", "webview_supported"]
+__all__ = ["ReaderDeps", "ReaderScreen", "make_webview", "navigate_webview", "webview_class", "webview_supported"]
 
 log = logging.getLogger("glossarion.reader")
 
@@ -121,6 +122,7 @@ STYLE_SAVE_DELAY = 0.4
 WEB_ERROR_GRACE = 4.0  # seconds the page has to report in after a WebView resource error
 LIVE_FINAL_DRAIN = 0.3  # seconds for the dispatcher to deliver a finished job's last log lines
 TOC_PANEL_WIDTH = 320  # UI_SPEC §3.11: the chapters list as a side panel on tablet
+TOC_PANEL_WIDTH_EXTRA_WIDE = 380  # extra-wide desktop windows (>= 1600 dp)
 # From this width the chapters list is a side panel the ☰ button shows and hides (below it, a drawer). Lower
 # than the shell's 900 dp tablet class so an unfolded foldable (an 800 dp inner screen) is not a phone here:
 # the panel leaves the page at least 400 dp.
@@ -141,7 +143,7 @@ DETAILS_LABEL = "Open Book Details"
 NOT_A_LIBRARY_BOOK = "Not a Library book"
 IMAGE_UNAVAILABLE = "This image cannot be shown full screen"
 HIGHLIGHT_MISSING = "This highlight's text was not found on this page"
-PAGE_VIEW_REASON = "The page view needs Android, iOS or macOS"
+PAGE_VIEW_REASON = "The page view needs Android, iOS, macOS or the Windows app"
 SHARE_REASON = "No translated file for this chapter"
 HIDE_POLL_SECONDS = 0.5  # the bars' auto-hide checks this often whether something holds them up
 APP_READER_SECTION = "library.reader"  # Settings › Reader & Library › Reader: rows on the Reader's Settings page
@@ -177,18 +179,51 @@ def image_cache_file(data: bytes, cache_dir: Optional[str] = None) -> Optional[s
     return path
 
 
-def webview_supported(page: Any) -> bool:
-    """flet-webview renders on Android, iOS and macOS only (never on web)."""
+def webview_class(page: Any) -> Any:
+    """The WebView control class ``page``'s client renders, or None (never on web):
+
+    * Android, iOS, macOS: flet-webview's ``WebView``;
+    * the Windows desktop build (``flet build windows``): the in-repo ``WindowsWebView``
+      (``flet-glossarion-webview-windows``, WebView2) with the API the Reader, the QA report, the SDLXLIFF
+      Notepad and the hidden pages use (``url``, ``prevent_links``, ``bgcolor``, the page / console / error
+      events, ``load_request`` / ``run_javascript`` / ``get_title``). Under ``flet run`` the stock desktop
+      client has no such control (``windows_webview_available`` is False), so the native views stay;
+    * Linux (Flet Mini's Linux build too): None. No maintained Flutter plugin embeds WebKitGTK in a Flutter 3.44
+      window (flutter_inappwebview's Linux port is a WPE WebKit pre-release, webview_cef downloads CEF), so the
+      Reader uses its lightweight view and the QA report / Notepad their native views.
+    """
     if page is None or getattr(page, "web", False):
-        return False
-    platform = getattr(getattr(page, "platform", None), "value", getattr(page, "platform", None))
-    if str(platform or "").lower() not in ("android", "ios", "macos"):
-        return False
-    try:
-        import flet_webview  # noqa: F401
-    except Exception:
-        return False
-    return True
+        return None
+    platform = str(getattr(getattr(page, "platform", None), "value", getattr(page, "platform", None)) or "").lower()
+    if platform in ("android", "ios", "macos"):
+        try:
+            import flet_webview
+        except Exception:
+            return None
+        return flet_webview.WebView
+    if platform == "windows":
+        try:
+            from flet_glossarion_webview_windows import WindowsWebView, windows_webview_available
+        except Exception:
+            return None
+        return WindowsWebView if windows_webview_available(page) else None
+    return None
+
+
+def webview_supported(page: Any) -> bool:
+    """A WebView renders here (:func:`webview_class`: Android, iOS, macOS, the Windows desktop build)."""
+    return webview_class(page) is not None
+
+
+def make_webview(page: Any, **kwargs: Any) -> Any:
+    """A WebView control for ``page`` (:func:`webview_class`; flet-webview's where none is known, so a caller
+    that already checked :func:`webview_supported` gets the class it checked)."""
+    cls = webview_class(page)
+    if cls is None:
+        import flet_webview as fwv
+
+        cls = fwv.WebView
+    return cls(**kwargs)
 
 
 async def navigate_webview(webview: Any, url: str) -> None:
@@ -617,12 +652,27 @@ class ReaderScreen(Screen):
         """The chapters list is a persistent side panel at >= 900 dp (the shell's tablet / wide classes)."""
         return self._size()[0] >= TOC_PANEL_MIN_WIDTH
 
-    def toggle_side_panel(self, show: Optional[bool] = None) -> bool:
+    def toggle_side_panel(self, show: Optional[bool] = None, *, auto: bool = False) -> bool:
         """☰ on a tablet: show / hide the side panel (the drawer's content moves into it). Returns the state."""
         wanted = (not self.panel_open) if show is None else bool(show)
+        if not auto and not wanted:
+            self.panel_dismissed = True  # the reader closed it: desktop windows stop re-opening it
         self.panel_open = bool(wanted and self.tablet_layout())
         self._apply_side_panel()
         return self.panel_open
+
+    def desktop_panel(self) -> bool:
+        """Desktop windows (the wide classes, >= 1200 dp): the Contents panel stays open beside the page from the
+        start, wider on extra-wide windows, until the reader closes it with ☰. Smaller windows keep ☰."""
+        width = self._size()[0]
+        self.fallback.text_max = TEXT_COLUMN_MAX if size_class_for(width).wide else None  # a centred text column
+        if not size_class_for(width).wide:
+            return False
+        self.side_panel.width = TOC_PANEL_WIDTH_EXTRA_WIDE if size_class_for(width) is SizeClass.EXTRA_WIDE \
+            else TOC_PANEL_WIDTH
+        if self.panel_open or getattr(self, "panel_dismissed", False):
+            return self.panel_open
+        return self.toggle_side_panel(True, auto=True)
 
     def _apply_side_panel(self) -> None:
         box = self.toc.box
@@ -1089,6 +1139,7 @@ class ReaderScreen(Screen):
         self._hold_position = False
         self.state = "ready"
         self._refresh_toc()
+        self.desktop_panel()
         custom_family = self.settings.font_family not in rm.FONT_FAMILIES
         if custom_family:  # the saved Aa family is an imported font: its @font-face goes into this page
             await self.load_custom_fonts()
@@ -1191,10 +1242,9 @@ class ReaderScreen(Screen):
         Each one gets its own key: Flet skips assigning a control equal to the current one (same
         fields), so a rebuilt WebView for the same URL would otherwise never replace the old one,
         and the new key gives it a fresh Flutter State (which loads the URL)."""
-        import flet_webview as fwv
-
         self.webview_serial += 1
-        webview = fwv.WebView(
+        webview = make_webview(
+            self.page,
             url=url,
             key=f"reader-webview-{self.webview_serial}",
             expand=True,
@@ -2616,6 +2666,7 @@ class ReaderScreen(Screen):
         if self.panel_open and not self.tablet_layout():  # back to a phone width: the end drawer again
             self.panel_open = False
             self._apply_side_panel()
+        self.desktop_panel()
         self.fallback.set_size(*self._page_size())
         if layout != self.layout:
             self.layout = layout
@@ -3077,6 +3128,10 @@ class ReaderScreen(Screen):
             self._spawn(result)
 
     # ---- search -----------------------------------------------------------------------------------------
+
+    def keyboard_search(self) -> Any:
+        """Ctrl+F (``ui.keyboard``): the search page."""
+        return self.open_search() is not None
 
     def open_search(self) -> Optional[ReaderSearchPage]:
         """The search page at the top (back arrow, the query field, the results above the keyboard)."""

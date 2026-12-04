@@ -250,7 +250,7 @@ def test_declining_the_reset_shows_the_notice_with_the_copyable_line(iso, tmp_pa
         panel = tab.relations
         assert panel is not None and panel.warning.visible is False  # the toggle is off
         assert tab.page.after_tiles[TOGGLE] is panel.control
-        assert panel.control in tab.page.list_view.controls
+        assert panel.control in tab.page.shown_tile_controls()  # in its group card
         tab.page.tiles[TOGGLE].apply(True)
         await _settle()
         asked = ctx.extras.get("asked") or []

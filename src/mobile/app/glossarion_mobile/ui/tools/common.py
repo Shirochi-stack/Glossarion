@@ -23,7 +23,8 @@ from typing import Any, Callable, Optional, Sequence
 import flet as ft
 
 from glossarion_mobile.ui import tokens
-from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_column
+from glossarion_mobile.ui.components.section_card import section_title
+from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_body, dialog_column
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.library.common import LibraryContext
 from glossarion_mobile.ui.theme import HIT_TARGET, icon_data
@@ -304,8 +305,7 @@ def remember_workspace(prefs: Any, key: str, folder: str, **extra: Any) -> bool:
 
 
 def section_header(text: str, *, key: Optional[str] = None) -> ft.Text:
-    return ft.Text(text, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                   weight=ft.FontWeight.W_600, key=key)
+    return section_title(text, key=key)
 
 
 def hint_text(text: str, *, key: Optional[str] = None, color: Any = None) -> ft.Text:
@@ -431,7 +431,7 @@ class ChoiceDialog:
             modal=True,
             scrollable=True,
             title=ft.Text(title),
-            content=ft.Container(width=tokens.SIZES["dialog_max"], content=self.column),
+            content=dialog_body(self.column),
             actions=actions,
             actions_alignment=ft.MainAxisAlignment.END,
             on_dismiss=lambda e: self._resolve(None),

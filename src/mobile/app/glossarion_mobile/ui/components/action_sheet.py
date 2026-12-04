@@ -24,7 +24,7 @@ import flet as ft
 
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components._handlers import call_handler
-from glossarion_mobile.ui.components.dialogs import close_dialog
+from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_body
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
 from glossarion_mobile.ui.components.sheet import compact_or_fitted, fits_compact, page_width, sheet_frame, text_height
 from glossarion_mobile.ui.theme import icon_data
@@ -120,7 +120,7 @@ class ActionSheet:
         )
         if tablet:
             self.dialog: Any = ft.AlertDialog(
-                content=ft.Container(width=tokens.SIZES["dialog_max"], content=body),
+                content=dialog_body(body),
                 content_padding=ft.Padding.symmetric(vertical=12),
             )
         else:

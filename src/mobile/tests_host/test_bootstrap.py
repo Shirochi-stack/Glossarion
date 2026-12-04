@@ -10,6 +10,7 @@ Parts whose packages are missing on the host are skipped.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import importlib.util
 import json
@@ -239,6 +240,27 @@ def test_ios_docs_use_original_home_documents(storage, tmp_path, monkeypatch):
     # A second (forced) bootstrap must still find Documents via the captured HOME.
     again = rb.bootstrap(app_dir=APP_DIR, force=True)
     assert _same(again.docs, docs)
+
+
+def test_macos_desktop_keeps_the_real_home_for_the_login_keychain(storage, tmp_path, monkeypatch):
+    """HOME is the whole process's: on macOS the Security framework finds the login keychain under it, so the app
+    folder as HOME made every SecureStorage write in Flet Mini ask "Keychain Not Found" (CI screenshot). The macOS
+    desktop keeps the real HOME; the token files stay in the app's token_dir; phones keep the app folder."""
+    home = tmp_path / "Users" / "someone"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("GLOSSARION_ORIGINAL_HOME", raising=False)
+    paths = rb.bootstrap(app_dir=APP_DIR, force=True)
+    assert paths.platform == "desktop"
+    assert paths.process_home("darwin") == str(home)
+    assert paths.process_home("linux") == paths.process_home("win32") == str(paths.data / "home")
+    monkeypatch.setattr(rb.sys, "platform", "darwin")
+    env = paths.env_contract()
+    assert env["HOME"] == str(home)
+    assert env["GLOSSARION_TOKEN_DIR"] == str(paths.data / "home" / ".glossarion")
+    assert env["AUTHGPT_TOKEN_FILE"].startswith(str(paths.data / "home"))
+    phone = dataclasses.replace(paths, platform="ios")
+    assert phone.process_home("darwin") == str(paths.data / "home")
 
 
 def test_dev_storage_fallback(tmp_path, monkeypatch):

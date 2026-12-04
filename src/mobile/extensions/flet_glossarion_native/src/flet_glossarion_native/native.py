@@ -5,6 +5,18 @@ apps built with ``flet build`` (the extension is compiled into the Flutter
 shell). Under ``flet run`` on Windows/macOS/Linux, on the web, or with the Flet
 companion app, there is no Dart service: every method then returns a safe
 default without touching the client, and never raises.
+
+Flet Mini (the same app built with ``flet build windows|macos|linux``; its client
+sets ``FLET_PLATFORM`` to the platform) has the Dart service too, with the
+notification methods only (:data:`DESKTOP_METHODS`): ``init_notifications`` /
+``show_notification`` / ``cancel_notification`` / ``get_launch_notification`` /
+``on_notification`` post real OS notifications (Windows toasts through
+flutter_local_notifications_windows, macOS UserNotifications in the plugin's macOS
+code, Linux freedesktop notifications through flutter_local_notifications_linux),
+and ``start_job_service`` / ``update_job_service`` / ``stop_job_service`` keep one
+ongoing progress notification (id ``JOB_SERVICE_NOTIFICATION_ID``) whose buttons
+and taps arrive as ``on_foreground`` events, as on Android. Every other method
+keeps its safe default there.
 """
 
 import asyncio
@@ -54,7 +66,7 @@ from flet_glossarion_native.web_pages import (
 from flet_glossarion_native.web_pages import error_result as web_error_result
 from flet_glossarion_native.web_pages import normalize_result as web_normalize_result
 
-__all__ = ["GlossarionNative", "EXTENSION_VERSION"]
+__all__ = ["DESKTOP_METHODS", "DESKTOP_PLATFORMS", "GlossarionNative", "EXTENSION_VERSION", "desktop_build"]
 
 logger = logging.getLogger("flet_glossarion_native")
 
@@ -67,6 +79,18 @@ _DEFAULT_TIMEOUT = 20.0
 _LONG_TIMEOUT = 900.0
 
 _MOBILE_PLATFORMS = ("android", "ios")
+#: Flet Mini's platforms (``page.platform`` values).
+DESKTOP_PLATFORMS = ("windows", "macos", "linux")
+#: Set by the built Flet Mini client to its platform; a ``flet run`` client (a prebuilt Flutter shell
+#: without the GlossarionNative service) does not set it.
+FLET_PLATFORM_ENV = "FLET_PLATFORM"
+#: The methods the Flet Mini builds implement (``native_service.dart`` + ``desktop_notifications.dart``,
+#: macOS through ``GlossarionNativeMacPlugin.swift``); every other one answers its default there.
+DESKTOP_METHODS = frozenset({
+    "get_platform_info", "init_notifications", "show_notification", "cancel_notification",
+    "get_launch_notification", "start_job_service", "update_job_service", "stop_job_service",
+    "is_job_service_running",
+})
 
 # Messages Flet 1.0.3 produces when the control type has no Dart counterpart
 # (flet_backend.dart _onInvokeMethod / control.dart invokeMethod).
@@ -82,6 +106,12 @@ def _platform_name(platform: Any) -> Optional[str]:
         return None
     value = getattr(platform, "value", platform)
     return str(value).lower()
+
+
+def desktop_build(platform: Any) -> bool:
+    """``platform`` is a desktop one and this is the built Flet Mini app (``FLET_PLATFORM`` names it)."""
+    name = _platform_name(platform)
+    return name in DESKTOP_PLATFORMS and os.environ.get(FLET_PLATFORM_ENV, "").strip().lower() == name
 
 
 def _as_map(value: Any) -> dict[str, Any]:
@@ -192,8 +222,10 @@ class GlossarionNative(ft.Service):
     def _disabled_by_env(self) -> bool:
         return os.environ.get(DISABLE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
-    def _unavailable_reason(self) -> Optional[str]:
-        """Why native calls are skipped right now, or None when they may run."""
+    def _unavailable_reason(self, method: Optional[str] = None) -> Optional[str]:
+        """Why native calls (of ``method``, when given) are skipped right now, or None when they may run.
+
+        On a desktop platform only the built Flet Mini app forwards, and only :data:`DESKTOP_METHODS`."""
         if self._disabled_by_env():
             return f"disabled by {DISABLE_ENV}"
         reason = getattr(self, "_native_unavailable_reason", None)
@@ -205,14 +237,24 @@ class GlossarionNative(ft.Service):
         if getattr(page, "web", False):
             return "web client"
         platform = _platform_name(getattr(page, "platform", None))
-        if platform not in _MOBILE_PLATFORMS:
-            return f"unsupported platform: {platform}"
-        return None
+        if platform in _MOBILE_PLATFORMS:
+            return None
+        if desktop_build(platform):
+            if method is None or method in DESKTOP_METHODS:
+                return None
+            return f"not available on {platform}"
+        return f"unsupported platform: {platform}"
 
     @property
     def native_available(self) -> bool:
-        """True when calls are forwarded to the Dart service (built Android/iOS app)."""
+        """True when calls are forwarded to the Dart service (built Android/iOS app, or the built Flet Mini
+        app for :data:`DESKTOP_METHODS`)."""
         return self._unavailable_reason() is None
+
+    @property
+    def desktop(self) -> bool:
+        """The built Flet Mini app: only :data:`DESKTOP_METHODS` reach the Dart service."""
+        return self._unavailable_reason() is None and desktop_build(self._platform())
 
     async def _call(
         self,
@@ -222,7 +264,7 @@ class GlossarionNative(ft.Service):
         default: Any = None,
         timeout: Optional[float] = _DEFAULT_TIMEOUT,
     ) -> Any:
-        if self._unavailable_reason() is not None:
+        if self._unavailable_reason(method) is not None:
             return default
         try:
             result = await self._invoke_method(method, arguments, timeout=timeout)
@@ -298,19 +340,27 @@ class GlossarionNative(ft.Service):
         channels: Optional[Sequence[Union[NotificationChannel, dict[str, Any]]]] = None,
         *,
         request_permission: bool = False,
+        app_name: Optional[str] = None,
+        icon_path: Optional[str] = None,
     ) -> bool:
         """Create Android channels (defaults: jobs.progress / jobs.done / jobs.action).
 
-        On iOS ``request_permission=True`` asks for alert/sound/badge permission;
+        On iOS and macOS ``request_permission=True`` asks for alert/sound/badge permission;
         Android 13+ POST_NOTIFICATIONS is requested through flet-permission-handler.
+        Desktop: ``app_name`` and ``icon_path`` (an absolute .png/.ico) are the name and picture a
+        Windows toast / Linux notification shows (Windows registers them under the app's AUMID).
         Returns whether notifications are currently enabled.
         """
         if channels is None:
             channels = DEFAULT_NOTIFICATION_CHANNELS
-        payload = {
+        payload: dict[str, Any] = {
             "channels": [_as_map(c) for c in channels],
             "request_permission": bool(request_permission),
         }
+        if app_name:
+            payload["app_name"] = str(app_name)
+        if icon_path:
+            payload["icon_path"] = str(icon_path)
         return _as_bool(await self._call("init_notifications", payload, default=False))
 
     async def show_notification(
@@ -388,11 +438,14 @@ class GlossarionNative(ft.Service):
         wifi_lock: bool = True,
         channel_id: str = CHANNEL_JOBS_PROGRESS,
         channel_name: str = "Job progress",
+        progress: Optional[tuple[int, int]] = None,
     ) -> bool:
         """Start the Android dataSync foreground service (keeps the process and
         the Python job thread alive with the screen off). Button presses arrive
-        as ``on_foreground`` events of type ``button``. Android only; False elsewhere."""
-        args = {
+        as ``on_foreground`` events of type ``button``. Flet Mini shows the same
+        ongoing notification with a progress bar (``progress=(done, total)``,
+        indeterminate without it); False elsewhere."""
+        args: dict[str, Any] = {
             "title": title,
             "text": text,
             "buttons": [_as_map(b) for b in (buttons or ())],
@@ -402,13 +455,20 @@ class GlossarionNative(ft.Service):
             "channel_name": channel_name,
             "service_id": JOB_SERVICE_NOTIFICATION_ID,
         }
+        if progress is not None:
+            args["progress"] = [int(progress[0]), int(progress[1])]
         return _as_bool(await self._call("start_job_service", args, default=False, timeout=30.0))
 
     async def update_job_service(
-        self, title: Optional[str] = None, text: Optional[str] = None
+        self, title: Optional[str] = None, text: Optional[str] = None,
+        progress: Optional[tuple[int, int]] = None,
     ) -> None:
-        """Update the service notification. Throttle calls (about 1/s) on the caller side."""
-        await self._call("update_job_service", {"title": title, "text": text})
+        """Update the service notification. Throttle calls (about 1/s) on the caller side.
+        ``progress=(done, total)`` moves Flet Mini's progress bar (Android ignores it)."""
+        args: dict[str, Any] = {"title": title, "text": text}
+        if progress is not None:
+            args["progress"] = [int(progress[0]), int(progress[1])]
+        await self._call("update_job_service", args)
 
     async def stop_job_service(self) -> None:
         await self._call("stop_job_service", timeout=30.0)
@@ -638,7 +698,7 @@ class GlossarionNative(ft.Service):
     async def _doc_call(
         self, method: str, arguments: dict[str, Any], *, timeout: Optional[float]
     ) -> dict[str, Any]:
-        reason = self._unavailable_reason()
+        reason = self._unavailable_reason(method)
         if reason is not None:
             return error_result(DocumentError.UNAVAILABLE, reason)
         try:
@@ -879,7 +939,7 @@ class GlossarionNative(ft.Service):
     async def _web_call(
         self, method: str, arguments: Optional[dict[str, Any]], *, timeout: float
     ) -> dict[str, Any]:
-        reason = self._unavailable_reason()
+        reason = self._unavailable_reason(method)
         if reason is not None:
             return web_error_result(WebPageError.UNAVAILABLE, reason)
         try:

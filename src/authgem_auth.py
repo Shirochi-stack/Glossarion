@@ -1504,7 +1504,7 @@ def _on_browser_driver() -> bool:
     """authgem/ pages come from the registered browser driver (Glossarion Mobile) instead of Chrome."""
     try:
         import browser_driver
-        return browser_driver.use_driver(None)
+        return browser_driver.use_driver("AUTHGEM_WEB_MODE")
     except Exception:
         return False
 

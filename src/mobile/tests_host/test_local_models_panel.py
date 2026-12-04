@@ -146,7 +146,7 @@ def test_on_device_tab_one_tap_download_load_and_use(tmp_path, fake_hf):
         # "Add preset" is the Models card's header action (no FAB pinned to the bottom of the page)
         presets_card = _find(panel.control, "local-presets-card")
         assert presets_card.trailing is panel.add_preset_button and panel.add_preset_button.key == "local-add-preset"
-        header_row = presets_card.content.controls[0]
+        header_row = presets_card.header.content  # the header strip's row
         assert header_row.controls[-1] is panel.add_preset_button
         assert not hasattr(screen, "add_fab")
         assert not screen.rows.control.visible and not screen.prefix_list.visible

@@ -36,6 +36,16 @@ _current: Optional["GoogleSignIn"] = None
 
 
 def current() -> Optional["GoogleSignIn"]:
+    """The sign-in service: the phones' once installed; on a desktop always the PySide app's Chrome / Edge profile
+    login (``services.desktop_login.DesktopGoogleSignIn``), there from the first draw of the Welcome."""
+    global _current
+    if _current is None:
+        from glossarion_mobile.services import platform_caps
+
+        if platform_caps.is_desktop():
+            from glossarion_mobile.services.desktop_login import DesktopGoogleSignIn
+
+            _current = DesktopGoogleSignIn()  # type: ignore[assignment]
     return _current
 
 
@@ -134,6 +144,10 @@ async def install(app: Any) -> Optional[GoogleSignIn]:
     """Register the phone's Google sign-in for authgem/ (loop thread), or None where the
     native extension has no sign-in (desktop, ``flet run``, an older build without ``web_pages["sign_in"]``)."""
     global _current
+    service = current()
+    if service is not None and getattr(service, "desktop", False):
+        app.google_signin = service
+        return service
     native = getattr(app, "native", None)
     dispatcher = getattr(app, "dispatcher", None)
     if native is None or dispatcher is None or getattr(native, "is_stub", True):

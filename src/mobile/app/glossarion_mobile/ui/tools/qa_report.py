@@ -168,9 +168,8 @@ class QaReportScreen(Screen):
         self.ctx.push(self.headline, self.issue_chips)
 
     def _show_webview(self, raw: str) -> None:
-        import flet_webview as fwv
-
         from glossarion_mobile.services.reader_server import ReaderServer
+        from glossarion_mobile.ui.reader.reader_view import make_webview
 
         server = ReaderServer(on_event=self._on_server_event)
         server.start()
@@ -180,7 +179,8 @@ class QaReportScreen(Screen):
         url = server.publish(page_html, name="report.html", script_nonce=nonce)
         # The page lives on http://127.0.0.1 (the in-app server); every other navigation is blocked
         # (file links are turned into events by the page script).
-        self.webview = fwv.WebView(
+        self.webview = make_webview(
+            self.ctx.page,
             url=url, expand=True, on_console_message=self._on_console, on_web_resource_error=self._on_web_error,
             prevent_links=["https:", "intent:", "javascript:", "file:", "content:", "mailto:", "tel:"],
         )

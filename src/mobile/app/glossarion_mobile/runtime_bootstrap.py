@@ -223,6 +223,17 @@ class AppPaths:
             "models": self.models,
         }
 
+    def process_home(self, sys_platform: Optional[str] = None) -> str:
+        """``HOME`` for this process: the app's own ``home`` folder, except on a macOS desktop (Flet Mini, ``flet
+        run``), which keeps the user's real one. HOME is the whole process's (the Flutter host's too), and macOS
+        Security resolves the login keychain under it: with the app folder there, every SecureStorage write got
+        "Keychain Not Found" and the keys fell back to a file. That matches Windows, where ``~`` is the real
+        profile anyway (Python reads USERPROFILE there); the token files stay in ``token_dir`` (``token_env``)."""
+        darwin = (sys_platform or sys.platform) == "darwin"
+        if darwin and self.platform == "desktop" and self.original_home:
+            return str(self.original_home)
+        return str(self.home)
+
     def env_contract(self, ca_bundle: Optional[str] = None) -> dict[str, str]:
         """The exact environment the backend must see (set before any backend import)."""
         env = {
@@ -232,7 +243,7 @@ class AppPaths:
             "GLOSSARION_APP_DIR": str(self.data),
             "GLOSSARION_DATA_DIR": str(self.data),
             "CONFIG_FILE": str(self.config_file),
-            "HOME": str(self.home),
+            "HOME": self.process_home(),
             "OUTPUT_DIRECTORY": str(self.output),
             "GLOSSARION_LIBRARY_DIR": str(self.library),
             "GLOSSARION_LOG_DIR": str(self.logs),
