@@ -105,6 +105,19 @@ runs:
         security default-keychain -d user -s "$kc"
         echo "after: default $(security default-keychain -d user)"
         security list-keychains -d user
+        # TEMP diagnostics: can an unsigned process add a legacy keychain item here, and how long does it take?
+        cat > "$RUNNER_TEMP/kc_probe.swift" <<'SWIFT'
+        import Foundation
+        import Security
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "glossarion-ci-probe",
+                                kSecAttrAccount as String: "probe", kSecValueData as String: Data("x".utf8),
+                                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked]
+        let t = Date()
+        let add = SecItemAdd(q as CFDictionary, nil)
+        print("SecItemAdd legacy status \(add) in \(Date().timeIntervalSince(t)) s")
+        SWIFT
+        ( timeout 60 xcrun swift "$RUNNER_TEMP/kc_probe.swift" 2>&1 || echo "probe exit $?" ) | tail -5
+        security add-generic-password -s glossarion-ci-probe2 -a probe -w x 2>&1 && echo "security add-generic-password ok"
 
     - name: Smoke run (UI ready, backend ready, self-test smoke PASS, no Traceback)
       shell: bash
@@ -115,6 +128,9 @@ runs:
       run: |
         cmd=(uv run --no-project python src/mobile/ci/flet_mini.py smoke --platform "$PLATFORM" --app "$APP"
              --seconds "$SECONDS_LIMIT" --out "$RUNNER_TEMP/flet-mini-smoke")
+        if [ "$PLATFORM" = macos ]; then  # TEMP diagnostics: what is on screen while the key write waits
+          ( for n in 10 18 26; do sleep 8; screencapture -x "$RUNNER_TEMP/flet-mini-screen-$n.png" 2>/dev/null; done ) &
+        fi
         if [ "$PLATFORM" = linux ]; then
           # A session bus, an unlocked login keyring and an X display, as on a desktop session
           sh src/mobile/ci/linux_desktop_session.sh "${cmd[@]}"
@@ -169,7 +185,9 @@ runs:
       uses: actions/upload-artifact@v7
       with:
         name: flet-mini-smoke-logs-${{ inputs.platform }}
-        path: ${{ runner.temp }}/flet-mini-smoke/
+        path: |
+          ${{ runner.temp }}/flet-mini-smoke/
+          ${{ runner.temp }}/flet-mini-screen-*.png
         if-no-files-found: ignore
         retention-days: 14
 
