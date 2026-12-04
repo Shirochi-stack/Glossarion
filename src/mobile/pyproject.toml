@@ -303,7 +303,10 @@ UTImportedTypeDeclarations = [
 # notifications (Windows toasts and Linux D-Bus notifications through flutter_local_notifications_windows /
 # _linux, macOS UserNotifications in its macOS plugin) and every other phone service keeps the app's stand-in
 # (services/native.py: background work just runs, no share sheet, no camera).
+# Desktop keeps the site-packages sources (a larger download, no APK size limit there): some packages read their
+# own .py files at import (opencv's loader runs cv2/config*.py), which compile.packages would delete.
 [tool.flet.windows]
+compile = { packages = false }
 dependencies = [
   "psutil==7.2.2",
   "websocket-client==1.9.0",                   # cdp_browser: the Chrome / Edge DevTools logins and hidden pages
@@ -315,6 +318,7 @@ dependencies = [
 # Apple silicon only: serious_python installs one site-packages per macOS arch, and the engine wheel (and
 # some index wheels) exist for arm64 only, so an Intel slice would build llama-cpp-python from source as arm64.
 [tool.flet.macos]
+compile = { packages = false }  # see [tool.flet.windows]
 target_arch = ["arm64"]
 dependencies = [
   "psutil==7.2.2",
@@ -324,6 +328,7 @@ dependencies = [
 ]
 
 [tool.flet.linux]
+compile = { packages = false }  # see [tool.flet.windows]
 categories = ["Office", "Utility"]
 dependencies = [
   "psutil==7.2.2",

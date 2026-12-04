@@ -219,7 +219,7 @@ def _stop(process: subprocess.Popen) -> None:
 
 
 def smoke(platform: str, app: Path, seconds: float, out_dir: Path, grace: float = GRACE_SECONDS) -> None:
-    exe = executable(platform, app)
+    exe = executable(platform, app).resolve()  # absolute: it is started with cwd=its own folder (POSIX)
     out_dir.mkdir(parents=True, exist_ok=True)
     output = out_dir / "app_output.txt"
     started = time.time()
