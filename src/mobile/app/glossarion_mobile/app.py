@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -216,9 +217,11 @@ class GlossarionApp:
                 flet_mini = bool(os.environ.get("GLOSSARION_FLET_MINI"))
                 page.window.width = 1280 if flet_mini else 412
                 page.window.height = 800 if flet_mini else 860
-                # the window / taskbar icon: Halgakos.ico on Windows (as in the PySide app), Halgakos elsewhere
+                # the window / taskbar icon: Halgakos.ico (as in the PySide app); macOS / Linux get the same art
+                # as PNG (icon_macos.png / icon_linux.png, also what `flet build` uses for those platforms)
                 assets = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
-                icon = os.path.join(assets, "icon_windows.ico" if os.name == "nt" else "icon.png")
+                icon = os.path.join(assets, {"nt": "icon_windows.ico"}.get(os.name) or
+                                    ("icon_macos.png" if sys.platform == "darwin" else "icon_linux.png"))
                 if os.path.isfile(icon):
                     page.window.icon = icon
             except Exception:
