@@ -486,7 +486,11 @@ def style_preview_pool_button(button):
 
 
 def open_multi_api_key_pool_preview(parent, translator_gui, pool_name: str):
-    """Open the Multi API Key Manager focused on one dedicated pool."""
+    """Open the Multi API Key Manager focused on one dedicated pool. ``'video'`` (and ``'main'``) open the manager
+    on the main key pool: video requests (the Video output mode, Interactive Images' GIF mode) use it, there is no
+    dedicated video pool."""
+    if str(pool_name or '').strip().lower() in ('video', 'main'):
+        return MultiAPIKeyDialog.show_dialog(parent, translator_gui)
     return MultiAPIKeyDialog.show_dialog(parent, translator_gui, preview_pool=pool_name)
 
 

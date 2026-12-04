@@ -816,7 +816,8 @@ class DelayRangeTile(NumberTile):
 #: Range fields of whole numbers that share the delay field (the same input forms, min + ``_max`` storage and
 #: normalising: ``settings_rules.parse_delay_range(integers=True)``); blank is a value of its own.
 SKIP_RANGE_KEY = "interactive_images_skip_range"
-COUNT_RANGE_KEYS: tuple = (SKIP_RANGE_KEY,)
+GIF_SKIP_RANGE_KEY = "interactive_images_gif_skip_range"
+COUNT_RANGE_KEYS: tuple = (SKIP_RANGE_KEY, GIF_SKIP_RANGE_KEY)
 
 
 def _images_core() -> Any:
@@ -843,10 +844,12 @@ class CountRangeTile(DelayRangeTile):
         if core is None:
             value = self.value()
             return "" if value in (None, "") else str(value)
-        return core.skip_range_text(self._parent_config())
+        return core.skip_range_text(self._parent_config(), self.key)
 
     def summary(self) -> str:
         text = self.field_text()
+        if self.key == GIF_SKIP_RANGE_KEY and not text:
+            return "Every chapter with GIFs, none with Mixed"
         if not text or text in ("0", "1"):
             return "Every chapter"
         if "-" in text[1:]:
@@ -857,7 +860,7 @@ class CountRangeTile(DelayRangeTile):
         core = _images_core()
         if core is None:
             raise ValueError("Interactive Images is unavailable")
-        values = core.skip_range_values(raw)
+        values = core.skip_range_values(raw, self.key)
         if values is None:
             raise ValueError(core.SKIP_RANGE_INVALID)
         return values

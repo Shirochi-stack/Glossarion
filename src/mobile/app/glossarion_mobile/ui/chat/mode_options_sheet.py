@@ -54,7 +54,7 @@ MODE_HINTS = {
     "vision": "Vision OCR prompt · Skip translation (OCR only) · Batch Vision API requests · Keep OCR image · "
     "Process long images · Hide labels · OCR source prepass · Vision keys",
     "image": "Output resolution 1K / 2K / 4K · Batch requests · Image keys · Custom image-edit endpoint",
-    "video": "Duration 5 / 10 / 15 / 20 / 30 / 60 s · Resolution 360p / 480p / 720p / 1080p",
+    "video": "Duration 5 / 10 / 15 / 20 / 30 / 60 s · Resolution 240p to 2160p (4K)",
     "audio": "TTS voice · TTS keys",
     "refinement": "Refinement mode (Full / Full + raw / Failed / Partial / Partial.b / Partial.b2) · "
     "Raw prompt role · Refine prompt",

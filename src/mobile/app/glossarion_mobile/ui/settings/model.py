@@ -242,7 +242,11 @@ CURATED_SECTIONS: tuple = (
                                 "interactive_images_skip_without_glossary",
                                 "interactive_images_image_workers",
                                 # its max: the range field's other end (FOLDED_KEYS)
-                                "interactive_images_skip_range", "interactive_images_skip_range_max")),
+                                "interactive_images_skip_range", "interactive_images_skip_range_max",
+                                # Media (Images / GIFs / Mixed) with its GIF skip range and video model; the
+                                # clip length / resolution are the Video output mode's tiles (shared keys)
+                                "interactive_images_media", "interactive_images_gif_skip_range",
+                                "interactive_images_gif_skip_range_max", "interactive_images_video_model")),
         ("File names", ("retain_source_extension",)),
         ("Remote images", ("download_remote_image_urls", "remote_image_download_workers",
                            "remote_image_download_interval")),
@@ -331,7 +335,8 @@ def _folded_keys() -> dict:
     # Interactive Images skip range, "3-7")
     return {**{key: STREAMING_KEY for key in STREAMING_WRITES}, "delay_max": "delay",
             "qa_scanner_settings.ai_truncation_api_call_delay_max": "qa_scanner_settings.ai_truncation_api_call_delay",
-            "interactive_images_skip_range_max": "interactive_images_skip_range"}
+            "interactive_images_skip_range_max": "interactive_images_skip_range",
+            "interactive_images_gif_skip_range_max": "interactive_images_gif_skip_range"}
 
 
 #: Config keys a virtual control represents on mobile and that get no tile of their own (key -> virtual

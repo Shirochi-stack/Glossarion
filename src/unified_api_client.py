@@ -7256,6 +7256,8 @@ class UnifiedClient:
         ``_text_output_only`` (the manga translator's clients) never takes the main tab's Output
         mode from the environment: its requests are read as text."""
         try:
+            if bool(getattr(self, '_force_video_output_mode', False)):
+                return False   # a video client (Interactive Images GIF mode) asks for a clip, never a still
             if bool(getattr(self, '_force_image_output_mode', False)):
                 return True
             if bool(getattr(self, '_text_output_only', False)):
@@ -7268,8 +7270,13 @@ class UnifiedClient:
         """Return True when the main tab's Output mode is video for this client/request.
 
         A ``_text_output_only`` client (the manga translator's) never takes it, as with image
-        output; a video model still switches to video by its name where the caller checks that."""
+        output; a video model still switches to video by its name where the caller checks that.
+        ``_force_video_output_mode`` (the Interactive Images GIF client) always asks for a video; its duration,
+        resolution and aspect ratio are the client's own (``_forced_video_*``), so they never race with other
+        requests over the process environment."""
         try:
+            if bool(getattr(self, '_force_video_output_mode', False)):
+                return True
             if bool(getattr(self, '_text_output_only', False)):
                 return False
         except Exception:
@@ -8357,6 +8364,10 @@ class UnifiedClient:
             temp._text_output_only = getattr(self, '_text_output_only', False)
             temp._forced_image_output_resolution = getattr(self, '_forced_image_output_resolution', None)
             temp._forced_image_output_aspect_ratio = getattr(self, '_forced_image_output_aspect_ratio', None)
+            temp._force_video_output_mode = getattr(self, '_force_video_output_mode', False)
+            temp._forced_video_duration = getattr(self, '_forced_video_duration', None)
+            temp._forced_video_resolution = getattr(self, '_forced_video_resolution', None)
+            temp._forced_video_aspect_ratio = getattr(self, '_forced_video_aspect_ratio', None)
             temp._suppress_custom_image_edit_endpoint = getattr(self, '_suppress_custom_image_edit_endpoint', False)
             temp._disable_internal_retry = getattr(self, '_disable_internal_retry', False)
             # Carry the QA truncation delay override onto the dedicated temp
@@ -12932,6 +12943,11 @@ class UnifiedClient:
         forced_aspect_ratio = getattr(self, '_forced_image_output_aspect_ratio', None)
         if forced_aspect_ratio:
             temp_client._forced_image_output_aspect_ratio = forced_aspect_ratio
+        if getattr(self, '_force_video_output_mode', False):
+            temp_client._force_video_output_mode = True
+            temp_client._forced_video_duration = getattr(self, '_forced_video_duration', None)
+            temp_client._forced_video_resolution = getattr(self, '_forced_video_resolution', None)
+            temp_client._forced_video_aspect_ratio = getattr(self, '_forced_video_aspect_ratio', None)
         if self._should_suppress_custom_image_edit_endpoint():
             temp_client._suppress_custom_image_edit_endpoint = True
         if getattr(self, '_ignore_graceful_stop', False):
@@ -32743,6 +32759,21 @@ class UnifiedClient:
 
         return {}
 
+    #: The resolutions NanoGPT video accepts; a taller or shorter choice from the shared list (240p ... 2160p)
+    #: is clamped to the nearest one with a log line, never sent as is.
+    _NANOGPT_VIDEO_RESOLUTIONS = ("360p", "480p", "720p", "1080p")
+
+    @classmethod
+    def _clamp_nanogpt_video_resolution(cls, value) -> str:
+        text = str(value or "").strip().lower()
+        if text in cls._NANOGPT_VIDEO_RESOLUTIONS:
+            return text
+        digits = re.sub(r"\D", "", text)
+        wanted = 2160 if text == "4k" else (int(digits) if digits else 720)
+        nearest = min(cls._NANOGPT_VIDEO_RESOLUTIONS, key=lambda item: (abs(int(item[:-1]) - wanted), int(item[:-1])))
+        print(f"   ⚠️ NanoGPT video: resolution {value} is not offered, using {nearest}")
+        return nearest
+
     def _send_nanogpt_video(self, messages, model, base_url, api_key, response_name) -> UnifiedResponse:
         """POST /api/generate-video on nano-gpt.com, then poll until COMPLETED.
 
@@ -32769,9 +32800,11 @@ class UnifiedClient:
         if not prompt:
             prompt = "Generate a video"
 
-        duration     = os.getenv("NANOGPT_VIDEO_DURATION", "60s")
-        aspect_ratio = os.getenv("NANOGPT_VIDEO_ASPECT_RATIO", "16:9")
-        resolution   = os.getenv("NANOGPT_VIDEO_RESOLUTION", "720p")
+        # the client's own values first (Interactive Images GIF mode), then the process environment (Video mode)
+        duration     = getattr(self, '_forced_video_duration', None) or os.getenv("NANOGPT_VIDEO_DURATION", "60s")
+        aspect_ratio = getattr(self, '_forced_video_aspect_ratio', None) or os.getenv("NANOGPT_VIDEO_ASPECT_RATIO", "16:9")
+        resolution   = self._clamp_nanogpt_video_resolution(
+            getattr(self, '_forced_video_resolution', None) or os.getenv("NANOGPT_VIDEO_RESOLUTION", "720p"))
 
         gen_url    = f"{base_url}/api/generate-video"
         # Poll URL per NanoGPT spec: /api/generate-video/status?runId=...&modelSlug=...

@@ -6332,6 +6332,32 @@ SETTINGS = {
      'type': 'bool',
      'ui_group': 'Models',
      'ui_sites': ('other.meta_data',)},
+    'interactive_images_gif_skip_range': {'default': '',
+     'default_source': 'dialog',
+     'dialog_default': '',
+     'label': 'GIF skip range:',
+     'origins': ('dialog',),
+     'tooltip': 'Which chapters get a GIF.\n'
+                'GIFs: blank = a GIF in every chapter; 10 = every 10th chapter only.\n'
+                'Mixed: blank = no GIFs; 10 = a GIF instead of the image in every 10th chapter '
+                '(the other chapters keep their image).\n'
+                'A range like 8-12 makes the gap random between the two (the same chapters on '
+                'every run of this book).',
+     'type': 'str',
+     'ui_sites': ('other.meta_data',)},
+    'interactive_images_gif_skip_range_max': {'default': '',
+     'default_source': 'dialog',
+     'dialog_default': '',
+     'label': 'GIF skip range:',
+     'origins': ('dialog',),
+     'tooltip': 'Which chapters get a GIF.\n'
+                'GIFs: blank = a GIF in every chapter; 10 = every 10th chapter only.\n'
+                'Mixed: blank = no GIFs; 10 = a GIF instead of the image in every 10th chapter '
+                '(the other chapters keep their image).\n'
+                'A range like 8-12 makes the gap random between the two (the same chapters on '
+                'every run of this book).',
+     'type': 'str',
+     'ui_sites': ('other.meta_data',)},
     'interactive_images_image_model': {'default': '',
      'default_source': 'dialog',
      'dialog_default': '',
@@ -6365,6 +6391,13 @@ SETTINGS = {
      'origins': ('dialog',),
      'type': 'int',
      'ui_group': 'Models',
+     'ui_sites': ('other.meta_data',)},
+    'interactive_images_media': {'default': 'images',
+     'default_source': 'dialog',
+     'dialog_default': 'images',
+     'label': 'Media:',
+     'origins': ('dialog',),
+     'type': 'str',
      'ui_sites': ('other.meta_data',)},
     'interactive_images_profile_max_passages': {'default': 12,
      'default_source': 'dialog',
@@ -6437,7 +6470,7 @@ SETTINGS = {
     'interactive_images_skip_range': {'default': '',
      'default_source': 'dialog',
      'dialog_default': '',
-     'label': 'Skip range:',
+     'label': 'Image skip range:',
      'origins': ('dialog',),
      'tooltip': 'Blank = an image in every chapter.\n'
                 '3 = only every 3rd chapter gets images.\n'
@@ -6449,7 +6482,7 @@ SETTINGS = {
     'interactive_images_skip_range_max': {'default': '',
      'default_source': 'dialog',
      'dialog_default': '',
-     'label': 'Skip range:',
+     'label': 'Image skip range:',
      'origins': ('dialog',),
      'tooltip': 'Blank = an image in every chapter.\n'
                 '3 = only every 3rd chapter gets images.\n'
@@ -6480,6 +6513,14 @@ SETTINGS = {
      'default_source': 'dialog',
      'dialog_default': '',
      'label': 'Text model:',
+     'origins': ('dialog',),
+     'type': 'str',
+     'ui_group': 'Models',
+     'ui_sites': ('other.meta_data',)},
+    'interactive_images_video_model': {'default': '',
+     'default_source': 'dialog',
+     'dialog_default': '',
+     'label': 'Video model:',
      'origins': ('dialog',),
      'type': 'str',
      'ui_group': 'Models',
@@ -8400,7 +8441,7 @@ SETTINGS = {
      'ui_group': 'Image Translation & Vision API',
      'ui_sites': ('other.image',),
      'var_names': ('nanogpt_video_duration_var',)},
-    'nanogpt_video_resolution': {'choices': ('360p', '480p', '720p', '1080p'),
+    'nanogpt_video_resolution': {'choices': ('240p', '360p', '480p', '540p', '720p', '1080p', '1440p', '2160p'),
      'converter': ('str',),
      'default': '720p',
      'default_source': 'init',

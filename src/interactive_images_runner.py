@@ -10,6 +10,11 @@ Order per chapter (cheapest checks first): plan (text model) -> place the plan w
 image sources -> text check -> generate the images (image model, with reference images) -> drop the
 figures of failed images -> text check again -> atomic write -> progress entry.
 
+GIF mode (the Media setting: GIFs, or Mixed on the chapters the GIF skip range picks): the plan, the placement and
+the reference images (still drawn by the image model) are the same; the picture of a scene is a short clip from a
+video model (the first reference image goes along where the route takes one), kept under ``Interactive_Images/videos``
+and converted to the animated GIF that goes where the image would have gone.
+
 The requests use ``unified_api_client.UnifiedClient`` like the custom image edit
 (``local_inpainter``): the image request is forced into image output on its own client and uses the
 Image Gen / Edit key pool (``context='image_generation'``) when that pool is on. Nothing is added to
@@ -30,10 +35,14 @@ from typing import Callable, List, Optional
 
 import interactive_css_presets as presets
 import interactive_images_core as core
+import interactive_images_media as iim
 import interactive_images_progress_core as ipc
 
 PLAN_CONTEXT = 'interactive_images_plan'
 IMAGE_CONTEXT = 'image_generation'
+#: GIF mode's video request: not the Image Gen / Edit pool's context (that pool is for stills), so it uses the
+#: default pool like the Video output mode does
+VIDEO_CONTEXT = 'interactive_images_video'
 CSS_CONTEXT = 'interactive_images_css'
 
 _PENDING_SRC = 'glx-pending-{k}'
@@ -47,6 +56,7 @@ class RunResult:
     rejected: int = 0
     skipped: int = 0
     images: int = 0
+    gifs: int = 0
     stopped: bool = False
     no_image_model: str = ''
     changed_files: List[str] = field(default_factory=list)
@@ -240,8 +250,8 @@ class _Clients:
         self._models = models
         self._config = config
         self._output_dir = output_dir
-        self._idle = {'text': [], 'image': []}
-        self._made = {'text': 0, 'image': 0}
+        self._idle = {'text': [], 'image': [], 'video': []}
+        self._made = {'text': 0, 'image': 0, 'video': 0}
         self._lock = threading.Lock()
 
     def model(self, kind):
@@ -306,12 +316,16 @@ class _Dispatcher:
         self._slots = threading.BoundedSemaphore(self.workers) if limited else None
         self._image_slots = (threading.BoundedSemaphore(self.image_workers)
                              if limited and self.image_workers else None)
+        #: a video request is slow and costly: its own cap, never above the image cap and at most 3 at once
+        self._video_slots = threading.BoundedSemaphore(max(1, min(self.image_limit, 3))) if limited else None
         self._lock = threading.Lock()
         self._next = 0.0
 
     @contextlib.contextmanager
     def request(self, kind='text'):
         slots = self._image_slots if kind == 'image' and self._image_slots is not None else self._slots
+        if kind == 'video' and self._video_slots is not None:
+            slots = self._video_slots
         if slots is None:
             yield
             return
@@ -353,6 +367,14 @@ def _default_client_factory(kind, model, config, output_dir):
         client._forced_image_output_resolution = settings.resolution
         # the aspect ratio is set per image (``_set_image_aspect``: the fixed ratio, or one picked by Auto)
         client._suppress_custom_image_edit_endpoint = True
+    elif kind == 'video':
+        # GIF mode: a clip from a video model; its length and resolution are this client's own (shared with the
+        # Video output mode's settings), never the process environment
+        settings = core.settings_from_config(config)
+        client._force_video_output_mode = True
+        client._forced_video_duration = f"{settings.video_duration}s"
+        client._forced_video_resolution = settings.video_resolution
+        client._suppress_custom_image_edit_endpoint = True
     else:
         # a text request (planner, CSS): the main tab's Output mode (image / video) must not turn it into an
         # image request, which would also send it to the Image Gen / Edit key pool
@@ -389,6 +411,68 @@ def image_pool_model(config):
         if isinstance(key, dict) and key.get('model') and key.get('enabled', True):
             return str(key['model'])
     return ''
+
+
+#: the aspect ratios the video routes take; the picture ratio setting maps to the nearest one
+VIDEO_ASPECTS = (('16:9', 16 / 9.0), ('1:1', 1.0), ('9:16', 9 / 16.0))
+
+
+def video_aspect(ratio):
+    """The video route's aspect ratio for an image ratio (``'3:4'`` -> ``'9:16'``); '' = the route's default."""
+    match = re.match(r'^\s*(\d+(?:\.\d+)?)\s*[:/x]\s*(\d+(?:\.\d+)?)\s*$', str(ratio or ''))
+    if not match or float(match.group(2)) <= 0:
+        return ''
+    value = float(match.group(1)) / float(match.group(2))
+    return min(VIDEO_ASPECTS, key=lambda item: abs(item[1] - value))[0]
+
+
+def _set_video_aspect(client, ratio):
+    try:
+        client._forced_video_aspect_ratio = video_aspect(ratio) or None
+    except Exception:
+        pass
+
+
+def _video_from_response(client, content, dest_dir, stem):
+    """The path of the clip a request returned, moved into ``dest_dir`` as ``<stem>.<ext>`` (the client saves its own
+    copy under the output folder / ``Generated_Media``: that copy is the one moved, so none is left behind).
+    Reads the ``[GENERATED_VIDEO:path]`` marker, the client's thread-local path or bytes; raises when there is none."""
+    import shutil
+
+    text = str(content or '').strip()
+    match = re.search(r'\[GENERATED_VIDEO:(.*?)\]', text)
+    source = match.group(1).strip() if match else ''
+    data = None
+    try:
+        tls = client._get_thread_local_client()
+        path = getattr(tls, '_last_generated_video_path', None)
+        raw = getattr(tls, '_last_generated_video_bytes', None)
+        for name in ('_last_generated_video_path', '_last_generated_video_bytes'):
+            try:
+                setattr(tls, name, None)
+            except Exception:
+                pass
+        if not source and path and os.path.isfile(str(path)):
+            source = str(path)
+        if not source and raw:
+            data = bytes(raw)
+    except Exception:
+        pass
+    os.makedirs(dest_dir, exist_ok=True)
+    if source and os.path.isfile(source):
+        ext = os.path.splitext(source)[1].lower()
+        ext = ext if ext in iim.VIDEO_EXTENSIONS else '.mp4'
+        target = os.path.join(dest_dir, stem + ext)
+        shutil.move(source, target + '.tmp')
+        os.replace(target + '.tmp', target)
+        return target
+    if data:
+        target = os.path.join(dest_dir, stem + '.mp4')
+        with open(target + '.tmp', 'wb') as handle:
+            handle.write(data)
+        os.replace(target + '.tmp', target)
+        return target
+    raise RuntimeError("the video model returned no video")
 
 
 def _image_bytes_from_response(client, content):
@@ -877,9 +961,15 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     choice = resolve_image_model(config, settings, text_model) if text_model else ImageModelChoice()
     image_model = choice.model
     wants_images = settings.per_chapter > 0 or settings.per_chapter_auto   # Auto may give a chapter images
+    video_model = core.resolve_video_model(config, settings) if core.makes_gifs(settings.media) else ''
     if not text_model:
         log("❌ Interactive Images: no text model (set one, or the main translation model)")
         result.errors.append('no text model')
+        return result
+    if wants_images and core.makes_gifs(settings.media) and not video_model:
+        log("❌ Interactive Images: GIF mode needs a video model (set the Video model, or use a video model as the "
+            "main model)")
+        result.errors.append('no video model')
         return result
     if wants_images and not image_model:
         result.no_image_model = (f"no image-capable model found: no Interactive Images image model, no Image Gen / Edit "
@@ -921,6 +1011,11 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     budget = _planner_budget(config, settings)
 
     rules = skip_rules if skip_rules is not None else ipc.glossary_skip_rules(config)
+    if skip_rules is not None:   # rules built before the Media setting existed: the config's own
+        base_rules = ipc.glossary_skip_rules(config)
+        rules = dict(rules)
+        for name in ('media', 'gif_skip_range', 'gif_range_set'):
+            rules.setdefault(name, base_rules[name])
     model = ipc.open_progress(output_dir, rules)
     chapters = model.chapters
     skipped_here = [chapter for chapter in chapters if chapter.skip_reason and ipc.translation_completed(chapter)
@@ -934,18 +1029,27 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     # progress views show as Skip Range (Skipped))
     ranged = [key for key in ipc.skip_range_keys(model, rows) if keys is None or key in wanted]
     wanted.difference_update(ranged)
+    media_plan = ipc.chapter_media(model)   # chapter key -> 'image' | 'gif' (the same rows the views show)
     work = [chapter for chapter in chapters if chapter.key in wanted]
     if keys is None:
         for chapter in skipped_here:
             log(f"⏭️ Interactive Images {chapter.key} skipped: {chapter.skip_reason}")
     if ranged:
-        low, high = rules.get('image_skip_range') or (1, 1)
-        log(f"⏩ Interactive Images skip range {low if high == low else f'{low}-{high}'}: {len(ranged)} chapter(s) "
-            f"left out")
+        parts = []
+        for label, name in (('image', 'image_skip_range'), ('GIF', 'gif_skip_range')):
+            low, high = rules.get(name) or (1, 1)
+            if high > 1 and (label == 'image' or core.makes_gifs(settings.media)):
+                shown = f"{low}" if high == low else f"{low}-{high}"
+                parts.append(f"{label} {shown}" if core.makes_gifs(settings.media) else shown)
+        log(f"⏩ Interactive Images skip range {', '.join(parts) or 'set'}: {len(ranged)} chapter(s) left out")
     per_chapter_text = (f"Auto (one per character mentioned, up to {settings.auto_limit})"
                         if settings.per_chapter_auto else str(settings.per_chapter))
+    gif_count = sum(1 for chapter in work if media_plan.get(chapter.key) == 'gif')
     log(f"🖼 Interactive Images: {len(work)} chapter(s), {per_chapter_text} image(s) per chapter, "
-        f"text model {text_model}" + (f", image model {image_model} ({choice.source})" if wants_images else ''))
+        f"text model {text_model}" + (f", image model {image_model} ({choice.source})" if wants_images else '')
+        + (f"; GIF mode ({core.MEDIA_LABELS[core.normalize_media(settings.media)]}): {gif_count} chapter(s) get GIFs "
+           f"from {video_model}, {settings.video_duration} s at {settings.video_resolution} (experimental, "
+           f"expensive)" if core.makes_gifs(settings.media) else ''))
 
     # batch mode (the translation's settings): chapters and a chapter's image requests overlap; off = one at a time
     batch, env_batch = split_batch(batch, settings.image_workers)
@@ -953,7 +1057,8 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     if probe is not None:
         log(f"\u2139\ufe0f Interactive Images: the text model {image_model} draws the pictures; it is not known "
             f"whether it can, so its first image request is the test")
-    clients = _Clients(client_factory, {'text': text_model, 'image': image_model}, config, output_dir)
+    clients = _Clients(client_factory, {'text': text_model, 'image': image_model, 'video': video_model}, config,
+                       output_dir)
     dispatcher = _Dispatcher(batch, stop_event, settings.image_workers, env_batch)
     result_lock = threading.Lock()
     notify_lock = threading.Lock()
@@ -992,12 +1097,16 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
             return False
         try:
             clients.warm('text')
+            chapter_media_kind = media_plan.get(chapter.key) or 'image'
             if wants_images:
                 clients.warm('image')
+                if chapter_media_kind == 'gif':
+                    clients.warm('video')
             status = _run_chapter(config, settings, output_dir, path, chapter, clients, dispatcher,
                                   text_model, image_model, css_classes, (names, entries, tracker), name_map, refs,
                                   max_refs, count_tokens, budget, stop_event, chapter_log, on_progress, notify_lock,
-                                  batch, probe, mentions=(mentions, skip_unmentioned))
+                                  batch, probe, mentions=(mentions, skip_unmentioned), media=chapter_media_kind,
+                                  video_model=video_model)
         except Exception as exc:
             if isinstance(exc, _Stop) or stop_event.is_set():   # also a request Stop cancelled: not a failure
                 ipc.set_status(path, chapter.key, 'pending', 'stopped')
@@ -1056,7 +1165,8 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
         result.changed_files.sort(key=lambda key: order.get(key, 0))
 
     try:
-        result.images = ipc.image_stats(ipc.open_progress(output_dir, rules)).get('images', 0)
+        stats = ipc.image_stats(ipc.open_progress(output_dir, rules))
+        result.images, result.gifs = stats.get('images', 0), stats.get('gifs', 0)
     except Exception:
         pass
     log(f"🖼 Interactive Images done: {result.completed} built, {result.failed} failed, {result.rejected} rejected, "
@@ -1090,9 +1200,14 @@ def _check_stop(stop_event):
 
 def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatcher, text_model, image_model,
                  css_classes, characters, name_map, refs, max_refs, count_tokens, budget, stop_event, log,
-                 on_progress, notify_lock=None, batch=None, probe=None, mentions=None):
+                 on_progress, notify_lock=None, batch=None, probe=None, mentions=None, media='image',
+                 video_model=''):
     """``mentions``: ``(MentionMatcher, skip_unmentioned)`` -- who the chapter text mentions, for Auto and for
-    Skip chapters with no glossary; None = neither applies (``settings.per_chapter`` images, no skip)."""
+    Skip chapters with no glossary; None = neither applies (``settings.per_chapter`` images, no skip).
+    ``media``: ``'image'`` or ``'gif'`` (GIF mode: each picture is a video clip converted to a GIF, by
+    ``video_model``)."""
+    gif_mode = media == "gif"
+
     names, entries, tracker = characters
     # confident genders at this chapter (glossary + gender tracker), written through the editable placeholder text
     genders = core.character_genders(entries, tracker, chapter.number) if settings.include_gender else {}
@@ -1176,6 +1291,37 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
     final = draft
     folder = core.interactive_dir(output_dir)
     kept_files = set()
+    kept_videos = set()
+
+    def make_clip(k, record, content, ratio):
+        """GIF mode: the video request, the clip kept in ``videos/`` and its conversion to the GIF the book embeds.
+        Fills ``record`` (``file`` = the GIF, ``video`` = the kept clip, ``media`` = ``gif``)."""
+        stem = core.image_filename(chapter.position, k, 'gif').rsplit('.', 1)[0]
+
+        def request():
+            with dispatcher.request('video'), clients.checkout('video') as video_client:
+                _set_video_aspect(video_client, ratio)
+                reply = _send(video_client, _messages('', content), config, VIDEO_CONTEXT, stop_event=stop_event)
+                return _video_from_response(video_client, reply, core.videos_dir(output_dir), stem)
+
+        video_path = request()
+        record.update(media='gif', video=core.video_relpath(os.path.basename(video_path)),
+                      duration=settings.video_duration, resolution=settings.video_resolution)
+        kept_videos.add(os.path.basename(video_path))
+        _check_stop(stop_event)
+        name = stem + '.gif'
+        target = os.path.join(folder, name)
+        try:
+            info = iim.video_to_gif(video_path, target, settings.video_resolution, log=log)
+        except iim.GifConversionUnavailable as exc:
+            raise RuntimeError(str(exc))
+        for other in core.chapter_images_on_disk(output_dir, chapter.position):
+            if other != name and other.rsplit('.', 1)[0] == stem:
+                _remove(os.path.join(folder, other))   # an earlier still image of this slot
+        record.update(file=name, status='completed')
+        log(f"🎞 {chapter.key}: GIF {k} saved as {name} ({info['frames']} frames, {info['bytes'] // 1024} KB); "
+            f"the video is kept as {record['video']}")
+        return record
 
     def make_image(k, block, item):
         """One image: the request and its file. Returns the progress record (``file`` set when it succeeded)."""
@@ -1185,11 +1331,14 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
             _check_stop(stop_event)
             scene = [item.matched.get(name, name) for name in item.characters]
             record['scene'] = scene
-            picked = core.select_references(refs, scene, max_refs)
+            # a video route takes at most one image: the first reference goes along (the image model made it)
+            picked = core.select_references(refs, scene, 1 if gif_mode else max_refs)
             record['refs'] = [rel for _name, rel in picked]
             ratio = core.pick_aspect_ratio(settings, chapter.position, k)
             record['aspect_ratio'] = ratio
-            user_text = core.fill_placeholders(settings.image_prompt, {
+            values = {'duration': settings.video_duration} if gif_mode else {}
+            user_text = core.fill_placeholders(settings.gif_prompt if gif_mode else settings.image_prompt, {
+                **values,
                 'scene_prompt': item.prompt,
                 'characters': ', '.join(core.format_character(name, genders.get(name), settings) for name in scene),
                 'art_style': settings.art_style,
@@ -1203,6 +1352,9 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
                 full = os.path.join(folder, rel)
                 if os.path.isfile(full):
                     content.append({'type': 'image_url', 'image_url': {'url': _data_url(full)}})
+            if gif_mode:
+                return make_clip(k, record, content, ratio)
+
             def request():
                 with dispatcher.request('image'), clients.checkout('image') as image_client:
                     # a client serves one request at a time: its aspect ratio and the reply bytes are its own
@@ -1228,7 +1380,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         except Exception as exc:
             _check_stop(stop_event)   # a request Stop cancelled
             record['error'] = str(exc)
-            log(f"⚠️ {chapter.key}: image {k} failed: {exc}")
+            log(f"⚠️ {chapter.key}: {'GIF' if gif_mode else 'image'} {k} failed: {exc}")
         return record
 
     jobs = [(k, block, item) for k, (block, item) in enumerate(placed_images, 1)]
@@ -1267,10 +1419,13 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         ipc.set_status(path, chapter.key, 'failed', error or 'no image was generated')
         log(f"❌ {chapter.key}: no image was generated; the chapter is unchanged")
         return 'failed'
-    # images of an earlier run that this run does not have any more
+    # images of an earlier run that this run does not have any more (and the clips of GIFs that are gone)
     for other in core.chapter_images_on_disk(output_dir, chapter.position):
         if other not in kept_files:
             _remove(os.path.join(folder, other))
+    for other in core.chapter_videos_on_disk(output_dir, chapter.position):
+        if other not in kept_videos:
+            _remove(os.path.join(core.videos_dir(output_dir), other))
     if placed_images and done < len(placed_images):
         status, error = 'partial', ''
     elif not placed_images and not plan.images:
@@ -1284,6 +1439,8 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
     if not ok:
         for name in kept_files:
             _remove(os.path.join(folder, name))
+        for name in kept_videos:
+            _remove(os.path.join(core.videos_dir(output_dir), name))
         ipc.set_entry(path, chapter.key, _entry(chapter, 'rejected', original, text_model, image_model, records,
                                                 [], f"text changed: {hint}"))
         log(f"🚫 {chapter.key}: rejected ({hint})")
@@ -1292,7 +1449,7 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
         ipc.write_text_atomic(chapter.path, final)
     classes = [{'paragraph': block.n, 'class': name} for block, name in placed_classes] if status != 'failed' else []
     ipc.set_entry(path, chapter.key, _entry(chapter, status, final, text_model, image_model, records, classes, error))
-    log(f"✅ {chapter.key}: {done} image(s), {len(classes)} class(es) ({status})")
+    log(f"✅ {chapter.key}: {done} {'GIF' if gif_mode else 'image'}(s), {len(classes)} class(es) ({status})")
     return status
 
 
@@ -1419,6 +1576,8 @@ def fix_image(config, output_dir, image, prompt, *, stop_event=None, log=None, c
 
     if not name or not os.path.isfile(path):
         return fail("the picture file is missing")
+    if name.lower().endswith('.gif'):
+        return fail("a GIF is made by the video model and cannot be fixed with the image model; rebuild its chapter")
     if not str(prompt or '').strip():
         return fail("the fix text is empty")
     settings = core.settings_from_config(config)

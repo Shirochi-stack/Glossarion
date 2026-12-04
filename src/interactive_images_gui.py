@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
 
 import interactive_css_presets as presets
 import interactive_images_core as core
+import interactive_images_media as iim
 import interactive_images_progress_core as ipc
 from qt_widget_helpers import link_placeholders, link_placeholders_in_label
 
@@ -63,6 +64,65 @@ def image_workers_label(value):
     """The dropdown text of a stored parallel-image-requests value: ``Auto`` or the count."""
     number = core.parse_image_workers(value)
     return core.IMAGE_WORKERS_AUTO_LABEL if number is None else str(number)
+
+
+def media_label(value):
+    """The dropdown text of a stored Media value: ``Images``, ``GIFs (experimental, expensive)`` or ``Mixed ...``."""
+    return dict(core.MEDIA_OPTIONS)[core.normalize_media(value)]
+
+
+#: The Video output mode's two settings, which GIF mode shares: config key -> (owner attribute, Other Settings
+#: combo attribute, fallback). The fallback is what a never-set key shows (a GIF is 5 s, not the Video mode's 60).
+VIDEO_SETTINGS = {
+    core.VIDEO_DURATION_KEY: ('nanogpt_video_duration_var', 'video_duration_combo', '5'),
+    core.VIDEO_RESOLUTION_KEY: ('nanogpt_video_resolution_var', 'video_resolution_combo', '480p'),
+}
+
+
+def video_setting(owner, key):
+    """The current value of a shared video setting: the owner's variable (Other Settings' own state) when it exists,
+    else the saved config, else the GIF fallback; always a valid choice."""
+    attr, _combo, fallback = VIDEO_SETTINGS[key]
+    value = getattr(owner, attr, None)
+    if value in (None, ''):
+        value = _config(owner).get(key)
+    return core.coerce_setting(key, value if value not in (None, '') else fallback)
+
+
+def set_video_setting(owner, key, value):
+    """Change a shared video setting: the config, the owner's variable (what the Video output mode reads) and both
+    screens' combos follow (no signals), so changing it in Interactive Images or in Other Settings is one change."""
+    attr, _combo, _fallback = VIDEO_SETTINGS[key]
+    value = core.coerce_setting(key, value)
+    _config(owner)[key] = value
+    try:
+        setattr(owner, attr, value)
+    except Exception:
+        pass
+    sync_video_widgets(owner)
+
+
+def sync_video_widgets(owner):
+    """Show the shared video settings in Other Settings' combos and in an open Interactive Images dialog."""
+    dialog = getattr(owner, '_interactive_images_dialog', None)
+    targets = []
+    for key, (_attr, combo_attr, _fallback) in VIDEO_SETTINGS.items():
+        shown = video_setting(owner, key)
+        targets.append((getattr(owner, combo_attr, None), shown))
+        if dialog is not None:
+            targets.append((getattr(dialog, 'video_duration_combo' if key == core.VIDEO_DURATION_KEY
+                                    else 'video_resolution_combo', None), shown))
+    for combo, shown in targets:
+        if combo is None:
+            continue
+        try:
+            blocked = combo.blockSignals(True)
+            if combo.findText(shown) < 0:
+                combo.addItem(shown)
+            combo.setCurrentText(shown)
+            combo.blockSignals(blocked)
+        except RuntimeError:
+            pass
 
 
 def per_chapter_label(value):
@@ -638,6 +698,7 @@ class PlaceholderTextDialog(QDialog):
             self.editor, lambda: core.PLACEHOLDER_TEXT_TOKENS.get(self.name, ()),
             lambda name: core.describe_placeholder(name, _config(self.owner), owner=self.owner))
         self._note_names = (set(core.PLANNER_PLACEHOLDERS) | set(core.IMAGE_PLACEHOLDERS)
+                            | set(core.GIF_PLACEHOLDERS)
                             | set(core.PLACEHOLDER_TOKEN_DESCRIPTIONS) | {item['name'] for item in self.items})
         self.status = QLabel("")
         self.status.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
@@ -991,9 +1052,32 @@ class InteractiveImagesDialog(QDialog):
         layout.addLayout(per_row)
         self.per_chapter.currentTextChanged.connect(self._sync_auto_limit)
 
+        # Media: Images (as before), GIFs or Mixed. GIFs and Mixed are experimental and expensive: a video model
+        # makes a short clip for every picture (the reference images still come from the image model)
+        media_row = QHBoxLayout()
+        media_row.addWidget(QLabel("Media:"))
+        self.media_combo = QComboBox()
+        self.media = _house_combo(self.media_combo)
+        self.media_combo.addItems([label for _value, label in core.MEDIA_OPTIONS])
+        self.media_combo.setCurrentText(media_label(config.get('interactive_images_media', 'images')))
+        self.media.setFixedWidth(260)
+        self.media.setToolTip("Images: pictures from the image model, as always.\n"
+                              "GIFs: a video model makes a short clip for every picture and it is converted to a "
+                              "GIF the book embeds (the clips are kept in the Interactive_Images/videos folder). "
+                              "Experimental and expensive.\n"
+                              "Mixed: images, with a GIF instead on the chapters the GIF skip range picks.")
+        media_row.addWidget(self.media)
+        media_hint = QLabel("GIFs and Mixed are experimental and expensive: every GIF is a paid video request")
+        media_hint.setStyleSheet("color: #f6ad55; font-size: 9pt;")
+        media_hint.setWordWrap(True)
+        media_row.addWidget(media_hint, 1)
+        layout.addLayout(media_row)
+
         # skip range: the API call delay field's input forms and storage (settings_rules, whole numbers)
-        range_row = QHBoxLayout()
-        range_row.addWidget(QLabel("Skip range:"))
+        self.image_range_widget = QWidget()
+        range_row = QHBoxLayout(self.image_range_widget)
+        range_row.setContentsMargins(0, 0, 0, 0)
+        range_row.addWidget(QLabel("Image skip range:"))
         self.skip_range_edit = QLineEdit()
         self.skip_range_edit.setStyleSheet(_LINE_STYLE)
         self.skip_range_edit.setText(core.skip_range_text({
@@ -1012,8 +1096,37 @@ class InteractiveImagesDialog(QDialog):
         range_hint.setStyleSheet("color: gray; font-size: 9pt;")
         range_hint.setWordWrap(True)
         range_row.addWidget(range_hint, 1)
-        layout.addLayout(range_row)
+        layout.addWidget(self.image_range_widget)
         self.skip_range_edit.editingFinished.connect(self._normalize_skip_range)
+
+        # the GIF skip range (GIFs and Mixed): the same field and storage, its own chapters (its own seed)
+        self.gif_range_widget = QWidget()
+        gif_range_row = QHBoxLayout(self.gif_range_widget)
+        gif_range_row.setContentsMargins(0, 0, 0, 0)
+        gif_range_row.addWidget(QLabel("GIF skip range:"))
+        self.gif_skip_range_edit = QLineEdit()
+        self.gif_skip_range_edit.setStyleSheet(_LINE_STYLE)
+        self.gif_skip_range_edit.setText(core.skip_range_text({
+            core.GIF_SKIP_RANGE_KEY: config.get('interactive_images_gif_skip_range', ''),
+            core.GIF_SKIP_RANGE_MAX_KEY: config.get('interactive_images_gif_skip_range_max', '')},
+            core.GIF_SKIP_RANGE_KEY))
+        self.gif_skip_range_edit.setPlaceholderText("blank")
+        self.gif_skip_range_edit.setFixedWidth(80)
+        self.gif_skip_range_edit.setToolTip("Which chapters get a GIF.\n"
+                                            "GIFs: blank = a GIF in every chapter; 10 = every 10th chapter only.\n"
+                                            "Mixed: blank = no GIFs; 10 = a GIF instead of the image in every "
+                                            "10th chapter (the other chapters keep their image).\n"
+                                            "A range like 8-12 makes the gap random between the two (the same "
+                                            "chapters on every run of this book).")
+        gif_range_row.addWidget(self.gif_skip_range_edit)
+        gif_range_hint = QLabel("GIFs: blank = every chapter. Mixed: blank = no GIFs. 10 = a GIF every 10th chapter, "
+                                "8-12 = a random gap")
+        gif_range_hint.setStyleSheet("color: gray; font-size: 9pt;")
+        gif_range_hint.setWordWrap(True)
+        gif_range_row.addWidget(gif_range_hint, 1)
+        layout.addWidget(self.gif_range_widget)
+        self.gif_skip_range_edit.editingFinished.connect(self._normalize_gif_skip_range)
+        self.media_combo.currentTextChanged.connect(self._sync_media)
 
         # The widgets are bound with ``config.get(key, default)`` (defaults = interactive_images_core.DEFAULTS)
         # so the settings schema generator reads these keys, labels and defaults for the mobile settings.
@@ -1064,6 +1177,7 @@ class InteractiveImagesDialog(QDialog):
                 ('planner', "Planner", core.PLANNER_PLACEHOLDERS),
                 ('image', "Image", core.IMAGE_PLACEHOLDERS),
                 ('image_system', "Image system", ()),
+                ('gif', "GIF", core.GIF_PLACEHOLDERS),
                 ('profile', "Character profile", core.PROFILE_PLACEHOLDERS),
                 ('reference', "Character art", core.REFERENCE_PLACEHOLDERS),
                 ('css', "CSS", core.CSS_PLACEHOLDERS)):
@@ -1075,6 +1189,8 @@ class InteractiveImagesDialog(QDialog):
             tabs.addTab(editor, label)
             self.editors[field_name] = editor
         self.editors['image_system'].setPlaceholderText("Optional system prompt for the image request")
+        self.editors['gif'].setToolTip("The request the video model gets for each GIF (GIFs and Mixed media). "
+                                       "{duration} is the clip length in seconds.")
         layout.addWidget(tabs, 2)
 
         # ---- models -------------------------------------------------------------------------
@@ -1106,6 +1222,57 @@ class InteractiveImagesDialog(QDialog):
         except Exception:
             self.keys_btn = None
         grid.addLayout(image_row)
+        # GIF mode: the video model, its key pool (the Video output mode has none of its own: its requests use the
+        # main key pool, which the button opens) and the clip length / resolution the Video output mode shares
+        self.video_widget = QWidget()
+        video_box = QVBoxLayout(self.video_widget)
+        video_box.setContentsMargins(0, 0, 0, 0)
+        video_row = QHBoxLayout()
+        video_row.addWidget(QLabel("Video model:"))
+        self.video_model_combo = QComboBox()
+        _model_combo(self.video_model_combo, "The main model when it is a video model")
+        self.video_model_combo.setEditText(str(config.get('interactive_images_video_model', '') or ''))
+        self.video_model = self.video_model_combo
+        video_row.addWidget(self.video_model, 1)
+        try:
+            from multi_api_key_manager import create_preview_pool_button
+            self.video_keys_btn = create_preview_pool_button(
+                self, owner, 'video', "🔑 Video Keys",
+                "Video requests use the main API key pool (the Video output mode has no pool of its own): "
+                "opens the Multi API Key Manager.")
+            video_row.addWidget(self.video_keys_btn)
+        except Exception:
+            self.video_keys_btn = None
+        video_box.addLayout(video_row)
+        clip_row = QHBoxLayout()
+        clip_row.addWidget(QLabel("Video duration:"))
+        self.video_duration_combo = QComboBox()
+        self.video_duration = _house_combo(self.video_duration_combo)
+        self.video_duration_combo.addItems(list(iim.VIDEO_DURATIONS))
+        self.video_duration_combo.setCurrentText(video_setting(owner, core.VIDEO_DURATION_KEY))
+        self.video_duration.setFixedWidth(84)
+        self.video_duration.setToolTip("Seconds per clip (shared with Other Settings > Video Duration; "
+                                       "depends on the video model)")
+        clip_row.addWidget(self.video_duration)
+        clip_row.addWidget(QLabel("seconds"))
+        clip_row.addSpacing(8)
+        clip_row.addWidget(QLabel("Video resolution:"))
+        self.video_resolution_combo = QComboBox()
+        self.video_resolution = _house_combo(self.video_resolution_combo)
+        self.video_resolution_combo.addItems(list(iim.VIDEO_RESOLUTIONS))
+        self.video_resolution_combo.setCurrentText(video_setting(owner, core.VIDEO_RESOLUTION_KEY))
+        self.video_resolution.setFixedWidth(100)
+        self.video_resolution.setToolTip("Clip resolution (shared with Other Settings > Video Resolution). A route "
+                                         "that cannot make it uses the nearest one it can; the GIF is scaled "
+                                         "down from it.")
+        clip_row.addWidget(self.video_resolution)
+        clip_row.addStretch(1)
+        video_box.addLayout(clip_row)
+        grid.addWidget(self.video_widget)
+        self.video_duration_combo.currentTextChanged.connect(
+            lambda text: set_video_setting(owner, core.VIDEO_DURATION_KEY, text))
+        self.video_resolution_combo.currentTextChanged.connect(
+            lambda text: set_video_setting(owner, core.VIDEO_RESOLUTION_KEY, text))
         self.ref_warning = QLabel("")
         self.ref_warning.setStyleSheet("color: #f6ad55; font-size: 9pt;")
         self.ref_warning.setWordWrap(True)
@@ -1210,6 +1377,15 @@ class InteractiveImagesDialog(QDialog):
         self._show_selected()
         self._update_reference_warning()
         self._sync_ratios_button()
+        self._sync_media()
+
+    def _sync_media(self, *_args):
+        """The ranges and the video settings that matter for the Media mode: the image range with Images and Mixed,
+        the GIF range and the video settings with GIFs and Mixed."""
+        media = core.normalize_media(self.media.currentText())
+        self.image_range_widget.setVisible(core.makes_images(media))
+        self.gif_range_widget.setVisible(core.makes_gifs(media))
+        self.video_widget.setVisible(core.makes_gifs(media))
 
     def _placeholder_value(self, field, name):
         """What ``{name}`` of the ``field`` prompt says now: the settings as this dialog shows them, the book
@@ -1272,6 +1448,15 @@ class InteractiveImagesDialog(QDialog):
             shown = core.skip_range_text(values)
             if text != shown:
                 self.skip_range_edit.setText(shown)
+
+    def _normalize_gif_skip_range(self):
+        """The GIF skip range edited: normalised like the image range."""
+        text = self.gif_skip_range_edit.text()
+        values = core.skip_range_values(text, core.GIF_SKIP_RANGE_KEY)
+        if values is not None:
+            shown = core.skip_range_text(values, core.GIF_SKIP_RANGE_KEY)
+            if text != shown:
+                self.gif_skip_range_edit.setText(shown)
 
     def _sync_auto_limit(self, *_args):
         """The Auto limit only matters with Auto."""
@@ -1347,7 +1532,11 @@ class InteractiveImagesDialog(QDialog):
                            (IMAGE_WORKERS_KEY, core.normalize_image_workers(self.image_workers.currentText())),
                            ('interactive_images_art_style', self.art_style.text().strip()),
                            ('interactive_images_include_gender', bool(self.gender_cb.isChecked())),
-                           ('interactive_images_max_references', int(self.max_refs.value()))):
+                           ('interactive_images_max_references', int(self.max_refs.value())),
+                           ('interactive_images_media', core.normalize_media(self.media.currentText())),
+                           ('interactive_images_video_model', self.video_model.currentText().strip()),
+                           (core.VIDEO_DURATION_KEY, self.video_duration.currentText()),
+                           (core.VIDEO_RESOLUTION_KEY, self.video_resolution.currentText())):
             scratch[key] = value
         for field_name, key in zip(core.InteractiveImagesProfiles.FIELDS, core.InteractiveImagesProfiles.RUNTIME_KEYS):
             editor = self.editors.get(field_name)
@@ -1400,11 +1589,22 @@ class InteractiveImagesDialog(QDialog):
         if skip_range is not None:   # (invalid text never gets here: _save_all stops first)
             config['interactive_images_skip_range'] = skip_range[core.SKIP_RANGE_KEY]
             config['interactive_images_skip_range_max'] = skip_range[core.SKIP_RANGE_MAX_KEY]
+        gif_range = core.skip_range_values(self.gif_skip_range_edit.text(), core.GIF_SKIP_RANGE_KEY)
+        if gif_range is not None:
+            config[core.GIF_SKIP_RANGE_KEY] = gif_range[core.GIF_SKIP_RANGE_KEY]
+            config[core.GIF_SKIP_RANGE_MAX_KEY] = gif_range[core.GIF_SKIP_RANGE_MAX_KEY]
+        config['interactive_images_media'] = core.normalize_media(self.media.currentText())
+        config['interactive_images_video_model'] = self.video_model.currentText().strip()
+        set_video_setting(self.owner, core.VIDEO_DURATION_KEY, self.video_duration.currentText())
+        set_video_setting(self.owner, core.VIDEO_RESOLUTION_KEY, self.video_resolution.currentText())
 
     def _save_all(self):
         if core.skip_range_values(self.skip_range_edit.text()) is None:
             # the API call delay field's Save check and message
-            QMessageBox.critical(self, "Invalid Input", "Please enter a valid number for Skip range")
+            QMessageBox.critical(self, "Invalid Input", "Please enter a valid number for Image skip range")
+            return
+        if core.skip_range_values(self.gif_skip_range_edit.text(), core.GIF_SKIP_RANGE_KEY) is None:
+            QMessageBox.critical(self, "Invalid Input", "Please enter a valid number for GIF skip range")
             return
         self.apply_settings()
         if not self._save_profile():
@@ -3699,11 +3899,13 @@ class ImagesFilePanel(QWidget):
                 item.setText(row.display)
             item.setForeground(QColor(row.color))
             item.setData(Qt.UserRole, row.status)
-            item.setToolTip(row.error or ipc.STATUS_LABELS.get(row.status, row.status))
+            item.setToolTip((f"{ipc.MEDIA_NAMES[row.media]}: " if row.media else '')
+                            + (row.error or ipc.STATUS_LABELS.get(row.status, row.status)))
             item.setSelected(row.key in selected)
         self._rows = rows
         stats = ipc.image_stats(self.model, rows)
-        self.total_label.setText(f"Total: {stats['total']} | Images: {stats['images']} | ")
+        self.total_label.setText(f"Total: {stats['total']} | {ipc.MEDIA_ICONS['image']} Images: "
+                                 f"{stats['still_images']} | {ipc.MEDIA_ICONS['gif']} GIFs: {stats['gifs']} | ")
         for group, (label, text) in self.stats_labels.items():
             label.setText(f"{text}: {stats.get(group, 0)}")
         self.stats = stats

@@ -97,6 +97,14 @@ Chapter: {chapter_title}
 
 DEFAULT_INTERACTIVE_IMAGES_IMAGE_SYSTEM_PROMPT = ""
 
+# GIF mode: the request the video model gets for each scene (DRAFT wording, pending the owner's approval).
+DEFAULT_INTERACTIVE_IMAGES_GIF_PROMPT = """Animate this scene as a {duration}-second clip.
+Art style: {art_style}
+{scene_prompt}
+Characters: {characters}
+{reference_list}
+Show action and scenery only: no voiceover, narration, dialogue, music, subtitles or on-screen text. Characters never look at or face the camera (no fourth-wall breaks)."""
+
 DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT = """Art style: {art_style}
 {scene_prompt}
 Simple, natural poses: standing or sitting, legs straight, hands relaxed with five fingers each and little detail, or out of frame. No hand-holding.

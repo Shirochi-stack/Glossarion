@@ -120,6 +120,17 @@ def _create_preview_pool_button(gui, pool_name: str, text: str, tooltip: str = N
     return create_preview_pool_button(pool_parent, gui, pool_name, text, tooltip)
 
 
+def _sync_interactive_images_video(gui):
+    """Interactive Images' GIF mode shares the video duration and resolution: an open Interactive Images dialog
+    follows a change made here (nothing to do when that window was never opened)."""
+    module = sys.modules.get('interactive_images_gui')
+    if module is not None:
+        try:
+            module.sync_video_widgets(gui)
+        except Exception:
+            pass
+
+
 # Import dependencies for RotatableLabel
 from PySide6.QtCore import Property, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QTransform
@@ -12853,6 +12864,7 @@ def _create_image_translation_section(self, parent):
     self.video_duration_label = _dur_label
     duration_h.addWidget(_dur_label)
     duration_combo = QComboBox()
+    self.video_duration_combo = duration_combo   # Interactive Images' GIF mode shares this setting
     duration_combo.addItems(["5", "10", "15", "20", "30", "60"])
     duration_combo.setFixedWidth(80)
     duration_combo.setStyleSheet("""
@@ -12873,8 +12885,10 @@ def _create_image_translation_section(self, parent):
     def _on_duration_changed(text):
         try:
             self.nanogpt_video_duration_var = text
+            self.config['nanogpt_video_duration'] = text
         except Exception:
             pass
+        _sync_interactive_images_video(self)
     duration_combo.currentTextChanged.connect(_on_duration_changed)
     duration_h.addWidget(duration_combo)
     _dur_unit = QLabel("seconds")
@@ -12895,7 +12909,8 @@ def _create_image_translation_section(self, parent):
     self.video_resolution_label = _vid_res_label
     vid_res_h.addWidget(_vid_res_label)
     vid_res_combo = QComboBox()
-    vid_res_combo.addItems(["360p", "480p", "720p", "1080p"])
+    self.video_resolution_combo = vid_res_combo   # Interactive Images' GIF mode shares this setting
+    vid_res_combo.addItems(["240p", "360p", "480p", "540p", "720p", "1080p", "1440p", "2160p"])
     vid_res_combo.setFixedWidth(100)
     vid_res_combo.setStyleSheet("""
         QComboBox::down-arrow { image: none; width: 12px; height: 12px; border: none; }
@@ -12913,8 +12928,10 @@ def _create_image_translation_section(self, parent):
     def _on_vid_res_changed(text):
         try:
             self.nanogpt_video_resolution_var = text
+            self.config['nanogpt_video_resolution'] = text
         except Exception:
             pass
+        _sync_interactive_images_video(self)
     vid_res_combo.currentTextChanged.connect(_on_vid_res_changed)
     vid_res_h.addWidget(vid_res_combo)
     vid_res_h.addStretch()

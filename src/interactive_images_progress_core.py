@@ -37,6 +37,9 @@ STATUS_ICONS = {
     'stale': '🕒',
     'not_built': '⬜',
 }
+#: What a row's pictures are: ``image`` or ``gif`` (GIF mode; ``''`` = nothing planned, a skipped chapter).
+MEDIA_ICONS = {'image': '🖼', 'gif': '🎞'}
+MEDIA_NAMES = {'image': 'Image', 'gif': 'GIF'}
 STATUS_LABELS = {
     'completed': 'Completed',
     'css_only': 'Styles only',
@@ -191,7 +194,9 @@ def _stem(name):
 def glossary_skip_rules(config=None, owner=None):
     """The glossary's skip rules as ``{'skip_title_header_only': bool, 'special': settings, 'image_skip_range':
     (min, max)}``: what glossary extraction skips, read from the user's settings the way the glossary run reads
-    them, plus the Interactive Images skip range (:func:`interactive_images_core.skip_range`; (1, 1) = none).
+    them, plus the Interactive Images skip ranges (:func:`interactive_images_core.skip_range`; (1, 1) = none) and the
+    Media mode that decides which of them applies (``image_skip_range``, ``gif_skip_range``, ``gif_range_set``
+    -- a blank GIF range means no GIFs in Mixed -- and ``media``).
 
     ``owner`` (the desktop window or a HeadlessOwner): its own run-environment values; otherwise the
     ``config`` keys (the mobile app's snapshot). Neither: the defaults (title/header-only skipped, special
@@ -221,7 +226,10 @@ def glossary_skip_rules(config=None, owner=None):
     # the Interactive Images skip range rides along: every caller (runner, both progress views) already reads these
     # rules from the same settings, so they agree on which chapters it leaves out
     return {'skip_title_header_only': bool(skip_title), 'special': special,
-            'image_skip_range': core.skip_range(config)}
+            'image_skip_range': core.skip_range(config),
+            'gif_skip_range': core.skip_range(config, core.GIF_SKIP_RANGE_KEY),
+            'gif_range_set': core.skip_range_is_set(config, core.GIF_SKIP_RANGE_KEY),
+            'media': core.normalize_media(config.get('interactive_images_media'))}
 
 
 def book_spine(output_dir):
@@ -427,13 +435,23 @@ def open_progress(output_dir, rules=None):
 
 
 def follow_skip_range(model, config):
-    """Give ``model`` the skip range ``config`` holds now (a view kept open while the setting changed); True when it
-    changed, so the view redraws its rows."""
-    wanted = core.skip_range(config)
+    """Give ``model`` the skip ranges and the Media mode ``config`` holds now (a view kept open while a setting
+    changed); True when something changed, so the view redraws its rows."""
+    config = config if isinstance(config, dict) else {}
+    wanted = {
+        'image_skip_range': core.skip_range(config),
+        'gif_skip_range': core.skip_range(config, core.GIF_SKIP_RANGE_KEY),
+        'gif_range_set': core.skip_range_is_set(config, core.GIF_SKIP_RANGE_KEY),
+        'media': core.normalize_media(config.get('interactive_images_media')),
+    }
     rules = dict(model.rules if model.rules is not None else glossary_skip_rules())
-    if tuple(rules.get('image_skip_range') or (1, 1)) == wanted:
+    current = {'image_skip_range': tuple(rules.get('image_skip_range') or (1, 1)),
+               'gif_skip_range': tuple(rules.get('gif_skip_range') or (1, 1)),
+               'gif_range_set': bool(rules.get('gif_range_set')),
+               'media': core.normalize_media(rules.get('media'))}
+    if current == wanted:
         return False
-    rules['image_skip_range'] = wanted
+    rules.update(wanted)
     model.rules = rules
     return True
 
@@ -459,6 +477,8 @@ class ImagesRow:
     stale: bool = False
     stored_status: str = ''
     entry: Any = None
+    media: str = ''            # 'image' | 'gif' | '' (skipped: nothing is planned)
+    gifs: int = 0              # how many of ``images`` are GIFs (the rest are still images)
 
 
 def entry_status(model, chapter, entry=None):
@@ -479,19 +499,46 @@ def entry_status(model, chapter, entry=None):
     return status, False
 
 
-def skip_range_left_out(model):
-    """The listed chapters (:func:`chapter_listed`, book order) the skip range of ``model.rules`` leaves out: all but
-    :func:`interactive_images_core.skip_range_picks` of them, seeded with the book's folder name, so the runner and
-    both progress views pick the same chapters on every run, resume and retry. Empty without a skip range."""
-    low, high = (model.rules or {}).get('image_skip_range') or (1, 1)
-    if high <= 1:
-        return set()
+def chapter_media(model):
+    """``{chapter key: 'image' | 'gif' | ''}`` for the listed chapters (:func:`chapter_listed`, book order): what the
+    Media mode and the two skip ranges of ``model.rules`` give each one; '' = left out by a skip range.
+    :func:`interactive_images_core.plan_media` (one function for the runner, both views and the tests), seeded
+    with the book's folder name so every run, resume, retry and view picks the same chapters."""
+    rules = model.rules or {}
     listed = [chapter.key for chapter in model.chapters if chapter_listed(chapter)]
-    return set(listed) - core.skip_range_picks(listed, low, high, core.skip_range_seed(model.output_dir))
+    return core.plan_media(listed, rules.get('media'), rules.get('image_skip_range') or (1, 1),
+                           rules.get('gif_skip_range') or (1, 1), bool(rules.get('gif_range_set')), model.output_dir)
 
 
-def row_display(chapter, status, images, skip=''):
-    count = f"{images} image{'s' if images != 1 else ''}" if images else "no images"
+def skip_range_left_out(model):
+    """The listed chapters (book order) a skip range leaves out under the Media mode: those :func:`chapter_media`
+    gives nothing. Empty without a skip range (Images and GIFs with both ranges blank; Mixed with a blank image
+    range)."""
+    return {key for key, media in chapter_media(model).items() if not media}
+
+
+def entry_media(entry):
+    """``('image' | 'gif' | '', gif count)`` of what a chapter entry built: a completed record with
+    ``media: 'gif'`` is a GIF, any other completed record an image."""
+    if not isinstance(entry, dict):
+        return '', 0
+    done = [image for image in entry.get('images') or () if isinstance(image, dict) and image.get('status') == 'completed']
+    gifs = sum(1 for image in done if image.get('media') == 'gif')
+    if gifs:
+        return 'gif', gifs
+    return ('image' if done else ''), 0
+
+
+def media_text(media, count):
+    """``'2 GIFs'`` / ``'1 image'`` / ``'no images'`` for the row text; ``media`` '' reads as images."""
+    noun = 'GIF' if media == 'gif' else 'image'
+    return f"{count} {noun}{'s' if count != 1 else ''}" if count else f"no {noun}s"
+
+
+def row_display(chapter, status, images, skip='', media=''):
+    count = media_text(media, images)
+    if media:
+        count = f"{MEDIA_ICONS[media]} {count}"
     label = SKIP_LABELS.get(skip, STATUS_LABELS['skipped']) if skip else STATUS_LABELS.get(status, status)
     icon = SKIP_ICONS.get(skip, STATUS_ICONS['skipped']) if skip else STATUS_ICONS.get(status, '⬜')
     return f"{icon} [{chapter.position:03d}] Ch.{chapter.number:>4} │ {chapter.key} │ {count} │ {label}"
@@ -506,29 +553,37 @@ def image_rows(model, chapters=None):
     entries = model.data.get('chapters') or {}
     if chapters is None:
         chapters = [chapter for chapter in model.chapters if chapter_listed(chapter) or chapter_skip(chapter)]
-    left_out = skip_range_left_out(model)
+    planned = chapter_media(model)
     for index, chapter in enumerate(chapters):
         entry = entries.get(chapter.key)
         skip = chapter_skip(chapter)
         status, stale = ('skipped', False) if skip else entry_status(model, chapter, entry)
-        if not skip and chapter.key in left_out and status in SKIP_RANGE_REPLACES:
+        if not skip and chapter.key in planned and not planned[chapter.key] and status in SKIP_RANGE_REPLACES:
             skip, status, stale = SKIP_RANGE_REASON, 'skipped', False
-        images = 0
+        images = gifs = 0
         error = SKIP_LABELS.get(skip, '') if skip else ''
+        built_media = ''
         if isinstance(entry, dict):
             images = sum(1 for image in entry.get('images') or () if image.get('status') == 'completed')
+            built_media, gifs = entry_media(entry)
             error = error or str(entry.get('error') or '')
-        rows.append(ImagesRow('chapter', chapter.key, row_display(chapter, status, images, skip), status,
+        # what the row is: what it built, else what the Media mode and ranges plan for it (a skipped row: nothing)
+        media = '' if skip else (built_media or planned.get(chapter.key, '') or 'image')
+        rows.append(ImagesRow('chapter', chapter.key, row_display(chapter, status, images, skip, media), status,
                               STATUS_COLORS.get(status, 'white'),
                               SKIP_ICONS.get(skip, STATUS_ICONS['skipped']) if skip else STATUS_ICONS.get(status, '⬜'),
                               index, chapter.key, images, error, stale,
-                              str(entry.get('status') or '') if isinstance(entry, dict) else '', entry))
+                              str(entry.get('status') or '') if isinstance(entry, dict) else '', entry,
+                              media, gifs))
     return rows
 
 
 def image_stats(model, rows=None):
-    """``{group: count}`` for :data:`STATUS_GROUPS` plus ``total`` and ``images``. ``total`` counts the chapters
-    that can be built; skipped rows are only in ``skipped``."""
+    """``{group: count}`` for :data:`STATUS_GROUPS` plus ``total``, ``images`` and ``gifs``. ``total`` counts the
+    chapters that can be built; skipped rows are only in ``skipped``. ``images`` counts every picture built (stills
+    and GIFs, so ``built`` and the tab count stay as they were), ``gifs`` the GIFs among them
+    (``still_images`` = the difference); ``gif_chapters`` / ``image_chapters`` count the rows of each type that are
+    not skipped."""
     rows = rows if rows is not None else image_rows(model)
     stats = {group: 0 for group in STATUS_GROUPS}
     for row in rows:
@@ -537,6 +592,11 @@ def image_stats(model, rows=None):
                 stats[group] += 1
     stats['total'] = len(rows) - stats['skipped']
     stats['images'] = sum(row.images for row in rows)
+    stats['gifs'] = sum(row.gifs for row in rows)
+    stats['still_images'] = stats['images'] - stats['gifs']
+    live = [row for row in rows if row.status != 'skipped']
+    stats['gif_chapters'] = sum(1 for row in live if row.media == 'gif')
+    stats['image_chapters'] = sum(1 for row in live if row.media == 'image')
     return stats
 
 
@@ -684,13 +744,21 @@ def delete_entries(output_dir, targets, strip_html=True):
         chapter = chapters.get(key)
         entry = (data.get('chapters') or {}).get(key) or {}
         files = [image.get('file') for image in entry.get('images') or () if image.get('file')]
+        videos = [os.path.basename(str(image.get('video') or '')) for image in entry.get('images') or ()
+                  if image.get('video')]
         if chapter is not None:
             files.extend(core.chapter_images_on_disk(output_dir, chapter.position))
+            videos.extend(core.chapter_videos_on_disk(output_dir, chapter.position))
             if strip_html:
                 strip_chapter_file(chapter.path)
         for name in set(files):
             try:
                 os.remove(os.path.join(core.interactive_dir(output_dir), os.path.basename(name)))
+            except OSError:
+                pass
+        for name in set(videos):   # the GIF mode's kept clips
+            try:
+                os.remove(os.path.join(core.videos_dir(output_dir), name))
             except OSError:
                 pass
         changed += 1
@@ -719,6 +787,8 @@ class GalleryImage:
     characters: List[str] = field(default_factory=list)   # the characters present in the scene
     prompt: str = ''
     aspect_ratio: str = ''
+    media: str = 'image'       # 'image' | 'gif'
+    video: str = ''            # the kept clip's full path (GIF mode; '' = none on disk)
 
     @property
     def caption(self):
@@ -744,9 +814,12 @@ def gallery_images(model):
             if not os.path.isfile(full):
                 continue
             names = image.get('scene') or image.get('characters') or []
+            clip = os.path.join(core.videos_dir(model.output_dir), os.path.basename(str(image.get('video') or '')))
             out.append(GalleryImage(f"{chapter.key}|{name}", chapter.key, chapter.position, chapter.title, index, name,
                                     full, [str(n) for n in names if n], str(image.get('prompt') or ''),
-                                    str(image.get('aspect_ratio') or '')))
+                                    str(image.get('aspect_ratio') or ''),
+                                    'gif' if image.get('media') == 'gif' else 'image',
+                                    clip if image.get('video') and os.path.isfile(clip) else ''))
     out.sort(key=lambda item: (item.chapter_number, item.key, item.index))
     return out
 
@@ -861,6 +934,11 @@ def delete_gallery_images(output_dir, items):
             except OSError as exc:
                 result.skipped.append((item, f"could not delete the file: {exc}"))
                 continue
+            if item.video:   # a GIF's kept clip goes with it
+                try:
+                    os.remove(item.video)
+                except OSError:
+                    pass
             removed.setdefault(key, set()).add(item.file)
             result.deleted += 1
         if key in removed:
@@ -965,7 +1043,26 @@ def open_targets(output_dir, row):
             if os.path.isfile(full):
                 images.append(full)
     key = row.key if isinstance(row, ImagesRow) else str(row)
-    return {'images': images, 'chapter': os.path.join(output_dir, key), 'folder': folder}
+    videos = []
+    for image in entry.get('images') or ():
+        name = os.path.basename(str(image.get('video') or ''))
+        if name and image.get('status') == 'completed':
+            full = os.path.join(core.videos_dir(output_dir), name)
+            if os.path.isfile(full):
+                videos.append(full)
+    return {'images': images, 'chapter': os.path.join(output_dir, key), 'folder': folder, 'videos': videos}
+
+
+def videos_for_rows(output_dir, rows):
+    """The kept video clips (full paths, row then record order) of ``rows``: what an "Export videos" action hands
+    to the share / save helpers. [] when none exist (the action is then disabled)."""
+    seen, out = set(), []
+    for row in rows or ():
+        for path in open_targets(output_dir, row)['videos']:
+            if path not in seen:
+                seen.add(path)
+                out.append(path)
+    return out
 
 
 def plan_text(row):
@@ -1011,7 +1108,8 @@ __all__ = [
     'reload_progress', 'set_book_info', 'set_entry', 'set_status', 'strip_chapter_file', 'tab_count_text',
     'translated_chapters', 'translation_completed', 'write_json_atomic', 'write_text_atomic',
     'book_spine', 'chapter_skip_reason', 'glossary_skip_rules', 'chapter_skip', 'SKIP_ICONS', 'SKIP_LABELS',
-    'SKIP_RANGE_REASON', 'skip_range_left_out', 'skip_range_keys', 'follow_skip_range',
+    'SKIP_RANGE_REASON', 'skip_range_left_out', 'skip_range_keys', 'follow_skip_range', 'chapter_media',
+    'entry_media', 'media_text', 'videos_for_rows', 'MEDIA_ICONS', 'MEDIA_NAMES',
     'GalleryDeleteResult', 'GalleryImage', 'delete_gallery_images', 'gallery_chapters', 'gallery_characters',
     'gallery_delete_confirmation', 'gallery_filter', 'gallery_images', 'gallery_thumbnail',
 ]

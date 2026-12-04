@@ -271,7 +271,7 @@ def test_settings_dialog_skip_range_field(tmp_path, delete_widgets, monkeypatch)
     edit.editingFinished.emit()
     assert edit.text() == '2.5'                                # left for the Save check
     dialog._save_all()
-    assert errors == [("Invalid Input", "Please enter a valid number for Skip range")]
+    assert errors == [("Invalid Input", "Please enter a valid number for Image skip range")]
     assert owner.config[core.SKIP_RANGE_KEY] == 3              # nothing saved
     edit.setText('')
     dialog.apply_settings()
