@@ -6434,6 +6434,30 @@ SETTINGS = {
      'type': 'str',
      'ui_group': 'Models',
      'ui_sites': ('other.meta_data',)},
+    'interactive_images_skip_range': {'default': '',
+     'default_source': 'dialog',
+     'dialog_default': '',
+     'label': 'Skip range:',
+     'origins': ('dialog',),
+     'tooltip': 'Blank = an image in every chapter.\n'
+                '3 = only every 3rd chapter gets images.\n'
+                'A range like 3-7 makes the gap to the next chapter with images random between the '
+                'two (the same chapters on every run of this book).\n'
+                'Chapters left out show as Skipped in the progress.',
+     'type': 'str',
+     'ui_sites': ('other.meta_data',)},
+    'interactive_images_skip_range_max': {'default': '',
+     'default_source': 'dialog',
+     'dialog_default': '',
+     'label': 'Skip range:',
+     'origins': ('dialog',),
+     'tooltip': 'Blank = an image in every chapter.\n'
+                '3 = only every 3rd chapter gets images.\n'
+                'A range like 3-7 makes the gap to the next chapter with images random between the '
+                'two (the same chapters on every run of this book).\n'
+                'Chapters left out show as Skipped in the progress.',
+     'type': 'str',
+     'ui_sites': ('other.meta_data',)},
     'interactive_images_skip_without_glossary': {'default': True,
      'default_source': 'dialog',
      'dialog_default': True,

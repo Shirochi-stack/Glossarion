@@ -925,14 +925,23 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
     chapters = model.chapters
     skipped_here = [chapter for chapter in chapters if chapter.skip_reason and ipc.translation_completed(chapter)
                     and (keys is None or chapter.key in {os.path.basename(str(key)) for key in keys})]
+    rows = ipc.image_rows(model)
     if keys is None:
-        wanted = set(ipc.pending_keys(model))
+        wanted = {row.key for row in rows if ipc.needs_build(row)}
     else:
         wanted = {os.path.basename(str(key)) for key in keys}
+    # the skip range ("3" / "3-7"): the chapters it leaves out get no request, whoever asked (the same rows the
+    # progress views show as Skip Range (Skipped))
+    ranged = [key for key in ipc.skip_range_keys(model, rows) if keys is None or key in wanted]
+    wanted.difference_update(ranged)
     work = [chapter for chapter in chapters if chapter.key in wanted]
     if keys is None:
         for chapter in skipped_here:
             log(f"⏭️ Interactive Images {chapter.key} skipped: {chapter.skip_reason}")
+    if ranged:
+        low, high = rules.get('image_skip_range') or (1, 1)
+        log(f"⏩ Interactive Images skip range {low if high == low else f'{low}-{high}'}: {len(ranged)} chapter(s) "
+            f"left out")
     per_chapter_text = (f"Auto (one per character mentioned, up to {settings.auto_limit})"
                         if settings.per_chapter_auto else str(settings.per_chapter))
     log(f"🖼 Interactive Images: {len(work)} chapter(s), {per_chapter_text} image(s) per chapter, "

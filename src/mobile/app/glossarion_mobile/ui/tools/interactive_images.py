@@ -78,6 +78,8 @@ FILTER_KEYS = ("interactive_images_reference_mode", "interactive_images_referenc
                "interactive_images_profile_max_passages", "interactive_images_reference_auto",
                "interactive_images_skip_without_glossary")
 SKIP_KEY = "interactive_images_skip_without_glossary"
+#: "Skip range" (blank / 3 / 3-7): the Settings page's own tile (``tiles.CountRangeTile``, the delay field's rules)
+SKIP_RANGE_KEY = "interactive_images_skip_range"
 #: Generate references…: the choice -> the runner's steps
 GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile", "art")}
 CHARACTER_THUMB = 192
@@ -521,6 +523,9 @@ class InteractiveImagesScreen(Screen):
         tile = getattr(self, "filter_tiles", {}).get(SKIP_KEY)
         if tile is not None:
             tile.refresh()
+        tile = getattr(self, "range_tiles", {}).get(SKIP_RANGE_KEY)
+        if tile is not None:
+            tile.refresh()
         workers = getattr(self, "image_workers", None)
         if workers is not None and workers.value != values["interactive_images_image_workers"]:
             workers.value = values["interactive_images_image_workers"]
@@ -691,6 +696,7 @@ class InteractiveImagesScreen(Screen):
                                     on_select=lambda e: self.set_value("interactive_images_subjects", e.control.value))
         self.placeholder_rows = ft.Column(spacing=6, tight=True, key="ix-placeholder-rows")
         self.render_placeholders()
+        range_tiles, self.range_tiles = schema_tiles(self.ctx, (SKIP_RANGE_KEY,))
         return self._page([
             card("Characters & scenes", [
                 switch_row(self.gender_switch, "Include gender with character names"),
@@ -707,6 +713,7 @@ class InteractiveImagesScreen(Screen):
                         hint_text("Auto = one per character the chapter mentions, up to the limit. 0 = styles only: "
                                   "classes from the book's interactive stylesheet, no image model")],
                        wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                *range_tiles,
                 self.art_style,
                 hint_text("The look of every picture, sent through {art_style} in the image prompt. An empty text "
                           "removes that line. Stored per profile."),

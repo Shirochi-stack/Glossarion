@@ -240,7 +240,9 @@ CURATED_SECTIONS: tuple = (
                                 "interactive_images_profile_max_passages",
                                 "interactive_images_reference_auto",
                                 "interactive_images_skip_without_glossary",
-                                "interactive_images_image_workers")),
+                                "interactive_images_image_workers",
+                                # its max: the range field's other end (FOLDED_KEYS)
+                                "interactive_images_skip_range", "interactive_images_skip_range_max")),
         ("File names", ("retain_source_extension",)),
         ("Remote images", ("download_remote_image_urls", "remote_image_download_workers",
                            "remote_image_download_interval")),
@@ -325,9 +327,11 @@ VIRTUAL_SPECS: dict = {"context_mode": _context_mode_spec(), "streaming": _strea
 def _folded_keys() -> dict:
     from glossarion_mobile.state.setting_writes import STREAMING_KEY, STREAMING_WRITES
 
-    # an API call delay tile's field takes a range ("5-7"): its max key has no tile of its own
+    # an API call delay tile's field takes a range ("5-7"): its max key has no tile of its own (also the
+    # Interactive Images skip range, "3-7")
     return {**{key: STREAMING_KEY for key in STREAMING_WRITES}, "delay_max": "delay",
-            "qa_scanner_settings.ai_truncation_api_call_delay_max": "qa_scanner_settings.ai_truncation_api_call_delay"}
+            "qa_scanner_settings.ai_truncation_api_call_delay_max": "qa_scanner_settings.ai_truncation_api_call_delay",
+            "interactive_images_skip_range_max": "interactive_images_skip_range"}
 
 
 #: Config keys a virtual control represents on mobile and that get no tile of their own (key -> virtual
