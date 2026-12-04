@@ -1424,36 +1424,27 @@ def test_library_reader_and_glossary_sheets(app_env, monkeypatch, tmp_path, sche
             assert await client.until(lambda: reader.state == "ready", 30), reader.state
             reader.chrome.set_visible(True)
             assert await client.until(lambda: client.find(lambda n: client.key_of(n) == "reader-more"), 10)
-            for key, what in (("reader-more", "Reader ⋯ sheet"), ("reader-search", "Reader search sheet")):
-                await open_and_close_twice(phone, lambda k=key: client.tap(key=k), lambda: _top_dialog(page),
-                                           what=what)
-            # Android back with ⋯ open: the Reader asks before it pops, so only the sheet closes
-            await client.tap(key="reader-more")
-            assert await client.until(lambda: client.showing(_top_dialog(page)))
-            more = _top_dialog(page)
-            assert await client.back() == "modal"
-            assert await client.until(lambda: not client.modals() and not _in_dialogs(page, more)), client.describe()
-            assert_closed(phone, more, what="Reader ⋯ closed by back")
-            assert app.shell.top_screen is reader and not reader.disposed
-            # ⋯ › Bookmarks: the menu makes way for the bookmarks sheet
-            await client.tap(key="reader-more")
-            assert await client.until(lambda: client.showing(_top_dialog(page)))
-            more = _top_dialog(page)
-            await client.tap(key="Bookmarks")
-            assert await client.until(lambda: _top_dialog(page) not in (None, more) and client.showing(_top_dialog(page))
-                                      and len(client.modals()) == 1 and not _in_dialogs(page, more)), client.describe()
-            marks = _top_dialog(page)
-            await client.close_menu()
-            assert await client.until(lambda: not client.modals() and not _in_dialogs(page, marks))
-            assert_closed(phone, marks, what="Reader bookmarks sheet")
-            # ⋯ › Open Book Details: the menu closes and the Book page opens over the Reader
-            await client.tap(key="reader-more")
-            assert await client.until(lambda: client.showing(_top_dialog(page)))
-            more = _top_dialog(page)
+            # ⋮ is the client's own popup menu (this client model does not draw popups: its Settings item is run
+            # as the menu runs it) and Settings / Search are pages on the Reader's own stack: no sheet opens, and
+            # Android back closes the page first (the Reader asks before it pops)
+            async def menu_settings():
+                reader.chrome.settings_item.on_click(None)
+
+            for key, attr, opener in (("reader-more-settings", "settings_page", menu_settings),
+                                      ("reader-search", "search_page", lambda: client.tap(key="reader-search"))):
+                await opener()
+                assert await client.until(lambda a=attr: getattr(reader, a) is not None), (key, client.describe())
+                assert not client.modals() and _top_dialog(page) is None, key
+                assert await client.back() == "confirm"
+                assert await client.until(lambda a=attr: getattr(reader, a) is None and not reader.pages), key
+                assert app.shell.top_screen is reader and not reader.disposed
+            # ⋮ › Settings › Open Book Details: the page closes and the Book page opens over the Reader
+            await menu_settings()
+            assert await client.until(lambda: reader.settings_page is not None)
             await client.tap(key="reader-more-details")
             assert await client.until(lambda: isinstance(app.shell.top_screen, BookPageScreen)
                                       and client.top_route() == app.shell.current_route
-                                      and not client.modals() and not _in_dialogs(page, more), 20), client.describe()
+                                      and not client.modals() and not reader.pages, 20), client.describe()
             book_page = app.shell.top_screen
             # the Book page ⋮ › Translate…: a sheet on the screen a sheet opened
             await open_and_close_twice(phone, lambda: client.menu("Translate…", key="book-menu"),

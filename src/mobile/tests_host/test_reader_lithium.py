@@ -2,12 +2,12 @@
 
 * Pages turn only by swiping: "Tap edges to turn pages" is off by default, and a stored ``tap_zones: true``
   from before is dropped once (``model.migrate_reader_prefs``).
-* The reader settings panel (``AaSheet``): Flow tiles, Theme circles led by Book, Text size as a percent,
-  a chevron for the rest.
+* The reader settings card (``AaSheet``): Flow tiles, as many Theme circles as fit led by Default (⋯ opens the
+  Themes page), Text size as a percent, "All settings" (no chevron: the rest is on the Settings page).
 * Themes are interactive style presets: the Book circle keeps the book's own CSS, a preset circle replaces it
   (also on a book with no style of its own); nothing touches config.json's ``epub_reader_theme`` or
   ``interactive_css_preset``.
-* The mode menu, and Translate / Live view / Book Details in ⋯.
+* The mode menu, and Translate / Live view / Book Details / Share on the Settings page.
 
 Run from src/mobile (mobile venv):
     python -m pytest -p no:cacheprovider -W ignore -o console_output_style=classic tests_host/test_reader_lithium.py
@@ -89,14 +89,26 @@ def test_the_reader_screen_migrates_the_prefs_on_open_and_a_side_tap_only_toggle
 # ---- the settings panel -------------------------------------------------------------------------------
 
 
-def _panel(settings=None, *, double=False, book=False, changes=None, config=None):
+def _panel(settings=None, *, double=False, book=False, changes=None, config=None, **kwargs):
     from glossarion_mobile.ui.reader.aa_sheet import AaSheet
 
     sink = [] if changes is None else changes
     return AaSheet(settings or rm.ReaderSettings(), DESKTOP_THEMES, double_allowed=double, has_book_style=book,
                    presets=rm.style_preset_choices(config or {}),
                    book_colours=("#1f1418", "#f6e7ea") if book else None,
-                   on_change=lambda c, scope: sink.append((c, scope))), sink
+                   on_change=lambda c, scope: sink.append((c, scope)), **kwargs), sink
+
+
+def _walk(control):
+    """Every control under ``control`` (content / controls / leading / trailing / title)."""
+    out = [control]
+    for name in ("content", "leading", "trailing", "title", "subtitle"):
+        child = getattr(control, name, None)
+        if child is not None and not isinstance(child, (str, int, float)):
+            out += _walk(child)
+    for child in getattr(control, "controls", None) or []:
+        out += _walk(child)
+    return out
 
 
 @needs_flet
@@ -124,74 +136,84 @@ def _checked(control):
 
 
 @needs_flet
-def test_theme_circles_are_book_then_one_per_interactive_style_preset_with_a_check_and_a_more_button():
+def test_theme_circles_fit_the_card_default_first_then_the_one_in_use_and_the_recent_ones():
     import flet as ft
     import interactive_css_presets as icp
 
-    sheet, changes = _panel(book=True)
+    from glossarion_mobile.ui.reader.aa_sheet import PANEL_WIDTH, circles_in_view
+
+    opened = []
+    sheet, changes = _panel(book=True, on_themes=lambda: opened.append("themes"))
     names = list(icp.BUILTIN_PRESET_NAMES)
-    assert [c.key for c in sheet.swatch_row.controls] == ["aa-theme-book"] + [f"aa-preset-{i}" for i in range(len(names))]
-    book, *presets = sheet.swatch_row.controls
-    assert book.bgcolor == "#1f1418" and book.tooltip == "Book" and _checked(book)  # nothing forced: the Book
-    assert [c.tooltip for c in presets] == names
-    rose = presets[names.index("Halgakos Rose")]
-    classic = presets[names.index("Classic Book")]
-    assert rose.bgcolor == "#1f1418" and classic.bgcolor == "#fbf8f1"  # each filled with its page colour
-    assert not any(_checked(c) for c in presets)
-    classic.on_click(None)
+    keys = [c.key for c in sheet.swatch_row.controls]
+    assert len(keys) == circles_in_view(PANEL_WIDTH) == 5  # a fixed number that fits: no sideways scrolling
+    assert sheet.swatch_row.scroll is None
+    assert keys == ["aa-theme-book"] + [f"aa-theme-{i}" for i in range(4)]  # then the colour themes in order
+    book = sheet.swatch_row.controls[0]
+    assert book.bgcolor == "#1f1418" and book.tooltip == "Default" and _checked(book)  # nothing forced
+    sheet._pick_preset("Classic Book")
     assert changes == [({"style_preset": "Classic Book"}, "all")]
     sheet.apply_settings(rm.ReaderSettings(style_preset="Classic Book"))
-    book, *presets = sheet.swatch_row.controls
-    assert [_checked(c) for c in presets].count(True) == 1 and _checked(presets[names.index("Classic Book")])
-    assert not _checked(book)
-    book.on_click(None)  # back to the book's own CSS
+    circles = sheet.swatch_row.controls
+    assert len(circles) == 5 and circles[1].key == f"aa-preset-{names.index('Classic Book')}"  # the one in use
+    assert _checked(circles[1]) and circles[1].bgcolor == "#fbf8f1" and not _checked(circles[0])
+    assert [_checked(c) for c in circles].count(True) == 1
+    circles[0].on_click(None)  # back to the book's own CSS
     assert changes[-1] == ({"style_preset": ""}, "all")
-    sheet.apply_settings(rm.ReaderSettings())
+    # while the card is open the circles keep their places: the pick never jumps from under the finger
+    sheet.apply_settings(rm.ReaderSettings(), recent=[rm.style_token("p", "Classic Book")])
+    assert [c.key for c in sheet.swatch_row.controls] == [c.key for c in circles]
     assert _checked(sheet.swatch_row.controls[0])
-    # a preset the Library no longer has (a deleted user preset) counts as the Book
+    # the circles picked last follow the one in use (the card opened again)
+    sheet, changes = _panel(book=True, on_themes=lambda: opened.append("themes"),
+                            recent=[rm.style_token("p", "Halgakos Rose"), rm.style_token("t", DESKTOP_THEMES[3]["name"])])
+    keys = [c.key for c in sheet.swatch_row.controls]
+    assert keys[:3] == ["aa-theme-book", f"aa-preset-{names.index('Halgakos Rose')}", "aa-theme-3"]
+    assert _checked(sheet.swatch_row.controls[0])
+    # a preset the Library no longer has (a deleted user preset) counts as Default
     sheet.apply_settings(rm.ReaderSettings(style_preset="Gone"))
     assert _checked(sheet.swatch_row.controls[0])
-    # the row scrolls sideways, a trailing more button opens the named list
-    assert sheet.swatch_row.scroll == ft.ScrollMode.AUTO
-    assert not sheet.theme_extras.visible and sheet.theme_more.icon == ft.Icons.MORE_HORIZ
+    # ⋯ at the row's end opens the Themes page
+    assert sheet.theme_more.icon == ft.Icons.MORE_HORIZ and sheet.theme_more.tooltip == "Themes"
+    sheet.theme_more.on_click(None)
+    assert opened == ["themes"]
 
 
 @needs_flet
-def test_a_book_without_its_own_style_still_has_the_book_circle_in_the_plain_theme_colours():
+def test_a_book_without_its_own_style_has_a_default_circle_that_picks_the_first_colour_theme():
     sheet, changes = _panel(rm.ReaderSettings(theme=2))
     book = sheet.swatch_row.controls[0]
-    assert book.key == "aa-theme-book" and book.bgcolor == DESKTOP_THEMES[2]["bg"]  # Sepia: what the page shows
+    # Default stands for the plain reader colours (the first colour theme), which is not listed a second time
+    assert book.key == "aa-theme-book" and book.bgcolor == DESKTOP_THEMES[0]["bg"] and not _checked(book)
+    keys = [c.key for c in sheet.swatch_row.controls]
+    assert "aa-theme-0" not in keys and "aa-theme-2" in keys and _checked(sheet.swatch_row.controls[1])
+    book.on_click(None)  # a pick that does something: the first theme, no forced style
+    assert changes == [({"theme": 0, "follow_app_theme": False, "style_preset": ""}, "all")]
+    sheet.apply_settings(rm.ReaderSettings(theme=0))
+    assert _checked(sheet.swatch_row.controls[0])
+    assert [_checked(c) for c in sheet.swatch_row.controls].count(True) == 1
 
 
 @needs_flet
-def test_the_more_list_names_the_presets_the_plain_themes_follow_app_theme_and_the_scope():
+def test_the_card_keeps_only_flow_brightness_theme_and_text_size_with_no_chevron():
     import flet as ft
-    import interactive_css_presets as icp
 
-    config = {"interactive_css_user_presets": {"My Dusk": ".glx-book { background-color: #223344; color: #ddeeff; }"}}
-    sheet, changes = _panel(config=config, book=True)
-    assert [p["name"] for p in sheet.presets][-1] == "My Dusk" and sheet.presets[-1]["bg"] == "#223344"
-    sheet.theme_more.on_click(None)
-    assert sheet.theme_extras.visible and sheet.follow_switch in sheet.theme_extras.controls
-    assert sheet.scope_buttons.selected == ["all"]
-    tiles = {t.key: t for t in sheet.theme_list.controls if isinstance(t, ft.ListTile)}
-    titles = [t.title.value for t in tiles.values()]
-    assert titles[0] == "Book" and titles[1:1 + len(sheet.presets)] == [p["name"] for p in sheet.presets]
-    assert titles[1 + len(sheet.presets):] == [t["name"] for t in DESKTOP_THEMES]  # the plain reader colours
-    assert tiles["aa-list-book"].trailing is not None  # the Book is in use
-    tiles["aa-list-preset-1"].on_click(None)
-    tiles["aa-list-theme-2"].on_click(None)
-    assert changes == [({"style_preset": icp.BUILTIN_PRESET_NAMES[1]}, "all"),
-                       ({"theme": 2, "follow_app_theme": False, "style_preset": ""}, "all")]
-    sheet.apply_settings(rm.ReaderSettings(style_preset=icp.BUILTIN_PRESET_NAMES[1]))
-    tiles = {t.key: t for t in sheet.theme_list.controls if isinstance(t, ft.ListTile)}
-    assert [k for k, t in tiles.items() if t.trailing is not None] == ["aa-list-preset-1"]
-    sheet.follow_switch.on_change(types.SimpleNamespace(control=types.SimpleNamespace(value=True)))
-    assert changes[-1] == ({"follow_app_theme": True, "style_preset": ""}, "all")
-    # the list scrolls inside the card and the card takes the screen's room while it is open
-    assert sheet.column.scroll == ft.ScrollMode.AUTO and sheet.container.height == sheet.max_height
-    sheet.theme_more.on_click(None)
-    assert not sheet.theme_extras.visible and sheet.container.height is None
+    opened = []
+    sheet, _ = _panel(on_all_settings=lambda: opened.append("all"))
+    labels = [c.value for c in sheet.column.controls if isinstance(c, ft.Text)]
+    assert labels == ["Flow", "Theme"]  # no brightness service on the host; Text size sits in its row
+    assert not hasattr(sheet, "expand_button") and not hasattr(sheet, "rest") and not hasattr(sheet, "theme_list")
+    icons = {getattr(c, "icon", None) for c in _walk(sheet.container)}
+    assert ft.Icons.EXPAND_MORE not in icons and ft.Icons.EXPAND_LESS not in icons  # no chevron
+    keys = {getattr(c, "key", None) for c in _walk(sheet.container)}
+    for gone in ("aa-spacing", "aa-margins", "aa-zones", "aa-page-turn", "aa-awake", "aa-progress", "aa-follow",
+                 "aa-scope"):
+        assert gone not in keys, gone
+    assert sheet.all_settings.visible and sheet.all_settings.key == "aa-all-settings"
+    sheet.all_settings.on_click(None)
+    assert opened == ["all"]
+    plain, _ = _panel()
+    assert not plain.all_settings.visible  # optional: only where the Reader has a Settings page
 
 
 @needs_flet
@@ -204,24 +226,6 @@ def test_text_size_is_a_percent_of_14_pt_and_the_setting_stays_in_pt():
     assert changes[-1][0]["font_size"] == 13  # from the panel's own settings (the Reader applies and refreshes it)
     sheet.apply_settings(rm.ReaderSettings(font_size=28))
     assert sheet.size_pill.value == "200%"
-
-
-@needs_flet
-def test_the_chevron_expands_the_rest():
-    import flet as ft
-
-    sheet, _ = _panel()
-    assert not sheet.rest.visible and sheet.expand_button.icon == ft.Icons.EXPAND_MORE
-    assert sheet.brightness_row is None  # no brightness service was given (the host has none)
-    sheet.expand_button.on_click(None)
-    assert sheet.rest.visible and sheet.theme_extras.visible and sheet.expand_button.icon == ft.Icons.EXPAND_LESS
-    assert sheet.container.height == sheet.max_height and sheet.column.scroll == ft.ScrollMode.AUTO
-    for key in ("aa-spacing", "aa-margins", "aa-zones", "aa-page-turn", "aa-awake", "aa-progress"):
-        assert key in [getattr(c, "key", None) for c in sheet.rest.controls], key
-    assert sheet.family in [c.content for c in sheet.rest.controls if isinstance(c, ft.Container)]
-    assert sheet.scope_buttons in [c for row in sheet.theme_extras.controls for c in getattr(row, "controls", [row])]
-    sheet.expand_button.on_click(None)
-    assert not sheet.rest.visible and sheet.container.height is None and sheet.column.scroll is None
 
 
 @needs_flet
@@ -247,9 +251,8 @@ def test_the_panel_opens_closes_and_keeps_the_scope_contract(novel):
         # on_change / scope: "This book" overrides stay out of config.json
         screen.open_aa()
         sheet = screen.aa_sheet
-        sheet.scope = "book"
-        sheet.scope_buttons.selected = ["book"]
-        sheet._on_scope(types.SimpleNamespace(control=sheet.scope_buttons))
+        screen._on_scope("book")  # picked on the Settings page: the card follows
+        assert sheet.scope == "book"
         sheet._pick_theme(4)
         screen._flush_style()
         assert screen.settings.theme == 4 and screen.settings.style_preset == ""
@@ -279,11 +282,13 @@ def test_picking_a_preset_builds_the_page_again_and_is_saved_in_the_reader_prefs
         screen.open_aa()
         sheet = screen.aa_sheet
         names = [p["name"] for p in sheet.presets]
-        sheet.swatch_row.controls[1 + names.index("Classic Book")].on_click(None)
+        sheet._pick_preset("Classic Book")
         await asyncio.sleep(0.05)
         assert screen.settings.style_preset == "Classic Book" and len(renders) == 1  # the page is built again
         assert screen.theme["bg"] == "#fbf8f1" and screen.theme["fg"] == "#2b2620"  # the strips around it follow
-        assert sheet.swatch_row.controls[1 + names.index("Classic Book")].content is not None  # the check moved
+        circle = sheet.swatch_row.controls[1]
+        assert circle.key == f"aa-preset-{names.index('Classic Book')}" and _checked(circle)  # the check moved
+        assert screen._recent_styles()[0] == rm.style_token("p", "Classic Book")  # remembered for the card
         screen._flush_style()
         assert screen.deps.prefs.get("reader_prefs")["style_preset"] == "Classic Book"
         assert not any(k in w for w in screen.deps.config.writes
@@ -292,13 +297,12 @@ def test_picking_a_preset_builds_the_page_again_and_is_saved_in_the_reader_prefs
         await asyncio.sleep(0.05)
         assert screen.settings.style_preset == "" and screen.theme["bg"] == DESKTOP_THEMES[0]["bg"]
         assert len(renders) == 2
-        sheet.scope = "book"  # "This book": a book override, nothing in the All books prefs
-        sheet.scope_buttons.selected = ["book"]
-        sheet._on_scope(types.SimpleNamespace(control=sheet.scope_buttons))
-        sheet.swatch_row.controls[1 + names.index("Dark Fantasy")].on_click(None)
+        screen._on_scope("book")  # "This book": a book override, nothing in the All books prefs
+        sheet._pick_preset("Dark Fantasy")
         screen._flush_style()
         assert screen.deps.prefs.reader_book_settings("ab12cd34ef56") == {"style_preset": "Dark Fantasy"}
-        assert screen.deps.prefs.get("reader_prefs")["style_preset"] == "Classic Book"
+        # the Default pick made for All books before the switch was saved there, not folded into This book
+        assert screen.deps.prefs.get("reader_prefs")["style_preset"] == ""
         screen.dispose()
 
     asyncio.run(scenario())
@@ -432,8 +436,8 @@ def _chrome():
     from glossarion_mobile.ui.reader.chrome import ReaderChrome
 
     noop = lambda *a: None  # noqa: E731
-    return ReaderChrome(on_back=noop, on_mode=noop, on_search=noop, on_more=noop, on_chapters=noop,
-                        on_settings=noop, on_slider=noop)
+    return ReaderChrome(on_back=noop, on_mode=noop, on_search=noop, on_chapters=noop, on_settings=noop,
+                        on_slider=noop)
 
 
 @needs_flet
@@ -475,21 +479,22 @@ def test_the_bottom_strip_shows_the_page_or_the_percent_and_the_slider_moves_the
 
 
 @needs_flet
-def test_more_has_translate_live_view_and_book_details(novel):
+def test_the_settings_page_has_translate_live_view_book_details_and_share(novel):
     from test_reader import _screen
 
     async def scenario():
         screen = _screen(novel, route="/reader/ab12cd34ef56?ch=1")
         await screen.open()
-        labels = [i.label for i in screen.open_more().items]
-        assert labels[:2] == ["Translate this chapter", "Open Book Details"]  # chapter 2 is not translated yet
-        assert {"Bookmarks", "Add bookmark here", "Share chapter"} <= set(labels)
-        translate = screen.open_more().items[0]
+        labels = [i.label for i in screen.reader_actions()]
+        assert labels == ["Translate this chapter", "Open Book Details", "Share chapter"]  # ch 2 not translated yet
+        translate = screen.reader_actions()[0]
         assert translate.icon == "TRANSLATE" and translate.key == "reader-more-translate"
         screen.live = types.SimpleNamespace(active=True, panel=types.SimpleNamespace(show=lambda *a: None))
-        live = screen.open_more().items[0]
-        assert live.label == "Live view" and live.key == "reader-more-live"  # one tap from ⋯ while a run is open
+        live = screen.reader_actions()[0]
+        assert live.label == "Live view" and live.key == "reader-more-live"
         screen.live = None
+        page = screen.open_settings_page()
+        assert [i.label for i in page.items] == labels
         screen.dispose()
 
     asyncio.run(scenario())
@@ -601,15 +606,14 @@ def test_the_bars_and_the_card_take_the_colours_of_a_preset_the_book_style_and_t
         screen.open_aa()
         sheet = screen.aa_sheet
         assert sheet.colours == chrome.colours and sheet.container.bgcolor == chrome.colours[0]
-        names = [p["name"] for p in sheet.presets]
-        sheet.swatch_row.controls[1 + names.index("Cyberpunk Neon")].on_click(None)
+        sheet._pick_preset("Cyberpunk Neon")
         await asyncio.sleep(0.05)
         neon = rm.bar_colours("#0b0b12", "#d9e6f2")
         assert chrome.colours == neon and chrome.top.bgcolor == neon[0] and chrome.chapter_title.color == neon[1]
         assert chrome.top.theme_mode.value == "dark" and chrome.slider.active_color == neon[1]
         assert sheet.colours == neon and sheet.container.theme_mode.value == "dark"
         assert screen.page_slot.bgcolor == "#0b0b12" and screen.body.bgcolor == "#0b0b12"
-        sheet.swatch_row.controls[1 + names.index("Classic Book")].on_click(None)
+        sheet._pick_preset("Classic Book")
         await asyncio.sleep(0.05)
         assert chrome.colours == rm.bar_colours("#fbf8f1", "#2b2620") and chrome.top.theme_mode.value == "light"
         # back to Book on a book with its own style (the Book circle colour): the bars take the book's colours
@@ -624,7 +628,7 @@ def test_the_bars_and_the_card_take_the_colours_of_a_preset_the_book_style_and_t
         assert screen._page_colours() == ("#1f1418", "#f6e7ea")
         assert chrome.colours == rm.bar_colours("#1f1418", "#f6e7ea") and screen.page_slot.bgcolor == "#1f1418"
         # a forced preset still wins over the book's own style
-        sheet.swatch_row.controls[1 + names.index("Classic Book")].on_click(None)
+        sheet._pick_preset("Classic Book")
         await asyncio.sleep(0.05)
         assert screen._page_colours() == ("#fbf8f1", "#2b2620")
         screen.builder = None
@@ -698,44 +702,33 @@ def test_the_page_sits_between_the_bars_and_a_toggle_never_resizes_it(novel):
     asyncio.run(scenario())
 
 
-def test_the_theme_row_scrolls_only_when_the_selected_circle_is_off_its_first_screen():
-    from glossarion_mobile.ui.reader.aa_sheet import CIRCLE, CIRCLE_GAP, PANEL_WIDTH, circles_in_view, reveal_offset
+def test_the_theme_row_shows_as_many_circles_as_fit_and_never_scrolls():
+    from glossarion_mobile.ui.reader import aa_sheet
+    from glossarion_mobile.ui.reader.aa_sheet import PANEL_WIDTH, circles_in_view
 
-    shown = circles_in_view(PANEL_WIDTH)
-    assert shown == 5  # 360 dp card: padding, the ⋯ button, five whole circles
-    assert circles_in_view(412 - 16) == 6 and circles_in_view(100) == 1
-    for index in range(shown):
-        assert reveal_offset(index, PANEL_WIDTH) is None  # Book stays in view
-    assert reveal_offset(shown, PANEL_WIDTH) == CIRCLE + CIRCLE_GAP  # one step: the selection at the row's end
-    assert reveal_offset(shown + 3, PANEL_WIDTH) == 4 * (CIRCLE + CIRCLE_GAP)
+    assert circles_in_view(PANEL_WIDTH) == 5  # 360 dp card: padding, the ⋯ button, five whole circles
+    assert circles_in_view(412 - 16) == 6 and circles_in_view(300 - 16) == 4 and circles_in_view(100) == 1
+    assert not hasattr(aa_sheet, "reveal_offset")  # the scroll workaround is gone
 
 
 @needs_flet
-def test_the_card_scrolls_its_theme_row_only_for_a_selection_past_the_first_screen(novel):
+def test_the_card_shows_fewer_circles_on_a_narrow_phone_and_any_selection_is_in_view(novel):
     from test_reader import _screen
 
     async def scenario():
         screen = _screen(novel, route="/reader/ab12cd34ef56?ch=1")
         await screen.open()
-        scrolls = []
-
-        async def record(self, **kwargs):
-            scrolls.append(kwargs)
-
         names = [p["name"] for p in rm.style_preset_choices({})]
-        for name, expected in (("Cyberpunk Neon", []), ("Gothic Horror", [{"offset": 4 * 48.0, "duration": 0}])):
-            screen._apply_settings({"style_preset": name}, "all", save=False)
-            screen.open_aa()
-            sheet = screen.aa_sheet
-            assert sheet.card_width == 360 and sheet.selected_index() == 1 + names.index(name)
-            sheet.swatch_row.scroll_to = types.MethodType(record, sheet.swatch_row)
-            await sheet.reveal_selected()
-            assert scrolls == expected, name
-            scrolls.clear()
-            screen.close_aa()
-        screen.page.width = 380  # a narrow phone: the card is the screen less its margins
+        screen._apply_settings({"style_preset": "Gothic Horror"}, "all", save=False)  # far down the preset list
         screen.open_aa()
-        assert screen.aa_sheet.card_width == 380 - 16 and screen.aa_sheet.container.width is None
+        sheet = screen.aa_sheet
+        assert sheet.card_width == 360 and len(sheet.swatch_row.controls) == 5
+        assert sheet.selected_index() == 1 and sheet.swatch_row.controls[1].key == f"aa-preset-{names.index('Gothic Horror')}"
+        screen.close_aa()
+        screen.page.width = 300  # a narrow phone: the card is the screen less its margins
+        screen.open_aa()
+        assert screen.aa_sheet.card_width == 300 - 16 and screen.aa_sheet.container.width is None
+        assert len(screen.aa_sheet.swatch_row.controls) == 4
         screen.close_aa()
         screen.dispose()
 

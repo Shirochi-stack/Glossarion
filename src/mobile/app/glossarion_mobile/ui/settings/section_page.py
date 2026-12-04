@@ -143,6 +143,30 @@ def static_row(title: str, reason: str, detail: str = "") -> ft.Control:
     )
 
 
+def section_actions(target: Callable[[], "SectionPage"], *, reset_label: str = "Reset this section to defaults",
+                    key: Optional[str] = None) -> tuple:
+    """``(search button, ⋯ menu)`` of a settings page's app bar: search, and Save now · Discard changes since opening
+    · Reset to defaults, each acting on ``target()`` (the page, or the tab a merged page shows). ``key``: the
+    controls' key prefix."""
+    search_button = ft.IconButton(icon=ft.Icons.SEARCH, tooltip="Search settings",
+                                  on_click=lambda e: target().open_search(e), size_constraints=HIT_TARGET,
+                                  key=f"{key}-search" if key else None)
+    menu = ft.PopupMenuButton(
+        icon=ft.Icons.MORE_VERT,
+        tooltip="More",
+        items=[
+            ft.PopupMenuItem(content="Save now", icon=ft.Icons.SAVE_OUTLINED,
+                             on_click=lambda e: target().ctx.spawn(target()._on_save_now(e))),
+            ft.PopupMenuItem(content="Discard changes since opening", icon=ft.Icons.UNDO,
+                             on_click=lambda e: target()._on_discard(e)),
+            ft.PopupMenuItem(content=reset_label, icon=ft.Icons.RESTART_ALT,
+                             on_click=lambda e: target()._on_reset_section(e)),
+        ],
+        key=f"{key}-menu" if key else None,
+    )
+    return search_button, menu
+
+
 class SectionPage(Screen):
     def __init__(self, match: Optional[RouteMatch], ctx: Any, *, section_id: Optional[str] = None,
                  window_size: int = WINDOW_SIZE) -> None:
@@ -272,18 +296,7 @@ class SectionPage(Screen):
         return ft.Column(controls, spacing=tokens.SPACING["sm"], expand=True)
 
     def actions(self) -> list[ft.Control]:
-        self.search_button = ft.IconButton(icon=ft.Icons.SEARCH, tooltip="Search settings", on_click=self.open_search,
-                                           size_constraints=HIT_TARGET)
-        self.menu = ft.PopupMenuButton(
-            icon=ft.Icons.MORE_VERT,
-            tooltip="More",
-            items=[
-                ft.PopupMenuItem(content="Save now", icon=ft.Icons.SAVE_OUTLINED, on_click=self._on_save_now),
-                ft.PopupMenuItem(content="Discard changes since opening", icon=ft.Icons.UNDO, on_click=self._on_discard),
-                ft.PopupMenuItem(content="Reset this section to defaults", icon=ft.Icons.RESTART_ALT,
-                                 on_click=self._on_reset_section),
-            ],
-        )
+        self.search_button, self.menu = section_actions(lambda: self)
         return [self.search_button, self.menu]
 
     # ---- window ------------------------------------------------------------------------------

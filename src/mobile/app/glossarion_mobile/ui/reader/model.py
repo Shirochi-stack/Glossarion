@@ -82,11 +82,24 @@ __all__ = [
     "mode_availability",
     "migrate_reader_prefs",
     "percent_for_size",
+    "highlight_css",
     "style_preset_choices",
     "preset_stylesheet",
     "page_colours",
     "bar_colours",
     "colour_is_dark",
+    "circle_choices",
+    "custom_themes",
+    "CUSTOM_THEMES_KEY",
+    "HIDE_BARS_CHOICES",
+    "hide_bars_label",
+    "RECENT_STYLES_KEY",
+    "remember_style",
+    "stored_custom_themes",
+    "style_token",
+    "theme_dark",
+    "theme_list",
+    "unique_theme_name",
     "BASE_FONT_SIZE",
     "READER_PREFS_VERSION",
     "override_css",
@@ -197,8 +210,17 @@ MOBILE_DEFAULTS = {
     "show_progress": True,
     "lightweight": False,
     "margins": 16,  # dp of horizontal page padding (UI_SPEC: 16-20 dp)
+    "hide_bars_after": 4,  # seconds without a tap before the bars hide (0: never; ``HIDE_BARS_CHOICES``)
 }
 MARGIN_RANGE = (8, 40)
+#: Settings › Navigation › "Hide bars after": Off, then seconds.
+HIDE_BARS_CHOICES = (0, 3, 4, 6, 10)
+#: config.json: the reader's own colour themes (``custom_themes``), after the built-in ``READER_THEMES``.
+CUSTOM_THEMES_KEY = "epub_reader_custom_themes"
+#: Prefs ``reader_prefs``: the theme circles picked last, newest first (``style_token``), for the card's row.
+RECENT_STYLES_KEY = "recent_styles"
+MAX_RECENT_STYLES = 8
+MAX_CUSTOM_THEMES = 40
 READER_PREFS_VERSION = 2  # 2: tap-zone paging became opt-in (see ``migrate_reader_prefs``)
 BASE_FONT_SIZE = 14  # pt; the text-size control shows the size as a percent of this (14 pt = 100 %)
 #: One page turn's slide (the paged page, and a chapter page entering from the side it was turned from).
@@ -258,6 +280,7 @@ class ReaderSettings:
     show_progress: bool = MOBILE_DEFAULTS["show_progress"]
     lightweight: bool = MOBILE_DEFAULTS["lightweight"]
     margins: int = MOBILE_DEFAULTS["margins"]
+    hide_bars_after: int = MOBILE_DEFAULTS["hide_bars_after"]
     overridden: frozenset = field(default_factory=frozenset)  # keys set for "This book"
 
     @property
@@ -290,7 +313,19 @@ def coerce_setting(key: str, value: Any, theme_count: int = 6) -> Any:
         return _clamp_margin(value)
     if key == "style_preset":
         return str(value or "").strip()
+    if key == "hide_bars_after":
+        try:
+            seconds = int(round(float(value)))
+        except (TypeError, ValueError):
+            return MOBILE_DEFAULTS["hide_bars_after"]
+        return seconds if seconds in HIDE_BARS_CHOICES else MOBILE_DEFAULTS["hide_bars_after"]
     return bool(value)
+
+
+def hide_bars_label(seconds: Any) -> str:
+    """"Off" or "4 s" (Settings › Navigation › Hide bars after)."""
+    value = coerce_setting("hide_bars_after", seconds)
+    return "Off" if value == 0 else f"{value} s"
 
 
 def resolve_settings(
@@ -456,13 +491,196 @@ BAR_SHIFT_DARK = 0.07
 BAR_SHIFT_LIGHT = 0.05
 
 
-def bar_colours(page: Any, text: Any = None) -> tuple:
+#: The bars of a theme whose "Use dark interface" flag goes against its page colour (Themes page).
+DARK_INTERFACE_BARS = ("#202124", "#e8eaed")
+LIGHT_INTERFACE_BARS = ("#f1f3f4", "#202124")
+
+
+def bar_colours(page: Any, text: Any = None, *, dark: Optional[bool] = None) -> tuple:
     """``(bar colour, icon / text colour)`` for the Reader's bars over a page in ``page`` / ``text``: the page
-    colour shifted a little (so the bars still read as bars) and the page's own text colour. Opaque ``#rrggbb``."""
+    colour shifted a little (so the bars still read as bars) and the page's own text colour. Opaque ``#rrggbb``.
+
+    ``dark``: a colour theme's "Use dark interface" flag; when it goes against the page colour (a light page with a
+    dark interface) the bars are the plain dark (light) interface colours instead."""
     bg = (_hex_colour(page) or "#1e1e1e")[:7]
     fg = (_hex_colour(text) or _contrast(bg))[:7]
-    dark = colour_is_dark(bg)
-    return _mix(bg, 255 if dark else 0, BAR_SHIFT_DARK if dark else BAR_SHIFT_LIGHT), fg
+    page_dark = colour_is_dark(bg)
+    if dark is not None and bool(dark) != page_dark:
+        return DARK_INTERFACE_BARS if dark else LIGHT_INTERFACE_BARS
+    return _mix(bg, 255 if page_dark else 0, BAR_SHIFT_DARK if page_dark else BAR_SHIFT_LIGHT), fg
+
+
+def theme_dark(theme: Mapping[str, Any]) -> bool:
+    """A colour theme's interface brightness: its "Use dark interface" flag (custom themes), else its page colour."""
+    if isinstance(theme, Mapping) and "dark" in theme:
+        return bool(theme.get("dark"))
+    return colour_is_dark((theme or {}).get("bg") if isinstance(theme, Mapping) else None)
+
+
+def _theme_name(value: Any) -> str:
+    return " ".join(str(value or "").split())[:40]
+
+
+def unique_theme_name(names: Sequence[str], base: str = "Custom") -> str:
+    """``base``, else ``base 2``, ``base 3``… (case-insensitive against ``names``)."""
+    taken = {str(n).casefold() for n in names}
+    base = _theme_name(base) or "Custom"
+    if base.casefold() not in taken:
+        return base
+    number = 2
+    while f"{base} {number}".casefold() in taken:
+        number += 1
+    return f"{base} {number}"
+
+
+def custom_themes(value: Any, builtin_names: Sequence[str] = ()) -> list:
+    """The stored ``epub_reader_custom_themes`` list, cleaned: ``[{"name", "bg", "fg", "link", "dark", "custom"}]``
+    with readable colours, unique names (a name the built-in themes use gets a number) and at most
+    ``MAX_CUSTOM_THEMES``. Anything unreadable is dropped (an older or newer build's value never breaks the Reader)."""
+    out: list = []
+    names = list(builtin_names)
+    for item in value if isinstance(value, (list, tuple)) else ():
+        if not isinstance(item, Mapping):
+            continue
+        bg = (_hex_colour(item.get("bg")) or "")[:7]
+        if not bg:
+            continue
+        fg = (_hex_colour(item.get("fg")) or _contrast(bg))[:7]
+        link = (_hex_colour(item.get("link")) or fg)[:7]
+        name = unique_theme_name(names, _theme_name(item.get("name")) or "Custom")
+        names.append(name)
+        dark = bool(item["dark"]) if "dark" in item else colour_is_dark(bg)
+        out.append({"name": name, "bg": bg, "fg": fg, "link": link, "heading": fg, "dark": dark, "custom": True,
+                    **theme_surfaces(bg)})
+        if len(out) >= MAX_CUSTOM_THEMES:
+            break
+    return out
+
+
+#: How far a custom theme's code background and border (also the scrollbar thumb) move from its page colour.
+CODE_BG_SHIFT = 0.05
+BORDER_SHIFT = 0.14
+
+
+def theme_surfaces(bg: str) -> dict:
+    """``code_bg`` / ``border`` for a custom theme, from its page colour (lighter on a dark page, darker on a light
+    one), so ``set_theme`` never fills them from the built-in Dark theme on a light custom page."""
+    page = (_hex_colour(bg) or "#1e1e1e")[:7]
+    target = 255 if colour_is_dark(page) else 0
+    return {"code_bg": _mix(page, target, CODE_BG_SHIFT), "border": _mix(page, target, BORDER_SHIFT)}
+
+
+def stored_custom_themes(themes: Sequence[Mapping[str, Any]]) -> list:
+    """What goes to config.json for the custom themes (``custom_themes`` reads it back)."""
+    return [{"name": str(t.get("name") or ""), "bg": str(t.get("bg") or ""), "fg": str(t.get("fg") or ""),
+             "link": str(t.get("link") or ""), "dark": bool(t.get("dark"))}
+            for t in themes if isinstance(t, Mapping) and t.get("custom")]
+
+
+def theme_list(builtin: Sequence[Mapping[str, Any]], custom: Any) -> list:
+    """Every colour theme in index order: the built-in ``READER_THEMES``, then the user's own (``custom_themes``);
+    ``epub_reader_theme`` indexes this list (a desktop without the custom themes falls back to its first theme)."""
+    base = [dict(t) for t in builtin or ()]
+    return base + custom_themes(custom, [str(t.get("name") or "") for t in base])
+
+
+def theme_change(index: int) -> dict:
+    """The change a colour theme pick makes (card circle, Themes page ACTIVE): that theme, no forced interactive style,
+    Follow app theme off."""
+    return {"theme": int(index), "follow_app_theme": False, "style_preset": ""}
+
+
+def style_change(name: str) -> dict:
+    """The change an interactive style pick makes (card circle, Themes page row); ``''`` is Default."""
+    return {"style_preset": str(name or "")}
+
+
+def default_change(has_book_style: bool) -> dict:
+    """The card's Default circle: the book's own style (no forced style) when the book has one, else the first
+    built-in colour theme (the plain reader colours)."""
+    return style_change("") if has_book_style else theme_change(0)
+
+
+def shift_theme_index(index: Any, removed: int) -> int:
+    """A stored theme choice after the theme at ``removed`` was deleted: the same theme one place down, or the first
+    theme when it was the deleted one."""
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return 0
+    if index == removed:
+        return 0
+    return index - 1 if index > removed else index
+
+
+def style_token(kind: str, name: str) -> str:
+    """A theme circle's id in the recent list: ``p:<preset>`` (interactive style) or ``t:<colour theme>``."""
+    return f"{kind}:{name}"
+
+
+def remember_style(recent: Sequence[str], token: str) -> list:
+    """``token`` first, then the others (no repeats), at most ``MAX_RECENT_STYLES``."""
+    out = [token] + [t for t in recent or () if isinstance(t, str) and t != token]
+    return out[:MAX_RECENT_STYLES]
+
+
+def circle_choices(presets: Sequence[Mapping[str, Any]], themes: Sequence[Mapping[str, Any]], settings: "ReaderSettings",
+                   *, recent: Sequence[str] = (), count: int = 5, has_book_style: bool = False,
+                   default_colours: Optional[tuple] = None, pinned: Sequence[str] = ()) -> list:
+    """The settings card's theme circles (no sideways scrolling: ``count`` of them fit): Default (the book's own
+    style, else the reader colours) first, then the one in use, the ones picked last (``recent``), then the colour
+    themes and the interactive style presets in their order. Each is ``{"kind": "default" | "preset" | "theme",
+    "name", "bg", "fg", "index", "selected", "token"}`` (``index``: the preset's / colour theme's place in its list).
+
+    Without a book style, Default stands for the first colour theme (``default_change``), which is then not listed
+    again. ``pinned``: the tokens on the row now (while the card is open), kept in their places when the pick is
+    among them, so a tapped circle never jumps from under the finger."""
+    names = [str(p.get("name") or "") for p in presets]
+    active = settings.style_preset if settings.style_preset in names else ""
+    theme_index = settings.theme if 0 <= settings.theme < len(themes) else 0
+    theme_active = not active and not settings.follow_app_theme and not has_book_style and bool(themes)
+    default_is_theme = not has_book_style and bool(themes)  # Default = the first colour theme
+    by_token: dict = {}
+    for index, preset in enumerate(presets):
+        by_token[style_token("p", names[index])] = {"kind": "preset", "name": names[index], "index": index,
+                                                     "bg": str(preset.get("bg") or "#808080"),
+                                                     "fg": str(preset.get("fg") or "#ffffff")}
+    for index, theme in enumerate(themes):
+        if index == 0 and default_is_theme:
+            continue
+        name = str(theme.get("name") or f"Theme {index + 1}")
+        by_token.setdefault(style_token("t", name), {"kind": "theme", "name": name, "index": index,
+                                                     "bg": str(theme.get("bg") or "#1e1e1e"),
+                                                     "fg": str(theme.get("fg") or "#ffffff")})
+    picked = ""
+    if active:
+        picked = style_token("p", active)
+    elif theme_active and not (default_is_theme and theme_index == 0):
+        picked = style_token("t", str(themes[theme_index].get("name") or f"Theme {theme_index + 1}"))
+    shown = [t for t in pinned or () if isinstance(t, str) and t in by_token]
+    wanted: list = []
+    if shown and (not picked or picked in shown):
+        wanted += shown  # the card is open and the pick is on the row: nothing moves
+    if picked:
+        wanted.append(picked)
+    wanted += [t for t in recent or () if isinstance(t, str)]
+    wanted += [k for k, v in by_token.items() if v["kind"] == "theme"]
+    wanted += [k for k, v in by_token.items() if v["kind"] == "preset"]
+    plain = (themes[0] if default_is_theme else themes[theme_index]) if themes else {}
+    bg, fg = default_colours or (str(plain.get("bg") or "#1e1e1e"), str(plain.get("fg") or "#ffffff"))
+    out = [{"kind": "default", "name": "Default", "index": -1, "bg": bg, "fg": fg, "selected": False, "token": ""}]
+    seen: set = set()
+    for token in wanted:
+        if len(out) >= max(1, int(count)):
+            break
+        if token in by_token and token not in seen:
+            seen.add(token)
+            choice = dict(by_token[token], token=token)
+            choice["selected"] = (choice["kind"] == "preset" and choice["name"] == active) or (
+                choice["kind"] == "theme" and theme_active and choice["index"] == theme_index)
+            out.append(choice)
+    out[0]["selected"] = not any(c["selected"] for c in out[1:])
+    return out
 
 
 def page_colours(css: str) -> Optional[tuple]:
@@ -491,6 +709,19 @@ def preset_stylesheet(config: Optional[Mapping[str, Any]], name: str) -> str:
     presets = _presets()
     css = presets.preset_css(config, name) if name else None
     return presets.stylesheet_text(css)[0] if css else ""
+
+
+def highlight_css() -> list:
+    """The page rules of the reader's highlights (``annotations.HIGHLIGHT_COLOURS`` at 40 % over the page text,
+    a dotted underline on one with a note): part of the live style, so ``applyStyle`` keeps them."""
+    from glossarion_mobile.ui.reader.annotations import HIGHLIGHT_COLOURS
+
+    rules = ["mark.glrdr-hl { color: inherit; background: transparent; border-radius: 2px; padding: 0; }",
+             'mark.glrdr-hl[data-note] { border-bottom: 2px dotted currentColor; }']
+    for name, colour in HIGHLIGHT_COLOURS.items():
+        r, g, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+        rules.append(f'mark.glrdr-hl[data-c="{name}"] {{ background: rgba({r}, {g}, {b}, 0.4); }}')
+    return rules
 
 
 def override_css(theme: Mapping[str, Any], settings: ReaderSettings, *, layout: Optional[str] = None,
@@ -535,6 +766,7 @@ def override_css(theme: Mapping[str, Any], settings: ReaderSettings, *, layout: 
             f"hr {{ border-color: {border} !important; }}",
         ]
     rules.append("mark.glrdr-hit { background: #ffd54f; color: #000; border-radius: 2px; }")
+    rules.extend(highlight_css())
     # Page margins never go inside the device's safe area (notches, rounded corners).
     sides = (f"padding-left: max({margin}px, env(safe-area-inset-left)) !important; "
              f"padding-right: max({margin}px, env(safe-area-inset-right)) !important;")

@@ -769,12 +769,11 @@ def test_native_chapter_turn_slides_the_page_in(novel, monkeypatch):
 
 
 @needs_flet
-def test_aa_sheet_has_the_page_turn_switch():
-    from glossarion_mobile.ui.reader.aa_sheet import AaSheet
+def test_the_settings_page_has_the_page_turn_switch():
+    from glossarion_mobile.ui.reader.settings_page import ReaderSettingsPage
 
     emitted: list = []
-    sheet = AaSheet(rm.ReaderSettings(page_turn=False), R.DESKTOP_THEMES, double_allowed=False,
-                    on_change=lambda changes, scope: emitted.append(changes))
-    assert sheet.turn_switch.label == "Page turn animation" and sheet.turn_switch.value is False
-    sheet.turn_switch.on_change(type("E", (), {"control": type("C", (), {"value": True})()})())
+    page = ReaderSettingsPage(rm.ReaderSettings(page_turn=False), on_change=lambda changes, scope: emitted.append(changes))
+    assert page.turn_row.title.value == "Page turn animation" and page.turn_switch.value is False
+    page.turn_switch.on_change(type("E", (), {"control": type("C", (), {"value": True})()})())
     assert emitted == [{"page_turn": True}]

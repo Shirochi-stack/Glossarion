@@ -30,7 +30,17 @@ the shell's own ``GLRDR.post`` (so sequence numbers and transport stay shared):
   it does not change the font size); a single tap on a picture is held for the double
   tap's 300 ms and then does once what a tap at that point does on text (tap zones or the
   chrome). The shell alone made both clicks of a double tap a ``tap``: the chrome
-  toggled twice and was back up behind the viewer.
+  toggled twice and was back up behind the viewer;
+* highlights (``annotations``): the config's ``hl`` list is drawn as ``<mark class="glrdr-hl">`` once the page
+  starts (``hlApply``, anchored with ``ANCHOR_JS``: the same rules as ``annotations.find_anchor``), ``hlGo``
+  pages to one; ``hlSelect(id, colour)`` marks the selection and posts ``hl`` with its anchor (the Reader stores
+  it), ``hlSet`` / ``hlRemove`` change one in place; a tap on a mark posts ``hltap`` (capture phase, before the
+  chrome's tap; with tap zones on only in the middle third, a side tap still turns the page), ``hlReveal`` of a
+  mark that is not there posts ``hlmiss``. The marks are DOM in the text, so paging, reflow and ``applyStyle``
+  keep them. All highlights are drawn from one text map, the last first (the map stays valid); the anchor text is
+  the page's own text of the selected range (not ``Selection.toString()``, which applies ``text-transform``), and
+  in Scroll all the chapter is the one the selection is in. ``find`` searches the text nodes joined, so a mark
+  that splits a node never hides a match.
 
 ``normalize_event`` accepts the shell's schema (``type``, ``edge: end|start``,
 ``zone``, ``scale``, ``reason``) and the extras'; ``EventDeduper`` drops the second
@@ -47,7 +57,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
+from glossarion_mobile.ui.reader.annotations import MAX_ANCHOR_CHARS, MAX_HIGHLIGHT_CHARS, WS_CLASS
+
 __all__ = [
+    "ANCHOR_JS",
     "CONSOLE_PREFIX",
     "EVENT_TYPES",
     "EventDeduper",
@@ -66,12 +79,51 @@ __all__ = [
 
 CONSOLE_PREFIX = "GLRDR:"  # reader_doc.MOBILE_EVENT_PREFIX
 EVENT_TYPES = frozenset({"ready", "page", "edge", "tap", "sel", "selrect", "pinch", "scroll", "link", "img", "found",
-                         "err"})
+                         "err", "hl", "hltap", "hlmiss"})
 _MAX_TEXT = 4000
 PINCH_STEP = 0.12  # one font-size point per 12% of pinch scale
 MAX_PINCH_STEPS = 6
 
-READER_EXTRAS_JS = r"""
+#: The anchor search of ``annotations.find_anchor`` for the page (pure functions on strings, testable alone).
+ANCHOR_JS = r"""
+window.GLANCHOR = window.GLANCHOR || (function () {
+  var WS = /@WS@/, WSG = /@WS@+/g;  // annotations.WS_CLASS: the same whitespace as Python
+  function squeeze(s) { return String(s || '').replace(WSG, ''); }
+  function tail(a, b) {
+    var n = 0;
+    while (n < a.length && n < b.length && a.charAt(a.length - 1 - n) === b.charAt(b.length - 1 - n)) { n++; }
+    return n;
+  }
+  function head(a, b) {
+    var n = 0;
+    while (n < a.length && n < b.length && a.charAt(n) === b.charAt(n)) { n++; }
+    return n;
+  }
+  function find(canon, a) {
+    var text = squeeze(a.t).slice(0, @MAX@);
+    if (!text || !canon) { return null; }
+    var pre = squeeze(a.p), suf = squeeze(a.s);
+    var off = (a.o === undefined || a.o === null || isNaN(+a.o)) ? -1 : +a.o, len = +a.n || 0;
+    if (off >= 0 && len > 0 && len !== canon.length) { off = Math.floor(off * canon.length / len + 0.5); }
+    var best = null, at = canon.indexOf(text);
+    while (at >= 0) {
+      var score = tail(pre, canon.slice(Math.max(0, at - pre.length), at)) +
+        head(suf, canon.slice(at + text.length, at + text.length + suf.length));
+      var dist = off >= 0 ? Math.abs(at - off) : 0;
+      if (best === null || score > best.score || (score === best.score && -dist > -best.dist)) {
+        best = {score: score, dist: dist, at: at};
+      }
+      at = canon.indexOf(text, at + 1);
+    }
+    if (best === null) { return null; }
+    // the range covers the whole highlight: ``z`` is its squeezed length (the head above is what is searched for)
+    return [best.at, Math.min(canon.length, best.at + Math.max(text.length, +a.z || 0))];
+  }
+  return {squeeze: squeeze, find: find, ws: WS};
+})();
+""".replace("@WS@", WS_CLASS).replace("@MAX@", str(MAX_ANCHOR_CHARS))
+
+READER_EXTRAS_JS = ANCHOR_JS + r"""
 (function () {
   var G = window.GLRDR;
   if (!G || G.__extras) { return; }
@@ -119,29 +171,37 @@ READER_EXTRAS_JS = r"""
       try { p.normalize(); } catch (e) {}
     }
   }
+  // The search hit: the chapter's text nodes joined into one string (highlight marks split text nodes, so a
+  // match may span several), occurrences counted in that string, the hit wrapped node by node like a highlight.
   G.find = function (text, occ) {
     clearMarks();
     if (!text) { return; }
-    var root = cols() || document.body, low = String(text).toLowerCase(), n = 0, want = occ || 0;
-    var walker = document.createTreeWalker(root, 4, null, false), node;
-    while ((node = walker.nextNode())) {
-      var lv = (node.nodeValue || '').toLowerCase(), i = lv.indexOf(low);
-      while (i >= 0) {
-        if (n === want) {
-          try {
-            var range = document.createRange();
-            range.setStart(node, i); range.setEnd(node, i + low.length);
-            var mark = document.createElement('mark');
-            mark.className = 'glrdr-hit';
-            range.surroundContents(mark);
-            reveal(mark);
-            post({type: 'found', ok: true});
-          } catch (e) { post({type: 'found', ok: false}); }
-          return;
+    var nodes = textNodes(), parts = [], starts = [], at = 0;
+    for (var k = 0; k < nodes.length; k++) {
+      var v = nodes[k].nodeValue || '', lv = v.toLowerCase();
+      if (lv.length !== v.length) { lv = v; }  // a case mapping that changes the length: keep the offsets true
+      starts.push(at); parts.push(lv); at += lv.length;
+    }
+    var all = parts.join(''), low = String(text).toLowerCase(), n = 0, want = occ || 0, i = all.indexOf(low);
+    while (i >= 0) {
+      if (n === want) {
+        var pieces = [], end = i + low.length;
+        for (var j = 0; j < nodes.length; j++) {
+          var s0 = starts[j], s1 = s0 + parts[j].length;
+          if (s1 <= i || s0 >= end) { continue; }
+          pieces.push({node: nodes[j], a: Math.max(i, s0) - s0, b: Math.min(end, s1) - s0});
         }
-        n++;
-        i = lv.indexOf(low, i + Math.max(1, low.length));
+        var marks = wrapPieces(pieces, function () {
+          var m = document.createElement('mark');
+          m.className = 'glrdr-hit';
+          return m;
+        });
+        if (marks.length) { reveal(marks[0]); post({type: 'found', ok: true}); }
+        else { post({type: 'found', ok: false}); }
+        return;
       }
+      n++;
+      i = all.indexOf(low, i + Math.max(1, low.length));
     }
     post({type: 'found', ok: false, matches: n});
   };
@@ -169,6 +229,171 @@ READER_EXTRAS_JS = r"""
   G.clearSelection = function () {
     try { window.getSelection().removeAllRanges(); } catch (e) {}
   };
+
+  // ---- highlights ---------------------------------------------------------------------------------
+  var A = window.GLANCHOR, CTX = 32;
+  function hlRoot() { return cols() || document.body; }
+  function textNodes() {
+    var out = [], n, w = document.createTreeWalker(hlRoot(), 4, {acceptNode: function (t) {
+      var p = t.parentNode, tag = p && p.nodeName ? String(p.nodeName).toUpperCase() : '';
+      return (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') ? 2 : 1;
+    }}, false);
+    while ((n = w.nextNode())) { out.push(n); }
+    return out;
+  }
+  var NONWS = new RegExp('[^' + A.ws.source.slice(1), 'g');  // one character that is not anchor whitespace
+  function canonMap(nodes) {
+    // the squeezed text of the page and, per character, its text node and offset (built once per pass)
+    var s = [], ni = [], oi = [], m;
+    for (var i = 0; i < nodes.length; i++) {
+      var d = nodes[i].nodeValue || '';
+      NONWS.lastIndex = 0;
+      while ((m = NONWS.exec(d)) !== null) { s.push(m[0]); ni.push(i); oi.push(m.index); }
+    }
+    return {text: s.join(''), ni: ni, oi: oi};
+  }
+  function rawText(nodes, map, start, end) {
+    // the page's own text of a squeezed range (spaces kept, no CSS text-transform: what the anchor is made of)
+    var first = map.ni[start], last = map.ni[end - 1], out = '';
+    for (var k = first; k <= last; k++) {
+      var d = nodes[k].nodeValue || '';
+      out += d.slice(k === first ? map.oi[start] : 0, k === last ? map.oi[end - 1] + 1 : d.length);
+    }
+    return out;
+  }
+  function canonAt(nodes, container, offset) {
+    var n = 0, probe = document.createRange();
+    try { probe.setStart(container, offset); } catch (e) { return 0; }
+    for (var i = 0; i < nodes.length; i++) {
+      var t = nodes[i], d = t.nodeValue || '';
+      if (t === container) { return n + A.squeeze(d.slice(0, offset)).length; }
+      var before = false;
+      try { before = probe.comparePoint(t, 0) < 0; } catch (e) { before = false; }
+      if (!before) { return n; }
+      n += A.squeeze(d).length;
+    }
+    return n;
+  }
+  function markFor(h) {
+    var m = document.createElement('mark');
+    m.className = 'glrdr-hl';
+    m.setAttribute('data-hl', h.id);
+    m.setAttribute('data-c', h.c || 'yellow');
+    if (h.note) { m.setAttribute('data-note', '1'); }
+    return m;
+  }
+  function wrapPieces(pieces, make) {
+    // wrap each {node, a, b} (a text node's characters a..b) in its own make() element, the last piece first so
+    // the earlier pieces' nodes and offsets stay valid; returns the elements in text order
+    var made = [];
+    for (var k = pieces.length - 1; k >= 0; k--) {
+      var node = pieces[k].node, a = pieces[k].a, b = pieces[k].b, d = node.nodeValue || '';
+      NONWS.lastIndex = 0;
+      if (b <= a || !node.parentNode || !NONWS.test(d.slice(a, b))) { continue; }
+      var mid = a > 0 ? node.splitText(a) : node;
+      if (b - a < (mid.nodeValue || '').length) { mid.splitText(b - a); }
+      var m = make();
+      mid.parentNode.insertBefore(m, mid);
+      m.appendChild(mid);
+      made.unshift(m);
+    }
+    return made;
+  }
+  function wrap(nodes, map, start, end, h) {
+    if (end <= start || end > map.ni.length) { return 0; }
+    var first = map.ni[start], last = map.ni[end - 1], pieces = [];
+    for (var k = first; k <= last; k++) {
+      var d = nodes[k].nodeValue || '';
+      pieces.push({node: nodes[k], a: (k === first) ? map.oi[start] : 0,
+                   b: (k === last) ? map.oi[end - 1] + 1 : d.length});
+    }
+    return wrapPieces(pieces, function () { return markFor(h); }).length;
+  }
+  function marksOf(id) {
+    var out = [], ms = document.querySelectorAll('mark.glrdr-hl');
+    for (var i = 0; i < ms.length; i++) { if (!id || ms[i].getAttribute('data-hl') === id) { out.push(ms[i]); } }
+    return out;
+  }
+  function unwrap(ms) {
+    for (var i = 0; i < ms.length; i++) {
+      var m = ms[i], p = m.parentNode;
+      if (!p) { continue; }
+      while (m.firstChild) { p.insertBefore(m.firstChild, m); }
+      p.removeChild(m);
+      try { p.normalize(); } catch (e) {}
+    }
+  }
+  function hlAt(el) {
+    while (el && el !== document.body && el.nodeType === 1) {
+      if (String(el.tagName).toLowerCase() === 'mark' && el.getAttribute('data-hl')) { return el; }
+      el = el.parentNode;
+    }
+    return null;
+  }
+  G.hlApply = function (list) {
+    // one text map for every highlight (Scroll all is the whole book), wrapped from the last one back so the
+    // map's earlier nodes and offsets stay valid; an overlap is cut where the later highlight starts
+    unwrap(marksOf(''));
+    var nodes = textNodes(), map = canonMap(nodes), hits = [], drawn = 0;
+    for (var i = 0; i < (list || []).length; i++) {
+      var r = A.find(map.text, list[i]);
+      if (r) { hits.push({s: r[0], e: r[1], h: list[i]}); }
+    }
+    hits.sort(function (x, y) { return y.s - x.s; });
+    var limit = map.text.length;
+    for (var j = 0; j < hits.length; j++) {
+      var e = Math.min(hits[j].e, limit);
+      if (e > hits[j].s && wrap(nodes, map, hits[j].s, e, hits[j].h)) { drawn++; }
+      limit = Math.min(limit, hits[j].s);
+    }
+    return drawn;
+  };
+  G.hlRemove = function (id) { unwrap(marksOf(id)); };
+  G.hlSet = function (id, colour, note) {
+    var ms = marksOf(id);
+    for (var i = 0; i < ms.length; i++) {
+      if (colour) { ms[i].setAttribute('data-c', colour); }
+      if (note) { ms[i].setAttribute('data-note', '1'); } else { ms[i].removeAttribute('data-note'); }
+    }
+  };
+  G.hlReveal = function (id) {
+    var ms = marksOf(id);
+    if (ms.length) { reveal(ms[0]); } else { post({type: 'hlmiss', id: id}); }  // the Reader says so
+  };
+  // The last non-empty selection: a tap on the chip row may clear the live one first. It is forgotten
+  // SEL_KEEP_MS after the selection was dismissed (long enough for a chip tap), so it never marks an old range.
+  var lastSel = null, lastSelTimer = 0, SEL_KEEP_MS = 1500;
+  G.hlSelect = function (id, colour) {
+    var s = window.getSelection ? window.getSelection() : null, r = null;
+    if (s && s.rangeCount && selText()) { r = s.getRangeAt(0); }
+    else if (lastSel) { r = lastSel.range; }
+    lastSel = null;
+    clearTimeout(lastSelTimer);
+    if (!r) { post({type: 'hl', id: id, ok: false}); return; }
+    var nodes = textNodes(), map = canonMap(nodes);
+    var start = canonAt(nodes, r.startContainer, r.startOffset), end = canonAt(nodes, r.endContainer, r.endOffset);
+    if (end <= start) { post({type: 'hl', id: id, ok: false}); return; }
+    // the anchor is the page's own text (not Selection.toString(): that applies text-transform, drops hidden text)
+    var text = rawText(nodes, map, start, end);
+    if (text.length > @MAXHL@) { post({type: 'hl', id: id, ok: false, reason: 'long'}); return; }
+    var info = C.all ? chInfo(selTop(r)) : null;  // Scroll all: the chapter the selection is in, before the DOM changes
+    if (!wrap(nodes, map, start, end, {id: id, c: colour})) { post({type: 'hl', id: id, ok: false}); return; }
+    var o = {type: 'hl', ok: true, id: id, c: colour, text: text,
+             pre: map.text.slice(Math.max(0, start - CTX), start), suf: map.text.slice(end, end + CTX),
+             off: C.all ? -1 : start, len: C.all ? 0 : map.text.length,
+             fraction: map.text.length ? start / map.text.length : 0};
+    if (info) { o.ch = info.ch; o.chf = info.f; }
+    post(o);
+    G.clearSelection();
+  };
+  function selTop(r) {
+    // the document y of a range's top (the top of the screen when it has no box)
+    try {
+      var b = r.getBoundingClientRect();
+      if (b && (b.width || b.height)) { return b.top + (window.scrollY || 0) + 1; }
+    } catch (e) {}
+    return (window.scrollY || 0) + 4;
+  }
 
   function selText() {
     try { return String(window.getSelection ? window.getSelection() : '').trim(); } catch (e) { return ''; }
@@ -214,6 +439,16 @@ READER_EXTRAS_JS = r"""
   }
   window.addEventListener('click', function (e) {  // capture phase: before the shell's handler
     if (linkOf(e.target) || selText()) { return; }
+    var hm = hlAt(e.target);
+    if (hm) {
+      // a highlight: its menu, not the chrome; with tap zones on, a tap in a side third still turns the page
+      var hw = window.innerWidth || document.documentElement.clientWidth || 1, hx = e.clientX / hw;
+      if (C.zones === false || (hx >= 1 / 3 && hx <= 2 / 3)) {
+        e.stopPropagation();
+        post({type: 'hltap', id: hm.getAttribute('data-hl')});
+        return;
+      }
+    }
     var img = imageAt(e.target);
     if (img) {
       e.stopPropagation();
@@ -279,9 +514,15 @@ READER_EXTRAS_JS = r"""
       var s = window.getSelection ? window.getSelection() : null, text = selText();
       if (!text) {
         if (hadSel) { hadSel = false; post({type: 'selection', text: ''}); }
+        clearTimeout(lastSelTimer);
+        lastSelTimer = setTimeout(function () { lastSel = null; }, SEL_KEEP_MS);
         return;
       }
+      clearTimeout(lastSelTimer);
       hadSel = true;
+      try {
+        if (s && s.rangeCount) { lastSel = {range: s.getRangeAt(0).cloneRange(), text: text}; }
+      } catch (e) {}
       try {
         if (s && s.rangeCount) {
           var b = s.getRangeAt(0).getBoundingClientRect(), w = window.innerWidth || 1, h = window.innerHeight || 1;
@@ -298,8 +539,10 @@ READER_EXTRAS_JS = r"""
     }
     return out;
   }
-  function chInfo() {
-    var tops = chapterTops(), y = (window.scrollY || 0) + 4, ch = C.ch || 0, top = 0, next = docHeight();
+  function chInfo(at) {
+    // the chapter at document y ``at`` (default: the top of the screen) and how far into it that is
+    var tops = chapterTops(), y = (at === undefined) ? (window.scrollY || 0) + 4 : at, ch = C.ch || 0, top = 0,
+      next = docHeight();
     for (var i = 0; i < tops.length; i++) {
       if (tops[i].top <= y) {
         ch = tops[i].ch; top = tops[i].top;
@@ -338,16 +581,20 @@ READER_EXTRAS_JS = r"""
     if (document.readyState === 'complete') { setTimeout(restore, 0); }
     else { window.addEventListener('load', function () { setTimeout(restore, 0); }); }
   }
+  if (C.hl && C.hl.length) {
+    try { G.hlApply(C.hl); } catch (e) { post({type: 'err', msg: 'highlights: ' + e}); }
+  }
   var pending = function () {
     if (C.anchor) { G.anchor(C.anchor); }
     if (C.find && C.find.text) { G.find(C.find.text, C.find.occurrence || 0); }
+    if (C.hlGo) { G.hlReveal(C.hlGo); }
   };
-  if (C.anchor || (C.find && C.find.text)) {
+  if (C.anchor || (C.find && C.find.text) || C.hlGo) {
     if (document.readyState === 'complete') { setTimeout(pending, 60); }
     else { window.addEventListener('load', function () { setTimeout(pending, 60); }); }
   }
 })();
-"""
+""".replace("@MAXHL@", str(MAX_HIGHLIGHT_CHARS))
 
 
 def bridge_config(
@@ -361,10 +608,13 @@ def bridge_config(
     find: Optional[Mapping[str, Any]] = None,
     anchor: Optional[str] = None,
     turn: Optional[Mapping[str, Any]] = None,
+    highlights: Optional[list] = None,
+    reveal_highlight: Optional[str] = None,
 ) -> dict:
     """``window.__GLRDR_CFG`` for one page (read by ``READER_EXTRAS_JS``).
 
-    ``turn`` is the page-turn motion handed to the shell's ``GLRDR.setTurn`` (:func:`turn_config`)."""
+    ``turn`` is the page-turn motion handed to the shell's ``GLRDR.setTurn`` (:func:`turn_config`);
+    ``highlights`` the page's marks (``annotations.page_highlights``), ``reveal_highlight`` the one to page to."""
     cfg: dict[str, Any] = {"doc": str(doc), "layout": str(layout), "zones": bool(tap_zones)}
     if turn:
         cfg["turn"] = dict(turn)
@@ -377,6 +627,10 @@ def bridge_config(
         cfg["find"] = {"text": str(find["text"])[:500], "occurrence": int(find.get("occurrence") or 0)}
     if anchor:
         cfg["anchor"] = str(anchor)[:200]
+    if highlights:
+        cfg["hl"] = [dict(h) for h in highlights]
+    if reveal_highlight:
+        cfg["hlGo"] = str(reveal_highlight)[:64]
     return cfg
 
 

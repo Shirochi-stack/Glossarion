@@ -60,7 +60,8 @@ def section_screen_for(ctx: Any, match: Any) -> Any:
     ``ctx.extras['section_screens']`` maps a section id to the screen factory of the feature that owns its
     page (Glossary › General / Balanced / Minimal / Refinement / Unified: GlossaryFeature; Custom API
     Endpoints: the Endpoints screen of ModelsKeysFeature); ``ctx.extras['section_screen']`` is the single
-    hook of earlier builds."""
+    hook of earlier builds. A section merged with others (``merged_tabs.MERGED_SECTIONS``: Reader & Library)
+    opens the tabbed page on its tab."""
     extras = getattr(ctx, "extras", None) or {}
     section = str((getattr(match, "params", None) or {}).get("section") or "")
     registry = extras.get("section_screens")
@@ -78,7 +79,20 @@ def section_screen_for(ctx: Any, match: Any) -> Any:
             continue
         if screen is not None:
             return screen
+    from glossarion_mobile.ui.settings.merged_tabs import MergedSectionsScreen, merged_tabs
+
+    merged = merged_tabs(section)
+    if merged is not None:
+        return MergedSectionsScreen(match, ctx, title=merged[0], tabs=merged[1])
     return None
+
+
+def _tile_section(section_id: str) -> str:
+    """The section whose home row stands for ``section_id``: the first tab of a merged page, else itself."""
+    from glossarion_mobile.ui.settings.merged_tabs import merged_tabs
+
+    merged = merged_tabs(section_id)
+    return merged[1][0][1] if merged is not None else section_id
 
 # Static Settings pages (route table) and the home group each belongs to.
 ROUTE_GROUPS = {
@@ -132,6 +146,14 @@ PROFILES_REASON = "Unavailable in this session"
 # the chip opens Settings › Profiles & prompts instead.
 _PROFILES_DETAIL = ("Importing and exporting prompt profiles happens in Settings › Profiles & prompts, which "
                     "could not start in this session. Your profiles in config.json are kept untouched.")
+
+
+def changed_count(ctx: Any, keys: Sequence[str]) -> int:
+    """How many of ``keys`` hold a changed value (the "· N changed" of a Settings row or a Reader & Library tab).
+    A Relations Tracker toggle that follows the model holds the mobile default, not a change."""
+    store = ctx.store
+    return sum(1 for key in keys
+               if store.is_modified(ctx.schema.path_of(key)) and not relations_follows_model(store, key))
 
 
 class SettingsHome(HubScreen):
@@ -245,15 +267,52 @@ class SettingsHome(HubScreen):
             self.content.controls = self.search.results.controls if self.search.active else self.group_cards()
             self.ctx.push(self.content)
 
-    def _section_tile(self, section: SectionInfo) -> ft.ListTile:
-        store = self.ctx.store
-        # a Relations Tracker toggle that follows the model holds the mobile default, not a change
-        modified = sum(1 for key in section.keys if store.is_modified(self.ctx.schema.path_of(key))
-                       and not relations_follows_model(store, key))
-        count = len(self._listed_keys(section))
+    def _count_subtitle(self, sections: Sequence[SectionInfo]) -> str:
+        """"N settings · M changed" over ``sections`` (the settings their pages list)."""
+        modified = changed_count(self.ctx, [key for section in sections for key in section.keys])
+        count = sum(len(self._listed_keys(section)) for section in sections)
         subtitle = f"{count} setting{'s' if count != 1 else ''}"
         if modified:
             subtitle += f" · {modified} changed"
+        return subtitle
+
+    def _merged_tile(self, title: str, tabs: Sequence[tuple]) -> Optional[ft.ListTile]:
+        """One row for sections shown as tabs of one page (Reader & Library: Library · Reader · Progress
+        Manager): the settings of all of them; it opens the page on its first tab."""
+        sections = [s for s in (self.ctx.schema.section(sid) for _label, sid in tabs) if s is not None]
+        if not sections:
+            return None
+        first = tabs[0][1]
+        subtitle = self._count_subtitle(sections)
+        selected = self.selected_section is not None and _tile_section(self.selected_section) == first
+        tile = self.section_tiles.get(first)
+        if tile is not None:
+            if isinstance(tile.subtitle, ft.Text):
+                tile.subtitle.value = subtitle
+            tile.selected = selected
+            return tile
+        tile = ft.ListTile(
+            title=ft.Text(title, theme_style=ft.TextThemeStyle.BODY_MEDIUM, color=ft.Colors.ON_SURFACE),
+            subtitle=ft.Text(subtitle, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
+            trailing=ft.Icon(ft.Icons.CHEVRON_RIGHT),
+            selected=selected,
+            min_height=tokens.SIZES["hit_target"],
+            dense=True,
+            on_click=lambda e, sid=first: self.open_section(sid),
+            key=f"settings-section-{first}",  # the first section's own key: drivers that tapped it still open it
+        )
+        self.section_tiles[first] = tile
+        return tile
+
+    def _section_tile(self, section: SectionInfo) -> ft.ListTile:
+        from glossarion_mobile.ui.settings.merged_tabs import merged_tabs
+
+        merged = merged_tabs(section.id)
+        if merged is not None:
+            tile = self._merged_tile(*merged)
+            if tile is not None:
+                return tile
+        subtitle = self._count_subtitle([section])
         tile = self.section_tiles.get(section.id)
         if tile is not None:
             if isinstance(tile.subtitle, ft.Text):
@@ -343,6 +402,9 @@ class SettingsHome(HubScreen):
         translation: dict[str, ft.Control] = {}
         names: list[str] = []
         section_ids = set()
+        from glossarion_mobile.ui.settings.merged_tabs import merged_tabs
+
+        merged_seen: set = set()  # merged pages already listed (by their first tab)
         for group, sections in self.ctx.schema.groups():
             for section in sections:
                 section_ids.add(section.id)
@@ -357,6 +419,12 @@ class SettingsHome(HubScreen):
                         inline.setdefault(group, []).append(tile.control)
                         names.append(group)
                         continue
+                if merged_tabs(section.id) is not None:
+                    # a tab of a merged page: the page's one row (``_merged_tile``), listed once
+                    first = _tile_section(section.id)
+                    if first in merged_seen:
+                        continue
+                    merged_seen.add(first)
                 tile = self._section_tile(section)
                 if group == "Translation":
                     translation[section.id] = tile
@@ -534,8 +602,9 @@ class SettingsHome(HubScreen):
         """Highlight the section shown in the detail pane."""
         self.selected_section = section_id
         changed = []
+        wanted = _tile_section(section_id) if section_id is not None else None
         for sid, tile in self.section_tiles.items():
-            selected = sid == section_id
+            selected = sid == wanted
             if bool(tile.selected) != selected:
                 tile.selected = selected
                 changed.append(tile)

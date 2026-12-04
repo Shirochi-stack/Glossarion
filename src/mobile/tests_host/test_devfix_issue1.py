@@ -71,7 +71,9 @@ LINK_TARGET = 5  # chapter 1 links to chapter 5 (index 4)
 MARK = re.compile(r"\b(EN|RAW)-MARK-(\d\d)\b")
 ISOLATED_ENV = ("GLOSSARION_LIBRARY_DIR", "OUTPUT_DIRECTORY", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
 RIGHT, LEFT, CENTRE, TAP_Y = WIDTH - 12, 12, WIDTH // 2, 430
-TAP_ZONES_ON = {"tap_zones": True, "version": 2}  # edge taps turn pages: off by default, these tests tap the edges
+# edge taps turn pages: off by default, these tests tap the edges; the bars stay until a centre tap (no 4 s auto-hide
+# between the steps: the auto-hide has its own tests, test_reader_settings_pages.py)
+TAP_ZONES_ON = {"tap_zones": True, "hide_bars_after": 0, "version": 2}
 
 
 def _has(module: str) -> bool:
@@ -1046,7 +1048,7 @@ def test_owner_report_1_every_chapter_change_turns_the_page(phone, platform):
             await turns.turn(lambda: _fire(phone, tile, "click"), 0)
             await turns.turn(lambda: client.do("click_link", f"chapter{LINK_TARGET:04d}"), LINK_TARGET - 1)  # link
 
-            sheet = screen.open_search()                                                              # search
+            sheet = screen.open_search()                                                              # search page
             sheet.start("EN-MARK-04")
             assert await _wait(lambda: sheet.state == "results", 20), sheet.status.value
             assert {int(r["chapter_idx"]) for r in sheet.rows} == {3}
@@ -1063,8 +1065,10 @@ def test_owner_report_1_every_chapter_change_turns_the_page(phone, platform):
             shown = await turns.turn(lambda: _fire(phone, _flow_tile(aa, "scroll"), "click"), 3)
             assert not shown["paged"] and screen.layout == "scroll"
             await turns.turn(lambda: _fire(phone, _flow_tile(aa, "single_page"), "click"), 3)
-            aa.zones_switch.value = False                                                             # tap edges off
-            await turns.turn(lambda: _fire(phone, aa.zones_switch, "change"), 3)
+            settings = screen.open_settings_page()                                                    # Settings page
+            settings.zones_switch.value = False                                                       # tap edges off
+            await turns.turn(lambda: _fire(phone, settings.zones_switch, "change"), 3)
+            screen.close_page()
             screen.chrome.set_visible(False)
             loads = len(client.loads)
             await turns.tap(RIGHT)  # a side tap is now a centre tap: the chrome, never a page or chapter turn
@@ -1283,27 +1287,31 @@ def test_owner_report_1_lightweight_reader_turns_chapters_at_the_list_edges(phon
             assert await _wait(lambda: lists.pixels < maximum, 5)
             await asyncio.sleep(fallback_view.PAGE_SCROLL_MS / 1000 + fallback_view.PAGE_SETTLE + 0.15)
             assert screen.index == LONG
-            # tap edges off (Aa): every tap is the chrome
-            screen.open_aa()
-            aa = screen.aa_sheet
-            aa.zones_switch.value = False
-            await _fire(phone, aa.zones_switch, "change")
+            # tap edges off (⋮ › Settings): every tap is the chrome
+            settings = screen.open_settings_page()
+            settings.zones_switch.value = False
+            await _fire(phone, settings.zones_switch, "change")
             assert await _wait(lambda: not screen.settings.tap_zones, 5)
+            screen.close_page()
             calls, visible = len(lists.calls), screen.chrome.visible
             await tap(RIGHT)
             assert await _wait(lambda: screen.chrome.visible != visible, 5)
             await asyncio.sleep(0.5)
             assert screen.index == LONG and len(lists.calls) == calls
-            aa.zones_switch.value = True
-            await _fire(phone, aa.zones_switch, "change")
+            settings = screen.open_settings_page()
+            settings.zones_switch.value = True
+            await _fire(phone, settings.zones_switch, "change")
             assert await _wait(lambda: screen.settings.tap_zones, 5)
+            screen.close_page()
 
-            # ⋯ › Use the page view: a new WebView loads the chapter, and chapter changes load again
+            # ⋮ › Settings › Lightweight reader off: a new WebView loads the chapter, and chapter changes load again
             engine = _engine(phone)
             client = _attach_webview(phone, engine)
-            menu = screen.open_more()
-            tile = next(t for t, item in zip(menu.tiles, menu.items) if item.label == "Use the page view")
-            await _fire(phone, tile, "click")
+            settings = screen.open_settings_page()
+            assert settings.lightweight_switch.value is True and not settings.lightweight_switch.disabled
+            settings.lightweight_switch.value = False
+            await _fire(phone, settings.lightweight_switch, "change")
+            screen.close_page()
             assert await _wait(lambda: screen.renderer == "webview" and screen.webview is not None
                                and screen.page_slot.content is screen.webview, 10)
             assert client.loads == [(screen.webview._i, screen.webview.url, "init")]
