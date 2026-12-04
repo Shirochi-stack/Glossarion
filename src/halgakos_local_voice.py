@@ -1,0 +1,209 @@
+"""The local Halgakos voice: Qwen3-TTS cloning the bundled reference clip, in this process.
+
+Only builds that bundle PyTorch reach this module (``tts_voice_setup.local_voice_status``); it is imported by name
+(``importlib``), never by the phone bundle. Settings mirror the Halgakos AI local voice (Halgakos-AI brain/tts.py and
+config.toml ``[tts]``): timbre-only cloning (``xvec``) of ``local_voice/halgakos.wav``, 12 steps per chunk.
+
+Engines: ``faster_qwen3_tts`` (CUDA graphs, the Halgakos AI engine) when a CUDA device is available, otherwise the
+``qwen_tts`` package it is built on, on the CPU (faster-qwen3-tts's torch backend refuses a CPU device, and the NoCuda
+builds have CPU torch). Requests reach :func:`synthesize` through ``UnifiedClient.text_to_speech`` with an Audio /
+TTS pool entry whose provider is ``halgakos_local`` (``tts_voice_setup.local_voice_entry``).
+"""
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+import wave
+
+import tts_voice_setup as setup
+
+_LOCK = threading.Lock()        # one model, one sentence at a time
+_VOICES = {}                    # model id -> _Voice
+
+
+# ---- install (download from Hugging Face) ------------------------------------------------------------------------
+
+def _hub():
+    import huggingface_hub
+    return huggingface_hub
+
+
+def model_installed(model_id) -> bool:
+    """The model's weights are in the Hugging Face cache already."""
+    try:
+        hub = _hub()
+        for name in ("config.json", "model.safetensors"):
+            found = hub.try_to_load_from_cache(model_id, name)
+            if not isinstance(found, str) or not os.path.isfile(found):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _cache_bytes(model_id) -> int:
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+    except Exception:
+        return 0
+    root = os.path.join(HF_HUB_CACHE, "models--" + str(model_id).replace("/", "--"))
+    total = 0
+    for folder, _dirs, files in os.walk(root):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(folder, name))
+            except OSError:
+                pass
+    return total
+
+
+def install(model_id=setup.LOCAL_DEFAULT_MODEL, progress=None, download=None):
+    """Download ``model_id`` (a no-op when it is cached). ``progress(done_bytes, total_bytes)`` is called about twice a
+    second from a watcher thread while the files arrive. Returns the local snapshot folder."""
+    total = int(setup.local_model_size_gb(model_id) * 1024 ** 3)
+    done = threading.Event()
+
+    def watch():
+        while not done.wait(0.5):
+            if progress is not None:
+                try:
+                    progress(_cache_bytes(model_id), total)
+                except Exception:
+                    pass
+
+    watcher = threading.Thread(target=watch, name="local-voice-download", daemon=True)
+    watcher.start()
+    try:
+        fetch = download or _hub().snapshot_download
+        path = fetch(repo_id=model_id)
+    finally:
+        done.set()
+    if progress is not None:
+        progress(total, total)
+    return path
+
+
+# ---- speech -------------------------------------------------------------------------------------------------------
+
+_KANA = re.compile(r"[぀-ヿ]")
+_HANGUL = re.compile(r"[가-힯ᄀ-ᇿ]")
+_HAN = re.compile(r"[一-鿿]")
+
+
+def speech_language(text, supported=None) -> str:
+    """The language the model is told: from the script of ``text``, or Auto when the model knows it."""
+    supported = {str(s).lower() for s in (supported or ())}
+    if "auto" in supported:
+        return "Auto"
+    if _KANA.search(text or ""):
+        name = "Japanese"
+    elif _HANGUL.search(text or ""):
+        name = "Korean"
+    elif _HAN.search(text or ""):
+        name = "Chinese"
+    else:
+        name = "English"
+    if supported and name.lower() not in supported:
+        return "English"
+    return name
+
+
+def _mono(audio):
+    import numpy as np
+    if hasattr(audio, "detach"):
+        audio = audio.detach().float().cpu().numpy()
+    return np.ascontiguousarray(np.asarray(audio, dtype=np.float32).reshape(-1))
+
+
+class _Voice:
+    def __init__(self, model_id, reference):
+        import torch
+
+        self.model_id = model_id
+        self.fast = False
+        if torch.cuda.is_available():
+            try:
+                from faster_qwen3_tts import FasterQwen3TTS
+                self.model = FasterQwen3TTS.from_pretrained(model_id)
+                self.base = self.model.model
+                self.fast = True
+            except ImportError:
+                pass
+        if not self.fast:
+            from qwen_tts import Qwen3TTSModel
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            dtype = torch.bfloat16 if device == "cuda" else torch.float32
+            self.model = self.base = Qwen3TTSModel.from_pretrained(model_id, device_map=device, dtype=dtype)
+        try:
+            self.languages = list(self.base.get_supported_languages() or [])
+        except Exception:
+            self.languages = []
+        # timbre only: no accent carried over, clean switching between languages (Halgakos AI clone_mode "xvec")
+        self.prompt = self.base.create_voice_clone_prompt(ref_audio=reference, ref_text="", x_vector_only_mode=True)
+
+    def speak(self, text):
+        """``(float32 mono samples, sample rate)``."""
+        import numpy as np
+
+        language = speech_language(text, self.languages)
+        if self.fast:
+            pieces, rate = [], 24000
+            for audio, rate, _timing in self.model.generate_voice_clone_streaming(
+                    text=text, language=language, chunk_size=setup.LOCAL_CHUNK_STEPS,
+                    voice_clone_prompt=self.prompt):
+                pieces.append(_mono(audio))
+            return (np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)), int(rate)
+        wavs, rate = self.base.generate_voice_clone(text=text, language=language, voice_clone_prompt=self.prompt)
+        audio = wavs[0] if isinstance(wavs, (list, tuple)) else wavs
+        return _mono(audio), int(rate)
+
+
+def _voice(model_id, factory=None):
+    voice = _VOICES.get(model_id)
+    if voice is None:
+        assets = setup.local_voice_assets()
+        if assets is None:
+            raise RuntimeError("The local Halgakos voice clip (local_voice/halgakos.wav) is not in this build.")
+        _VOICES.clear()          # one model in memory at a time
+        voice = (factory or _Voice)(model_id, assets[0])
+        _VOICES[model_id] = voice
+    return voice
+
+
+def write_wav(path, samples, rate):
+    import numpy as np
+
+    pcm = (np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0) * 32767.0).astype("<i2")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with wave.open(tmp, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(int(rate))
+        out.writeframes(pcm.tobytes())
+    os.replace(tmp, path)
+    return path
+
+
+def synthesize(text, output_path, model_id=setup.LOCAL_DEFAULT_MODEL, voice=setup.LOCAL_VOICE, audio_format="wav",
+               factory=None):
+    """Speak ``text`` with the local Halgakos voice into ``output_path`` (always WAV: ``audio_format`` is
+    accepted for the dispatch's signature). Loads the model on first use (tens of seconds)."""
+    if voice and str(voice).strip().lower() not in (setup.LOCAL_VOICE, ""):
+        raise RuntimeError(f"The local voice only speaks as {setup.LOCAL_VOICE!r}, not {voice!r}.")
+    if not model_installed(model_id) and factory is None:
+        raise RuntimeError(f"The local voice model {model_id} is not downloaded: start read-aloud in the reader and "
+                           "choose \"Install the local Halgakos voice\".")
+    with _LOCK:
+        started = time.time()
+        samples, rate = _voice(model_id, factory).speak(text)
+    print(f"🔊 Local Halgakos voice: {len(text):,} chars -> {len(samples) / max(1, rate):.1f} s of audio "
+          f"in {time.time() - started:.1f} s")
+    return write_wav(output_path, samples, rate)
+
+
+def unload():
+    with _LOCK:
+        _VOICES.clear()

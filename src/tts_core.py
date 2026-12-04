@@ -37,9 +37,11 @@ _TTS_PROVIDER_GOOGLE_CLOUD = ('google_cloud', 'google-cloud', 'cloud_tts', 'goog
 _TTS_PROVIDER_GEMINI = ('google', 'gemini', 'google_ai', 'google-ai', 'google_tts', 'gemini_tts')
 TTS_PROVIDER_INWORLD = ('inworld', 'inworld_tts', 'inworld-tts')
 TTS_PROVIDER_OPENAI = ('openai', 'local', 'generic', 'openai_compatible', 'openai-compatible', 'custom')
+#: the local Halgakos voice (tts_voice_setup / halgakos_local_voice): Qwen3-TTS in this process, no API key
+TTS_PROVIDER_HALGAKOS_LOCAL = ('halgakos_local', 'halgakos-local')
 
 #: the provider choices a TTS key-pool entry offers ('' = decided by the model / key)
-PROVIDER_CHOICES = ('', 'inworld', 'openai', 'gemini', 'google_cloud')
+PROVIDER_CHOICES = ('', 'inworld', 'openai', 'gemini', 'google_cloud', 'halgakos_local')
 INWORLD_MODELS = ('inworld-tts-2', 'inworld-tts-2-flash')
 
 
@@ -80,6 +82,8 @@ def preferred_tts_audio_extension(config, client) -> str:
         provider = str(entry.get('tts_provider') or os.getenv("TTS_PROVIDER", "") or '').lower().strip()
         model = str(entry.get('model') or getattr(client, "model", "") or '').lower().strip()
         key = str(entry.get('api_key') or '')
+        if provider in TTS_PROVIDER_HALGAKOS_LOCAL:
+            return "wav"
         if provider in TTS_PROVIDER_INWORLD or model.startswith("inworld-"):
             return "mp3"
         if provider in _TTS_PROVIDER_GOOGLE_CLOUD or model.startswith(("google-tts", "google/cloud-tts")):
@@ -610,17 +614,20 @@ MODE_LIVE = 'live'
 MODE_EMPTY = 'empty'
 
 
-def make_live_synth(config, output_dir=''):
+def make_live_synth(config, output_dir='', formats=None):
     """``(synth, info)`` for live reading: ``synth(text, out_path)`` writes one clip through the Audio / TTS key pool.
 
     The pool is set up from ``config`` like the Audio output mode and Interactive Images narration do
     (``interactive_images_runner.configure_tts_key_pool`` / ``_default_client_factory``); ``info`` is
-    :func:`resolve_tts_setup` (``info['ok']`` False: nothing to read with, ``info['error']`` says why)."""
+    :func:`resolve_tts_setup` (``info['ok']`` False: nothing to read with, ``info['error']`` says why).
+
+    ``formats``: the clip formats the player can play (a lite build's OS player may play WAV only); a route whose
+    format is not among them is asked for WAV instead (one paragraph is one request, so WAV needs no joining)."""
     config = dict(config or {})
     info = resolve_tts_setup(config)
     if not info['ok']:
         return None, info
-    signature = _live_signature(config, output_dir)
+    signature = _live_signature(config, output_dir, formats)
     with _LIVE_LOCK:
         cached = _LIVE_SYNTH.get(signature)
         if cached is not None:
@@ -633,6 +640,8 @@ def make_live_synth(config, output_dir=''):
     client = runner._default_client_factory('tts', runner.tts_model_for(config), config, output_dir)
     with runner._tts_environment(config):   # the config's TTS model / format count for the extension too
         ext = preferred_tts_audio_extension(config, client)
+    if formats and ext not in formats and 'wav' in formats:
+        ext = 'wav'
     info = dict(info, ext=ext)
 
     def synth(text, out_path):
@@ -651,11 +660,12 @@ _LIVE_CONFIG_KEYS = ('use_tts_keys', 'tts_keys', 'tts_voice', 'tts_model', 'tts_
                      'api_key', 'openai_api_key', 'force_key_rotation', 'rotation_frequency')
 
 
-def _live_signature(config, output_dir):
+def _live_signature(config, output_dir, formats=None):
     import json
 
     try:
-        return json.dumps([str(output_dir or '')] + [config.get(k) for k in _LIVE_CONFIG_KEYS], sort_keys=True,
+        return json.dumps([str(output_dir or ''), sorted(formats or ())] + [config.get(k) for k in _LIVE_CONFIG_KEYS],
+                          sort_keys=True,
                           default=str)
     except Exception:
         return None

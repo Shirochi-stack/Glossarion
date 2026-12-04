@@ -53,6 +53,10 @@ src/**
 !src/*.manifest
 # Explicitly include application icon in src
 !src/Halgakos.ico
+# The local Halgakos voice's reference clip (read-aloud fallback; shipped by the PyTorch builds)
+!src/local_voice/
+!src/local_voice/halgakos.wav
+!src/local_voice/halgakos.txt
 
 # Mobile app (Flet, Android + iOS). Generated build inputs stay ignored.
 !src/mobile/
@@ -98,6 +102,7 @@ logs/
 !requirements_Cuda.txt
 !requirements_NoCuda.txt
 !requirements-*.txt
+!src/local_voice/halgakos.txt
 howtoruntest.txt
 
 # Exclude all JSON by default (change if needed)

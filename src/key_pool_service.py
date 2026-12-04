@@ -473,6 +473,7 @@ TTS_PROVIDER_LABELS = (
     ("OpenAI-compatible / local", 'openai'),
     ("Gemini", 'gemini'),
     ("Google Cloud", 'google_cloud'),
+    ("Halgakos local voice", 'halgakos_local'),
 )
 
 

@@ -4310,6 +4310,12 @@ class UnifiedClient:
             endpoint = ''
         if key_data.get('use_individual_endpoint') and endpoint:
             return False
+        try:
+            # the local Halgakos voice (Audio / TTS pool) runs in this process: no key
+            if str(key_data.get('tts_provider') or '').strip().lower() in tts_core.TTS_PROVIDER_HALGAKOS_LOCAL:
+                return False
+        except Exception:
+            pass
         return cls._model_needs_api_key(model)
 
     @classmethod
@@ -10897,7 +10903,12 @@ class UnifiedClient:
         gemini_requested = provider in ("google", "gemini", "google_ai", "google-ai", "google_tts", "gemini_tts") or model_l.startswith(("gemini-", "models/gemini-"))
         inworld_requested = provider in tts_core.TTS_PROVIDER_INWORLD or model_l.startswith("inworld-")
         openai_forced = provider in tts_core.TTS_PROVIDER_OPENAI
-        if inworld_requested:
+        if provider in tts_core.TTS_PROVIDER_HALGAKOS_LOCAL:
+            print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=halgakos-local model={model_name} chars={len(text):,}")
+            import tts_voice_setup
+            result = tts_voice_setup.local_voice_module().synthesize(
+                text, output_path, model_id=model_name, voice=voice, audio_format=audio_format)
+        elif inworld_requested:
             print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=inworld model={model_name} chars={len(text):,}")
             result = self._text_to_speech_inworld(text, output_path, voice=voice, audio_format=audio_format, model=model_name)
         elif google_cloud_requested:

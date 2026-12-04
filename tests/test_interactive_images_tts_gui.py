@@ -113,7 +113,7 @@ def test_the_tts_pool_entry_form_has_provider_and_voice_fields_and_saves_them(mo
     assert "pool_name == 'tts'" in source and 'tts_provider_combo' in source and 'tts_voice_entry' in source
     # the labels the form offers map to the stored provider values the dispatch routes on
     stored = [value for _label, value in kps.TTS_PROVIDER_LABELS]
-    assert stored == ['', 'inworld', 'openai', 'gemini', 'google_cloud']
+    assert stored == ['', 'inworld', 'openai', 'gemini', 'google_cloud', 'halgakos_local']
     for label, value in kps.TTS_PROVIDER_LABELS:
         assert kps.tts_provider_from_label(label) == value
     assert re.search(r"localhost:8000/v1/audio/speech", source)                         # the keyless local hint
