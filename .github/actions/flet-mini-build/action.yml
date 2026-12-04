@@ -162,5 +162,6 @@ runs:
         path: |
           ${{ runner.temp }}/update-e2e/*.json
           ${{ runner.temp }}/update-e2e/app_output.txt
+          ${{ runner.temp }}/update-e2e/*.log
         if-no-files-found: ignore
         retention-days: 14

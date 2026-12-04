@@ -1089,3 +1089,17 @@ def test_macos_build_on_an_intel_mac_says_why(monkeypatch):
     assert desktop_window.unsupported_cpu(_page("windows"), machine="x86_64") == ""
     monkeypatch.delenv("FLET_PLATFORM")
     assert desktop_window.unsupported_cpu(_page("macos"), machine="x86_64") == ""  # flet run
+
+
+def test_macos_secure_storage_uses_the_login_keychain():
+    """The unsigned / ad-hoc signed Flet Mini .app has no keychain-access-groups entitlement: the data protection
+    keychain (flutter_secure_storage's macOS default) fails every write with -34018 and the keys ended up in the
+    fallback file (CI smoke self-test, check encryption_keys). The login keychain needs no entitlement."""
+    pytest.importorskip("flet_secure_storage")
+    from glossarion_mobile.app import GlossarionApp
+
+    storage = GlossarionApp._make_secure_storage()
+    assert storage.macos_options.uses_data_protection_keychain is False
+    defaults = type(storage)()  # the other platforms keep the package defaults
+    for name in ("android_options", "ios_options", "windows_options", "web_options"):
+        assert getattr(storage, name) == getattr(defaults, name), name

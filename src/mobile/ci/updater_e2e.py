@@ -295,6 +295,7 @@ class Case:
         self.new_binary: Path | None = None   # must be there afterwards (PySide)
         self.new_package: Path | None = None
         self.root_inode = None
+        self.started: float | None = None     # when the installing app was started
 
     def prepare(self) -> None:
         if self.workdir.exists():
@@ -376,7 +377,7 @@ class Case:
 def run(case: Case, first_timeout: float, relaunch_timeout: float) -> dict:
     case.prepare()
     output = case.workdir / "app_output.txt"
-    started = time.time()
+    started = case.started = time.time()
     with FeedServer(case.feed) as server:
         write_feed(case.feed, release_json(case.new_version, case.new_package, server.url,
                                            decoys(case.new_package.name, case.new_version, case.platform, case.kind)))
@@ -516,16 +517,17 @@ def check_flet(case: Case) -> list:
 def report_failure(case: Case, result: dict | None, message: str) -> None:
     print(f"::error title=Update end-to-end ({case.kind} {case.platform})::{message}")
     first = Path(str(case.marker) + ".first.json")
-    for label, path in (("installing app steps", first), ("marker", case.marker),
+    handoff = Path(str(case.marker) + ".handoff.log")  # Flet Mini's hand-off script (the self-test puts it here)
+    for label, path in (("installing app steps", first), ("hand-off script log", handoff), ("marker", case.marker),
                         ("app output (last 6000 characters)", case.workdir / "app_output.txt")):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             text = "(none)"
         print(f"--- {label}: {path}\n{text[-6000:]}")
-    if case.kind == "flet" and hasattr(case, "flet_mini") and result is not None:
-        fm = case.flet_mini
-        for log in fm.recent_logs(fm.log_dirs(case.platform), result.get("started", time.time() - 3600)):
+    if case.kind == "flet" and hasattr(case, "flet_mini") and case.started is not None:
+        fm = case.flet_mini  # the installing and the restarted app's logs (also when no marker came)
+        for log in fm.recent_logs(fm.log_dirs(case.platform), case.started):
             print(f"--- {log}\n{fm._read(log)[-6000:]}")
     print(f"--- installed folder {case.installed}\n{listing(case.installed)}")
 

@@ -570,6 +570,28 @@ def test_install_plan_per_platform(platform, monkeypatch, tmp_path):
     else:
         assert launch == [executable] and staged[0][2] == os.path.basename(executable)
     assert installer.path in kwargs["remove"]
+    assert kwargs["log_path"] == os.path.join(str(tmp_path / "cache"), up.HANDOFF_LOG)
+
+
+def test_the_handoff_and_the_restarted_app_never_inherit_the_flet_bridge_ports(monkeypatch, tmp_path):
+    """Flet's app host sets FLET_DART_BRIDGE_PORT / _EXIT_PORT on its own process only when they are absent: a
+    restarted app that inherited this process's values handed its Python dead ports and never started."""
+    from glossarion_mobile.services import updates as up
+
+    env = up.handoff_env({"FLET_DART_BRIDGE_PORT": "123", "FLET_DART_BRIDGE_EXIT_PORT": "456", "PATH": "/bin",
+                          "FLET_APP_STORAGE_DATA": "/data", "GLOSSARION_UPDATE_SELFTEST_PHASE": "relaunched"})
+    assert env == {"PATH": "/bin", "FLET_APP_STORAGE_DATA": "/data", "GLOSSARION_UPDATE_SELFTEST_PHASE": "relaunched"}
+    for name in up.FLET_PROCESS_ENV:
+        monkeypatch.setenv(name, "789")
+    monkeypatch.setenv("GLOSSARION_KEEP_ME", "1")
+    started: list = []
+    monkeypatch.setattr(up.subprocess, "Popen", lambda command, **kwargs: started.append((command, kwargs)))
+    script = str(tmp_path / "update_glossarion.sh")
+    up._launch_detached(["/bin/sh", script])
+    (command, kwargs), = started
+    assert command == ["/bin/sh", script] and kwargs["cwd"] == str(tmp_path)
+    assert not set(up.FLET_PROCESS_ENV) & set(kwargs["env"]) and kwargs["env"]["GLOSSARION_KEEP_ME"] == "1"
+    assert os.environ["FLET_DART_BRIDGE_PORT"] == "789"  # this process keeps its own
 
 
 # ---------------------------------------------------------------- NPU on the desktop

@@ -136,7 +136,7 @@ def test_windows_handoff_script_waits_swaps_restores_and_relaunches():
     script = update_core.handoff_script('windows', 77, [(r'C:\U\stage\App', r'C:\Apps\App 100%')],
                                         [r'C:\Apps\App 100%\glossarion.exe'], remove=[r'C:\U\stage'])
     assert '\r\n' in script and 'setlocal DisableDelayedExpansion' in script
-    assert 'tasklist /FI "PID eq 77"' in script
+    assert 'tasklist.exe" /FI "PID eq 77"' in script and '"%SystemRoot%' + chr(92) + 'System32' + chr(92) + 'find.exe" " 77 "' in script
     assert '"C:\\Apps\\App 100%%"' in script and '"C:\\Apps\\App 100%%.old"' in script
     assert 'goto swap0_restore' in script and 'goto update_failed' in script
     # the old copy and the staging files go after the new version started, only after a swap worked, retried
@@ -149,8 +149,67 @@ def test_windows_handoff_script_waits_swaps_restores_and_relaunches():
     assert update_core.handoff_command('linux', 'x.sh') == ['/bin/sh', 'x.sh']
 
 
+def test_handoff_scripts_log_what_they_do_when_asked():
+    swaps, launch = [(r'C:\U\stage\App', r'C:\Apps\App 100%')], [r'C:\Apps\App 100%\glossarion.exe']
+    plain = update_core.handoff_script('windows', 77, swaps, launch, remove=[r'C:\U\stage'])
+    assert 'echo [%date%' not in plain and '.log' not in plain
+    script = update_core.handoff_script('windows', 77, swaps, launch, remove=[r'C:\U\stage'],
+                                        log_path=r'C:\T\run 5%\handoff.log')
+    log = '"C:\\T\\run 5%%\\handoff.log"'
+    lines = script.split('\r\n')
+    # started afresh, then appended to; the moves' messages go there too
+    assert lines[2] == f'>{log} echo [%date% %time%] Glossarion update hand-off: waiting for process 77 to exit'
+    assert all(not line.startswith(f'>{log}') for line in lines[3:])
+    assert f'move /y "C:\\Apps\\App 100%%" "C:\\Apps\\App 100%%.old" >>{log} 2>&1' in lines
+    for text in ('process 77 has exited', 'still running after 90 s', 'putting the old app back',
+                 'the old version was kept', 'starting "C:\\Apps\\App 100%%\\glossarion.exe"', 'finished'):
+        assert text in script, text
+    # the started app never inherits the log
+    assert 'start "" "C:\\Apps\\App 100%%\\glossarion.exe"' in lines
+    assert script.index('starting "C:') < script.index('start "" ') < script.index('start failed')
+    posix = update_core.handoff_script('linux', 77, [('/s/App', '/a/App')], ['/a/App/glossarion'],
+                                       log_path='/t/my log')
+    assert "if ( : > '/t/my log' ) 2>/dev/null; then exec >> '/t/my log' 2>&1; fi" in posix
+    assert posix.index('exec >>') < posix.index('pid=77') < posix.index('has exited') < posix.index('set -x')
+    assert posix.index('set -x') < posix.index('mv -f') and 'finished' in posix
+    assert 'exec' not in update_core.handoff_script('linux', 77, [('/s/App', '/a/App')], ['/a/App/glossarion'])
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='runs the batch hand-off with cmd.exe')
+def test_windows_handoff_script_runs_and_logs(tmp_path):
+    old = tmp_path / 'App 1%'
+    old.mkdir()
+    (old / 'bin.txt').write_text('old', encoding='utf-8')
+    staged = tmp_path / 'stage' / 'App'
+    staged.mkdir(parents=True)
+    (staged / 'bin.txt').write_text('new', encoding='utf-8')
+    marker = tmp_path / 'launched.txt'
+    log = tmp_path / 'handoff.log'
+    launcher = tmp_path / 'launch.bat'  # stands in for glossarion.exe: what `start` runs once the swap is done
+    launcher.write_text(f'@echo ok>"{marker}"\r\n@exit\r\n', encoding='utf-8')
+    dead = subprocess.Popen(['cmd.exe', '/c', 'exit 0'])
+    dead.wait()
+    script = update_core.write_handoff_script('windows', str(tmp_path), dead.pid, [(str(staged), str(old))],
+                                              [str(launcher)], remove=[str(tmp_path / 'stage')],
+                                              log_path=str(log))
+    subprocess.run(update_core.handoff_command('windows', script), check=True, timeout=60)
+    assert (old / 'bin.txt').read_text(encoding='utf-8') == 'new'
+    assert not (tmp_path / 'stage').exists() and not Path(str(old) + '.old').exists()
+    for _ in range(100):
+        if marker.exists() and not Path(script).exists():
+            break
+        import time
+        time.sleep(0.1)
+    assert marker.read_text(encoding='utf-8').strip() == 'ok' and not Path(script).exists()
+    text = log.read_text(encoding='utf-8', errors='replace')
+    for step in (f'waiting for process {dead.pid}', 'has exited', 'moving', 'starting', 'finished'):
+        assert step in text, text
+    assert 'could not' not in text and 'old version was kept' not in text, text
+
+
 @pytest.mark.skipif(os.name == 'nt' or shutil.which('sh') is None, reason='needs a POSIX sh')
-def test_posix_handoff_script_runs(tmp_path):
+@pytest.mark.parametrize('logged', [False, True])
+def test_posix_handoff_script_runs(tmp_path, logged):
     old = tmp_path / 'app'
     old.mkdir()
     (old / 'bin').write_text('old', encoding='utf-8')
@@ -162,9 +221,17 @@ def test_posix_handoff_script_runs(tmp_path):
     marker = tmp_path / 'launched'
     dead = subprocess.Popen(['true'])
     dead.wait()
+    log = tmp_path / 'handoff log.txt'
     script = update_core.write_handoff_script('linux', str(tmp_path), dead.pid, [(str(staged), str(old))],
-                                              ['/bin/sh', '-c', f'echo ok > "{marker}"'], remove=[str(leftover)])
+                                              ['/bin/sh', '-c', f'echo ok > "{marker}"'], remove=[str(leftover)],
+                                              log_path=str(log) if logged else None)
     subprocess.run(update_core.handoff_command('linux', script), check=True, timeout=30)
+    if logged:
+        text = log.read_text(encoding='utf-8')
+        for step in (f'waiting for process {dead.pid}', 'has exited', 'mv -f', 'finished'):
+            assert step in text, text
+    else:
+        assert not log.exists()
     assert (old / 'bin').read_text(encoding='utf-8') == 'new'
     assert not staged.exists() and not leftover.exists() and not Path(str(old) + '.old').exists()
     assert not Path(script).exists()

@@ -132,6 +132,9 @@ def test_the_installing_app_takes_the_real_path_and_the_restart_writes_the_marke
     assert (staged / updater_e2e.SENTINEL).is_file() and (staged / "glossarion").read_text(encoding="utf-8") == "new build"
     script = Path(launch[0][1][1]).read_text(encoding="utf-8")
     assert str(staged) in script and str(app_root / "glossarion") in script
+    # the hand-off writes its log beside the marker (the driver prints it when no restarted app reports)
+    handoff_log = str(marker) + ".handoff.log"
+    assert installer.handoff_log == handoff_log == steps[-1]["handoff_log"] and handoff_log in script
     assert os.environ[update_core.SELFTEST_PHASE_ENV] == "relaunched"
     record_path = app.paths.data / update_core.RELAUNCH_RECORD
     record = json.loads(record_path.read_text(encoding="utf-8"))
@@ -185,3 +188,24 @@ def test_the_flet_mini_build_action_runs_the_driver():
     step = action[action.index("- name: Update end-to-end"):action.index("- name: Upload the smoke logs")]
     assert "updater_e2e.py flet" in step and "sh src/mobile/ci/linux_desktop_session.sh" in step
     assert action.index("Upload the release file") < action.index("- name: Update end-to-end")
+    upload = action[action.index("- name: Upload the update end-to-end records"):]
+    assert "update-e2e/*.log" in upload  # the hand-off log
+
+
+def test_a_missing_restart_prints_the_handoff_log_and_the_app_logs(tmp_path, monkeypatch, capsys):
+    """No marker (run() raised, so no result): the report still shows the hand-off script's log and the logs of
+    both app runs, which is where a restarted app that never came up says why."""
+    package = tmp_path / "X_Glossarion_Flet_Mini_v9.15.26_Linux.zip"
+    package.write_bytes(b"zip")
+    case = updater_e2e.Case("flet", "linux", package, tmp_path / "work")
+    case.workdir.mkdir()
+    case.flet_mini, case.started = flet_mini, 0.0
+    Path(str(case.marker) + ".handoff.log").write_text("process 42 has exited\nstart failed\n", encoding="utf-8")
+    logs = tmp_path / "share" / "com.glossarion.app"
+    logs.mkdir(parents=True)
+    (logs / "console.log").write_text("restarted app: bridge error\n", encoding="utf-8")
+    monkeypatch.setattr(flet_mini, "log_dirs", lambda platform: [tmp_path / "share"])
+    updater_e2e.report_failure(case, None, "no marker from a restarted app within 600 s")
+    out = capsys.readouterr().out
+    assert "--- hand-off script log" in out and "start failed" in out
+    assert "restarted app: bridge error" in out

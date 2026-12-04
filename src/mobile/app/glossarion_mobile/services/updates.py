@@ -92,6 +92,11 @@ _FLET_MINI_TARGETS = {"windows_x64.zip": ("windows", "x64"), "mac.dmg": ("macos"
 DESKTOP_PLATFORMS = ("windows", "macos", "linux")
 #: Flet Mini: the folder beside the installed app that a desktop update is unpacked into before the swap
 STAGING_DIR = ".glossarion-update"
+#: Flet Mini: the hand-off script's log, beside the downloads (written afresh by each update)
+HANDOFF_LOG = "update_handoff.log"
+#: Set by Flet's app host (flet build template, lib/main.dart initBridges) on its own process for the embedded
+#: Python, only when absent: the in-process bridge ports, valid in this process alone.
+FLET_PROCESS_ENV = ("FLET_DART_BRIDGE_PORT", "FLET_DART_BRIDGE_EXIT_PORT")
 #: Every platform this updater offers files for
 UPDATE_PLATFORMS = ("android", "ios") + DESKTOP_PLATFORMS
 #: The display names (window title, notes): "Glossarion Mobile for Windows" ...
@@ -987,6 +992,9 @@ class DesktopInstaller(ApkInstaller):
         self.jobs_busy = jobs_busy
         self.before_exit = before_exit
         self.record_dir = record_dir
+        #: What the hand-off script writes down (wait, swap, start): beside the downloads; the CI update test
+        #: puts it beside its marker
+        self.handoff_log: Optional[str] = os.path.join(folder, HANDOFF_LOG) if folder else None
 
     async def _downloaded(self) -> str:
         self._set("ready")  # never closes the app by itself: "Install and restart" does
@@ -1020,7 +1028,8 @@ class DesktopInstaller(ApkInstaller):
         else:
             launch = [os.path.join(target, name)]
         script = core.write_handoff_script(self.platform, self._folder, os.getpid(), [(new_app, target)], launch,
-                                           remove=[workdir, self.path, self.path + VERIFIED_SUFFIX])
+                                           remove=[workdir, self.path, self.path + VERIFIED_SUFFIX],
+                                           log_path=self.handoff_log)
         return core.handoff_command(self.platform, script)
 
     async def install(self) -> str:
@@ -1061,13 +1070,26 @@ class DesktopInstaller(ApkInstaller):
         return None
 
 
+def handoff_env(environ: Optional[dict] = None) -> dict:
+    """The environment of the hand-off script, and so of the restarted app: this process's without
+    :data:`FLET_PROCESS_ENV`. Flet's app host only sets those when they are absent, so a restarted app that
+    inherited them would hand its Python this process's dead bridge ports: its window never connects and the
+    app never starts."""
+    env = dict(os.environ if environ is None else environ)
+    for name in FLET_PROCESS_ENV:
+        env.pop(name, None)
+    return env
+
+
 def _launch_detached(command: list) -> Any:
-    """Start the hand-off script so it outlives this process (no console window on Windows). It runs in its own
-    folder: a working directory inside the app folder would keep Windows from moving that folder."""
+    """Start the hand-off script so it outlives this process (no console window on Windows), with
+    :func:`handoff_env`. It runs in its own folder: a working directory inside the app folder would keep Windows
+    from moving that folder."""
     cwd = os.path.dirname(command[-1]) or None
+    env = handoff_env()
     if sys.platform == "win32":
         flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
         return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, creationflags=flags, cwd=cwd)
+                                stderr=subprocess.DEVNULL, creationflags=flags, cwd=cwd, env=env)
     return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            start_new_session=True, close_fds=True, cwd=cwd)
+                            start_new_session=True, close_fds=True, cwd=cwd, env=env)

@@ -209,12 +209,16 @@ class GlossarionApp:
 
     @staticmethod
     def _make_secure_storage() -> Any:
+        """Flet ``SecureStorage``. macOS (Flet Mini) uses the login (file-based) keychain: the data protection
+        keychain, flutter_secure_storage's default there, needs a keychain-access-groups entitlement, which only
+        a provisioning profile of a paid Apple team grants; the unsigned / ad-hoc signed Flet Mini .app gets
+        errSecMissingEntitlement (-34018) on every write and would keep its keys in the fallback file."""
         try:
-            from flet_secure_storage import SecureStorage
+            from flet_secure_storage import MacOsOptions, SecureStorage
         except ImportError as exc:
             log.warning("flet_secure_storage unavailable (%s); encryption keys use the fallback file", exc)
             return None
-        return SecureStorage()
+        return SecureStorage(macos_options=MacOsOptions(uses_data_protection_keychain=False))
 
     # ---- start ------------------------------------------------------------------------
 

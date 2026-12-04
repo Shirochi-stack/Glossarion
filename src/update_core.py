@@ -753,19 +753,28 @@ def _batch_path(path):
     return str(path).replace('%', '%%')
 
 
-def handoff_script(platform, pid, swaps, launch, remove=(), wait_seconds=HANDOFF_WAIT_SECONDS):
+def handoff_script(platform, pid, swaps, launch, remove=(), wait_seconds=HANDOFF_WAIT_SECONDS, log_path=None):
     """The script that finishes an update after the app (process ``pid``) has exited: a batch file for
     ``platform`` 'windows', else a POSIX sh script (Linux, macOS).
 
     ``swaps``: ``(staged, target)`` files or folders; the target moves aside to ``<target>.old``, the staged
     copy takes its place and the old copy is removed (put back when the move fails, and then nothing else
     changes). ``remove``: paths deleted after every swap worked. ``launch``: the argv started at the end
-    (detached), also after a failed swap (the old app is back in place). The script deletes itself."""
+    (detached), also after a failed swap (the old app is back in place). The script deletes itself.
+    ``log_path``: a file the script writes what it does to (started afresh each run; it stays afterwards)."""
     swaps = [(str(staged), str(target)) for staged, target in swaps]
     pid = int(pid)
     if platform == 'windows':
         q = lambda path: '"' + _batch_path(path) + '"'
         clean_count = [0]
+        # System tools by full path: a PATH with Git's or MSYS's usr/bin first finds their Unix `find`, which
+        # takes " <pid> " for a folder, fails, and the script would think the app had exited at once.
+        tasklist, find, ping = (rf'"%SystemRoot%\System32\{name}.exe"' for name in ('tasklist', 'find', 'ping'))
+        # The moves' messages go to the log; the started app never inherits the log (no redirect on `start`).
+        sink = f'>>{q(log_path)} 2>&1' if log_path else '>nul 2>&1'
+
+        def note(text, first=False):
+            return [f'{">" if first else ">>"}{q(log_path)} echo [%date% %time%] {text}'] if log_path else []
 
         def clean(path):
             # Retried: an antivirus scan or a closing process holds new / just-used files for a few seconds,
@@ -774,41 +783,58 @@ def handoff_script(platform, pid, swaps, launch, remove=(), wait_seconds=HANDOFF
             clean_count[0] += 1
             return ['set "tries=0"', f':{label}', f'rmdir /s /q {q(path)} >nul 2>&1', f'del /f /q {q(path)} >nul 2>&1',
                     f'if not exist {q(path)} goto {label}_done', 'set /a tries+=1',
-                    f'if %tries% GEQ 15 goto {label}_done', 'ping -n 3 127.0.0.1 >nul', f'goto {label}',
-                    f':{label}_done']
+                    f'if %tries% GEQ 15 goto {label}_done', f'{ping} -n 3 127.0.0.1 >nul', f'goto {label}',
+                    f':{label}_done'] + ([f'if exist {q(path)} >>{q(log_path)} echo [%date% %time%] could not remove '
+                                         f'{q(path)}'] if log_path else [])
 
-        lines = ['@echo off', 'setlocal DisableDelayedExpansion', 'set "swapped=0"', 'set "waited=0"', ':wait_app',
-                 f'tasklist /FI "PID eq {pid}" /NH 2>nul | find " {pid} " >nul', 'if errorlevel 1 goto app_closed',
-                 'set /a waited+=1', f'if %waited% GEQ {int(wait_seconds)} goto update_failed',
-                 'ping -n 2 127.0.0.1 >nul', 'goto wait_app', ':app_closed']
+        lines = ['@echo off', 'setlocal DisableDelayedExpansion'] + note(
+            f'Glossarion update hand-off: waiting for process {pid} to exit', first=True) + [
+                 'set "swapped=0"', 'set "waited=0"', ':wait_app',
+                 f'{tasklist} /FI "PID eq {pid}" /NH 2>nul | {find} " {pid} " >nul', 'if errorlevel 1 goto app_closed',
+                 'set /a waited+=1', f'if %waited% GEQ {int(wait_seconds)} goto app_running',
+                 f'{ping} -n 2 127.0.0.1 >nul', 'goto wait_app', ':app_running'] + note(
+            f'process {pid} is still running after {int(wait_seconds)} s') + [
+                 'goto update_failed', ':app_closed'] + note(f'process {pid} has exited')
         for index, (staged, target) in enumerate(swaps):
             old = target + '.old'
             lines += [f'if not exist {q(target)} goto swap{index}_move'] + clean(old) + [
                 'set "tries=0"', f':swap{index}_aside',
-                f'move /y {q(target)} {q(old)} >nul 2>&1', f'if not errorlevel 1 goto swap{index}_move',
-                'set /a tries+=1', 'if %tries% GEQ 15 goto update_failed', 'ping -n 3 127.0.0.1 >nul',
-                f'goto swap{index}_aside', f':swap{index}_move', f'move /y {q(staged)} {q(target)} >nul 2>&1',
-                f'if errorlevel 1 goto swap{index}_restore', f'goto swap{index}_done', f':swap{index}_restore',
-                f'if exist {q(old)} move /y {q(old)} {q(target)} >nul 2>&1', 'goto update_failed',
+                f'move /y {q(target)} {q(old)} {sink}', f'if not errorlevel 1 goto swap{index}_move',
+                'set /a tries+=1', 'if %tries% GEQ 15 goto update_failed', f'{ping} -n 3 127.0.0.1 >nul',
+                f'goto swap{index}_aside', f':swap{index}_move'] + note(f'moving {q(staged)} to {q(target)}') + [
+                f'move /y {q(staged)} {q(target)} {sink}',
+                f'if errorlevel 1 goto swap{index}_restore', f'goto swap{index}_done', f':swap{index}_restore'] + note(
+                f'could not move {q(staged)}; putting the old app back') + [
+                f'if exist {q(old)} move /y {q(old)} {q(target)} {sink}', 'goto update_failed',
                 f':swap{index}_done']
         lines += ['set "swapped=1"', 'goto launch_app', ':update_failed',
-                  'echo The update could not be applied; the old version was kept.', ':launch_app']
+                  'echo The update could not be applied; the old version was kept.'] + note(
+            'the update could not be applied; the old version was kept') + [':launch_app']
         if launch:
-            lines.append('start "" ' + ' '.join(q(arg) for arg in launch))
+            command = ' '.join(q(arg) for arg in launch)
+            lines += note(f'starting {command}') + ['start "" ' + command]
+            if log_path:
+                lines.append(f'if errorlevel 1 >>{q(log_path)} echo [%date% %time%] start failed (error %errorlevel%)')
         # The old copies and the staging files go after the new version has started, and only after a swap worked
         lines.append('if not "%swapped%"=="1" goto finish')
         for _staged, target in swaps:
             lines += clean(target + '.old')
         for path in remove:
             lines += clean(path)
-        lines += [':finish', '(goto) 2>nul & del "%~f0"', '']
+        lines += [':finish'] + note('finished') + ['(goto) 2>nul & del "%~f0"', '']
         return '\r\n'.join(lines)
     q = shlex.quote
-    lines = ['#!/bin/sh', '# Glossarion update hand-off: runs after the app exits, then deletes itself.',
-             f'pid={pid}', 'waited=0', 'while kill -0 "$pid" 2>/dev/null; do', '  waited=$((waited + 1))',
-             f'  if [ "$waited" -ge {int(wait_seconds) * 2} ]; then',
-             '    echo "Glossarion did not exit; the update was not applied." >&2', '    rm -f "$0"', '    exit 1',
-             '  fi', '  sleep 0.5', 'done', 'ok=1']
+    lines = ['#!/bin/sh', '# Glossarion update hand-off: runs after the app exits, then deletes itself.']
+    if log_path:
+        # Everything below goes to the log (a log that cannot be written leaves the output where it was)
+        lines += [f'if ( : > {q(log_path)} ) 2>/dev/null; then exec >> {q(log_path)} 2>&1; fi',
+                  f'echo "$(date "+%F %T") Glossarion update hand-off: waiting for process {pid} to exit"']
+    lines += [f'pid={pid}', 'waited=0', 'while kill -0 "$pid" 2>/dev/null; do', '  waited=$((waited + 1))',
+              f'  if [ "$waited" -ge {int(wait_seconds) * 2} ]; then',
+              '    echo "Glossarion did not exit; the update was not applied." >&2', '    rm -f "$0"', '    exit 1',
+              '  fi', '  sleep 0.5', 'done', 'ok=1']
+    if log_path:
+        lines += ['echo "$(date "+%F %T") process $pid has exited"', 'set -x']
     for staged, target in swaps:
         old = target + '.old'
         lines += ['if [ "$ok" = 1 ]; then',
@@ -823,14 +849,17 @@ def handoff_script(platform, pid, swaps, launch, remove=(), wait_seconds=HANDOFF
     lines.append('[ "$ok" = 1 ] || echo "The update could not be applied; the old version was kept." >&2')
     if launch:
         lines.append('nohup ' + ' '.join(q(arg) for arg in launch) + ' >/dev/null 2>&1 &')
+    if log_path:
+        lines += ['set +x', 'echo "$(date "+%F %T") finished (started process $!)"']
     lines += ['rm -f "$0"', '']
     return '\n'.join(lines)
 
 
-def write_handoff_script(platform, directory, pid, swaps, launch, remove=(), wait_seconds=HANDOFF_WAIT_SECONDS):
+def write_handoff_script(platform, directory, pid, swaps, launch, remove=(), wait_seconds=HANDOFF_WAIT_SECONDS,
+                         log_path=None):
     """Write :func:`handoff_script` to ``directory`` (``update_glossarion.bat`` / ``.sh``, owner-only
     executable on POSIX) and return its path. The caller starts it detached and exits."""
-    script = handoff_script(platform, pid, swaps, launch, remove=remove, wait_seconds=wait_seconds)
+    script = handoff_script(platform, pid, swaps, launch, remove=remove, wait_seconds=wait_seconds, log_path=log_path)
     path = os.path.join(directory, 'update_glossarion.bat' if platform == 'windows' else 'update_glossarion.sh')
     with open(path, 'w', encoding='utf-8', newline='') as stream:
         stream.write(script)

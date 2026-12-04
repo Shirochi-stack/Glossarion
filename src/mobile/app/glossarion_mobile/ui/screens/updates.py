@@ -752,7 +752,8 @@ class UpdatesFeature:
             os.environ[core.SELFTEST_PHASE_ENV] = "relaunched"  # an app restarted with this environment never installs
             data = getattr(getattr(self.app, "paths", None), "data", None)
             record_path = core.write_relaunch_record(str(data), marker, service.current_version, asset.name, result.tag)
-            core.selftest_progress(marker, "install")
+            installer.handoff_log = marker + ".handoff.log"  # the driver prints it when no restart follows
+            core.selftest_progress(marker, "install", handoff_log=installer.handoff_log)
             state = await installer.install()  # stages, starts the hand-off and exits the app shortly after
             if state != "installer":
                 raise RuntimeError(f"install ended {state}: {installer.error}")
