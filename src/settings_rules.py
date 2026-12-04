@@ -1637,23 +1637,30 @@ _PLAIN_NUMBER_RE = re.compile(r'^(\d+(?:\.\d*)?|\.\d+)$')
 _DELAY_RANGE_RE = re.compile(r'^\s*(\d+(?:\.\d*)?|\.\d+)\s*(?:[-–—]\s*(\d+(?:\.\d*)?|\.\d+)?\s*)?$')
 
 
-def parse_delay_range(value):
+def parse_delay_range(value, integers=False):
     """``(min, max)`` from a delay field's text: "5" -> (5, 5), "5-7" / "5 – 7" / "5—7" -> (5, 7),
     "5-" -> (5, 5), "7-5" -> (7, 7) (the max never below the min). A number is (n, n). None for
-    blank or anything else (negative numbers included)."""
+    blank or anything else (negative numbers included). ``integers``: a field of whole numbers (a
+    count, e.g. Interactive Images' skip range): a fraction is None too and the ends are ints."""
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
         number = float(value)
-        return (number, number) if number >= 0 and math.isfinite(number) else None
-    match = _DELAY_RANGE_RE.match(str(value))
-    if not match:
-        return None
-    low = float(match.group(1))
-    high = float(match.group(2)) if match.group(2) is not None else low
-    if not (math.isfinite(low) and math.isfinite(high)):
-        return None
-    return low, max(low, high)
+        parsed = (number, number) if number >= 0 and math.isfinite(number) else None
+    else:
+        match = _DELAY_RANGE_RE.match(str(value))
+        if not match:
+            return None
+        low = float(match.group(1))
+        high = float(match.group(2)) if match.group(2) is not None else low
+        if not (math.isfinite(low) and math.isfinite(high)):
+            return None
+        parsed = low, max(low, high)
+    if integers and parsed is not None:
+        if not (parsed[0].is_integer() and parsed[1].is_integer()):
+            return None
+        return int(parsed[0]), int(parsed[1])
+    return parsed
 
 
 def format_delay_number(value):
@@ -1730,12 +1737,16 @@ def delay_range_max(value):
     return clamp_delay_max(*parsed) if parsed is not None else ''
 
 
-def delay_range_values(value, key='delay'):
-    """``{key: min, key_max: max or ''}`` for a field's text / number, or None when it is no delay."""
-    parsed = parse_delay_range(value)
+def delay_range_values(value, key='delay', integers=False):
+    """``{key: min, key_max: max or ''}`` for a field's text / number, or None when it is no delay.
+    ``integers``: whole numbers only (:func:`parse_delay_range`), stored as ints."""
+    parsed = parse_delay_range(value, integers)
     if parsed is None:
         return None
-    return {key: parsed[0], key + DELAY_MAX_SUFFIX: clamp_delay_max(*parsed)}
+    high = clamp_delay_max(*parsed)
+    if integers and high != '':
+        high = int(high)
+    return {key: parsed[0], key + DELAY_MAX_SUFFIX: high}
 
 
 def delay_env(text):

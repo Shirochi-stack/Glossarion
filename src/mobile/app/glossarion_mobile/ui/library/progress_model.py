@@ -1475,6 +1475,7 @@ def load_images_view(service: Any, book: Mapping[str, Any], *, previous: Optiona
         # the glossary's skip settings (special files, title/header-only) from the user's config
         model = ipc.open_progress(folder, ipc.glossary_skip_rules(service.config_snapshot()))
     else:
+        ipc.follow_skip_range(model, service.config_snapshot())   # the skip range may have changed since
         ipc.reload_progress(model)
     rows = ipc.image_rows(model)
     stats = ipc.image_stats(model, rows)

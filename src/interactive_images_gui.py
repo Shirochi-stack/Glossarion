@@ -991,6 +991,30 @@ class InteractiveImagesDialog(QDialog):
         layout.addLayout(per_row)
         self.per_chapter.currentTextChanged.connect(self._sync_auto_limit)
 
+        # skip range: the API call delay field's input forms and storage (settings_rules, whole numbers)
+        range_row = QHBoxLayout()
+        range_row.addWidget(QLabel("Skip range:"))
+        self.skip_range_edit = QLineEdit()
+        self.skip_range_edit.setStyleSheet(_LINE_STYLE)
+        self.skip_range_edit.setText(core.skip_range_text({
+            core.SKIP_RANGE_KEY: config.get('interactive_images_skip_range', ''),
+            core.SKIP_RANGE_MAX_KEY: config.get('interactive_images_skip_range_max', '')}))
+        self.skip_range_edit.setPlaceholderText("every chapter")
+        self.skip_range_edit.setFixedWidth(80)
+        self.skip_range_edit.setToolTip("Blank = an image in every chapter.\n"
+                                        "3 = only every 3rd chapter gets images.\n"
+                                        "A range like 3-7 makes the gap to the next chapter with images random "
+                                        "between the two (the same chapters on every run of this book).\n"
+                                        "Chapters left out show as Skipped in the progress.")
+        range_row.addWidget(self.skip_range_edit)
+        range_hint = QLabel("Blank = every chapter. 3 = images in every 3rd chapter only. "
+                            "3-7 = a random gap of 3 to 7 chapters each time")
+        range_hint.setStyleSheet("color: gray; font-size: 9pt;")
+        range_hint.setWordWrap(True)
+        range_row.addWidget(range_hint, 1)
+        layout.addLayout(range_row)
+        self.skip_range_edit.editingFinished.connect(self._normalize_skip_range)
+
         # The widgets are bound with ``config.get(key, default)`` (defaults = interactive_images_core.DEFAULTS)
         # so the settings schema generator reads these keys, labels and defaults for the mobile settings.
         subject_row = QHBoxLayout()
@@ -1239,6 +1263,16 @@ class InteractiveImagesDialog(QDialog):
         texts['art_style'] = self.art_style.text().strip()
         return texts
 
+    def _normalize_skip_range(self):
+        """Skip range edited: a range shows as 'min-max' with the max never below the min ('7-3' -> '7', '3-' ->
+        '3'), like the API call delay field; text that is no skip range is left for the Save check."""
+        text = self.skip_range_edit.text()
+        values = core.skip_range_values(text)
+        if values is not None:
+            shown = core.skip_range_text(values)
+            if text != shown:
+                self.skip_range_edit.setText(shown)
+
     def _sync_auto_limit(self, *_args):
         """The Auto limit only matters with Auto."""
         self.auto_limit.setEnabled(core.is_auto_per_chapter(self.per_chapter.currentText()))
@@ -1362,8 +1396,16 @@ class InteractiveImagesDialog(QDialog):
         config['interactive_images_recompile_after'] = bool(self.recompile_cb.isChecked())
         config[SKIP_KEY] = bool(self.skip_cb.isChecked())
         config[IMAGE_WORKERS_KEY] = core.normalize_image_workers(self.image_workers.currentText())
+        skip_range = core.skip_range_values(self.skip_range_edit.text())
+        if skip_range is not None:   # (invalid text never gets here: _save_all stops first)
+            config['interactive_images_skip_range'] = skip_range[core.SKIP_RANGE_KEY]
+            config['interactive_images_skip_range_max'] = skip_range[core.SKIP_RANGE_MAX_KEY]
 
     def _save_all(self):
+        if core.skip_range_values(self.skip_range_edit.text()) is None:
+            # the API call delay field's Save check and message
+            QMessageBox.critical(self, "Invalid Input", "Please enter a valid number for Skip range")
+            return
         self.apply_settings()
         if not self._save_profile():
             return
@@ -3631,6 +3673,8 @@ class ImagesFilePanel(QWidget):
         return self._rows[index] if 0 <= index < len(self._rows) else None
 
     def refresh(self, force=False):
+        if ipc.follow_skip_range(self.model, _config(self.owner)):
+            force = True   # the skip range changed: other chapters are left out
         signature = ipc.book_signature(self.output_dir)
         if not force and signature == self._signature:
             return
