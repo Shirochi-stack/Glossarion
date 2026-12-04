@@ -1525,6 +1525,9 @@ class InteractiveImagesScreen(Screen):
         if name:
             name = core.lookup_name(self.refs.get("characters", {}), name) or name
         added, refused = [], []
+        # self.refs is edited from here on: a load still reading the file (opening the book starts one) must
+        # not put the older copy back before the save below, or the added images would be dropped
+        self.refs_saves += 1
         for path in paths:
             ok = await self.ctx.io(core.is_reference_image, path)
             if not ok:
@@ -1547,10 +1550,12 @@ class InteractiveImagesScreen(Screen):
         await self.load_references()
 
     async def clear_character(self, name: str) -> None:
+        self.refs_saves += 1   # as in add_image_paths: an older load must not undo this edit
         await self.ctx.io(_core().clear_reference_character, self.folder, self.refs, name)
         await self._save_refs()
 
     async def remove_style(self, rel: str) -> None:
+        self.refs_saves += 1   # as in add_image_paths: an older load must not undo this edit
         await self.ctx.io(_core().remove_reference_image, self.folder, self.refs, rel)
         await self._save_refs()
 
