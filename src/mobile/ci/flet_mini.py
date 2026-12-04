@@ -306,12 +306,14 @@ def make_dmg(app: Path, out: Path) -> Path:
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp) / "dmg"
         stage.mkdir()
-        subprocess.run(["ditto", str(app), str(stage / app.name)], check=True)
+        # The tools' messages go to stderr: `package` prints only the file's path on stdout (the action writes it
+        # to $GITHUB_OUTPUT, and hdiutil's "created: ..." line there broke the step)
+        subprocess.run(["ditto", str(app), str(stage / app.name)], check=True, stdout=sys.stderr)
         os.symlink("/Applications", stage / "Applications")
         if out.exists():
             out.unlink()
         subprocess.run(["hdiutil", "create", "-volname", VOLUME_NAME, "-srcfolder", str(stage), "-ov",
-                        "-format", "UDZO", str(out)], check=True)
+                        "-format", "UDZO", str(out)], check=True, stdout=sys.stderr)
     return out
 
 

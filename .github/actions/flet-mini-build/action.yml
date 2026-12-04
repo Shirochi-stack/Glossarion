@@ -90,16 +90,12 @@ runs:
     - name: An unlocked login keychain (macOS), as in a desktop session
       if: inputs.platform == 'macos'
       shell: bash
-      env:
-        APP: ${{ steps.app.outputs.path }}
       run: |
-        # The app keeps its encryption keys in the login (file-based) keychain (app.py _make_secure_storage). A
-        # hosted runner's user has no usable one: the GUI session's write asks "Keychain Not Found" (a modal
-        # nobody answers; CI screenshot), where a desktop user's login keychain exists and is unlocked at login.
-        # This gives the runner's user one at the standard path, before the app starts (the
-        # linux_desktop_session.sh keyring is the Linux counterpart).
-        echo "before: default $(security default-keychain -d user 2>&1); login $(security login-keychain -d user 2>&1)"
-        ls -la "$HOME/Library/Keychains/" 2>&1 || true
+        # The app keeps its encryption keys in the user's login (file-based) keychain (app.py _make_secure_storage;
+        # runtime_bootstrap keeps the real HOME on macOS so Security finds it). A desktop user's login keychain is
+        # unlocked at login; this makes sure the runner's is unlocked, default and never locks during the job, and
+        # creates one when the runner has none it can unlock (linux_desktop_session.sh's keyring is the Linux
+        # counterpart).
         kc="$HOME/Library/Keychains/login.keychain-db"
         if [ -e "$kc" ] && security unlock-keychain -p "" "$kc" 2>/dev/null; then
           echo "unlocked the existing $kc"
@@ -112,19 +108,7 @@ runs:
         security set-keychain-settings "$kc"          # no lock timeout, no lock on sleep
         security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"' | grep -v "/login.keychain")
         security default-keychain -d user -s "$kc"
-        security login-keychain -d user -s "$kc" 2>&1 || true
-        # The same for the per-session (dynamic) and common domains, which a GUI process may search instead
-        for domain in dynamic common; do
-          security list-keychains -d "$domain" -s "$kc" 2>&1 || true
-          security default-keychain -d "$domain" -s "$kc" 2>&1 || true
-          echo "$domain: default $(security default-keychain -d "$domain" 2>&1); list $(security list-keychains -d "$domain" 2>&1 | tr -d '\n')"
-        done
-        security show-keychain-info "$kc" 2>&1 || true
-        echo "login: $(security login-keychain -d user 2>&1)"
-        echo "after: default $(security default-keychain -d user)"
-        security list-keychains -d user
-        # TEMP diagnostics: the keychain from a CLI and from ad-hoc signed .app bundles
-        bash src/mobile/ci/macos_keychain_probe.sh "$APP" "$RUNNER_TEMP/kc-probe"
+        echo "default: $(security default-keychain -d user)"
 
     - name: Smoke run (UI ready, backend ready, self-test smoke PASS, no Traceback)
       shell: bash
@@ -135,9 +119,6 @@ runs:
       run: |
         cmd=(uv run --no-project python src/mobile/ci/flet_mini.py smoke --platform "$PLATFORM" --app "$APP"
              --seconds "$SECONDS_LIMIT" --out "$RUNNER_TEMP/flet-mini-smoke")
-        if [ "$PLATFORM" = macos ]; then  # TEMP diagnostics: what is on screen while the key write waits
-          ( for n in 10 18 26; do sleep 8; screencapture -x "$RUNNER_TEMP/flet-mini-screen-$n.png" 2>/dev/null; done ) &
-        fi
         if [ "$PLATFORM" = linux ]; then
           # A session bus, an unlocked login keyring and an X display, as on a desktop session
           sh src/mobile/ci/linux_desktop_session.sh "${cmd[@]}"
@@ -192,9 +173,7 @@ runs:
       uses: actions/upload-artifact@v7
       with:
         name: flet-mini-smoke-logs-${{ inputs.platform }}
-        path: |
-          ${{ runner.temp }}/flet-mini-smoke/
-          ${{ runner.temp }}/flet-mini-screen-*.png
+        path: ${{ runner.temp }}/flet-mini-smoke/
         if-no-files-found: ignore
         retention-days: 14
 

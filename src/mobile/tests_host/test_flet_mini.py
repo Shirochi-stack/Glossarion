@@ -1106,3 +1106,17 @@ def test_macos_secure_storage_uses_the_login_keychain():
     defaults = type(storage)()  # the other platforms keep the package defaults
     for name in ("android_options", "ios_options", "windows_options", "web_options"):
         assert getattr(storage, name) == getattr(defaults, name), name
+
+
+def test_make_dmg_keeps_stdout_for_the_file_path(monkeypatch, tmp_path):
+    """`flet_mini.py package` prints the release file's path and the action writes stdout to $GITHUB_OUTPUT:
+    hdiutil's own "created: ..." line on stdout made that output invalid (macOS CI)."""
+    calls: list = []
+    monkeypatch.setattr(flet_mini.subprocess, "run", lambda args, **kwargs: calls.append((args[0], kwargs)))
+    monkeypatch.setattr(flet_mini.os, "symlink", lambda *args: None)
+    app = tmp_path / "glossarion.app"
+    app.mkdir()
+    out = flet_mini.make_dmg(app, tmp_path / "dist" / "X.dmg")
+    assert out == tmp_path / "dist" / "X.dmg"
+    assert [tool for tool, _ in calls] == ["ditto", "hdiutil"]
+    assert all(kwargs.get("stdout") is sys.stderr and kwargs.get("check") for _, kwargs in calls)
