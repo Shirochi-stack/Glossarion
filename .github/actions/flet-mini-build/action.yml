@@ -111,6 +111,12 @@ runs:
         security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"' | grep -v "/login.keychain")
         security default-keychain -d user -s "$kc"
         security login-keychain -d user -s "$kc" 2>&1 || true
+        # The same for the per-session (dynamic) and common domains, which a GUI process may search instead
+        for domain in dynamic common; do
+          security list-keychains -d "$domain" -s "$kc" 2>&1 || true
+          security default-keychain -d "$domain" -s "$kc" 2>&1 || true
+          echo "$domain: default $(security default-keychain -d "$domain" 2>&1); list $(security list-keychains -d "$domain" 2>&1 | tr -d '\n')"
+        done
         security show-keychain-info "$kc" 2>&1 || true
         echo "login: $(security login-keychain -d user 2>&1)"
         echo "after: default $(security default-keychain -d user)"
@@ -126,7 +132,11 @@ runs:
         let add = SecItemAdd(q as CFDictionary, nil)
         print("SecItemAdd legacy status \(add) in \(Date().timeIntervalSince(t)) s")
         SWIFT
-        ( timeout 60 xcrun swift "$RUNNER_TEMP/kc_probe.swift" 2>&1 || echo "probe exit $?" ) | tail -5
+        xcrun swiftc -O -o "$RUNNER_TEMP/kc_probe" "$RUNNER_TEMP/kc_probe.swift" 2>&1 | tail -3
+        "$RUNNER_TEMP/kc_probe" > "$RUNNER_TEMP/kc_probe.txt" 2>&1 &
+        probe=$!; for _ in $(seq 1 30); do kill -0 "$probe" 2>/dev/null || break; sleep 1; done
+        kill -0 "$probe" 2>/dev/null && { echo "probe still waiting after 30 s"; screencapture -x "$RUNNER_TEMP/flet-mini-screen-probe.png"; kill "$probe"; }
+        cat "$RUNNER_TEMP/kc_probe.txt"
         security add-generic-password -s glossarion-ci-probe2 -a probe -w x 2>&1 && echo "security add-generic-password ok"
 
     - name: Smoke run (UI ready, backend ready, self-test smoke PASS, no Traceback)
