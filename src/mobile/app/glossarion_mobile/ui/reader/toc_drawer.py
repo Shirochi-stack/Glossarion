@@ -12,7 +12,9 @@ Lithium-style tabs: **Contents · Bookmarks · Highlights**.
   ``sheets.BookmarkList``.
 * Highlights: the shared ``sheets.HighlightList``.
 
-``set_colours`` paints it in the page's colours, like the Reader's bars and settings card.
+The tab bar switches one body below it (no ``TabBarView``: its sideways swipe fought the drawer's swipe-to-close
+and it dropped the hidden pages). ☰ opens the drawer on Contents. ``set_colours`` paints it in the page's colours,
+like the Reader's bars and settings card (``sheets.paint_page_colours``).
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.reader.model import TocRow, toc_rows
-from glossarion_mobile.ui.reader.sheets import BookmarkList, HighlightList
+from glossarion_mobile.ui.reader.sheets import BookmarkList, HighlightList, paint_page_colours
 from glossarion_mobile.ui.theme import icon_data, status_color
 
 __all__ = ["ChaptersDrawer", "ChipToggle", "DRAWER_TABS", "TocRow", "toc_rows"]
@@ -79,9 +81,21 @@ class ChipToggle:
         self.control.disabled = bool(value)
 
     def _on_select(self, e: Any = None) -> None:
-        selected = getattr(getattr(e, "control", None), "selected", None)
+        """The chip's new state: the event's ``data`` (the client sends the new ``selected``) when it carries one,
+        else the control's ``selected`` (the client sets it before the event), else the flip of the old value."""
+        selected = _event_bool(getattr(e, "data", None))
+        if selected is None:
+            selected = getattr(getattr(e, "control", None), "selected", None)
         self.control.selected = (not self.value) if selected is None else bool(selected)
         call_handler(self.on_change, self.value)
+
+
+def _event_bool(data: Any) -> Optional[bool]:
+    if isinstance(data, bool):
+        return data
+    if isinstance(data, str) and data.strip().lower() in ("true", "false"):
+        return data.strip().lower() == "true"
+    return None
 
 
 class ChaptersDrawer:
@@ -148,15 +162,13 @@ class ChaptersDrawer:
         }
         self.tab = TAB_CONTENTS
         self.tab_bar = ft.TabBar(tabs=[ft.Tab(label=TAB_LABELS[name]) for name in DRAWER_TABS], key="toc-tabbar")
+        self.tab_body = ft.Container(content=self.tab_bodies[TAB_CONTENTS], expand=True, key="toc-tabbody")
         self.tabs = ft.Tabs(
             length=len(DRAWER_TABS),
             selected_index=0,
             on_change=self._on_tab,
             expand=True,
-            content=ft.Column([self.tab_bar,
-                               ft.TabBarView(controls=[self.tab_bodies[n] for n in DRAWER_TABS], expand=True,
-                                             key="toc-tabview")],
-                              spacing=0, expand=True),
+            content=ft.Column([self.tab_bar, self.tab_body], spacing=0, expand=True),
             key="toc-tabs",
         )
         self.box = ft.Container(
@@ -170,16 +182,22 @@ class ChaptersDrawer:
     def select_tab(self, name: str) -> None:
         if name not in DRAWER_TABS:
             return
+        changed = self.tab != name or self.tab_body.content is not self.tab_bodies[name]
         self.tab = name
         self.tabs.selected_index = DRAWER_TABS.index(name)
-        self._push(self.tabs)
+        self.tab_body.content = self.tab_bodies[name]
+        if changed:
+            self._push(self.tabs)
 
     def _on_tab(self, e: Any = None) -> None:
+        index = getattr(e, "data", None)  # the client sends the new index
+        if isinstance(index, bool) or not isinstance(index, (int, str)) or not str(index).strip().isdigit():
+            index = getattr(getattr(e, "control", None), "selected_index", self.tabs.selected_index)
         try:
-            index = int(getattr(getattr(e, "control", None), "selected_index", self.tabs.selected_index) or 0)
+            index = int(index or 0)
         except (TypeError, ValueError):
             index = 0
-        self.tab = DRAWER_TABS[max(0, min(index, len(DRAWER_TABS) - 1))]
+        self.select_tab(DRAWER_TABS[max(0, min(index, len(DRAWER_TABS) - 1))])
 
     # ---- content -------------------------------------------------------------------------
 
@@ -229,10 +247,7 @@ class ChaptersDrawer:
             return
         self.colours = (bg, fg)
         self.drawer.bgcolor = bg
-        self.box.bgcolor = bg
-        self.box.theme = theme
-        self.box.dark_theme = theme
-        self.box.theme_mode = (ft.ThemeMode.DARK if dark else ft.ThemeMode.LIGHT) if theme is not None else None
+        paint_page_colours(self.box, bg, theme, dark=dark)
         self._push(self.box, self.drawer)
 
     def current_row_index(self) -> int:

@@ -9,7 +9,7 @@ a tap outside it or on the settings icon again closes it. From the top:
 * Brightness (only where the Reader can set the screen brightness);
 * Theme: round circles led by "Default" (the book's own CSS, nothing forced; the stored value is still '')
   and one per interactive style preset (``interactive_css_presets``, filled with the preset's page colour), a
-  check on the one in use; the row swipes sideways with no scrollbar drawn (``theme.hidden_scrollbar``);
+  check on the one in use; the row swipes sideways with no scrollbar drawn (``ScrollMode.HIDDEN``);
   ⋯ opens the named list (Default, the presets, the plain reader colours), Follow app theme and the scope
   switch **This book · All books**. Picking a preset forces it over the book's own CSS (the Reader
   re-renders the page); picking a plain colour theme clears the preset. When the card opens, the row scrolls only
@@ -33,13 +33,22 @@ import flet as ft
 
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.reader import model as rm
-from glossarion_mobile.ui.theme import HIT_TARGET, hidden_scrollbar, toggle
+from glossarion_mobile.ui.reader.sheets import paint_page_colours
+from glossarion_mobile.ui.theme import HIT_TARGET, toggle
 
 __all__ = ["AaSheet", "DEFAULT_STYLE_LABEL", "FLOW_TILES", "PANEL_WIDTH", "SCOPE_ALL", "SCOPE_BOOK",
            "circles_in_view", "reveal_offset"]
 
 #: The first theme circle / list row: the book's own style, nothing forced (``style_preset`` '').
 DEFAULT_STYLE_LABEL = "Default"
+
+
+def preset_label(name: str) -> str:
+    """How a style preset is called on the card: a user's own preset named like the built-in first circle
+    ("Default") is marked as theirs, so the card never shows two "Default"s."""
+    text = str(name or "")
+    return f"{text} (custom)" if text.strip().casefold() == DEFAULT_STYLE_LABEL.casefold() else text
+
 
 SCOPE_BOOK = "book"
 SCOPE_ALL = "all"
@@ -124,7 +133,7 @@ class AaSheet:
         self.theme_more = ft.IconButton(icon=ft.Icons.MORE_HORIZ, tooltip="More theme options",
                                         size_constraints=HIT_TARGET, on_click=lambda e: self._toggle_extras(),
                                         key="aa-theme-more")
-        self.swatch_row = ft.Row(self._circles(), scroll=hidden_scrollbar(), spacing=CIRCLE_GAP, expand=True,
+        self.swatch_row = ft.Row(self._circles(), scroll=ft.ScrollMode.HIDDEN, spacing=CIRCLE_GAP, expand=True,
                                  key="aa-swatches")
         self.scope_buttons = ft.SegmentedButton(
             segments=[ft.Segment(value=k, label=ft.Text(v)) for k, v in SCOPE_LABELS.items()],
@@ -254,7 +263,8 @@ class AaSheet:
                                 on_click=lambda e: self._pick_preset(""), key="aa-theme-book")]
         for index, preset in enumerate(self.presets):
             circles.append(self._circle(
-                preset["bg"], preset["fg"], selected=preset["name"] == active, tooltip=preset["name"], icon=None,
+                preset["bg"], preset["fg"], selected=preset["name"] == active, tooltip=preset_label(preset["name"]),
+                icon=None,
                 on_click=lambda e, name=preset["name"]: self._pick_preset(name), key=f"aa-preset-{index}"))
         return circles
 
@@ -274,7 +284,7 @@ class AaSheet:
             self._row(DEFAULT_STYLE_LABEL, bg, fg, not active, lambda e: self._pick_preset(""), "aa-list-book"),
         ]
         for index, preset in enumerate(self.presets):
-            rows.append(self._row(preset["name"], preset["bg"], preset["fg"], preset["name"] == active,
+            rows.append(self._row(preset_label(preset["name"]), preset["bg"], preset["fg"], preset["name"] == active,
                                   lambda e, name=preset["name"]: self._pick_preset(name), f"aa-list-preset-{index}"))
         rows.append(ft.Text("Reader colours (for a book without its own style)" if self.has_book_style
                             else "Reader colours", theme_style=label, color=ft.Colors.ON_SURFACE_VARIANT))
@@ -349,10 +359,7 @@ class AaSheet:
         if self.colours == (bg, fg):
             return
         self.colours = (bg, fg)
-        self.container.bgcolor = bg
-        self.container.theme = theme
-        self.container.dark_theme = theme
-        self.container.theme_mode = (ft.ThemeMode.DARK if dark else ft.ThemeMode.LIGHT) if theme is not None else None
+        paint_page_colours(self.container, bg, theme, dark=dark)
         self._push(self.container)
 
     # ---- events --------------------------------------------------------------------------------

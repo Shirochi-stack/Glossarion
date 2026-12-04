@@ -11,6 +11,9 @@
   the glossary editor ships (U6): the selected raw term prefilled, a
   translation field, Copy, and a disabled Save with its reason (nothing hidden).
 
+The Reader's sheets take the page's colours (``bg`` the bar colour, ``theme`` the page palette, as the bars, the
+settings card and the drawer do: :func:`paint_page_colours`).
+
 A page image is not a sheet: it opens full screen in the app's ``MediaViewer``
 (``ReaderScreen.view_image``).
 """
@@ -29,16 +32,30 @@ from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.reader.annotations import DEFAULT_COLOUR, HIGHLIGHT_COLOURS, highlight_snippet
 from glossarion_mobile.ui.theme import HIT_TARGET
 
-__all__ = ["BookmarkList", "BookmarksSheet", "GlossaryEntryStub", "HighlightEditSheet", "HighlightList", "colour_dot"]
+__all__ = ["BookmarkList", "BookmarksSheet", "GlossaryEntryStub", "HighlightEditSheet", "HighlightList", "colour_dot",
+           "paint_page_colours"]
 
 DOT = 28  # dp: a highlight colour dot
+DOT_TAP = 40  # dp: the tap area around a clickable dot
+
+
+def paint_page_colours(container: Any, bg: Optional[str], theme: Optional[ft.Theme] = None, *,
+                       dark: bool = False) -> None:
+    """Paint ``container`` in the page's colours: ``bg`` behind it and ``theme`` (the page palette) as a nested theme
+    for everything on it (texts, tiles, buttons, fields). Shared by the drawer, the settings card and the sheets."""
+    container.bgcolor = bg
+    container.theme = theme
+    container.dark_theme = theme
+    container.theme_mode = (ft.ThemeMode.DARK if dark else ft.ThemeMode.LIGHT) if theme is not None else None
 
 
 def colour_dot(name: str, *, size: float = DOT, selected: bool = False, on_click: Optional[Callable] = None,
                key: Optional[str] = None) -> ft.Container:
-    """A round highlight colour swatch (a check on the selected one); clickable when ``on_click`` is given."""
+    """A round highlight colour swatch (a check on the selected one); clickable when ``on_click`` is given, then
+    inside a :data:`DOT_TAP` tap area (the swatch stays ``size``). Its border follows the theme around it (the page
+    palette in the Reader's sheets and bars)."""
     colour = HIGHLIGHT_COLOURS.get(name, HIGHLIGHT_COLOURS[DEFAULT_COLOUR])
-    return ft.Container(
+    dot = ft.Container(
         width=size,
         height=size,
         border_radius=size / 2,
@@ -46,8 +63,20 @@ def colour_dot(name: str, *, size: float = DOT, selected: bool = False, on_click
         border=ft.Border.all(2 if selected else 1, ft.Colors.ON_SURFACE if selected else ft.Colors.OUTLINE),
         alignment=ft.Alignment.CENTER,
         content=ft.Icon(ft.Icons.CHECK, size=size * 0.6, color="#000000") if selected else None,
+        tooltip=None if on_click is not None else f"Highlight {name}",
+        key=None if on_click is not None else key,
+    )
+    if on_click is None:
+        return dot
+    tap = max(size, DOT_TAP)
+    return ft.Container(
+        width=tap,
+        height=tap,
+        border_radius=tap / 2,
+        alignment=ft.Alignment.CENTER,
+        content=dot,
         tooltip=f"Highlight {name}",
-        ink=on_click is not None,
+        ink=True,
         on_click=on_click,
         key=key,
     )
@@ -128,6 +157,9 @@ class BookmarksSheet(_Sheet):
         on_remove: Callable[[int], Any],
         on_toggle: Callable[[], Any],
         here: bool = False,
+        bg: Optional[str] = None,
+        theme: Optional[ft.Theme] = None,
+        dark: bool = False,
     ) -> None:
         self.on_open = on_open
         self.list = BookmarkList(bookmarks, label_for=label_for, on_open=self._open, on_remove=on_remove)
@@ -142,8 +174,10 @@ class BookmarksSheet(_Sheet):
                 expand=True,
             ),
         )
-        self.sheet = ft.BottomSheet(content=ft.Container(content=body, height=420), show_drag_handle=True,
-                                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH)
+        box = ft.Container(content=body, height=420)
+        if bg:
+            paint_page_colours(box, bg, theme, dark=dark)
+        self.sheet = ft.BottomSheet(content=box, show_drag_handle=True, bgcolor=bg or ft.Colors.SURFACE_CONTAINER_HIGH)
 
     def set_here(self, here: bool) -> None:
         self.button.content = "Remove bookmark" if here else "Bookmark this page"
@@ -225,6 +259,9 @@ class HighlightEditSheet(_Sheet):
         on_save: Callable[[str, str], Any],  # (colour, note)
         on_delete: Callable[[], Any],
         focus_note: bool = False,
+        bg: Optional[str] = None,
+        theme: Optional[ft.Theme] = None,
+        dark: bool = False,
     ) -> None:
         self.entry = dict(entry)
         self.on_save = on_save
@@ -250,8 +287,10 @@ class HighlightEditSheet(_Sheet):
                 tight=True,
             ),
         )
+        if bg:
+            paint_page_colours(body, bg, theme, dark=dark)
         self.sheet = ft.BottomSheet(content=body, show_drag_handle=True, scrollable=True,
-                                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH)
+                                    bgcolor=bg or ft.Colors.SURFACE_CONTAINER_HIGH)
 
     def _dots(self) -> list:
         return [colour_dot(name, selected=name == self.colour, on_click=lambda e, n=name: self.pick(n),

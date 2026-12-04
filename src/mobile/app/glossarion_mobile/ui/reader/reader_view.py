@@ -69,7 +69,8 @@ from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.reader import bridge
 from glossarion_mobile.ui.reader import model as rm
 from glossarion_mobile.ui.reader.aa_sheet import PANEL_WIDTH, SCOPE_ALL, SCOPE_BOOK, AaSheet
-from glossarion_mobile.ui.reader.annotations import DEFAULT_COLOUR, bookmark_at, highlight_snippet, new_highlight_id
+from glossarion_mobile.ui.reader.annotations import (DEFAULT_COLOUR, MAX_HIGHLIGHT_CHARS, bookmark_at,
+                                                      highlight_snippet, new_highlight_id, valid_colour)
 from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT, ReaderChrome, SelectionChipRow
 from glossarion_mobile.ui.reader.document import EMPTY_CHAPTER_TEXT, DocumentBuilder, blocks_empty, build_native_blocks
 from glossarion_mobile.ui.reader.fallback_view import PAGE_EDGE, FallbackPage
@@ -130,6 +131,7 @@ DETAILS_TOOLTIP = "Book Details"  # the title of the explanation shown when the 
 DETAILS_LABEL = "Open Book Details"
 NOT_A_LIBRARY_BOOK = "Not a Library book"
 IMAGE_UNAVAILABLE = "This image cannot be shown full screen"
+HIGHLIGHT_MISSING = "This highlight's text was not found on this page"
 #: Page images the full-screen viewer shows (``screens.files.IMAGE_VIEW_EXTENSIONS``), by content type.
 _IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp",
                      "image/bmp": ".bmp"}
@@ -1188,7 +1190,11 @@ class ReaderScreen(Screen):
             builder.font_faces = dict(self.font_faces)
             settings, layout, theme = self.settings, self.layout, self.theme
             turn = self._turn_config(index, enter)
-            marks = self.highlights()
+            # (resolving a TXT book's other section layout may count its sections once: off the event loop)
+            marks = await self._io(lambda: self.mode_highlights() if layout == rm.LAYOUT_ALL
+                                   else self.chapter_highlights(index))
+            if generation != self.render_generation or self.disposed:
+                return
             try:
                 built = await self._io(lambda: builder.build(
                     index, settings=settings, layout=layout, theme=theme, doc_id=doc_id,
@@ -1226,6 +1232,7 @@ class ReaderScreen(Screen):
             except Exception:
                 log.exception("rendering the chapter natively failed")
                 blocks, images = [], {}
+            marks = await self._io(self.chapter_highlights, index)
             if generation != self.render_generation or self.disposed:
                 return
             if self._book_colours is not None:  # the native page draws in the reader theme
@@ -1252,7 +1259,7 @@ class ReaderScreen(Screen):
             self.fallback_chapter = index
             self.fallback.set_size(*self._page_size())
             self.fallback.render(blocks, theme=self.theme, settings=self.settings, images=images,
-                                 keep_offset=not fresh, highlights=self.chapter_highlights(index))
+                                 keep_offset=not fresh, highlights=marks)
             self.fallback_generation = generation
             self.page_slot.bgcolor = self._page_bg()
             # a chapter turn: the new chapter starts off to the side it comes from, hidden ...
@@ -1260,6 +1267,10 @@ class ReaderScreen(Screen):
             self._update(self.page_slot)
             if highlight and await self.fallback.scroll_to_highlight(highlight):
                 pass
+            elif highlight and highlight not in self.fallback.highlight_keys:
+                self.notify(HIGHLIGHT_MISSING)
+                if fresh:
+                    await self.fallback.scroll_to_fraction(0.0)
             elif self.last_page:
                 await self.fallback.scroll_to_fraction(1.0)
             elif fresh:
@@ -1420,6 +1431,7 @@ class ReaderScreen(Screen):
 
     async def open_chapters(self) -> None:
         self._refresh_toc()
+        self.toc.select_tab("contents")
         if self.tablet_layout():  # ☰ toggles the persistent panel on a tablet
             self.toggle_side_panel()
             return
@@ -1643,6 +1655,8 @@ class ReaderScreen(Screen):
             self._on_page_highlight(event)
         elif kind == "hltap":
             self.edit_highlight(str(event.raw.get("id") or ""))
+        elif kind == "hlmiss":
+            self.notify(HIGHLIGHT_MISSING)
         elif kind == "found" and event.ok is False:
             self.notify("The match could not be highlighted on this page")
         elif kind == "err":
@@ -1809,6 +1823,11 @@ class ReaderScreen(Screen):
             ActionItem("Highlight with note", lambda: self.highlight_selection(self.selection.colour, note=True),
                        icon="EDIT_NOTE"),
         ]
+        for hid in self.fallback.paragraph_highlights:  # the highlights already on this paragraph
+            entry = self._find_highlight(hid)
+            if entry is not None:
+                items.append(ActionItem(f"Edit highlight \u201c{highlight_snippet(entry, 24)}\u201d",
+                                        lambda h=hid: self.edit_highlight(h), icon="BORDER_COLOR"))
         ActionSheet(items, title=text[:80] + ("…" if len(text) > 80 else "")).show(self.page)
 
     # ---- pinch / Aa ------------------------------------------------------------------------------------
@@ -2272,6 +2291,14 @@ class ReaderScreen(Screen):
 
         self._spawn(go())
 
+    def _sheet_colours(self) -> dict:
+        """The page's colours for a reader sheet (``bg`` the bar colour, ``theme`` the page palette), like the bars,
+        the settings card and the drawer; empty before the first page is painted (the sheet keeps the app's)."""
+        bar = (getattr(self.chrome, "colours", None) or (None, None))[0]
+        if not bar:
+            return {}
+        return {"bg": bar, "theme": self._palette, "dark": bool(getattr(self, "_palette_dark", False))}
+
     def open_bookmarks(self) -> Optional[BookmarksSheet]:
         """⋯ › Bookmarks: the same list as the drawer's Bookmarks tab (``BookmarkList``) in a sheet."""
         if self.deps.prefs is None or not self.bid:
@@ -2291,7 +2318,8 @@ class ReaderScreen(Screen):
             refresh()
 
         sheet = BookmarksSheet(self.bookmarks(), label_for=self._bookmark_label, on_open=self.open_bookmark,
-                               on_remove=remove, on_toggle=toggle, here=self.bookmark_here() is not None)
+                               on_remove=remove, on_toggle=toggle, here=self.bookmark_here() is not None,
+                               **self._sheet_colours())
         holder["sheet"] = sheet
         sheet.show(self.page)
         return sheet
@@ -2305,22 +2333,47 @@ class ReaderScreen(Screen):
             return []
         return getter(self.bid)
 
+    def _highlight_index(self, entry: Mapping[str, Any]) -> Optional[int]:
+        """The chapter a stored highlight belongs to, resolved like a bookmark (``session.position_from_pref``:
+        the href's basename without case, a TXT book's other section layout by its place in the book)."""
+        session = self.session
+        if session is None or not isinstance(entry, Mapping):
+            return None
+        try:
+            position = session.position_from_pref(entry)
+        except Exception:
+            log.debug("resolving a highlight's chapter failed", exc_info=True)
+            return None
+        return None if position is None else int(position.chapter)
+
+    def _highlight_in_view_mode(self, entry: Mapping[str, Any]) -> bool:
+        """A highlight belongs to the text it was made on (Original / Translated / Bilingual)."""
+        session = self.session
+        mode = entry.get("mode")
+        return session is None or mode not in rm.READER_MODES or mode == session.flavor
+
+    def mode_highlights(self) -> list:
+        """The book's highlights made on the text on screen (what a page can draw)."""
+        return [h for h in self.highlights() if self._highlight_in_view_mode(h)]
+
     def chapter_highlights(self, index: int) -> list:
         session = self.session
         if session is None or not 0 <= index < len(session.filenames):
             return []
-        href = session.filenames[index]
-        return [h for h in self.highlights() if h.get("href") == href]
+        return [h for h in self.mode_highlights() if self._highlight_index(h) == index]
 
     def _highlight_chapter(self, entry: Mapping[str, Any]) -> str:
         session = self.session
-        href = str(entry.get("href") or "")
-        if session is not None and href in session.filenames:
-            index = session.filenames.index(href)
+        index = self._highlight_index(entry)
+        if session is None or index is None:
+            label = str(entry.get("href") or "")
+        else:
             number = session.chapter_info(index).number
             title = session.chapter_title(index)
-            return f"Ch {number} · {title}" if number is not None else str(title or href)
-        return href
+            label = f"Ch {number} · {title}" if number is not None else str(title or entry.get("href") or "")
+        if not self._highlight_in_view_mode(entry):  # made on the other text: opening it switches there
+            label += f" · {rm.MODE_LABELS.get(entry.get('mode'), '')}"
+        return label
 
     def highlight_selection(self, colour: str = DEFAULT_COLOUR, *, note: bool = False) -> Optional[str]:
         """Mark what is selected in ``colour``: the page view marks its selection and reports the anchor back
@@ -2330,6 +2383,7 @@ class ReaderScreen(Screen):
             self.notify("Highlights need a Library book")
             return None
         hid = new_highlight_id()
+        colour = valid_colour(colour)
         self.selection.hide()
         if self.renderer == "webview":
             self._pending_highlights[hid] = {"note": bool(note)}
@@ -2351,10 +2405,11 @@ class ReaderScreen(Screen):
         if session is None or prefs is None or not 0 <= chapter < len(session.filenames):
             return None
         entry = {"id": hid, "href": session.filenames[chapter], "chapter": chapter, "mode": session.flavor,
-                 "text": str(anchor.get("text") or ""), "prefix": str(anchor.get("prefix") or ""),
+                 "text": str(anchor.get("text") or "")[:MAX_HIGHLIGHT_CHARS],
+                 "prefix": str(anchor.get("prefix") or ""),
                  "suffix": str(anchor.get("suffix") or ""), "offset": int(anchor.get("offset", -1)),
                  "length": int(anchor.get("length") or 0), "fraction": float(anchor.get("fraction") or 0.0),
-                 "colour": colour, "note": ""}
+                 "colour": valid_colour(colour), "note": ""}
         stored = prefs.add_highlight(self.bid, entry)
         self._refresh_annotations()
         return stored
@@ -2366,15 +2421,17 @@ class ReaderScreen(Screen):
         pending = self._pending_highlights.pop(hid, None)
         if not hid or pending is None:
             return None
-        if not event.ok or not event.text.strip():
-            self.notify("This selection could not be highlighted")
+        text = str(raw.get("text") or "")  # the whole text (the event's own ``text`` is cut for other events)
+        if not event.ok or not text.strip():
+            self.notify("This selection is too long to highlight" if raw.get("reason") == "long"
+                        else "This selection could not be highlighted")
             return None
         chapter = event.chapter if self.layout == rm.LAYOUT_ALL and event.chapter is not None else self.index
         fraction = event.chapter_fraction if self.layout == rm.LAYOUT_ALL else raw.get("fraction")
-        anchor = {"text": event.text, "prefix": raw.get("pre"), "suffix": raw.get("suf"),
+        anchor = {"text": text, "prefix": raw.get("pre"), "suffix": raw.get("suf"),
                   "offset": _int_or_none(raw.get("off")) if _int_or_none(raw.get("off")) is not None else -1,
                   "length": _int_or_none(raw.get("len")) or 0, "fraction": fraction or 0.0}
-        colour = str(raw.get("c") or DEFAULT_COLOUR)
+        colour = valid_colour(raw.get("c"))
         entry = self._store_highlight(hid, anchor, colour, int(chapter))
         if entry is not None and pending.get("note"):
             self.edit_highlight(hid, focus_note=True)
@@ -2389,7 +2446,8 @@ class ReaderScreen(Screen):
         if entry is None:
             return None
         sheet = HighlightEditSheet(entry, on_save=lambda colour, note: self.update_highlight(hid, colour, note),
-                                   on_delete=lambda: self.remove_highlight(hid), focus_note=focus_note)
+                                   on_delete=lambda: self.remove_highlight(hid), focus_note=focus_note,
+                                   **self._sheet_colours())
         sheet.show(self.page)
         return sheet
 
@@ -2397,7 +2455,8 @@ class ReaderScreen(Screen):
         prefs = self.deps.prefs
         if prefs is None or not self.bid:
             return None
-        fields = {k: v for k, v in (("colour", colour), ("note", note)) if v is not None}
+        fields = {k: v for k, v in (("colour", None if colour is None else valid_colour(colour)), ("note", note))
+                  if v is not None}
         entry = prefs.update_highlight(self.bid, hid, **fields)
         if entry is None:
             return None
@@ -2434,6 +2493,16 @@ class ReaderScreen(Screen):
             if position is None or self.disposed:
                 self.notify(f"\u201c{highlight_snippet(entry, 40)}\u201d is not in this book any more")
                 return
+            mode = entry.get("mode")
+            if not self._highlight_in_view_mode(entry):  # made on the other text: show that text first
+                label = rm.MODE_LABELS.get(mode, str(mode))
+                if not session.available_modes(position.chapter).get(mode):
+                    self.notify(f"This highlight is in the {label} text, which is not available now")
+                    return
+                await self.set_mode(mode)
+                if self.disposed or session is not self.session or session.flavor != mode:
+                    self.notify(f"This highlight is in the {label} text, which could not be opened")
+                    return
             await self.go_chapter(position.chapter, hint={"fraction": position.fraction}, highlight=hid)
 
         self._spawn(go())

@@ -362,8 +362,8 @@ class DocumentBuilder:
         reveal_highlight: Optional[str] = None,
     ) -> BuiltDocument:
         """The page for chapter ``index``. ``turn`` is the page-turn motion (``bridge.turn_config``);
-        ``highlights`` the book's stored highlights (``annotations``: the page draws those of the chapters it
-        shows), ``reveal_highlight`` the id of one to page to once the page is up."""
+        ``highlights`` the stored highlights of what the page shows (the Reader picks them: this chapter's, or the
+        whole book's in Scroll all), ``reveal_highlight`` the id of one to page to once the page is up."""
         with self._build_lock:
             return self._build(index, settings=settings, layout=layout, theme=theme, doc_id=doc_id,
                                event_url=event_url, hint=hint, find=find, anchor=anchor, turn=turn,
@@ -420,10 +420,8 @@ class DocumentBuilder:
                                    chapter=index if layout == rm.LAYOUT_ALL else None,
                                    scroll_all=layout == rm.LAYOUT_ALL, hint=hint, find=find, anchor=anchor,
                                    turn=turn if paged else None,
-                                   highlights=page_highlights(
-                                       highlights or (), None if layout == rm.LAYOUT_ALL else session.filenames[index]
-                                       if 0 <= index < len(session.filenames) else "",
-                                       with_offset=layout != rm.LAYOUT_ALL),
+                                   highlights=page_highlights(highlights or (), None,
+                                                              with_offset=layout != rm.LAYOUT_ALL),
                                    reveal_highlight=reveal_highlight)
         has_shell = bridge.has_shell_bridge(page)
         html = bridge.inject_extras(page, cfg, live_css=rm.override_css(theme, settings, layout=layout,

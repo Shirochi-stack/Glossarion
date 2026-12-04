@@ -15,9 +15,11 @@ gesture arena over the tap zones and the paragraph long-press, and native
 selection reports no text anyway.
 
 Highlights (``annotations``) are found in the chapter's blocks with the page's anchor rules and drawn as span
-backgrounds; a tap on one reports its id (``on_highlight``), :meth:`FallbackPage.scroll_to_highlight` brings
-one into view, and a long-pressed paragraph's place is kept (``paragraph_anchor``) so the selection's
-highlight dots can mark that paragraph.
+backgrounds (headings too). With tap zones off a tap on one reports its id (``on_highlight``); with them on a tap
+anywhere still turns the page, and the paragraph's long-press menu lists its highlights instead
+(``paragraph_highlights``). :meth:`FallbackPage.scroll_to_highlight` brings one into view (the lazy list builds
+the paragraph first: an estimated offset, then its key), and a long-pressed paragraph's place is kept
+(``paragraph_anchor``) so the selection's highlight dots can mark that paragraph.
 """
 
 from __future__ import annotations
@@ -81,7 +83,10 @@ class FallbackPage:
         self.canon = ""  # the chapter's squeezed text (the highlights' coordinate space)
         self.block_spans: list = []  # (start, end) of each block in ``canon``
         self.highlight_keys: dict = {}  # highlight id -> the key of the first paragraph it marks
+        self.highlight_blocks: dict = {}  # highlight id -> the index of that paragraph
+        self.block_marks: dict = {}  # block index -> its highlight ranges (``_highlight_ranges``)
         self.paragraph_anchor: Optional[dict] = None  # the anchor of the paragraph long-pressed last
+        self.paragraph_highlights: list = []  # the ids of the highlights on that paragraph
         self.on_image = on_image
         self.on_pinch = on_pinch
         self.on_pinch_end = on_pinch_end
@@ -135,6 +140,7 @@ class FallbackPage:
         """block index -> ``[(start, end, colour, id)]`` in the block's own squeezed coordinates."""
         out: dict = {}
         self.highlight_keys = {}
+        self.highlight_blocks = {}
         for entry in highlights or ():
             found = find_anchor(self.canon, entry) if isinstance(entry, Mapping) else None
             if found is None:
@@ -146,6 +152,7 @@ class FallbackPage:
                 out.setdefault(index, []).append((max(start, bs) - bs, min(end, be) - bs,
                                                   str(entry.get("colour") or ""), str(entry.get("id") or "")))
                 self.highlight_keys.setdefault(str(entry.get("id") or ""), f"reader-fallback-b{index}")
+                self.highlight_blocks.setdefault(str(entry.get("id") or ""), index)
         return out
 
     def paragraph_anchor_for(self, index: int) -> Optional[dict]:
@@ -162,7 +169,24 @@ class FallbackPage:
 
     def _on_long_press(self, index: int, text: str) -> None:
         self.paragraph_anchor = self.paragraph_anchor_for(index)
+        seen: list = []
+        for _s, _e, _c, hid in self.block_marks.get(index, ()):
+            if hid and hid not in seen:
+                seen.append(hid)
+        self.paragraph_highlights = seen
         call_handler(self.on_paragraph, text)
+
+    def _spans(self, text: str, spans: Sequence[tuple], ranges: Sequence[tuple], prefix: str,
+               tappable: bool) -> list:
+        """A block's ``TextSpan`` list: its styled spans cut at its highlight ``ranges`` (none: as they are)."""
+        pieces = split_spans(list(spans) or [(text, ())], ranges or ())
+        return [ft.TextSpan(
+            prefix + t if i == 0 else t,
+            style=ft.TextStyle(weight=ft.FontWeight.W_600 if "bold" in s else None,
+                               italic=True if "italic" in s else None,
+                               bgcolor=ft.Colors.with_opacity(0.4, colour_hex(c)) if hid else None),
+            on_click=(lambda e, h=hid: call_handler(self.on_highlight, h)) if hid and tappable else None)
+            for i, (t, s, c, hid) in enumerate(pieces)]
 
     def render(self, blocks: Sequence[Block], *, theme: Mapping[str, Any], settings: rm.ReaderSettings,
                images: Optional[Mapping[str, bytes]] = None, keep_offset: bool = False,
@@ -177,7 +201,11 @@ class FallbackPage:
         self.block_spans = block_ranges(texts)
         self.canon = "".join(squeeze(t) for t in texts)
         marks = self._highlight_ranges(highlights)
+        self.block_marks = marks
         self.paragraph_anchor = None
+        self.paragraph_highlights = []
+        # with tap zones on, a highlight's span takes no tap (it would win over the page turn there)
+        tappable = not getattr(settings, "tap_zones", True)
         self.render_serial += 1
         self.pixels = self.pixels if keep_offset else None
         self.min_extent, self.max_extent = 0.0, None
@@ -189,10 +217,14 @@ class FallbackPage:
         controls: list[ft.Control] = []
         for index, block in enumerate(self.blocks):
             if block.kind == "heading":
+                ranges = marks.get(index)
                 controls.append(ft.Container(
                     padding=ft.Padding.only(top=14, bottom=6),
-                    content=ft.Text(block.text, size=round(px * _HEADING_SCALE.get(block.level or 2, 1.2)),
+                    content=ft.Text(value="" if ranges else block.text,
+                                    spans=self._spans(block.text, (), ranges, "", tappable) if ranges else None,
+                                    size=round(px * _HEADING_SCALE.get(block.level or 2, 1.2)),
                                     weight=ft.FontWeight.W_600, color=heading, font_family=family, selectable=False),
+                    key=f"reader-fallback-b{index}" if ranges else None,
                 ))
             elif block.kind == "rule":
                 controls.append(ft.Divider(color=border, height=24))
@@ -212,21 +244,8 @@ class FallbackPage:
             else:
                 prefix = "• " if block.kind == "item" else ""
                 ranges = marks.get(index)
-                spans = None
-                if ranges:
-                    pieces = split_spans(list(block.spans) or [(block.text, ())], ranges)
-                    spans = [ft.TextSpan(
-                        prefix + t if i == 0 else t,
-                        style=ft.TextStyle(weight=ft.FontWeight.W_600 if "bold" in s else None,
-                                           italic=True if "italic" in s else None,
-                                           bgcolor=ft.Colors.with_opacity(0.4, colour_hex(c)) if hid else None),
-                        on_click=(lambda e, h=hid: call_handler(self.on_highlight, h)) if hid else None)
-                        for i, (t, s, c, hid) in enumerate(pieces)]
-                elif block.spans:
-                    spans = [ft.TextSpan(prefix + t if i == 0 else t,
-                                         style=ft.TextStyle(weight=ft.FontWeight.W_600 if "bold" in s else None,
-                                                            italic=True if "italic" in s else None))
-                             for i, (t, s) in enumerate(block.spans)]
+                spans = self._spans(block.text, block.spans, ranges, prefix, tappable) \
+                    if ranges or block.spans else None
                 text = ft.Text(
                     spans=spans,
                     value="" if spans else prefix + block.text,
@@ -270,11 +289,29 @@ class FallbackPage:
                     highlights=highlights)
 
     async def scroll_to_highlight(self, hid: str) -> bool:
-        """Bring the paragraph highlight ``hid`` starts in into view (False: not on this page)."""
+        """Bring the paragraph highlight ``hid`` starts in into view (False: not on this page, or the list could
+        not be moved there).
+
+        The list is lazy: a paragraph that was never on screen is not built, so it has no key to scroll to yet.
+        The list first goes to the paragraph's estimated offset (its share of the chapter's text times the list's
+        extent, learnt from a scroll event: a nudge makes the list send one when none came yet), which builds the
+        paragraphs there, and then scrolls to the key."""
         key = self.highlight_keys.get(str(hid))
-        if not key:
+        index = self.highlight_blocks.get(str(hid))
+        if not key or index is None:
             return False
         try:
+            if self.max_extent is None:  # nothing known about the list yet: a nudge makes it report its extent
+                await self.list_view.scroll_to(delta=1, duration=0)
+                await asyncio.sleep(PAGE_SETTLE)
+            if not self.max_extent:  # no extent (a chapter that fits the screen): every paragraph is built
+                await self.list_view.scroll_to(scroll_key=key, duration=0)
+                return self.max_extent is not None
+            start = self.block_spans[index][0] if index < len(self.block_spans) else 0
+            share = start / float(len(self.canon) or 1)
+            await self.list_view.scroll_to(offset=max(0.0, share * self.max_extent - self.page_step() / 3),
+                                           duration=0)
+            await asyncio.sleep(PAGE_SETTLE)
             await self.list_view.scroll_to(scroll_key=key, duration=0)
             return True
         except Exception as exc:

@@ -25,20 +25,26 @@ __all__ = [
     "DEFAULT_COLOUR",
     "HIGHLIGHT_COLOURS",
     "MAX_ANCHOR_CHARS",
+    "MAX_HIGHLIGHT_CHARS",
+    "WS_CLASS",
     "block_ranges",
     "bookmark_at",
     "colour_hex",
     "find_anchor",
     "highlight_snippet",
+    "is_space",
     "make_anchor",
     "new_highlight_id",
     "page_highlights",
     "split_spans",
     "squeeze",
+    "utf16_len",
+    "valid_colour",
 ]
 
 CONTEXT_CHARS = 32  # squeezed characters of context kept on each side
-MAX_ANCHOR_CHARS = 2000  # squeezed characters of a highlight's text the page searches for
+MAX_ANCHOR_CHARS = 2000  # squeezed characters of a highlight's text searched for (its head); the rest only extends it
+MAX_HIGHLIGHT_CHARS = 20000  # characters of a selection that can be highlighted (a longer one is refused, not cut)
 #: colour name -> mark colour (drawn at 40 % over the page, so it works on light and dark pages)
 HIGHLIGHT_COLOURS = {
     "yellow": "#fdd835",
@@ -48,12 +54,32 @@ HIGHLIGHT_COLOURS = {
     "orange": "#ffa726",
 }
 DEFAULT_COLOUR = "yellow"
-_WS = re.compile(r"\s+")
+#: What counts as whitespace for anchors, written once for both languages: the page script (``bridge.ANCHOR_JS``)
+#: uses this same class. It is the union of Python's and JavaScript's ``\s`` (JS adds U+FEFF, Python adds
+#: U+001C-U+001F and U+0085), so a squeezed text is the same string on both sides.
+WS_CLASS = r"[\t\n\x0b\x0c\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
+_WS = re.compile(WS_CLASS + "+")
+_WS1 = re.compile(WS_CLASS)
 
 
 def squeeze(text: Any) -> str:
-    """``text`` without any whitespace (the anchor's coordinate space)."""
+    """``text`` without any whitespace (:data:`WS_CLASS`; the anchor's coordinate space)."""
     return _WS.sub("", str(text or ""))
+
+
+def is_space(ch: str) -> bool:
+    """Whether the character ``ch`` is anchor whitespace (:data:`WS_CLASS`)."""
+    return bool(_WS1.fullmatch(ch))
+
+
+def utf16_len(text: str) -> int:
+    """``len`` of ``text`` in UTF-16 code units (JavaScript's ``length``: a character beyond U+FFFF counts 2)."""
+    return len(text) + sum(1 for ch in text if ord(ch) > 0xFFFF)
+
+
+def valid_colour(name: Any) -> str:
+    """``name`` when it is one of :data:`HIGHLIGHT_COLOURS`, else :data:`DEFAULT_COLOUR`."""
+    return str(name) if str(name or "") in HIGHLIGHT_COLOURS else DEFAULT_COLOUR
 
 
 def colour_hex(name: Any) -> str:
@@ -69,7 +95,7 @@ def make_anchor(canon: str, start: int, end: int) -> dict:
     start = max(0, min(int(start), len(canon)))
     end = max(start, min(int(end), len(canon)))
     return {
-        "text": canon[start:end][:MAX_ANCHOR_CHARS],
+        "text": canon[start:end],
         "prefix": canon[max(0, start - CONTEXT_CHARS):start],
         "suffix": canon[end:end + CONTEXT_CHARS],
         "offset": start,
@@ -94,9 +120,12 @@ def _common_head(a: str, b: str) -> int:
 def find_anchor(canon: str, anchor: Mapping[str, Any]) -> Optional[tuple]:
     """``(start, end)`` of the anchor in the squeezed chapter text ``canon``, or None when the text is not there.
 
-    Every occurrence is scored by how much of the stored prefix / suffix matches around it; the old offset only
-    breaks ties (scaled to the new text's length when that changed). The page script implements the same rules."""
-    text = squeeze(anchor.get("text"))[:MAX_ANCHOR_CHARS]
+    The head of the text (:data:`MAX_ANCHOR_CHARS`) is searched for; every occurrence is scored by how much of the
+    stored prefix / suffix matches around it; the old offset only breaks ties (scaled to the new text's length
+    when that changed). The range covers the whole stored text (a long highlight keeps its length after a reload).
+    The page script implements the same rules."""
+    whole = squeeze(anchor.get("text"))
+    text = whole[:MAX_ANCHOR_CHARS]
     if not text or not canon:
         return None
     prefix = squeeze(anchor.get("prefix"))
@@ -123,7 +152,7 @@ def find_anchor(canon: str, anchor: Mapping[str, Any]) -> Optional[tuple]:
         at = canon.find(text, at + 1)
     if best is None:
         return None
-    return best[1], best[1] + len(text)
+    return best[1], min(len(canon), best[1] + max(len(text), len(whole)))
 
 
 def block_ranges(texts: Sequence[str]) -> list:
@@ -138,22 +167,25 @@ def block_ranges(texts: Sequence[str]) -> list:
 
 def page_highlights(highlights: Iterable[Mapping[str, Any]], href: Optional[str] = None, *,
                     with_offset: bool = True) -> list:
-    """The stored highlights of chapter ``href`` (all of them for ``None``: Scroll all) as the page's config:
-    ``[{id, t, p, s, o, n, c, note}]`` (``o`` -1 when the offset is no hint, e.g. several chapters on one page)."""
+    """The stored highlights of chapter ``href`` (all of them for ``None``: the caller chose them) as the page's
+    config: ``[{id, t, p, s, o, n, z, c, note}]`` (``t`` the head searched for, ``z`` the whole squeezed text's
+    length in UTF-16 units, ``o`` -1 when the offset is no hint, e.g. several chapters on one page)."""
     out = []
     for entry in highlights or ():
         if not isinstance(entry, Mapping) or not entry.get("id") or not entry.get("text"):
             continue
         if href is not None and str(entry.get("href") or "") != href:
             continue
+        whole = squeeze(entry.get("text"))
         out.append({
             "id": str(entry["id"]),
-            "t": squeeze(entry.get("text"))[:MAX_ANCHOR_CHARS],
+            "t": whole[:MAX_ANCHOR_CHARS],
             "p": str(entry.get("prefix") or "")[-CONTEXT_CHARS:],
             "s": str(entry.get("suffix") or "")[:CONTEXT_CHARS],
             "o": int(entry.get("offset") or 0) if with_offset else -1,
             "n": int(entry.get("length") or 0) if with_offset else 0,
-            "c": str(entry.get("colour") or DEFAULT_COLOUR),
+            "z": utf16_len(whole),
+            "c": valid_colour(entry.get("colour")),
             "note": bool(entry.get("note")),
         })
     return out
@@ -177,7 +209,7 @@ def split_spans(spans: Sequence[tuple], ranges: Sequence[tuple]) -> list:
     for text, styles in spans:
         current: Optional[list] = None
         for ch in str(text):
-            if ch.isspace():
+            if is_space(ch):
                 # a space inside a highlight (the next visible character is in the same one) is highlighted too
                 state = run if run[0] is not None and mark_at(pos) == run else (None, None)
             else:

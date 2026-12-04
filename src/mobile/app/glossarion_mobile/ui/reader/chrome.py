@@ -31,7 +31,7 @@ from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.reader import model as rm
 from glossarion_mobile.ui.reader.annotations import DEFAULT_COLOUR, HIGHLIGHT_COLOURS
 from glossarion_mobile.ui.reader.sheets import colour_dot
-from glossarion_mobile.ui.theme import HIT_TARGET, hidden_scrollbar
+from glossarion_mobile.ui.theme import HIT_TARGET
 
 __all__ = ["BAR_PADDING", "BOTTOM_BAR_HEIGHT", "ReaderChrome", "SelectionChipRow", "TOP_BAR_HEIGHT"]
 
@@ -306,7 +306,7 @@ class SelectionChipRow:
         self.chat_chip = ft.Chip(label=ft.Text("Ask in chat"), leading=ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, size=16),
                                  on_click=lambda e: self._fire("chat"), key="sel-chat")
         self.row = ft.Row([*highlight, self.copy_chip, self.web_chip, self.glossary_chip, self.chat_chip], spacing=6,
-                          scroll=hidden_scrollbar(), vertical_alignment=ft.CrossAxisAlignment.CENTER, key="sel-chips")
+                          scroll=ft.ScrollMode.HIDDEN, vertical_alignment=ft.CrossAxisAlignment.CENTER, key="sel-chips")
         self.container = ft.Container(
             content=self.row,
             left=8,

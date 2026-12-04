@@ -152,7 +152,7 @@ def test_theme_circles_are_book_then_one_per_interactive_style_preset_with_a_che
     sheet.apply_settings(rm.ReaderSettings(style_preset="Gone"))
     assert _checked(sheet.swatch_row.controls[0])
     # the row scrolls sideways, a trailing more button opens the named list
-    assert isinstance(sheet.swatch_row.scroll, ft.Scrollbar) and sheet.swatch_row.scroll.thickness == 0
+    assert sheet.swatch_row.scroll == ft.ScrollMode.HIDDEN  # swipes, no scrollbar drawn
     assert not sheet.theme_extras.visible and sheet.theme_more.icon == ft.Icons.MORE_HORIZ
 
 
