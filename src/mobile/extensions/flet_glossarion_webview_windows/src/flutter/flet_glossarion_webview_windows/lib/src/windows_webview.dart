@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flet/flet.dart';
 import 'package:flutter/material.dart';
@@ -10,8 +11,13 @@ import 'package:webview_windows/webview_windows.dart';
 /// nothing on Windows, so the app uses this control there with flet-webview's
 /// names (python: flet_glossarion_webview_windows.WindowsWebView):
 ///
-/// * `url` (loaded once WebView2 is ready), `prevent_links` (URL prefixes a link
-///   click never follows; `window.open` is always denied), `bgcolor`;
+/// * `url` (loaded once WebView2 is ready), `prevent_links` (URL prefixes the
+///   page never navigates to: link clicks are cancelled, `window.open` is always
+///   denied, and any other navigation to such a URL (script, form post) is
+///   undone as soon as WebView2 reports it, by going back to the last allowed
+///   page: webview_windows does not expose NavigationStarting), `bgcolor`
+///   (re-applied when it changes), `user_data_folder` (WebView2's profile for
+///   the whole app, set once before the first WebView starts);
 /// * events `page_started` / `page_ended` / `url_change` (data: the URL),
 ///   `web_resource_error` (data: the error), `console_message` ({message,
 ///   severity_level}: every console.* call of the page, sent through WebView2's
@@ -70,6 +76,30 @@ String _bridgeScript(List<String> preventLinks) {
 ''';
 }
 
+/// WebView2's environment (user data folder) is per process and can be set only
+/// before the first controller starts: the first WebView's folder wins.
+Future<void>? _environment;
+
+Future<void> _ensureEnvironment(String? userDataFolder) {
+  return _environment ??= () async {
+    if (userDataFolder == null || userDataFolder.isEmpty) return;
+    try {
+      await Directory(userDataFolder).create(recursive: true);
+      await WebviewController.initializeEnvironment(
+          userDataPath: userDataFolder);
+    } catch (e) {
+      debugPrint("WebView2 user data folder not applied: $e");
+    }
+  }();
+}
+
+bool _prevented(String url, List<String> prefixes) {
+  for (final prefix in prefixes) {
+    if (prefix.isNotEmpty && url.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 class _GlossarionWindowsWebViewControlState
     extends State<GlossarionWindowsWebViewControl> {
   final WebviewController _controller = WebviewController();
@@ -78,6 +108,14 @@ class _GlossarionWindowsWebViewControlState
   String? _error;
   String _url = "";
   String _title = "";
+  // The last URL the page may be on: the one Python asked for, or a later
+  // navigation that matched no prevent_links prefix.
+  String _allowed = "";
+  // What Python itself asked to load: never undone even when a prefix matches.
+  String _requested = "";
+  Color? _appliedBgcolor;
+  // load_html: the page it shows (about:blank or a data: URL) is allowed once.
+  bool _allowNext = false;
 
   @override
   void initState() {
@@ -105,9 +143,17 @@ class _GlossarionWindowsWebViewControlState
         _fail("The Microsoft Edge WebView2 Runtime is not installed.");
         return;
       }
+      await _ensureEnvironment(widget.control.getString("user_data_folder"));
       await _controller.initialize();
       _subscriptions.add(_controller.url.listen((String url) {
+        final asked = url == _requested || _allowNext;
+        _allowNext = false;
+        if (!asked && _prevented(url, _preventLinks())) {
+          _undoNavigation(url);
+          return;
+        }
         _url = url;
+        _allowed = url;
         widget.control.triggerEvent("url_change", url);
       }));
       _subscriptions.add(_controller.title.listen((String title) {
@@ -143,18 +189,56 @@ class _GlossarionWindowsWebViewControlState
       if (!mounted) return;
       final bgcolor = widget.control.getColor("bgcolor", context);
       if (bgcolor != null) {
+        _appliedBgcolor = bgcolor;
         await _controller.setBackgroundColor(bgcolor);
       }
       final url = widget.control.getString("url");
       if (url != null && url.isNotEmpty) {
-        _url = url;
-        await _controller.loadUrl(url);
+        await _load(url);
       }
       if (!_ready.isCompleted) _ready.complete(true);
       if (mounted) setState(() {});
     } catch (e) {
       _fail("WebView2 could not start: $e");
     }
+  }
+
+  Future<void> _load(String url) async {
+    _url = url;
+    _requested = url;
+    _allowed = url;
+    await _controller.loadUrl(url);
+  }
+
+  /// A navigation to a prevented URL that no click handler caught (a script
+  /// setting location, a form post): stop it and return to the allowed page.
+  Future<void> _undoNavigation(String url) async {
+    widget.control.triggerEvent(
+        "web_resource_error", "navigation blocked: $url");
+    try {
+      await _controller.stop();
+      if (_allowed.isNotEmpty) {
+        await _controller.loadUrl(_allowed);
+      } else {
+        await _controller.goBack();
+      }
+    } catch (_) {}
+  }
+
+  /// Property changes after the first build (Flet rebuilds this widget for the
+  /// same control): the background colour follows the app's theme.
+  void _applyBgcolor(BuildContext context) {
+    if (!_ready.isCompleted || !_controller.value.isInitialized) return;
+    final bgcolor = widget.control.getColor("bgcolor", context);
+    if (bgcolor == null || bgcolor == _appliedBgcolor) return;
+    _appliedBgcolor = bgcolor;
+    _controller.setBackgroundColor(bgcolor).catchError((_) {});
+  }
+
+  @override
+  void didUpdateWidget(covariant GlossarionWindowsWebViewControl oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _applyBgcolor(context);
   }
 
   Future<dynamic> _invokeMethod(String name, dynamic args) async {
@@ -167,8 +251,7 @@ class _GlossarionWindowsWebViewControlState
       case "load_request":
         final url = args["url"];
         if (url is String && url.isNotEmpty) {
-          _url = url;
-          await _controller.loadUrl(url);
+          await _load(url);
         }
         return null;
       case "run_javascript":
@@ -187,6 +270,7 @@ class _GlossarionWindowsWebViewControlState
       case "load_html":
         final html = args["value"];
         if (html is String) {
+          _allowNext = true;
           await _controller.loadStringContent(html);
         }
         return null;
@@ -213,6 +297,7 @@ class _GlossarionWindowsWebViewControlState
     } else if (!_ready.isCompleted || !_controller.value.isInitialized) {
       view = Container(color: widget.control.getColor("bgcolor", context));
     } else {
+      _applyBgcolor(context);
       view = Webview(_controller);
     }
     return LayoutControl(control: widget.control, child: view);

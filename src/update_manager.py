@@ -20,7 +20,8 @@ from PySide6.QtCore import Qt, QTimer, QObject, QThread, Signal, Slot, QUrl, QRu
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PySide6.QtGui import QFont, QIcon, QPixmap, QTextCursor, QTextDocument, QImage, QDesktopServices
 from datetime import datetime
-from update_core import UpdateCoreMixin, HeadlessUpdateChecker, UpdateCancelled, UpdateVerificationError, handoff_command
+from update_core import (UpdateCoreMixin, HeadlessUpdateChecker, UpdateCancelled, UpdateVerificationError,
+                         frozen_child_env, handoff_command)
 
 
 def _expand_release_emoji_aliases(line):
@@ -1503,10 +1504,7 @@ class UpdateManager(UpdateCoreMixin, QObject):
             # We're up to date but have downloadable files
             # Check if there are multiple downloadable files
             release_to_check = self.latest_release or (self.all_releases[0] if self.all_releases else None)
-            exe_count = 0
-            if release_to_check:
-                exe_count = len([a for a in release_to_check.get('assets', [])
-                               if self._installable_asset_name(a['name'])])
+            exe_count = self._download_choice_count(release_to_check)
             
             if exe_count > 1:
                 # Multiple versions available
@@ -1844,6 +1842,16 @@ class UpdateManager(UpdateCoreMixin, QObject):
         # orphan .exe / .exe.new files in the directory).
         self.install_update(file_path)
     
+    def _download_choice_count(self, release):
+        """How many files the up-to-date dialog's download button chooses from ("Download Different Path"
+        when more than one): .exe/.dmg files as before on Windows and macOS; on Linux this platform's
+        installable files (the Z_ zips, .deb, .AppImage, .tar.gz), never a Flet Mini file."""
+        assets = (release or {}).get('assets', [])
+        if self._detect_platform() == 'linux':
+            return len([a for a in assets if self._installable_asset_name(a['name'])
+                        and self._asset_platform(a['name']) == 'linux'])
+        return len([a for a in assets if a['name'].lower().endswith(('.exe', '.dmg'))])
+
     def _install_linux_update(self, update_file):
         """Frozen Linux build: the verified Z_Glossarion*_Linux.zip holds the new onefile binary of the same
         variant. update_core stages it next to the running one and writes the hand-off script; it runs
@@ -1851,8 +1859,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
         import subprocess
         plan = self._linux_update_plan(update_file, sys.executable, os.getpid())
         self.main_gui.save_config(show_message=False)
-        restart_env = os.environ.copy()
-        restart_env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'  # a fresh onefile extraction, as on Windows
+        # Without the onefile's LD_LIBRARY_PATH (its _MEI folder is about to go) and with a fresh extraction
+        restart_env = frozen_child_env()
         proc = subprocess.Popen(
             handoff_command('linux', plan['script_path']),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

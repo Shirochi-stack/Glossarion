@@ -5,15 +5,22 @@ Stdlib only, Python 3.11+. Used by ``.github/actions/flet-mini-build`` (``build-
 
     locate   --platform P [--build-dir DIR]          the built app after ``flet build P``: the folder holding the
                                                       executable (Windows, Linux) or the ``.app`` (macOS)
-    smoke    --platform P --app APP [--seconds N]    start the app, wait for the "UI ready" log line (fail on any
-                                                      "Traceback" in its output or logs, or when it never comes)
-    package  --platform P --app APP --version V --out DIR
+    smoke    --platform P --app APP [--seconds N]    start the app with the launch-environment self-test
+                                                      (GLOSSARION_CI_SELFTEST=smoke, strict) and wait for "UI ready",
+                                                      GLOSSARION_BACKEND_READY and GLOSSARION_SELFTEST PASS
+                                                      {"suite":"smoke"; fail on a Traceback, "Fatal Python error",
+                                                      a FAIL marker, an app that exits early, or a timeout
+    package  --platform P --app APP --version V [--build-number B] --out DIR
                                                       the release file (asset_name): a zip with one top folder
-                                                      (Windows, Linux; symlinks and modes kept) or a dmg (macOS)
+                                                      (Windows, Linux; symlinks and modes kept) or a dmg (macOS);
+                                                      B's last two digits are the rebuild counter (version_info)
 
 The release names are what the in-app updater picks (``services/updates.py`` ``_FLET_MINI``):
 ``X_Glossarion_Flet_Mini_v<ver>_Windows_x64.zip``, ``X_Glossarion_Flet_Mini_v<ver>_MAC.dmg`` and
 ``X_Glossarion_Flet_Mini_v<ver>_Linux.zip``; the PySide updater never offers them (``update_core``).
+A same-version rebuild N (1-99, build-flet-mini.yml's ``rebuild`` input, as build-mobile.yml's) inserts
+``_hotfixN`` after the version: ``X_Glossarion_Flet_Mini_v<ver>_hotfixN_<platform>``, the owner's hotfix
+convention for the mobile files, which the updater ranks above the release's own file.
 
 Exit codes: 0 ok, 1 check failure, 2 usage error.
 """
@@ -21,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -42,7 +50,19 @@ ARTIFACT_NAMES = {"windows": "X_Glossarion-Flet-Mini-Windows", "macos": "X_Gloss
 TOP_FOLDER = "Glossarion_Flet_Mini"
 VOLUME_NAME = "Glossarion Mobile"
 READY = "UI ready"
-FAILURE = "Traceback"
+#: What a smoke run must see, in order (label, pattern): the first frame, the warm backend import (whole
+#: marker: never GLOSSARION_BACKEND_FAIL), the strict self-test smoke suite (packages, engine libraries,
+#: Library / Reader, glossary + QA, scan interpreters, encryption keys: diagnostics/selftest.py)
+REQUIRED = (("UI ready", re.compile(re.escape(READY))),
+            ("GLOSSARION_BACKEND_READY", re.compile(r"(?<![A-Z_])GLOSSARION_BACKEND_READY(?![A-Z_])")),
+            ("self-test PASS", re.compile(r'GLOSSARION_SELFTEST PASS \{"suite":"smoke"')))
+#: Any of these anywhere fails the run (faulthandler writes "Fatal Python error" without a Traceback)
+FAILURES = ("Traceback", "Fatal Python error", "GLOSSARION_SELFTEST FAIL", "GLOSSARION_BACKEND_FAIL")
+FAILURE = FAILURES[0]
+#: The launch environment of a smoke run (app.py ``_run_launch_env_selftest``; selftest.py strict switch)
+SMOKE_ENV = {"GLOSSARION_CI_SELFTEST": "smoke", "GLOSSARION_SELFTEST_STRICT": "1"}
+#: After the self-test passed: the app must still be running this many seconds later
+GRACE_SECONDS = 8
 #: Log files of the built app (runtime_bootstrap: <data>/logs/run.log, crash.log; Flet's <cache>/console.log)
 LOG_NAMES = ("run.log", "crash.log", "console.log")
 
@@ -51,12 +71,25 @@ class CheckError(Exception):
     pass
 
 
-def asset_name(platform: str, version: str) -> str:
+def rebuild_of(build_number: int | str | None) -> int:
+    """The rebuild counter of a build number (``tools/version_info.py``: its last two digits), 0 for None."""
+    if build_number in (None, ""):
+        return 0
+    text = str(build_number).strip()
+    if not text.isdigit():
+        raise CheckError(f"bad build number {build_number!r}")
+    return int(text) % 100
+
+
+def asset_name(platform: str, version: str, rebuild: int = 0) -> str:
+    """The release file name; a rebuild N > 0 (a hotfix of the same version) adds ``_hotfixN``."""
     if platform not in ASSET_NAMES:
         raise CheckError(f"unknown platform {platform!r}")
     if not version or any(c in version for c in "/\\ "):
         raise CheckError(f"bad version {version!r}")
-    return ASSET_NAMES[platform].format(version=version)
+    if not 0 <= rebuild <= 99:
+        raise CheckError(f"rebuild counter {rebuild} must be within 0..99")
+    return ASSET_NAMES[platform].format(version=f"{version}_hotfix{rebuild}" if rebuild else version)
 
 
 def _is_glossarion_exe(path: Path, platform: str) -> bool:
@@ -155,11 +188,11 @@ def _app_folders(base: Path, depth: int = 3) -> list:
 
 
 def scan(texts: dict) -> tuple:
-    """``(ready, failures)`` for ``{source: text}``: ready when any source has "UI ready"; every source that
-    carries a Traceback is a failure."""
-    ready = any(READY in text for text in texts.values())
-    failures = [source for source, text in texts.items() if FAILURE in text]
-    return ready, failures
+    """``(missing, failures)`` for ``{source: text}``: the labels of :data:`REQUIRED` no source shows yet, and
+    ``"<source>: <marker>"`` for every :data:`FAILURES` marker found."""
+    missing = [label for label, pattern in REQUIRED if not any(pattern.search(text) for text in texts.values())]
+    failures = [f"{source}: {marker}" for source, text in texts.items() for marker in FAILURES if marker in text]
+    return missing, failures
 
 
 def _read(path: Path) -> str:
@@ -185,28 +218,33 @@ def _stop(process: subprocess.Popen) -> None:
         process.kill()
 
 
-def smoke(platform: str, app: Path, seconds: float, out_dir: Path) -> None:
+def smoke(platform: str, app: Path, seconds: float, out_dir: Path, grace: float = GRACE_SECONDS) -> None:
     exe = executable(platform, app)
     out_dir.mkdir(parents=True, exist_ok=True)
     output = out_dir / "app_output.txt"
     started = time.time()
+    exited_early = None
     with open(output, "wb") as stream:
         kwargs = {"start_new_session": True} if sys.platform != "win32" else {}
+        env = dict(os.environ, **SMOKE_ENV)
         process = subprocess.Popen([str(exe)], cwd=str(exe.parent), stdin=subprocess.DEVNULL, stdout=stream,
-                                   stderr=subprocess.STDOUT, **kwargs)
-        texts: dict = {}
-        ready = False
+                                   stderr=subprocess.STDOUT, env=env, **kwargs)
         try:
             deadline = started + seconds
             while time.time() < deadline:
                 time.sleep(2)
                 texts = {"app output": _read(output)}
                 texts.update({str(p): _read(p) for p in recent_logs(log_dirs(platform), started)})
-                ready, failures = scan(texts)
-                if failures or process.poll() is not None:
+                missing, failures = scan(texts)
+                if failures:
                     break
-                if ready:
-                    time.sleep(8)  # a few more seconds: startup work after the first frame must not fail either
+                if process.poll() is not None:
+                    exited_early = process.returncode
+                    break
+                if not missing:
+                    time.sleep(grace)  # startup work after the self-test must not crash the app either
+                    if process.poll() is not None:
+                        exited_early = process.returncode
                     break
         finally:
             _stop(process)
@@ -215,13 +253,23 @@ def smoke(platform: str, app: Path, seconds: float, out_dir: Path) -> None:
     texts.update({str(p): _read(p) for p in logs})
     for path in logs:
         shutil.copy2(path, out_dir / f"{path.parent.name}_{path.name}")
-    ready, failures = scan(texts)
+    missing, failures = scan(texts)
     print(f"app: {exe}; logs: {[str(p) for p in logs] or 'none found'}; exit code: {process.returncode}")
+    verdict(missing, failures, exited_early, seconds, out_dir)
+    print("OK: UI ready, GLOSSARION_BACKEND_READY, self-test smoke PASS; still running after it; no Traceback")
+
+
+def verdict(missing: list, failures: list, exited_early: object, seconds: float, out_dir: Path) -> None:
+    """Raise :class:`CheckError` unless the run saw every :data:`REQUIRED` stage, no failure marker, and the
+    app was still running when the smoke run stopped it (``exited_early``: its exit code, else None)."""
     if failures:
-        raise CheckError("Traceback in " + ", ".join(failures) + f" (copies in {out_dir})")
-    if not ready:
-        raise CheckError(f"no '{READY}' line within {seconds:.0f} s (output and logs in {out_dir})")
-    print(f"OK '{READY}' after start, no Traceback")
+        raise CheckError("failure markers: " + ", ".join(failures) + f" (copies in {out_dir})")
+    if exited_early is not None:
+        raise CheckError(f"the app exited by itself (code {exited_early}); "
+                         + (f"never reached {', '.join(missing)}" if missing else "after the self-test passed")
+                         + f" (output and logs in {out_dir})")
+    if missing:
+        raise CheckError(f"no {', '.join(missing)} within {seconds:.0f} s (output and logs in {out_dir})")
 
 
 def zip_dir(folder: Path, out: Path, top: str) -> Path:
@@ -267,8 +315,8 @@ def make_dmg(app: Path, out: Path) -> Path:
     return out
 
 
-def package(platform: str, app: Path, version: str, out_dir: Path) -> Path:
-    out = out_dir / asset_name(platform, version)
+def package(platform: str, app: Path, version: str, out_dir: Path, rebuild: int = 0) -> Path:
+    out = out_dir / asset_name(platform, version, rebuild)
     if platform == "macos":
         return make_dmg(app, out)
     return zip_dir(app, out, TOP_FOLDER)
@@ -283,12 +331,13 @@ def main(argv: list | None = None) -> int:
     p = sub.add_parser("smoke")
     p.add_argument("--platform", choices=PLATFORMS, required=True)
     p.add_argument("--app", type=Path, required=True)
-    p.add_argument("--seconds", type=float, default=40)
+    p.add_argument("--seconds", type=float, default=300)
     p.add_argument("--out", type=Path, default=Path("flet-mini-smoke"))
     p = sub.add_parser("package")
     p.add_argument("--platform", choices=PLATFORMS, required=True)
     p.add_argument("--app", type=Path, required=True)
     p.add_argument("--version", required=True)
+    p.add_argument("--build-number", default="", help="the build number; its last two digits name a _hotfixN file")
     p.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
@@ -297,7 +346,7 @@ def main(argv: list | None = None) -> int:
         elif args.command == "smoke":
             smoke(args.platform, args.app, args.seconds, args.out)
         else:
-            print(package(args.platform, args.app, args.version, args.out))
+            print(package(args.platform, args.app, args.version, args.out, rebuild_of(args.build_number)))
     except (CheckError, subprocess.CalledProcessError, OSError) as exc:
         print(f"::error title=Flet Mini ({getattr(args, 'platform', '')})::{exc}")
         return 1

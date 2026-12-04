@@ -6,8 +6,13 @@ pages, the QA report, the SDLXLIFF Notepad, the style preview and the hidden pag
 routes. It keeps flet-webview's names for what the app uses, so callers pick the class and pass the same
 arguments (``glossarion_mobile.ui.reader.reader_view.webview_class``):
 
-* properties ``url`` (loaded when the control is built), ``prevent_links`` (URL prefixes a link click or
-  ``window.open`` never follows), ``bgcolor``;
+* properties ``url`` (loaded when the control is built), ``prevent_links`` (URL prefixes the page never
+  navigates to: a link click is cancelled, ``window.open`` is always denied, and a script navigation or form
+  post to such a URL is undone at once by going back to the last allowed page: WebView2's NavigationStarting
+  is not exposed by webview_windows, so such a page may load for a moment before it is left), ``bgcolor``
+  (also applied when it changes later), ``user_data_folder`` (WebView2's profile: cookies and logins of the
+  in-app browser pages; defaults to ``<FLET_APP_STORAGE_DATA>/webview2``, the per-user data folder, never
+  beside the exe, so an update that replaces the app folder keeps it and a read-only install still works);
 * events ``on_page_started`` / ``on_page_ended`` / ``on_url_change`` (``data`` = the URL),
   ``on_web_resource_error`` (``data`` = the error), ``on_console_message`` (``message``, ``severity_level``:
   every ``console.*`` call of the page, forwarded through WebView2's ``postMessage``);
@@ -28,10 +33,20 @@ from typing import Any, Optional
 
 import flet as ft
 
-__all__ = ["WindowsWebView", "WindowsWebViewConsoleMessageEvent", "windows_webview_available"]
+__all__ = ["WindowsWebView", "WindowsWebViewConsoleMessageEvent", "default_user_data_folder",
+           "windows_webview_available"]
 
 #: Set to 1 / true to keep the app's native views on Windows (a WebView2 problem on one PC).
 DISABLE_ENV = "GLOSSARION_WINDOWS_WEBVIEW_DISABLE"
+#: WebView2's profile folder under the app's per-user data folder (FLET_APP_STORAGE_DATA)
+USER_DATA_SUBDIR = "webview2"
+
+
+def default_user_data_folder(env: Any = None) -> Optional[str]:
+    """``<FLET_APP_STORAGE_DATA>/webview2``; None without that variable (WebView2 then picks its default)."""
+    env = os.environ if env is None else env
+    data = str(env.get("FLET_APP_STORAGE_DATA") or "").strip()
+    return os.path.join(data, USER_DATA_SUBDIR) if data else None
 
 
 def windows_webview_available(page: Any) -> bool:
@@ -73,6 +88,10 @@ class WindowsWebView(ft.LayoutControl):
     bgcolor: Optional[ft.ColorValue] = None
     """The colour behind the page (and shown until WebView2 is ready)."""
 
+    user_data_folder: Optional[str] = None
+    """WebView2's profile folder (one per app: the first WebView's value wins); default
+    :func:`default_user_data_folder`."""
+
     on_page_started: Optional[ft.ControlEventHandler["WindowsWebView"]] = None
     """A page started loading; ``data`` is its URL."""
 
@@ -87,6 +106,11 @@ class WindowsWebView(ft.LayoutControl):
 
     on_console_message: Optional[ft.EventHandler[WindowsWebViewConsoleMessageEvent]] = None
     """The page wrote to its console."""
+
+    def init(self):
+        super().init()
+        if not self.user_data_folder:
+            self.user_data_folder = default_user_data_folder()
 
     async def load_request(self, url: str, method: Any = None) -> None:
         """Load ``url`` (GET; ``method`` is accepted for flet-webview's signature and ignored)."""

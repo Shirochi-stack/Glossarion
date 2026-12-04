@@ -4,9 +4,12 @@
 #   2. `flet build <platform>` (flet-dev/flet-build-action, as build-mobile.yml);
 #   3. the bundle check: every pin of [project] + [tool.flet.<platform>] installed at its version, the
 #      engine's libraries, no Qualcomm NPU file (src/mobile/ci/wheels/desktop_wheels.py verify-bundle);
-#   4. a smoke run of the built app: "UI ready" in its output / logs and no Traceback
-#      (src/mobile/ci/flet_mini.py smoke; Linux under xvfb-run);
-#   5. the release file X_Glossarion_Flet_Mini_v<ver>_{Windows_x64.zip|MAC.dmg|Linux.zip} (flet_mini.py
+#   4. a smoke run of the built app with the strict self-test smoke suite (GLOSSARION_CI_SELFTEST=smoke):
+#      "UI ready", GLOSSARION_BACKEND_READY and GLOSSARION_SELFTEST PASS {"suite":"smoke" in its output / logs,
+#      no Traceback / "Fatal Python error" / FAIL marker, still running afterwards (src/mobile/ci/flet_mini.py
+#      smoke; Linux under xvfb-run inside a D-Bus session with an unlocked gnome-keyring, which
+#      flutter_secure_storage's libsecret needs);
+#   5. the release file X_Glossarion_Flet_Mini_v<ver>[_hotfixN]_{Windows_x64.zip|MAC.dmg|Linux.zip} (flet_mini.py
 #      package) as the artifact X_Glossarion-Flet-Mini-{Windows|MAC|Linux}.
 # Needs a checkout, the prepared bundle (.github/actions/mobile-bundle, which sets up uv) and the platform's
 # toolchain (Visual Studio on windows-latest, Xcode on macOS, the GTK packages on Linux) earlier in the job.
@@ -28,9 +31,9 @@ inputs:
     required: false
     default: '3.13'
   smoke-seconds:
-    description: How long the smoke run waits for "UI ready"
+    description: How long the smoke run waits for the self-test to pass
     required: false
-    default: '90'
+    default: '420'
 
 outputs:
   asset:
@@ -81,7 +84,7 @@ runs:
         app="$(uv run --no-project python src/mobile/ci/flet_mini.py locate --platform "$PLATFORM" --build-dir src/mobile/build)"
         echo "path=$app" | tee -a "$GITHUB_OUTPUT"
 
-    - name: Smoke run (UI ready, no Traceback)
+    - name: Smoke run (UI ready, backend ready, self-test smoke PASS, no Traceback)
       shell: bash
       env:
         PLATFORM: ${{ inputs.platform }}
@@ -91,7 +94,12 @@ runs:
         cmd=(uv run --no-project python src/mobile/ci/flet_mini.py smoke --platform "$PLATFORM" --app "$APP"
              --seconds "$SECONDS_LIMIT" --out "$RUNNER_TEMP/flet-mini-smoke")
         if [ "$PLATFORM" = linux ]; then
-          xvfb-run -a --server-args="-screen 0 1280x1024x24" "${cmd[@]}"
+          # A session bus and an unlocked login keyring (Secret Service) for flutter_secure_storage, as on a
+          # desktop session; without them the encryption keys fall back to a file and the strict self-test fails.
+          dbus-run-session -- bash -c '
+            set -e
+            eval "$(printf "glossarion-ci" | gnome-keyring-daemon --unlock --components=secrets | sed "s/^/export /")"
+            exec xvfb-run -a --server-args="-screen 0 1280x1024x24" "$@"' smoke "${cmd[@]}"
         else
           "${cmd[@]}"
         fi
@@ -103,9 +111,11 @@ runs:
         PLATFORM: ${{ inputs.platform }}
         APP: ${{ steps.app.outputs.path }}
         BUILD_VERSION: ${{ inputs.build-version }}
+        BUILD_NUMBER: ${{ inputs.build-number }}
       run: |
+        # The build number's last two digits are the rebuild counter: N > 0 names the file _hotfixN.
         asset="$(uv run --no-project python src/mobile/ci/flet_mini.py package --platform "$PLATFORM" --app "$APP" \
-          --version "$BUILD_VERSION" --out "$RUNNER_TEMP/flet-mini-dist")"
+          --version "$BUILD_VERSION" --build-number "$BUILD_NUMBER" --out "$RUNNER_TEMP/flet-mini-dist")"
         echo "asset=$asset" | tee -a "$GITHUB_OUTPUT"
         ls -l "$RUNNER_TEMP/flet-mini-dist"
 

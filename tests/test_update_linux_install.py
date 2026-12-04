@@ -172,6 +172,15 @@ def test_posix_handoff_script_runs(tmp_path):
     assert marker.read_text(encoding='utf-8').strip() == 'ok'
 
 
+def test_frozen_child_env_drops_the_bundles_library_path():
+    env = update_core.frozen_child_env({'LD_LIBRARY_PATH': '/tmp/_MEI1', 'LD_LIBRARY_PATH_ORIG': '/opt/lib',
+                                        'DYLD_LIBRARY_PATH': '/tmp/_MEI1', 'HOME': '/home/u'})
+    assert env['LD_LIBRARY_PATH'] == '/opt/lib' and 'LD_LIBRARY_PATH_ORIG' not in env
+    assert 'DYLD_LIBRARY_PATH' not in env and env['HOME'] == '/home/u'
+    assert env['PYINSTALLER_RESET_ENVIRONMENT'] == '1'
+    assert 'LD_LIBRARY_PATH' not in update_core.frozen_child_env({'LD_LIBRARY_PATH': '/tmp/_MEI1'})
+
+
 # ---------------------------------------------------------------- update_manager.install_update on Linux
 @pytest.fixture
 def manager(tmp_path, monkeypatch):
@@ -203,6 +212,9 @@ def test_frozen_linux_install_hands_off_and_exits(manager, tmp_path, monkeypatch
     calls = []
     monkeypatch.setattr(sys, 'frozen', True, raising=False)
     monkeypatch.setattr(sys, 'executable', str(current))
+    # the onefile's library path points at its _MEI folder, which goes away with this process
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/tmp/_MEIabc')
+    monkeypatch.delenv('LD_LIBRARY_PATH_ORIG', raising=False)
     monkeypatch.setattr(manager, '_detect_platform', lambda: 'linux')
     monkeypatch.setattr(subprocess, 'Popen', lambda args, **kw: calls.append(('launch', args, kw)) or
                         type('P', (), {'pid': 1})())
@@ -213,6 +225,7 @@ def test_frozen_linux_install_hands_off_and_exits(manager, tmp_path, monkeypatch
     args, kwargs = calls[0][1], calls[0][2]
     assert args == ['/bin/sh', str(tmp_path / 'update_glossarion.sh')]
     assert kwargs['start_new_session'] is True and kwargs['env']['PYINSTALLER_RESET_ENVIRONMENT'] == '1'
+    assert 'LD_LIBRARY_PATH' not in kwargs['env']
     assert (tmp_path / 'N_Glossarion_NoCuda_v9.16.0_Linux.new').read_bytes() == b'new bytes'
     assert manager._test_saved  # settings saved before the exit
 
@@ -230,3 +243,17 @@ def test_unfrozen_linux_still_opens_the_file(manager, tmp_path, monkeypatch):
     monkeypatch.setattr(update_manager.QDesktopServices, 'openUrl', lambda url: opened.append(url) or True)
     manager.install_update(str(update))
     assert len(opened) == 1
+
+
+def test_download_choice_count_per_platform(manager, monkeypatch):
+    release = {'assets': [{'name': n} for n in (
+        'Glossarion_v9.16.0.exe', 'Glossarion_v9.16.0_MAC.dmg', 'Z_Glossarion_v9.16.0_Linux.zip',
+        'X_Glossarion_Flet_Mini_v9.16.0_Linux.zip', 'X_Glossarion_Flet_Mini_v9.16.0_Windows_x64.zip',
+        'Glossarion_v9.16.0_android_arm64-v8a.apk')]}
+    monkeypatch.setattr(manager, '_detect_platform', lambda: 'linux')
+    assert manager._download_choice_count(release) == 1  # the Z_ zip only: one file, "Re-download"
+    monkeypatch.setattr(manager, '_detect_platform', lambda: 'windows')
+    assert manager._download_choice_count(release) == 2  # unchanged: .exe and .dmg, as before
+    monkeypatch.setattr(manager, '_detect_platform', lambda: 'macos')
+    assert manager._download_choice_count(release) == 2
+    assert manager._download_choice_count(None) == 0

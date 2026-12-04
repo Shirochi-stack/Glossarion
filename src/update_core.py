@@ -25,7 +25,7 @@ import requests
 from packaging import version
 
 __all__ = ["UpdateCoreMixin", "HeadlessUpdateChecker", "UpdateVerificationError", "UpdateCancelled",
-           "safe_extract_zip", "handoff_script", "write_handoff_script", "handoff_command"]
+           "safe_extract_zip", "handoff_script", "write_handoff_script", "handoff_command", "frozen_child_env"]
 
 
 class UpdateVerificationError(ValueError):
@@ -769,6 +769,23 @@ def write_handoff_script(platform, directory, pid, swaps, launch, remove=(), wai
     if platform != 'windows':
         os.chmod(path, 0o700)
     return path
+
+
+def frozen_child_env(env=None):
+    """The environment for a program a frozen (PyInstaller) build starts that must not use the bundle's
+    libraries: the update hand-off and the relaunched app. PyInstaller points ``LD_LIBRARY_PATH`` (Linux) /
+    ``DYLD_LIBRARY_PATH`` (macOS) at its ``_MEI`` folder, which the exiting app deletes; the user's own value is
+    kept in ``<name>_ORIG`` (restored here) or there was none (removed). ``PYINSTALLER_RESET_ENVIRONMENT=1``
+    makes the relaunched onefile build extract afresh instead of reusing the old folder."""
+    env = dict(os.environ if env is None else env)
+    for name in ('LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH'):
+        original = env.pop(name + '_ORIG', None)
+        if original is not None:
+            env[name] = original
+        else:
+            env.pop(name, None)
+    env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+    return env
 
 
 def handoff_command(platform, script_path):

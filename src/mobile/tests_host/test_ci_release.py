@@ -51,6 +51,9 @@ MOBILE_WHEELS = WORKFLOWS / "mobile-wheels.yml"
 WHEELHOUSE_ACTION = REPO / ".github" / "actions" / "mobile-wheelhouse" / "action.yml"
 #: Read version + Build metadata, shared with build-flet-mini.yml (the prepare step "meta" uses it)
 VERSION_ACTION = REPO / ".github" / "actions" / "mobile-version" / "action.yml"
+#: The release upload and the Python CI gate, shared with build-flet-mini.yml
+RELEASE_ACTION = REPO / ".github" / "actions" / "update-tag-release" / "action.yml"
+PYTHON_CI_ACTION = REPO / ".github" / "actions" / "require-python-ci" / "action.yml"
 APP_DIR = MOBILE_DIR / "app"
 for path in (MOBILE_DIR / "tools", MOBILE_DIR / "ci", APP_DIR):
     if str(path) not in sys.path:
@@ -400,7 +403,11 @@ def test_only_update_release_touches_a_release_and_never_creates_one(wf):
     release = jobs[RELEASE_JOB]
     assert release["if"].replace(" ", "").startswith("${{always()&&startsWith(github.ref,'refs/tags/')")
     block = _job_text(RELEASE_JOB)
-    assert 'gh release view "$TAG"' in block and "--clobber" in block and "gh release upload" in block
+    attach = next(s for s in release["steps"] if s.get("name") == "Attach them to the existing release")
+    assert attach["uses"] == "./.github/actions/update-tag-release"
+    assert attach["with"]["tag"] == "${{ github.ref_name }}"
+    assert attach["with"]["files"].split() == ["*.apk", "*.ipa"] and attach["with"]["exclude"] == "*Simulator*"
+    assert_release_action_never_creates_a_release()
     code = _code(BUILD_MOBILE)
     assert not re.search(r"\bgh\s+release\s+(create|edit|delete)\b", code)
     for pattern in (r"action-gh-release", r"create-release", r"\bgit\s+(?:push|tag)\b", r"\baltool\b",
@@ -412,6 +419,20 @@ def test_only_update_release_touches_a_release_and_never_creates_one(wf):
         assert not re.search(pattern, outside, re.I), pattern  # only the update-release job uses a token / release
     header = BUILD_MOBILE.read_text(encoding="utf-8").split("\nname:", 1)[0]
     assert "# This workflow never creates a release." in header and "publish_release" not in header
+
+
+def assert_release_action_never_creates_a_release() -> None:
+    """The shared update-release step (build-mobile.yml and build-flet-mini.yml): gh release view first, no
+    release -> a notice and nothing uploaded, then gh release upload --clobber; never create / edit / delete."""
+    action = _load(RELEASE_ACTION)
+    run = "\n".join(s.get("run", "") for s in action["runs"]["steps"])
+    view, upload = run.index('gh release view "$TAG"'), run.index('gh release upload "$TAG"')
+    assert view < run.index("::notice title=No release::") < run.index("exit 0") < upload
+    assert "--clobber" in run[upload:]
+    code = _code(RELEASE_ACTION)
+    assert not re.search(r"\bgh\s+release\s+(create|edit|delete)\b", code)
+    assert not re.search(r"\bgh\s+api\b|\bgit\s+(?:push|tag)\b|action-gh-release|create-release", code)
+    assert "sleep" not in code  # no waiting for a release to appear: none means nothing is uploaded
 
 
 def _code_of(block: str) -> str:
@@ -457,7 +478,10 @@ def test_strict_dispatch_checks_python_ci_before_packaging(wf):
     gate = next(i for i, step in enumerate(steps) if step.get("name") == "Require successful Python CI on this commit")
     assert gate < next(i for i, step in enumerate(steps) if step.get("name") == "Upload prepared bundle")
     assert steps[gate]["if"] == "inputs.require_python_ci"
-    assert "head_sha=$GITHUB_SHA" in steps[gate]["run"]
+    assert steps[gate]["uses"] == "./.github/actions/require-python-ci"  # shared with build-flet-mini.yml
+    gate_run = "\n".join(s.get("run", "") for s in _load(PYTHON_CI_ACTION)["runs"]["steps"])
+    assert "head_sha=$GITHUB_SHA" in gate_run and "python-app.yml" in _code(PYTHON_CI_ACTION)
+    assert 'test "$conclusion" = success' in gate_run
     host = [step for step in steps[:gate] if step.get("name", "").startswith("Host tests (")]
     assert len(host) == 2
     assert all("inputs.require_python_ci && '--runxfail'" in step["env"]["PYTEST_ADDOPTS"] for step in host)

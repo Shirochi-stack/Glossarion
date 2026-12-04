@@ -6,8 +6,9 @@ release notes · Android: **Download and install** (the APK for this device's AB
 SHA-256 verified, then handed to Android's installer by ``services.updates.ApkInstaller``; the
 first time one tap opens "Install unknown apps" for Glossarion, and coming back installs) with
 the browser link kept as a fallback · iOS: download and verify the IPA, then share or save it ·
-Flet Mini (Windows / macOS / Linux builds of this app): **Download and install** the file for this
-platform; the app stages it, closes and restarts on the new version (``services.updates.DesktopInstaller``).
+Flet Mini (Windows / macOS / Linux builds of this app): **Download** the file for this platform (verified),
+then **Install and restart** (asks first while a job runs): the app saves its settings and logs, stages the
+new version, closes and restarts on it (``services.updates.DesktopInstaller``).
 The checks are the desktop's (``services.updates.UpdateService`` over ``update_core``).
 
 ``await UpdatesFeature.install(app)`` wires the route into the shell's screen factory, marks
@@ -362,12 +363,31 @@ class UpdatesScreen(PageScreen):
         return self.spawn(self.install()) if self.installer is not None else None
 
     async def install(self) -> Optional[str]:
+        if self._is_desktop() and not await self.confirm_desktop_install():
+            return "cancelled"
         outcome = await self.installer.install()
         if outcome == "permission":
             await self.installer.allow_installs()  # one tap: straight to the switch
         elif outcome in ("error", "missing") and self.installer.error:
             self.say(self.installer.error)
         return outcome
+
+    async def confirm_desktop_install(self) -> bool:
+        """Flet Mini: installing closes the app, so ask first while a job runs (True: go ahead)."""
+        needs = getattr(self.installer, "needs_confirmation", None)
+        if not callable(needs) or not needs():
+            return True
+        if self.page is None:
+            return False
+        from glossarion_mobile.ui.tools.common import ChoiceDialog
+
+        dialog = ChoiceDialog("Install the update now?",
+                              "A job is running. Glossarion closes to install the update, which stops the job; "
+                              "you can resume it after the restart.",
+                              [("cancel", "Cancel", "text"), ("install", "Install and restart", "filled")],
+                              key="updates-install-confirm")
+        dialog.show(self.page)
+        return await dialog.wait() == "install"
 
     def _on_allow(self, e: Any = None) -> Any:
         return self.spawn(self.installer.allow_installs()) if self.installer is not None else None
@@ -497,8 +517,10 @@ class UpdatesFeature:
         if self._service is None:
             from glossarion_mobile.services.updates import UpdateService
 
+            data = getattr(getattr(self.app, "paths", None), "data", None)
+            record_dir = str(data) if data is not None and self._desktop_build() else None
             self._service = UpdateService(getattr(self.app, "config_store", None), self._current_version(),
-                                          platform=self._platform())
+                                          platform=self._platform(), installed_record_dir=record_dir)
         return self._service
 
     @property
@@ -510,10 +532,14 @@ class UpdatesFeature:
             from glossarion_mobile.services.updates import DesktopInstaller, desktop_app_root
 
             root = desktop_app_root(platform)
-            cache = getattr(getattr(self.app, "paths", None), "cache", None)
+            paths = getattr(self.app, "paths", None)
+            cache = getattr(paths, "cache", None)
             if root is not None and cache is not None:
+                data = getattr(paths, "data", None)
                 self._installer = DesktopInstaller(self.service, platform, folder=os.path.join(str(cache), "updates"),
-                                                   app_root=root, run_io=self._run_io)
+                                                   app_root=root, run_io=self._run_io, jobs_busy=self._jobs_busy,
+                                                   before_exit=self._save_before_exit,
+                                                   record_dir=str(data) if data is not None else None)
         if self._installer is None and platform in ("android", "ios"):
             native = getattr(self.app, "native", None)
             if native is not None and not getattr(native, "is_stub", True):
@@ -545,6 +571,33 @@ class UpdatesFeature:
         page = getattr(self.app, "page", None)
         platform = getattr(getattr(page, "platform", None), "value", None)
         return str(platform or "desktop")
+
+    def _jobs_busy(self) -> bool:
+        """A job of any instance runs (Flet Mini asks before an update restart stops it)."""
+        jobs = getattr(self.app, "job_service", None) or getattr(self.app, "jobs", None)
+        return bool(jobs is not None and getattr(jobs, "any_busy", False))
+
+    def _save_before_exit(self) -> None:
+        """Flet Mini, right before the update restart ends the process (``os._exit`` skips the debounced
+        saves): write the settings, preferences, window size and logs now."""
+        app = self.app
+        for name in ("config_store", "prefs"):
+            store = getattr(app, name, None)
+            flush = getattr(store, "flush", None)
+            if callable(flush):
+                try:
+                    flush()
+                except Exception:
+                    log.exception("saving %s before the update restart failed", name)
+        remember = getattr(app, "_remember_window", None)
+        if callable(remember):
+            try:
+                remember(True)
+            except Exception:
+                log.debug("window size not saved", exc_info=True)
+        from glossarion_mobile import runtime_bootstrap as rb
+
+        rb.flush_logs()
 
     def _desktop_build(self) -> bool:
         """A built Flet Mini app (``flet build windows|macos|linux``: its client sets ``FLET_PLATFORM``), not a

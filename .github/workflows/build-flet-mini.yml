@@ -17,9 +17,17 @@
 #   X_Glossarion_Flet_Mini_v<ver>_MAC.dmg           artifact X_Glossarion-Flet-Mini-MAC (Apple silicon .app)
 #   X_Glossarion_Flet_Mini_v<ver>_Linux.zip         artifact X_Glossarion-Flet-Mini-Linux (glibc 2.39+)
 #
+# A dispatch with rebuild N (1-99, the same-version rebuild counter of build-mobile.yml) names the files
+# X_Glossarion_Flet_Mini_v<ver>_hotfixN_<platform>, the owner's hotfix convention for the mobile files.
 # The app's own updater (services/updates.py) picks only these names on its platform; the PySide updater
-# never offers them. This workflow never creates a release: on a v* tag its update-release job attaches the
-# files to the release that already exists for that tag (gh release upload --clobber), else uploads nothing.
+# never offers them.
+#
+# Triggers, as build-mobile.yml: a v* tag push, a manual dispatch (rebuild, targets, require_python_ci:
+# wait for python-app.yml on the commit before packaging), or workflow_call (targets).
+# This workflow never creates a release. On a v* tag push its update-release job attaches the files to the
+# release that already exists for that tag (gh release upload --clobber, .github/actions/update-tag-release,
+# the same step as build-mobile.yml); without one it uploads nothing. Every run keeps the files as run
+# artifacts for 7 days.
 # Internal artifacts: flet-mini-prepared, mobile-wheelhouse-<platform>, flet-mini-smoke-logs-<platform>.
 
 name: Build Flet Mini (Windows + macOS + Linux)
@@ -27,28 +35,41 @@ name: Build Flet Mini (Windows + macOS + Linux)
 on:
   push:
     tags:
-      - 'v*'  # build, then update that tag's existing release
+      - 'v*'  # build, then update that tag's existing release (the mobile workflow's trigger)
   workflow_dispatch:
     inputs:
+      rebuild:
+        description: Same-version rebuild counter (0-99; hotfix1 = 1, files named _hotfix1)
+        type: string
+        default: '0'
       targets:
         description: Desktop platforms to build
         type: choice
         options: [all, windows, macos, linux]
         default: all
-      rebuild:
-        description: Rebuild counter on top of the build number (GLOSSARION_REBUILD)
-        type: string
-        default: '0'
+      require_python_ci:
+        description: Wait for the Python application tests on this commit before packaging
+        type: boolean
+        default: false
       fresh_wheels:
         description: Build the engine wheels again (ignore their cache)
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      targets:
+        description: all, windows, macos or linux
+        type: string
+        required: false
+        default: all
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-flet-mini-${{ github.ref }}
+  # github.workflow is the caller's name under workflow_call, so a calling run and a direct dispatch of this
+  # workflow on the same ref do not cancel each other (as build-mobile.yml). Tag builds never cancel.
+  group: build-flet-mini-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 defaults:
@@ -125,9 +146,16 @@ jobs:
           title: Flet Mini backend bundle
 
       - name: Flet Mini host tests (updater, window, workflow, dependency sets)
+        env:
+          PYTEST_ADDOPTS: ${{ inputs.require_python_ci && '--runxfail' || '' }}
         run: >-
           uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} --directory src/mobile pytest -q -rs
           tests_host/test_flet_mini.py -m "not online"
+
+      # Wait for python-app.yml on this commit before anything is packaged (shared with build-mobile.yml)
+      - name: Require successful Python CI on this commit
+        if: inputs.require_python_ci
+        uses: ./.github/actions/require-python-ci
 
       - name: Upload prepared bundle
         uses: actions/upload-artifact@v7
@@ -183,6 +211,16 @@ jobs:
       # so they must keep the repository's line endings here too.
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
+
+      # site-packages holds very deep paths (google-cloud-* transports, onnxruntime) and the Flutter / CMake
+      # install copies them deeper again under the workspace's src/mobile/build: allow paths over
+      # 260 characters for git and for Win32 file APIs that opt in.
+      - name: Allow long paths
+        shell: pwsh
+        run: |
+          git config --system core.longpaths true
+          New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled `
+            -Value 1 -PropertyType DWord -Force | Out-Null
 
       - name: Checkout
         uses: actions/checkout@v7
@@ -246,13 +284,14 @@ jobs:
 
       # Flutter's Linux toolchain (clang, cmake, ninja, pkg-config, GTK 3) and the plugins' libraries:
       # flutter_secure_storage (libsecret, jsoncpp), media_kit for flet-video (libmpv), audioplayers for
-      # flet-audio (GStreamer); xvfb for the smoke run.
+      # flet-audio (GStreamer); xvfb, a D-Bus session and gnome-keyring (Secret Service) for the smoke run.
       - name: Linux toolchain and plugin libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev \
             libsecret-1-dev libjsoncpp-dev libmpv-dev mpv libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            gstreamer1.0-plugins-good gstreamer1.0-libav xvfb xauth libgl1 libegl1 mesa-utils
+            gstreamer1.0-plugins-good gstreamer1.0-libav xvfb xauth libgl1 libegl1 mesa-utils \
+            dbus dbus-x11 gnome-keyring
 
       - name: Prepared bundle (host-tested)
         uses: ./.github/actions/mobile-bundle
@@ -278,29 +317,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Only for the shared step .github/actions/update-tag-release (a local action needs the repository)
+      - name: Checkout (shared actions)
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions
+
       - name: Download the built files
         uses: actions/download-artifact@v8
         with:
           pattern: X_Glossarion-Flet-Mini-*
           path: release-files
 
+      # gh release view gate, then gh release upload --clobber (shared with build-mobile.yml)
       - name: Attach them to the existing release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "::notice title=No release::No release exists for $TAG yet; nothing was uploaded (this job never creates one)."
-            exit 0
-          fi
-          mkdir -p release-files
-          mapfile -t files < <(find release-files -type f \( -name 'X_Glossarion_Flet_Mini_v*_Windows_x64.zip' \
-            -o -name 'X_Glossarion_Flet_Mini_v*_MAC.dmg' -o -name 'X_Glossarion_Flet_Mini_v*_Linux.zip' \) | sort)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::warning::No Flet Mini file found in the run artifacts"
-            exit 0
-          fi
-          printf 'Uploading %s\n' "${files[@]}"
-          gh release upload "$TAG" "${files[@]}" --repo "$REPO" --clobber
+        uses: ./.github/actions/update-tag-release
+        with:
+          tag: ${{ github.ref_name }}
+          files: |
+            X_Glossarion_Flet_Mini_v*_Windows_x64.zip
+            X_Glossarion_Flet_Mini_v*_MAC.dmg
+            X_Glossarion_Flet_Mini_v*_Linux.zip
+          what: Flet Mini file

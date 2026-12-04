@@ -735,6 +735,10 @@ class GlossarionApp:
 
     async def _after_ready(self) -> None:
         """Native probes that must not delay GLOSSARION_READY."""
+        cpu_note = desktop_window.unsupported_cpu(self.page)
+        if cpu_note:  # Flet Mini's Apple-silicon build started on an Intel Mac
+            log.warning("%s", cpu_note)
+            self.notify(cpu_note)
         try:
             items = await self.native.initial_shared()
         except Exception as exc:

@@ -42,4 +42,4 @@ runs:
     - name: Compile app, tools and CI scripts (Python 3.13 syntax)
       shell: bash
       working-directory: src/mobile
-      run: uv run --no-project python -m compileall -q app tools ci tests_host tests extensions/flet_glossarion_native/src extensions/flet_glossarion_native/tests
+      run: uv run --no-project python -m compileall -q app tools ci tests_host tests extensions/flet_glossarion_native/src extensions/flet_glossarion_native/tests extensions/flet_glossarion_webview_windows/src

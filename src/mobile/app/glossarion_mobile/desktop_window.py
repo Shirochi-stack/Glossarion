@@ -11,6 +11,8 @@ The PySide6 GUI stays Glossarion's main desktop app; Flet Mini is the same app a
   (``desktop_window.json`` in the per-user app data folder, which the build template points at the platform's
   application support folder, separate from the PySide app's config), else at :data:`DEFAULT_SIZE`; a
   ``flet run`` window stays phone-sized (:data:`DEV_SIZE`) for checking the phone layout.
+* :func:`unsupported_cpu`: why this computer cannot run every part of the built app (the macOS build is Apple
+  silicon only, but Flutter's .app also launches on an Intel Mac), else "".
 * :func:`remember`: store the size (the app calls it on resize, at most once a second, and when it goes to the
   background).
 
@@ -21,11 +23,12 @@ from __future__ import annotations
 
 import json
 import os
+import platform as _platform
 import time
 from typing import Any, Optional
 
 __all__ = ["DEFAULT_SIZE", "DEV_SIZE", "MIN_SIZE", "STATE_FILE", "desktop_platform", "is_desktop_build",
-           "remember", "saved_size", "window_plan", "window_title"]
+           "remember", "saved_size", "unsupported_cpu", "window_plan", "window_title"]
 
 #: A built app's first window (logical pixels): the tablet layout with the side panel
 DEFAULT_SIZE = (1180, 820)
@@ -56,6 +59,18 @@ def is_desktop_build(page: Any) -> bool:
 def window_title(page: Any) -> str:
     platform = desktop_platform(page)
     return f"Glossarion Mobile for {PLATFORM_NAMES[platform]}" if platform else "Glossarion"
+
+
+def unsupported_cpu(page: Any, machine: Optional[str] = None) -> str:
+    """The built macOS app on an Intel Mac: its Python packages are arm64 only (``[tool.flet.macos]
+    target_arch``), so the on-device engine, OCR and other native parts cannot load there."""
+    if desktop_platform(page) != "macos" or not is_desktop_build(page):
+        return ""
+    machine = (machine if machine is not None else _platform.machine()).lower()
+    if machine in ("x86_64", "amd64", "i386"):
+        return ("Glossarion Mobile for macOS is built for Apple silicon. On this Intel Mac its on-device engine, "
+                "OCR and other native parts cannot load.")
+    return ""
 
 
 def saved_size(data_dir: Any) -> Optional[tuple]:

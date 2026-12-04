@@ -64,8 +64,9 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
 __all__ = [
-    "ApkInstaller", "DESKTOP_PLATFORMS", "DesktopInstaller", "MobileAsset", "desktop_app_root",
-    "flet_mini_platform", "running_executable", "stage_flet_mini", "MobileDownloads", "StoreConfigHost", "UPDATE_CONFIG_KEYS", "UPDATES_SUBDIR",
+    "ApkInstaller", "DESKTOP_PLATFORMS", "DesktopInstaller", "INSTALLED_RECORD", "MobileAsset",
+    "blocked_install_reason", "desktop_app_root", "flet_mini_arch_ok", "flet_mini_platform", "read_installed_record",
+    "running_executable", "stage_flet_mini", "write_installed_record", "MobileDownloads", "StoreConfigHost", "UPDATE_CONFIG_KEYS", "UPDATES_SUBDIR",
     "UpdateResult", "UpdateService", "classify_asset", "hotfix_number", "own_apk_path", "releases_page",
     "select_downloads",
 ]
@@ -181,6 +182,11 @@ class MobileDownloads:
     desktop: Optional[MobileAsset] = None  # Flet Mini: the file for this desktop platform and CPU
 
     @property
+    def primary(self) -> Optional[MobileAsset]:
+        """The file an in-app update installs: the Flet Mini file on a desktop, else this ABI's APK."""
+        return self.desktop if self.platform in DESKTOP_PLATFORMS else self.apk
+
+    @property
     def available(self) -> bool:
         if self.platform in DESKTOP_PLATFORMS:
             return self.desktop is not None
@@ -214,6 +220,12 @@ def _asset(raw: dict) -> Optional[MobileAsset]:
                        platform=platform)
 
 
+def flet_mini_arch_ok(platform: str, asset_arch: str, arch: str) -> bool:
+    """A Flet Mini file for ``asset_arch`` runs on this ``arch``: same CPU, an unknown CPU, or the x64 build on
+    Windows on Arm (its x64 emulation runs it; there is no Arm build)."""
+    return arch == "unknown" or asset_arch == arch or (platform == "windows" and arch == "arm64" and asset_arch == "x64")
+
+
 def flet_mini_platform(name: str) -> tuple:
     """``(platform, arch)`` of a Flet Mini release file (``("", "unknown")`` for any other file)."""
     match = _FLET_MINI.search(os.path.basename(str(name or "")).lower())
@@ -231,7 +243,7 @@ def select_downloads(release: Optional[dict], platform: str, arch: str) -> Mobil
         # Flet Mini: this platform's file for this CPU (unknown CPU: still the one build there is), the newest
         # hotfix first, a dmg before a zipped .app on macOS
         mine = [a for a in assets if a.kind == "flet_mini" and a.platform == out.platform
-                and (arch == "unknown" or a.arch == arch)]
+                and flet_mini_arch_ok(out.platform, a.arch, arch)]
         mine.sort(key=lambda a: (-a.hotfix, not a.name.lower().endswith(".dmg"), a.name))
         out.desktop = mine[0] if mine else None
         return out
@@ -276,7 +288,7 @@ def _mobile_checker(host: Any, current_version: str, arch: str, platform: str) -
                 if self.mobile_platform in DESKTOP_PLATFORMS:
                     platform, arch = flet_mini_platform(name)
                     return (classify_asset(name) == "flet_mini" and platform == self.mobile_platform
-                            and (self.mobile_arch == "unknown" or arch == self.mobile_arch))
+                            and flet_mini_arch_ok(platform, arch, self.mobile_arch))
                 if self.mobile_platform == "ios":
                     return classify_asset(name) in ("ipa", "ipa_signed")
                 return (classify_asset(name) == "apk" and self.mobile_arch != "unknown"
@@ -336,12 +348,11 @@ class UpdateResult:
 
     @property
     def install_asset(self) -> Optional[MobileAsset]:
-        """The APK worth installing: a newer release, a newer hotfix, or a hotfix of this release when
-        the installed build is not one of the release's files (a CI build); None otherwise."""
+        """The APK (Flet Mini: the desktop file) worth installing: a newer release, a newer hotfix, or a hotfix
+        of this release when the installed build is not known to be one of the release's files (a CI build; a
+        Flet Mini app that was not installed by its own updater); None otherwise."""
         downloads = self.downloads
-        if downloads is not None and downloads.platform in DESKTOP_PLATFORMS:
-            return downloads.desktop if self.status == "update" else None
-        apk = downloads.apk if downloads is not None else None
+        apk = downloads.primary if downloads is not None else None
         if apk is None or apk.name == self.installed:
             return None
         if self.status in ("update", "hotfix"):
@@ -362,7 +373,8 @@ class UpdateService:
 
     def __init__(self, store: Any, current_version: str, *, platform: str, arch: Optional[str] = None,
                  clock: Callable[[], float] = time.time,
-                 installed_apk: Optional[Callable[[], Optional[str]]] = None) -> None:
+                 installed_apk: Optional[Callable[[], Optional[str]]] = None,
+                 installed_record_dir: Optional[str] = None) -> None:
         core = _core()
         self.host = StoreConfigHost(store)
         self.platform = str(platform or "").lower()
@@ -373,6 +385,9 @@ class UpdateService:
         self.installed_apk = installed_apk if installed_apk is not None else (
             own_apk_path if self.platform == "android" else (lambda: None))
         self._digests: dict = {}  # (path, size, mtime_ns) -> sha256 of the installed APK
+        #: Flet Mini: the data folder holding :data:`INSTALLED_RECORD` (which release file the app's own
+        #: updater installed); None: the installed file is unknown
+        self.installed_record_dir = installed_record_dir
         self.last: Optional[UpdateResult] = None
 
     @property
@@ -454,6 +469,9 @@ class UpdateService:
     def _match_hotfix(self, result: UpdateResult) -> None:
         """This build's release: which of its APKs is installed, and is a newer hotfix out?"""
         downloads = result.downloads
+        if downloads is not None and downloads.platform in DESKTOP_PLATFORMS:
+            self._match_desktop_hotfix(result)
+            return
         apk = downloads.apk if downloads is not None else None
         if apk is None or not self._same_version(result.tag):
             return
@@ -462,6 +480,19 @@ class UpdateService:
             result.installed = installed.name
             if installed.hotfix < apk.hotfix:
                 result.status = "hotfix"
+
+    def _match_desktop_hotfix(self, result: UpdateResult) -> None:
+        """Flet Mini: the release file this app's updater installed last (:func:`read_installed_record`, only
+        when it is of the running version) against the release's newest hotfix file."""
+        offer = result.downloads.desktop
+        if offer is None or not self._same_version(result.tag):
+            return
+        name = read_installed_record(self.installed_record_dir)
+        if not name or not self._same_version(_file_version(name)):
+            return  # unknown: install_asset offers a hotfix like on a CI build
+        result.installed = name
+        if hotfix_number(name) < offer.hotfix:
+            result.status = "hotfix"
 
     def _same_version(self, tag: str) -> bool:
         try:
@@ -558,7 +589,7 @@ class UpdateService:
 
     def _message(self, result: UpdateResult) -> str:
         if result.status == "hotfix":
-            return f"Hotfix {result.downloads.apk.hotfix} for Glossarion {result.tag} is available."
+            return f"Hotfix {result.downloads.primary.hotfix} for Glossarion {result.tag} is available."
         if result.status == "current":
             offer = result.install_asset
             if offer is not None:
@@ -700,7 +731,7 @@ class ApkInstaller:
         ready = await self.run_io(self.service.ready_apk, asset, folder)
         if ready:
             self.asset, self.path = asset, ready
-            return await self.install()
+            return await self._downloaded()
         self.asset, self.path, self._cancelled = asset, None, False
         self.percent, self.done_mb, self.total_mb = 0, 0.0, asset.size_mb
         self._set("downloading")
@@ -732,6 +763,10 @@ class ApkInstaller:
             self._set("error", _download_error(exc))
             return "error"
         self.path = path
+        return await self._downloaded()
+
+    async def _downloaded(self) -> str:
+        """A verified file is ready: Android hands it to its installer at once (the system asks the user)."""
         return await self.install()
 
     def cancel(self) -> None:
@@ -786,6 +821,58 @@ class IpaDownloader(ApkInstaller):
 
 
 # ---- Flet Mini (desktop builds of this app) -----------------------------------------------------------
+
+
+#: Flet Mini: ``{"name": <release file>}`` in the app data folder, written when the app's updater installs a file
+INSTALLED_RECORD = "flet_mini_installed.json"
+_FILE_VERSION = re.compile(r"_v(?P<v>\d+(?:\.\d+)*)", re.I)
+
+
+def _file_version(name: str) -> str:
+    match = _FILE_VERSION.search(str(name or ""))
+    return match.group("v") if match else ""
+
+
+def read_installed_record(folder: Optional[str]) -> str:
+    """The release file name in ``folder``/:data:`INSTALLED_RECORD`, "" when there is none."""
+    if not folder:
+        return ""
+    try:
+        with open(os.path.join(str(folder), INSTALLED_RECORD), encoding="utf-8") as stream:
+            name = json.load(stream).get("name")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return name if isinstance(name, str) and classify_asset(name) == "flet_mini" else ""
+
+
+def write_installed_record(folder: Optional[str], name: str) -> bool:
+    if not folder:
+        return False
+    path = os.path.join(str(folder), INSTALLED_RECORD)
+    try:
+        os.makedirs(str(folder), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as stream:
+            json.dump({"name": name, "at": int(time.time())}, stream)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        return False
+    return True
+
+
+def blocked_install_reason(platform: str, app_root: Optional[str]) -> str:
+    """Why the app cannot replace itself where it is ("" when it can): a macOS app run from the mounted dmg
+    or quarantined (App Translocation runs it from a read-only copy), or a folder this user cannot write."""
+    if not app_root:
+        return "This is not an installed Glossarion app."
+    shown = str(app_root).replace("\\", "/")
+    if platform == "macos" and ("/AppTranslocation/" in shown or shown.startswith("/Volumes/")):
+        return "Move Glossarion to the Applications folder first (it runs from a read-only location), then open it again."
+    path = os.path.abspath(app_root)
+    parent = os.path.dirname(path)
+    if not (os.access(parent, os.W_OK) and os.access(path, os.W_OK)):
+        return (f"Glossarion cannot write to {parent}. Move the app to a folder you own, or install the update "
+                "from the release page.")
+    return ""
 
 
 def running_executable() -> str:
@@ -878,20 +965,39 @@ class DesktopInstaller(ApkInstaller):
     """Flet Mini's in-app update (Windows, macOS, Linux): download and verify like the APK, then
     :meth:`install` stages the new app, starts ``update_core``'s hand-off script detached and exits; the script
     swaps the app once this process has ended and starts the new version. States as ``ApkInstaller``, without
-    ``permission``: ``ready`` (verified, "Install and restart") and ``installing`` (the app is closing)."""
+    ``permission``: ``ready`` (verified, "Install and restart") and ``installing`` (the app is closing).
+
+    A finished download stops at ``ready``: only the "Install and restart" button installs (the screen asks
+    first while a job runs: :meth:`needs_confirmation`). Before the app exits, ``before_exit`` flushes the
+    settings and logs, and the installed file is recorded in ``record_dir`` (hotfix recognition)."""
 
     app_platform = "Flet Mini"
 
     def __init__(self, service: Any, platform: str, *, folder: str, app_root: str,
                  run_io: Optional[Callable[..., Awaitable[Any]]] = None,
                  launch: Optional[Callable[..., Any]] = None, exit_app: Optional[Callable[[], Any]] = None,
-                 exit_delay: float = 1.0) -> None:
+                 exit_delay: float = 1.0, jobs_busy: Optional[Callable[[], bool]] = None,
+                 before_exit: Optional[Callable[[], Any]] = None, record_dir: Optional[str] = None) -> None:
         super().__init__(service, None, folder=folder, run_io=run_io)
         self.platform = platform
         self.app_root = app_root
         self.launch = launch or _launch_detached
         self.exit_app = exit_app or (lambda: os._exit(0))
         self.exit_delay = exit_delay
+        self.jobs_busy = jobs_busy
+        self.before_exit = before_exit
+        self.record_dir = record_dir
+
+    async def _downloaded(self) -> str:
+        self._set("ready")  # never closes the app by itself: "Install and restart" does
+        return "ready"
+
+    def needs_confirmation(self) -> bool:
+        """A job runs: installing closes the app and stops it, so the screen asks first."""
+        try:
+            return bool(self.jobs_busy is not None and self.jobs_busy())
+        except Exception:
+            return False
 
     async def folder(self) -> Optional[str]:
         return self._folder
@@ -922,6 +1028,10 @@ class DesktopInstaller(ApkInstaller):
             self.path = None
             self._set("error", "Download the update first.")
             return "missing"
+        reason = blocked_install_reason(self.platform, self.app_root)
+        if reason:
+            self._set("error", reason)
+            return "error"
         try:
             command = await self.run_io(self.prepare)
             self.launch(command)
@@ -929,9 +1039,20 @@ class DesktopInstaller(ApkInstaller):
             log.info("update install failed: %s", exc)
             self._set("error", f"The update could not be installed: {exc}")
             return "error"
+        if self.asset is not None:
+            write_installed_record(self.record_dir, self.asset.name)
         self._set("installing")
-        asyncio.get_running_loop().call_later(self.exit_delay, self.exit_app)
+        asyncio.get_running_loop().call_later(self.exit_delay, self._exit)
         return "installer"
+
+    def _exit(self) -> None:
+        """Flush the settings and logs (``before_exit``), then end the process for the hand-off script."""
+        if self.before_exit is not None:
+            try:
+                self.before_exit()
+            except Exception:
+                log.exception("saving before the update restart failed")
+        self.exit_app()
 
     async def allow_installs(self) -> bool:
         return True
