@@ -1,40 +1,52 @@
-"""AaSheet (UI_SPEC §3.11 "Reader settings", §5.8): reader layout, theme and typography.
+"""AaSheet (UI_SPEC §3.11 "Reader settings", §5.8): the reader's quick settings card.
 
 A compact card like the Lithium reader's settings panel. The Reader hangs it under the top bar at the
 top right (most of the width on a phone) and leaves the page undimmed, so every change previews live;
-a tap outside it or on the settings icon again closes it. From the top:
+a tap outside it or on the settings icon again closes it. It holds only the essentials, from the top:
 
 * Flow: Paged (Double page only where ``double_allowed``), Scrolled, Scroll all, as icon tiles with
   the current one filled;
 * Brightness (only where the Reader can set the screen brightness);
-* Theme: round circles led by "Book" (the book's own CSS, nothing forced) and one per interactive style
-  preset (``interactive_css_presets``, filled with the preset's page colour), a check on the one in use;
-  ⋯ opens the named list (Book, the presets, the plain reader colours), Follow app theme and the scope
-  switch **This book · All books**. Picking a preset forces it over the book's own CSS (the Reader
-  re-renders the page); picking a plain colour theme clears the preset. When the card opens, the row scrolls only
-  when the circle in use would be off its first screen (``reveal_offset``), so Book stays in view otherwise;
+* Theme: as many round circles as fit the card's width (no sideways scrolling, ``circles_in_view``): "Default"
+  first (the book's own CSS, nothing forced; the stored value is still ''), then the one in use, the ones picked
+  last and the other colour themes / interactive style presets (``model.circle_choices``), a check on the one in
+  use; ⋯ at the row's end opens the full-screen Themes page (every theme, custom colour themes, the
+  interactive style list). Picking a preset forces it over the book's own CSS (the Reader re-renders the page);
+  picking a colour theme clears the preset;
 * Text size: a percent (14 pt = 100 %) with − and +;
-* a chevron expands the rest: font family, line spacing, page margins, page turn animation, tap edges
-  to turn pages, keep screen on, show progress %, and the theme extras.
+* "All settings": the Reader's full-screen Settings page (font, spacing, margins, page turns, tap edges, the
+  scope switch and the rest).
 
 The card takes the colours of the page in use (``set_colours``, like the Reader's bars). Every change calls
-``on_change({name: value})``; the Reader applies it with ``GLRDR.applyStyle`` (no
-reload) or re-renders for layout and family changes, and saves it for the chosen scope
-(``model.config_updates`` for All books, Prefs ``reader_book_settings`` for This book).
+``on_change({name: value}, scope)``; the Reader applies it with ``GLRDR.applyStyle`` (no reload) or re-renders
+for layout changes, and saves it for the scope (``model.config_updates`` for All books, Prefs
+``reader_book_settings`` for This book) — the same path the Settings page uses, so both always agree.
 """
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 import flet as ft
 
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.reader import model as rm
-from glossarion_mobile.ui.theme import HIT_TARGET, toggle
+from glossarion_mobile.ui.reader.sheets import paint_page_colours
+from glossarion_mobile.ui.theme import HIT_TARGET
 
-__all__ = ["AaSheet", "FLOW_TILES", "PANEL_WIDTH", "SCOPE_ALL", "SCOPE_BOOK", "circles_in_view", "reveal_offset"]
+__all__ = ["AaSheet", "DEFAULT_STYLE_LABEL", "FLOW_TILES", "PANEL_WIDTH", "SCOPE_ALL", "SCOPE_BOOK", "SCOPE_LABELS",
+           "circles_in_view", "preset_label"]
+
+#: The first theme circle / list row: the book's own style, nothing forced (``style_preset`` '').
+DEFAULT_STYLE_LABEL = "Default"
+
+
+def preset_label(name: str) -> str:
+    """How a style preset is called on the card: a user's own preset named like the built-in first circle
+    ("Default") is marked as theirs, so the card never shows two "Default"s."""
+    text = str(name or "")
+    return f"{text} (custom)" if text.strip().casefold() == DEFAULT_STYLE_LABEL.casefold() else text
+
 
 SCOPE_BOOK = "book"
 SCOPE_ALL = "all"
@@ -44,7 +56,10 @@ CIRCLE = 40  # dp: a theme circle
 CIRCLE_GAP = 8  # dp: between two circles (the row's spacing)
 CARD_PADDING = 16  # dp: the card's left / right padding
 ROW_GAP = 10  # dp: Flet's default Row spacing, between the circle row and ⋯
-LIST_HEIGHT = 220  # dp: the named theme list (it scrolls)
+LABEL_HEIGHT = 20  # dp: a LABEL_LARGE line ("Flow", "Theme")
+FLOW_HEIGHT = 76  # dp: a Flow tile
+COLUMN_GAP = 6  # dp: the card column's spacing
+CARD_VERTICAL_PADDING = (12, 8)  # dp: top, bottom
 #: layout -> (tile label, icon)
 FLOW_TILES = {
     rm.LAYOUT_SINGLE: ("Paged", ft.Icons.AUTO_STORIES),
@@ -55,19 +70,10 @@ FLOW_TILES = {
 
 
 def circles_in_view(card_width: float) -> int:
-    """How many theme circles the row shows whole before it scrolls, on a card ``card_width`` wide (the row is what
-    the card's padding and the ⋯ button leave)."""
+    """How many theme circles fit the row whole on a card ``card_width`` wide (the row is what the card's padding
+    and the ⋯ button leave): the card shows exactly that many, never a scrolling row."""
     row = float(card_width) - 2 * CARD_PADDING - HIT_TARGET.min_width - ROW_GAP
     return max(1, int((row + CIRCLE_GAP) // (CIRCLE + CIRCLE_GAP)))
-
-
-def reveal_offset(index: int, card_width: float) -> Optional[float]:
-    """Where the circle row scrolls to when the card opens: ``None`` (stay at the start, Book in view) while circle
-    ``index`` is whole on the first screen, else the offset that brings it to the row's end."""
-    shown = circles_in_view(card_width)
-    if index < shown:
-        return None
-    return float((index - shown + 1) * (CIRCLE + CIRCLE_GAP))
 
 
 class AaSheet:
@@ -79,34 +85,35 @@ class AaSheet:
         scope: str = SCOPE_ALL,
         double_allowed: bool = False,
         on_change: Optional[Callable[[dict, str], Any]] = None,
-        on_scope: Optional[Callable[[str], Any]] = None,
         width: Optional[float] = None,
         max_height: Optional[float] = None,
-        extra_families: Sequence[str] = (),
         presets: Sequence[Mapping[str, Any]] = (),
         book_colours: Optional[tuple] = None,
         has_book_style: bool = False,
         brightness: Optional[float] = None,
         on_brightness: Optional[Callable[[float], Any]] = None,
         card_width: Optional[float] = None,
+        recent: Sequence[str] = (),
+        on_themes: Optional[Callable[[], Any]] = None,
+        on_all_settings: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.settings = settings
-        self.extra_families = [str(f) for f in extra_families or () if f]  # imported fonts (Load Font…)
         self.themes = [dict(t) for t in themes] or [{"name": "Dark", "bg": "#1e1e1e", "fg": "#d4d4d4"}]
         self.scope = scope if scope in SCOPE_LABELS else SCOPE_ALL
         self.double_allowed = double_allowed
         self.presets = [dict(p) for p in presets or ()]  # interactive style presets: {"name", "bg", "fg"}
         self.has_book_style = bool(has_book_style)
-        self.book_colours = book_colours  # (page, text) of the book's own style, for the "Book" circle
+        self.book_colours = book_colours  # (page, text) of the book's own style, for the "Default" circle
+        self.recent = [str(t) for t in recent or ()]
         self.on_change = on_change
-        self.on_scope = on_scope
         self.on_brightness = on_brightness
+        self.on_themes = on_themes
+        self.on_all_settings = on_all_settings
         self.max_height = float(max_height or 560)
         self.card_width = float(card_width or width or PANEL_WIDTH)  # the card's real width (the circle row's room)
         self.colours: tuple = (None, None)  # (card colour, text colour) from ``set_colours``
-        self.expanded = False
-        self.extras_open = False
         self.changes: list[dict] = []  # every change emitted (tests, diagnostics)
+        self.choices: list[dict] = []  # the circles on the row (``model.circle_choices``)
 
         self.flow_row = ft.Row(self._flow_tiles(), spacing=8, key="aa-flow")
         self.brightness_row: Optional[ft.Control] = None
@@ -116,40 +123,27 @@ class AaSheet:
             self.brightness_row = ft.Row([ft.Icon(ft.Icons.BRIGHTNESS_LOW, size=20), self.brightness_slider,
                                           ft.Icon(ft.Icons.BRIGHTNESS_HIGH, size=20)],
                                          vertical_alignment=ft.CrossAxisAlignment.CENTER, key="aa-brightness-row")
-        self.theme_more = ft.IconButton(icon=ft.Icons.MORE_HORIZ, tooltip="More theme options",
-                                        size_constraints=HIT_TARGET, on_click=lambda e: self._toggle_extras(),
-                                        key="aa-theme-more")
-        self.swatch_row = ft.Row(self._circles(), scroll=ft.ScrollMode.AUTO, spacing=CIRCLE_GAP, expand=True,
-                                 key="aa-swatches")
-        self.scope_buttons = ft.SegmentedButton(
-            segments=[ft.Segment(value=k, label=ft.Text(v)) for k, v in SCOPE_LABELS.items()],
-            selected=[self.scope],
-            show_selected_icon=False,
-            on_change=self._on_scope,
-            key="aa-scope",
-        )
-        self.follow_switch = toggle(label="Follow app theme", value=settings.follow_app_theme,
-                                    on_change=lambda e: self._emit(
-                                        {"follow_app_theme": bool(e.control.value),
-                                         **({"style_preset": ""} if e.control.value else {})}),
-                                    key="aa-follow")
-        self.theme_list = ft.Column(self._theme_rows(), spacing=0, tight=True, scroll=ft.ScrollMode.AUTO,
-                                    key="aa-theme-list")
-        self.list_box = ft.Container(self.theme_list, height=LIST_HEIGHT, visible=False, key="aa-theme-list-box")
-        self.theme_extras = ft.Column(
-            [self.list_box, self.follow_switch,
-             ft.Row([self.scope_buttons], alignment=ft.MainAxisAlignment.CENTER)],
-            spacing=4, visible=False, key="aa-theme-extras")
+        self.theme_more = ft.IconButton(icon=ft.Icons.MORE_HORIZ, tooltip="Themes", size_constraints=HIT_TARGET,
+                                        on_click=lambda e: call_handler(self.on_themes), key="aa-theme-more")
+        # a fixed number of circles that fit: the row never scrolls (owner: no sideways scrolling for themes)
+        self.swatch_row = ft.Row(self._circles(), spacing=CIRCLE_GAP, expand=True, key="aa-swatches")
         self.size_pill = ft.Text(f"{rm.percent_for_size(settings.font_size)}%",
                                  theme_style=ft.TextThemeStyle.TITLE_MEDIUM, key="aa-size-pill")
         self.smaller = ft.IconButton(icon=ft.Icons.REMOVE, tooltip="Smaller text", size_constraints=HIT_TARGET,
                                      on_click=lambda e: self._set_size(self.settings.font_size - 1), key="aa-smaller")
         self.larger = ft.IconButton(icon=ft.Icons.ADD, tooltip="Larger text", size_constraints=HIT_TARGET,
                                     on_click=lambda e: self._set_size(self.settings.font_size + 1), key="aa-larger")
-        self.rest = self._rest()
-        self.expand_button = ft.IconButton(icon=ft.Icons.EXPAND_MORE, tooltip="More settings",
-                                           size_constraints=HIT_TARGET, on_click=lambda e: self._toggle_expanded(),
-                                           key="aa-expand")
+        self.all_settings = ft.ListTile(
+            title=ft.Text("All settings", theme_style=ft.TextThemeStyle.LABEL_LARGE),
+            leading=ft.Icon(ft.Icons.TUNE, size=20),
+            trailing=ft.Icon(ft.Icons.CHEVRON_RIGHT, size=20),
+            dense=True,
+            min_height=HIT_TARGET.min_height,
+            content_padding=ft.Padding.symmetric(horizontal=4),
+            on_click=lambda e: call_handler(self.on_all_settings),
+            visible=on_all_settings is not None,
+            key="aa-all-settings",
+        )
 
         label = ft.TextThemeStyle.LABEL_LARGE
         rows: list[ft.Control] = [
@@ -160,26 +154,41 @@ class AaSheet:
             rows += [ft.Text("Brightness", theme_style=label, color=ft.Colors.ON_SURFACE_VARIANT), self.brightness_row]
         rows += [
             ft.Text("Theme", theme_style=label, color=ft.Colors.ON_SURFACE_VARIANT),
-            ft.Row([self.swatch_row, self.theme_more], vertical_alignment=ft.CrossAxisAlignment.START, spacing=ROW_GAP),
-            self.theme_extras,
+            ft.Row([self.swatch_row, self.theme_more], vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                   spacing=ROW_GAP),
             ft.Row([ft.Text("Text size", theme_style=label, color=ft.Colors.ON_SURFACE_VARIANT, expand=True),
                     self.smaller, ft.Container(self.size_pill, width=64, alignment=ft.Alignment.CENTER),
                     self.larger],
                    vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=0),
-            self.rest,
-            ft.Row([self.expand_button], alignment=ft.MainAxisAlignment.CENTER),
+            self.all_settings,
         ]
-        self.column = ft.Column(rows, spacing=6, tight=True, key="aa-column")
+        self.column = ft.Column(rows, spacing=COLUMN_GAP, tight=True, scroll=ft.ScrollMode.AUTO, key="aa-column")
         self.container = ft.Container(
             content=self.column,
             width=width,
-            padding=ft.Padding.only(left=CARD_PADDING, right=CARD_PADDING, top=12, bottom=4),
+            padding=ft.Padding.only(left=CARD_PADDING, right=CARD_PADDING, top=CARD_VERTICAL_PADDING[0],
+                                    bottom=CARD_VERTICAL_PADDING[1]),
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border_radius=20,
             shadow=ft.BoxShadow(blur_radius=16, color=ft.Colors.with_opacity(0.3, ft.Colors.BLACK),
                                 offset=ft.Offset(0, 4)),
             key="aa-panel",
         )
+        if self.estimated_height() > self.max_height:
+            # more than the room under the top bar (a landscape phone with the brightness row): the card stops
+            # there and its column scrolls, instead of running off the screen
+            self.container.height = self.max_height
+
+    def estimated_height(self) -> float:
+        """The card's natural height: labels, the Flow tiles, the 48 dp rows, the gaps and the padding."""
+        rows = self.column.controls
+        labels = sum(1 for c in rows if isinstance(c, ft.Text))
+        flows = sum(1 for c in rows if c is self.flow_row)
+        others = sum(1 for c in rows if not isinstance(c, ft.Text) and c is not self.flow_row
+                     and getattr(c, "visible", True) is not False)
+        shown = labels + flows + others
+        return (labels * LABEL_HEIGHT + flows * FLOW_HEIGHT + others * HIT_TARGET.min_height
+                + max(0, shown - 1) * COLUMN_GAP + sum(CARD_VERTICAL_PADDING))
 
     # ---- sections ------------------------------------------------------------------------
 
@@ -211,7 +220,8 @@ class AaSheet:
 
     @property
     def active_preset(self) -> str:
-        """The forced preset in use ('' = the Book: its own CSS, or the plain reader colours without one)."""
+        """The forced preset in use ('' = Default: the book's own CSS, or the plain reader colours without one; a
+        name the presets do not have, such as an old build's "Book", is Default too)."""
         name = self.settings.style_preset
         return name if any(p["name"] == name for p in self.presets) else ""
 
@@ -219,9 +229,10 @@ class AaSheet:
         theme = self.themes[self.settings.theme] if 0 <= self.settings.theme < len(self.themes) else self.themes[0]
         return str(theme.get("bg") or "#1e1e1e"), str(theme.get("fg") or "#ffffff")
 
-    def _book_circle_colours(self) -> tuple:
-        """The Book circle: the book's own style colours, else the plain reader colours it falls back to."""
-        return self.book_colours or self._plain_colours()
+    def _book_circle_colours(self) -> Optional[tuple]:
+        """The Default circle: the book's own style colours; ``None`` lets ``circle_choices`` use the plain reader
+        colours (the first colour theme, which Default activates, when the book has no style of its own)."""
+        return self.book_colours if self.has_book_style else None
 
     def _circle(self, bg: str, fg: str, *, selected: bool, tooltip: str, icon: Any, on_click: Callable,
                 key: str) -> ft.Control:
@@ -241,151 +252,49 @@ class AaSheet:
         )
 
     def _circles(self) -> list:
-        """Book, then one circle per interactive style preset."""
-        active = self.active_preset
-        bg, fg = self._book_circle_colours()
-        circles = [self._circle(bg, fg, selected=not active, tooltip="Book", icon=ft.Icons.MENU_BOOK,
-                                on_click=lambda e: self._pick_preset(""), key="aa-theme-book")]
-        for index, preset in enumerate(self.presets):
-            circles.append(self._circle(
-                preset["bg"], preset["fg"], selected=preset["name"] == active, tooltip=preset["name"], icon=None,
-                on_click=lambda e, name=preset["name"]: self._pick_preset(name), key=f"aa-preset-{index}"))
+        """Default, then as many other themes as fit (``model.circle_choices``)."""
+        # while the card is open the circles on the row keep their places (a tapped circle never jumps)
+        pinned = [c.get("token") for c in self.choices if c.get("token")]
+        self.choices = rm.circle_choices(self.presets, self.themes, self.settings, recent=self.recent,
+                                         count=circles_in_view(self.card_width), has_book_style=self.has_book_style,
+                                         default_colours=self._book_circle_colours(), pinned=pinned)
+        circles = []
+        for choice in self.choices:
+            kind, index = choice["kind"], choice["index"]
+            if kind == "default":
+                circles.append(self._circle(choice["bg"], choice["fg"], selected=choice["selected"],
+                                            tooltip=DEFAULT_STYLE_LABEL, icon=ft.Icons.MENU_BOOK,
+                                            on_click=lambda e: self._pick_default(), key="aa-theme-book"))
+            elif kind == "preset":
+                circles.append(self._circle(
+                    choice["bg"], choice["fg"], selected=choice["selected"], tooltip=preset_label(choice["name"]),
+                    icon=None, on_click=lambda e, name=choice["name"]: self._pick_preset(name),
+                    key=f"aa-preset-{index}"))
+            else:
+                circles.append(self._circle(
+                    choice["bg"], choice["fg"], selected=choice["selected"], tooltip=choice["name"],
+                    icon=ft.Icons.TEXT_FIELDS, on_click=lambda e, i=index: self._pick_theme(i),
+                    key=f"aa-theme-{index}"))
         return circles
 
-    def _row(self, title: str, bg: str, fg: str, selected: bool, on_click: Callable, key: str) -> ft.ListTile:
-        dot = ft.Container(width=24, height=24, border_radius=12, bgcolor=bg, border=ft.Border.all(1, ft.Colors.OUTLINE))
-        return ft.ListTile(title=ft.Text(title, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS), leading=dot,
-                           trailing=ft.Icon(ft.Icons.CHECK, size=20, color=ft.Colors.PRIMARY) if selected else None,
-                           dense=True, min_height=44, on_click=on_click, key=key)
-
-    def _theme_rows(self) -> list:
-        """The full named list: Book, the interactive style presets, then the plain reader colours."""
-        label = ft.TextThemeStyle.LABEL_MEDIUM
-        active = self.active_preset
-        bg, fg = self._book_circle_colours()
-        rows: list[ft.Control] = [
-            ft.Text("Interactive styles", theme_style=label, color=ft.Colors.ON_SURFACE_VARIANT),
-            self._row("Book", bg, fg, not active, lambda e: self._pick_preset(""), "aa-list-book"),
-        ]
-        for index, preset in enumerate(self.presets):
-            rows.append(self._row(preset["name"], preset["bg"], preset["fg"], preset["name"] == active,
-                                  lambda e, name=preset["name"]: self._pick_preset(name), f"aa-list-preset-{index}"))
-        rows.append(ft.Text("Reader colours (for a book without its own style)" if self.has_book_style
-                            else "Reader colours", theme_style=label, color=ft.Colors.ON_SURFACE_VARIANT))
-        in_use = not active and not self.settings.follow_app_theme
-        for index, theme in enumerate(self.themes):
-            rows.append(self._row(str(theme.get("name") or f"Theme {index + 1}"), str(theme.get("bg") or "#1e1e1e"),
-                                  str(theme.get("fg") or "#ffffff"), in_use and index == self.settings.theme,
-                                  lambda e, i=index: self._pick_theme(i), f"aa-list-theme-{index}"))
-        return rows
-
-    def _rest(self) -> ft.Control:
-        s = self.settings
-        # A desktop config may name a system font (the desktop combo lists them): keep it selectable.
-        families = list(rm.FONT_FAMILIES) + [f for f in self.extra_families if f not in rm.FONT_FAMILIES]
-        if s.font_family not in families:
-            families.append(s.font_family)
-        self.family = ft.Dropdown(
-            label="Font",
-            value=s.font_family,
-            options=[ft.DropdownOption(key=f, text=f) for f in families],
-            on_select=lambda e: self._emit({"font_family": e.control.value}),
-            key="aa-family",
-        )
-        self.spacing_label = ft.Text(f"Line spacing {s.line_spacing:.1f}", theme_style=ft.TextThemeStyle.LABEL_MEDIUM)
-        self.spacing_slider = ft.Slider(min=rm.LINE_SPACING_RANGE[0], max=rm.LINE_SPACING_RANGE[1], divisions=20,
-                                        value=s.line_spacing, on_change=self._on_spacing_drag,
-                                        on_change_end=lambda e: self._emit({"line_spacing": e.control.value}),
-                                        key="aa-spacing")
-        self.margin_label = ft.Text(f"Margins {s.margins} dp", theme_style=ft.TextThemeStyle.LABEL_MEDIUM)
-        self.margin_slider = ft.Slider(min=rm.MARGIN_RANGE[0], max=rm.MARGIN_RANGE[1],
-                                       divisions=(rm.MARGIN_RANGE[1] - rm.MARGIN_RANGE[0]) // 2, value=s.margins,
-                                       on_change_end=lambda e: self._emit({"margins": e.control.value}),
-                                       key="aa-margins")
-        self.zones_switch = toggle(label="Tap edges to turn pages", value=s.tap_zones,
-                                   on_change=lambda e: self._emit({"tap_zones": bool(e.control.value)}),
-                                   key="aa-zones")
-        self.turn_switch = toggle(label="Page turn animation", value=s.page_turn,
-                                  on_change=lambda e: self._emit({"page_turn": bool(e.control.value)}),
-                                  key="aa-page-turn")
-        self.awake_switch = toggle(label="Keep screen on", value=s.keep_screen_on,
-                                   on_change=lambda e: self._emit({"keep_screen_on": bool(e.control.value)}),
-                                   key="aa-awake")
-        self.progress_switch = toggle(label="Show progress %", value=s.show_progress,
-                                      on_change=lambda e: self._emit({"show_progress": bool(e.control.value)}),
-                                      key="aa-progress")
-        return ft.Column(
-            [ft.Container(self.family, padding=ft.Padding.only(top=4)), self.spacing_label, self.spacing_slider,
-             self.margin_label, self.margin_slider, self.zones_switch, self.turn_switch, self.awake_switch,
-             self.progress_switch],
-            spacing=4, visible=False, key="aa-rest")
-
     def selected_index(self) -> int:
-        """The circle with the check (0 = Book)."""
+        """The circle with the check (0 = Default)."""
         return next((i for i, c in enumerate(self.swatch_row.controls)
                      if isinstance(c.content, ft.Icon) and c.content.icon == ft.Icons.CHECK), 0)
 
-    async def reveal_selected(self) -> None:
-        """Scroll the circle row only when the circle in use would be off its first screen (``reveal_offset``):
-        otherwise the row stays at its start and Book stays in view."""
-        offset = reveal_offset(self.selected_index(), self.card_width)
-        if offset is None:
-            return
-        await asyncio.sleep(0.15)  # the card has to be on screen first
-        try:
-            await self.swatch_row.scroll_to(offset=offset, duration=0)
-        except Exception:
-            pass
-
     def set_colours(self, bg: str, fg: str, theme: Optional[ft.Theme] = None, *, dark: bool = False) -> None:
         """The card in the colours of the page in use (the Reader's bar colour); ``theme`` is the page's palette as a
-        nested theme for everything on the card (labels, tiles, switches, sliders)."""
+        nested theme for everything on the card (labels, tiles, sliders)."""
         if self.colours == (bg, fg):
             return
         self.colours = (bg, fg)
-        self.container.bgcolor = bg
-        self.container.theme = theme
-        self.container.dark_theme = theme
-        self.container.theme_mode = (ft.ThemeMode.DARK if dark else ft.ThemeMode.LIGHT) if theme is not None else None
+        paint_page_colours(self.container, bg, theme, dark=dark)
         self._push(self.container)
 
     # ---- events --------------------------------------------------------------------------------
 
-    def _toggle_extras(self) -> None:
-        self.extras_open = not self.extras_open
-        self.theme_extras.visible = self.extras_open or self.expanded
-        self.list_box.visible = self.extras_open  # the chevron only adds Follow app theme and the scope
-        self._fit()
-        self._push(self.list_box, self.theme_extras, self.column, self.container)
-
-    def _toggle_expanded(self) -> None:
-        """The chevron: the rest of the settings (and the theme extras) below; the card scrolls when it is
-        taller than the screen."""
-        self.expanded = not self.expanded
-        self.rest.visible = self.expanded
-        self.theme_extras.visible = self.expanded or self.extras_open
-        self.expand_button.icon = ft.Icons.EXPAND_LESS if self.expanded else ft.Icons.EXPAND_MORE
-        self.expand_button.tooltip = "Fewer settings" if self.expanded else "More settings"
-        self._fit()
-        self._push(self.rest, self.theme_extras, self.expand_button, self.column, self.container)
-
-    def _fit(self) -> None:
-        """The card scrolls (and takes the room it has) while it shows more than its compact rows."""
-        tall = self.expanded or self.extras_open
-        self.column.scroll = ft.ScrollMode.AUTO if tall else None
-        self.container.height = self.max_height if tall else None
-
-    def _on_scope(self, e: Any) -> None:
-        selected = next(iter(getattr(e.control, "selected", None) or [SCOPE_ALL]))
-        self.scope = selected if selected in SCOPE_LABELS else SCOPE_ALL
-        call_handler(self.on_scope, self.scope)
-
     def _on_brightness(self, e: Any) -> None:
         call_handler(self.on_brightness, float(e.control.value))
-
-    def _on_spacing_drag(self, e: Any) -> None:
-        self.spacing_label.value = f"Line spacing {rm.clamp_line_spacing(e.control.value):.1f}"
-        self._push(self.spacing_label)
 
     def _pill(self, size: int) -> None:
         self.size_pill.value = f"{rm.percent_for_size(size)}%"
@@ -397,10 +306,13 @@ class AaSheet:
         self._emit({"font_size": size})
 
     def _pick_theme(self, index: int) -> None:
-        self._emit({"theme": index, "follow_app_theme": False, "style_preset": ""})
+        self._emit(rm.theme_change(index))
 
     def _pick_preset(self, name: str) -> None:
-        self._emit({"style_preset": name})
+        self._emit(rm.style_change(name))
+
+    def _pick_default(self) -> None:
+        self._emit(rm.default_change(self.has_book_style))
 
     def _emit(self, changes: dict) -> None:
         if not changes:
@@ -408,26 +320,21 @@ class AaSheet:
         self.changes.append(dict(changes))
         call_handler(self.on_change, dict(changes), self.scope)
 
-    # ---- external updates (pinch, other sources, the panel's own changes) ------------------------
+    # ---- external updates (pinch, the Settings / Themes pages, the card's own changes) ------------
 
-    def apply_settings(self, settings: rm.ReaderSettings) -> None:
+    def apply_settings(self, settings: rm.ReaderSettings, *, themes: Optional[Sequence[Mapping[str, Any]]] = None,
+                       recent: Optional[Sequence[str]] = None, scope: Optional[str] = None) -> None:
         self.settings = settings
+        if themes is not None:
+            self.themes = [dict(t) for t in themes] or self.themes
+        if recent is not None:
+            self.recent = [str(t) for t in recent]
+        if scope in SCOPE_LABELS:
+            self.scope = scope
         self._pill(settings.font_size)
-        self.spacing_slider.value = settings.line_spacing
-        self.spacing_label.value = f"Line spacing {settings.line_spacing:.1f}"
-        self.margin_slider.value = settings.margins
-        self.margin_label.value = f"Margins {settings.margins} dp"
-        self.follow_switch.value = settings.follow_app_theme
-        self.zones_switch.value = settings.tap_zones
-        self.turn_switch.value = settings.page_turn
-        self.awake_switch.value = settings.keep_screen_on
-        self.progress_switch.value = settings.show_progress
         self.flow_row.controls = self._flow_tiles()
         self.swatch_row.controls = self._circles()
-        self.theme_list.controls = self._theme_rows()
-        self._push(self.spacing_slider, self.spacing_label, self.margin_slider, self.margin_label, self.follow_switch,
-                   self.zones_switch, self.turn_switch, self.awake_switch, self.progress_switch, self.flow_row,
-                   self.swatch_row, self.theme_list)
+        self._push(self.flow_row, self.swatch_row)
 
     @staticmethod
     def _push(*controls: Any) -> None:
