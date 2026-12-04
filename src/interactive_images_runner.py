@@ -1206,10 +1206,18 @@ def configure_tts_key_pool(config, log):
 
 
 def tts_model_for(config):
-    """The model a narration client is built with. Like the Audio output mode, the client itself is made from a
-    model the app can route (the Interactive Images text model / main model); the Audio / TTS pool key then
-    decides the provider, model, voice and endpoint of each request."""
-    return str(config.get('interactive_images_text_model') or config.get('model') or 'gpt-4o-mini-tts')
+    """The model a narration client is built with: the shared TTS model setting (``tts_model``, env TTS_MODEL like
+    the Audio output mode), else the model of the first enabled Audio / TTS pool key, else ``gpt-4o-mini-tts``.
+    Never the Interactive Images text (chat) model, which would route a speech request by a chat model's name.
+    The pool key still decides the provider, voice and endpoint of each request (and its own model)."""
+    model = str(config.get('tts_model') or '').strip()
+    if model:
+        return model
+    if config.get('use_tts_keys'):
+        for entry in config.get('tts_keys') or []:
+            if isinstance(entry, dict) and entry.get('enabled', True) and str(entry.get('model') or '').strip():
+                return str(entry['model']).strip()
+    return 'gpt-4o-mini-tts'
 
 
 @contextlib.contextmanager
@@ -1217,7 +1225,9 @@ def _tts_environment(config):
     """The TTS settings the narration reads from the environment (voice, endpoint), set from the config when the
     process has none, and put back after (the desktop sets them from Other Settings; headless / mobile do not)."""
     values = {'TTS_VOICE': str(config.get('tts_voice') or '').strip(),
-              'OPENAI_TTS_ENDPOINT': str(config.get('openai_tts_endpoint') or '').strip()}
+              'OPENAI_TTS_ENDPOINT': str(config.get('openai_tts_endpoint') or '').strip(),
+              'TTS_MODEL': str(config.get('tts_model') or '').strip(),
+              'TTS_AUDIO_FORMAT': str(config.get('tts_audio_format') or '').strip().lower()}
     previous = {}
     try:
         for name, value in values.items():

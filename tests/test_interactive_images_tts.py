@@ -243,8 +243,8 @@ def test_the_tts_pool_is_set_up_through_the_shared_pool_helper(monkeypatch):
     monkeypatch.setattr(runner, 'configure_image_key_pool', lambda config, log: calls.append(config))
     runner.configure_tts_key_pool({'x': 1}, print)
     assert calls == [{'x': 1}]
-    assert runner.tts_model_for({'model': 'gpt-4o'}) == 'gpt-4o'
-    assert runner.tts_model_for({'interactive_images_text_model': 'gpt-5', 'model': 'gpt-4o'}) == 'gpt-5'
+    assert runner.tts_model_for({'model': 'gpt-4o'}) == 'gpt-4o-mini-tts'   # never a chat model
+    assert runner.tts_model_for({'interactive_images_text_model': 'gpt-5', 'tts_model': 'tts-1'}) == 'tts-1'
 
 
 def test_the_tts_environment_comes_from_the_config_and_is_put_back(monkeypatch):
@@ -253,3 +253,37 @@ def test_the_tts_environment_comes_from_the_config_and_is_put_back(monkeypatch):
     with runner._tts_environment({'tts_voice': 'alloy', 'openai_tts_endpoint': 'http://other'}):
         assert os.environ['TTS_VOICE'] == 'alloy' and os.environ['OPENAI_TTS_ENDPOINT'] == 'http://already/set'
     assert 'TTS_VOICE' not in os.environ
+
+
+def test_the_narration_client_model_is_the_shared_tts_model_never_the_text_model():
+    """Review finding: the narration client was built from the Interactive Images text (chat) model."""
+    chat = {'interactive_images_text_model': 'gemini-2.5-pro', 'model': 'claude-sonnet'}
+    assert runner.tts_model_for(chat) == 'gpt-4o-mini-tts'
+    assert runner.tts_model_for(dict(chat, tts_model='inworld-tts-2')) == 'inworld-tts-2'
+    pool = dict(chat, use_tts_keys=True, tts_keys=[{'api_key': 'k', 'enabled': False, 'model': 'x'},
+                                                    {'api_key': 'k', 'enabled': True, 'model': 'inworld-tts-2-flash'}])
+    assert runner.tts_model_for(pool) == 'inworld-tts-2-flash'                  # the first enabled key's model
+    assert runner.tts_model_for(dict(pool, tts_model='local-kokoro')) == 'local-kokoro'
+
+
+def test_the_tts_model_and_format_settings_reach_the_environment_and_are_put_back(monkeypatch):
+    for name in ('TTS_MODEL', 'TTS_AUDIO_FORMAT'):
+        monkeypatch.delenv(name, raising=False)
+    with runner._tts_environment({'tts_model': 'inworld-tts-2', 'tts_audio_format': 'MP3'}):
+        assert os.environ['TTS_MODEL'] == 'inworld-tts-2' and os.environ['TTS_AUDIO_FORMAT'] == 'mp3'
+    assert 'TTS_MODEL' not in os.environ and 'TTS_AUDIO_FORMAT' not in os.environ
+
+
+def test_the_tts_client_is_made_from_the_tts_model(book):
+    fleet = TtsFleet()
+    seen = []
+    base = fleet.factory
+
+    def factory(kind, model, config, output_dir):
+        if kind == 'tts':
+            seen.append(model)
+        return base(kind, model, config, output_dir)
+
+    runner.run_tts_only(_config(interactive_images_text_model='gemini-2.5-pro', tts_model='inworld-tts-2'), str(book),
+                        log=lambda *_a: None, client_factory=factory)
+    assert seen and set(seen) == {'inworld-tts-2'}

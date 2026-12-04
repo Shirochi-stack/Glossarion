@@ -11095,6 +11095,11 @@ class UnifiedClient:
         pieces = tts_core.split_tts_text(text, tts_core.INWORLD_CHUNK_UNITS)
         if not pieces:
             raise UnifiedClientError("TTS input text is empty", error_type="validation")
+        if len(pieces) > 1 and encoding != "MP3":
+            # WAV / FLAC / OGG parts each carry their own header: joining them would corrupt the file.
+            raise UnifiedClientError(
+                f"Inworld TTS: this text needs {len(pieces)} requests and only MP3 parts can be joined; "
+                f"set the audio format to mp3 for long text.", error_type="validation")
         timeout = self._get_tts_timeout()
         max_retries = self._get_max_retries()
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)

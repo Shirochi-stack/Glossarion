@@ -237,3 +237,70 @@ def test_resolve_tts_setup_reports_the_missing_provider_and_the_pool_entry():
     local = tts_core.resolve_tts_setup({'openai_tts_endpoint': 'http://localhost:8000/v1/audio/speech'})
     assert local['ok'] and local['source'] == 'endpoint'
     assert not tts_core.resolve_tts_setup({'use_tts_keys': True, 'tts_keys': [{'enabled': False}]})['ok']
+
+
+def test_a_cancelled_prefetch_is_not_reused_after_stop_and_start(tmp_path):
+    """Review finding: cancel() cancelled queued prefetch futures; the next clip() of such an index raised
+    CancelledError from ``fut.exception()``. A cancelled future is stale: the clip is requested again."""
+    gate = threading.Event()
+    made = []
+
+    def slow(text, out):
+        gate.wait(5)
+        made.append(text)
+        with open(out, 'wb') as handle:
+            handle.write(text.encode('utf-8'))
+
+    paragraphs = [{'n': i, 'text': f'p{i}'} for i in range(1, 8)]
+    queue = tts_core.TtsQueue(paragraphs, slow, str(tmp_path), prefetch=3, workers=1)
+    queue.prefetch(-1)                      # 0 runs (blocked), 1-2 wait in the pool
+    queue.prefetch(0)                       # 1-3 queued behind it
+    queue.cancel()
+    queue.cancelled = False                 # what ReadAloud.start() did before the fix
+    gate.set()
+    assert open(queue.clip(3, timeout=5), 'rb').read() == b'p4'
+    queue.close()
+
+
+def test_stop_then_start_builds_a_fresh_queue_and_reads_a_prefetched_paragraph(tmp_path):
+    gate = threading.Event()
+    calls = []
+
+    def slow(text, out):
+        gate.wait(5)
+        calls.append(text)
+        with open(out, 'wb') as handle:
+            handle.write(text.encode('utf-8'))
+
+    html = '<html><body>' + ''.join(f'<p>Paragraph {i} here.</p>' for i in range(1, 7)) + '</body></html>'
+    played = []
+
+    class Player:
+        def play(self, path, rate):
+            played.append(os.path.basename(path))
+
+        def pause(self):
+            pass
+
+        def resume(self):
+            pass
+
+        def stop(self):
+            pass
+
+    read = tts_core.ReadAloud(Player(), cache_dir=str(tmp_path / 'cache'), prefetch=3)
+    read.configure(slow, {'ok': True, 'voice': 'v', 'model': 'm'})
+    assert read.load(html) == tts_core.MODE_LIVE
+    read.start()
+    first_queue = read.queue
+    read.stop()
+    assert read.queue is None and first_queue.cancelled      # the stopped queue is closed, never reused
+    gate.set()
+    errors = []
+    read.on_error = errors.append
+    read.start(paragraph=4)
+    deadline = time.time() + 5
+    while not played and time.time() < deadline:
+        time.sleep(0.01)
+    assert played and not errors and read.queue is not first_queue
+    read.close()

@@ -111,7 +111,8 @@ def test_the_toggle_is_not_on_the_response_card_the_plan_card_or_the_progress_se
         text = Path(module.__file__).read_text(encoding="utf-8")
         assert TTS not in text and "interactive_images_tts" not in text
     images_tab = (APP_DIR / "glossarion_mobile" / "ui" / "library" / "images_tab.py").read_text(encoding="utf-8")
-    assert "interactive_images_tts" not in images_tab and "ix-tts" not in images_tab
+    assert "interactive_images_tts" not in images_tab and "ix-tts-card" not in images_tab
+    assert "ix-tts-keys" not in images_tab and "schema_tiles" not in images_tab   # no settings tiles in the tab
     # the desktop quick controls (also the progress manager header) do not carry it either
     gui = (SRC_DIR / "interactive_images_gui.py").read_text(encoding="utf-8")
     start = gui.index("class InteractiveQuickControls")

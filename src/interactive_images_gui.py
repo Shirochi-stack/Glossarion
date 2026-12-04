@@ -96,6 +96,20 @@ def set_tts_voice(owner, text):
         pass
 
 
+def set_tts_setting(owner, key, env, text):
+    """The shared TTS model (``tts_model`` / env TTS_MODEL) or format (``tts_audio_format`` / TTS_AUDIO_FORMAT): the
+    Audio output mode's own settings, one value whichever screen changes it."""
+    text = str(text or '').strip()
+    try:
+        _config(owner)[key] = text
+        if text:
+            os.environ[env] = text
+        else:
+            os.environ.pop(env, None)
+    except Exception:
+        pass
+
+
 def video_setting(owner, key):
     """The current value of a shared video setting: the owner's variable (Other Settings' own state) when it exists,
     else the saved config, else the GIF fallback; always a valid choice."""
@@ -1308,6 +1322,29 @@ class InteractiveImagesDialog(QDialog):
         self.tts_voice = self.tts_voice_edit
         self.tts_voice_edit.textChanged.connect(lambda text: set_tts_voice(owner, text))
         tts_row.addWidget(self.tts_voice_edit, 1)
+        tts_settings_row = QHBoxLayout()
+        tts_settings_row.addWidget(QLabel("TTS model:"))
+        self.tts_model_edit = QLineEdit()
+        self.tts_model_edit.setText(str(config.get('tts_model', '') or ''))
+        self.tts_model_edit.setPlaceholderText("e.g. inworld-tts-2, gpt-4o-mini-tts, a local model name")
+        self.tts_model_edit.setToolTip("The speech model (the Audio output mode's TTS model, env TTS_MODEL). Blank = "
+                                       "the model of the first Audio / TTS key. A pool key's own model wins.")
+        self.tts_model = self.tts_model_edit
+        self.tts_model_edit.textChanged.connect(
+            lambda text: set_tts_setting(owner, core.TTS_MODEL_KEY, 'TTS_MODEL', text))
+        tts_settings_row.addWidget(self.tts_model_edit, 1)
+        tts_settings_row.addWidget(QLabel("TTS format:"))
+        self.tts_format_combo = QComboBox()
+        self.tts_format = _house_combo(self.tts_format_combo)
+        self.tts_format_combo.addItems(list(core.TTS_FORMATS))
+        self.tts_format_combo.setCurrentText(
+            str(config.get('tts_audio_format', 'mp3') or 'mp3').lower())
+        self.tts_format_combo.setToolTip("The audio file format (the Audio output mode's TTS audio format, env "
+                                         "TTS_AUDIO_FORMAT). MP3 is the one that joins long chapters; Inworld and "
+                                         "most local servers make MP3.")
+        self.tts_format_combo.currentTextChanged.connect(
+            lambda text: set_tts_setting(owner, core.TTS_FORMAT_KEY, 'TTS_AUDIO_FORMAT', text))
+        tts_settings_row.addWidget(self.tts_format_combo)
         try:
             from multi_api_key_manager import create_preview_pool_button
             self.tts_keys_btn = create_preview_pool_button(
@@ -1318,6 +1355,7 @@ class InteractiveImagesDialog(QDialog):
         except Exception:
             self.tts_keys_btn = None
         grid.addLayout(tts_row)
+        grid.addLayout(tts_settings_row)
         self.ref_warning = QLabel("")
         self.ref_warning.setStyleSheet("color: #f6ad55; font-size: 9pt;")
         self.ref_warning.setWordWrap(True)
@@ -1640,6 +1678,8 @@ class InteractiveImagesDialog(QDialog):
             config[core.GIF_SKIP_RANGE_MAX_KEY] = gif_range[core.GIF_SKIP_RANGE_MAX_KEY]
         config['interactive_images_media'] = core.normalize_media(self.media.currentText())
         config['interactive_images_tts'] = bool(self.tts_cb.isChecked())
+        config['tts_model'] = self.tts_model.text().strip()
+        config['tts_audio_format'] = self.tts_format.currentText().strip().lower()
         config['interactive_images_video_model'] = self.video_model.currentText().strip()
         set_video_setting(self.owner, core.VIDEO_DURATION_KEY, self.video_duration.currentText())
         set_video_setting(self.owner, core.VIDEO_RESOLUTION_KEY, self.video_resolution.currentText())
@@ -3720,13 +3760,15 @@ def start_fix(owner, output_dir, image, prompt, *, client_factory=None):
     return True
 
 
-def start_run(owner, output_dir, keys=None):
-    """Start the Interactive Images step for one book on a worker thread. Returns False when one is running."""
+def start_run(owner, output_dir, keys=None, tts_only=False):
+    """Start the Interactive Images step for one book on a worker thread. Returns False when one is running.
+    ``tts_only`` runs just the narration pass (the TTS tab's Generate / Redo), kind ``'tts'``."""
     refused = _refuse_start(owner)
     if refused:
         _log(owner, f"⚠️ {refused}")
         return False
-    from interactive_images_runner import batch_settings_from_owner, owner_recompiler, run_interactive_images
+    from interactive_images_runner import (batch_settings_from_owner, owner_recompiler, run_interactive_images,
+                                           run_tts_only)
 
     bridge = run_bridge(owner)
     stop = job_stop(owner)
@@ -3738,11 +3780,17 @@ def start_run(owner, output_dir, keys=None):
 
     def work():
         try:
-            result = run_interactive_images(
-                _config(owner), output_dir, keys, log=lambda message: _log(owner, message), stop_event=stop,
-                on_progress=lambda key, status: bridge.progress.emit(output_dir, key, status),
-                recompile=owner_recompiler(owner), batch=batch, glossary_path=glossary_path,
-                skip_rules=skip_rules)
+            if tts_only:
+                result = run_tts_only(
+                    _config(owner), output_dir, keys, log=lambda message: _log(owner, message), stop_event=stop,
+                    on_progress=lambda key, status: bridge.progress.emit(output_dir, key, status),
+                    recompile=owner_recompiler(owner), batch=batch)
+            else:
+                result = run_interactive_images(
+                    _config(owner), output_dir, keys, log=lambda message: _log(owner, message), stop_event=stop,
+                    on_progress=lambda key, status: bridge.progress.emit(output_dir, key, status),
+                    recompile=owner_recompiler(owner), batch=batch, glossary_path=glossary_path,
+                    skip_rules=skip_rules)
         except Exception as exc:
             _log(owner, f"❌ Interactive Images failed: {exc}\n{traceback.format_exc()}")
             result = exc
@@ -3750,7 +3798,7 @@ def start_run(owner, output_dir, keys=None):
         bridge.finished.emit(output_dir, result)
 
     thread = threading.Thread(target=work, name='interactive-images', daemon=True)
-    run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'build'}
+    run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'tts' if tts_only else 'build'}
     begin_job(owner)
     owner._interactive_images_run = run
     thread.start()
@@ -3789,6 +3837,7 @@ class ImagesFilePanel(QWidget):
         self.output_dir = output_dir
         self.model = ipc.open_progress(output_dir, ipc.glossary_skip_rules(_config(owner), owner))
         self._rows = []
+        self._tts_rows = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
@@ -3825,7 +3874,11 @@ class ImagesFilePanel(QWidget):
         self.list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._context_menu)
         self.list.itemDoubleClicked.connect(lambda item: self._show_plan([self._row_for(item)]))
-        layout.addWidget(self.list, 1)
+        # the image / GIF rows keep their own tab; the narration (TTS) rows, stats and actions have a separate one
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.list, "🖼 Images")
+        self.tabs.addTab(self._build_tts_tab(), "🔊 TTS")
+        layout.addWidget(self.tabs, 1)
 
         path_row = QHBoxLayout()
         self.path_label = QLabel(f"📁 {core.interactive_dir(output_dir)}")
@@ -3955,6 +4008,7 @@ class ImagesFilePanel(QWidget):
         for group, (label, text) in self.stats_labels.items():
             label.setText(f"{text}: {stats.get(group, 0)}")
         self.stats = stats
+        self._refresh_tts()
         callback = getattr(self, 'on_stats', None)
         if callable(callback):
             callback(self, stats)
@@ -3996,7 +4050,8 @@ class ImagesFilePanel(QWidget):
             return
         running_here = bool(run and _pm_key(run['output_dir']) == _pm_key(self.output_dir))
         references_here = running_here and run.get('kind') == 'references'
-        build_here = running_here and run.get('kind') not in ('references', 'fix')   # a fix stops from the main window
+        build_here = running_here and run.get('kind') not in ('references', 'fix', 'tts')   # a fix stops from the main window
+        tts_here = running_here and run.get('kind') == 'tts'
         stopping = bool(running_here and run.get('stopping'))
         idle = run is None and not references_busy(self.owner) and not other_process_running(self.owner)
         self.build_stop.set_running(build_here, stopping)
@@ -4005,6 +4060,7 @@ class ImagesFilePanel(QWidget):
             self.build_btn.setEnabled(idle)
         if not references_here:
             self.references_split.setEnabled(idle)
+        self._update_tts_buttons(idle, tts_here, stopping)
         self.set_reference_default()
 
     def _build_clicked(self):
@@ -4057,6 +4113,171 @@ class ImagesFilePanel(QWidget):
 
     def _build(self, keys):
         if start_run(self.owner, self.output_dir, keys):
+            self._update_buttons()
+
+    # ---- TTS tab (the Audio output mode's progress vocabulary: done / failed / pending / skipped) ----
+    def _build_tts_tab(self):
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(0, 4, 0, 0)
+        box.setSpacing(4)
+        self.tts_stats_label = QLabel("")
+        self.tts_stats_label.setStyleSheet("font-size: 9pt;")
+        box.addWidget(self.tts_stats_label)
+        self.tts_hint = QLabel("")
+        self.tts_hint.setStyleSheet("color: #888; font-size: 8pt;")
+        self.tts_hint.setWordWrap(True)
+        box.addWidget(self.tts_hint)
+        self.tts_list = QListWidget()
+        try:
+            self.owner._apply_compact_inline_list_style(self.tts_list, QFont('Courier', 10))
+        except Exception:
+            self.tts_list.setFont(QFont('Courier', 10))
+        self.tts_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tts_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tts_list.customContextMenuRequested.connect(self._tts_context_menu)
+        box.addWidget(self.tts_list, 1)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.tts_generate_btn = _button("▶ Generate TTS", 'success',
+                                        "Make the narration for the selected chapters (all pending ones when none "
+                                        "is selected) through the Audio / TTS key pool")
+        self.tts_redo_btn = _button("🔁 Redo TTS Selected", 'info',
+                                    "Delete the selected chapters' narration and make it again")
+        self.tts_reset_btn = _button("🗑 Reset TTS Selected", 'danger',
+                                     "Forget the selected chapters' narration: delete the audio file and the "
+                                     "player in the chapter (the reader then reads it live)")
+        self.tts_stop = RunStopButton(self.tts_generate_btn, 'success', "⏹ Stop TTS")
+        for button in (self.tts_generate_btn, self.tts_redo_btn, self.tts_reset_btn):
+            button.setFixedHeight(30)
+            row.addWidget(button)
+        row.addStretch(1)
+        box.addLayout(row)
+        self.tts_generate_btn.clicked.connect(self._tts_generate_clicked)
+        self.tts_redo_btn.clicked.connect(lambda: self.run_tts_action('redo', self.selected_tts_rows()))
+        self.tts_reset_btn.clicked.connect(lambda: self.run_tts_action('reset', self.selected_tts_rows()))
+        return page
+
+    def selected_tts_rows(self):
+        rows = []
+        for item in self.tts_list.selectedItems():
+            index = self.tts_list.row(item)
+            if 0 <= index < len(self._tts_rows):
+                rows.append(self._tts_rows[index])
+        return rows
+
+    def _refresh_tts(self):
+        rows = ipc.tts_rows(self.model)
+        selected = {row.key for row in self.selected_tts_rows()}
+        if [r.key for r in rows] != [r.key for r in self._tts_rows]:
+            self.tts_list.clear()
+            for row in rows:
+                item = QListWidgetItem(row.display)
+                try:
+                    self.owner._set_compact_inline_item_size(self.tts_list, item)
+                except Exception:
+                    pass
+                self.tts_list.addItem(item)
+        colors = {'tts_completed': '#2ecc71', 'failed': '#e74c3c', 'in_progress': '#3498db', 'pending': '#f39c12',
+                  'skipped': '#888888', 'no_tts': '#888888'}
+        for index, row in enumerate(rows):
+            item = self.tts_list.item(index)
+            text = f"{row.icon} {row.display}"
+            if item.text() != text:
+                item.setText(text)
+            item.setForeground(QColor(colors.get(row.status, '#cccccc')))
+            item.setData(Qt.UserRole, row.status)
+            item.setToolTip(row.error or ipc.TTS_STATUS_LABELS.get(row.status, row.status))
+            item.setSelected(row.key in selected)
+        self._tts_rows = rows
+        stats = ipc.tts_stats(self.model, rows)
+        self.tts_stats = stats
+        self.tts_stats_label.setText(
+            f"Total: {stats['total']} | ✅ Done: {stats['done']} | ❌ Failed: {stats['failed']} | "
+            f"⏳ Pending: {stats['pending']} | ⏭ Skipped: {stats['skipped']}")
+        self.tts_hint.setText("A build narrates every chapter when Enable TTS is on in the Interactive Images "
+                              "settings; Generate TTS here narrates the chapters you choose.")
+
+    def _update_tts_buttons(self, idle, tts_here, stopping):
+        if not hasattr(self, 'tts_stop'):
+            return
+        self.tts_stop.set_running(tts_here, stopping)
+        if not tts_here:
+            self.tts_generate_btn.setEnabled(idle)
+        for button in (self.tts_redo_btn, self.tts_reset_btn):
+            button.setEnabled(idle)
+
+    def _tts_generate_clicked(self):
+        if self.tts_stop.running:
+            request_stop(self.owner)
+        else:
+            self.run_tts_action('generate', self.selected_tts_rows())
+
+    def _tts_context_menu(self, pos):
+        rows = self.selected_tts_rows()
+        if not rows:
+            item = self.tts_list.itemAt(pos)
+            if item is None:
+                return
+            item.setSelected(True)
+            rows = self.selected_tts_rows()
+        try:
+            from qt_widget_helpers import CONTEXT_MENU_STYLE
+        except Exception:
+            CONTEXT_MENU_STYLE = ''
+        menu = QMenu(self)
+        menu.setStyleSheet(CONTEXT_MENU_STYLE)
+        running = current_run(self.owner) is not None
+        actions = {}
+        for action, label in (('generate', f"Generate TTS ({len(rows)})"), ('redo', f"Redo TTS Selected ({len(rows)})"),
+                              ('reset', f"Reset TTS Selected ({len(rows)})"), ('open', "Open audio file"),
+                              ('folder', "Open audio folder")):
+            if action == 'open':
+                menu.addSeparator()
+            entry = menu.addAction(label)
+            if action in ('generate', 'redo', 'reset'):
+                entry.setEnabled(not running)
+            elif action == 'open':
+                entry.setEnabled(any(r.file for r in rows))
+            actions[entry] = action
+        chosen = menu.exec(self.tts_list.mapToGlobal(pos))
+        menu.deleteLater()
+        if chosen is not None and chosen in actions:
+            self.run_tts_action(actions[chosen], rows)
+
+    def run_tts_action(self, action, rows):
+        rows = [r for r in rows if r is not None]
+        if action == 'folder':
+            self._open_path(core.audio_dir(self.output_dir), make=True)
+        elif action == 'open':
+            for row in rows[:5]:
+                if row.file:
+                    self._open_path(os.path.join(core.interactive_dir(self.output_dir), row.file))
+        elif action == 'generate':
+            keys = [r.key for r in rows if r.status != 'skipped']
+            self._tts_run(keys or None)
+        elif action in ('reset', 'redo'):
+            targets = [r for r in rows if r.status != 'skipped']
+            if not targets:
+                return
+            verb = "Reset" if action == 'reset' else "Redo"
+            try:
+                from review_dialog import confirm_prompt_profile_action
+                ok = confirm_prompt_profile_action(
+                    self, f"{verb} TTS", f"{verb} the narration of {len(targets)} chapter(s)? The audio files are "
+                                          f"deleted{' and made again' if action == 'redo' else ''}.")
+            except Exception:
+                ok = True
+            if not ok:
+                return
+            count = ipc.reset_tts(self.output_dir, [r.key for r in targets])
+            _log(self.owner, f"🗑 Interactive Images: reset the TTS of {count} chapter(s)")
+            self.refresh(force=True)
+            if action == 'redo':
+                self._tts_run([r.key for r in targets])
+
+    def _tts_run(self, keys):
+        if start_run(self.owner, self.output_dir, keys, tts_only=True):
             self._update_buttons()
 
     # ---- context menu ---------------------------------------------------------------------------

@@ -39,6 +39,10 @@ VIDEOS_SUBFOLDER = 'videos'
 #: the Enable TTS narration: one MP3 per chapter in this folder (inside Interactive_Images), embedded as ``<audio>``
 AUDIO_SUBFOLDER = 'audio'
 AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.m4a', '.opus', '.flac', '.aac')
+#: the narration's shared TTS settings (the Audio output mode's model / format; env TTS_MODEL / TTS_AUDIO_FORMAT)
+TTS_MODEL_KEY = 'tts_model'
+TTS_FORMAT_KEY = 'tts_audio_format'
+TTS_FORMATS = ('mp3', 'wav', 'opus', 'flac', 'aac')
 AUDIO_MEDIA_TYPES = {'.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4',
                      '.opus': 'audio/ogg', '.flac': 'audio/flac', '.aac': 'audio/aac'}
 

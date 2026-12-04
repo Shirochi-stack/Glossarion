@@ -199,3 +199,19 @@ def test_pool_entry_fields_round_trip_and_are_written_only_when_set():
     assert kps.tts_provider_from_label('Inworld') == 'inworld'
     assert kps.tts_provider_from_label('Auto (from model / key)') == ''
     assert kps.tts_provider_from_label('OpenAI-compatible / local') == 'openai'
+
+
+def test_inworld_long_text_in_a_format_that_cannot_be_joined_is_a_clear_error_before_any_request(http):
+    """Review finding: WAV / FLAC / OGG parts each carry a header, so joining them corrupts the file."""
+    text = ' '.join(f'Sentence number {i} is here.' for i in range(300))
+    for fmt in ('wav', 'flac', 'ogg'):
+        out = http.tmp / f'long.{fmt}'
+        with pytest.raises(Exception) as excinfo:
+            _client(tmp=http.tmp).text_to_speech(text, str(out), voice=VOICE, audio_format=fmt)
+        assert 'mp3' in str(excinfo.value).lower()
+        assert not out.exists()
+    assert http.calls == []
+    # a short text still works in every format (one request, no join)
+    out = http.tmp / 'short.wav'
+    _client(tmp=http.tmp).text_to_speech('Hello.', str(out), voice=VOICE, audio_format='wav')
+    assert http.calls[0][1]['audioConfig']['audioEncoding'] == 'LINEAR16' and out.exists()

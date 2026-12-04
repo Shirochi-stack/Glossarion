@@ -430,7 +430,7 @@ class TtsQueue:
     def _future(self, index):
         with self._lock:
             fut = self._futures.get(index)
-            if fut is None or (fut.done() and fut.exception() is not None):
+            if fut is None or fut.cancelled() or (fut.done() and fut.exception() is not None):
                 fut = self._pool.submit(self._generate, index)
                 self._futures[index] = fut
             return fut
@@ -451,6 +451,7 @@ class TtsQueue:
         with self._lock:
             for fut in self._futures.values():
                 fut.cancel()
+            self._futures = {i: f for i, f in self._futures.items() if not f.cancelled()}
 
     def close(self):
         self.cancel()
@@ -653,6 +654,7 @@ class ReadAloud:
         self.generation += 1
         if self.queue is not None:
             self.queue.cancelled = True
+            self._close_queue()   # start() builds a fresh queue: no cancelled prefetch carries over
         if self.state != READ_IDLE:
             try:
                 self.player.stop()

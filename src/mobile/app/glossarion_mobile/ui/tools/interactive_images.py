@@ -1018,18 +1018,19 @@ class InteractiveImagesScreen(Screen):
 
     def _tts_card(self, core: Any, values: dict) -> ft.Control:
         """Enable TTS (default off): each chapter also gets a narration MP3 made through the TTS key pool. The voice is
-        the shared ``tts_voice`` setting (the Audio output mode's, one key); model, provider and endpoint live on the
-        TTS key-pool entries. Not in the chat response card or the progress manager settings."""
+        the shared ``tts_voice`` / ``tts_model`` / ``tts_audio_format`` settings (the Audio output mode's); a TTS
+        key-pool entry can carry its own model, voice, provider and endpoint. Not in the chat response card or the
+        progress manager settings."""
         self.tts_switch = toggle(value=bool(values[TTS_KEY]), key=f"ix-{TTS_KEY}",
                                  on_change=lambda e: self.set_value(TTS_KEY, bool(e.control.value)))
-        voice_tiles, _voice_map = schema_tiles(self.ctx, ("tts_voice",))
+        voice_tiles, _voice_map = schema_tiles(self.ctx, ("tts_voice", "tts_model", "tts_audio_format"))
         return card("Narration (TTS)", [
             switch_row(self.tts_switch, "Enable TTS"),
             hint_text("Each chapter also gets a narration audio file (MP3) in the audio folder next to the images, "
                       "embedded in the EPUB. A chapter without audio is read aloud live by the reader through the "
-                      "same TTS key pool. The voice is the Audio output mode's voice; the model, provider and "
-                      "endpoint are set per key in the TTS pool (Inworld, OpenAI-compatible or local servers, "
-                      "Gemini, Google Cloud)."),
+                      "same TTS key pool. The voice, model and format are the Audio output mode's; a key in "
+                      "the TTS pool can carry its own model, voice, provider and endpoint (Inworld, "
+                      "OpenAI-compatible or local servers, Gemini, Google Cloud)."),
             *voice_tiles,
             ft.Row([ft.TextButton(content="🔑 TTS keys", icon=ft.Icons.KEY, key="ix-tts-keys",
                                   on_click=lambda e: self.ctx.go(*TTS_KEYS_ROUTE))]),
