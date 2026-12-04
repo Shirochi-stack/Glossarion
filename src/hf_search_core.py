@@ -513,6 +513,18 @@ def ollama_ref(repo: str, quant: str = "") -> str:
 _GIB = 1024 ** 3
 
 
+def count_text(value: Any) -> str:
+    """A download or like count as the search screens show it (``950``, ``1.2k``, ``35k``, ``4.1M``)."""
+    value = _int(value)
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M"
+    if value >= 10_000:
+        return f"{value / 1000:.0f}k"
+    if value >= 1000:
+        return f"{value / 1000:.1f}k"
+    return str(value)
+
+
 def size_text(size: Any) -> str:
     """A file size as the search screens show it (``532 MB``, ``4.9 GB``); "—" when unknown."""
     value = _int(size)

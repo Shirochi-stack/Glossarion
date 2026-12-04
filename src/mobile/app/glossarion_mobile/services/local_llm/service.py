@@ -2769,6 +2769,12 @@ class LocalEngineService:
         """The files and vision projectors of ``ref`` (Hugging Face, off the loop)."""
         return await self._io(lambda: hf.list_repo(ref, session=self.downloads.session))
 
+    async def search(self, query: str = "", *, sort: str = "downloads", next_url: Optional[str] = None,
+                     cancel: Any = None) -> hf.SearchPage:
+        """One page of the Hugging Face GGUF search (``hf.search_models``) off the event loop."""
+        return await self._io(lambda: hf.search_models(query, sort=sort, next_url=next_url,
+                                                       session=self.downloads.session, cancel=cancel))
+
     def spec_for(self, repo: str, commit: str, file: hf.HfFile) -> dl.DownloadSpec:
         return dl.DownloadSpec(repo, file.path, commit, int(file.size or 0), file.sha256,
                                self.registry.stem_for(repo, file.path))

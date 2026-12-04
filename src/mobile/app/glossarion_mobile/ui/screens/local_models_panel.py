@@ -50,8 +50,10 @@ The tab body of ``ModelManagerScreen`` (``tab == "local"``), over ``services.loc
   is refused with the reason under its row (``service.delete_blocker``); loaded and idle, it is unloaded first.
   The row then shows Download again (an Other downloads row goes); a selected model that is gone shows "not
   downloaded" like any missing file.
-* **Add from Hugging Face**: any repo, repo:quant or huggingface.co link. A repo (or repo link) lists
-  every GGUF file of the repository with its size (``FileChooser``, the usual quant preselected); a
+* **Add from Hugging Face**: "Search Hugging Face…" opens the search sheet (``hf_search.HfSearchSheet``,
+  ``OnDeviceFlow.open_hf_search``: also on the Welcome page and in the model picker; a picked quant becomes a
+  preset row like a Custom pick). The field takes any repo, repo:quant or huggingface.co link. A repo
+  (or repo link) lists every GGUF file of the repository with its size (``FileChooser``, the usual quant preselected); a
   quant or file reference goes straight to the download question. Optionally saved as a preset. Once the
   download's row is on the page (Other downloads, below the card) the page scrolls to it, once; so does a
   Custom pick to its new preset row.
@@ -477,11 +479,7 @@ class CustomModelSheet:
     def files(self) -> list:
         """``[(file, label)]`` of the listing, smallest first; split GGUF sets are left out as in the Add from
         Hugging Face chooser. A label two files share falls back to their file names."""
-        listing = self.listing()
-        runnable = sorted((f for f in (listing.files if listing else ()) if not f.split),
-                          key=lambda f: (f.size or 0, f.name.lower()))
-        labels = [presets.quant_label(f.name) for f in runnable]
-        return [(f, label if labels.count(label) == 1 else f.name) for f, label in zip(runnable, labels)]
+        return quant_files(self.listing())
 
     def pick(self, file: hf.HfFile) -> None:
         row = presets.custom_row(self.size, file, hf.pick_projector(self.projectors()))
@@ -549,41 +547,62 @@ class CustomModelSheet:
         return controls
 
     def _quant_row(self, index: int, file: hf.HfFile, label: str) -> ft.Control:
-        flow = self.flow
-        stem = flow.service.registry.find(self.size["repo"], file.path)
-        verdict, mark, _words = flow.ram_hint({"name": f"{self.size['name']} · {label}", "size": file.size})
-        ram = f"{mark} {RAM_HINTS[verdict][1]}".strip() if verdict in RAM_HINTS else ""
-        too_big = verdict == "refuse" and not stem  # the RAM gate would refuse to load it after the download
-        facts = _small(" · ".join(x for x in (dl.format_bytes(file.size), ram) if x), max_lines=2,
-                       overflow=ft.TextOverflow.ELLIPSIS, key=f"custom-quant-facts-{index}")
-        if too_big:
-            facts.color = ft.Colors.ERROR
-        lines: list = [ft.Text(label, weight=ft.FontWeight.W_600, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS), facts]
-        if presets.is_no_quant(file.name):
-            lines.append(_small("Not quantized: full precision, the largest file"))
-        if stem:
-            lines.append(_small("On this device", color=semantic("success"), key=f"custom-quant-here-{index}"))
-        gpu = presets.is_gpu_quant(file.name) and flow._gpu_backend() == "OpenCL"
-        row: list = []
-        if gpu:  # Android's Adreno kernels; iOS (Metal) runs every quant alike
-            lines.append(_small(GPU_FRIENDLY_TEXT, weight=ft.FontWeight.W_600, color=ft.Colors.PRIMARY,
-                                key=f"custom-quant-gpu-{index}"))
-            row.append(ft.Image(src=HALGAKOS_ASSET, width=CUSTOM_GPU_ART, height=CUSTOM_GPU_ART, fit=ft.BoxFit.CONTAIN,
-                                semantics_label="Halgakos", key=f"custom-quant-art-{index}"))
-        if self.npu:
-            text, accepted = npu_mark(file.name)
-            lines.append(_small(text, weight=ft.FontWeight.W_600 if accepted else None,
-                                color=ft.Colors.PRIMARY if accepted else semantic("warning"),
-                                key=f"custom-quant-npu-{index}"))
-        row.append(ft.Column(lines, spacing=0, tight=True, expand=True))
-        marked = self.highlight_gpu and gpu
-        return ft.Container(
-            content=ft.Row(row, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            padding=ft.Padding.symmetric(horizontal=12, vertical=8), border_radius=12,
-            bgcolor=ft.Colors.SECONDARY_CONTAINER if marked else ft.Colors.SURFACE_CONTAINER,
-            border=ft.Border.all(2, ft.Colors.PRIMARY) if marked else None,
-            on_click=None if too_big else (lambda e, f=file: self.pick(f)), key=f"custom-quant-{index}",
-        )
+        return quant_row(self.flow, index, file, label, repo=self.size["repo"], name=self.size["name"],
+                         on_pick=self.pick, npu=self.npu, highlight_gpu=self.highlight_gpu)
+
+
+def quant_files(listing: Optional[hf.RepoFiles]) -> list:
+    """``[(file, label)]`` of a repository listing, smallest first; split GGUF sets are left out as in the Add
+    from Hugging Face chooser. A label two files share falls back to their file names. (The Custom menu and
+    the Hugging Face search.)"""
+    runnable = sorted((f for f in (listing.files if listing else ()) if not f.split),
+                      key=lambda f: (f.size or 0, f.name.lower()))
+    labels = [presets.quant_label(f.name) for f in runnable]
+    return [(f, label if labels.count(label) == 1 else f.name) for f, label in zip(runnable, labels)]
+
+
+def quant_row(flow: "OnDeviceFlow", index: int, file: hf.HfFile, label: str, *, repo: str, name: str,
+              on_pick: Callable[[hf.HfFile], Any], npu: bool = False, highlight_gpu: bool = False,
+              key: str = "custom-quant", blocked: str = "") -> ft.Control:
+    """One quant of a repository (the Custom menu, the Hugging Face search): its label, size and this phone's
+    RAM hint (``flow.ram_hint``), "On this device", the GPU-friendly / NPU marks; a tap runs ``on_pick(file)``
+    unless the RAM gate would refuse it or ``blocked`` (shown under it) says why not."""
+    stem = flow.service.registry.find(repo, file.path)
+    verdict, mark, _words = flow.ram_hint({"name": f"{name} · {label}", "size": file.size})
+    ram = f"{mark} {RAM_HINTS[verdict][1]}".strip() if verdict in RAM_HINTS else ""
+    too_big = verdict == "refuse" and not stem  # the RAM gate would refuse to load it after the download
+    facts = _small(" · ".join(x for x in (dl.format_bytes(file.size), ram) if x), max_lines=2,
+                   overflow=ft.TextOverflow.ELLIPSIS, key=f"{key}-facts-{index}")
+    if too_big:
+        facts.color = ft.Colors.ERROR
+    lines: list = [ft.Text(label, weight=ft.FontWeight.W_600, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS), facts]
+    if presets.is_no_quant(file.name):
+        lines.append(_small("Not quantized: full precision, the largest file"))
+    if stem:
+        lines.append(_small("On this device", color=semantic("success"), key=f"{key}-here-{index}"))
+    if blocked:
+        lines.append(_small(blocked, color=semantic("warning"), key=f"{key}-blocked-{index}"))
+    gpu = presets.is_gpu_quant(file.name) and flow._gpu_backend() == "OpenCL"
+    row: list = []
+    if gpu:  # Android's Adreno kernels; iOS (Metal) runs every quant alike
+        lines.append(_small(GPU_FRIENDLY_TEXT, weight=ft.FontWeight.W_600, color=ft.Colors.PRIMARY,
+                            key=f"{key}-gpu-{index}"))
+        row.append(ft.Image(src=HALGAKOS_ASSET, width=CUSTOM_GPU_ART, height=CUSTOM_GPU_ART, fit=ft.BoxFit.CONTAIN,
+                            semantics_label="Halgakos", key=f"{key}-art-{index}"))
+    if npu:
+        text, accepted = npu_mark(file.name)
+        lines.append(_small(text, weight=ft.FontWeight.W_600 if accepted else None,
+                            color=ft.Colors.PRIMARY if accepted else semantic("warning"),
+                            key=f"{key}-npu-{index}"))
+    row.append(ft.Column(lines, spacing=0, tight=True, expand=True))
+    marked = highlight_gpu and gpu
+    return ft.Container(
+        content=ft.Row(row, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+        padding=ft.Padding.symmetric(horizontal=12, vertical=8), border_radius=12,
+        bgcolor=ft.Colors.SECONDARY_CONTAINER if marked else ft.Colors.SURFACE_CONTAINER,
+        border=ft.Border.all(2, ft.Colors.PRIMARY) if marked else None,
+        on_click=None if (too_big or blocked) else (lambda e, f=file: on_pick(f)), key=f"{key}-{index}",
+    )
 
 
 class OnDeviceFlow:
@@ -1015,6 +1034,20 @@ class OnDeviceFlow:
             sheet.show(self.page)
         if size is not None:
             self.spawn(sheet.load())
+        return sheet
+
+    def open_hf_search(self, *, page: Any = None, query: str = "") -> Any:
+        """"Search Hugging Face" (Welcome, Model manager › On-device, the model picker): the search sheet over
+        this flow; a chosen quant runs ``get_custom`` like a Custom pick (``custom_used`` after it is in use).
+        The first page of results loads at once."""
+        from glossarion_mobile.ui.screens.hf_search import HfSearchSheet
+
+        self.page = page or self.page  # the download question later needs it too
+        sheet = HfSearchSheet(self, query=query, on_used=self.custom_used)
+        self.last_dialog = sheet
+        if self.page is not None:
+            sheet.show(self.page)
+        self.spawn(sheet.search())
         return sheet
 
     # ---- NPU ------------------------------------------------------------------------------------------
@@ -1489,6 +1522,8 @@ class LocalModelsPanel(OnDeviceFlow):
         self.save_as_preset = ft.Checkbox(label="Save as a preset", value=True, key="local-save-preset")
         self.hf_status = _small("", visible=False, key="local-hf-status", selectable=True)
         hf_card = SectionCard(title="Add from Hugging Face", key="local-hf", children=[
+            ft.FilledButton(content="Search Hugging Face…", icon=ft.Icons.SEARCH, key="local-hf-search",
+                            on_click=lambda e: self.search_hf(tapped_page(e))),
             self.hf_field,
             ft.Row([ft.FilledTonalButton(content="Download", icon=ft.Icons.DOWNLOAD, key="local-download-button",
                                          on_click=lambda e: self.spawn(self.download_typed())),
@@ -1795,6 +1830,17 @@ class LocalModelsPanel(OnDeviceFlow):
             return await super().get_custom(row)
         finally:
             self._end_reveal()
+
+    def search_hf(self, page: Any = None) -> Any:
+        """"Search Hugging Face…": the search sheet, searching for the field's words when they are not a
+        repository or link (those still go through Download)."""
+        text = (self.hf_field.value or "").strip()
+        try:
+            hf.parse_ref(text)
+            text = ""
+        except hf.HfError:
+            pass
+        return self.open_hf_search(page=page, query=text)
 
     async def download_typed(self) -> Optional[str]:
         if self._hf_focused:  # the progress row must not end up behind the keyboard

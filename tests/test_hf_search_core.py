@@ -207,6 +207,11 @@ def test_size_texts():
     assert hf.size_range([hf.HfFile("a.gguf", 2 * GIB)]) == "2.0 GB"
 
 
+def test_count_texts():
+    """Download and like counts, shared by the desktop dialog and the phone's search sheet."""
+    assert [hf.count_text(v) for v in (0, None, 950, 1234, 12_345, 4_100_000)] == ["0", "0", "950", "1.2k", "12k", "4.1M"]
+
+
 def test_fit_hint_levels():
     assert hf.fit_hint(5 * GIB, ram=32 * GIB, vram=8 * GIB) == ("gpu", "Fits in GPU memory")
     assert hf.fit_hint(10 * GIB, ram=32 * GIB, vram=8 * GIB)[0] == "ram"

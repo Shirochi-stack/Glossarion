@@ -481,6 +481,14 @@ def custom_row(size: dict, file: Any, projector: Any = None) -> dict:
     return row
 
 
+def search_row(repo: str, file: Any, projector: Any = None) -> dict:
+    """The preset row of a file chosen in the Hugging Face search: ``custom_row`` of that repository (named
+    after it, the quant after a dot), its note the repository."""
+    row = custom_row({"name": str(repo).split("/", 1)[-1], "repo": repo}, file, projector)
+    row["note"] = str(repo)
+    return row
+
+
 def _same_file(row: dict, other: dict) -> bool:
     return str(row.get("repo") or "").casefold() == str(other.get("repo") or "").casefold() \
         and row.get("file") == other.get("file")

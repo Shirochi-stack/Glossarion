@@ -160,6 +160,9 @@ def _page_height(s: WelcomeScreen, width: float, scale: float = 1.0) -> float:
             total += text_height(child, width, scale)
         elif isinstance(child, ft.ResponsiveRow):
             total += _grid_height(child, scale)
+        elif child.key == "welcome-ondevice-heading":  # one text line with the "🔍 Hugging Face" link (2 dp padding)
+            link = child.controls[-1]
+            total += text_height(link.content, width, scale) + link.padding.top + link.padding.bottom
         elif child.key == "welcome-header":
             logo = child.controls[0].height
             text_w = width - logo - child.spacing

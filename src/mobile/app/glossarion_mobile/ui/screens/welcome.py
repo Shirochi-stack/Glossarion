@@ -12,7 +12,8 @@
    progress; one tap downloads, loads and selects the model through the Model manager's
    ``OnDeviceFlow``; from the tap until the load ends the cell says "Loading…" or the NPU's line over a bar,
    and after a failed NPU files download the row says why with "Try the NPU again") and the Custom cells (a
-   family's menu of sizes and quants, ``CustomModelSheet``);
+   family's menu of sizes and quants, ``CustomModelSheet``); the heading's "🔍 Hugging Face" link opens the
+   Search Hugging Face sheet (``hf_search.HfSearchSheet``; a picked quant becomes its own cell);
    then the Model field (ModelPicker, like the desktop's model dropdown) above your
    own API key (the desktop main key field, ``api_key``) and a local Ollama / LM Studio host on your PC
    (Settings › Endpoints). Next
@@ -65,6 +66,9 @@ from glossarion_mobile.ui.screens.welcome_flow import (
 from glossarion_mobile.ui.theme import number_keyboard, semantic
 
 log = logging.getLogger(__name__)
+
+#: the "Run on this phone" heading's link to the Hugging Face search sheet (short: it shares the heading's line)
+HF_SEARCH_LINK = "🔍 Hugging Face"
 
 #: Step 1 sign-ins, all equal (U11 item 1): (provider, button label).
 #: "google" is the Gemini subscription (authgem/: the Gemini app on the in-app Google sign-in);
@@ -263,7 +267,7 @@ class WelcomeScreen(Screen):
                 self._section("No account needed"),
                 ft.ResponsiveRow([self._keyless_row(provider, label) for provider, label in KEYLESS],
                                  spacing=8, run_spacing=4, key="welcome-keyless"),
-                self._section("Run on this phone (no account needed)"),
+                self._ondevice_heading(),
                 self._ondevice_section(),
                 self._section("Your own API key or a model on your PC"),
                 # the Model field above the key, with the PC's local host beside it (one row: page 1 still
@@ -463,6 +467,32 @@ class WelcomeScreen(Screen):
             key=f"welcome-ondevice-custom-{family['id']}",
             col={"xs": 12 // ONDEVICE_CELLS},
         )
+
+    def _ondevice_heading(self) -> ft.Control:
+        """"Run on this phone" with, where the app has the on-device engine, "🔍 Hugging Face" at its end:
+        the search sheet (``OnDeviceFlow.open_hf_search``) on the heading's own line, so page 1 keeps its
+        height; a picked quant joins the presets as its own cell and counts like a sign-in."""
+        heading = self._section("Run on this phone (no account needed)")
+        if self.ondevice_flow() is None:
+            return heading
+        heading.max_lines, heading.overflow = 1, ft.TextOverflow.ELLIPSIS  # one line beside the link at 360 dp
+        link = ft.Container(
+            content=ft.Text(HF_SEARCH_LINK, theme_style=ft.TextThemeStyle.LABEL_MEDIUM,
+                            color=ft.Colors.PRIMARY, weight=ft.FontWeight.W_600, max_lines=1),
+            padding=ft.Padding.symmetric(horizontal=8, vertical=2), border_radius=8, ink=True,
+            tooltip="Search Hugging Face for a GGUF model to run on this phone",
+            on_click=lambda e: self.open_hf_search(e), key="welcome-ondevice-hf-search")
+        return ft.Row([ft.Container(content=heading, expand=True), link], spacing=4,
+                      vertical_alignment=ft.CrossAxisAlignment.CENTER, key="welcome-ondevice-heading")
+
+    def open_hf_search(self, e: Any = None) -> Any:
+        flow = self.ondevice_flow()
+        if flow is None:
+            return None
+        from glossarion_mobile.ui.screens.local_models_panel import tapped_page
+
+        self._find_flow_page(flow)
+        return flow.open_hf_search(page=tapped_page(e))
 
     def _open_custom(self, family_id: str, e: Any = None) -> Any:
         flow = self.ondevice_flow()
