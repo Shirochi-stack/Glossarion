@@ -14865,6 +14865,12 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
             # QTextBrowser installs its document synchronously; WebEngine uses
             # the loadFinished hook below after the replacement page is ready.
             self._apply_pending_scroll_hint()
+        if not _HAS_WEBENGINE:
+            # no loadFinished without WebEngine: read-aloud learns of the new page here
+            try:
+                self._tts_on_page_loaded()
+            except Exception:
+                pass
 
         # Let Chromium begin the current page load before starting background
         # work for the following chapter.

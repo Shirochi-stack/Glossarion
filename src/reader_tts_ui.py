@@ -4,18 +4,28 @@ paragraph being read highlighted and scrolled into view.
 
 The playback logic is ``tts_core.ReadAloud`` (shared with the Flet reader): a chapter with an embedded ``<audio>``
 file plays that file, any other chapter is read live through the Audio / TTS key pool, paragraph by paragraph, with
-the next paragraphs generated ahead. The sound comes from an HTML5 ``Audio`` object in the reader's WebEngine page
-(no QtMultimedia: the lite builds exclude it), driven with ``runJavaScript`` and polled for the end of a clip.
+the next paragraphs generated ahead. The sound comes from an HTML5 ``Audio`` object in the reader's WebEngine page,
+driven with ``runJavaScript`` and polled for the end of a clip. Without WebEngine (the lite builds: the reader is a
+``QTextBrowser``) the clips go to ``tts_playback.make_backend()`` (QMediaPlayer, else the OS player) and the paragraph
+being read is marked with an extra selection in the text view.
+
+Read-aloud on a chapter with no audio of its own while no TTS model is set opens ``TtsSetupDialog``: the Halgakos
+voice on Inworld (the reader's own key), the local Halgakos voice (PyTorch builds only) or the TTS key pool
+(``tts_voice_setup``).
 """
 from __future__ import annotations
 
 import json
 import os
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Signal, Slot
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QWidget)
+import threading
+
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
+                               QPushButton, QVBoxLayout, QWidget)
 
 import tts_core
+import tts_voice_setup
 
 SPEED_KEY = 'epub_reader_tts_speed'
 AUTO_CONTINUE_KEY = 'epub_reader_tts_auto_continue'
@@ -132,6 +142,187 @@ class _WebPlayer:
         self.signals.stop.emit()
 
 
+class TtsSetupDialog(QDialog):
+    """"Choose a voice": shown when read-aloud starts on a chapter with no audio of its own and no TTS model set.
+
+    ``inworld_chosen(key)``, ``local_installed(model_id)`` and ``other_chosen()`` tell the reader what to do;
+    ``installer(model_id, progress)`` downloads the local model (``halgakos_local_voice.install``; tests pass a fake)."""
+
+    inworld_chosen = Signal(str)
+    local_installed = Signal(str)
+    other_chosen = Signal()
+    _progress = Signal(float, float)
+    _install_done = Signal(str, str)
+
+    def __init__(self, parent=None, *, local_status=None, installer=None):
+        super().__init__(parent)
+        self.setWindowTitle("Read aloud: choose a voice")
+        self.setModal(True)
+        self.local_status = dict(local_status if local_status is not None else tts_voice_setup.local_voice_status())
+        self.installer = installer
+        self._installing = False
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        intro = QLabel("This chapter has no audio of its own and no text-to-speech voice is set up yet. "
+                       "Pick a voice to read it aloud:")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        # 1. the Halgakos voice on Inworld
+        box = self._section(layout, "Halgakos voice on Inworld")
+        steps = "".join(f"<li>{text}</li>" for text in tts_voice_setup.INWORLD_STEPS)
+        guide = QLabel(f"<ol style='margin-left:-20px'>{steps}</ol>".replace(
+            tts_voice_setup.INWORLD_SIGNUP_URL,
+            f"<a href='{tts_voice_setup.INWORLD_SIGNUP_URL}'>{tts_voice_setup.INWORLD_SIGNUP_URL}</a>"))
+        guide.setOpenExternalLinks(True)
+        guide.setWordWrap(True)
+        guide.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        box.addWidget(guide)
+        note = QLabel(tts_voice_setup.INWORLD_NOTE)
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #999; font-size: 9pt;")
+        box.addWidget(note)
+        row = QHBoxLayout()
+        self.key_edit = QLineEdit()
+        self.key_edit.setEchoMode(QLineEdit.Password)
+        self.key_edit.setPlaceholderText("Inworld API key")
+        self.key_edit.returnPressed.connect(self._use_inworld)
+        row.addWidget(self.key_edit, 1)
+        self.inworld_btn = QPushButton("Use this voice")
+        self.inworld_btn.clicked.connect(self._use_inworld)
+        row.addWidget(self.inworld_btn)
+        box.addLayout(row)
+        self.inworld_error = QLabel("")
+        self.inworld_error.setWordWrap(True)
+        self.inworld_error.setStyleSheet("color: #e07070; font-size: 9pt;")
+        self.inworld_error.hide()
+        box.addWidget(self.inworld_error)
+
+        # 2. the local Halgakos voice (PyTorch builds only)
+        self.local_combo = self.local_btn = self.local_progress = self.local_label = None
+        if self.local_status.get('offered'):
+            box = self._section(layout, "Install the local Halgakos voice")
+            text = QLabel("Runs on this computer, free and offline after a one-time download from Hugging Face. "
+                          "Slow without an NVIDIA graphics card.")
+            text.setWordWrap(True)
+            box.addWidget(text)
+            row = QHBoxLayout()
+            self.local_combo = QComboBox()
+            for model_id, label, size in tts_voice_setup.LOCAL_MODELS:
+                self.local_combo.addItem(f"{label}: about {size:g} GB", model_id)
+            row.addWidget(self.local_combo, 1)
+            self.local_btn = QPushButton("Install and read")
+            self.local_btn.clicked.connect(self._install_local)
+            row.addWidget(self.local_btn)
+            box.addLayout(row)
+            self.local_progress = QProgressBar()
+            self.local_progress.setRange(0, 1000)
+            self.local_progress.hide()
+            box.addWidget(self.local_progress)
+            self.local_label = QLabel(self.local_status.get('reason') or "")
+            self.local_label.setWordWrap(True)
+            self.local_label.setStyleSheet("color: #999; font-size: 9pt;")
+            self.local_label.setVisible(bool(self.local_status.get('reason')))
+            box.addWidget(self.local_label)
+            if not self.local_status.get('ready'):
+                self.local_btn.setEnabled(False)
+
+        # 3. another model
+        box = self._section(layout, "Another TTS model")
+        row = QHBoxLayout()
+        other = QLabel("OpenAI-compatible or local servers, Gemini, Google Cloud, other Inworld voices.")
+        other.setWordWrap(True)
+        row.addWidget(other, 1)
+        self.other_btn = QPushButton("🔑 TTS Keys…")
+        self.other_btn.clicked.connect(self._use_other)
+        row.addWidget(self.other_btn)
+        box.addLayout(row)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.cancel_btn = QPushButton("Not now")
+        self.cancel_btn.clicked.connect(self.reject)
+        buttons.addWidget(self.cancel_btn)
+        layout.addLayout(buttons)
+        self._progress.connect(self._on_progress)
+        self._install_done.connect(self._on_install_done)
+        self.setMinimumWidth(520)
+
+    @staticmethod
+    def _section(layout, title):
+        frame = QFrame()
+        frame.setFrameShape(QFrame.StyledPanel)
+        inner = QVBoxLayout(frame)
+        inner.setContentsMargins(10, 8, 10, 8)
+        heading = QLabel(f"<b>{title}</b>")
+        inner.addWidget(heading)
+        layout.addWidget(frame)
+        return inner
+
+    def _use_inworld(self):
+        key = self.key_edit.text().strip()
+        error = tts_voice_setup.inworld_key_error(key)
+        if error:
+            self.inworld_error.setText(error)
+            self.inworld_error.show()
+            return
+        self.inworld_error.hide()
+        self.inworld_chosen.emit(key)
+        self.accept()
+
+    def _use_other(self):
+        self.other_chosen.emit()
+        self.accept()
+
+    def _install_local(self):
+        if self._installing or self.local_combo is None:
+            return
+        model_id = self.local_combo.currentData()
+        self._installing = True
+        self.local_btn.setEnabled(False)
+        self.local_combo.setEnabled(False)
+        self.local_progress.setValue(0)
+        self.local_progress.show()
+        self.local_label.setText(f"Downloading {model_id}…")
+        self.local_label.show()
+        installer = self.installer or (lambda mid, progress: tts_voice_setup.local_voice_module().install(
+            mid, progress=progress))
+
+        def work():
+            try:
+                installer(model_id, lambda done, total: self._progress.emit(float(done), float(total)))
+            except Exception as exc:
+                self._install_done.emit(model_id, f"The download failed: {exc}")
+                return
+            self._install_done.emit(model_id, "")
+
+        threading.Thread(target=work, name="local-voice-install", daemon=True).start()
+
+    @Slot(float, float)
+    def _on_progress(self, done, total):
+        if self.local_progress is None or total <= 0:
+            return
+        self.local_progress.setValue(int(min(1.0, done / total) * 1000))
+        self.local_label.setText(f"Downloading… {done / 1024 ** 3:.2f} of about {total / 1024 ** 3:.1f} GB")
+
+    @Slot(str, str)
+    def _on_install_done(self, model_id, error):
+        self._installing = False
+        if error:
+            self.local_label.setText(error)
+            self.local_btn.setEnabled(True)
+            self.local_combo.setEnabled(True)
+            self.local_progress.hide()
+            return
+        self.local_installed.emit(model_id)
+        self.accept()
+
+    def reject(self):
+        if self._installing:   # a download cannot be cut short safely; the dialog waits for it
+            return
+        super().reject()
+
+
 class ReaderTtsMixin:
     """Mixed into ``EpubReaderDialog``. State lives in ``_tts_*`` attributes, created lazily by ``_tts_ensure``."""
 
@@ -168,8 +359,8 @@ class ReaderTtsMixin:
         signals = _Signals(self)
         self._tts_signals = signals
         signals.play.connect(self._tts_do_play)
-        signals.pause.connect(lambda: self._tts_js("if(window.__glxTts){window.__glxTts.pause();}"))
-        signals.resume.connect(lambda: self._tts_js("if(window.__glxTts){window.__glxTts.play();}"))
+        signals.pause.connect(self._tts_do_pause)
+        signals.resume.connect(self._tts_do_resume)
         signals.stop.connect(self._tts_do_stop)
         signals.highlight.connect(self._tts_do_highlight)
         signals.state.connect(self._tts_on_state)
@@ -273,7 +464,9 @@ class ReaderTtsMixin:
     def _tts_play_pause(self):
         read = self._tts_read
         if read.state == tts_core.READ_IDLE:
-            self._tts_prepare_chapter()
+            mode = self._tts_prepare_chapter()
+            if mode == tts_core.MODE_LIVE and self._tts_offer_setup_if_needed():
+                return
             self._tts_start()
         else:
             read.toggle()
@@ -284,6 +477,11 @@ class ReaderTtsMixin:
             return
         self._tts_read.set_speed(value)
         self._tts_cfg_set(SPEED_KEY, float(value))
+        if self._tts_page() is None:
+            backend = getattr(self, '_tts_backend', None)
+            if backend is not None:
+                backend.set_rate(float(value))
+            return
         self._tts_js(f"if(window.__glxTts){{window.__glxTts.playbackRate={float(value)};}}")
 
     # ---- the chapter -------------------------------------------------------------------------------------
@@ -307,7 +505,11 @@ class ReaderTtsMixin:
         synth, info = (None, tts_core.resolve_tts_setup(config))
         if mode == tts_core.MODE_LIVE:
             try:
-                synth, info = tts_core.make_live_synth(config, getattr(self, '_output_dir', '') or '')
+                if self._tts_page() is None:   # the OS player may play some formats only (paplay / aplay: WAV)
+                    synth, info = tts_core.make_live_synth(config, getattr(self, '_output_dir', '') or '',
+                                                           formats=self._tts_playback().formats or None)
+                else:
+                    synth, info = tts_core.make_live_synth(config, getattr(self, '_output_dir', '') or '')
             except Exception as exc:
                 info = dict(info, ok=False, error=f"Text-to-speech is not available: {exc}")
         read.configure(synth, info)
@@ -388,8 +590,35 @@ class ReaderTtsMixin:
         except Exception:
             pass
 
+    def _tts_playback(self):
+        """The player for a reader without a WebEngine page (``tts_playback``), made on first use."""
+        backend = getattr(self, '_tts_backend', None)
+        if backend is None:
+            import tts_playback
+            backend = self._tts_backend = tts_playback.make_backend()
+        return backend
+
+    @Slot()
+    def _tts_do_pause(self):
+        if self._tts_page() is None:
+            self._tts_playback().pause()
+        else:
+            self._tts_js("if(window.__glxTts){window.__glxTts.pause();}")
+
+    @Slot()
+    def _tts_do_resume(self):
+        if self._tts_page() is None:
+            self._tts_playback().resume()
+        else:
+            self._tts_js("if(window.__glxTts){window.__glxTts.play();}")
+
     @Slot(str, float)
     def _tts_do_play(self, path, rate):
+        if self._tts_page() is None:
+            self._tts_now = (str(path), float(rate))
+            self._tts_playback().play(path, rate)
+            self._tts_poll.start()
+            return
         self._tts_allow_autoplay()
         self._tts_ended_seen = 0
         self._tts_now = (str(path), float(rate))   # what plays, and (from the poll) where: a re-render resumes it
@@ -404,6 +633,13 @@ class ReaderTtsMixin:
         into the new page by itself."""
         now = getattr(self, '_tts_now', None)
         if state == tts_core.READ_LOADING or not now:
+            return
+        if self._tts_page() is None:
+            # the OS / QMediaPlayer clip is not part of the page: it plays on; only the mark is redrawn
+            queue = getattr(self._tts_read, 'queue', None)
+            item = queue.current if (queue is not None and self._tts_read.mode == tts_core.MODE_LIVE) else None
+            if item is not None:
+                self._tts_do_highlight(item['n'])
             return
         path, _rate = now
         rate = float(getattr(self._tts_read, 'speed', _rate) or _rate)
@@ -421,6 +657,12 @@ class ReaderTtsMixin:
     @Slot()
     def _tts_do_stop(self):
         self._tts_poll.stop()
+        if self._tts_page() is None:
+            backend = getattr(self, '_tts_backend', None)
+            if backend is not None:
+                backend.stop()
+            self._tts_clear_text_mark()
+            return
         self._tts_js("try{if(window.__glxTts){window.__glxTts.pause();window.__glxTts=null;}}catch(e){}"
                      "var o=document.querySelectorAll('.glx-tts-now');"
                      "for(var i=0;i<o.length;i++){o[i].classList.remove('glx-tts-now');}")
@@ -429,6 +671,9 @@ class ReaderTtsMixin:
     def _tts_do_highlight(self, number):
         text = next((p['text'] for p in self._tts_read.paragraphs if p['n'] == number), '')
         if not text:
+            return
+        if self._tts_page() is None:
+            self._tts_mark_text_view(text)
             return
         row = self._current_row
 
@@ -449,8 +694,151 @@ class ReaderTtsMixin:
 
         self._tts_js(highlight_script(text), _after)
 
+    # ---- the QTextBrowser view (no WebEngine) ------------------------------------------------------------
+
+    def _tts_text_view(self):
+        reader = getattr(self, '_reader', None)
+        if reader is not None and hasattr(reader, 'setExtraSelections') and hasattr(reader, 'document'):
+            return reader
+        return None
+
+    def _tts_mark_text_view(self, text):
+        """Mark the paragraph that starts like ``text`` in the text view and scroll it to the middle."""
+        view = self._tts_text_view()
+        if view is None:
+            return False
+        from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor, QTextFormat
+        from PySide6.QtWidgets import QTextEdit
+
+        words = ' '.join(str(text).split())
+        doc = view.document()
+        cursor = None
+        for size in (60, 30, 12):
+            key = words[:size].strip()
+            if not key:
+                break
+            found = doc.find(key)
+            if not found.isNull():
+                cursor = found
+                break
+        if cursor is None:
+            view.setExtraSelections([])
+            return False
+        block = QTextCursor(cursor)
+        block.movePosition(QTextCursor.StartOfBlock)
+        block.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+        selection = QTextEdit.ExtraSelection()
+        selection.cursor = block
+        fmt = QTextCharFormat()
+        fmt.setBackground(QColor(255, 200, 60, 90))
+        fmt.setProperty(QTextFormat.FullWidthSelection, True)
+        selection.format = fmt
+        view.setExtraSelections([selection])
+        try:
+            start = QTextCursor(block)
+            start.clearSelection()
+            rect = view.cursorRect(start)
+            bar = view.verticalScrollBar()
+            target = bar.value() + rect.top() - max(0, view.viewport().height() // 3)
+            bar.setValue(max(bar.minimum(), min(bar.maximum(), target)))
+        except Exception:
+            pass
+        return True
+
+    def _tts_clear_text_mark(self):
+        view = self._tts_text_view()
+        if view is not None:
+            try:
+                view.setExtraSelections([])
+            except Exception:
+                pass
+
+    # ---- the "choose a voice" popup ----------------------------------------------------------------------
+
+    def _tts_offer_setup_if_needed(self):
+        """Open the voice setup popup when no TTS model is set (once per reader unless a voice is added).
+        True: the popup is open, reading starts from its choice."""
+        config = getattr(self, '_config', None) or {}
+        if getattr(self, '_tts_setup_dismissed', False) or not tts_voice_setup.tts_setup_needed(config):
+            return False
+        self._tts_offer_setup()
+        return True
+
+    def _tts_offer_setup(self):
+        dialog = TtsSetupDialog(self)
+        dialog.inworld_chosen.connect(self._tts_use_inworld)
+        dialog.local_installed.connect(self._tts_use_local)
+        dialog.other_chosen.connect(self._tts_open_pool)
+        dialog.rejected.connect(self._tts_setup_rejected)
+        self._tts_setup_dialog = dialog
+        dialog.open()
+        return dialog
+
+    @Slot()
+    def _tts_setup_rejected(self):
+        """"Not now": reading goes on as before (the main key, or the "no provider" message)."""
+        self._tts_setup_dismissed = True
+        if self._tts_read.synth is not None:
+            self._tts_start()
+        else:
+            self._tts_show_error((self._tts_read.setup or {}).get('error') or "No text-to-speech provider is set.")
+
+    def _tts_add_pool_entry(self, entry):
+        """Add (and enable) a voice in the Audio / TTS key pool and save the config like the key manager does."""
+        config = getattr(self, '_config', None)
+        if config is None:
+            config = self._config = {}
+        keys, _index = tts_voice_setup.add_tts_pool_entry(config, entry)
+        gui = self._tts_gui()
+        gui_config = getattr(gui, 'config', None) if gui is not None else None
+        if isinstance(gui_config, dict):
+            if gui_config is not config:
+                gui_config['tts_keys'] = [dict(k) for k in keys]
+                gui_config['use_tts_keys'] = True
+            try:
+                gui.use_tts_keys_var = True
+            except Exception:
+                pass
+        try:
+            from epub_library import _persist_config_via_parent
+            _persist_config_via_parent(self)
+        except Exception:
+            pass
+
+    def _tts_read_with_new_voice(self, label):
+        self._tts_setup_dismissed = False
+        self._tts_set_status(f"{label} added to the TTS key pool.")
+        mode = self._tts_prepare_chapter()
+        if mode == tts_core.MODE_LIVE and self._tts_read.synth is not None:
+            self._tts_start()
+
+    @Slot(str)
+    def _tts_use_inworld(self, api_key):
+        self._tts_add_pool_entry(tts_voice_setup.inworld_entry(api_key))
+        self._tts_read_with_new_voice("The Halgakos voice on Inworld")
+
+    @Slot(str)
+    def _tts_use_local(self, model_id):
+        self._tts_add_pool_entry(tts_voice_setup.local_voice_entry(model_id))
+        self._tts_read_with_new_voice("The local Halgakos voice")
+
     @Slot()
     def _tts_poll_page(self):
+        if self._tts_page() is None:
+            backend = getattr(self, '_tts_backend', None)
+            if backend is None:
+                return
+            state, error = backend.poll()
+            self._tts_now_time = backend.position()
+            if state == 'error':
+                self._tts_poll.stop()
+                self._tts_read.stop()
+                self._tts_show_error(error or "The audio could not be played.")
+            elif state == 'ended':
+                self._tts_poll.stop()
+                self._tts_read.clip_finished()
+            return
+
         def _cb(result):
             try:
                 ended, error = int(result[0]), str(result[1] or '')
@@ -515,6 +903,12 @@ class ReaderTtsMixin:
                 pass
             try:
                 self._tts_poll.stop()
+            except Exception:
+                pass
+        backend = getattr(self, '_tts_backend', None)
+        if backend is not None:
+            try:
+                backend.close()
             except Exception:
                 pass
 
