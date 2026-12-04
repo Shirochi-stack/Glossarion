@@ -129,7 +129,8 @@ class ReaderSettingsPage(ReaderPage):
 
         rows: list[ft.Control] = [self.lightweight_row, self.actions_column, ft.Divider(height=1)]
         rows += [section_header("Text & layout", key="rs-section-text"),
-                 ft.Container(content=ft.Row([ft.Text("Changes apply to", expand=True), self.scope_buttons]),
+                 ft.Container(content=ft.Row([ft.Text("Changes apply to", theme_style=ft.TextThemeStyle.BODY_LARGE,
+                                                          expand=True), self.scope_buttons]),
                               padding=ft.Padding.symmetric(horizontal=16, vertical=4)),
                  self.family, self.spacing_row, self.margin_row, self.turn_row, self.progress_row,
                  ft.Divider(height=1)]

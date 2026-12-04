@@ -129,8 +129,8 @@ class ReaderChrome:
         )
         self.back_button = _icon_button(ft.Icons.ARROW_BACK, "Back", on_back, "reader-back")
         self.search_button = _icon_button(ft.Icons.SEARCH, "Search", self._wrap(on_search), "reader-search")
-        glyph, self.settings_badge = settings_glyph()
-        self.settings_button = _icon_button(glyph, "Reader settings", self._wrap(on_settings), "reader-settings")
+        self.settings_glyph, self.settings_badge = settings_glyph()
+        self.settings_button = _icon_button(self.settings_glyph,"Reader settings", self._wrap(on_settings), "reader-settings")
         self.toc_button = _icon_button(ft.Icons.FORMAT_LIST_BULLETED, "Chapters", self._wrap(on_chapters),
                                        "reader-toc")
         self.bookmark_item = ft.PopupMenuItem(content=ADD_BOOKMARK, icon=ft.Icons.BOOKMARK_ADD_OUTLINED,
@@ -221,6 +221,9 @@ class ReaderChrome:
                        self.mode_button):
             button.icon_color = fg
         self.settings_badge.bgcolor = bg  # the cog sits on a disc of the bar colour, cut into the TT
+        # a Stack in an IconButton does not take its icon_color (the TT drew in the theme's grey): paint both icons
+        self.settings_glyph.controls[0].color = fg
+        self.settings_badge.content.color = fg
         for menu in (self.more_button, self.mode_button):
             menu.bgcolor = bg
         self.book_title.color = fg

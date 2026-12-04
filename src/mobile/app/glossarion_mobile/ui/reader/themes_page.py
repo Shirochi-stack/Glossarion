@@ -280,12 +280,14 @@ class ThemesPage(ReaderPage):
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             key="themes-preview",
         )
+        # a Checkbox label takes the app's DefaultTextStyle (dark red on a dark page): colour it from the palette
         dark_box = ft.Checkbox(label="Use dark interface (dark toolbar, etc)", value=rm.theme_dark(theme),
+                               label_style=ft.TextStyle(color=ft.Colors.ON_SURFACE),
                                disabled=not custom, on_change=lambda e: self.set_dark(bool(e.control.value)),
                                key="themes-dark")
         return [
-            head,
-            ft.Container(content=status, padding=ft.Padding.only(left=4, bottom=8)),
+            ft.Container(content=head, padding=ft.Padding.only(left=16)),  # clear of the list's divider
+            ft.Container(content=status, padding=ft.Padding.only(left=16, bottom=8)),
             section_header("Preview"),
             ft.Container(content=preview, padding=ft.Padding.only(left=8)),
             section_header("Colors"),

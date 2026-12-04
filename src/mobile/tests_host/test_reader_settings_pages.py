@@ -436,6 +436,28 @@ def test_a_light_custom_theme_gets_light_code_and_border_colours():
 
 
 @needs_flet
+def test_page_texts_outside_list_tiles_take_the_page_palette(novel):
+    """Emulator: a bare Text or a Checkbox label takes the app's DefaultTextStyle, not the page's nested theme, so
+    "Changes apply to", the slider titles and "Use dark interface" drew dark red on the dark page."""
+    import flet as ft
+
+    async def scenario():
+        screen = _screen(novel)
+        await screen.open()
+        page = screen.open_settings_page()
+        assert page.spacing_label.theme_style and page.margin_label.theme_style
+        scope_row = next(c for c in page.list_view.controls
+                         if isinstance(getattr(c, "content", None), ft.Row) and page.scope_buttons in c.content.controls)
+        assert scope_row.content.controls[0].value == "Changes apply to" and scope_row.content.controls[0].theme_style
+        themes = screen.open_themes_page()
+        box = _key(themes.detail, "themes-dark")
+        assert box.label_style is not None and box.label_style.color == ft.Colors.ON_SURFACE
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
 def test_the_dark_interface_flag_paints_the_bars_and_the_status_bar(novel):
     async def scenario():
         screen = _screen(novel)
@@ -665,6 +687,32 @@ def test_the_tablet_side_panel_does_not_keep_the_bars_up(novel, monkeypatch):
         assert await _until(lambda: not screen.chrome.visible, 2)
         screen._drawer_open = True  # the phone drawer still does
         assert screen._bars_held()
+        screen.dispose()
+
+    asyncio.run(scenario())
+
+
+@needs_flet
+def test_android_back_closes_the_chapters_drawer_and_keeps_the_bars(novel):
+    """Emulator: back with the drawer out hid the bars behind it and left the drawer open."""
+    async def scenario():
+        screen = _screen(novel)
+        await screen.open()
+        closed = []
+        close_drawer = screen._close_drawer
+
+        async def recording_close():
+            closed.append(True)
+            await close_drawer()
+
+        screen._close_drawer = recording_close
+        screen.set_bars(True)
+        screen._drawer_open = True
+        await screen._on_confirm_pop()
+        assert closed == [True] and not screen._drawer_open
+        assert screen.chrome.visible and not screen.disposed
+        await screen._on_confirm_pop()  # the next back hides the bars as before
+        assert not screen.chrome.visible
         screen.dispose()
 
     asyncio.run(scenario())

@@ -157,7 +157,8 @@ def slider_tile(title: Callable[[float], str], value: float, *, minimum: float, 
                 on_change_end: Callable[[float], Any], key: str) -> tuple:
     """``(row, label, slider)``: the value in the title (``title(value)``, updated while dragging) and a slider
     under it; ``on_change_end(value)`` when the drag ends."""
-    label = ft.Text(title(value))
+    # a bare Text takes the app's DefaultTextStyle, not the page palette (dark red on a dark page): a theme style
+    label = ft.Text(title(value), theme_style=ft.TextThemeStyle.BODY_LARGE)
     slider = ft.Slider(min=minimum, max=maximum, divisions=divisions, value=value, key=key,
                        on_change=lambda e: _relabel(label, title, e.control.value),
                        on_change_end=lambda e: call_handler(on_change_end, e.control.value))

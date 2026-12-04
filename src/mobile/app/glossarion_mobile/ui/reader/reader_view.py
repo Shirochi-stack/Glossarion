@@ -755,6 +755,10 @@ class ReaderScreen(Screen):
         if self.pages:  # a full-screen page (Settings, Themes, Search): back to what is under it
             self.close_page()
             should_pop = False
+        elif self._drawer_open:  # the chapters drawer: back closes it (it hid the bars behind it and stayed out)
+            await self._close_drawer()
+            self._bars_touched()
+            should_pop = False
         elif self.selection.visible:
             self.selection.hide()
             await self._js(bridge.js_call("clearSelection"))

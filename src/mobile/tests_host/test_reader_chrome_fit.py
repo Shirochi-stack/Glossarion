@@ -81,6 +81,11 @@ def test_the_top_bar_is_back_then_search_mode_settings_chapters_more_over_the_bo
     glyph = chrome.settings_button.icon  # TT with a small cog over its corner
     assert isinstance(glyph, ft.Stack) and glyph.controls[0].icon == ft.Icons.FORMAT_SIZE
     assert chrome.settings_badge.content.icon == ft.Icons.SETTINGS
+    # the Stack does not take the button's icon_color, so both icons get the bar's icon colour (emulator: the TT
+    # drew in the theme grey next to the other icons)
+    chrome.set_colours("#2e2e2e", "#d4d4d4", dark=True)
+    assert chrome.settings_button.icon_color == "#d4d4d4"
+    assert glyph.controls[0].color == "#d4d4d4" and chrome.settings_badge.content.color == "#d4d4d4"
     assert chrome.toc_button.icon == ft.Icons.FORMAT_LIST_BULLETED
     assert chrome.more_button.icon == ft.Icons.MORE_VERT and chrome.mode_button.icon == ft.Icons.TRANSLATE
     # row 2 is the book title, in a title style
