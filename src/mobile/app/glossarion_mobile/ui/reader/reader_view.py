@@ -1490,6 +1490,7 @@ class ReaderScreen(Screen):
         if self.tts.visible:
             self.tts.close()
         else:
+            self.tts.set_width(self._size()[0])   # capped and centred on a wide window
             self.tts.show_strip(True)
             self.tts.set_bottom(BOTTOM_BAR_HEIGHT)
 
@@ -2695,6 +2696,9 @@ class ReaderScreen(Screen):
             log.debug("wakelock unavailable", exc_info=True)
 
     def _on_width(self, _value: Any = None) -> None:
+        tts = getattr(self, "tts", None)
+        if tts is not None:
+            tts.set_width(self._size()[0])
         if self.session is None or self.state != "ready":
             return
         layout = self._effective_layout()

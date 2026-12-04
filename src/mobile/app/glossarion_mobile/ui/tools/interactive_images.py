@@ -723,7 +723,7 @@ class InteractiveImagesScreen(Screen):
         self.media = ft.Dropdown(
             label="Media", dense=True, width=300, key="ix-media",
             value=core.normalize_media(self.ctx.config_snapshot().get(MEDIA_KEY)),
-            options=[ft.DropdownOption(key=v, text=label) for v, label in core.MEDIA_OPTIONS],
+            options=[ft.DropdownOption(key=v, text=label) for v, label in core.media_options()],
             on_select=lambda e: self.set_value(MEDIA_KEY, e.control.value))
         self._sync_media()
         return self._page([
@@ -1026,16 +1026,18 @@ class InteractiveImagesScreen(Screen):
         self.tts_switch = toggle(value=bool(values[TTS_KEY]), key=f"ix-{TTS_KEY}",
                                  on_change=lambda e: self.set_value(TTS_KEY, bool(e.control.value)))
         voice_tiles, _voice_map = schema_tiles(self.ctx, ("tts_voice", "tts_model", "tts_audio_format"))
+        # the TTS keys button sits right next to the toggle (as in the PySide6 dialog)
+        keys_button = ft.TextButton(content="🔑 TTS keys", icon=ft.Icons.KEY, key="ix-tts-keys",
+                                    on_click=lambda e: self.ctx.go(*TTS_KEYS_ROUTE))
         return card("Narration (TTS)", [
-            switch_row(self.tts_switch, "Enable TTS"),
+            switch_row(self.tts_switch, "Enable TTS", trailing=[keys_button], expand_label=False,
+                       key="ix-tts-row"),
             hint_text("Each chapter also gets a narration audio file (MP3) in the audio folder next to the images, "
                       "embedded in the EPUB. A chapter without audio is read aloud live by the reader through the "
                       "same TTS key pool. The voice, model and format are the Audio output mode's; a key in "
                       "the TTS pool can carry its own model, voice, provider and endpoint (Inworld, "
                       "OpenAI-compatible or local servers, Gemini, Google Cloud)."),
             *voice_tiles,
-            ft.Row([ft.TextButton(content="🔑 TTS keys", icon=ft.Icons.KEY, key="ix-tts-keys",
-                                  on_click=lambda e: self.ctx.go(*TTS_KEYS_ROUTE))]),
         ], icon="RECORD_VOICE_OVER", key="ix-tts-card")
 
     def _sync_media(self) -> None:

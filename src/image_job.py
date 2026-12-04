@@ -59,6 +59,37 @@ GENERATIVE_MODE_SENTINEL = "__generative_mode__"
 GENERATIVE_PROMPT_ATTR = "_generative_prompt_override"
 
 
+def configure_tts_key_pool(config, log=None, only_if_changed=False):
+    """The Audio / TTS key pool (context "tts") from ``config``: env USE_TTS_KEYS / TTS_API_KEYS and the in-memory
+    pool. ``only_if_changed``: leave a pool already set up with the same keys alone (its rotation and cooldown state
+    stay; the readers' read-aloud asks on every chapter load while a job may be running)."""
+    import json
+
+    log = log or (lambda *a, **k: None)
+    try:
+        from unified_api_client import UnifiedClient
+        tts_keys_enabled = bool(config.get('use_tts_keys', False))
+        tts_keys = config.get('tts_keys', []) or []
+        flag, payload = ('1' if tts_keys_enabled else '0'), json.dumps(tts_keys)
+        if (only_if_changed and os.environ.get('USE_TTS_KEYS') == flag and os.environ.get('TTS_API_KEYS') == payload
+                and (not (tts_keys_enabled and tts_keys) or getattr(UnifiedClient, '_tts_key_pool', None) is not None)):
+            return
+        os.environ['USE_TTS_KEYS'] = flag
+        os.environ['TTS_API_KEYS'] = payload
+        if tts_keys_enabled and tts_keys:
+            UnifiedClient.set_in_memory_tts_keys(
+                tts_keys,
+                force_rotation=config.get('force_key_rotation', True),
+                rotation_frequency=config.get('rotation_frequency', 1),
+            )
+            log(f"[AudioTTS] Key pool ENABLED for audio output ({len(tts_keys)} keys)")
+        else:
+            UnifiedClient.clear_in_memory_tts_keys()
+            if tts_keys_enabled:
+                log("[AudioTTS] Enabled but no keys configured")
+    except Exception:
+        pass
+
 
 class _SkipTitle(Exception):
     """Graceful stop: save the image translation without requesting its title translation."""
@@ -245,25 +276,7 @@ class ImageJobMixin:
             pass
 
         # Configure Audio / TTS key pool for audio output mode (context "tts").
-        try:
-            from unified_api_client import UnifiedClient
-            tts_keys_enabled = bool(self.config.get('use_tts_keys', False))
-            tts_keys = self.config.get('tts_keys', []) or []
-            os.environ['USE_TTS_KEYS'] = '1' if tts_keys_enabled else '0'
-            os.environ['TTS_API_KEYS'] = json.dumps(tts_keys)
-            if tts_keys_enabled and tts_keys:
-                UnifiedClient.set_in_memory_tts_keys(
-                    tts_keys,
-                    force_rotation=self.config.get('force_key_rotation', True),
-                    rotation_frequency=self.config.get('rotation_frequency', 1),
-                )
-                self.append_log(f"[AudioTTS] Key pool ENABLED for audio output ({len(tts_keys)} keys)")
-            else:
-                UnifiedClient.clear_in_memory_tts_keys()
-                if tts_keys_enabled:
-                    self.append_log("[AudioTTS] Enabled but no keys configured")
-        except Exception:
-            pass
+        configure_tts_key_pool(self.config, self.append_log)
 
     def _process_image_file(self, image_path, combined_output_dir=None):
         """Process a single image file using the direct image translation API with progress tracking"""

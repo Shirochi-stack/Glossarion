@@ -304,3 +304,117 @@ def test_stop_then_start_builds_a_fresh_queue_and_reads_a_prefetched_paragraph(t
         time.sleep(0.01)
     assert played and not errors and read.queue is not first_queue
     read.close()
+
+
+# ---- review fixes ------------------------------------------------------------------------------------------------
+
+def _wav(frames=b'\x00\x01' * 50, rate=24000):
+    import io
+    import wave
+    out = io.BytesIO()
+    with wave.open(out, 'wb') as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(rate)
+        writer.writeframes(frames)
+    return out.getvalue()
+
+
+class GeminiLikeClient(FakeClient):
+    """What ``_text_to_speech_gemini`` does: any path that is not .wav / .pcm is written as ``<stem>.wav`` (WAV)."""
+
+    def text_to_speech(self, text, output_path, voice=None, audio_format=None):
+        with self.lock:
+            self.calls.append((text, voice, audio_format))
+        if os.path.splitext(output_path)[1].lower() not in ('.wav', '.pcm'):
+            output_path = os.path.splitext(output_path)[0] + '.wav'
+        os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
+        with open(output_path, 'wb') as handle:
+            handle.write(_wav())
+        return output_path
+
+
+def test_chapter_audio_uses_the_path_a_gemini_key_really_wrote(tmp_path):
+    """Review finding: Gemini renamed ``ch.wav.part0`` to ``ch.wav.wav`` and the chapter failed with FileNotFoundError."""
+    client = GeminiLikeClient()
+    html = '<body><p>Mira walked.</p></body>'
+    status, rel, error = tts_core.chapter_audio(client, html, str(tmp_path), 'ch', ext='wav')
+    assert (status, rel, error) == ('tts_completed', 'audio/ch.wav', '')
+    # asked for mp3, got WAV: the file is named by what it is
+    status, rel, error = tts_core.chapter_audio(client, html, str(tmp_path), 'ch2', ext='mp3')
+    assert (status, rel, error) == ('tts_completed', 'audio/ch2.wav', '')
+    assert (tmp_path / rel).read_bytes()[:4] == b'RIFF'
+    assert sorted(os.listdir(tmp_path / 'audio')) == ['ch.wav', 'ch2.wav']      # no orphan parts
+
+
+def test_chapter_audio_chunks_and_joins_wav_parts(tmp_path):
+    client = GeminiLikeClient()
+    paragraphs = ''.join(f'<p>{"w" * 900}{i}.</p>' for i in range(5))
+    status, rel, _ = tts_core.chapter_audio(client, f'<body>{paragraphs}</body>', str(tmp_path), 'ch', ext='wav',
+                                            chunk_chars=2000)
+    assert status == 'tts_completed' and len(client.calls) == 3 and rel == 'audio/ch.wav'
+    import io
+    import wave
+    with wave.open(io.BytesIO((tmp_path / rel).read_bytes()), 'rb') as reader:
+        assert reader.getnframes() == 3 * 50
+    assert os.listdir(tmp_path / 'audio') == ['ch.wav']
+
+
+def test_a_long_chapter_in_a_format_that_cannot_be_joined_fails_before_any_request(tmp_path):
+    client = FakeClient()
+    paragraphs = ''.join(f'<p>{"w" * 900}{i}.</p>' for i in range(5))
+    status, rel, error = tts_core.chapter_audio(client, f'<body>{paragraphs}</body>', str(tmp_path), 'ch', ext='flac',
+                                                chunk_chars=2000)
+    assert status == 'failed' and 'mp3' in error and client.calls == []
+    # a short chapter is still one request in any format
+    assert tts_core.chapter_audio(client, '<body><p>Hi.</p></body>', str(tmp_path), 'c2', ext='flac')[0] == 'tts_completed'
+
+
+def test_queue_clip_follows_the_returned_path_and_cleans_up_a_failed_temp(tmp_path):
+    client = GeminiLikeClient()
+    paragraphs = [{'n': 1, 'text': 'one'}, {'n': 2, 'text': 'two'}]
+    queue = tts_core.TtsQueue(paragraphs, lambda text, out: client.text_to_speech(text, out), str(tmp_path),
+                              ext='mp3', prefetch=0)
+    path = queue.clip(0)
+    assert path.endswith('.wav') and open(path, 'rb').read(4) == b'RIFF'
+    assert queue.clip(0) == path and len(client.calls) == 1            # the cache finds the .wav clip
+    queue.close()
+
+    def broken(text, out):
+        with open(out, 'wb') as handle:
+            handle.write(b'partial')
+        raise RuntimeError('provider down')
+
+    queue = tts_core.TtsQueue(paragraphs, broken, str(tmp_path), ext='mp3', prefetch=0)
+    with pytest.raises(RuntimeError):
+        queue.clip(1)
+    queue.close()
+    assert not [n for n in os.listdir(tmp_path) if '.tmp' in n]
+
+
+def test_extension_follows_the_pool_entry_not_the_process_google_key(monkeypatch):
+    """Review finding: GEMINI_API_KEY (the main key after a translation) made an OpenAI / Inworld pool write WAV."""
+    monkeypatch.setenv('GEMINI_API_KEY', 'AIza-main')
+    client = FakeClient()
+
+    def pool(**entry):
+        return {'use_tts_keys': True, 'tts_keys': [dict({'api_key': 'sk-x', 'enabled': True}, **entry)]}
+
+    assert tts_core.preferred_tts_audio_extension(pool(model='gpt-4o-mini-tts'), client) == 'mp3'
+    assert tts_core.preferred_tts_audio_extension(pool(tts_provider='inworld'), client) == 'mp3'
+    assert tts_core.preferred_tts_audio_extension(pool(tts_provider='openai'), client) == 'mp3'
+    assert tts_core.preferred_tts_audio_extension(pool(api_key='AIza-pool'), client) == 'wav'
+    assert tts_core.preferred_tts_audio_extension(pool(model='gemini-2.5-flash-preview-tts'), client) == 'wav'
+    # no pool: the process keys still count (the Audio output mode's rule)
+    assert tts_core.preferred_tts_audio_extension({}, client) == 'wav'
+
+
+def test_join_audio_parts_by_what_the_parts_are():
+    id3 = b'ID3\x03\x00\x00\x00\x00\x00\x00'
+    assert tts_core.join_audio_parts([id3 + b'A', id3 + b'B'])[1] == 'mp3'
+    data, kind = tts_core.join_audio_parts([_wav(), _wav()])
+    assert kind == 'wav' and data[:4] == b'RIFF'
+    with pytest.raises(ValueError):
+        tts_core.join_audio_parts([id3 + b'A', _wav()])
+    with pytest.raises(ValueError):
+        tts_core.join_audio_parts([_wav(rate=24000), _wav(rate=16000)])

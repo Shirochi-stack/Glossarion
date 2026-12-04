@@ -768,6 +768,66 @@ def test_a_clip_whose_gif_conversion_failed_is_still_exportable_and_logged(tmp_p
     assert len(ipc.open_targets(str(out), row)['videos']) == 1
 
 
+def test_gif_mode_without_opencv_refuses_before_any_paid_request(tmp_path, monkeypatch):
+    out = _book(tmp_path, 1)
+    monkeypatch.setattr(iim, 'gif_conversion_available', lambda: False)
+    config = dict(CONFIG, interactive_images_media='gifs')
+    log = []
+    result, logs = _run(out, config, log, tmp_path)
+    assert result.errors == ['no gif conversion'] and not log
+    assert any('needs OpenCV' in line for line in logs)
+    # the dropdown says so too (both apps read core.media_options)
+    labels = dict(core.media_options())
+    assert labels['images'] == 'Images' and 'needs OpenCV' in labels['gifs'] and 'needs OpenCV' in labels['mixed']
+    assert core.normalize_media(labels['gifs']) == 'gifs' and core.normalize_media(labels['mixed']) == 'mixed'
+
+
+def test_failed_chapter_keeps_its_clip_listed_and_a_retry_converts_it_without_a_new_request(tmp_path, monkeypatch):
+    out = _book(tmp_path, 1)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    real = iim.video_to_gif
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('unreadable clip')
+
+    monkeypatch.setattr(iim, 'video_to_gif', broken)
+    config = dict(CONFIG, interactive_images_media='gifs', nanogpt_video_resolution='240p')
+    log = []
+    result, logs = _run(out, config, log, scratch)
+    assert result.failed == 1 and _kinds(log).count('video') == 1
+    model = ipc.open_progress(str(out), ipc.glossary_skip_rules(config))
+    row = ipc.image_rows(model)[0]
+    assert row.status == 'failed'
+    assert [os.path.basename(p) for p in ipc.videos_for_rows(str(out), [row])] == ['Glossarion_ch001_1.mp4']
+    # the retry converts the kept clip: no second paid video request
+    monkeypatch.setattr(iim, 'video_to_gif', real)
+    log.clear()
+    result, logs = _run(out, config, log, scratch, keys=[_key(1)])
+    assert result.completed == 1 and _kinds(log).count('video') == 0, logs
+    assert any('reusing the kept clip' in line for line in logs)
+    assert (out / 'Interactive_Images' / 'Glossarion_ch001_1.gif').is_file()
+    assert (out / 'Interactive_Images' / 'videos' / 'Glossarion_ch001_1.mp4').is_file()
+
+
+def test_text_check_rejection_keeps_the_paid_clips(tmp_path, monkeypatch):
+    out = _book(tmp_path, 1)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    real = core.check_text_unchanged
+
+    def final_check_fails(original, latest):   # the check after the GIFs are placed
+        return (False, 'test') if '.gif' in str(latest) else real(original, latest)
+
+    monkeypatch.setattr(core, 'check_text_unchanged', final_check_fails)
+    config = dict(CONFIG, interactive_images_media='gifs', nanogpt_video_resolution='240p')
+    result, logs = _run(out, config, [], scratch)
+    assert result.rejected == 1, logs
+    assert (out / 'Interactive_Images' / 'videos' / 'Glossarion_ch001_1.mp4').is_file()
+    model = ipc.open_progress(str(out), ipc.glossary_skip_rules(config))
+    assert len(ipc.videos_for_rows(str(out), ipc.image_rows(model))) == 1
+
+
 def test_nanogpt_gif_client_sends_the_reference_image_and_logs_its_clamp(monkeypatch):
     import unified_api_client as uac
 
@@ -794,10 +854,39 @@ def test_nanogpt_gif_client_sends_the_reference_image_and_logs_its_clamp(monkeyp
         client._send_nanogpt_video(messages, 'nan/seedance-video', 'http://x', 'k', 'r')
     assert sent['imageDataUrl'] == 'data:image/png;base64,AAAA' and sent['resolution'] == '1080p'
     assert any('using 1080p' in note for note in notes) and any('image-to-video' in note for note in notes)
-    # the Video output mode is unchanged: no image, its own resolution as chosen
+    # the Video output mode sends no image, and its resolution from the shared list is clamped too
     sent.clear()
     plain = object.__new__(uac.UnifiedClient)
     monkeypatch.setenv('NANOGPT_VIDEO_RESOLUTION', '2160p')
     with pytest.raises(Exception):
         plain._send_nanogpt_video(messages, 'nan/seedance-video', 'http://x', 'k', 'r')
-    assert 'imageDataUrl' not in sent and sent['resolution'] == '2160p'
+    assert 'imageDataUrl' not in sent and sent['resolution'] == '1080p'
+    sent.clear()
+    monkeypatch.setenv('NANOGPT_VIDEO_RESOLUTION', '720p')
+    with pytest.raises(Exception):
+        plain._send_nanogpt_video(messages, 'nan/seedance-video', 'http://x', 'k', 'r')
+    assert sent['resolution'] == '720p'
+
+
+def test_nanogpt_gif_client_shrinks_a_large_reference_image(monkeypatch):
+    import unified_api_client as uac
+
+    sent = {}
+
+    def post(url, json=None, **kwargs):
+        sent.update(json)
+        raise RuntimeError('stop')
+
+    import requests
+    monkeypatch.setattr(requests, 'post', post)
+    monkeypatch.setattr(uac.UnifiedClient, '_is_stop_requested', lambda self: False)
+    monkeypatch.setattr(uac.UnifiedClient, '_shrink_nanogpt_image_data_url',
+                        lambda self, url, force_webp=False: 'data:image/webp;base64,SMALL')
+    client = object.__new__(uac.UnifiedClient)
+    client._force_video_output_mode = True
+    client._forced_video_duration, client._forced_video_resolution = '5s', '480p'
+    messages = [{'role': 'user', 'content': [{'type': 'text', 'text': 'a gate'},
+                                             {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,BIG'}}]}]
+    with pytest.raises(Exception):
+        client._send_nanogpt_video(messages, 'nan/seedance-video', 'http://x', 'k', 'r')
+    assert sent['imageDataUrl'] == 'data:image/webp;base64,SMALL'

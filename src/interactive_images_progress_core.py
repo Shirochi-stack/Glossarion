@@ -653,6 +653,24 @@ def set_status(path, key, status, error=''):
     mutate(path, apply)
 
 
+def set_failed_with_clips(path, key, error, clip_records):
+    """Mark a chapter failed (like :func:`set_status`) and keep the records of its paid clips (``video`` set, no GIF)
+    in the entry's ``images``, after the earlier records of other files, so Export videos and the gallery still list
+    the clips. An earlier record of the same clip is replaced."""
+    clip_records = [dict(record) for record in clip_records or () if isinstance(record, dict) and record.get('video')]
+
+    def apply(data):
+        entry = data.setdefault('chapters', {}).setdefault(key, {})
+        entry['status'] = 'failed'
+        entry['error'] = error
+        if clip_records:
+            names = {os.path.basename(str(record['video'])) for record in clip_records}
+            earlier = [record for record in entry.get('images') or () if isinstance(record, dict)
+                       and os.path.basename(str(record.get('video') or '')) not in names]
+            entry['images'] = earlier + clip_records
+    mutate(path, apply)
+
+
 # ---------------------------------------------------------------------------------------------
 # TTS narration (Enable TTS): a per-chapter record kept under the progress file's own ``tts`` key, with the
 # Audio output mode's status vocabulary (tts_status: no_tts / in_progress / tts_completed / failed; tts_file,
@@ -669,6 +687,16 @@ def set_tts(path, key, record):
     """Store a chapter's TTS record (``tts_status`` / ``tts_file`` / ``tts_at`` / ``tts_error``)."""
     def apply(data):
         data.setdefault('tts', {})[key] = dict(record)
+    mutate(path, apply)
+
+
+def clear_tts_in_progress(path, key):
+    """Drop a chapter's TTS record when it is still ``in_progress`` (a stopped narration: pending again)."""
+    def apply(data):
+        records = data.get('tts')
+        record = records.get(key) if isinstance(records, dict) else None
+        if isinstance(record, dict) and record.get('tts_status') == 'in_progress':
+            records.pop(key, None)
     mutate(path, apply)
 
 
@@ -824,7 +852,10 @@ def strip_chapter_file(chapter_path):
         return False
     if not core.has_injections(html):
         return False
-    stripped = core.strip_injections(html)
+    # the images go; the narration player stays (Reset TTS removes it)
+    stripped = core.carry_audio(html, core.strip_injections(html))
+    if stripped == html:
+        return False
     ok, _hint = core.check_text_unchanged(html, stripped)
     if not ok:
         return False

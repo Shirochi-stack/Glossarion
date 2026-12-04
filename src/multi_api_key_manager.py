@@ -6706,7 +6706,7 @@ class MultiAPIKeyDialog(QDialog):
         clear_delay_callback, test_callback, enable_callback, disable_callback,
         remove_callback, clear_all_callback=None, index_resolver=None,
         configure_contexts_callback=None, anchor_tree=None, anchor_item=None,
-        set_instance_callback=None
+        set_instance_callback=None, edit_tts_callback=None
     ):
         """Shared context menu for every API key tree (*set_instance_callback*: the selected keys'
         multi-instance number).
@@ -6764,6 +6764,8 @@ class MultiAPIKeyDialog(QDialog):
             menu.addAction("🧩 Custom Request Parameters").triggered.connect(
                 lambda i=key_index: configure_parameters_callback(i)
             )
+            if edit_tts_callback:   # the Audio / TTS pool: the entry's own provider and voice
+                menu.addAction("🔊 TTS Provider / Voice…").triggered.connect(lambda i=key_index: edit_tts_callback(i))
             menu.addSeparator()
 
         menu.addAction(selected_label("🎯 Set Output Token Limit")).triggered.connect(set_limit_callback)
@@ -12372,8 +12374,47 @@ class MultiAPIKeyDialog(QDialog):
             disable_callback=lambda: self._dedicated_disable_selected(pool_name),
             remove_callback=lambda: self._dedicated_remove_selected(pool_name),
             clear_all_callback=lambda: self._dedicated_clear_all(pool_name),
+            edit_tts_callback=(lambda i: self._dedicated_edit_tts_voice(pool_name, i)) if pool_name == 'tts' else None,
             **anchor,
         )
+
+    def _dedicated_edit_tts_voice(self, pool_name: str, key_index: int, ask=None):
+        """Edit an existing Audio / TTS entry's provider and voice in place (the Add form's two fields; the Flet key
+        editor edits the same ones). ``ask(kind, title, label, choices_or_text, current_index)`` replaces the
+        input dialogs in tests."""
+        keys = self._dedicated_keys(pool_name)
+        if not (0 <= key_index < len(keys)):
+            return False
+        entry = keys[key_index]
+        labels = [label for label, _value in key_pool_service.TTS_PROVIDER_LABELS]
+        values = [value for _label, value in key_pool_service.TTS_PROVIDER_LABELS]
+        current = str(entry.get('tts_provider') or '').strip().lower()
+        index = values.index(current) if current in values else 0
+
+        def default_ask(kind, title, label, data, current_index=0):
+            if kind == 'item':
+                return QInputDialog.getItem(self, title, label, data, current_index, False)
+            return QInputDialog.getText(self, title, label, QLineEdit.Normal, data)
+
+        ask = ask or default_ask
+        label, ok = ask('item', "TTS Provider", "Provider of this key:", labels, index)
+        if not ok:
+            return False
+        voice, ok = ask('text', "TTS Voice", "Voice id (blank = the TTS voice setting):",
+                        str(entry.get('tts_voice') or ''), 0)
+        if not ok:
+            return False
+        provider = key_pool_service.tts_provider_from_label(label)
+        voice = str(voice or '').strip()
+        for name, value in (('tts_provider', provider), ('tts_voice', voice)):
+            if value:
+                entry[name] = value
+            else:
+                entry.pop(name, None)   # written only when set, like the Add form
+        self._dedicated_set_keys(pool_name, keys)
+        self._dedicated_load_keys(pool_name)
+        self._dedicated_status(pool_name, f"TTS provider / voice updated for key #{key_index + 1}")
+        return True
 
     def _dedicated_change_model_for_selected(self, pool_name: str):
         spec = self._dedicated_pool_spec(pool_name)

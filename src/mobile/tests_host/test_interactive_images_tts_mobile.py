@@ -80,9 +80,24 @@ def test_the_tts_keys_button_opens_the_tts_key_pool(tmp_path):
             assert button is not None and "TTS" in button.content
             button.on_click(None)
             assert ctx.navigated[-1] == ("settings.keys.pool", {"pool": "tts"}, None)
+            # right next to the Enable TTS toggle (as in the PySide6 dialog), not on a row of its own
+            row = _gif()._find(screen.tabs, "ix-tts-row")
+            assert row is not None and row.controls[0] is screen.tts_switch and row.controls[-1] is button
+            assert not getattr(row.controls[1], "expand", None)       # the label does not push the button away
         finally:
             screen.dispose()
     asyncio.run(scenario())
+
+
+def test_generate_all_picks_up_a_chapter_left_in_progress(tmp_path):
+    from types import SimpleNamespace
+
+    from glossarion_mobile.ui.library.images_tab import TtsPanel
+
+    rows = [SimpleNamespace(key=k, status=s) for k, s in
+            (("a", "pending"), ("b", "in_progress"), ("c", "tts_completed"), ("d", "failed"), ("e", "skipped"))]
+    panel = SimpleNamespace(view=SimpleNamespace(tts_rows=rows), selected=set())
+    assert [r.key for r in TtsPanel.targets(panel, "generate")] == ["a", "b", "d"]
 
 
 def test_the_voice_is_the_shared_tts_voice_setting(tmp_path):

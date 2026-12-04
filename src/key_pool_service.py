@@ -651,8 +651,9 @@ def validate_entry(entry, pool='main'):
 
 def _duplicate_identity(entry):
     """What makes two entries the same key for a pool: the API key, the model and where / how the
-    request is sent (individual endpoint + API version, Google credentials). ``None`` for an
-    encrypted (``ENC:``) key, which cannot be compared."""
+    request is sent (individual endpoint + API version, Google credentials), and for an Audio / TTS entry its
+    provider and voice (the same key with another voice is another entry; both are empty in every other pool).
+    ``None`` for an encrypted (``ENC:``) key, which cannot be compared."""
     get = entry.get if isinstance(entry, dict) else (lambda name, default=None: getattr(entry, name, default))
     api_key = str(get('api_key') or '').strip()
     if api_key.startswith('ENC:'):
@@ -661,7 +662,8 @@ def _duplicate_identity(entry):
     endpoint = str(get('azure_endpoint') or '').strip() if use_endpoint else ''
     version = str(get('azure_api_version') or '').strip() if use_endpoint else ''
     return (api_key, str(get('model') or '').strip(), use_endpoint, endpoint, version,
-            str(get('google_credentials') or '').strip())
+            str(get('google_credentials') or '').strip(), str(get('tts_provider') or '').strip().lower(),
+            str(get('tts_voice') or '').strip())
 
 
 def find_duplicate_key(keys, entry):

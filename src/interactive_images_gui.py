@@ -68,7 +68,7 @@ def image_workers_label(value):
 
 def media_label(value):
     """The dropdown text of a stored Media value: ``Images``, ``GIFs (experimental, expensive)`` or ``Mixed ...``."""
-    return dict(core.MEDIA_OPTIONS)[core.normalize_media(value)]
+    return dict(core.media_options())[core.normalize_media(value)]
 
 
 #: The Video output mode's two settings, which GIF mode shares: config key -> (owner attribute, Other Settings
@@ -101,11 +101,13 @@ def set_tts_setting(owner, key, env, text):
     Audio output mode's own settings, one value whichever screen changes it."""
     text = str(text or '').strip()
     try:
-        _config(owner)[key] = text
+        config = _config(owner)
+        old = str(config.get(key) or '').strip()
+        config[key] = text
         if text:
             os.environ[env] = text
-        else:
-            os.environ.pop(env, None)
+        elif old and os.environ.get(env) == old:
+            os.environ.pop(env, None)   # only the value this setting put there: a user's own env var stays
     except Exception:
         pass
 
@@ -1103,7 +1105,7 @@ class InteractiveImagesDialog(QDialog):
         media_row.addWidget(QLabel("Media:"))
         self.media_combo = QComboBox()
         self.media = _house_combo(self.media_combo)
-        self.media_combo.addItems([label for _value, label in core.MEDIA_OPTIONS])
+        self.media_combo.addItems([label for _value, label in core.media_options()])
         self.media_combo.setCurrentText(media_label(config.get('interactive_images_media', 'images')))
         self.media.setFixedWidth(260)
         self.media.setToolTip("Images: pictures from the image model, as always.\n"

@@ -75,7 +75,7 @@ def test_media_dropdown_is_in_the_profile_tab_and_defaults_to_images(tmp_path):
         try:
             assert screen.media.value == "images"
             assert [(o.key, o.text) for o in screen.media.options] == [
-                (v, label) for v, label in core.MEDIA_OPTIONS]
+                (v, label) for v, label in core.media_options()]
             assert "experimental" in screen.media.options[1].text and "experimental" in screen.media.options[2].text
             assert _find(screen.tabs, "ix-media") is screen.media
             assert screen.set_value(MEDIA, "mixed") == "mixed" and store.get((MEDIA,)) == "mixed"
@@ -388,4 +388,31 @@ def test_gallery_marks_gifs_and_exports_a_clip(tmp_path):
         plain = gallery.open_viewer(still)
         assert not _find(plain.sheet, "ixg-viewer-export-video").visible
         assert not _find(plain.sheet, "ixg-viewer-export-gif").visible
+    asyncio.run(scenario())
+
+
+# ---- the Video output mode's tiles mark their pick as chosen for GIFs (desktop Other Settings does the same) --------
+
+
+def test_video_mode_tiles_mark_the_pick_as_chosen_for_gif_mode(tmp_path):
+    ms = _load("_glossarion_ms_helpers_gif", "test_mobile_settings.py")
+
+    async def scenario():
+        from glossarion_mobile.ui.settings.schema_access import SchemaAccess
+        from glossarion_mobile.ui.settings.tiles import make_tile
+
+        schema = SchemaAccess()
+        store = ms._memory_store(tmp_path, {}, schema)
+        _conn, session = ms._fake_session("android")
+        ctx = ms._ctx(store, schema, session.page)
+        tile = make_tile(schema.spec(core.VIDEO_DURATION_KEY), ctx)
+        assert tile.apply("60")
+        config = store.snapshot()
+        assert config[core.VIDEO_CHOSEN_KEY] == [core.VIDEO_DURATION_KEY]
+        assert core.video_value(config, core.VIDEO_DURATION_KEY) == "60"   # not the GIF default of 5 s
+        tile = make_tile(schema.spec(core.VIDEO_RESOLUTION_KEY), ctx)
+        assert tile.apply("720p")
+        config = store.snapshot()
+        assert config[core.VIDEO_CHOSEN_KEY] == [core.VIDEO_DURATION_KEY, core.VIDEO_RESOLUTION_KEY]
+        assert core.video_value(config, core.VIDEO_RESOLUTION_KEY) == "720p"
     asyncio.run(scenario())

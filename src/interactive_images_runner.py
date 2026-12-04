@@ -1037,6 +1037,12 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
             "main model)")
         result.errors.append('no video model')
         return result
+    if (wants_images and any(media_plan.get(chapter.key) == 'gif' for chapter in work)
+            and not iim.gif_conversion_available()):
+        # every clip would be paid for and then fail to become a GIF
+        log(f"❌ Interactive Images: {iim.NO_GIF_CONVERSION_MESSAGE}")
+        result.errors.append('no gif conversion')
+        return result
     if keys is None:
         for chapter in skipped_here:
             log(f"⏭️ Interactive Images {chapter.key} skipped: {chapter.skip_reason}")
@@ -1201,9 +1207,15 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
 # Enable TTS: a narration file per chapter (the Audio output mode's text-to-speech through the Audio / TTS pool)
 # ---------------------------------------------------------------------------------------------
 
-def configure_tts_key_pool(config, log):
-    """The Audio / TTS key pool from the config (``image_job``'s own setup, shared with the Audio output mode)."""
-    configure_image_key_pool(config, log)
+def configure_tts_key_pool(config, log, only_if_changed=False):
+    """The Audio / TTS key pool from the config (``image_job``'s own setup, shared with the Audio output mode); the
+    Image Gen / Edit pool is not touched."""
+    try:
+        from image_job import configure_tts_key_pool as configure
+    except Exception as exc:
+        log(f"⚠️ Interactive Images: could not set up the TTS key pool: {exc}")
+        return
+    configure(config, log, only_if_changed=only_if_changed)
 
 
 def tts_model_for(config):
@@ -1221,27 +1233,38 @@ def tts_model_for(config):
     return 'gpt-4o-mini-tts'
 
 
+_TTS_ENV_LOCK = threading.Lock()
+_TTS_ENV_STATE = {'users': 0, 'set': []}
+
+
 @contextlib.contextmanager
 def _tts_environment(config):
     """The TTS settings the narration reads from the environment (voice, endpoint), set from the config when the
-    process has none, and put back after (the desktop sets them from Other Settings; headless / mobile do not)."""
+    process has none, and put back after (the desktop sets them from Other Settings; headless / mobile do not).
+
+    Reference-counted: overlapping users (read-aloud's prefetch workers, batch narration threads) share one setup,
+    and the values set here are removed only when the last of them leaves, so a request still waiting on the client
+    lock never runs without them."""
     values = {'TTS_VOICE': str(config.get('tts_voice') or '').strip(),
               'OPENAI_TTS_ENDPOINT': str(config.get('openai_tts_endpoint') or '').strip(),
               'TTS_MODEL': str(config.get('tts_model') or '').strip(),
               'TTS_AUDIO_FORMAT': str(config.get('tts_audio_format') or '').strip().lower()}
-    previous = {}
-    try:
+    with _TTS_ENV_LOCK:
         for name, value in values.items():
             if value and not os.environ.get(name):
-                previous[name] = None
                 os.environ[name] = value
+                _TTS_ENV_STATE['set'].append(name)
+        _TTS_ENV_STATE['users'] += 1
+    try:
         yield
     finally:
-        for name, old in previous.items():
-            if old is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = old
+        with _TTS_ENV_LOCK:
+            _TTS_ENV_STATE['users'] -= 1
+            if _TTS_ENV_STATE['users'] <= 0:
+                for name in _TTS_ENV_STATE['set']:
+                    os.environ.pop(name, None)
+                _TTS_ENV_STATE['set'] = []
+                _TTS_ENV_STATE['users'] = 0
 
 
 def _narrate_chapter(config, output_dir, path, chapter, clients, dispatcher, stop_event, log, voice=None):
@@ -1285,9 +1308,11 @@ def _narrate_chapter(config, output_dir, path, chapter, clients, dispatcher, sto
         log(f"\U0001f50a {chapter.key}: narration {'reused' if resumed else 'saved'} as {os.path.basename(rel)}")
         return 'done'
     except _Stop:
+        _clear_stopped_tts(path, chapter.key)
         raise
     except Exception as exc:
         if stop_event.is_set():
+            _clear_stopped_tts(path, chapter.key)
             raise _Stop()
         log(f"\u26a0\ufe0f {chapter.key}: TTS failed: {exc}")
         try:
@@ -1295,6 +1320,15 @@ def _narrate_chapter(config, output_dir, path, chapter, clients, dispatcher, sto
         except Exception:
             pass
         return 'failed'
+
+
+def _clear_stopped_tts(path, key):
+    """Stop during a chapter's narration: its ``in_progress`` record goes (the chapter is pending again, so the next
+    Generate picks it up) instead of staying "TTS in progress" after the run."""
+    try:
+        ipc.clear_tts_in_progress(path, key)
+    except Exception:
+        pass
 
 
 def _tts_pass(config, settings, output_dir, path, chapters, clients, dispatcher, stop_event, log, on_progress,
@@ -1312,11 +1346,13 @@ def _tts_pass(config, settings, output_dir, path, chapters, clients, dispatcher,
         return
     log(f"\U0001f50a Interactive Images TTS: {len(todo)} chapter(s) through the Audio / TTS key pool")
     voice = voice or str(config.get('tts_voice') or '').strip() or None
+    progress_lock = threading.Lock()
 
     def one(chapter):
         if stop_event.is_set():
             return 'stopped'
         outcome = _narrate_chapter(config, output_dir, path, chapter, clients, dispatcher, stop_event, log, voice)
+        _notify(on_progress, chapter.key, outcome, progress_lock)   # per chapter: the views refresh, the count moves
         return outcome
 
     outcomes = []
@@ -1502,7 +1538,12 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
                 reply = _send(video_client, _messages('', content), config, VIDEO_CONTEXT, stop_event=stop_event)
                 return _video_from_response(video_client, reply, core.videos_dir(output_dir), stem)
 
-        video_path = request()
+        video_path = _kept_clip(output_dir, stem, os.path.join(folder, stem + '.gif'))
+        if video_path:
+            # a paid clip of an earlier run whose GIF could not be made: convert it again, no new request
+            log(f"♻️ {chapter.key}: reusing the kept clip {core.video_relpath(os.path.basename(video_path))}")
+        else:
+            video_path = request()
         record.update(media='gif', video=core.video_relpath(os.path.basename(video_path)),
                       duration=settings.video_duration, resolution=settings.video_resolution)
         kept_videos.add(os.path.basename(video_path))
@@ -1616,7 +1657,9 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
     if placed_images and not done and not placed_classes:
         # nothing to show: the chapter file and an earlier build stay as they were
         error = '; '.join(record['error'] for record in records if record['error'])[:500]
-        ipc.set_status(path, chapter.key, 'failed', error or 'no image was generated')
+        # the records of kept clips go into the entry (Export videos and the gallery list them; a retry reuses them)
+        ipc.set_failed_with_clips(path, chapter.key, error or 'no image was generated',
+                                  [record for record in records if record.get('video')])
         log(f"❌ {chapter.key}: no image was generated; the chapter is unchanged")
         for record in records:
             if record.get('video'):   # a paid clip whose GIF could not be made: it is still on disk
@@ -1639,12 +1682,12 @@ def _run_chapter(config, settings, output_dir, path, chapter, clients, dispatche
     else:
         status, error = 'completed', ''
 
+    final = core.carry_audio(original, final)   # the chapter's narration player stays (its TTS record says done)
     ok, hint = core.check_text_unchanged(original, final)
     if not ok:
         for name in kept_files:
             _remove(os.path.join(folder, name))
-        for name in kept_videos:
-            _remove(os.path.join(core.videos_dir(output_dir), name))
+        # the paid clips stay (their records below keep them listed for Export videos; a retry converts them again)
         ipc.set_entry(path, chapter.key, _entry(chapter, 'rejected', original, text_model, image_model, records,
                                                 [], f"text changed: {hint}"))
         log(f"🚫 {chapter.key}: rejected ({hint})")
@@ -1669,6 +1712,24 @@ def _entry(chapter, status, html, text_model, image_model, images, classes, erro
         'classes': classes,
         'error': error,
     }
+
+
+def _kept_clip(output_dir, stem, gif_path):
+    """The clip ``videos/<stem>.<ext>`` of an earlier run when that slot has no GIF (its conversion failed, or the
+    text check rejected the chapter), so a retry converts it instead of paying for a new one; '' otherwise. A slot
+    that has its GIF gets a new clip on a rebuild."""
+    try:
+        if os.path.isfile(gif_path):
+            return ''
+        folder = core.videos_dir(output_dir)
+        for name in sorted(os.listdir(folder)):
+            base, ext = os.path.splitext(name)
+            full = os.path.join(folder, name)
+            if base == stem and ext.lower() in iim.VIDEO_EXTENSIONS and os.path.getsize(full) > 0:
+                return full
+    except OSError:
+        pass
+    return ''
 
 
 def _remove(path):

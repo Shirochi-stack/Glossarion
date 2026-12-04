@@ -215,3 +215,59 @@ def test_inworld_long_text_in_a_format_that_cannot_be_joined_is_a_clear_error_be
     out = http.tmp / 'short.wav'
     _client(tmp=http.tmp).text_to_speech('Hello.', str(out), voice=VOICE, audio_format='wav')
     assert http.calls[0][1]['audioConfig']['audioEncoding'] == 'LINEAR16' and out.exists()
+
+
+# ---- review fixes ------------------------------------------------------------------------------------------------
+
+def test_the_main_translation_key_is_never_sent_to_inworld(http, monkeypatch):
+    """Review finding: with no TTS pool and TTS_MODEL=inworld-tts-2 the OpenAI / Gemini main key went to Inworld."""
+    monkeypatch.setenv('TTS_MODEL', 'inworld-tts-2')
+    for main_key in ('sk-proj-main-openai-key', 'AIzaSy-main-gemini-key'):
+        with pytest.raises(UnifiedClientError, match='Audio / TTS key pool'):
+            _client('gpt-test', api_key=main_key, tmp=http.tmp).text_to_speech('Hi.', str(http.tmp / 'a.mp3'), voice=VOICE)
+    assert http.calls == []
+    # an Inworld portal key (Base64 id:secret) still works without a pool, and a pool key always does
+    _client('gpt-test', api_key=KEY, tmp=http.tmp).text_to_speech('Hi.', str(http.tmp / 'b.mp3'), voice=VOICE)
+    _pool(monkeypatch, [{'api_key': 'opaque-pool-key', 'model': 'inworld-tts-2', 'enabled': True, 'tts_voice': VOICE}])
+    _client('gpt-test', api_key='sk-proj-main', tmp=http.tmp).text_to_speech('Hi.', str(http.tmp / 'c.mp3'))
+    assert len(http.calls) == 2 and http.calls[-1][2]['Authorization'] == 'Basic opaque-pool-key'
+
+
+def test_inworld_sends_one_request_even_with_zero_retries(http, monkeypatch):
+    monkeypatch.setattr(UnifiedClient, '_get_max_retries', lambda self: 0)
+    _client(tmp=http.tmp).text_to_speech('Hi.', str(http.tmp / 'a.mp3'), voice=VOICE)
+    assert len(http.calls) == 1
+
+
+def test_the_same_tts_key_with_another_voice_is_not_a_duplicate():
+    import key_pool_service as kps
+
+    keys = [{'api_key': KEY, 'model': 'inworld-tts-2', 'tts_provider': 'inworld', 'tts_voice': 'voice-a'}]
+    assert kps.find_duplicate_key(keys, dict(keys[0], tts_voice='voice-b')) is None
+    assert kps.find_duplicate_key(keys, dict(keys[0])) == 0
+    assert kps.find_duplicate_key([{'api_key': 'k', 'model': 'm'}], {'api_key': 'k', 'model': 'm'}) == 0
+
+
+def test_desktop_edits_an_existing_tts_entrys_provider_and_voice():
+    """Review finding: desktop could set provider / voice only when adding a key (the Flet key editor edits them)."""
+    from types import SimpleNamespace
+    from multi_api_key_manager import MultiAPIKeyDialog
+
+    keys = [{'api_key': KEY, 'model': 'inworld-tts-2', 'tts_provider': 'openai', 'tts_voice': 'old'}]
+    saved, status = [], []
+    owner = SimpleNamespace(
+        _dedicated_keys=lambda pool: keys, _dedicated_set_keys=lambda pool, value: saved.append([dict(k) for k in value]),
+        _dedicated_load_keys=lambda pool: None, _dedicated_status=lambda pool, text: status.append(text))
+    answers = iter([('Inworld', True), ('community-new', True)])
+    asked = []
+
+    def ask(kind, title, label, data, index=0):
+        asked.append((kind, data, index))
+        return next(answers)
+
+    assert MultiAPIKeyDialog._dedicated_edit_tts_voice(owner, 'tts', 0, ask=ask)
+    assert asked[0][2] == 2 and asked[1][1] == 'old'                       # the current provider and voice shown
+    assert saved[-1][0]['tts_provider'] == 'inworld' and saved[-1][0]['tts_voice'] == 'community-new'
+    answers = iter([('Auto (from model / key)', True), ('', True)])
+    assert MultiAPIKeyDialog._dedicated_edit_tts_voice(owner, 'tts', 0, ask=ask)
+    assert 'tts_provider' not in saved[-1][0] and 'tts_voice' not in saved[-1][0]   # written only when set

@@ -11081,6 +11081,10 @@ class UnifiedClient:
         if not api_key or api_key == 'dummy-key-for-dedicated-endpoint':
             raise UnifiedClientError("Inworld TTS needs an API key (the Base64 key from the Inworld portal).",
                                      error_type="validation")
+        if not getattr(self, "_tts_pool_key_active", False) and not self._looks_like_inworld_key(api_key):
+            # no Audio / TTS pool key: this is the main translation key (OpenAI, Gemini ...); never send it to Inworld
+            raise UnifiedClientError("Inworld TTS needs an Inworld API key: add it to the Audio / TTS key pool "
+                                     "(the main translation key is not sent to Inworld).", error_type="validation")
         voice = (voice or os.getenv("TTS_VOICE", "") or "").strip()
         if not voice:
             raise UnifiedClientError("Inworld TTS needs a voice id (set it on the TTS key or in the TTS voice setting).",
@@ -11121,7 +11125,21 @@ class UnifiedClient:
         print(f"🔊 [{threading.current_thread().name}] Inworld TTS received {len(data):,} bytes in {len(pieces)} request(s)")
         return output_path
 
+    @staticmethod
+    def _looks_like_inworld_key(api_key) -> bool:
+        """An Inworld portal key: Base64 of ``id:secret`` (optionally with a ``Basic `` prefix)."""
+        text = str(api_key or "").strip()
+        if text.lower().startswith("basic "):
+            text = text[6:].strip()
+        try:
+            decoded = base64.b64decode(text, validate=True)
+        except Exception:
+            return False
+        return b":" in decoded
+
     def _inworld_post_piece(self, endpoint, payload, headers, timeout, max_retries):
+        # at least one request, whatever the retry setting (0 = no retries, not no request)
+        max_retries = max(1, int(max_retries or 0))
         for attempt in range(max_retries):
             try:
                 if self._should_abort_retry():
@@ -12299,6 +12317,9 @@ class UnifiedClient:
                                 
                                 # Decide output directory (try config output directory, then CWD/Generated_Media)
                                 out_dir_base = os.environ.get('OUTPUT_DIRECTORY', '')
+                                if getattr(self, '_force_video_output_mode', False) and getattr(self, 'output_dir', None):
+                                    # a GIF client: its own output folder, never the process setting / cwd
+                                    out_dir_base = self.output_dir
                                 if not out_dir_base:
                                     out_dir_base = os.path.join(os.getcwd(), 'Generated_Media')
                                 os.makedirs(out_dir_base, exist_ok=True)
@@ -32953,13 +32974,12 @@ class UnifiedClient:
         duration     = getattr(self, '_forced_video_duration', None) or os.getenv("NANOGPT_VIDEO_DURATION", "60s")
         aspect_ratio = getattr(self, '_forced_video_aspect_ratio', None) or os.getenv("NANOGPT_VIDEO_ASPECT_RATIO", "16:9")
         resolution   = getattr(self, '_forced_video_resolution', None) or os.getenv("NANOGPT_VIDEO_RESOLUTION", "720p")
-        if getattr(self, '_force_video_output_mode', False):
-            # a GIF client asks for the shared list (240p ... 2160p): the nearest one NanoGPT offers is used. The
-            # Video output mode sends its own choice as it always did.
-            clamped = self._clamp_nanogpt_video_resolution(resolution)
-            if clamped != str(resolution).strip().lower():
-                self._video_note(f"⚠️ NanoGPT video: resolution {resolution} is not offered, using {clamped}")
-            resolution = clamped
+        # the shared list (240p ... 2160p) of both the GIF client and the Video output mode: the nearest one NanoGPT
+        # offers is used (the four it offered before pass unchanged)
+        clamped = self._clamp_nanogpt_video_resolution(resolution)
+        if clamped != str(resolution).strip().lower():
+            self._video_note(f"⚠️ NanoGPT video: resolution {resolution} is not offered, using {clamped}")
+        resolution = clamped
 
         gen_url    = f"{base_url}/api/generate-video"
         # Poll URL per NanoGPT spec: /api/generate-video/status?runId=...&modelSlug=...
@@ -32977,7 +32997,8 @@ class UnifiedClient:
         }
 
         if reference_image:
-            payload["imageDataUrl"] = reference_image
+            # shrunk like the NanoGPT image route's inputs: a 2K / 4K reference would exceed the request size limit
+            payload["imageDataUrl"] = self._shrink_nanogpt_image_data_url(reference_image)
             self._video_note("🖼 NanoGPT video: the reference image is sent as the clip's first frame (image-to-video)")
 
         # If there's a source video file, extract its metadata so the API has

@@ -200,6 +200,20 @@ IMPLIED_WRITES: dict = {
     "openai_base_url": _tts_endpoint_follows,
 }
 
+#: The Video output mode's two settings, shared with Interactive Images' GIF mode: a pick in the Video mode tiles
+#: counts as chosen for GIFs too (desktop Other Settings calls ``mark_video_chosen`` the same way).
+VIDEO_CHOSEN_KEY = "interactive_images_video_chosen"
+VIDEO_SHARED_KEYS = ("nanogpt_video_duration", "nanogpt_video_resolution")
+
+
+def _video_chosen_follows(key: str, store: Any) -> dict:
+    try:
+        chosen = store.get((VIDEO_CHOSEN_KEY,), [])
+    except Exception:
+        chosen = []
+    chosen = [chosen] if isinstance(chosen, str) else list(chosen or ())
+    return {} if key in chosen else {VIDEO_CHOSEN_KEY: chosen + [key]}
+
 
 def pool_slug_for(key: str) -> Optional[str]:
     """Route slug of the API-key pool stored under config ``key`` (``key_pool_service`` POOL_SPECS:
@@ -504,7 +518,10 @@ class SettingTile:
     def implied_writes(self, value: Any) -> dict:
         """Other config keys this tile's control writes with ``value`` (``IMPLIED_WRITES``; none by default)."""
         rule = IMPLIED_WRITES.get(self.key) if len(self.path) == 1 else None
-        return dict(rule(value) or {}) if rule is not None else {}
+        extra = dict(rule(value) or {}) if rule is not None else {}
+        if len(self.path) == 1 and self.key in VIDEO_SHARED_KEYS:
+            extra.update(_video_chosen_follows(self.key, self.store))
+        return extra
 
     def save_from_editor(self, value: Any) -> Optional[str]:
         return None if self.apply(value) else (self.error or "Invalid value")

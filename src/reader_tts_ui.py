@@ -61,21 +61,27 @@ _HIGHLIGHT_JS = r"""
 """
 
 _PLAY_JS = r"""
-(function (url, rate) {
+(function (url, rate, start, paused) {
   try { if (window.__glxTts) { window.__glxTts.pause(); } } catch (e) {}
   var a = new Audio(url);
   a.playbackRate = rate;
+  if (start > 0) { try { a.currentTime = start; } catch (e) {} }
   window.__glxTtsEnded = window.__glxTtsEnded || 0;
   window.__glxTtsError = '';
-  a.onended = function () { window.__glxTtsEnded += 1; };
-  a.onerror = function () { window.__glxTtsError = 'The audio could not be played.'; };
+  a.onended = function () { if (window.__glxTts === a) { window.__glxTtsEnded += 1; } };
+  a.onerror = function () { if (window.__glxTts === a) { window.__glxTtsError = 'The audio could not be played.'; } };
   window.__glxTts = a;
+  if (paused) { return; }
   var p = a.play();
-  if (p && p.catch) { p.catch(function (e) { window.__glxTtsError = String(e); }); }
-})(%(url)s, %(rate)s)
+  // a play() cut short by Pause / Next (AbortError), or one of an earlier clip, is not this clip's error
+  if (p && p.catch) { p.catch(function (e) {
+    if (window.__glxTts === a && !(e && e.name === 'AbortError')) { window.__glxTtsError = String(e); }
+  }); }
+})(%(url)s, %(rate)s, %(start)s, %(paused)s)
 """
 
-_POLL_JS = "[window.__glxTtsEnded || 0, window.__glxTtsError || '']"
+_POLL_JS = ("[window.__glxTtsEnded || 0, window.__glxTtsError || '', "
+            "(window.__glxTts ? window.__glxTts.currentTime : 0) || 0]")
 
 
 def js_literal(value) -> str:
@@ -86,8 +92,9 @@ def highlight_script(text: str) -> str:
     return _HIGHLIGHT_JS % {'css': js_literal(_HIGHLIGHT_CSS), 'text': js_literal(text)}
 
 
-def play_script(url: str, rate: float) -> str:
-    return _PLAY_JS % {'url': js_literal(url), 'rate': js_literal(float(rate))}
+def play_script(url: str, rate: float, start: float = 0.0, paused: bool = False) -> str:
+    return _PLAY_JS % {'url': js_literal(url), 'rate': js_literal(float(rate)),
+                       'start': js_literal(max(0.0, float(start or 0))), 'paused': js_literal(bool(paused))}
 
 
 resolve_embedded_audio = tts_core.resolve_embedded_audio
@@ -294,6 +301,7 @@ class ReaderTtsMixin:
     def _tts_prepare_chapter(self):
         """Load the current chapter into the core and (re)configure the provider."""
         read = self._tts_read
+        self._tts_row = getattr(self, '_current_row', None)   # the chapter read (a re-render of it keeps reading)
         mode = read.load(self._tts_chapter_html(), self._tts_resolver)
         config = getattr(self, '_config', None) or {}
         synth, info = (None, tts_core.resolve_tts_setup(config))
@@ -332,11 +340,18 @@ class ReaderTtsMixin:
         """A chapter finished loading (the reader's ``loadFinished``): a new page has no clip playing."""
         if getattr(self, '_tts_bar', None) is None:
             return
+        pending = self._tts_continue_pending
+        state = self._tts_read.state
+        if (not pending and state != tts_core.READ_IDLE
+                and getattr(self, '_current_row', None) == getattr(self, '_tts_row', object())):
+            # a re-render of the same chapter (font, theme, layout): the page's player went with the old page, so
+            # the clip goes on where it was instead of reading stopping
+            self._tts_restore_after_reload(state)
+            return
         self._tts_poll.stop()
         self._tts_ended_seen = 0
-        pending = self._tts_continue_pending
         self._tts_continue_pending = False
-        if self._tts_read.state != tts_core.READ_IDLE:
+        if state != tts_core.READ_IDLE:
             self._tts_read.stop()
         if pending or self._tts_bar.isVisible():
             mode = self._tts_prepare_chapter()
@@ -377,9 +392,31 @@ class ReaderTtsMixin:
     def _tts_do_play(self, path, rate):
         self._tts_allow_autoplay()
         self._tts_ended_seen = 0
+        self._tts_now = (str(path), float(rate))   # what plays, and (from the poll) where: a re-render resumes it
+        self._tts_now_time = 0.0
         self._tts_js("window.__glxTtsEnded = 0;")
         self._tts_js(play_script(QUrl.fromLocalFile(path).toString(), rate))
         self._tts_poll.start()
+
+    def _tts_restore_after_reload(self, state):
+        """The same chapter was rendered again while reading: put the clip back into the new page at its position
+        (paused when reading was paused) and the paragraph highlight with it. A clip still being generated plays
+        into the new page by itself."""
+        now = getattr(self, '_tts_now', None)
+        if state == tts_core.READ_LOADING or not now:
+            return
+        path, _rate = now
+        rate = float(getattr(self._tts_read, 'speed', _rate) or _rate)
+        self._tts_allow_autoplay()
+        self._tts_js("window.__glxTtsEnded = 0;")
+        self._tts_ended_seen = 0
+        self._tts_js(play_script(QUrl.fromLocalFile(path).toString(), rate,
+                                 getattr(self, '_tts_now_time', 0.0), state == tts_core.READ_PAUSED))
+        self._tts_poll.start()
+        queue = getattr(self._tts_read, 'queue', None)
+        item = queue.current if (queue is not None and self._tts_read.mode == tts_core.MODE_LIVE) else None
+        if item is not None:
+            self._tts_do_highlight(item['n'])
 
     @Slot()
     def _tts_do_stop(self):
@@ -419,6 +456,10 @@ class ReaderTtsMixin:
                 ended, error = int(result[0]), str(result[1] or '')
             except Exception:
                 return
+            try:
+                self._tts_now_time = float(result[2] or 0)
+            except Exception:
+                pass
             if error:
                 self._tts_poll.stop()
                 self._tts_read.stop()

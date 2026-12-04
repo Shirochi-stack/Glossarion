@@ -57,9 +57,42 @@ def html_to_tts_text(html_content: str) -> str:
         return re.sub(r"<[^>]+>", " ", html_content or "").strip()
 
 
+def _first_pool_entry(config):
+    """The first enabled Audio / TTS pool entry when that pool is on (``use_tts_keys`` + ``tts_keys``), else None."""
+    if not isinstance(config, dict) or not config.get('use_tts_keys'):
+        return None
+    for entry in config.get('tts_keys') or ():
+        if isinstance(entry, dict) and entry.get('enabled', True):
+            return entry
+    return None
+
+
 def preferred_tts_audio_extension(config, client) -> str:
-    """Pick an on-disk extension that matches the TTS route we will use."""
+    """Pick an on-disk extension that matches the TTS route we will use.
+
+    With the Audio / TTS pool on, the pool entry decides (its provider, then its own key and model), the way
+    ``UnifiedClient._dispatch_tts_request_inner`` routes a pool request: the process' Google keys and TTS_MODEL /
+    TTS_PROVIDER do not count then. A mixed pool may still write another format per entry: the callers name the
+    file by what was really written (:func:`join_audio_parts`)."""
     audio_format = str(os.getenv("TTS_AUDIO_FORMAT", "mp3") or "mp3").lower().strip().lstrip(".")
+    entry = _first_pool_entry(config)
+    if entry is not None:
+        provider = str(entry.get('tts_provider') or os.getenv("TTS_PROVIDER", "") or '').lower().strip()
+        model = str(entry.get('model') or getattr(client, "model", "") or '').lower().strip()
+        key = str(entry.get('api_key') or '')
+        if provider in TTS_PROVIDER_INWORLD or model.startswith("inworld-"):
+            return "mp3"
+        if provider in _TTS_PROVIDER_GOOGLE_CLOUD or model.startswith(("google-tts", "google/cloud-tts")):
+            return audio_format or "mp3"
+        if provider in TTS_PROVIDER_OPENAI:
+            return audio_format or "mp3"
+        if provider in _TTS_PROVIDER_GEMINI or model.startswith(("gemini-", "models/gemini-")):
+            return "wav"
+        explicit_openai_endpoint = bool(str(os.getenv("OPENAI_TTS_ENDPOINT", "") or "").strip())
+        custom = os.getenv("USE_CUSTOM_OPENAI_ENDPOINT", "0") == "1" and bool(str(os.getenv("OPENAI_CUSTOM_BASE_URL", "") or "").strip())
+        if key.startswith("AIza") and not explicit_openai_endpoint and not custom:
+            return "wav"
+        return audio_format or "mp3"
     provider = str(os.getenv("TTS_PROVIDER", "") or "").lower().strip()
     model = str(os.getenv("TTS_MODEL", "") or getattr(client, "model", "") or "").lower().strip()
     if provider in TTS_PROVIDER_INWORLD or model.startswith("inworld-"):
@@ -160,6 +193,74 @@ def join_mp3(parts):
     return parts[0] + b''.join(_strip_id3v2(p) for p in parts[1:])
 
 
+def sniff_audio(data) -> str:
+    """``'mp3'`` / ``'wav'`` / ``''`` (anything else) from the first bytes of an audio file."""
+    head = bytes(data[:12]) if data else b''
+    if head[:4] == b'RIFF' and head[8:12] == b'WAVE':
+        return 'wav'
+    if head[:3] == b'ID3' or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        return 'mp3'
+    return ''
+
+
+def join_wav(parts):
+    """One WAV from several with the same sample format (each part carries its own header, so they are re-wrapped)."""
+    import io
+    import wave
+
+    parts = [bytes(p) for p in parts if p]
+    if not parts:
+        return b''
+    params, frames = None, []
+    for part in parts:
+        with wave.open(io.BytesIO(part), 'rb') as reader:
+            shape = (reader.getnchannels(), reader.getsampwidth(), reader.getframerate())
+            if params is None:
+                params = shape
+            elif shape != params:
+                raise ValueError(f"the WAV parts differ in format ({params} vs {shape}) and cannot be joined")
+            frames.append(reader.readframes(reader.getnframes()))
+    out = io.BytesIO()
+    with wave.open(out, 'wb') as writer:
+        writer.setnchannels(params[0])
+        writer.setsampwidth(params[1])
+        writer.setframerate(params[2])
+        writer.writeframes(b''.join(frames))
+    return out.getvalue()
+
+
+#: formats whose parts can be joined into one file (a longer chapter is sent in pieces only in these)
+JOINABLE_EXTENSIONS = ('mp3', 'wav', 'pcm')
+
+
+def join_audio_parts(blobs, expected=''):
+    """``(data, ext)``: one file from the parts of a chapter, by what the parts really are (a provider may write
+    another format than asked: Gemini always writes WAV; a part with no recognisable header counts as ``expected``).
+    Raises ``ValueError`` for parts that cannot be joined."""
+    blobs = [bytes(b) for b in blobs if b]
+    if not blobs:
+        return b'', ''
+    kinds = {sniff_audio(b) or expected for b in blobs}
+    if len(blobs) == 1:
+        return blobs[0], kinds.pop()
+    if kinds == {'mp3'}:
+        return join_mp3(blobs), 'mp3'
+    if kinds == {'wav'}:
+        return join_wav(blobs), 'wav'
+    if kinds == {'pcm'}:
+        return b''.join(blobs), 'pcm'   # raw samples: no header to drop
+    raise ValueError("the audio parts of this chapter are not all MP3 or all WAV and cannot be joined; "
+                     "set the TTS audio format to mp3")
+
+
+def _returned_path(result, requested):
+    """The file a ``text_to_speech`` call really wrote: the path it returned (Gemini renames anything that is not
+    .wav / .pcm to .wav), else the requested one."""
+    if isinstance(result, str) and result and os.path.isfile(result):
+        return result
+    return requested
+
+
 # ---------------------------------------------------------------------------------------------
 # Chapter narration (Interactive Images, anything that wants one file per chapter)
 # ---------------------------------------------------------------------------------------------
@@ -197,24 +298,37 @@ def chapter_audio(client, html_or_text, out_dir, stem, subdir='audio', ext='mp3'
     if not text.strip():
         return STATUS_NO_TTS, '', ''
     folder = os.path.join(out_dir, subdir) if subdir else out_dir
+    pieces = split_tts_text(text, chunk_chars) if chunk_chars else [text]
+    if len(pieces) > 1 and ext not in JOINABLE_EXTENSIONS:
+        # FLAC / Opus / AAC ... parts cannot be joined, and the whole chapter in one request is over the providers'
+        # limits (OpenAI 4,096 characters): say so before anything is paid for
+        return STATUS_FAILED, '', (f"this chapter needs {len(pieces)} TTS requests and only MP3 or WAV parts can be "
+                                   f"joined; set the TTS audio format to mp3")
     final = os.path.join(folder, f"{stem}.{ext}")
-    pieces = split_tts_text(text, chunk_chars) if (ext == 'mp3' and chunk_chars) else [text]
     tmp_paths = []
     try:
         os.makedirs(folder, exist_ok=True)
         blobs = []
+        written_ext = ''
         for i, piece in enumerate(pieces):
             if should_stop and should_stop():
                 return STATUS_FAILED, '', 'cancelled'
-            part = f"{final}.part{i}"
+            part = os.path.join(folder, f"{stem}.part{i}.{ext}")
             tmp_paths.append(part)
-            client.text_to_speech(piece, part, voice=voice, audio_format=ext)
-            with open(part, 'rb') as fh:
+            got = _returned_path(client.text_to_speech(piece, part, voice=voice, audio_format=ext), part)
+            if got != part:
+                tmp_paths.append(got)
+            written_ext = written_ext or os.path.splitext(got)[1].lower().lstrip('.')
+            with open(got, 'rb') as fh:
                 blobs.append(fh.read())
-        data = join_mp3(blobs) if (ext == 'mp3' and len(blobs) > 1) else (blobs[0] if blobs else b'')
+        data, kind = join_audio_parts(blobs, written_ext if written_ext in AUDIO_EXTENSIONS else ext)
         if not data:
             return STATUS_FAILED, '', 'empty audio'
+        # the file is named by what it is (a Gemini key writes WAV whatever was asked)
+        real_ext = kind or (written_ext if written_ext in AUDIO_EXTENSIONS else ext)
+        final = os.path.join(folder, f"{stem}.{real_ext}")
         tmp = final + '.tmp'
+        tmp_paths.append(tmp)
         with open(tmp, 'wb') as fh:
             fh.write(data)
         os.replace(tmp, final)
@@ -226,7 +340,7 @@ def chapter_audio(client, html_or_text, out_dir, stem, subdir='audio', ext='mp3'
             pass
         return STATUS_FAILED, '', str(exc) or exc.__class__.__name__
     finally:
-        for part in tmp_paths + [final + '.tmp']:
+        for part in tmp_paths:
             try:
                 os.remove(part)
             except OSError:
@@ -410,22 +524,44 @@ class TtsQueue:
         key = clip_cache_key(text, *self.key_parts)
         return os.path.join(self.cache_dir, f"{key}.{self.ext}")
 
+    def _cached(self, path):
+        """The cached clip of ``path``'s key in any audio format (a provider may write another format than asked)."""
+        base = os.path.splitext(path)[0]
+        for ext in [self.ext] + sorted(AUDIO_EXTENSIONS - {self.ext}):
+            candidate = f"{base}.{ext}"
+            try:
+                if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+                    return candidate
+            except OSError:
+                continue
+        return ''
+
     def _generate(self, index):
         path = self.clip_path(index)
-        try:
-            if os.path.isfile(path) and os.path.getsize(path) > 0:
-                return path
-        except OSError:
-            pass
+        found = self._cached(path)
+        if found:
+            return found
         if self.cancelled:
             raise RuntimeError('cancelled')
         os.makedirs(self.cache_dir, exist_ok=True)
-        tmp = f"{path}.{threading.get_ident()}.tmp"
+        # the temp name keeps the audio extension: Gemini renames anything that is not .wav / .pcm
+        tmp = f"{os.path.splitext(path)[0]}.{threading.get_ident()}.tmp.{self.ext}"
+        got = tmp
         with self._lock:
             self.requests += 1
-        self.synth(self.paragraphs[index]['text'], tmp)
-        os.replace(tmp, path)
-        return path
+        try:
+            got = _returned_path(self.synth(self.paragraphs[index]['text'], tmp), tmp)
+            real_ext = os.path.splitext(got)[1].lower().lstrip('.')
+            if real_ext in AUDIO_EXTENSIONS and real_ext != self.ext:
+                path = f"{os.path.splitext(path)[0]}.{real_ext}"
+            os.replace(got, path)
+            return path
+        finally:
+            for leftover in {tmp, got}:
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
 
     def _future(self, index):
         with self._lock:
@@ -484,18 +620,45 @@ def make_live_synth(config, output_dir=''):
     info = resolve_tts_setup(config)
     if not info['ok']:
         return None, info
+    signature = _live_signature(config, output_dir)
+    with _LIVE_LOCK:
+        cached = _LIVE_SYNTH.get(signature)
+        if cached is not None:
+            return cached
     import interactive_images_runner as runner
 
-    runner.configure_tts_key_pool(config, lambda *a, **k: None)
+    # only the Audio / TTS pool, and only when its keys changed: a running Interactive Images / Audio-mode job keeps
+    # its pools' rotation and cooldown state (the readers call this on every chapter load)
+    runner.configure_tts_key_pool(config, lambda *a, **k: None, only_if_changed=True)
     client = runner._default_client_factory('tts', runner.tts_model_for(config), config, output_dir)
-    ext = preferred_tts_audio_extension(config, client)
+    with runner._tts_environment(config):   # the config's TTS model / format count for the extension too
+        ext = preferred_tts_audio_extension(config, client)
     info = dict(info, ext=ext)
 
     def synth(text, out_path):
         with runner._tts_environment(config):
-            client.text_to_speech(text, out_path, voice=None, audio_format=ext)
+            return client.text_to_speech(text, out_path, voice=None, audio_format=ext)
 
+    with _LIVE_LOCK:
+        _LIVE_SYNTH.clear()   # one reader setup at a time: an older one is dropped
+        _LIVE_SYNTH[signature] = (synth, info)
     return synth, info
+
+
+_LIVE_LOCK = threading.Lock()
+_LIVE_SYNTH = {}
+_LIVE_CONFIG_KEYS = ('use_tts_keys', 'tts_keys', 'tts_voice', 'tts_model', 'tts_audio_format', 'openai_tts_endpoint',
+                     'api_key', 'openai_api_key', 'force_key_rotation', 'rotation_frequency')
+
+
+def _live_signature(config, output_dir):
+    import json
+
+    try:
+        return json.dumps([str(output_dir or '')] + [config.get(k) for k in _LIVE_CONFIG_KEYS], sort_keys=True,
+                          default=str)
+    except Exception:
+        return None
 
 
 class ReadAloud:

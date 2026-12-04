@@ -604,7 +604,8 @@ class TtsPanel:
         if self.selected:
             return [r for r in rows if r.key in self.selected and r.status != "skipped"]
         if action == "generate":   # nothing selected: every chapter without narration
-            return [r for r in rows if r.status in ("pending", "failed")]
+            # (an "in progress" left by a run that ended counts too: one job per book, so none is running now)
+            return [r for r in rows if r.status in ("pending", "failed", "in_progress")]
         return []
 
     async def run(self, action: str) -> Any:

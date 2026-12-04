@@ -139,6 +139,21 @@ def test_the_more_menu_has_read_aloud_and_it_shows_the_strip():
     assert not screen.tts.visible
 
 
+def test_the_strip_is_capped_and_centred_on_a_desktop_size_window():
+    from glossarion_mobile.ui.reader import tts_view
+
+    phone = _fit()._screen(412, 915, (0, 52, 0, 48))
+    phone.chrome.read_item.on_click(None)
+    assert phone.tts.strip.left == phone.tts.strip.right == tts_view.STRIP_SIDE
+    desktop = _fit()._screen(1400, 900, (0, 0, 0, 0))
+    desktop.chrome.read_item.on_click(None)
+    strip = desktop.tts.strip
+    assert strip.left == strip.right == (1400 - tts_view.STRIP_MAX_WIDTH) / 2
+    assert tts_view.STRIP_MAX_WIDTH == 520
+    desktop.tts.set_width(500)                           # the window narrowed: the phone gap again
+    assert strip.left == strip.right == tts_view.STRIP_SIDE
+
+
 def test_the_top_bar_gains_no_icon_for_it():
     screen = _fit()._screen(320, 640, (0, 24, 0, 48))
     row = screen.chrome.top.content.content.controls[0]

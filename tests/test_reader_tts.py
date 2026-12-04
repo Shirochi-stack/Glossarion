@@ -363,3 +363,39 @@ def test_the_highlight_script_carries_the_text_as_a_json_literal():
     assert json.dumps('He said "hi"\nthen left', ensure_ascii=False) in script
     assert 'glx-tts-now' in script
     assert json.dumps('/a b/c.mp3') in rtu.play_script('/a b/c.mp3', 1.25)
+
+
+def test_a_cut_short_play_is_not_an_error_and_errors_belong_to_the_current_clip():
+    """Review finding: Pause / Next right after a clip started made play()'s AbortError stop reading."""
+    import reader_tts_ui as rtu
+    script = rtu.play_script('/c.mp3', 1.0)
+    assert "e.name === 'AbortError'" in script and 'window.__glxTts === a' in script
+    resumed = rtu.play_script('/c.mp3', 1.0, 12.5, True)
+    assert 'a.currentTime = start' in resumed and resumed.rstrip().endswith('12.5, true)')
+    assert 'currentTime' in rtu._POLL_JS
+
+
+def test_a_re_render_of_the_same_chapter_keeps_reading(tmp_path, qt_cleanup):
+    """Review finding: every font / theme / layout re-render (loadFinished) stopped read-aloud."""
+    dialog, scripts = _harness(tmp_path)
+    calls = []
+    try:
+        dialog._tts_ensure()
+        dialog._tts_bar.show()
+        dialog._tts_prepare_chapter()
+        dialog._tts_read.configure(_synth_factory(calls), {'ok': True})
+        dialog._tts_start()
+        assert _wait(lambda: (_app().processEvents() or False) or dialog._tts_read.state == tts_core.READ_PLAYING, 5)
+        _app().processEvents()
+        dialog._tts_now_time = 3.25
+        scripts.clear()
+        dialog._tts_on_page_loaded()                       # the same chapter rendered again
+        assert dialog._tts_read.state == tts_core.READ_PLAYING
+        assert any('new Audio' in s and '3.25, false)' in s for s in scripts)
+        dialog._chapters.append(('c2', HTML))
+        dialog._current_row = 1                            # a real chapter change still stops
+        dialog._tts_on_page_loaded()
+        assert dialog._tts_read.state != tts_core.READ_PLAYING
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()

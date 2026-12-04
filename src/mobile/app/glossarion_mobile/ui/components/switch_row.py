@@ -19,9 +19,10 @@ __all__ = ["switch_row"]
 
 
 def switch_row(switch: ft.Switch, label: str, *, trailing: Sequence[ft.Control] = (),
-               key: Optional[str] = None) -> ft.Row:
+               key: Optional[str] = None, expand_label: bool = True) -> ft.Row:
     """``switch`` with ``label`` wrapping beside it (``trailing`` after the label). The switch keeps its own
-    key, value and ``on_change``; a tap on the label flips the value and calls that ``on_change``."""
+    key, value and ``on_change``; a tap on the label flips the value and calls that ``on_change``.
+    ``expand_label=False``: the label takes only its own width, so ``trailing`` sits right next to it."""
 
     def toggle(e: Any = None) -> None:
         if switch.disabled:
@@ -37,5 +38,6 @@ def switch_row(switch: ft.Switch, label: str, *, trailing: Sequence[ft.Control] 
             if asyncio.iscoroutine(result):
                 asyncio.ensure_future(result)
 
-    text = ft.Container(content=ft.Text(label), expand=True, on_click=toggle)
-    return ft.Row([switch, text, *trailing], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, key=key)
+    text = ft.Container(content=ft.Text(label), on_click=toggle, **({"expand": True} if expand_label else {}))
+    return ft.Row([switch, text, *trailing], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, key=key,
+                  wrap=not expand_label)

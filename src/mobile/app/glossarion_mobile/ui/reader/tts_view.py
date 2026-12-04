@@ -32,6 +32,18 @@ SPEED_KEY = "epub_reader_tts_speed"
 AUTO_CONTINUE_KEY = "epub_reader_tts_auto_continue"
 TTS_KEYS_ROUTE = ("settings.keys.pool", {"pool": "tts"})
 STRIP_BOTTOM = 8  # the strip floats this far above the bottom bar
+STRIP_SIDE = 12  # the strip's gap to the screen edges on a phone
+STRIP_MAX_WIDTH = 520  # on a wider window (tablet, desktop) the strip stays this wide, centred
+
+
+def strip_side_margin(width: Any) -> float:
+    """The strip's left / right offset for a window ``width`` wide: the phone gap, or what centres a
+    :data:`STRIP_MAX_WIDTH` strip on a wider window."""
+    try:
+        w = float(width or 0)
+    except (TypeError, ValueError):
+        w = 0.0
+    return max(float(STRIP_SIDE), (w - STRIP_MAX_WIDTH) / 2.0) if w > 0 else float(STRIP_SIDE)
 
 
 class ReaderAudioPlayer:
@@ -213,9 +225,19 @@ class ReaderTts:
         self.strip = ft.Container(
             content=ft.Column([self.row, self.status], spacing=0, tight=True),
             padding=ft.Padding.symmetric(horizontal=8, vertical=4), border_radius=16,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH, visible=False, left=12, right=12, bottom=STRIP_BOTTOM,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH, visible=False, left=STRIP_SIDE, right=STRIP_SIDE,
+            bottom=STRIP_BOTTOM,
             shadow=ft.BoxShadow(blur_radius=8, color=ft.Colors.with_opacity(0.25, ft.Colors.BLACK)),
             key="reader-tts-strip")
+
+    def set_width(self, width: float) -> None:
+        """The window width: the strip is capped at :data:`STRIP_MAX_WIDTH` and centred on a wide window."""
+        side = strip_side_margin(width)
+        if side == self.strip.left and side == self.strip.right:
+            return
+        self.strip.left = self.strip.right = side
+        if self.visible:
+            self.update(self.strip)
 
     def set_bottom(self, bottom: float) -> None:
         self.strip.bottom = bottom + STRIP_BOTTOM

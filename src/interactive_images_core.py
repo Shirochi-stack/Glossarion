@@ -778,6 +778,16 @@ def has_audio(html):
     return bool(_AUDIO_RE.search(str(html or '')))
 
 
+def carry_audio(original, html):
+    """``html`` (rebuilt from :func:`strip_injections` of ``original``) with ``original``'s narration player put back:
+    an image rebuild or an image reset never drops a chapter's narration (only Reset TTS removes it)."""
+    match = _AUDIO_RE.search(str(original or ''))
+    if not match:
+        return html
+    src = _get_attr(match.group(0), 'src')
+    return apply_audio(html, src) if src else html
+
+
 def apply_plan(html, blocks, images, classes, *, book_class=False):
     """Insert figures and classes into ``html`` (already stripped). ``images``: ``[(block, src)]``;
     ``classes``: ``[(block, class)]``; ``book_class``: wrap the body content in the ``glx-book`` div."""
@@ -1461,6 +1471,18 @@ MEDIA_LABELS = {MEDIA_IMAGES: "Images", MEDIA_GIFS: "GIFs", MEDIA_MIXED: "Mixed"
 #: The dropdown of both apps: ``(stored value, label)``; GIFs and Mixed are experimental and expensive
 MEDIA_OPTIONS = ((MEDIA_IMAGES, "Images"), (MEDIA_GIFS, "GIFs (experimental, expensive)"),
                  (MEDIA_MIXED, "Mixed (experimental, expensive)"))
+NO_OPENCV_SUFFIX = " (experimental; needs OpenCV, not in this build)"
+
+
+def media_options():
+    """:data:`MEDIA_OPTIONS` for this build: GIFs and Mixed say they need OpenCV when it cannot be imported (the Lite
+    builds leave it out; the run refuses them before any paid request)."""
+    import interactive_images_media as iim
+
+    if iim.gif_conversion_available():
+        return MEDIA_OPTIONS
+    return tuple((value, label if value == MEDIA_IMAGES else MEDIA_LABELS[value] + NO_OPENCV_SUFFIX)
+                 for value, label in MEDIA_OPTIONS)
 #: The Video output mode's own keys: GIF mode shares them, so changing one screen changes the other
 VIDEO_DURATION_KEY = 'nanogpt_video_duration'
 VIDEO_RESOLUTION_KEY = 'nanogpt_video_resolution'

@@ -63,6 +63,8 @@ def clean_env(monkeypatch):
                  'GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_TTS_API_KEY'):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(runner, 'configure_image_key_pool', lambda config, log: None)
+    import image_job
+    monkeypatch.setattr(image_job, 'configure_tts_key_pool', lambda config, log=None, only_if_changed=False: None)
 
 
 @pytest.fixture
@@ -239,10 +241,15 @@ def test_the_epub_player_src_follows_the_legacy_structure_prefix(book, monkeypat
 
 
 def test_the_tts_pool_is_set_up_through_the_shared_pool_helper(monkeypatch):
-    calls = []
-    monkeypatch.setattr(runner, 'configure_image_key_pool', lambda config, log: calls.append(config))
+    """Review finding: setting up the TTS pool reset the Image Gen / Edit pool too (a running job lost its rotation)."""
+    import image_job
+    calls, image_calls = [], []
+    monkeypatch.setattr(runner, 'configure_image_key_pool', lambda config, log: image_calls.append(config))
+    monkeypatch.setattr(image_job, 'configure_tts_key_pool',
+                        lambda config, log=None, only_if_changed=False: calls.append((config, only_if_changed)))
     runner.configure_tts_key_pool({'x': 1}, print)
-    assert calls == [{'x': 1}]
+    runner.configure_tts_key_pool({'x': 2}, print, only_if_changed=True)
+    assert calls == [({'x': 1}, False), ({'x': 2}, True)] and image_calls == []
     assert runner.tts_model_for({'model': 'gpt-4o'}) == 'gpt-4o-mini-tts'   # never a chat model
     assert runner.tts_model_for({'interactive_images_text_model': 'gpt-5', 'tts_model': 'tts-1'}) == 'tts-1'
 
@@ -287,3 +294,100 @@ def test_the_tts_client_is_made_from_the_tts_model(book):
     runner.run_tts_only(_config(interactive_images_text_model='gemini-2.5-pro', tts_model='inworld-tts-2'), str(book),
                         log=lambda *_a: None, client_factory=factory)
     assert seen and set(seen) == {'inworld-tts-2'}
+
+
+# ---- review fixes ------------------------------------------------------------------------------------------------
+
+def test_overlapping_tts_environments_keep_the_values_until_the_last_one_leaves(monkeypatch):
+    """Review finding: read-aloud's two prefetch workers raced; the first to leave popped the voice and endpoint
+    while the second request still waited on the client lock."""
+    for name in ('TTS_VOICE', 'OPENAI_TTS_ENDPOINT'):
+        monkeypatch.delenv(name, raising=False)
+    config = {'tts_voice': 'v1', 'openai_tts_endpoint': 'http://localhost:8000/v1/audio/speech'}
+    first, second = runner._tts_environment(config), runner._tts_environment(config)
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)
+    assert os.environ.get('TTS_VOICE') == 'v1'
+    assert os.environ.get('OPENAI_TTS_ENDPOINT') == 'http://localhost:8000/v1/audio/speech'
+    second.__exit__(None, None, None)
+    assert 'TTS_VOICE' not in os.environ and 'OPENAI_TTS_ENDPOINT' not in os.environ
+    # threads: every request sees the voice while it runs
+    seen, barrier = [], threading.Barrier(2)
+
+    def worker():
+        with runner._tts_environment(config):
+            barrier.wait()
+            seen.append(os.environ.get('TTS_VOICE'))
+            barrier.wait()
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert seen == ['v1', 'v1'] and 'TTS_VOICE' not in os.environ
+
+
+def test_stop_during_narration_leaves_the_chapter_pending_not_in_progress(book):
+    fleet = TtsFleet()
+    stop = threading.Event()
+    base = fleet.factory
+
+    def factory(kind, model, config, output_dir):
+        client = base(kind, model, config, output_dir)
+        if kind == 'tts':
+            def speak(text, output_path, voice=None, audio_format=None):
+                stop.set()
+                raise RuntimeError('cancelled')
+            client.text_to_speech = speak
+        return client
+
+    result = runner.run_tts_only(_config(), str(book), log=lambda *_a: None, client_factory=factory, stop_event=stop)
+    assert result.stopped
+    data = ipc.read_progress_file(core.progress_path(str(book)))
+    assert 'response_001_ch1.html' not in (data.get('tts') or {})
+    assert ipc.tts_rows(ipc.open_progress(str(book)))[0].status == 'pending'
+
+
+def test_the_tts_pass_reports_progress_per_chapter(book):
+    calls = []
+    runner.run_tts_only(_config(), str(book), log=lambda *_a: None, client_factory=TtsFleet().factory,
+                        on_progress=lambda key, status: calls.append((key, status)))
+    assert ('response_001_ch1.html', 'done') in calls and len(calls) == 2
+
+
+def test_an_image_rebuild_or_reset_keeps_the_narration_player(book):
+    """Review finding: rebuilding a chapter's images (or Enable TTS off, or Reset images) dropped its <audio> while the
+    TTS record still said done."""
+    fleet = TtsFleet()
+    runner.run_interactive_images(_config(), str(book), client_factory=fleet.factory, log=lambda *_a: None)
+    config = _config()
+    config['interactive_images_tts'] = False
+    runner.run_interactive_images(config, str(book), ['response_001_ch1.html'], client_factory=fleet.factory,
+                                  log=lambda *_a: None)
+    html = (book / 'response_001_ch1.html').read_text(encoding='utf-8')
+    assert html.count('<audio') == 1 and 'Interactive_Images/Glossarion_ch001_1.png' in html
+    assert ipc.delete_entries(str(book), ['response_001_ch1.html']) == 1
+    html = (book / 'response_001_ch1.html').read_text(encoding='utf-8')
+    assert html.count('<audio') == 1 and 'Glossarion_ch001_1.png' not in html
+    assert ipc.tts_rows(ipc.open_progress(str(book)))[0].status == 'tts_completed'
+
+
+def test_live_read_aloud_sets_up_only_the_tts_pool_once_per_config(monkeypatch, tmp_path):
+    """Review finding: every chapter load reset both shared pools (a running job lost its rotation state)."""
+    import image_job
+    import tts_core
+    calls, built = [], []
+    monkeypatch.setattr(image_job, 'configure_tts_key_pool',
+                        lambda config, log=None, only_if_changed=False: calls.append(only_if_changed))
+    monkeypatch.setattr(runner, 'configure_image_key_pool', lambda config, log: pytest.fail('image pool reset'))
+    monkeypatch.setattr(runner, '_default_client_factory',
+                        lambda kind, model, config, output_dir: built.append(model) or type('C', (), {'model': model})())
+    tts_core._LIVE_SYNTH.clear()
+    config = dict(POOL)
+    first = tts_core.make_live_synth(config, str(tmp_path))
+    second = tts_core.make_live_synth(dict(config), str(tmp_path))
+    assert first[0] is second[0] and calls == [True] and len(built) == 1
+    assert first[1]['ext'] == 'mp3'                    # an Inworld pool entry
+    tts_core._LIVE_SYNTH.clear()

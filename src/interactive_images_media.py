@@ -80,6 +80,20 @@ def clamp_to_supported(resolution, supported, log=None, route=''):
     return nearest
 
 
+#: the message a GIF run stops with before any paid request when the build cannot convert clips
+NO_GIF_CONVERSION_MESSAGE = "GIF mode needs OpenCV; this build has none (the Lite builds leave it out)"
+
+
+def gif_conversion_available():
+    """True when OpenCV imports (the clip -> GIF step can run). Checked before a GIF run sends any paid video
+    request: without it every clip would be paid for and no GIF made."""
+    try:
+        import cv2  # noqa: F401
+    except Exception:   # ImportError, or a broken native library
+        return False
+    return True
+
+
 def is_video_file(path):
     return os.path.splitext(str(path or ''))[1].lower() in VIDEO_EXTENSIONS
 
