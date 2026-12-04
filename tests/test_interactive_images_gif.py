@@ -718,11 +718,18 @@ def test_dialog_shows_and_runner_reads_the_same_clip_settings_on_a_real_owner(tm
 
 def test_other_settings_change_is_a_choice_for_gif_mode():
     pytest.importorskip("PySide6")
-    import other_settings
-    owner = _owner({'nanogpt_video_duration': '60', 'nanogpt_video_resolution': '720p'})
-    other_settings._sync_interactive_images_video(owner, 'nanogpt_video_resolution')
-    s = core.settings_from_config(owner.config)
-    assert (s.video_duration, s.video_resolution) == ('5', '720p')
+    # in its own process: importing other_settings leaves Qt state that changes later widget tests
+    import subprocess
+    code = (
+        "import interactive_images_core as core, other_settings\n"
+        "from types import SimpleNamespace\n"
+        "owner = SimpleNamespace(config={'nanogpt_video_duration': '60', 'nanogpt_video_resolution': '720p'})\n"
+        "other_settings._sync_interactive_images_video(owner, 'nanogpt_video_resolution')\n"
+        "s = core.settings_from_config(owner.config)\n"
+        "print(s.video_duration, s.video_resolution)\n")
+    env = dict(os.environ, PYTHONPATH=str(SRC), QT_QPA_PLATFORM='offscreen', GLOSSARION_HTTP_LOG='0')
+    done = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env, timeout=120)
+    assert done.stdout.split()[-2:] == ['5', '720p'], done.stdout + done.stderr
 
 
 def test_mixed_with_a_blank_gif_range_needs_no_video_model(tmp_path):

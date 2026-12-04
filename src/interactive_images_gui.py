@@ -1081,9 +1081,9 @@ class InteractiveImagesDialog(QDialog):
                               "Experimental and expensive.\n"
                               "Mixed: images, with a GIF instead on the chapters the GIF skip range picks.")
         media_row.addWidget(self.media)
-        media_hint = QLabel("GIFs and Mixed are experimental and expensive: every GIF is a paid video request (with "
-                            "several pictures per chapter, one per picture). Chapters already built keep what they "
-                            "have: mark them to rebuild after switching")
+        media_hint = QLabel("GIFs and Mixed are experimental and expensive: every GIF is a paid video request")
+        media_hint.setToolTip("Every picture of a GIF chapter is a paid clip (images per chapter = clips).\n"
+                              "Chapters already built keep what they have: mark them to rebuild after switching.")
         media_hint.setStyleSheet("color: #f6ad55; font-size: 9pt;")
         media_hint.setWordWrap(True)
         media_row.addWidget(media_hint, 1)
