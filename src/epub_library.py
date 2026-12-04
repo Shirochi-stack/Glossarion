@@ -199,6 +199,7 @@ from library_covers import (
     _find_folder_cover,
     _find_halgakos_icon,
 )
+from reader_tts_ui import ReaderTtsMixin  # read-aloud bar (shared core: tts_core.ReadAloud)
 from reader_doc import (
     EpubCacheLoaderMixin,
     EpubLoaderMixin,
@@ -11390,7 +11391,7 @@ def _persist_config_via_parent(widget) -> bool:
 # _READER_THEMES moved verbatim to reader_doc (imported above).
 
 
-class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
+class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog):
     """EPUB reader with chapter navigation, layout modes, and theme support."""
 
     _SEARCH_DEBOUNCE_MS = 650
@@ -12017,6 +12018,8 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         toolbar.addWidget(font_up)
 
         toolbar.addSpacing(4)
+        self._tts_add_toolbar_button(toolbar)  # read aloud (reader_tts_ui)
+        toolbar.addSpacing(4)
 
         # Theme dropdown
         self._theme_combo = QComboBox()
@@ -12204,6 +12207,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         nav_layout.addWidget(self._next_btn)
         self._nav_bar.hide()
         reader_layout.addWidget(self._nav_bar)
+        self._tts_install(reader_layout)  # the read-aloud bar's place (built on first use)
         content_layout.addWidget(self._reader_column, 1)
 
         self._search_detached = bool(
@@ -14995,6 +14999,10 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         if not self._chapters:
             self._finish_raw_toggle()
             return
+        try:
+            self._tts_on_page_loaded()
+        except Exception:
+            pass
         # Prime phase: the scroll-mode render has just completed. Swap
         # back to the configured paginated mode immediately — this is the
         # event-driven replacement for the previous fixed-delay timer.
@@ -15961,6 +15969,7 @@ class EpubReaderDialog(ReaderDocMixin, LiveStreamMixin, QDialog):
         runs on an orderly quit, and users' library / reader tweaks
         shouldn't hinge on that.
         """
+        self._tts_shutdown()
         self._config['epub_reader_font_size'] = self._font_size
         self._config['epub_reader_line_spacing'] = self._line_spacing
         self._config['epub_reader_theme'] = self._theme_index

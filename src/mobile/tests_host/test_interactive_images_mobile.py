@@ -318,7 +318,8 @@ def test_settings_schema_rows_and_the_epub_output_group():
          "interactive_images_skip_without_glossary interactive_images_image_workers "
          "interactive_images_skip_range interactive_images_skip_range_max "
              "interactive_images_media interactive_images_gif_skip_range "
-             "interactive_images_gif_skip_range_max interactive_images_video_model").split())
+             "interactive_images_gif_skip_range_max interactive_images_video_model "
+                 "interactive_images_tts").split())
     assert any(link[2] == "tools.interactive-images" for link in STATIC_LINKS["epub_output"])
 
 

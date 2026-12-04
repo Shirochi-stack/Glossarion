@@ -92,15 +92,16 @@ def test_more_is_a_compact_menu_at_the_top_right_with_bookmark_and_settings(nove
         more = screen.chrome.more_button
         assert isinstance(more, ft.PopupMenuButton) and more.key == "reader-more" and more.icon == ft.Icons.MORE_VERT
         assert more.menu_position == ft.PopupMenuPosition.OVER  # opens over the bar's right end
-        assert [i.key for i in more.items] == ["reader-more-bookmark", "reader-more-settings"]  # exactly two
-        assert [i.content for i in more.items] == ["Add bookmark", "Settings"]
+        assert [i.key for i in more.items] == ["reader-more-bookmark", "reader-more-tts",
+                                           "reader-more-settings"]  # bookmark, read aloud, settings
+        assert [i.content for i in more.items] == ["Add bookmark", "Read aloud", "Settings"]
         assert all(i.height == 40 for i in more.items)  # compact rows
         more.items[0].on_click(None)  # Add bookmark
         assert len(screen.deps.prefs.bookmarks("ab12cd34ef56")) == 1 and screen.chrome.bookmarked
         assert more.items[0].content == "Remove bookmark" and more.items[0].icon == ft.Icons.BOOKMARK_REMOVE
         more.items[0].on_click(None)  # Remove bookmark
         assert screen.deps.prefs.bookmarks("ab12cd34ef56") == [] and more.items[0].content == "Add bookmark"
-        more.items[1].on_click(None)  # Settings
+        more.items[2].on_click(None)  # Settings
         assert screen.settings_page is not None and screen.pages == [screen.settings_page]
         assert screen.page_layer.visible and screen.page_layer.content is screen.settings_page.control
         assert not hasattr(screen, "open_more")

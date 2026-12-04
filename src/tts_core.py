@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 try:
@@ -279,6 +280,44 @@ def embedded_audio_for(chapter_html, resolver=None):
     return ''
 
 
+def resolve_embedded_audio(src, extra_dirs=(), epub_path='', cache_dir=''):
+    """The playable local file of an EPUB ``<audio src>``: an Interactive Images file next to the output, else the
+    member extracted from the EPUB into the cache. '' when it cannot be found."""
+    src = str(src or '').split('#')[0].split('?')[0].replace('\\', '/').strip()
+    if not src or '://' in src:
+        return ''
+    tail = src
+    while tail.startswith('../') or tail.startswith('./'):
+        tail = tail.split('/', 1)[1]
+    base = os.path.basename(tail)
+    rel_after = tail.split('Interactive_Images/', 1)[1] if 'Interactive_Images/' in tail else ''
+    for folder in extra_dirs or ():
+        for candidate in (os.path.join(folder, rel_after) if rel_after else '',
+                          os.path.join(folder, 'audio', base), os.path.join(folder, base),
+                          os.path.join(os.path.dirname(str(folder)), tail)):
+            if candidate and os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+                return candidate
+    if epub_path and os.path.isfile(epub_path) and cache_dir:
+        try:
+            with zipfile.ZipFile(epub_path) as zf:
+                names = {n.replace('\\', '/').casefold(): n for n in zf.namelist()}
+                member = next((n for key, n in names.items() if key.endswith('/' + tail.casefold()) or key == tail.casefold()),
+                              '')
+                if not member:
+                    member = next((n for key, n in names.items() if key.endswith('/' + base.casefold())), '')
+                if member:
+                    os.makedirs(cache_dir, exist_ok=True)
+                    digest = hashlib.sha1((epub_path + '|' + member).encode('utf-8')).hexdigest()[:16]
+                    out = os.path.join(cache_dir, f"{digest}{os.path.splitext(base)[1] or '.mp3'}")
+                    if not (os.path.isfile(out) and os.path.getsize(out) > 0):
+                        with open(out, 'wb') as fh:
+                            fh.write(zf.read(member))
+                    return out
+        except Exception:
+            return ''
+    return ''
+
+
 def clip_cache_key(text, voice='', model='', provider='', endpoint=''):
     raw = '\x1f'.join(str(v or '') for v in (text, voice, model, provider, endpoint))
     return hashlib.sha1(raw.encode('utf-8')).hexdigest()
@@ -416,3 +455,251 @@ class TtsQueue:
     def close(self):
         self.cancel()
         self._pool.shutdown(wait=False)
+
+
+# ---------------------------------------------------------------------------------------------
+# Read-aloud controller (one playback core for the PySide6 reader and the Flet reader)
+# ---------------------------------------------------------------------------------------------
+
+READER_SPEEDS = (0.75, 1.0, 1.25, 1.5, 2.0)
+
+READ_IDLE = 'idle'
+READ_LOADING = 'loading'
+READ_PLAYING = 'playing'
+READ_PAUSED = 'paused'
+
+MODE_EMBEDDED = 'embedded'
+MODE_LIVE = 'live'
+MODE_EMPTY = 'empty'
+
+
+def make_live_synth(config, output_dir=''):
+    """``(synth, info)`` for live reading: ``synth(text, out_path)`` writes one clip through the Audio / TTS key pool.
+
+    The pool is set up from ``config`` like the Audio output mode and Interactive Images narration do
+    (``interactive_images_runner.configure_tts_key_pool`` / ``_default_client_factory``); ``info`` is
+    :func:`resolve_tts_setup` (``info['ok']`` False: nothing to read with, ``info['error']`` says why)."""
+    config = dict(config or {})
+    info = resolve_tts_setup(config)
+    if not info['ok']:
+        return None, info
+    import interactive_images_runner as runner
+
+    runner.configure_tts_key_pool(config, lambda *a, **k: None)
+    client = runner._default_client_factory('tts', runner.tts_model_for(config), config, output_dir)
+    ext = preferred_tts_audio_extension(config, client)
+    info = dict(info, ext=ext)
+
+    def synth(text, out_path):
+        with runner._tts_environment(config):
+            client.text_to_speech(text, out_path, voice=None, audio_format=ext)
+
+    return synth, info
+
+
+class ReadAloud:
+    """Read-aloud state machine, UI-free. The UI supplies the player and shows what it is told.
+
+    ``player`` is any object with ``play(path, rate)``, ``pause()``, ``resume()``, ``stop()``; the UI calls
+    :meth:`clip_finished` when a clip ended. ``on_highlight(n)`` names the paragraph (its
+    :func:`paragraphs_from_html` number) now read, ``on_state(state)`` the new state, ``on_error(message)`` a
+    failure, ``on_end()`` the end of the chapter (auto-continue: load the next chapter and :meth:`start`).
+    Callbacks may come from a worker thread: the UI marshals them to its own thread.
+
+    A chapter with an embedded ``<audio>`` file plays that file; otherwise it is read live, paragraph by paragraph,
+    with the next paragraphs generated ahead (:class:`TtsQueue`)."""
+
+    def __init__(self, player, *, synth=None, setup=None, cache_dir='', on_highlight=None, on_state=None,
+                 on_error=None, on_end=None, speed=1.0, prefetch=2, queue_factory=None):
+        self.player = player
+        self.synth = synth
+        self.setup = setup or {}
+        self.cache_dir = cache_dir
+        self.on_highlight = on_highlight
+        self.on_state = on_state
+        self.on_error = on_error
+        self.on_end = on_end
+        self.speed = float(speed or 1.0)
+        self.prefetch = prefetch
+        self.queue_factory = queue_factory or TtsQueue
+        self.state = READ_IDLE
+        self.mode = MODE_EMPTY
+        self.embedded = ''
+        self.queue = None
+        self.paragraphs = []
+        self.generation = 0
+        self._thread_lock = threading.Lock()
+
+    # --- loading
+    def load(self, html, resolver=None):
+        """Prepare a chapter; returns ``'embedded'`` / ``'live'`` / ``'empty'`` (nothing to read)."""
+        self.stop()
+        self._close_queue()
+        self.embedded = embedded_audio_for(html, resolver) or ''
+        self.paragraphs = paragraphs_from_html(html)
+        if self.embedded:
+            self.mode = MODE_EMBEDDED
+        elif self.paragraphs:
+            self.mode = MODE_LIVE
+        else:
+            self.mode = MODE_EMPTY
+        return self.mode
+
+    def configure(self, synth, setup, cache_dir=None):
+        self.synth, self.setup = synth, setup or {}
+        if cache_dir is not None:
+            self.cache_dir = cache_dir
+
+    def _set_state(self, state):
+        self.state = state
+        if self.on_state:
+            self.on_state(state)
+
+    def _fail(self, message):
+        self.generation += 1
+        self._set_state(READ_IDLE)
+        if self.on_error:
+            self.on_error(str(message))
+
+    def _close_queue(self):
+        if self.queue is not None:
+            try:
+                self.queue.close()
+            except Exception:
+                pass
+            self.queue = None
+
+    def _ensure_queue(self):
+        if self.queue is None:
+            setup = self.setup or {}
+            self.queue = self.queue_factory(
+                self.paragraphs, self.synth, self.cache_dir, voice=setup.get('voice', ''),
+                model=setup.get('model', ''), provider=setup.get('provider', ''),
+                endpoint=setup.get('endpoint', ''), ext=setup.get('ext', 'mp3'), prefetch=self.prefetch)
+            self.queue.set_speed(self.speed)
+        return self.queue
+
+    # --- transport
+    def start(self, paragraph=None):
+        """Play from the start, or from paragraph number ``paragraph`` (live reading)."""
+        if self.mode == MODE_EMPTY:
+            return self._fail('There is no text to read in this chapter.')
+        self.generation += 1
+        if self.mode == MODE_EMBEDDED:
+            self._set_state(READ_PLAYING)
+            self.player.play(self.embedded, self.speed)
+            return None
+        if self.synth is None:
+            return self._fail((self.setup or {}).get('error') or
+                              'No text-to-speech provider is set. Add a key to the Audio / TTS key pool.')
+        queue = self._ensure_queue()
+        queue.cancelled = False
+        if paragraph is not None:
+            self._seek_number(paragraph)
+        else:
+            queue.seek(0)
+        self._play_current()
+        return None
+
+    def _seek_number(self, number):
+        for i, item in enumerate(self.paragraphs):
+            if item['n'] >= number:
+                self.queue.seek(i)
+                return
+        self.queue.seek(len(self.paragraphs) - 1)
+
+    def _play_current(self):
+        queue = self.queue
+        index = queue.index
+        gen = self.generation = self.generation + 1
+        self._set_state(READ_LOADING)
+        item = queue.current
+        if item is not None and self.on_highlight:
+            self.on_highlight(item['n'])
+
+        def work():
+            try:
+                path = queue.clip(index)
+            except Exception as exc:
+                if gen == self.generation:
+                    self._fail(f"Text-to-speech failed: {exc}")
+                return
+            if gen != self.generation or queue is not self.queue:
+                return
+            self._set_state(READ_PLAYING)
+            self.player.play(path, self.speed)
+
+        threading.Thread(target=work, name='tts-read', daemon=True).start()
+
+    def pause(self):
+        if self.state == READ_PLAYING:
+            self.player.pause()
+            self._set_state(READ_PAUSED)
+
+    def resume(self):
+        if self.state == READ_PAUSED:
+            self.player.resume()
+            self._set_state(READ_PLAYING)
+
+    def toggle(self):
+        if self.state == READ_PLAYING:
+            self.pause()
+        elif self.state == READ_PAUSED:
+            self.resume()
+        elif self.state == READ_IDLE:
+            self.start()
+
+    def stop(self):
+        self.generation += 1
+        if self.queue is not None:
+            self.queue.cancelled = True
+        if self.state != READ_IDLE:
+            try:
+                self.player.stop()
+            except Exception:
+                pass
+            self._set_state(READ_IDLE)
+
+    def close(self):
+        self.stop()
+        self._close_queue()
+
+    def next_paragraph(self):
+        if self.mode != MODE_LIVE or self.queue is None or self.state == READ_IDLE:
+            return False
+        if self.queue.next() is None:
+            return False
+        self.player.stop()
+        self._play_current()
+        return True
+
+    def prev_paragraph(self):
+        if self.mode != MODE_LIVE or self.queue is None or self.state == READ_IDLE:
+            return False
+        if self.queue.prev() is None:
+            return False
+        self.player.stop()
+        self._play_current()
+        return True
+
+    def set_speed(self, speed):
+        try:
+            self.speed = max(0.5, min(3.0, float(speed)))
+        except (TypeError, ValueError):
+            return self.speed
+        if self.queue is not None:
+            self.queue.set_speed(self.speed)
+        return self.speed
+
+    def clip_finished(self):
+        """The player reached the end of its clip: the next paragraph, or the end of the chapter."""
+        if self.state not in (READ_PLAYING, READ_LOADING):
+            return
+        if self.mode == MODE_LIVE and self.queue is not None and self.queue.next() is not None:
+            self._play_current()
+            return
+        self.generation += 1
+        self._close_queue()
+        self._set_state(READ_IDLE)
+        if self.on_end:
+            self.on_end()

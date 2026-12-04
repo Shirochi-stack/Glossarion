@@ -230,6 +230,7 @@ app_files = [
 	# EPUB Library & Reader: EXCLUDED in TurboLite (saves ~152 MB — removes Chromium)
 	# ('epub_library.py', '.'),
 	# ('library_cloud_ui.py', '.'),  # Library settings / Share (Qt; with epub_library)
+	# ('reader_tts_ui.py', '.'),  # read-aloud bar (with epub_library)
 
 	# RPG Maker handler
 	('rpgmaker_handler.py', '.'),
@@ -475,6 +476,7 @@ app_modules = [
 	'grpc_gemini_client',  # gRPC Gemini client
 	# 'epub_library',  # EXCLUDED in TurboLite — removes Chromium WebEngine (152 MB)
 	# 'library_cloud_ui',  # Library settings / Share (Qt; with epub_library)
+	# 'reader_tts_ui',  # read-aloud bar (with epub_library)
 	'rpgmaker_handler',  # RPG Maker game file handler
 
     # Added: src modules that were missing from this spec

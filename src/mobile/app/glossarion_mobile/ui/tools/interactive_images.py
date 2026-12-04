@@ -92,6 +92,8 @@ VIDEO_MODEL_KEY = "interactive_images_video_model"
 #: The video key pool is the main one (the Video output mode has no pool of its own; the desktop 🔑 Video Keys
 #: button opens the main key manager): the router's slug of the main pool
 VIDEO_KEYS_ROUTE = ("settings.keys.pool", {"pool": "translation"})
+TTS_KEY = "interactive_images_tts"
+TTS_KEYS_ROUTE = ("settings.keys.pool", {"pool": "tts"})
 #: Generate references…: the choice -> the runner's steps
 GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile", "art")}
 CHARACTER_THUMB = 192
@@ -957,6 +959,7 @@ class InteractiveImagesScreen(Screen):
                                   "keep following the batch settings."))
         self._render_model_notes()
         self.video_card = self._video_card(core, env)
+        self.tts_card = self._tts_card(core, values)
         return self._page([
             card("Models", [
                 self.text_model,
@@ -973,6 +976,7 @@ class InteractiveImagesScreen(Screen):
                                       on_click=lambda e: self.ctx.go("settings.keys.pool", {"pool": "inpainter"}))]),
             ], icon="KEY", key="ix-keys-card"),
             self.video_card,
+            self.tts_card,
             card("Images", [ft.Row([self.max_refs, self.resolution, self.aspect], wrap=True, spacing=8),
                             self.ratio_hint, self.ratio_row],
                  icon="IMAGE", key="ix-image-card"),
@@ -1011,6 +1015,25 @@ class InteractiveImagesScreen(Screen):
         ], icon="MOVIE", key="ix-video-card")
         card_control.visible = core.makes_gifs(self.ctx.config_snapshot().get(MEDIA_KEY))
         return card_control
+
+    def _tts_card(self, core: Any, values: dict) -> ft.Control:
+        """Enable TTS (default off): each chapter also gets a narration MP3 made through the TTS key pool. The voice is
+        the shared ``tts_voice`` setting (the Audio output mode's, one key); model, provider and endpoint live on the
+        TTS key-pool entries. Not in the chat response card or the progress manager settings."""
+        self.tts_switch = toggle(value=bool(values[TTS_KEY]), key=f"ix-{TTS_KEY}",
+                                 on_change=lambda e: self.set_value(TTS_KEY, bool(e.control.value)))
+        voice_tiles, _voice_map = schema_tiles(self.ctx, ("tts_voice",))
+        return card("Narration (TTS)", [
+            switch_row(self.tts_switch, "Enable TTS"),
+            hint_text("Each chapter also gets a narration audio file (MP3) in the audio folder next to the images, "
+                      "embedded in the EPUB. A chapter without audio is read aloud live by the reader through the "
+                      "same TTS key pool. The voice is the Audio output mode's voice; the model, provider and "
+                      "endpoint are set per key in the TTS pool (Inworld, OpenAI-compatible or local servers, "
+                      "Gemini, Google Cloud)."),
+            *voice_tiles,
+            ft.Row([ft.TextButton(content="🔑 TTS keys", icon=ft.Icons.KEY, key="ix-tts-keys",
+                                  on_click=lambda e: self.ctx.go(*TTS_KEYS_ROUTE))]),
+        ], icon="RECORD_VOICE_OVER", key="ix-tts-card")
 
     def _sync_media(self) -> None:
         """Show what the Media mode uses: the image skip range for Images / Mixed, the GIF one for GIFs / Mixed, the

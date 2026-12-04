@@ -61,6 +61,7 @@ MENU_ITEM_HEIGHT = 40  # ⋮ menu rows (compact; Material's default is 48)
 ADD_BOOKMARK = "Add bookmark"
 REMOVE_BOOKMARK = "Remove bookmark"
 SETTINGS_LABEL = "Settings"
+READ_ALOUD_LABEL = "Read aloud"
 
 
 def _icon_button(icon: Any, tooltip: str, handler: Callable[..., Any], key: str) -> ft.IconButton:
@@ -99,11 +100,13 @@ class ReaderChrome:
         on_bookmark: Optional[Callable[..., Any]] = None,
         on_open_settings: Optional[Callable[..., Any]] = None,
         on_interaction: Optional[Callable[[], Any]] = None,
+        on_read_aloud: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.on_mode = on_mode
         self.on_slider = on_slider
         self.on_bookmark = on_bookmark
         self.on_open_settings = on_open_settings
+        self.on_read_aloud = on_read_aloud
         self.on_interaction = on_interaction
         self.visible = True
         self.menu_open = False  # the ⋮ menu or the mode menu is up
@@ -136,6 +139,11 @@ class ReaderChrome:
         self.bookmark_item = ft.PopupMenuItem(content=ADD_BOOKMARK, icon=ft.Icons.BOOKMARK_ADD_OUTLINED,
                                               height=MENU_ITEM_HEIGHT, on_click=self._on_bookmark_item,
                                               key="reader-more-bookmark")
+        # read aloud (text-to-speech): shows the floating control strip (ui/reader/tts_view); the top bar has no room
+        # for another icon on a 320 dp phone
+        self.read_item = ft.PopupMenuItem(content=READ_ALOUD_LABEL, icon=ft.Icons.HEADPHONES, height=MENU_ITEM_HEIGHT,
+                                          on_click=self._on_read_item, key="reader-more-tts",
+                                          visible=on_read_aloud is not None)
         self.settings_item = ft.PopupMenuItem(content=SETTINGS_LABEL, icon=ft.Icons.SETTINGS_OUTLINED,
                                               height=MENU_ITEM_HEIGHT, on_click=self._on_settings_item,
                                               key="reader-more-settings")
@@ -143,7 +151,7 @@ class ReaderChrome:
         self.more_button = ft.PopupMenuButton(
             icon=ft.Icons.MORE_VERT,
             tooltip="More",
-            items=[self.bookmark_item, self.settings_item],
+            items=[self.bookmark_item, self.read_item, self.settings_item],
             menu_position=ft.PopupMenuPosition.OVER,
             menu_padding=ft.Padding.symmetric(vertical=4),
             on_open=lambda e: self._menu(True),
@@ -343,6 +351,10 @@ class ReaderChrome:
     def _on_bookmark_item(self, e: Any = None) -> None:
         self._menu(False)
         call_handler(self.on_bookmark)
+
+    def _on_read_item(self, e: Any = None) -> None:
+        self._menu(False)
+        call_handler(self.on_read_aloud)
 
     def _on_settings_item(self, e: Any = None) -> None:
         self._menu(False)

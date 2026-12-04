@@ -140,7 +140,10 @@ METHOD_EDITS = {
 
 #: EpubReaderDialog methods that changed in place (Phase 1: they now call shared code).
 READER_DIALOG_CHANGED = {"_finalize_post_load", "_render_current", "_open_google_translate",
-                         "_open_web_define", "_drain_live_queue", "_finish_live_translation"}
+                         "_open_web_define", "_drain_live_queue", "_finish_live_translation",
+                         # read-aloud (reader_tts_ui.ReaderTtsMixin): the toolbar button, the bar's place, the page-load
+                         # hook and the shutdown call
+                         "_setup_ui", "_on_reader_load_finished", "closeEvent"}
 
 
 # =============================================================================================

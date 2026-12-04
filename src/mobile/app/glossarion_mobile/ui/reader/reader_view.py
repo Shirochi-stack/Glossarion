@@ -58,6 +58,7 @@ looked up once the first chapter is up).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import threading
@@ -107,6 +108,7 @@ from glossarion_mobile.ui.reader.session import (
 from glossarion_mobile.ui.reader.settings_page import ReaderSettingsPage
 from glossarion_mobile.ui.reader.sheets import GlossaryEntryStub, HighlightEditSheet
 from glossarion_mobile.ui.reader.themes_page import TAB_COLOURS, ThemesPage
+from glossarion_mobile.ui.reader.tts_view import TTS_KEYS_ROUTE, ReaderTts
 from glossarion_mobile.ui.reader.toc_drawer import TAB_BOOKMARKS, TAB_CONTENTS, ChaptersDrawer, TocRow, toc_rows
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
@@ -148,6 +150,12 @@ APP_READER_SECTION = "library.reader"  # Settings › Reader & Library › Reade
 #: Page images the full-screen viewer shows (``screens.files.IMAGE_VIEW_EXTENSIONS``), by content type.
 _IMAGE_EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp",
                      "image/bmp": ".bmp"}
+
+
+def tempfile_dir() -> str:
+    import tempfile
+
+    return os.path.join(tempfile.gettempdir(), "glossarion-reader")
 
 
 def image_cache_file(data: bytes, cache_dir: Optional[str] = None) -> Optional[str]:
@@ -544,6 +552,7 @@ class ReaderScreen(Screen):
             on_bookmark=lambda: self.toggle_bookmark(),
             on_open_settings=lambda: self.open_settings_page(),
             on_interaction=self._bars_touched,
+            on_read_aloud=lambda e=None: self.toggle_read_aloud(),
         )
         self.selection = SelectionChipRow(
             on_copy=self._copy, on_translate=self._google_translate, on_define=self._define,
@@ -586,6 +595,7 @@ class ReaderScreen(Screen):
         )
         self.top_slot = ft.Container(content=self.chrome.top, left=0, right=0, top=0)
         self.bottom_slot = ft.Container(content=self.chrome.bottom, left=0, right=0, bottom=0)
+        self.tts = self._make_tts()  # read aloud: the strip floats over the bottom bar (``toggle_read_aloud``)
         # The settings panel hangs under the top bar; the scrim below the bars takes a tap outside it (it
         # draws nothing: the page stays undimmed and previews every change).
         self.settings_scrim = ft.GestureDetector(content=ft.Container(expand=True), on_tap=lambda e=None: self.close_aa(),
@@ -595,7 +605,7 @@ class ReaderScreen(Screen):
         # the full-screen pages (Settings, Themes, Search) over everything else; the top one is shown
         self.page_layer = ft.Container(visible=False, left=0, right=0, top=0, bottom=0, key="reader-page-layer")
         self.stack = ft.Stack(
-            controls=[self.page_area, self.settings_scrim, self.top_slot, self.bottom_slot, self.settings_slot,
+            controls=[self.page_area, self.settings_scrim, self.top_slot, self.bottom_slot, self.tts.strip, self.settings_slot,
                       self.selection.container, self.loading, self.page_layer],
             expand=True,
             key="reader-stack",
@@ -707,6 +717,9 @@ class ReaderScreen(Screen):
         if self.disposed:
             return
         self.disposed = True
+        tts = getattr(self, "tts", None)
+        if tts is not None:
+            tts.dispose()
         self._cancel_poll()
         self._cancel_hide()
         for page in list(self.pages):
@@ -1247,6 +1260,7 @@ class ReaderScreen(Screen):
         self.render_generation += 1
         generation = self.render_generation
         self.index = index
+        self._tts_chapter_changed()
         self.page_no, self.page_count = 0, 0
         self.fraction = float((hint or {}).get("fraction") or 0.0)
         self.last_page = bool((hint or {}).get("last"))
@@ -1438,6 +1452,78 @@ class ReaderScreen(Screen):
         self.toc.set_bookmarks(self.bookmarks(), here=here is not None, available=available)
         self.toc.set_highlights(self.highlights())
         self.chrome.set_bookmarked(here is not None)
+
+    # ---- read aloud (text-to-speech; the strip and its controller: ui/reader/tts_view) -------------------
+
+    def _make_tts(self) -> ReaderTts:
+        def config_set(key: str, value: Any) -> None:
+            config = self.deps.config
+            if config is not None:
+                try:
+                    config.set(key, value)
+                except Exception:
+                    log.debug("saving %s failed", key, exc_info=True)
+
+        def next_chapter() -> None:
+            session = self.session
+            if session is None or self.index + 1 >= session.count:
+                self.tts.continue_pending = False
+                self.tts.show_status("Finished the book.")
+                return
+            self._spawn(self.go_chapter(self.index + 1, enter=1))
+
+        def open_keys() -> None:
+            if self.deps.navigate_to is not None:
+                self.deps.navigate_to(*TTS_KEYS_ROUTE)
+            else:
+                self.notify("Open Settings > API keys > Audio / TTS to set a voice.")
+
+        return ReaderTts(
+            chapter_html=self._tts_chapter_html, resolve_audio=self._tts_resolve_audio, mark=self._tts_mark,
+            clear_mark=self._tts_clear_mark, post=self._post, spawn=self._spawn, run_io=self._io,
+            config_get=self._config_get, config_set=config_set, config_snapshot=self._config_snapshot,
+            open_keys=open_keys, next_chapter=next_chapter, update=self._update, notify=self.notify,
+            cache_dir=self.deps.cache_dir)
+
+    def toggle_read_aloud(self) -> None:
+        """The headphones button: show (or close) the read-aloud strip."""
+        if self.tts.visible:
+            self.tts.close()
+        else:
+            self.tts.show_strip(True)
+            self.tts.set_bottom(BOTTOM_BAR_HEIGHT)
+
+    def _tts_chapter_html(self) -> str:
+        session = self.session
+        return session.chapter_html(self.index) if session is not None else ""
+
+    def _tts_resolve_audio(self, src: str) -> str:
+        import tts_core
+
+        session = self.session
+        if session is None:
+            return ""
+        return tts_core.resolve_embedded_audio(src, list(getattr(session, "extra_image_dirs", []) or []),
+                                               str(getattr(session.plan, "epub_path", "") or ""),
+                                               os.path.join(self.deps.cache_dir or tempfile_dir(), "tts_audio"))
+
+    def _tts_mark(self, text: str) -> None:
+        """The paragraph being read: marked on the page and brought into view (WebView or native page)."""
+        if self.renderer == "webview":
+            self._spawn(self._js(f"GLRDR.ttsMark({json.dumps(text, ensure_ascii=False)})"))
+        else:
+            self._spawn(self.fallback.set_tts_paragraph(text))
+
+    def _tts_clear_mark(self) -> None:
+        if self.renderer == "webview":
+            self._spawn(self._js("GLRDR.ttsClear()"))
+        else:
+            self._spawn(self.fallback.set_tts_paragraph(None))
+
+    def _tts_chapter_changed(self) -> None:
+        tts = getattr(self, "tts", None)
+        if tts is not None:
+            tts.chapter_changed()
 
     async def _js(self, script: str) -> bool:
         webview = self.webview
