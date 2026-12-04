@@ -243,6 +243,11 @@ class GlossarionApp:
                         setattr(page.window, name, value)
                 if desktop_window.is_desktop_build(page):
                     page.window.on_event = self._on_window_event  # moves, maximise / restore are remembered
+                # the window / taskbar icon: Halgakos.ico on Windows (as in the PySide app), Halgakos elsewhere
+                assets = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+                icon = os.path.join(assets, "icon_windows.ico" if os.name == "nt" else "icon.png")
+                if os.path.isfile(icon):
+                    page.window.icon = icon
             except Exception:
                 log.debug("window size not applied", exc_info=True)
         _install_log_handler(self.log_buffer)

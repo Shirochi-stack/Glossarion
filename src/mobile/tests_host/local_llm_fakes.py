@@ -11,7 +11,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 MOBILE_DIR = Path(__file__).resolve().parents[1]
 APP_DIR = MOBILE_DIR / "app"
@@ -81,6 +81,10 @@ class FakeHF:
         self.lie_sha = False
         self.chunk_delay = 0.0
         self.requests: list = []
+        #: the model search (``/api/models?search=…``): result dicts, ``page_size`` per page (Link rel="next")
+        self.models: list = []
+        self.page_size = 2
+        self.search_status = None
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -93,6 +97,8 @@ class FakeHF:
                 owner.requests.append((self.path, self.headers.get("Range")))
                 path = unquote(urlsplit(self.path).path)
                 parts = [p for p in path.split("/") if p]
+                if parts == ["api", "models"]:
+                    return owner._search(self, parse_qs(urlsplit(self.path).query))
                 if parts[:2] == ["api", "models"]:
                     return owner._api(self, parts[2:])
                 if len(parts) >= 5 and parts[2] == "resolve":
@@ -123,6 +129,20 @@ class FakeHF:
 
     def add(self, repo: str, files: dict):
         self.repos[repo] = dict(files)
+
+    def _search(self, handler, query):
+        if self.search_status:
+            return handler._reply(self.search_status, b'{"error":"nope"}')
+        needle = (query.get("search") or [""])[0].casefold()
+        rows = [m for m in self.models if needle in str(m.get("id", "")).casefold()]
+        start = int((query.get("cursor") or ["0"])[0])
+        page = rows[start:start + self.page_size]
+        headers = {}
+        if start + self.page_size < len(rows):
+            params = {k: v[0] for k, v in query.items()}
+            params["cursor"] = str(start + self.page_size)
+            headers["Link"] = f'<{self.url}/api/models?{urlencode(params)}>; rel="next"'
+        return handler._reply(200, json.dumps(page).encode(), headers=headers)
 
     def _api(self, handler, rest):
         if self.status:

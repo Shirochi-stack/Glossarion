@@ -58,7 +58,11 @@ def desktop_platform(page: Any) -> str:
 
 def is_desktop_build(page: Any) -> bool:
     platform = desktop_platform(page)
-    return bool(platform) and os.environ.get("FLET_PLATFORM", "").strip().lower() == platform
+    if not platform:
+        return False
+    if os.environ.get("GLOSSARION_FLET_MINI"):  # launch_Flet_Mini.bat / .sh: Flet Mini run from source
+        return True
+    return os.environ.get("FLET_PLATFORM", "").strip().lower() == platform
 
 
 def window_title(page: Any) -> str:

@@ -299,6 +299,9 @@ REQUEST_QUEUE_KEY = "request_queue_schedule"
 #: the On-device tab's segment label and the link under its rows
 ONDEVICE_TAB_LABEL = "On-device"
 ONDEVICE_MANAGER_LABEL = "Model manager › On-device"
+#: the On-device tab's and the Local group's row opening the Hugging Face search sheet (its leading icon is the
+#: search glass, so the text carries no 🔍 of its own; like the On-device manager's "Search Hugging Face…")
+HF_SEARCH_LABEL = "Search Hugging Face…"
 #: the diameter of the Halgakos avatar leading that row (the 24 px of a ListTile's leading icon)
 ONDEVICE_MANAGER_AVATAR = 24
 
@@ -821,16 +824,41 @@ class ModelSheet:
                 out.append(self._model_row(model))
             budget -= len(group.models)
             if get_local and group.chip == "local":
-                out.append(self.local_models_row())
+                out.extend(self.local_get_rows())
                 get_local = False
         if get_local and self.chip == "local":
-            out.append(self.local_models_row())
+            out.extend(self.local_get_rows())
         if not models and not out:
             message = "No models match this filter." if (self.chip != "all" or self.snapshot.hide_unpolled) else \
                 "Loading the model list…"
             out.append(ft.Container(content=ft.Text(message, color=ft.Colors.ON_SURFACE_VARIANT),
                                     padding=ft.Padding.all(12), key="models-empty"))
         return out
+
+    def local_get_rows(self) -> list:
+        """Under the Local group: "Get on-device models…" and, with the on-device engine, "Search Hugging Face…"."""
+        rows = [self.local_models_row()]
+        if self.local_service() is not None:
+            rows.append(self.hf_search_row("model-hf-search"))
+        return rows
+
+    def hf_search_row(self, key: str) -> ft.Control:
+        """"Search Hugging Face…" (the Local group, the On-device tab): the search sheet over this picker's
+        ``OnDeviceFlow``; a picked quant downloads, loads and becomes the picker's choice."""
+        from glossarion_mobile.ui.screens.local_models_panel import tapped_page
+
+        return ft.ListTile(title=ft.Text(HF_SEARCH_LABEL),
+                           subtitle=ft.Text("Find a GGUF model to download and run on this device",
+                                            theme_style=ft.TextThemeStyle.BODY_SMALL, max_lines=2,
+                                            overflow=ft.TextOverflow.ELLIPSIS),
+                           leading=ft.Icon(ft.Icons.SEARCH), dense=True, min_height=48,
+                           on_click=lambda e: self.open_hf_search(tapped_page(e)), key=key)
+
+    def open_hf_search(self, page: Any = None) -> Any:
+        flow = self.ondevice_flow()
+        if flow is None:
+            return None
+        return flow.open_hf_search(page=page or self._page)
 
     def local_models_row(self) -> ft.Control:
         """The Local group's "Get on-device models…" row: Model manager › On-device."""
@@ -955,6 +983,7 @@ class ModelSheet:
             rows.append(self._section_header("Downloaded", count=len(downloaded) + len(pending)))
             rows.extend(self._ondevice_file_row(flow, stem, entry) for stem, entry in downloaded)
             rows.extend(self._ondevice_download_row(flow, stem, state) for stem, state in pending)
+        rows.append(self.hf_search_row("ondevice-hf-search"))
         rows.append(self._ondevice_manager_row())
         return rows
 

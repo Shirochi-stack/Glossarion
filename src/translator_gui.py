@@ -14904,6 +14904,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
     # PySide6 helper method for model text changes
     def _on_model_text_changed(self, text):
         """Record edits immediately and debounce the expensive UI refresh."""
+        hf_item = getattr(self, '_hf_search_item', None)
+        if hf_item is not None and hf_item.is_search_text(text):
+            return  # the dropdown's "Search Hugging Face…" entry, never a model
         self.model_var = text
         self._update_ollama_settings_button(text)
 
@@ -14917,11 +14920,21 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
     def _on_model_index_changed(self, _index=None):
         """Debounce dropdown index changes through the same model-text path."""
+        hf_item = getattr(self, '_hf_search_item', None)
+        if hf_item is not None and _index is not None and hf_item.is_search_index(_index):
+            QTimer.singleShot(0, hf_item.chosen)  # puts the previous model back, then opens the search
+            return
         try:
             text = self.model_combo.currentText()
         except (AttributeError, RuntimeError):
             text = getattr(self, 'model_var', '')
         self._on_model_text_changed(text)
+
+    def _open_hf_search(self, parent=None):
+        """The Hugging Face search (hf_search_dialog): "Use with Ollama" puts its
+        ollamapull/hf.co/... model in the model field; Close keeps the current one."""
+        from hf_search_dialog import open_hf_search
+        return open_hf_search(self, parent)
 
     def _current_model_field_text(self):
         """Return the live model field, without falling back to saved state."""
@@ -15147,6 +15160,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     combo.removeItem(row)
                 if operation in ('replace', 'insert'):
                     combo.insertItems(old_start, model_values[new_start:new_end])
+            hf_item = getattr(self, '_hf_search_item', None)
+            if hf_item is not None and popup_visible:
+                hf_item.ensure_present()
 
             proxy = getattr(self, '_model_completer_proxy', None)
             if proxy is not None and hasattr(proxy, 'set_model_values'):
@@ -15746,6 +15762,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         combo_blocked = combo.blockSignals(True)
         line_blocked = line_edit.blockSignals(True) if line_edit is not None else False
         try:
+            from hf_search_dialog import SEARCH_ITEM_ROLE
             combo.setIconSize(QSize(14, 14))
             popup = combo.view()
             for row in range(combo.count()):
@@ -15756,7 +15773,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 combo.setItemIcon(row, empty_icon)
                 combo.setItemData(row, is_polled, _MODEL_POLL_MARKER_ROLE)
                 if popup is not None:
-                    popup.setRowHidden(row, bool(hide_unpolled and not is_polled))
+                    popup.setRowHidden(row, bool(hide_unpolled and not is_polled
+                                                 and not combo.itemData(row, SEARCH_ITEM_ROLE)))
         except RuntimeError:
             pass
         finally:
@@ -16797,6 +16815,10 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         # Connect signals
         self.model_combo.currentIndexChanged.connect(self._on_model_index_changed)
         self.model_combo.editTextChanged.connect(self._on_model_text_changed)
+        # "🔍 Search Hugging Face…" in the dropdown (only while it is open; it opens the search)
+        from hf_search_dialog import HfSearchComboItem
+        self._hf_search_item = HfSearchComboItem(
+            self.model_combo, self._open_hf_search, lambda: getattr(self, 'model_var', ''))
         self._update_ollama_settings_button(default_model)
         
         # Setup autocomplete bindings
@@ -28362,7 +28384,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
 
     def _show_glossary_mode_welcome(self):
         """Show a one-time welcome dialog explaining glossary modes, extraction formats,
-        model prefixes, and program guide across 5 pages with Halgakos.ico mascot.
+        translation toggles, the AI model choice (Sign in / API key / Local) and the program
+        guide across 5 pages with Halgakos.ico mascot.
         """
         try:
             if self.config.get('glossary_mode_dialog_shown', False):
@@ -29034,101 +29057,10 @@ If you see multiple p-b cookies, use the one with the longest value."""
 
             
             # ════════════════════════════════════════════
-            # PAGE 4: Model Provider Prefixes
+            # PAGE 4: AI model (Sign in · API key · Local, like the mobile welcome; welcome_model_page)
             # ════════════════════════════════════════════
-            page4 = QWidget()
-            page4.setStyleSheet("background: transparent;")
-            p4_lay = QVBoxLayout(page4)
-            p4_lay.setContentsMargins(10, 10, 10, 0)
-            p4_lay.setSpacing(8)
-            
-            # Mascot row
-            m4_row = QHBoxLayout()
-            m4_row.addStretch()
-            m4_row.addWidget(_make_mascot(48))
-            m4_row.addStretch()
-            p4_lay.addLayout(m4_row)
-            
-            prefix_data = [
-                ("LR", "lr/", "LiteRouter", "Free & full-context routes", "#102030", "#38bdf8"),
-                ("🌐", "or/", "OpenRouter", "Any model via OpenRouter", "#122040", "#5b9df6"),
-                ("⚡", "eh/", "ElectronHub", "Affordable AI proxy", "#122018", "#2dd4a0"),
-                ("🚀", "chutes/", "Chute AI", "Open-source model hosting", "#1e1828", "#a878d8"),
-                ("🔧", "groq/", "Groq", "Ultra-fast inference", "#241c0c", "#f5b820"),
-                ("☁️", "vertex/", "Google Vertex", "Enterprise Google Cloud AI", "#181e28", "#b0c0d8"),
-                ("🔑", "authgpt/", "AuthGPT", "ChatGPT via OAuth login", "#281418", "#e88080"),
-                ("🔑", "authnan/", "AuthNan", "NanoGPT subscription via browser login", "#281418", "#e88080"),
-                ("🏟️", "autharena/", "AuthArena", "Arena Login; no API key", "#123028", "#34d399"),
-                ("✕", "authgrok/", "AuthGrok", "Grok via xAI OAuth login", "#111111", "#d8d8d8"),
-                ("🔒", "authcd/", "AuthCD", "Claude via CLI login", "#1e1438", "#d97706"),
-                ("☁️", "authgem-vertex/", "AuthGem Vertex", "Vertex AI (GCP billing)", "#143840", "#34a853"),
-                ("🤖", "antigravity/", "Cloud Code", "Local proxy (localhost)", "#181830", "#a0a0f0"),
-                ("🟢", "nd/", "NVIDIA", "NVIDIA Integrate models", "#143014", "#60d060"),
-                ("🟢", "authnd/", "AuthND", "NVIDIA Build browser route", "#143014", "#8ee88e"),
-                ("🇨🇳", "za/", "Zhipu Intl.", "GLM international endpoint", "#1e2030", "#60c0e0"),
-                ("🌌", "nan/", "NanoGPT", "Generative & text models", "#1a1025", "#c084fc"),
-                ("⚙️", "sam/", "SambaNova", "SambaNova Cloud API", "#1a1e14", "#7cb343"),
-                ("🦙", "ollamapull/", "Ollama Pull", "Install and pull local models", "#1d2c22", "#86cda0"),
-                ("🦙", "ollama/", "Ollama", "Local server at port 11434", "#1d2c22", "#86cda0"),
-                ("🖥️", "lmstudio/", "LM Studio", "Local server at port 1234", "#1c2732", "#8fc6ef"),
-                ("🔓", "oc/ · ocz/", "OpenCode", "Paid (oc/) & free (ocz/) tiers", "#101828", "#38bdf8"),
-            ]
-            
-            pfx_w = QWidget()
-            pfx_w.setStyleSheet("background: transparent;")
-            pfx_lay = QGridLayout(pfx_w)
-            pfx_lay.setSpacing(6)
-            for c in range(3):
-                pfx_lay.setColumnStretch(c, 1)
-            
-            for idx, (emoji, prefix, name, desc, bg, accent) in enumerate(prefix_data):
-                row, col = divmod(idx, 3)
-                card = QFrame()
-                card.setFrameShape(QFrame.StyledPanel)
-                card.setStyleSheet(f"QFrame {{ background-color: {bg}; border: 1px solid {accent}; border-radius: 5px; }}")
-                pfx_lay.addWidget(card, row, col)
-                
-                cl = QVBoxLayout(card)
-                cl.setContentsMargins(8, 6, 8, 6)
-                cl.setSpacing(2)
-                
-                h = QHBoxLayout()
-                el = QLabel(emoji)
-                el.setFont(QFont("Arial", 14))
-                el.setStyleSheet("background:transparent; border:none;")
-                h.addWidget(el)
-                pl = QLabel(f"<code>{prefix}</code>")
-                pl.setFont(QFont("Arial", 12, QFont.Bold))
-                pl.setTextFormat(Qt.RichText)
-                pl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-                pl.setStyleSheet(f"background:transparent; color:{accent}; border:none;")
-                h.addWidget(pl)
-                h.addStretch()
-                cl.addLayout(h)
-                
-                nl = QLabel(name)
-                nl.setFont(QFont("Arial", 11, QFont.Bold))
-                nl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-                nl.setStyleSheet("background:transparent; color:white; border:none;")
-                cl.addWidget(nl)
-                
-                dl = QLabel(desc)
-                dl.setFont(QFont("Arial", 10))
-                dl.setWordWrap(True)
-                dl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-                dl.setStyleSheet("background:transparent; color:#e8eef8; border:none;")
-                cl.addWidget(dl)
-            
-            p4_lay.addWidget(pfx_w, 1)
-            
-            pfx_note = QLabel("💡 Type any model name in the Model field. Add the provider prefix to route through a specific service.\n"
-                             "Example: lr/deepseek-v3.2:free routes through LiteRouter. Custom prefixes can be added in Model Manager.")
-            pfx_note.setWordWrap(True)
-            pfx_note.setAlignment(Qt.AlignCenter)
-            pfx_note.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            pfx_note.setFont(QFont("Arial", 9))
-            pfx_note.setStyleSheet("color: #9ca3af; padding-bottom: 8px;")
-            p4_lay.addWidget(pfx_note)
+            from welcome_model_page import WelcomeModelPage
+            page4 = WelcomeModelPage(self)
             stack.addWidget(page4)
             
             # ════════════════════════════════════════════
@@ -29204,7 +29136,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 ("Choose Your Glossary Mode", "Select how glossary extraction runs when you translate"),
                 ("🔬 Text Extraction Modes", "How text is extracted from your EPUB files for translation"),
                 ("⚙️ Translation Toggles", "Choose which extra translation features to enable"),
-                ("🌐 Model Provider Prefixes", "Route API calls through different providers using prefixes"),
+                ("🤖 Choose Your AI Model", "Sign in, use your own API key, or run a model on this PC"),
                 ("🗺️ Quick Guide", "How to use Glossarion with your selected mode"),
             ]
             
@@ -29276,6 +29208,13 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 # roomier size for the remaining information-heavy pages.
                 if not dialog.isMaximized() and not dialog.isFullScreen():
                     target_size = compact_page_size if ci == 0 else regular_page_size
+                    if ci == 3:
+                        # The model page is short: the dialog shrinks to fit it.
+                        fit_h = dialog.height() - stack.height() + page4.sizeHint().height() + 12
+                        dialog.setMinimumHeight(min(int(sh * 0.52), fit_h))
+                        target_size = QSize(compact_page_size.width(), min(compact_page_size.height(), fit_h))
+                    else:
+                        dialog.setMinimumHeight(int(sh * 0.52))
                     old_center = dialog.frameGeometry().center()
                     dialog.resize(target_size)
                     resized_geo = dialog.frameGeometry()
