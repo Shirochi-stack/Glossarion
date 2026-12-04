@@ -65,6 +65,7 @@ PREFIX_NOTE = ("💡 Any model can be typed in the Model field with a provider p
                "⚙ Model Manager lists the prefixes and lets you add your own.")
 
 PAGE_STYLE = """
+    QWidget#welcomeModelPage, QStackedWidget#welcomeModelStack, QWidget#welcomeModelTab { background: transparent; }
     QLabel { color: #e0e6f0; background: transparent; }
     QLabel[role="section"] { color: #80b8ff; font-weight: bold; font-size: 10pt; }
     QLabel[role="note"] { color: #9ca3af; font-size: 9pt; }
@@ -165,6 +166,7 @@ class WelcomeModelPage(QWidget):
         self.tab_group = QButtonGroup(self)
         self.tab_group.setExclusive(True)
         self.stack = QStackedWidget()
+        self.stack.setObjectName("welcomeModelStack")
         for index, (key, text) in enumerate(self.TABS):
             button = QPushButton(text)
             button.setProperty("role", "tab")
@@ -201,6 +203,8 @@ class WelcomeModelPage(QWidget):
 
     @staticmethod
     def _panel(content: QWidget) -> QFrame:
+        # the main window's sheet paints every QWidget #1e1e1e; the welcome gradient shows through instead
+        content.setObjectName("welcomeModelTab")
         frame = QFrame()
         frame.setProperty("role", "panel")
         lay = QVBoxLayout(frame)

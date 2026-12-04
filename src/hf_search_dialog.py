@@ -32,6 +32,8 @@ OLLAMAPULL_PREFIX = "ollamapull/"
 PREFETCH_SIZES = 10
 
 _FIT_COLORS = {"gpu": "#6ee7a8", "ram": "#e6d27a", "tight": "#f0a050", "too_big": "#f07070", "unknown": "#9aa0a6"}
+#: ``dialog_button`` keeps its colours when disabled; these buttons are often off (no file, no next page)
+_DISABLED_BUTTON = "QPushButton:disabled { background-color: #2a2a2a; color: #777777; border-color: #3a3a3a; }"
 
 DIALOG_STYLE = """
     QDialog { background-color: #1e1e1e; color: white; }
@@ -127,7 +129,7 @@ class HfSearchDialog(QDialog):
         self._listing_running: set = set()  # repos with a listing job in flight (detail or prefetch)
         self._hardware: dict = {}
         self._build(query)
-        self.resize(1120, 600)
+        self.resize(1280, 620)
         self._start(_job("hardware", self._hardware_task))
         if auto_search:
             QTimer.singleShot(0, self.search)
@@ -220,7 +222,12 @@ class HfSearchDialog(QDialog):
         self.open_button.setToolTip("Open the repository on huggingface.co in your browser")
         self.open_button.clicked.connect(self.open_page)
         actions.addWidget(self.open_button)
-        actions.addStretch()
+        # why "Use with Ollama" is off for the chosen file (split, gated, ambiguous quant), not only in a tooltip
+        self.use_note = QLabel("")
+        self.use_note.setStyleSheet("color: #f0a050; font-size: 9pt;")
+        self.use_note.setWordWrap(True)
+        self.use_note.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        actions.addWidget(self.use_note, 1)
         self.use_button = dialog_button("🦙 Use with Ollama", "save")
         self.use_button.clicked.connect(self.use_selected)
         actions.addWidget(self.use_button)
@@ -228,7 +235,7 @@ class HfSearchDialog(QDialog):
         splitter.addWidget(detail)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
-        splitter.setSizes([680, 440])
+        splitter.setSizes([790, 490])
         layout.addWidget(splitter, 1)
 
         bottom = QHBoxLayout()
@@ -243,6 +250,8 @@ class HfSearchDialog(QDialog):
         close_button.clicked.connect(self.reject)
         bottom.addWidget(close_button)
         layout.addLayout(bottom)
+        for button in (self.open_button, self.use_button, self.more_button):
+            button.setStyleSheet(button.styleSheet() + _DISABLED_BUTTON)
         self._update_use_button()
         self.open_button.setEnabled(False)
 
@@ -417,7 +426,7 @@ class HfSearchDialog(QDialog):
         listing = self._listings.get(repo)
         if listing is not None:
             item.setText(4, hf.size_range(listing.files))
-            sizes = [f.size for f in listing.files if f.size]
+            sizes = [f.model_size for f in listing.files if f.model_size]
             item.setData(4, Qt.UserRole, min(sizes) if sizes else 0)
         elif repo in self._listing_errors:
             item.setText(4, "—")
@@ -472,14 +481,15 @@ class HfSearchDialog(QDialog):
         if not listing.files:
             self.files.addTopLevelItem(QTreeWidgetItem(["", "", "", "This repository has no GGUF model files."]))
         best = None
-        for file in sorted(listing.files, key=lambda f: (f.size or 0, f.path)):
+        for file in sorted(listing.files, key=lambda f: (f.model_size or 0, f.path)):
             quant = hf.quant_label(file.name)
-            size = hf.size_text(file.size) + (" (split)" if file.split else "")
+            size = hf.size_text(file.model_size) + (" (split)" if file.split else "")
             item = QTreeWidgetItem([quant or "—", size, "", file.path])
             item.setData(0, Qt.UserRole, file)
             item.setToolTip(3, file.path)
             self.files.addTopLevelItem(item)
-            if best is None and quant in hf.QUANT_ORDER[:1]:
+            # the usual pick, Unsloth's "UD-Q4_K_M" too; never a split file Ollama cannot pull
+            if best is None and not file.split and quant.removeprefix("UD-") in hf.QUANT_ORDER[:1]:
                 best = item
         self._refresh_fit()
         if best is not None:
@@ -508,7 +518,7 @@ class HfSearchDialog(QDialog):
             file = item.data(0, Qt.UserRole)
             if file is None:
                 continue
-            level, text = hf.fit_hint(file.size, ram, vram)
+            level, text = hf.fit_hint(file.model_size, ram, vram)
             item.setText(2, text or ("checking…" if not self._hardware else "unknown"))
             item.setForeground(2, QColor(_FIT_COLORS.get(level, "#9aa0a6")))
 
@@ -544,6 +554,7 @@ class HfSearchDialog(QDialog):
             self.use_button.setToolTip(f"Set the model to {ollama_model_for(repo, hf.quant_label(file.name))}")
         else:
             self.use_button.setToolTip(problem)
+        self.use_note.setText(problem if problem and self.selected_file() is not None else "")
 
     def use_selected(self) -> Optional[str]:
         """Use the selected file: the ``ollamapull/hf.co/...`` model goes to ``on_use`` and the dialog closes."""

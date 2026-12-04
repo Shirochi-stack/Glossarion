@@ -241,3 +241,24 @@ def test_ollama_name_goes_through_the_route_rules():
 
 def test_count_int():
     assert hf.count_int("12") == 12 and hf.count_int(None) == 0 and hf.count_int(-3) == 0 and hf.count_int("x") == 0
+
+
+def test_a_split_gguf_counts_all_its_shards(hub):
+    # Unsloth's first shard is a few MB of header: the model is the shards together
+    hub.tree = [
+        {"type": "file", "path": "Q4/M-Q4_K_M-00001-of-00003.gguf", "size": 1, "lfs": {"oid": "a" * 64, "size": 10_000_000}},
+        {"type": "file", "path": "Q4/M-Q4_K_M-00002-of-00003.gguf", "size": 1, "lfs": {"oid": "b" * 64, "size": 40 * GIB}},
+        {"type": "file", "path": "Q4/M-Q4_K_M-00003-of-00003.gguf", "size": 1, "lfs": {"oid": "c" * 64, "size": 20 * GIB}},
+        {"type": "file", "path": "Q8/M-Q8_0-00001-of-00002.gguf", "size": 1, "lfs": {"oid": "d" * 64, "size": 50 * GIB}},
+        {"type": "file", "path": "Q8/M-Q8_0-00002-of-00002.gguf", "size": 1, "lfs": {"oid": "e" * 64, "size": 30 * GIB}},
+        {"type": "file", "path": "M-Q2_K.gguf", "size": 1, "lfs": {"oid": "f" * 64, "size": 9 * GIB}},
+    ]
+    listing = hf.list_repo(hf.HfRef("unsloth/M-GGUF"))
+    by_name = {f.name: f for f in listing.files}
+    assert sorted(by_name) == ["M-Q2_K.gguf", "M-Q4_K_M-00001-of-00003.gguf", "M-Q8_0-00001-of-00002.gguf"]
+    q4 = by_name["M-Q4_K_M-00001-of-00003.gguf"]
+    assert q4.split and q4.size == 10_000_000 and q4.model_size == 10_000_000 + 60 * GIB
+    assert by_name["M-Q8_0-00001-of-00002.gguf"].model_size == 80 * GIB
+    plain = by_name["M-Q2_K.gguf"]
+    assert not plain.split and plain.split_size == 0 and plain.model_size == 9 * GIB
+    assert hf.size_range(listing.files) == "9.0 GB – 80.0 GB"

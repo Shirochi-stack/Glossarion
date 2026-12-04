@@ -89,10 +89,18 @@ class HfFile:
     size: int
     sha256: Optional[str] = None
     split: bool = False
+    #: a split GGUF's first shard: all its shards together (``size`` is the first shard's own, which can be a
+    #: few MB of header); 0 otherwise
+    split_size: int = 0
 
     @property
     def name(self) -> str:
         return self.path.rsplit("/", 1)[-1]
+
+    @property
+    def model_size(self) -> int:
+        """The model's whole size: every shard of a split GGUF, else the file's own size."""
+        return self.split_size or self.size
 
 
 def _check_repo(repo: str) -> str:
@@ -257,6 +265,7 @@ def list_repo(ref: HfRef, *, session: Any = None, cancel: Any = None) -> RepoFil
     url: Optional[str] = f"{HF_ENDPOINT}/api/models/{ref.repo}/tree/{quote(commit, safe='')}?recursive=1"
     files: list = []
     projectors: list = []
+    shard_sizes: dict = {}  # a split GGUF's name without its shard number -> its shards' sizes together
     pages = 0
     while url and pages < 20:
         pages += 1
@@ -269,17 +278,28 @@ def list_repo(ref: HfRef, *, session: Any = None, cancel: Any = None) -> RepoFil
             if not projector and not _is_candidate(path):
                 continue
             split = _SPLIT_RE.search(path)
-            if split and split.group(1) != "00001":
-                continue
             lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
-            sha = str(lfs.get("oid") or "").lower() or None
             size = int(lfs.get("size") or entry.get("size") or 0)
+            if split:
+                group = (path[:split.start()] + split.group(2)).lower()
+                shard_sizes[group] = shard_sizes.get(group, 0) + size
+                if split.group(1) != "00001":
+                    continue
+            sha = str(lfs.get("oid") or "").lower() or None
             item = HfFile(path, size, sha if sha and re.fullmatch(r"[0-9a-f]{64}", sha) else None, bool(split))
             (projectors if projector else files).append(item)
         url = _next_link(getattr(response, "headers", {}) or {})
+    files = [_with_split_size(f, shard_sizes) for f in files]
     files.sort(key=lambda f: f.path.lower())
     projectors.sort(key=lambda f: f.path.lower())
     return RepoFiles(commit, tuple(files), tuple(projectors))
+
+
+def _with_split_size(file: HfFile, shard_sizes: dict) -> HfFile:
+    split = _SPLIT_RE.search(file.path) if file.split else None
+    if split is None:
+        return file
+    return dataclasses.replace(file, split_size=shard_sizes.get((file.path[:split.start()] + split.group(2)).lower(), 0))
 
 
 def list_files(ref: HfRef, *, session: Any = None) -> tuple:
@@ -532,8 +552,9 @@ def size_text(size: Any) -> str:
 
 
 def size_range(files: Iterable[HfFile]) -> str:
-    """The smallest and largest model file of a listing (``0.5–1.5 GB``); "—" without sized files."""
-    sizes = sorted(f.size for f in files if getattr(f, "size", 0))
+    """The smallest and largest model of a listing (``0.5–1.5 GB``; a split GGUF counts all its shards);
+    "—" without sized files."""
+    sizes = sorted(s for s in (getattr(f, "model_size", getattr(f, "size", 0)) for f in files) if s)
     if not sizes:
         return "—"
     low, high = size_text(sizes[0]), size_text(sizes[-1])

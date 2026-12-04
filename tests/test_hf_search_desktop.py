@@ -524,3 +524,46 @@ def test_ollama_install_progress_goes_over_an_open_modal_window(qapp, monkeypatc
     controller._begin_install()
     assert controller._progress_dialog.parent() is owner  # no modal window: the main window, as before
     controller._progress_dialog.close()
+
+
+
+# ---- screenshot review fixes -----------------------------------------------------------------------------
+
+
+def test_split_files_show_their_whole_size_and_why_they_cannot_be_used(qapp, hub):
+    hub.tree = [
+        {"type": "file", "path": "Q8/M-Q8_0-00001-of-00002.gguf", "size": 1, "lfs": {"oid": "a" * 64, "size": 10_000_000}},
+        {"type": "file", "path": "Q8/M-Q8_0-00002-of-00002.gguf", "size": 1, "lfs": {"oid": "b" * 64, "size": 10 * GIB}},
+        {"type": "file", "path": "M-UD-Q4_K_M.gguf", "size": 1, "lfs": {"oid": "c" * 64, "size": 3 * GIB}},
+        {"type": "file", "path": "M-Q6_K.gguf", "size": 1, "lfs": {"oid": "d" * 64, "size": 5 * GIB}},
+    ]
+    dialog = hsd.HfSearchDialog(None, query="m", auto_search=False)
+    dialog.search()
+    assert wait_for(lambda: dialog.selected_file() is not None)
+    # Unsloth's "UD-Q4_K_M" is the usual pick too, and never the split copy
+    assert dialog.selected_file().name == "M-UD-Q4_K_M.gguf"
+    assert dialog.use_button.isEnabled() and dialog.use_note.text() == ""
+    split = next(dialog.files.topLevelItem(i) for i in range(dialog.files.topLevelItemCount())
+                 if dialog.files.topLevelItem(i).data(0, Qt.UserRole).split)
+    assert split.text(1) == "10.0 GB (split)"  # all shards, not the 10 MB first one
+    assert split.text(2) == "Fits in RAM (partly on the GPU)"  # past the test PC's 8 GB GPU
+    dialog.files.setCurrentItem(split)
+    assert not dialog.use_button.isEnabled()
+    assert dialog.use_note.text() == "Split GGUF files cannot be pulled by Ollama"
+    # the off buttons look off (dialog_button alone keeps its colours when disabled)
+    for button in (dialog.use_button, dialog.more_button, dialog.open_button):
+        assert "QPushButton:disabled" in button.styleSheet()
+
+
+def test_welcome_page_lets_the_welcome_gradient_through(qapp):
+    """The main window's sheet paints every QWidget #1e1e1e; the page and its tab widgets stay transparent,
+    like the welcome dialog's other pages."""
+    owner = FakeOwner()
+    page = wmp.WelcomeModelPage(owner)
+    assert page.objectName() == "welcomeModelPage" and page.stack.objectName() == "welcomeModelStack"
+    tabs = [page.stack.widget(i).layout().itemAt(0).widget() for i in range(page.stack.count())]
+    assert [t.objectName() for t in tabs] == ["welcomeModelTab"] * 3
+    rule = wmp.PAGE_STYLE.strip().splitlines()[0]
+    for name in ("QWidget#welcomeModelPage", "QStackedWidget#welcomeModelStack", "QWidget#welcomeModelTab"):
+        assert name in rule
+    assert "background: transparent" in rule
