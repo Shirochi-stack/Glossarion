@@ -690,6 +690,8 @@ def test_native_extension_builds_on_every_desktop_platform():
 
 
 def test_window_plan_defaults(tmp_path, monkeypatch):
+    # the write throttle is module state: a test that ran before with the real clock would block the writes
+    monkeypatch.setattr(desktop_window, "_LAST_WRITE", [0.0, None])
     monkeypatch.delenv("FLET_PLATFORM", raising=False)
     assert desktop_window.window_plan(_page("android")) is None
     assert desktop_window.window_plan(_page("windows", web=True)) is None
