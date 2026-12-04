@@ -89,6 +89,8 @@ PLIST
 }
 
 run cli "$W/kcprobe"
+mkdir -p "$W/apphome"
+run cli-apphome env HOME="$W/apphome" "$W/kcprobe"  # HOME set to an app folder, as the app's bootstrap did
 plain=$(bundle plain | tail -1)
 run app-plain "$plain/Contents/MacOS/kcprobe"
 ents=$(bundle ents --entitlements "$W/ents.plist" | tail -1)
