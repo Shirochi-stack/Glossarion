@@ -210,6 +210,18 @@ def installed(site: Path) -> dict:
     return out
 
 
+def engine_patched(package: Path) -> bool:
+    """Whether ``llama_cpp`` is Glossarion's patched build: its ``_ctypes_extensions`` source, or the .pyc that
+    ``flet build`` leaves in its place (``[tool.flet.compile] packages = true`` removes the .py sources; the
+    marker function's name is kept in the compiled code object)."""
+    source = package / "_ctypes_extensions.py"
+    if source.is_file():
+        return PATCH_MARKER in source.read_text(encoding="utf-8", errors="replace")
+    name = PATCH_MARKER.split()[-1].encode()
+    compiled = [package / "_ctypes_extensions.pyc", *package.glob("__pycache__/_ctypes_extensions.*.pyc")]
+    return any(path.is_file() and name in path.read_bytes() for path in compiled)
+
+
 def verify_bundle(site_packages: Path, platform: str, pyproject: Path = PYPROJECT) -> list:
     """Problems with a finished desktop build's site-packages (empty when it is fine)."""
     site = site_root(site_packages)
@@ -228,8 +240,7 @@ def verify_bundle(site_packages: Path, platform: str, pyproject: Path = PYPROJEC
     npu = [f for f in files if NPU_FILE.search(f) and not f.startswith("llama_cpp/")]
     if npu:
         problems.append("Qualcomm NPU files must not ship: " + ", ".join(npu[:10]))
-    engine = site / "llama_cpp" / "_ctypes_extensions.py"
-    if not engine.is_file() or PATCH_MARKER not in engine.read_text(encoding="utf-8", errors="replace"):
+    if not engine_patched(site / "llama_cpp"):
         problems.append("llama_cpp is not Glossarion's patched build")
     return problems
 

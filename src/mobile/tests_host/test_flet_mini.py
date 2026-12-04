@@ -358,6 +358,22 @@ def test_verify_bundle(tmp_path, platform):
     assert wrong == ["pillow 0.0.1 installed, 13.0.0 pinned"]
 
 
+def test_verify_bundle_reads_the_compiled_engine(tmp_path):
+    """flet build compiles packages and deletes their .py sources: the patch marker is read from the .pyc."""
+    import py_compile
+
+    site = _site(tmp_path / "pyc", "linux")
+    root = desktop_wheels.site_root(site) / "llama_cpp"
+    source = root / "_ctypes_extensions.py"
+    py_compile.compile(str(source), cfile=str(root / "_ctypes_extensions.pyc"), doraise=True)
+    source.unlink()
+    assert desktop_wheels.verify_bundle(site, "linux", PYPROJECT) == []
+    source.write_text("def something_else():\n    pass\n", encoding="utf-8")
+    py_compile.compile(str(source), cfile=str(root / "_ctypes_extensions.pyc"), doraise=True)
+    source.unlink()
+    assert desktop_wheels.verify_bundle(site, "linux", PYPROJECT) == ["llama_cpp is not Glossarion's patched build"]
+
+
 def test_verify_bundle_refuses_the_windows_webview_elsewhere_and_npu_files(tmp_path):
     site = _site(tmp_path / "a", "linux", extra=("flet-glossarion-webview-windows",))
     assert desktop_wheels.verify_bundle(site, "linux", PYPROJECT) == ["flet-glossarion-webview-windows is Windows-only"]
