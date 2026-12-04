@@ -87,22 +87,32 @@ runs:
         app="$(uv run --no-project python src/mobile/ci/flet_mini.py locate --platform "$PLATFORM" --build-dir src/mobile/build)"
         echo "path=$app" | tee -a "$GITHUB_OUTPUT"
 
-    - name: An unlocked default keychain (macOS), as in a desktop session
+    - name: An unlocked login keychain (macOS), as in a desktop session
       if: inputs.platform == 'macos'
       shell: bash
       run: |
-        # The app keeps its encryption keys in the login (file-based) keychain (app.py _make_secure_storage). On
-        # a hosted runner no user has logged in, so the default keychain is not unlocked and a write waits on a
-        # password prompt nobody answers; a desktop user's login keychain is unlocked at login. This gives the
-        # runner's user one the same way (the linux_desktop_session.sh keyring is the Linux counterpart).
-        echo "before: default $(security default-keychain -d user 2>&1)"
-        security show-keychain-info 2>&1 || true
-        kc="$RUNNER_TEMP/glossarion-ci.keychain-db"
-        security create-keychain -p ci "$kc"
+        # The app keeps its encryption keys in the login (file-based) keychain (app.py _make_secure_storage). A
+        # hosted runner's user has no usable one: the GUI session's write asks "Keychain Not Found" (a modal
+        # nobody answers; CI screenshot), where a desktop user's login keychain exists and is unlocked at login.
+        # This gives the runner's user one at the standard path, before the app starts (the
+        # linux_desktop_session.sh keyring is the Linux counterpart).
+        echo "before: default $(security default-keychain -d user 2>&1); login $(security login-keychain -d user 2>&1)"
+        ls -la "$HOME/Library/Keychains/" 2>&1 || true
+        kc="$HOME/Library/Keychains/login.keychain-db"
+        if [ -e "$kc" ] && security unlock-keychain -p "" "$kc" 2>/dev/null; then
+          echo "unlocked the existing $kc"
+        else
+          [ -e "$kc" ] && security delete-keychain "$kc"  # one we cannot unlock (unknown password): a fresh VM's
+          mkdir -p "$HOME/Library/Keychains"
+          security create-keychain -p ci "$kc"
+          security unlock-keychain -p ci "$kc"
+        fi
         security set-keychain-settings "$kc"          # no lock timeout, no lock on sleep
-        security unlock-keychain -p ci "$kc"
-        security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+        security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"' | grep -v "/login.keychain")
         security default-keychain -d user -s "$kc"
+        security login-keychain -d user -s "$kc" 2>&1 || true
+        security show-keychain-info "$kc" 2>&1 || true
+        echo "login: $(security login-keychain -d user 2>&1)"
         echo "after: default $(security default-keychain -d user)"
         security list-keychains -d user
         # TEMP diagnostics: can an unsigned process add a legacy keychain item here, and how long does it take?

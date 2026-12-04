@@ -696,8 +696,11 @@ def test_window_plan_defaults(tmp_path, monkeypatch):
     assert desktop_window.window_plan(_page("android")) is None
     assert desktop_window.window_plan(_page("windows", web=True)) is None
     assert desktop_window.window_plan(_page("windows")) == {"width": 412, "height": 860}  # flet run
-    assert desktop_window.window_title(_page("macos")) == "Glossarion Mobile for macOS"
-    assert desktop_window.window_title(_page("android")) == "Glossarion"
+    # no phone wording on the desktop: the built apps' window is just "Glossarion"
+    monkeypatch.setenv("FLET_PLATFORM", "macos")
+    for platform in ("windows", "macos", "linux", "android"):
+        assert desktop_window.window_title(_page(platform)) == "Glossarion"
+    monkeypatch.delenv("FLET_PLATFORM")
     monkeypatch.setenv("FLET_PLATFORM", "linux")
     assert desktop_window.is_desktop_build(_page("linux")) and not desktop_window.is_desktop_build(_page("windows"))
     plan = desktop_window.window_plan(_page("linux"), tmp_path)

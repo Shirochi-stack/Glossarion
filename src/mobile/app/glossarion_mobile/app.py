@@ -224,7 +224,7 @@ class GlossarionApp:
 
     async def start(self) -> None:
         page = self.page
-        page.title = desktop_window.window_title(page)  # "Glossarion Mobile for Windows" in Flet Mini
+        page.title = desktop_window.window_title(page)  # "Glossarion", Flet Mini included
         from glossarion_mobile.ui.components.keyboard_dismiss import install_tap_outside_dismiss
         from glossarion_mobile.ui.components.sheet import install_close_buttons
         from glossarion_mobile.ui.components.tap_away import install_tap_away

@@ -1,12 +1,12 @@
 """Flet Mini's desktop window: the packaged Windows / macOS / Linux builds of this app (build-flet-mini.yml).
 
 The PySide6 GUI stays Glossarion's main desktop app; Flet Mini is the same app as the phones, built with
-``flet build windows|macos|linux`` and shown as "Glossarion Mobile for Windows / macOS / Linux".
+``flet build windows|macos|linux``. On the desktop it is just "Glossarion" (no phone wording there).
 
 * :func:`desktop_platform`: ``windows`` / ``macos`` / ``linux`` for a desktop client (never web), else "".
 * :func:`is_desktop_build`: the built app, not a ``flet run`` window: the build template's client sets
   ``FLET_PLATFORM`` to the platform (a ``flet run`` client does not).
-* :func:`window_title`: "Glossarion Mobile for <platform>" on a desktop client, "Glossarion" elsewhere.
+* :func:`window_title`: "Glossarion" (the desktop builds' product name, as the PySide app's).
 * :func:`window_plan`: the window the app opens with. A built app opens resizable with the size, position and
   maximised state it had last time (``desktop_window.json`` in the per-user app data folder, which the build
   template points at the platform's application support folder, separate from the PySide app's config), else
@@ -66,8 +66,9 @@ def is_desktop_build(page: Any) -> bool:
 
 
 def window_title(page: Any) -> str:
-    platform = desktop_platform(page)
-    return f"Glossarion Mobile for {PLATFORM_NAMES[platform]}" if platform else "Glossarion"
+    """The window title: "Glossarion" everywhere, the desktop builds included (the owner wants no "Mobile"
+    wording on the desktop; [tool.flet] product is "Glossarion" too)."""
+    return "Glossarion"
 
 
 def unsupported_cpu(page: Any, machine: Optional[str] = None) -> str:
@@ -77,7 +78,7 @@ def unsupported_cpu(page: Any, machine: Optional[str] = None) -> str:
         return ""
     machine = (machine if machine is not None else _platform.machine()).lower()
     if machine in ("x86_64", "amd64", "i386"):
-        return ("Glossarion Mobile for macOS is built for Apple silicon. On this Intel Mac its on-device engine, "
+        return ("Glossarion for macOS is built for Apple silicon. On this Intel Mac its on-device engine, "
                 "OCR and other native parts cannot load.")
     return ""
 
