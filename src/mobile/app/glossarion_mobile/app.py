@@ -212,9 +212,15 @@ class GlossarionApp:
         apply_theme(page, Appearance.SYSTEM)
         page.padding = 0
         if not self.is_mobile and not getattr(page, "web", False) and page.platform is not None:
-            try:  # phone-sized window for desktop dev (flet run)
-                page.window.width = 412
-                page.window.height = 860
+            try:  # phone-sized window for desktop dev (flet run); desktop-sized from launch_Flet_Mini
+                flet_mini = bool(os.environ.get("GLOSSARION_FLET_MINI"))
+                page.window.width = 1280 if flet_mini else 412
+                page.window.height = 800 if flet_mini else 860
+                # the window / taskbar icon: Halgakos.ico on Windows (as in the PySide app), Halgakos elsewhere
+                assets = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+                icon = os.path.join(assets, "icon_windows.ico" if os.name == "nt" else "icon.png")
+                if os.path.isfile(icon):
+                    page.window.icon = icon
             except Exception:
                 pass
         _install_log_handler(self.log_buffer)

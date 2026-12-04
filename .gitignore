@@ -47,6 +47,7 @@ src/**
 !src/*.pyproject
 !src/*.spec
 !src/*.bat
+!src/launch_Flet_Mini.sh
 !src/*.vbs
 !src/*.png
 !src/*.manifest
