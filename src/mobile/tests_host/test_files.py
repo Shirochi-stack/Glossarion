@@ -333,7 +333,8 @@ def test_export_share_save_downloads_and_options(tmp_path, monkeypatch):
         assert await desktop.save_to_downloads(book) is None
 
     asyncio.run(desktop_save())
-    assert {o.id: o for o in desktop.export_options(book)}["downloads"].disabled_reason == "Android only"
+    # a desktop client has no "Android only" row at all (Flet Mini: no phone-only gate on Windows / macOS / Linux)
+    assert "downloads" not in {o.id: o for o in desktop.export_options(book)}
 
     launched = []
 

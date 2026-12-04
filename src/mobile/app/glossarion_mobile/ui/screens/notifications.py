@@ -153,8 +153,12 @@ class NotificationsScreen(PageScreen):
         rows: list = [ft.Row([allow, self.open_settings_button], wrap=True, spacing=8), self.notification_status,
                       self.test_button, self.test_status]
         if not self.native:
-            rows.append(ReasonChip(reason=NO_NATIVE_REASON, detail="Notifications and background execution are run by "
-                                                                   "the Android / iOS app."))
+            from glossarion_mobile.services import platform_caps
+
+            rows.append(ReasonChip(reason=NO_NATIVE_REASON, detail=(
+                "Desktop notifications come with the installed Glossarion Mobile app; a development window "
+                "(flet run) does not post them." if platform_caps.is_desktop() else
+                "Notifications and background execution are run by the Android / iOS app.")))
         controls = [section("Notifications", rows + channels, key="notif-card",
                             subtitle="Progress, finished jobs and jobs that need you.")]
         self.auto_accept = toggle(value=bool(self._pref(AUTO_ACCEPT_GLOSSARY_PREF, False)),

@@ -167,9 +167,7 @@ def dependency_reason(model: str) -> Optional[tuple]:
         except Exception:
             available, reason = False, ""
         if not available:
-            from glossarion_mobile.ui.screens.accounts import NEEDS_WEBVIEW_CHIP
-
-            return NEEDS_WEBVIEW_CHIP, reason or "The in-app browser is not available in this session."
+            return webview_bridge.needs_chip(), reason or "The in-app browser is not available in this session."
     return None
 
 
@@ -1904,10 +1902,10 @@ class ModelSheet:
 
         title = mc.LOGIN_TITLES.get("authds", "DeepSeek")
         best = mc.recommended_model("authds", models) or mc.DEEPSEEK_DEFAULT_MODEL
-        available, reason = webview_bridge.availability()
+        available, reason = webview_bridge.deepseek_availability()
         if not available:
             return ActionItem(title, None, icon="ACCOUNT_CIRCLE", key="auth-menu-authds",
-                              disabled_reason=reason or "Needs the in-app browser")
+                              disabled_reason=reason or webview_bridge.needs_chip())
         return ActionItem(f"{title} · {best}", lambda m=best: self._deepseek_switch(m), icon="ACCOUNT_CIRCLE",
                           key="auth-menu-authds")
 

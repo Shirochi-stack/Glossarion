@@ -76,6 +76,7 @@ from typing import Any, Callable, Optional
 
 import flet as ft
 
+from glossarion_mobile.services import platform_caps
 from glossarion_mobile.services.local_llm import downloads as dl
 from glossarion_mobile.services.local_llm import hf, presets
 from glossarion_mobile.services.local_llm.service import DEFAULT_CONTEXT_SMALL
@@ -552,7 +553,7 @@ class CustomModelSheet:
         flow = self.flow
         stem = flow.service.registry.find(self.size["repo"], file.path)
         verdict, mark, _words = flow.ram_hint({"name": f"{self.size['name']} · {label}", "size": file.size})
-        ram = f"{mark} {RAM_HINTS[verdict][1]}".strip() if verdict in RAM_HINTS else ""
+        ram = f"{mark} {platform_caps.desktop_words(RAM_HINTS[verdict][1])}".strip() if verdict in RAM_HINTS else ""
         too_big = verdict == "refuse" and not stem  # the RAM gate would refuse to load it after the download
         facts = _small(" · ".join(x for x in (dl.format_bytes(file.size), ram) if x), max_lines=2,
                        overflow=ft.TextOverflow.ELLIPSIS, key=f"custom-quant-facts-{index}")
@@ -694,7 +695,7 @@ class OnDeviceFlow:
         except Exception:
             verdict, message = "unknown", ""
         mark, words = RAM_HINTS.get(verdict, ("", ""))
-        return verdict, mark, message or words
+        return verdict, mark, platform_caps.desktop_words(message or words)
 
     def is_vision_preset(self, preset: dict, stem: Optional[str] = None) -> bool:
         """The preset's model reads images: downloaded with its projector, or the preset names one (it
@@ -1223,7 +1224,7 @@ class OnDeviceFlow:
         dropdown.value = shown
         dropdown.visible = bool(modes)
         note = service.run_mode_note(shown) if modes else None
-        self.run_mode_note.value = note or ""
+        self.run_mode_note.value = platform_caps.desktop_words(note or "")
         self.run_mode_note.visible = bool(note)
         self._refresh_gpu_limits()
         if push:
@@ -1930,7 +1931,7 @@ class LocalModelsPanel(OnDeviceFlow):
         also = None
         if preset is not None and not _is_default_preset(preset):
             also = ft.Checkbox(label=f"Also remove the preset “{preset['name']}”", value=False, key="local-delete-preset")
-        dialog = ConfirmDialog(title="Delete model", body=f"Delete {label} from this phone? This frees "
+        dialog = ConfirmDialog(title="Delete model", body=f"Delete {label} from {platform_caps.this_device()}? This frees "
                                                           f"{dl.format_bytes(freed)}.",
                                items=items, extras=[also] if also is not None else None, confirm_label="Delete",
                                destructive=True,
@@ -1993,7 +1994,7 @@ class LocalModelsPanel(OnDeviceFlow):
         if state == "download":
             _verdict, mark, words = self.ram_hint(preset)
             if mark:
-                status += f" · {mark} {RAM_HINTS[_verdict][1]}"
+                status += f" · {mark} {platform_caps.desktop_words(RAM_HINTS[_verdict][1])}"
         lines: list = [
             # the scroll target while the row shows a download (in the spacing-0 column: no gap)
             *([self._progress_anchor(f"local-preset-anchor-{index}", stem, download.stem)] if progress else []),

@@ -586,6 +586,19 @@ What each platform includes:
   `<app data>/webview2`, never beside the exe, so updates keep it. `prevent_links` cancels link clicks and
   `window.open`; a script navigation or form post to a prevented URL is undone as soon as WebView2 reports it
   (webview_windows does not expose NavigationStarting, so that page can show for a moment).
+- **Sign-ins and browser routes: no phone gate on a desktop.** `services/platform_caps.py` is the one place that
+  knows the client is a desktop, and the screens ask it instead of branching on the OS. The OAuth providers
+  (ChatGPT, Claude, Grok, Vertex, NanoGPT) open the system browser and listen on the loopback
+  (`authgem_auth.begin_oauth` / `complete_from_redirect` through `OAuthBridge`). The Gemini subscription
+  (`authgem/`) signs in with `gemini_free.login` and DeepSeek (`authds/`) with `authds_auth.login`: the PySide
+  app's own Chrome / Edge profile logins over `cdp_browser` (`services/desktop_login.py`), and
+  `platform_caps.configure_desktop_routes` points `AUTHDS_MODE` / `AUTHGEM_WEB_MODE` (and `AUTHCHATGPT_MODE` where
+  no WebView driver runs) at those same browsers, so a sign-in and its requests share one session. `authnd/` and
+  `search/gemini` need an embedded page (QtWebEngine in the PySide app, which Flet Mini does not ship): they run on
+  the Windows / macOS WebView driver, and on Linux and a `flet run` window on `services/desktop_browser.py`, the
+  same `browser_driver` contract over a headless Chrome / Edge tab. Without Chrome or Edge those rows say
+  "Needs Chrome or Edge". The desktop bundle adds `websocket-client` (`cdp_browser`); the Android / iOS bundles
+  are unchanged.
 - **macOS** is Apple silicon only (`target_arch = ["arm64"]`). The engine wheel and some index wheels
   exist only for arm64. The app is not notarized, so the first start needs right-click › Open. Flutter's
   .app also starts on an Intel Mac; the app then says that its native parts cannot load there.

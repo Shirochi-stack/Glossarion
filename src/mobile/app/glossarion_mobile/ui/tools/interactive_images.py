@@ -39,6 +39,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import flet as ft
 
+from glossarion_mobile.services import platform_caps
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.switch_row import switch_row
 from glossarion_mobile.ui.router import RouteMatch
@@ -87,6 +88,7 @@ STYLE_PREVIEW_GRACE = 8.0
 PREVIEW_DEBOUNCE = 0.3
 NATIVE_NOTE = ("The live preview needs the in-app web view (Android / iOS). Here: the classes this style "
                "defines and its CSS.")
+NATIVE_NOTE_DESKTOP = "The classes this style defines and its CSS."
 IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"]
 
 
@@ -350,7 +352,8 @@ class StylePreview:
         presets = _presets()
         classes = presets.defined_classes(self.css)
         self.slot.content = ft.Column([
-            ft.Text(NATIVE_NOTE, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+            ft.Text(NATIVE_NOTE_DESKTOP if platform_caps.is_desktop() else NATIVE_NOTE,
+                    theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                     key=f"{self.key}-note"),
             ft.Text("Classes: " + (", ".join(classes) if classes else "(none)"),
                     theme_style=ft.TextThemeStyle.BODY_SMALL, key=f"{self.key}-classes"),

@@ -306,6 +306,7 @@ UTImportedTypeDeclarations = [
 [tool.flet.windows]
 dependencies = [
   "psutil==7.2.2",
+  "websocket-client==1.9.0",                   # cdp_browser: the Chrome / Edge DevTools logins and hidden pages
   "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
   "llama-cpp-python==0.3.37",                  # built-in engine, see [tool.flet.android]
   "flet-glossarion-webview-windows==0.1.0",    # in-repo extension (dev_packages)
@@ -317,6 +318,7 @@ dependencies = [
 target_arch = ["arm64"]
 dependencies = [
   "psutil==7.2.2",
+  "websocket-client==1.9.0",                   # cdp_browser: the Chrome / Edge DevTools logins and hidden pages
   "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
   "llama-cpp-python==0.3.37",                  # built-in engine, see [tool.flet.android]
 ]
@@ -325,6 +327,7 @@ dependencies = [
 categories = ["Office", "Utility"]
 dependencies = [
   "psutil==7.2.2",
+  "websocket-client==1.9.0",                   # cdp_browser: the Chrome / Edge DevTools logins and hidden pages
   "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
   "llama-cpp-python==0.3.37",                  # built-in engine, see [tool.flet.android]
 ]

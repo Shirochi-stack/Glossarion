@@ -62,6 +62,7 @@ from glossarion_mobile.ui.screens.welcome_flow import (
     WelcomeFlow,
     welcome_glossary_updates,
 )
+from glossarion_mobile.services import platform_caps
 from glossarion_mobile.ui.theme import number_keyboard, semantic
 
 log = logging.getLogger(__name__)
@@ -79,6 +80,10 @@ SMALL_LABELS = frozenset({"authgem"})
 #: grid columns (of 12) of a sign-in cell; the rest take 4 (a third): ChatGPT · Claude · Gemini /
 #: Vertex (Pay as you go) · Grok / NanoGPT · DeepSeek
 SIGN_IN_COLS = {"authgem": 8}
+#: a desktop window: every sign-in and no-account cell the same width, four to a row from a medium window up
+#: (Vertex's long label shortens with ellipsis and the tooltip; no cell spans two)
+DESKTOP_CELL_COLS = {"xs": 4, "md": 3}
+DESKTOP_KEYLESS_COLS = {"xs": 6, "md": 3}
 OTHER_SIGN_INS = SIGN_INS[1:]
 #: Step 1 keyless routes (U13): (provider, button label). Their models are polled before the user picks one.
 #: ocz/ (OpenCode Zen) runs through the desktop OpenCode CLI and cannot run on a phone.
@@ -266,7 +271,7 @@ class WelcomeScreen(Screen):
                 self._section("No account needed"),
                 ft.ResponsiveRow([self._keyless_row(provider, label) for provider, label in KEYLESS],
                                  spacing=8, run_spacing=4, key="welcome-keyless"),
-                self._section("Run on this phone (no account needed)"),
+                self._section(f"Run on {platform_caps.this_device()} (no account needed)"),
                 self._ondevice_section(),
                 self._section("Your own API key or a model on your PC"),
                 # the Model field above the key, with the PC's local host beside it (one row: page 1 still
@@ -410,7 +415,7 @@ class WelcomeScreen(Screen):
         elif state == "use" and lp.is_sigma(preset.get("repo")):
             detail = "Installed"
         elif state in ONDEVICE_LABELS:
-            detail = ONDEVICE_LABELS[state]
+            detail = platform_caps.desktop_words(ONDEVICE_LABELS[state])
         else:
             detail = " ".join(x for x in (dl.format_bytes(lp.download_size(preset)) if lp.download_size(preset)
                                           else "", mark) if x)
@@ -518,7 +523,7 @@ class WelcomeScreen(Screen):
         self.flow.signed_in = True
         self.flow.skipped_sign_in = False
         self.model_chosen(model)
-        self.model_notes["local"] = f"✓ Using {model} · runs on this phone"
+        self.model_notes["local"] = f"✓ Using {model} · runs on {platform_caps.this_device()}"
         self.render()
 
     def _use_local_model(self, model: str) -> None:
@@ -580,14 +585,15 @@ class WelcomeScreen(Screen):
     def _sign_in_row(self, provider: str, label: str) -> ft.Control:
         """One sign-in cell, signed in or not: a third of the row (three per row on a phone); Vertex's long
         "Pay as you go" label takes two thirds. Seven sign-ins stay three rows, so page 1 still fits."""
-        return ft.Container(content=self._sign_in_control(provider, label), col={"xs": SIGN_IN_COLS.get(provider, 4)})
+        cols = dict(DESKTOP_CELL_COLS) if platform_caps.is_desktop() else {"xs": SIGN_IN_COLS.get(provider, 4)}
+        return ft.Container(content=self._sign_in_control(provider, label), col=cols)
 
     def _sign_in_control(self, provider: str, label: str) -> ft.Control:
         """The provider's button, in place through the whole sign-in (v9.15.7 hotfix 4, owner: it "stayed silent
         and disappeared"): it spins while the sign-in is under way, then shows a checkmark and opens the
         ModelSheet on that provider's models; the model check's line sits under it."""
         short = label.replace("Sign in with ", "")
-        small = provider in SMALL_LABELS
+        small = provider in SMALL_LABELS and not platform_caps.is_desktop()  # a desktop cell is wide enough
         if provider in self.provider_status:
             done = self.provider_status.get(provider) or {}
             who = done.get("email") or done.get("name") or ""
@@ -614,11 +620,11 @@ class WelcomeScreen(Screen):
         if provider == "authds":  # DeepSeek's own site in the in-app browser (not an OAuth sign-in)
             from glossarion_mobile.services import webview_bridge
 
-            available, reason = webview_bridge.availability()
+            available, reason = webview_bridge.deepseek_availability()
             self._authds_drawn_available = available
             if not available:
                 return ft.Row([ft.Text(short, theme_style=ft.TextThemeStyle.BODY_SMALL),
-                               ReasonChip(reason="Needs the in-app browser", detail=reason)],
+                               ReasonChip(reason=webview_bridge.needs_chip(), detail=reason)],
                               wrap=True, key="welcome-signin-authds")
             return self._cell_button(short, label, lambda e: self.open_deepseek_sign_in(), "welcome-signin-authds",
                                      state=state)
@@ -661,7 +667,8 @@ class WelcomeScreen(Screen):
         if note:
             lines.append(ft.Text(note, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                                  key=f"welcome-model-{provider}"))
-        return ft.Container(content=ft.Column(lines, spacing=2, tight=True), col={"xs": 6})
+        cols = dict(DESKTOP_KEYLESS_COLS) if platform_caps.is_desktop() else {"xs": 6}
+        return ft.Container(content=ft.Column(lines, spacing=2, tight=True), col=cols)
 
     async def use_keyless(self, provider: str) -> None:
         """A keyless route: poll its models first, then use its recommended model (authchatgpt/: auto; authnd/: the highest
@@ -800,7 +807,8 @@ class WelcomeScreen(Screen):
             *context_rows,
             ft.Row([slider, field], spacing=8),
             chunk,
-            ft.Text("Lower limits suit phones and free tiers; leave the chunk size blank to let Glossarion choose.",
+            ft.Text(("Lower limits suit free tiers" if platform_caps.is_desktop() else "Lower limits suit phones and free tiers")
+                    + "; leave the chunk size blank to let Glossarion choose.",
                     theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
             self._request_pacing(),
             self._batch_size(),
@@ -1031,14 +1039,15 @@ class WelcomeScreen(Screen):
                 self._permission_control("battery", "Battery optimisation is off for Glossarion",
                                          "Disable battery optimisation", self.on_request_battery),
             ]
-        rows.append(
-            ft.Text(
-                "iPhone and iPad: iOS pauses translations about 30 seconds after you leave the app (iOS 26 can "
-                "continue in the background). A paused job resumes from its saved progress.",
-                theme_style=ft.TextThemeStyle.BODY_SMALL,
-                color=ft.Colors.ON_SURFACE_VARIANT,
+        if not platform_caps.is_desktop():  # a desktop keeps running in the background: no iOS note there
+            rows.append(
+                ft.Text(
+                    "iPhone and iPad: iOS pauses translations about 30 seconds after you leave the app (iOS 26 can "
+                    "continue in the background). A paused job resumes from its saved progress.",
+                    theme_style=ft.TextThemeStyle.BODY_SMALL,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                )
             )
-        )
         if not self._permissions_asked and (self.on_request_notifications or self.on_request_battery):
             self._permissions_asked = True
             self._permission_check = call_handler(self._ask_missing_permissions)
@@ -1241,7 +1250,7 @@ class WelcomeScreen(Screen):
 
         if self.flow.step_id != "sign_in":
             return False
-        deepseek_late = not getattr(self, "_authds_drawn_available", True) and webview_bridge.availability()[0]
+        deepseek_late = not getattr(self, "_authds_drawn_available", True) and webview_bridge.deepseek_availability()[0]
         gemini_late = not getattr(self, "_google_drawn_available", True) and google_signin.current() is not None
         if not (deepseek_late or gemini_late):
             return False

@@ -54,6 +54,7 @@ from typing import Any, Callable, Mapping, Optional
 
 import flet as ft
 
+from glossarion_mobile.services import platform_caps
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
@@ -430,10 +431,11 @@ class SdlxliffScreen(Screen):
             ft.Row([self.prev_button, self.piece_dropdown, self.next_button, self.piece_menu],
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
             self.summary, self.legend,
-            ft.Row([self.mt_button, self.flag_button, self.options_button, notepad_toggle], spacing=6,
+            ft.Row([self.mt_button, self.flag_button, self.options_button,
+                    *([notepad_toggle] if webview or not platform_caps.is_desktop() else [])], spacing=6,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER, key="sdl-actions"),
         ]
-        if not webview:
+        if not webview and not platform_caps.is_desktop():
             header_rows.append(ReasonChip(reason=NOTEPAD_REASON, detail="The Notepad layout is the desktop's live "
                                                                         "HTML editor: the chapter as it reads, edited "
                                                                         "in place. It runs in the in-app browser."))

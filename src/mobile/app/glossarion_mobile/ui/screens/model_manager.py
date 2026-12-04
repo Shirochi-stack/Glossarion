@@ -41,7 +41,7 @@ from typing import Any, Callable, Optional
 
 import flet as ft
 
-from glossarion_mobile.services import model_catalog as mc
+from glossarion_mobile.services import model_catalog as mc, platform_caps
 from glossarion_mobile.services.model_catalog import CatalogSnapshot, ModelCatalogService
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
@@ -621,7 +621,8 @@ class ModelManagerScreen(Screen):
         elif self.filter == "removed":
             self.hint.value = f"{len(models)} removed · swipe to restore"
         elif self.reorderable:
-            self.hint.value = f"{len(models)} models · drag ☰ or long-press to move · swipe to remove"
+            self.hint.value = (f"{len(models)} models · drag ☰ to move · use the bin to remove" if platform_caps.is_desktop()
+                               else f"{len(models)} models · drag ☰ or long-press to move · swipe to remove")
         else:
             self.hint.value = f"{len(models)} shown · clear the search and filters to reorder"
         return True

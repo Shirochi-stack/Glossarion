@@ -301,6 +301,10 @@ class GlossarionApp:
         log.info("UI ready (%s, %s)", self.shell.size_class.value, getattr(page.platform, "value", page.platform))
 
         self.dispatcher.start()
+        from glossarion_mobile.services import platform_caps
+
+        platform_caps.configure(page)  # Windows / macOS / Linux: the desktop routes and wording, never a phone gate
+        platform_caps.configure_desktop_routes()  # authds/ + authgem/ on the Chrome / Edge profile from the first tap
         await self._install_backend_keys()  # before anything imports or uses the backend
         await self._install_settings()  # decrypts config.json with those keys; before the first route
         rb.start_warm_import(on_done=lambda result: self.dispatcher.post(self._on_backend_ready, result))
@@ -483,6 +487,13 @@ class GlossarionApp:
             await WebViewBridgeFeature.install(self)  # sets self.webview_bridge (None when unsupported)
         except Exception:
             log.exception("webview bridge unavailable; authnd/ and search/gemini report it")
+        try:
+            from glossarion_mobile.services import platform_caps
+
+            # a desktop: authds/ and authgem/ on the PySide app's Chrome / Edge profile, the others on the driver
+            platform_caps.configure_desktop_routes(getattr(getattr(self, "webview_bridge", None), "name", None))
+        except Exception:
+            log.exception("desktop routes could not be set")
         try:
             from glossarion_mobile.services import google_signin
 
