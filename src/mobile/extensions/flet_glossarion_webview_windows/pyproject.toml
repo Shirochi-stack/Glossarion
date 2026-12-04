@@ -1,0 +1,45 @@
+# Glossarion's in-repo Flet extension for the Windows desktop build: a WebView (WebView2) control.
+#
+# flet-webview 1.0.3 has no Windows view (its Dart side shows "Webview is not yet supported on this
+# Platform" there), so the Windows build of the app (`flet build windows`, src/mobile/pyproject.toml
+# [tool.flet.windows]) gets this control instead: the same API the app uses from flet-webview (url,
+# prevent_links, bgcolor, the page / console / error events, load_request, run_javascript, get_title),
+# drawn by the webview_windows Flutter plugin (Microsoft Edge WebView2).
+#
+# Layout as flet-glossarion-native (Flet 1.0.3's extension template):
+#   src/flet_glossarion_webview_windows/          Python package (WindowsWebView control)
+#   src/flutter/flet_glossarion_webview_windows/  Dart package (Extension + the control's widget)
+# `flet build` installs it through [tool.flet].dev_packages; serious_python moves site-packages/flutter/*
+# into the Flutter build, so every Dart file under src/flutter/ must ship in the wheel (package-data).
+# Only the Windows dependency set lists it, so Android / iOS builds never include it.
+
+[project]
+name = "flet-glossarion-webview-windows"
+version = "0.1.0"
+description = "Glossarion's Windows WebView (WebView2) control for Flet"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Glossarion contributors" }]
+dependencies = [
+    "flet==1.0.3",
+]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["flet_glossarion_webview_windows", "flutter.flet_glossarion_webview_windows"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+"flutter.flet_glossarion_webview_windows" = ["**/*"]
+
+[tool.setuptools.exclude-package-data]
+"flutter.flet_glossarion_webview_windows" = [
+    ".dart_tool/**",
+    "build/**",
+    "pubspec.lock",
+    ".flutter-plugins*",
+]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"

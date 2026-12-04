@@ -902,7 +902,7 @@ class SdlxliffScreen(Screen):
             return None
         view = NotepadView(core=binding.core, session=binding.session, piece_index=piece_index, server=server,
                            io=self.ctx.io, spawn=self.ctx.spawn, save=binding.save_document,
-                           on_saved=self._notepad_saved)
+                           on_saved=self._notepad_saved, page=self.ctx.page)
         error = ""
         try:
             url: Optional[str] = await self.ctx.io(view.build_page)

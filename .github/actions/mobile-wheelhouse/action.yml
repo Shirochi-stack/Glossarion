@@ -11,12 +11,17 @@
 # step, prove the source with:
 #   uv run --no-project python src/mobile/tools/check_mobile_wheels.py \
 #     --verify-installed src/mobile/build/site-packages --wheelhouse "$RUNNER_TEMP/wheelhouse" --platform <p>
+#
+# Flet Mini (platform windows / macos / linux, build-flet-mini.yml): the wheelhouse holds only the
+# llama-cpp-python engine wheel (mobile-wheels.yml job desktop), so step 2 is
+# src/mobile/ci/wheels/desktop_wheels.py verify instead; after `flet build` prove the bundle with
+# desktop_wheels.py verify-bundle.
 name: Mobile wheelhouse
 description: Download the self-built mobile wheels, check them against the pins and point pip at them.
 
 inputs:
   platform:
-    description: android or ios
+    description: android or ios, or windows, macos or linux (Flet Mini)
     required: true
 
 outputs:
@@ -33,8 +38,8 @@ runs:
         PLATFORM: ${{ inputs.platform }}
       run: |
         case "$PLATFORM" in
-          android|ios) ;;
-          *) echo "::error title=Mobile wheelhouse::platform must be android or ios (got '$PLATFORM')"; exit 1 ;;
+          android|ios|windows|macos|linux) ;;
+          *) echo "::error title=Mobile wheelhouse::platform must be android, ios, windows, macos or linux (got '$PLATFORM')"; exit 1 ;;
         esac
         case "$RUNNER_TEMP" in
           *" "*) echo "::error title=Mobile wheelhouse::RUNNER_TEMP contains a space; pip splits PIP_FIND_LINKS on whitespace"; exit 1 ;;
@@ -47,6 +52,7 @@ runs:
         path: ${{ runner.temp }}/wheelhouse
 
     - name: Check the wheelhouse against the pins (strict)
+      if: inputs.platform == 'android' || inputs.platform == 'ios'
       shell: bash
       env:
         PLATFORM: ${{ inputs.platform }}
@@ -54,6 +60,13 @@ runs:
         mkdir -p src/mobile/build
         uv run --no-project python src/mobile/tools/check_mobile_wheels.py --platform "$PLATFORM" --no-host \
           --wheelhouse "$RUNNER_TEMP/wheelhouse" --report "src/mobile/build/wheels_report_$PLATFORM.md"
+
+    - name: Check the Flet Mini engine wheel
+      if: inputs.platform != 'android' && inputs.platform != 'ios'
+      shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+      run: uv run --no-project python src/mobile/ci/wheels/desktop_wheels.py verify --platform "$PLATFORM" "$RUNNER_TEMP/wheelhouse"
 
     - name: Point pip at the wheelhouse
       id: export

@@ -42,3 +42,13 @@ flutter:
         pluginClass: GlossarionNativePlugin
       ios:
         pluginClass: GlossarionNativePlugin
+      # Flet Mini (the desktop builds): Dart-only registration, no native code. The app uses its desktop
+      # stand-in there (services/native.py NativeStub: background work just runs, notifications show in
+      # the app, share/open-with and the camera say "not available" and the file picker is used); the
+      # extension's widgets (sheet, drawer, tap-away, switch) are plain Flutter and work everywhere.
+      windows:
+        dartPluginClass: GlossarionNativeDesktop
+      macos:
+        dartPluginClass: GlossarionNativeDesktop
+      linux:
+        dartPluginClass: GlossarionNativeDesktop

@@ -150,6 +150,7 @@ jobs:
           tests/test_hayai_ocr.py \
           tests/test_google_vision_rest.py \
           tests/test_update_core.py \
+          tests/test_update_linux_install.py \
           tests/test_browser_driver.py \
           tests/test_gemini_free_ai_mode.py \
           tests/test_schema_p5b.py \

@@ -49,6 +49,8 @@ WORKFLOWS = REPO / ".github" / "workflows"
 BUILD_MOBILE = WORKFLOWS / "build-mobile.yml"
 MOBILE_WHEELS = WORKFLOWS / "mobile-wheels.yml"
 WHEELHOUSE_ACTION = REPO / ".github" / "actions" / "mobile-wheelhouse" / "action.yml"
+#: Read version + Build metadata, shared with build-flet-mini.yml (the prepare step "meta" uses it)
+VERSION_ACTION = REPO / ".github" / "actions" / "mobile-version" / "action.yml"
 APP_DIR = MOBILE_DIR / "app"
 for path in (MOBILE_DIR / "tools", MOBILE_DIR / "ci", APP_DIR):
     if str(path) not in sys.path:
@@ -422,8 +424,12 @@ def test_no_publish_release_input(wf):
     call = triggers["workflow_call"] or {}
     assert set(dispatch) == DISPATCH_INPUTS
     assert dispatch["rebuild"]["default"] == "0"
-    version = next(s for s in wf["jobs"]["prepare"]["steps"] if s.get("id") == "version")
-    assert version["env"]["GLOSSARION_REBUILD"] == "${{ inputs.rebuild || '0' }}"
+    version = next(s for s in wf["jobs"]["prepare"]["steps"] if s.get("id") == "meta")
+    assert version["uses"] == "./.github/actions/mobile-version"
+    assert version["with"]["rebuild"] == "${{ inputs.rebuild || '0' }}"
+    action = yaml.safe_load(VERSION_ACTION.read_text(encoding="utf-8"))
+    read = next(s for s in action["runs"]["steps"] if s.get("id") == "version")
+    assert read["env"]["GLOSSARION_REBUILD"] == "${{ inputs.rebuild }}"
     assert set(call.get("inputs") or {}) == CALL_INPUTS
     for name in set(dispatch) | set(call.get("inputs") or {}):
         assert "publish" not in name and "release" not in name, name
@@ -618,9 +624,15 @@ def test_build_metadata_without_release_detection(tmp_path, wf):
     # every prepare output a job reads exists
     read = set(re.findall(r"needs\.prepare\.outputs\.([A-Za-z0-9_]+)", BUILD_MOBILE.read_text(encoding="utf-8")))
     assert read and read <= set(outputs), read - set(outputs)
+    assert _step(wf, "meta")["uses"] == "./.github/actions/mobile-version"
+    # the shared action's steps, run like the prepare job's own (default title "Glossarion Mobile")
+    action = yaml.safe_load(VERSION_ACTION.read_text(encoding="utf-8"))
+    assert set(action["outputs"]) == {"build_version", "build_number", "artifact_prefix"}
+    wf = {"env": {**wf.get("env", {}), "TITLE": action["inputs"]["title"]["default"]},
+          "jobs": {"prepare": {"steps": action["runs"]["steps"]}}}
     meta = _step(wf, "meta")
     assert meta["name"] == "Build metadata"
-    assert set(meta["env"]) == {"VI_BUILD_VERSION", "VI_BUILD_NUMBER", "VI_ARTIFACT_PREFIX"}
+    assert set(meta["env"]) == {"VI_BUILD_VERSION", "VI_BUILD_NUMBER", "VI_ARTIFACT_PREFIX", "TITLE"}
     # a tag run and a branch run produce the same three values, and nothing about a release
     for ref in ("refs/tags/v9.15.0", "refs/heads/main", "refs/tags/v1.0.0"):
         env = {"VI_BUILD_VERSION": "9.15.0", "VI_BUILD_NUMBER": "9150000", "VI_ARTIFACT_PREFIX": "",

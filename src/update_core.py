@@ -12,6 +12,11 @@ import time
 import re
 import hashlib
 import json
+import shlex
+import shutil
+import stat
+import tempfile
+import zipfile
 from urllib.parse import quote, urlparse, urljoin
 from datetime import datetime, timezone
 from typing import Any, Optional, Dict, Tuple, List
@@ -19,7 +24,8 @@ from typing import Any, Optional, Dict, Tuple, List
 import requests
 from packaging import version
 
-__all__ = ["UpdateCoreMixin", "HeadlessUpdateChecker", "UpdateVerificationError", "UpdateCancelled"]
+__all__ = ["UpdateCoreMixin", "HeadlessUpdateChecker", "UpdateVerificationError", "UpdateCancelled",
+           "safe_extract_zip", "handoff_script", "write_handoff_script", "handoff_command"]
 
 
 class UpdateVerificationError(ValueError):
@@ -148,7 +154,51 @@ class UpdateCoreMixin:
         return 'unknown'
 
     GITLAB_API_URL = "https://gitlab.com/api/v4/projects/87623444"
-    INSTALLABLE_SUFFIXES = ('.exe', '.dmg', '.appimage', '.deb', '.tar.gz')
+    # .zip: the PyInstaller Linux builds (Z_Glossarion[_NoCuda|_TurboLite]_v<ver>_Linux.zip, one binary
+    # inside, build-linux.yml "Create Linux ZIP"); a zip for any other platform is never installable here.
+    INSTALLABLE_SUFFIXES = ('.exe', '.dmg', '.appimage', '.deb', '.tar.gz', '.zip')
+    #: The Flet app's desktop builds (X_Glossarion_Flet_Mini_v<ver>_<platform>, build-flet-mini.yml) update
+    #: through the Flet app's own updater (mobile services/updates.py), never through the PySide one.
+    FLET_MINI_MARKER = 'flet_mini'
+
+    @classmethod
+    def _is_flet_mini_asset(cls, asset_name: str) -> bool:
+        normalised = re.sub(r'[\s.\-]+', '_', str(asset_name or '').lower())
+        return cls.FLET_MINI_MARKER in normalised
+
+    @classmethod
+    def _installable_asset_name(cls, asset_name: str) -> bool:
+        """A PySide desktop installer or package: an installable suffix, never a Flet Mini file, and a
+        .zip only for Linux (the Windows Structured zip and other zips are not installers)."""
+        name_lower = str(asset_name or '').lower()
+        if not name_lower.endswith(cls.INSTALLABLE_SUFFIXES) or cls._is_flet_mini_asset(asset_name):
+            return False
+        if name_lower.endswith('.zip') and cls._asset_platform(asset_name) != 'linux':
+            return False
+        return True
+
+    @staticmethod
+    def _asset_variant(asset_name: str) -> str:
+        """The build variant a PySide release file carries (the Update dialog's label): OmegaLite,
+        SuperLite, TurboLite, NoCuda (Manga), Lite, Standard, else the file name."""
+        fname_lower = str(asset_name or '').lower()
+        if 'omegalite' in fname_lower:
+            return "OmegaLite"
+        if 'superlite' in fname_lower:
+            return "SuperLite"
+        if 'turbolite' in fname_lower:
+            return "TurboLite"
+        if 'nocuda' in fname_lower or fname_lower.startswith('n_'):
+            return "NoCuda (Manga)"
+        if 'lite' in fname_lower and (fname_lower.startswith('l_') or fname_lower.endswith('.dmg')):
+            return "Lite"
+        first_letter = asset_name[0].upper() if asset_name else ''
+        if first_letter == 'G':
+            return "Standard"
+        # Linux zips carry a Z_ prefix: Z_Glossarion_v<ver>_Linux.zip is the Standard build
+        if re.match(r'z_glossarion_v\d', fname_lower) and fname_lower.endswith('_linux.zip'):
+            return "Standard"
+        return asset_name
 
     @staticmethod
     def _release_version(tag):
@@ -438,7 +488,7 @@ class UpdateCoreMixin:
         name = asset.get('name', '')
         arch = self._asset_arch(name)
         current_arch = self._detect_arch()
-        return (self._safe_asset_name(name) and name.lower().endswith(self.INSTALLABLE_SUFFIXES)
+        return (self._safe_asset_name(name) and self._installable_asset_name(name)
                 and self._asset_platform(name) == self._detect_platform()
                 and (arch == 'unknown' or current_arch == 'unknown' or arch == current_arch))
 
@@ -571,6 +621,159 @@ class UpdateCoreMixin:
         # Save config
         self.main_gui.save_config(show_message=False)
         return version_tag
+
+    @classmethod
+    def _linux_update_plan(cls, update_zip, current_exe, pid):
+        """Frozen PySide Linux builds (one PyInstaller onefile binary; build-linux.yml zips it alone as
+        Z_Glossarion*_v<ver>_Linux.zip): unpack the verified zip next to the running binary as
+        ``<new name>.new`` (executable) and write the hand-off script (``update_glossarion.sh`` beside it)
+        that, once this process (``pid``) has exited, moves the new binary into place, removes the old
+        binary when the new one has another name (each version carries its number) and the zip, and starts
+        the new binary. Nothing is launched here. Returns ``script_path``, ``staged``, ``target``, ``launch``."""
+        directory = os.path.dirname(os.path.abspath(current_exe))
+        staging = tempfile.mkdtemp(prefix='.glossarion-update-', dir=directory)
+        try:
+            safe_extract_zip(update_zip, staging)
+            files = [os.path.join(root, name) for root, _dirs, names in os.walk(staging) for name in names]
+            if len(files) != 1 or 'glossarion' not in os.path.basename(files[0]).casefold():
+                raise UpdateVerificationError('The Linux update zip must hold exactly one Glossarion binary.')
+            name = os.path.basename(files[0])
+            if not cls._safe_asset_name(name):
+                raise UpdateVerificationError('Unsafe binary name in the Linux update zip.')
+            target = os.path.join(directory, name)
+            staged = target + '.new'
+            os.replace(files[0], staged)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        os.chmod(staged, 0o755)
+        remove = []
+        if os.path.normcase(os.path.abspath(current_exe)) != os.path.normcase(os.path.abspath(target)):
+            remove.append(os.path.abspath(current_exe))
+        remove.append(os.path.abspath(update_zip))
+        script_path = write_handoff_script('linux', directory, pid, [(staged, target)], [target], remove=remove)
+        return {'script_path': script_path, 'staged': staged, 'target': target, 'launch': target}
+
+
+# ---------------------------------------------------------------- install hand-off (frozen desktop builds)
+#: The hand-off waits this long for the app to exit before it gives up (the update stays staged).
+HANDOFF_WAIT_SECONDS = 90
+
+
+def safe_extract_zip(zip_path, dest):
+    """Extract a verified release zip into ``dest``: no absolute, drive or parent paths; Unix modes are kept
+    (the executable bit of a Linux binary) and symlinks are restored when they point inside ``dest`` (a Linux
+    bundle's libraries). Returns the top-level names in archive order."""
+    dest = os.path.abspath(dest)
+    os.makedirs(dest, exist_ok=True)
+    tops = []
+    with zipfile.ZipFile(zip_path) as archive:
+        for info in archive.infolist():
+            name = info.filename.replace('\\', '/')
+            parts = [part for part in name.split('/') if part not in ('', '.')]
+            if not parts or name.startswith('/') or re.match(r'^[A-Za-z]:', name) or '..' in parts:
+                raise UpdateVerificationError(f'Unsafe path in the update archive: {info.filename!r}')
+            target = os.path.join(dest, *parts)
+            if parts[0] not in tops:
+                tops.append(parts[0])
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                link = archive.read(info).decode('utf-8')
+                resolved = os.path.normpath(os.path.join(os.path.dirname(target), link))
+                if os.path.isabs(link) or not (resolved == dest or resolved.startswith(dest + os.sep)):
+                    raise UpdateVerificationError(f'Unsafe link in the update archive: {info.filename!r}')
+                if os.name == 'nt':
+                    raise UpdateVerificationError('The update archive holds a symlink, which Windows builds never do.')
+                os.symlink(link, target)
+                continue
+            with archive.open(info) as source, open(target, 'wb') as out:
+                shutil.copyfileobj(source, out, 1024 * 1024)
+            if os.name != 'nt' and mode & 0o777:
+                os.chmod(target, mode & 0o777)
+    return tops
+
+
+def _batch_path(path):
+    return str(path).replace('%', '%%')
+
+
+def handoff_script(platform, pid, swaps, launch, remove=(), wait_seconds=HANDOFF_WAIT_SECONDS):
+    """The script that finishes an update after the app (process ``pid``) has exited: a batch file for
+    ``platform`` 'windows', else a POSIX sh script (Linux, macOS).
+
+    ``swaps``: ``(staged, target)`` files or folders; the target moves aside to ``<target>.old``, the staged
+    copy takes its place and the old copy is removed (put back when the move fails, and then nothing else
+    changes). ``remove``: paths deleted after every swap worked. ``launch``: the argv started at the end
+    (detached), also after a failed swap (the old app is back in place). The script deletes itself."""
+    swaps = [(str(staged), str(target)) for staged, target in swaps]
+    pid = int(pid)
+    if platform == 'windows':
+        q = lambda path: '"' + _batch_path(path) + '"'
+        lines = ['@echo off', 'setlocal DisableDelayedExpansion', 'set "waited=0"', ':wait_app',
+                 f'tasklist /FI "PID eq {pid}" /NH 2>nul | find " {pid} " >nul', 'if errorlevel 1 goto app_closed',
+                 'set /a waited+=1', f'if %waited% GEQ {int(wait_seconds)} goto update_failed',
+                 'ping -n 2 127.0.0.1 >nul', 'goto wait_app', ':app_closed']
+        for index, (staged, target) in enumerate(swaps):
+            old = target + '.old'
+            lines += [f'if not exist {q(target)} goto swap{index}_move', f'rmdir /s /q {q(old)} >nul 2>&1',
+                      f'del /f /q {q(old)} >nul 2>&1', 'set "tries=0"', f':swap{index}_aside',
+                      f'move /y {q(target)} {q(old)} >nul 2>&1', f'if not errorlevel 1 goto swap{index}_move',
+                      'set /a tries+=1', 'if %tries% GEQ 15 goto update_failed', 'ping -n 3 127.0.0.1 >nul',
+                      f'goto swap{index}_aside', f':swap{index}_move', f'move /y {q(staged)} {q(target)} >nul 2>&1',
+                      f'if errorlevel 1 goto swap{index}_restore', f'rmdir /s /q {q(old)} >nul 2>&1',
+                      f'del /f /q {q(old)} >nul 2>&1', f'goto swap{index}_done', f':swap{index}_restore',
+                      f'if exist {q(old)} move /y {q(old)} {q(target)} >nul 2>&1', 'goto update_failed',
+                      f':swap{index}_done']
+        for path in remove:
+            lines += [f'rmdir /s /q {q(path)} >nul 2>&1', f'del /f /q {q(path)} >nul 2>&1']
+        lines += ['goto launch_app', ':update_failed', 'echo The update could not be applied; the old version was kept.',
+                  ':launch_app']
+        if launch:
+            lines.append('start "" ' + ' '.join(q(arg) for arg in launch))
+        lines += ['(goto) 2>nul & del "%~f0"', '']
+        return '\r\n'.join(lines)
+    q = shlex.quote
+    lines = ['#!/bin/sh', '# Glossarion update hand-off: runs after the app exits, then deletes itself.',
+             f'pid={pid}', 'waited=0', 'while kill -0 "$pid" 2>/dev/null; do', '  waited=$((waited + 1))',
+             f'  if [ "$waited" -ge {int(wait_seconds) * 2} ]; then',
+             '    echo "Glossarion did not exit; the update was not applied." >&2', '    rm -f "$0"', '    exit 1',
+             '  fi', '  sleep 0.5', 'done', 'ok=1']
+    for staged, target in swaps:
+        old = target + '.old'
+        lines += ['if [ "$ok" = 1 ]; then',
+                  f'  if [ -e {q(target)} ] || [ -L {q(target)} ]; then',
+                  f'    rm -rf {q(old)}', f'    mv -f {q(target)} {q(old)} || ok=0', '  fi', 'fi',
+                  'if [ "$ok" = 1 ]; then',
+                  f'  if mv -f {q(staged)} {q(target)}; then', f'    rm -rf {q(old)}',
+                  f'    [ "$(uname -s)" = Darwin ] && xattr -dr com.apple.quarantine {q(target)} 2>/dev/null',
+                  '  else', '    ok=0', f'    [ -e {q(old)} ] && mv -f {q(old)} {q(target)}', '  fi', 'fi']
+    if remove:
+        lines += ['if [ "$ok" = 1 ]; then'] + [f'  rm -rf {q(path)}' for path in remove] + ['fi']
+    lines.append('[ "$ok" = 1 ] || echo "The update could not be applied; the old version was kept." >&2')
+    if launch:
+        lines.append('nohup ' + ' '.join(q(arg) for arg in launch) + ' >/dev/null 2>&1 &')
+    lines += ['rm -f "$0"', '']
+    return '\n'.join(lines)
+
+
+def write_handoff_script(platform, directory, pid, swaps, launch, remove=(), wait_seconds=HANDOFF_WAIT_SECONDS):
+    """Write :func:`handoff_script` to ``directory`` (``update_glossarion.bat`` / ``.sh``, owner-only
+    executable on POSIX) and return its path. The caller starts it detached and exits."""
+    script = handoff_script(platform, pid, swaps, launch, remove=remove, wait_seconds=wait_seconds)
+    path = os.path.join(directory, 'update_glossarion.bat' if platform == 'windows' else 'update_glossarion.sh')
+    with open(path, 'w', encoding='utf-8', newline='') as stream:
+        stream.write(script)
+    if platform != 'windows':
+        os.chmod(path, 0o700)
+    return path
+
+
+def handoff_command(platform, script_path):
+    """The argv that runs a written hand-off script."""
+    return ['cmd.exe', '/c', str(script_path)] if platform == 'windows' else ['/bin/sh', str(script_path)]
 
 
 class HeadlessUpdateChecker(UpdateCoreMixin):

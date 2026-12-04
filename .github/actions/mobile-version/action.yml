@@ -1,0 +1,68 @@
+# The app version for a mobile / Flet Mini build: src/mobile/tools/version_info.py (src/app_version.py),
+# checked and written to the job summary. Shared by build-mobile.yml and build-flet-mini.yml.
+# Needs a checkout and uv (astral-sh/setup-uv) earlier in the job.
+name: Mobile version
+description: Read the app version (version_info.py) and output build_version, build_number and artifact_prefix.
+
+inputs:
+  rebuild:
+    description: GLOSSARION_REBUILD (the rebuild counter on top of the build number)
+    required: false
+    default: '0'
+  title:
+    description: Heading of the job summary
+    required: false
+    default: Glossarion Mobile
+
+outputs:
+  build_version:
+    description: The version (e.g. 9.15.26)
+    value: ${{ steps.meta.outputs.build_version }}
+  build_number:
+    description: The integer build number (versionCode / CFBundleVersion)
+    value: ${{ steps.meta.outputs.build_number }}
+  artifact_prefix:
+    description: The file name prefix (Glossarion_v<version> unless version_info says otherwise)
+    value: ${{ steps.meta.outputs.artifact_prefix }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read version (src/app_version.py)
+      id: version
+      shell: bash
+      env:
+        GLOSSARION_REBUILD: ${{ inputs.rebuild }}
+      run: uv run --no-project python src/mobile/tools/version_info.py --github-output
+
+    - name: Build metadata
+      id: meta
+      shell: bash
+      env:
+        VI_BUILD_VERSION: ${{ steps.version.outputs.build_version }}
+        VI_BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        VI_ARTIFACT_PREFIX: ${{ steps.version.outputs.artifact_prefix }}
+        TITLE: ${{ inputs.title }}
+      run: |
+        if [ -z "$VI_BUILD_VERSION" ] || [ -z "$VI_BUILD_NUMBER" ]; then
+          echo "::error::version_info.py --github-output did not write build_version and build_number."
+          exit 1
+        fi
+        case "$VI_BUILD_NUMBER" in
+          *[!0-9]*) echo "::error::build_number '$VI_BUILD_NUMBER' is not an integer."; exit 1 ;;
+        esac
+        prefix="${VI_ARTIFACT_PREFIX:-Glossarion_v${VI_BUILD_VERSION}}"
+        {
+          echo "build_version=$VI_BUILD_VERSION"
+          echo "build_number=$VI_BUILD_NUMBER"
+          echo "artifact_prefix=$prefix"
+        } | tee -a "$GITHUB_OUTPUT"
+        {
+          echo "## $TITLE $VI_BUILD_VERSION"
+          echo
+          echo "| Key | Value |"
+          echo "|---|---|"
+          echo "| Build version | \`$VI_BUILD_VERSION\` |"
+          echo "| Build number (versionCode / CFBundleVersion) | \`$VI_BUILD_NUMBER\` |"
+          echo "| Artifact prefix | \`$prefix\` |"
+        } >> "$GITHUB_STEP_SUMMARY"

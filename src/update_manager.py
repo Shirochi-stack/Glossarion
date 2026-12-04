@@ -20,7 +20,7 @@ from PySide6.QtCore import Qt, QTimer, QObject, QThread, Signal, Slot, QUrl, QRu
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PySide6.QtGui import QFont, QIcon, QPixmap, QTextCursor, QTextDocument, QImage, QDesktopServices
 from datetime import datetime
-from update_core import UpdateCoreMixin, HeadlessUpdateChecker, UpdateCancelled, UpdateVerificationError
+from update_core import UpdateCoreMixin, HeadlessUpdateChecker, UpdateCancelled, UpdateVerificationError, handoff_command
 
 
 def _expand_release_emoji_aliases(line):
@@ -1150,8 +1150,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
         
         if release_to_check:
             # Get downloadable files from the first/latest release (.exe for Windows, .dmg for macOS)
-            all_installable = [a for a in release_to_check.get('assets', []) 
-                               if a['name'].lower().endswith(('.exe', '.dmg', '.appimage', '.deb', '.tar.gz'))
+            all_installable = [a for a in release_to_check.get('assets', [])
+                               if self._installable_asset_name(a['name'])
                                and self._eligible_update_asset(a)]
 
             # Partition into same-platform and cross-platform assets
@@ -1201,21 +1201,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
                             (current_arch == 'unknown' or asset_arch == 'unknown' or asset_arch == current_arch)
                         )
                         
-                        # Identify variant type from filename keywords
-                        fname_lower = filename.lower()
-                        if 'omegalite' in fname_lower:
-                            variant_type = "OmegaLite"
-                        elif 'superlite' in fname_lower:
-                            variant_type = "SuperLite"
-                        elif 'turbolite' in fname_lower:
-                            variant_type = "TurboLite"
-                        elif 'nocuda' in fname_lower or fname_lower.startswith('n_'):
-                            variant_type = "NoCuda (Manga)"
-                        elif 'lite' in fname_lower and (fname_lower.startswith('l_') or fname_lower.endswith('.dmg')):
-                            variant_type = "Lite"
-                        else:
-                            first_letter = filename[0].upper() if filename else ''
-                            variant_type = "Standard" if first_letter == 'G' else filename
+                        # Identify variant type from filename keywords (update_core: Linux Z_ zips too)
+                        variant_type = self._asset_variant(filename)
 
                         # Mark if this matches current running build (variant + platform)
                         is_current = (
@@ -1518,8 +1505,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
             release_to_check = self.latest_release or (self.all_releases[0] if self.all_releases else None)
             exe_count = 0
             if release_to_check:
-                exe_count = len([a for a in release_to_check.get('assets', []) 
-                               if a['name'].lower().endswith(('.exe', '.dmg'))])
+                exe_count = len([a for a in release_to_check.get('assets', [])
+                               if self._installable_asset_name(a['name'])])
             
             if exe_count > 1:
                 # Multiple versions available
@@ -1857,10 +1844,31 @@ class UpdateManager(UpdateCoreMixin, QObject):
         # orphan .exe / .exe.new files in the directory).
         self.install_update(file_path)
     
+    def _install_linux_update(self, update_file):
+        """Frozen Linux build: the verified Z_Glossarion*_Linux.zip holds the new onefile binary of the same
+        variant. update_core stages it next to the running one and writes the hand-off script; it runs
+        detached once this process exits (replace, chmod +x kept, remove the old binary, start the new one)."""
+        import subprocess
+        plan = self._linux_update_plan(update_file, sys.executable, os.getpid())
+        self.main_gui.save_config(show_message=False)
+        restart_env = os.environ.copy()
+        restart_env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'  # a fresh onefile extraction, as on Windows
+        proc = subprocess.Popen(
+            handoff_command('linux', plan['script_path']),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True, env=restart_env,
+        )
+        print(f"[DEBUG] Linux update hand-off {plan['script_path']} (PID {proc.pid}) will start {plan['launch']}")
+        os._exit(0)
+
     def install_update(self, update_file):
         """Launch the update installer and exit current app"""
         try:
             self._verify_downloaded_update(update_file, getattr(self, '_verified_download_asset', None))
+            if (self._detect_platform() == 'linux' and getattr(sys, 'frozen', False)
+                    and update_file.lower().endswith('.zip')):
+                self._install_linux_update(update_file)
+                return
             if self._detect_platform() != 'windows':
                 # Existing packages are opened for manual installation; never run a Windows
                 # replacement batch or delete the running app on macOS/Linux.

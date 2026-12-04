@@ -31,6 +31,21 @@ into ``<cache>/updates``, then handed to the system installer through the extens
 never update itself silently: Android shows its own "Do you want to update this app?" screen, and the
 first time it asks the user to allow installs from Glossarion (``open_install_settings``). iOS keeps
 the download links: only the App Store, TestFlight or the sideloading tool can replace an iOS app.
+
+Flet Mini (the same app built for Windows, macOS and Linux by ``build-flet-mini.yml``; "Glossarion Mobile for
+Windows / macOS / Linux") updates from the release files
+
+    X_Glossarion_Flet_Mini_v<ver>[_hotfixN]_Windows_x64.zip   one top folder: glossarion.exe + its files
+    X_Glossarion_Flet_Mini_v<ver>[_hotfixN]_MAC.dmg           Glossarion.app (Apple silicon)
+    X_Glossarion_Flet_Mini_v<ver>[_hotfixN]_Linux.zip          one top folder: the Linux bundle (x64)
+
+and never picks an Android, iOS or PySide file (the PySide updater skips these the same way:
+``update_core._is_flet_mini_asset``). :class:`DesktopInstaller` downloads the file with the same verified
+downloader, stages the new app (zip: ``update_core.safe_extract_zip``, which keeps the executable bits and the
+bundle's symlinks; dmg: ``hdiutil attach`` + ``ditto``), writes ``update_core``'s hand-off script and starts
+it detached, then exits the app: the script waits for this process to end, swaps the app folder (Windows,
+Linux) or the ``.app`` bundle (macOS, quarantine cleared) and starts the new version. It installs only in a
+built Flet Mini app (``flet run`` keeps the browser link).
 Importing this module imports no backend module.
 """
 
@@ -42,12 +57,15 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
 __all__ = [
-    "ApkInstaller", "MobileAsset", "MobileDownloads", "StoreConfigHost", "UPDATE_CONFIG_KEYS", "UPDATES_SUBDIR",
+    "ApkInstaller", "DESKTOP_PLATFORMS", "DesktopInstaller", "MobileAsset", "desktop_app_root",
+    "flet_mini_platform", "running_executable", "stage_flet_mini", "MobileDownloads", "StoreConfigHost", "UPDATE_CONFIG_KEYS", "UPDATES_SUBDIR",
     "UpdateResult", "UpdateService", "classify_asset", "hotfix_number", "own_apk_path", "releases_page",
     "select_downloads",
 ]
@@ -65,6 +83,18 @@ VERIFIED_SUFFIX = ".verified.json"
 _APK = re.compile(r"_android_(?P<abi>arm64-v8a|x86_64|armeabi-v7a|x86)(?P<debug>_debugsigned)?\.apk$", re.I)
 _HOTFIX = re.compile(r"_hotfix(?P<n>\d+)_", re.I)
 _DIGEST = re.compile(r"sha256:(?P<hex>[0-9a-f]{64})", re.I)
+#: Flet Mini release files (build-flet-mini.yml): platform part -> (platform, arch)
+_FLET_MINI = re.compile(r"_flet_mini_v\d[^/]*?_(?P<target>windows_x64\.zip|mac\.dmg|mac\.zip|linux\.zip)$", re.I)
+_FLET_MINI_TARGETS = {"windows_x64.zip": ("windows", "x64"), "mac.dmg": ("macos", "arm64"),
+                      "mac.zip": ("macos", "arm64"), "linux.zip": ("linux", "x64")}
+#: The desktop platforms of Flet Mini (Flet's ``page.platform`` values)
+DESKTOP_PLATFORMS = ("windows", "macos", "linux")
+#: Flet Mini: the folder beside the installed app that a desktop update is unpacked into before the swap
+STAGING_DIR = ".glossarion-update"
+#: Every platform this updater offers files for
+UPDATE_PLATFORMS = ("android", "ios") + DESKTOP_PLATFORMS
+#: The display names (window title, notes): "Glossarion Mobile for Windows" ...
+PLATFORM_NAMES = {"android": "Android", "ios": "iOS", "windows": "Windows", "macos": "macOS", "linux": "Linux"}
 
 
 def hotfix_number(name: str) -> int:
@@ -103,10 +133,13 @@ def _core() -> Any:
 
 def classify_asset(name: str) -> Optional[str]:
     """``apk`` / ``aab`` / ``ipa`` (unsigned) / ``ipa_signed`` for a mobile build file (the names
-    the build-mobile.yml build jobs write), else None (desktop files and anything else)."""
+    the build-mobile.yml build jobs write), ``flet_mini`` for a Flet Mini desktop file (build-flet-mini.yml),
+    else None (PySide desktop files and anything else)."""
     lower = os.path.basename(str(name or "")).lower()
     if "glossarion" not in lower:
         return None
+    if _FLET_MINI.search(lower):
+        return "flet_mini"
     if _APK.search(lower):
         return "apk"
     if lower.endswith("_android.aab"):
@@ -129,6 +162,7 @@ class MobileAsset:
     debug_signed: bool = False
     hotfix: int = 0  # N of an ``_hotfixN_`` file, 0 for the release's own file
     sha256: str = ""  # GitHub's published ``digest`` (lowercase hex), "" when the provider gave none
+    platform: str = ""  # a Flet Mini file's desktop platform (windows / macos / linux)
 
     @property
     def size_mb(self) -> float:
@@ -144,9 +178,12 @@ class MobileDownloads:
     other_apks: list = field(default_factory=list)
     ipa: Optional[MobileAsset] = None
     ipa_signed: Optional[MobileAsset] = None
+    desktop: Optional[MobileAsset] = None  # Flet Mini: the file for this desktop platform and CPU
 
     @property
     def available(self) -> bool:
+        if self.platform in DESKTOP_PLATFORMS:
+            return self.desktop is not None
         if self.platform == "android":
             return self.apk is not None or bool(self.other_apks)
         if self.platform == "ios":
@@ -164,14 +201,23 @@ def _asset(raw: dict) -> Optional[MobileAsset]:
         size = int(raw.get("size") or 0)
     except (TypeError, ValueError):
         size = 0
-    abi, debug = "", False
+    abi, debug, platform = "", False, ""
     match = _APK.search(name.lower())
     if match:
         abi, debug = match.group("abi"), bool(match.group("debug"))
     arch = _core().UpdateCoreMixin._asset_arch(name) if kind == "apk" else "unknown"
+    if kind == "flet_mini":
+        platform, arch = flet_mini_platform(name)
     digest = _DIGEST.fullmatch(str(raw.get("digest") or ""))
     return MobileAsset(kind=kind, name=name, url=url, size=size, abi=abi, arch=arch, debug_signed=debug,
-                       hotfix=hotfix_number(name), sha256=digest.group("hex").lower() if digest else "")
+                       hotfix=hotfix_number(name), sha256=digest.group("hex").lower() if digest else "",
+                       platform=platform)
+
+
+def flet_mini_platform(name: str) -> tuple:
+    """``(platform, arch)`` of a Flet Mini release file (``("", "unknown")`` for any other file)."""
+    match = _FLET_MINI.search(os.path.basename(str(name or "")).lower())
+    return _FLET_MINI_TARGETS[match.group("target")] if match else ("", "unknown")
 
 
 def select_downloads(release: Optional[dict], platform: str, arch: str) -> MobileDownloads:
@@ -179,8 +225,16 @@ def select_downloads(release: Optional[dict], platform: str, arch: str) -> Mobil
     ``_detect_arch()`` (arm64 / x64 / unknown); an APK for another ABI is listed, never picked.
     Of this ABI's APKs the release-signed newest hotfix wins (the release's own file is hotfix 0)."""
     platform = str(platform or "").lower()
-    out = MobileDownloads(platform=platform if platform in ("android", "ios") else "other")
+    out = MobileDownloads(platform=platform if platform in UPDATE_PLATFORMS else "other")
     assets = [a for a in (_asset(raw) for raw in (release or {}).get("assets") or [] if isinstance(raw, dict)) if a]
+    if out.platform in DESKTOP_PLATFORMS:
+        # Flet Mini: this platform's file for this CPU (unknown CPU: still the one build there is), the newest
+        # hotfix first, a dmg before a zipped .app on macOS
+        mine = [a for a in assets if a.kind == "flet_mini" and a.platform == out.platform
+                and (arch == "unknown" or a.arch == arch)]
+        mine.sort(key=lambda a: (-a.hotfix, not a.name.lower().endswith(".dmg"), a.name))
+        out.desktop = mine[0] if mine else None
+        return out
     apks = [a for a in assets if a.kind == "apk"] if out.platform == "android" else []
     matching = [a for a in apks if arch != "unknown" and a.arch == arch]
     if matching:
@@ -219,6 +273,10 @@ def _mobile_checker(host: Any, current_version: str, arch: str, platform: str) -
 
             def _compatible_update_asset(self, asset: Any) -> bool:
                 name = str((asset or {}).get("name") or "")
+                if self.mobile_platform in DESKTOP_PLATFORMS:
+                    platform, arch = flet_mini_platform(name)
+                    return (classify_asset(name) == "flet_mini" and platform == self.mobile_platform
+                            and (self.mobile_arch == "unknown" or arch == self.mobile_arch))
                 if self.mobile_platform == "ios":
                     return classify_asset(name) in ("ipa", "ipa_signed")
                 return (classify_asset(name) == "apk" and self.mobile_arch != "unknown"
@@ -280,7 +338,10 @@ class UpdateResult:
     def install_asset(self) -> Optional[MobileAsset]:
         """The APK worth installing: a newer release, a newer hotfix, or a hotfix of this release when
         the installed build is not one of the release's files (a CI build); None otherwise."""
-        apk = self.downloads.apk if self.downloads is not None else None
+        downloads = self.downloads
+        if downloads is not None and downloads.platform in DESKTOP_PLATFORMS:
+            return downloads.desktop if self.status == "update" else None
+        apk = downloads.apk if downloads is not None else None
         if apk is None or apk.name == self.installed:
             return None
         if self.status in ("update", "hotfix"):
@@ -367,7 +428,7 @@ class UpdateService:
         if latest is None:  # inside the 30-minute window: no request was made
             checker.latest_release = before
             return self._remember(UpdateResult("cached", "Checked less than 30 minutes ago."), keep_last=True)
-        if self.platform in ("android", "ios") and not select_downloads(latest, self.platform, self.arch).available:
+        if self.platform in UPDATE_PLATFORMS and not select_downloads(latest, self.platform, self.arch).available:
             current = checker._release_version(self.current_version)
             for candidate in checker.all_releases:
                 tag = candidate["tag_name"]
@@ -509,7 +570,9 @@ class UpdateService:
         downloads = result.downloads
         if downloads is not None and downloads.available:
             return f"Glossarion {result.tag} is available."
-        where = {"android": "Android", "ios": "iOS"}.get(self.platform, "mobile")
+        where = PLATFORM_NAMES.get(self.platform, "mobile")
+        if self.platform in DESKTOP_PLATFORMS:
+            return f"Glossarion {result.tag} is out, but it has no Flet Mini build for {where}. See the release page."
         return f"Glossarion {result.tag} is out, but it has no {where} build. See the release page."
 
     def _remember(self, result: UpdateResult, *, keep_last: bool = False) -> UpdateResult:
@@ -720,3 +783,170 @@ class IpaDownloader(ApkInstaller):
     async def install(self) -> str:
         self._set("ready")
         return "ready"
+
+
+# ---- Flet Mini (desktop builds of this app) -----------------------------------------------------------
+
+
+def running_executable() -> str:
+    """The executable of this process. Flet's desktop builds run Python inside the app's own process, so this
+    is ``glossarion.exe`` / the Linux bundle's binary / ``Glossarion.app/Contents/MacOS/...`` there (under
+    ``flet run`` it is the Flet client or python)."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            buffer = ctypes.create_unicode_buffer(32768)
+            if ctypes.windll.kernel32.GetModuleFileNameW(None, buffer, len(buffer)):
+                return buffer.value
+        elif sys.platform.startswith("linux"):
+            return os.path.realpath("/proc/self/exe")
+        elif sys.platform == "darwin":
+            import ctypes
+
+            libc = ctypes.CDLL(None)
+            size = ctypes.c_uint32(4096)
+            buffer = ctypes.create_string_buffer(size.value)
+            if libc._NSGetExecutablePath(buffer, ctypes.byref(size)) == 0:
+                return os.path.realpath(buffer.value.decode("utf-8", "replace"))
+    except Exception:
+        pass
+    return os.path.realpath(sys.executable or "")
+
+
+def desktop_app_root(platform: str, executable: Optional[str] = None) -> Optional[str]:
+    """The installed Flet Mini app the update replaces: the folder of ``glossarion.exe`` (Windows), the Linux
+    bundle folder, or the ``.app`` bundle (macOS). None when this is not a built Flet Mini app (``flet run``,
+    host tests): the executable must carry the app's name."""
+    executable = executable if executable is not None else running_executable()
+    if not executable or "glossarion" not in os.path.basename(executable).lower():
+        return None
+    if platform == "macos":
+        path = os.path.dirname(os.path.abspath(executable))
+        while path and path != os.path.dirname(path):
+            if path.lower().endswith(".app"):
+                return path
+            path = os.path.dirname(path)
+        return None
+    if platform in ("windows", "linux"):
+        return os.path.dirname(os.path.abspath(executable))
+    return None
+
+
+def _find_app(staged: str, platform: str, executable_name: str) -> str:
+    """The new app inside ``staged``: the ``.app`` bundle (macOS) or the folder holding the executable."""
+    entries = sorted(os.listdir(staged))
+    if platform == "macos":
+        apps = [e for e in entries if e.lower().endswith(".app") and os.path.isdir(os.path.join(staged, e))]
+        if len(apps) != 1:
+            raise ValueError("The update holds no single Glossarion.app.")
+        return os.path.join(staged, apps[0])
+    root = staged
+    if len(entries) == 1 and os.path.isdir(os.path.join(staged, entries[0])):
+        root = os.path.join(staged, entries[0])  # the archive's one top folder
+    if not os.path.isfile(os.path.join(root, executable_name)):
+        raise ValueError(f"The update has no {executable_name}.")
+    return root
+
+
+def stage_flet_mini(package: str, platform: str, workdir: str, executable_name: str) -> str:
+    """Unpack the verified Flet Mini ``package`` into ``workdir/staged`` and return the new app (folder or
+    ``.app``). zip (Windows, Linux, or a zipped .app): ``update_core.safe_extract_zip``; dmg: mounted read-only
+    with ``hdiutil`` and copied with ``ditto`` (keeps the bundle's signature, links and modes)."""
+    import shutil
+
+    staged = os.path.join(workdir, "staged")
+    shutil.rmtree(staged, ignore_errors=True)
+    os.makedirs(staged)
+    if package.lower().endswith(".dmg"):
+        mount = os.path.join(workdir, "mount")
+        os.makedirs(mount, exist_ok=True)
+        subprocess.run(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount, package],
+                       check=True, capture_output=True, timeout=300)
+        try:
+            app = _find_app(mount, "macos", executable_name)
+            subprocess.run(["ditto", app, os.path.join(staged, os.path.basename(app))], check=True,
+                           capture_output=True, timeout=600)
+        finally:
+            subprocess.run(["hdiutil", "detach", mount, "-force"], capture_output=True, timeout=120)
+    else:
+        _core().safe_extract_zip(package, staged)
+    return _find_app(staged, platform, executable_name)
+
+
+class DesktopInstaller(ApkInstaller):
+    """Flet Mini's in-app update (Windows, macOS, Linux): download and verify like the APK, then
+    :meth:`install` stages the new app, starts ``update_core``'s hand-off script detached and exits; the script
+    swaps the app once this process has ended and starts the new version. States as ``ApkInstaller``, without
+    ``permission``: ``ready`` (verified, "Install and restart") and ``installing`` (the app is closing)."""
+
+    app_platform = "Flet Mini"
+
+    def __init__(self, service: Any, platform: str, *, folder: str, app_root: str,
+                 run_io: Optional[Callable[..., Awaitable[Any]]] = None,
+                 launch: Optional[Callable[..., Any]] = None, exit_app: Optional[Callable[[], Any]] = None,
+                 exit_delay: float = 1.0) -> None:
+        super().__init__(service, None, folder=folder, run_io=run_io)
+        self.platform = platform
+        self.app_root = app_root
+        self.launch = launch or _launch_detached
+        self.exit_app = exit_app or (lambda: os._exit(0))
+        self.exit_delay = exit_delay
+
+    async def folder(self) -> Optional[str]:
+        return self._folder
+
+    async def ready_state(self) -> str:
+        return "ready"
+
+    def prepare(self) -> list:
+        """Blocking: stage the verified download and write the hand-off script; the argv that runs it."""
+        core = _core()
+        executable = running_executable()
+        name = os.path.basename(executable) if self.platform != "macos" else ""
+        target = self.app_root
+        # Staged beside the app, so the swap is a rename on one volume (Windows cannot move a folder from the
+        # app data drive to another drive); removed with the download once the swap worked.
+        workdir = os.path.join(os.path.dirname(target), STAGING_DIR)
+        new_app = stage_flet_mini(self.path, self.platform, workdir, name)
+        if self.platform == "macos":
+            launch = ["open", target]
+        else:
+            launch = [os.path.join(target, name)]
+        script = core.write_handoff_script(self.platform, self._folder, os.getpid(), [(new_app, target)], launch,
+                                           remove=[workdir, self.path, self.path + VERIFIED_SUFFIX])
+        return core.handoff_command(self.platform, script)
+
+    async def install(self) -> str:
+        if not self.path or not os.path.isfile(self.path):
+            self.path = None
+            self._set("error", "Download the update first.")
+            return "missing"
+        try:
+            command = await self.run_io(self.prepare)
+            self.launch(command)
+        except Exception as exc:
+            log.info("update install failed: %s", exc)
+            self._set("error", f"The update could not be installed: {exc}")
+            return "error"
+        self._set("installing")
+        asyncio.get_running_loop().call_later(self.exit_delay, self.exit_app)
+        return "installer"
+
+    async def allow_installs(self) -> bool:
+        return True
+
+    async def resumed(self) -> Optional[str]:
+        return None
+
+
+def _launch_detached(command: list) -> Any:
+    """Start the hand-off script so it outlives this process (no console window on Windows). It runs in its own
+    folder: a working directory inside the app folder would keep Windows from moving that folder."""
+    cwd = os.path.dirname(command[-1]) or None
+    if sys.platform == "win32":
+        flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, creationflags=flags, cwd=cwd)
+    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True, close_fds=True, cwd=cwd)

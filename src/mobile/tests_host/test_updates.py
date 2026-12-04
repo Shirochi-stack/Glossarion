@@ -131,7 +131,7 @@ def test_no_altstore_source_or_checksums_support():
     """The AltStore source and the checksums file came only from the removed release job."""
     assert not hasattr(up, "altstore_links") and not hasattr(up, "ALTSTORE_SOURCE_ASSET")
     fields = set(up.MobileDownloads.__dataclass_fields__)
-    assert fields == {"platform", "apk", "other_apks", "ipa", "ipa_signed"}
+    assert fields == {"platform", "apk", "other_apks", "ipa", "ipa_signed", "desktop"}  # desktop: Flet Mini
     # an old release that still carries those files next to the desktop ones offers nothing
     release = _desktop_release()
     release["assets"] += [_asset("altstore-source.json", 900), _asset(f"{PREFIX}_mobile_SHA256SUMS.txt", 400)]

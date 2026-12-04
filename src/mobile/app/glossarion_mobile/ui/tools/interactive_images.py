@@ -289,9 +289,8 @@ class StylePreview:
             self.show(self.css)
 
     def _show_webview(self) -> None:
-        import flet_webview as fwv
-
         from glossarion_mobile.services.reader_server import ReaderServer
+        from glossarion_mobile.ui.reader.reader_view import make_webview
 
         if self.server is None:
             self.server = ReaderServer()
@@ -300,7 +299,8 @@ class StylePreview:
         url = self.server.publish(self.html, name=f"style-preview-{self.version}.html")
         if self.webview is None or self.renderer != "webview":
             self.page_ready = False
-            self.webview = fwv.WebView(
+            self.webview = make_webview(
+                self.ctx.page,
                 url=url, expand=True, on_page_ended=self._on_loaded,
                 prevent_links=["https:", "intent:", "javascript:", "file:", "content:", "mailto:", "tel:"])
             self.slot.content = self.webview

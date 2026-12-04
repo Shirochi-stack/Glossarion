@@ -209,7 +209,7 @@ def limitations() -> str:
 
 
 def platform_supported(page: Any) -> bool:
-    """flet-webview renders here (the Reader's check: Android, iOS or macOS, never web)."""
+    """A WebView renders here (the Reader's check: Android, iOS, macOS or the Windows build, never web)."""
     from glossarion_mobile.ui.reader.reader_view import webview_supported
 
     return webview_supported(page)
@@ -333,11 +333,17 @@ def page_script(request_id: str, expression: str, *, chunk_chars: int = CHUNK_CH
 
 def _flet_webview(slot: "_WebViewSlot", url: str) -> Any:
     """The real hidden WebView of ``slot`` (the bridge's default factory); its events go to the
-    slot, which hands them to the page using the WebView."""
-    import flet_webview as fwv
+    slot, which hands them to the page using the WebView. The class follows the client
+    (``reader_view.webview_class``: flet-webview's, or the Windows build's ``WindowsWebView``)."""
+    from glossarion_mobile.ui.reader.reader_view import webview_class
 
+    cls = webview_class(getattr(getattr(getattr(slot, "bridge", None), "host", None), "page", None))
+    if cls is None:
+        import flet_webview as fwv
+
+        cls = fwv.WebView
     width, height = slot.viewport
-    return fwv.WebView(
+    return cls(
         url=url,
         width=width,
         height=height,

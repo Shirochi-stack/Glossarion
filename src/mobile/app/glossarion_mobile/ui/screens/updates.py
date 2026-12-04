@@ -5,13 +5,15 @@ release notes · Android: **Download and install** (the APK for this device's AB
 ``_hotfixN`` of the release when there is one: downloaded in the app with progress, size and
 SHA-256 verified, then handed to Android's installer by ``services.updates.ApkInstaller``; the
 first time one tap opens "Install unknown apps" for Glossarion, and coming back installs) with
-the browser link kept as a fallback · iOS: download and verify the IPA, then share or save it.
+the browser link kept as a fallback · iOS: download and verify the IPA, then share or save it ·
+Flet Mini (Windows / macOS / Linux builds of this app): **Download and install** the file for this
+platform; the app stages it, closes and restarts on the new version (``services.updates.DesktopInstaller``).
 The checks are the desktop's (``services.updates.UpdateService`` over ``update_core``).
 
 ``await UpdatesFeature.install(app)`` wires the route into the shell's screen factory, marks
 the page implemented on the Settings home and runs the quiet startup check: once per session,
-after the backend is warm, only in the app on a phone or tablet (never in a desktop window,
-under ``flet test`` or a host test, or with ``GLOSSARION_UPDATE_CHECK=0``), never while a
+after the backend is warm, only in the app on a phone or tablet or in a built Flet Mini app (never in a
+``flet run`` window, under ``flet test`` or a host test, or with ``GLOSSARION_UPDATE_CHECK=0``), never while a
 self-test runs, and it only speaks up (a snackbar with "View") when a newer release has a file
 for this device.
 """
@@ -111,6 +113,12 @@ class UpdatesScreen(PageScreen):
         platform = str(getattr(self.service, "platform", "") or "")
         if platform == "ios":
             return "Download the verified IPA here, then share it to your sideloading app or save it to Files."
+        if platform in ("windows", "macos", "linux"):
+            if self.installer is not None:
+                return ("Glossarion downloads the update for this computer, checks its size and SHA-256, then "
+                        "closes, replaces the app and starts the new version. A running translation stops and "
+                        "can be resumed.")
+            return "Flet Mini builds are attached to the GitHub releases; the release page has every file."
         if platform == "android":
             return ("Glossarion downloads the update and opens Android's installer. Android always asks you to "
                     "confirm an app update (only the Play Store or a managed phone can update silently), and the "
@@ -141,6 +149,8 @@ class UpdatesScreen(PageScreen):
             rows += self._android_rows(downloads)
         elif downloads is not None and downloads.platform == "ios":
             rows += self._ios_rows(downloads)
+        elif downloads is not None and downloads.platform in ("windows", "macos", "linux"):
+            rows += self._desktop_rows(downloads)
         if downloads is None or not downloads.available:
             rows.append(ft.Text("This release has no file for this device.", theme_style=ft.TextThemeStyle.BODY_SMALL,
                                 color=ft.Colors.ON_SURFACE_VARIANT))
@@ -206,6 +216,19 @@ class UpdatesScreen(PageScreen):
                                         ft.Icons.DOWNLOAD, f"updates-ipa-signed-{self._builds}"))
         return rows
 
+    def _desktop_rows(self, downloads: Any) -> list:
+        """Flet Mini: the in-app install when this is the built app, else the file's browser link."""
+        rows: list[ft.Control] = []
+        offer = self._download_offer()
+        if offer is not None and self.installer is not None:
+            self.install_box = ft.Column(spacing=tokens.SPACING["sm"], key=f"updates-install-{self._builds}")
+            self._fill_install_box(offer)
+            rows.append(self.install_box)
+        elif downloads.desktop is not None:
+            rows.append(self._link_tile(f"{downloads.desktop.name} ({downloads.desktop.size_mb:.0f} MB)",
+                                        downloads.desktop.url, ft.Icons.DOWNLOAD, f"updates-desktop-{self._builds}"))
+        return rows
+
     # ---- Android in-app install (services.updates.ApkInstaller) ------------------------------------
 
     def _download_offer(self) -> Any:
@@ -213,6 +236,9 @@ class UpdatesScreen(PageScreen):
 
     def _is_ios(self) -> bool:
         return getattr(self.service, "platform", None) == "ios"
+
+    def _is_desktop(self) -> bool:
+        return getattr(self.service, "platform", None) in ("windows", "macos", "linux")
 
     def _fill_install_box(self, asset: Any) -> None:
         """The install step for ``asset`` from the installer's state (new keys per fill)."""
@@ -251,6 +277,14 @@ class UpdatesScreen(PageScreen):
                                 on_click=lambda e: self.spawn(self._export_ipa(share=True)), key=f"updates-ipa-share-{n}"),
                 ft.TextButton(content="Save to Files", icon=ft.Icons.FOLDER_OPEN,
                               on_click=lambda e: self.spawn(self._export_ipa(share=False)), key=f"updates-ipa-save-{n}"),
+            ]
+        elif state in ("ready", "installing") and self._is_desktop():
+            text = ("Glossarion closes now and starts the new version in a moment."
+                    if state == "installing" else "Downloaded and verified.")
+            controls += [
+                ft.Text(text, theme_style=ft.TextThemeStyle.BODY_SMALL, key=f"updates-install-ready-text-{n}"),
+                ft.FilledButton(content="Install and restart", icon=ft.Icons.RESTART_ALT, on_click=self._on_install,
+                                disabled=state == "installing", key=f"updates-install-go-{n}"),
             ]
         elif state in ("ready", "installing"):
             text = ("Android's installer is open: tap Update there. Glossarion restarts when it is done."
@@ -472,6 +506,14 @@ class UpdatesFeature:
         """The in-app APK install (Android app only: the extension opens the system installer); None
         elsewhere, where the screen keeps the browser link."""
         platform = self._platform()
+        if self._installer is None and platform in ("windows", "macos", "linux") and self._desktop_build():
+            from glossarion_mobile.services.updates import DesktopInstaller, desktop_app_root
+
+            root = desktop_app_root(platform)
+            cache = getattr(getattr(self.app, "paths", None), "cache", None)
+            if root is not None and cache is not None:
+                self._installer = DesktopInstaller(self.service, platform, folder=os.path.join(str(cache), "updates"),
+                                                   app_root=root, run_io=self._run_io)
         if self._installer is None and platform in ("android", "ios"):
             native = getattr(self.app, "native", None)
             if native is not None and not getattr(native, "is_stub", True):
@@ -503,6 +545,14 @@ class UpdatesFeature:
         page = getattr(self.app, "page", None)
         platform = getattr(getattr(page, "platform", None), "value", None)
         return str(platform or "desktop")
+
+    def _desktop_build(self) -> bool:
+        """A built Flet Mini app (``flet build windows|macos|linux``: its client sets ``FLET_PLATFORM``), not a
+        ``flet run`` window or a host test."""
+        from glossarion_mobile.desktop_window import is_desktop_build
+
+        page = getattr(self.app, "page", None)
+        return page is not None and not getattr(page, "test", False) and is_desktop_build(page)
 
     def _ctx(self) -> Any:
         app = self.app
@@ -553,6 +603,10 @@ class UpdatesFeature:
             return False
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return False  # host tests never reach GitHub
+        if getattr(getattr(app, "page", None), "test", False):
+            return False  # `flet test`
+        if self._desktop_build():
+            return True  # Flet Mini: the built desktop app offers its own release file
         if not getattr(app, "is_mobile", False):
             return False  # desktop dev window: no mobile files to offer
         if str(getattr(getattr(app, "paths", None), "platform", "") or "") not in ("android", "ios"):

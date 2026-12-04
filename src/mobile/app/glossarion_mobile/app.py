@@ -46,6 +46,7 @@ from urllib.parse import quote
 import flet as ft
 
 from glossarion_mobile import SELFTEST_ROUTE
+from glossarion_mobile import desktop_window
 from glossarion_mobile import runtime_bootstrap as rb
 from glossarion_mobile.services import secure_keys
 from glossarion_mobile.services.browser import InAppUrlOpener
@@ -95,6 +96,17 @@ def _install_log_handler(buffer: Any) -> None:
         _LOG_HANDLER.buffer = buffer
     if logger.level == logging.NOTSET or logger.level > logging.INFO:
         logger.setLevel(logging.INFO)
+
+
+def _remember_window_size(app: Any, force: bool = False) -> None:
+    """Flet Mini: store the built desktop app's window size (``desktop_window``); nothing on a phone, the web
+    or under ``flet run``. Tolerates partial app objects (the resize / lifecycle handlers run early)."""
+    page = getattr(app, "page", None)
+    if getattr(app, "is_mobile", True) or not desktop_window.is_desktop_build(page):
+        return
+    window = getattr(page, "window", None)
+    data = getattr(getattr(app, "paths", None), "data", None)
+    desktop_window.remember(data, getattr(window, "width", None), getattr(window, "height", None), force=force)
 
 
 class GlossarionApp:
@@ -198,7 +210,7 @@ class GlossarionApp:
 
     async def start(self) -> None:
         page = self.page
-        page.title = "Glossarion"
+        page.title = desktop_window.window_title(page)  # "Glossarion Mobile for Windows" in Flet Mini
         from glossarion_mobile.ui.components.keyboard_dismiss import install_tap_outside_dismiss
         from glossarion_mobile.ui.components.sheet import install_close_buttons
         from glossarion_mobile.ui.components.tap_away import install_tap_away
@@ -211,12 +223,14 @@ class GlossarionApp:
             install_tap_outside_dismiss(self.native.unfocus)
         apply_theme(page, Appearance.SYSTEM)
         page.padding = 0
-        if not self.is_mobile and not getattr(page, "web", False) and page.platform is not None:
-            try:  # phone-sized window for desktop dev (flet run)
-                page.window.width = 412
-                page.window.height = 860
+        plan = None if self.is_mobile else desktop_window.window_plan(page, self._data_dir())
+        if plan:
+            # Flet Mini (built desktop app): resizable, the size of last time; `flet run`: phone-sized
+            try:
+                for name, value in plan.items():
+                    setattr(page.window, name, value)
             except Exception:
-                pass
+                log.debug("window size not applied", exc_info=True)
         _install_log_handler(self.log_buffer)
 
         dark = is_dark(page)
@@ -966,7 +980,15 @@ class GlossarionApp:
 
     # ---- resize / lifecycle -----------------------------------------------------------
 
+    def _data_dir(self) -> Any:
+        return getattr(getattr(self, "paths", None), "data", None)
+
+    def _remember_window(self, force: bool = False) -> None:
+        """Flet Mini: keep the window size for the next start (``desktop_window``)."""
+        _remember_window_size(self, force)
+
     def on_resize(self, e: Any) -> None:
+        _remember_window_size(self)
         width = getattr(e, "width", None) or getattr(self.page, "width", None)
         self.state.width.set(float(width or 0))
         if self.shell.apply_width(width, getattr(e, "height", None)):
@@ -978,6 +1000,7 @@ class GlossarionApp:
         name = getattr(state, "value", str(state))
         if name in ("inactive", "hide", "pause", "detach"):
             rb.flush_logs()
+            _remember_window_size(self, force=True)
         if name == "detach":
             bridge = getattr(self, "webview_bridge", None)
             if bridge is not None:

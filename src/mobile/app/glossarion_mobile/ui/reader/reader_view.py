@@ -94,7 +94,7 @@ from glossarion_mobile.ui.reader.toc_drawer import ChaptersDrawer, TocRow, toc_r
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
 
-__all__ = ["ReaderDeps", "ReaderScreen", "navigate_webview", "webview_supported"]
+__all__ = ["ReaderDeps", "ReaderScreen", "make_webview", "navigate_webview", "webview_class", "webview_supported"]
 
 log = logging.getLogger("glossarion.reader")
 
@@ -155,18 +155,51 @@ def image_cache_file(data: bytes, cache_dir: Optional[str] = None) -> Optional[s
     return path
 
 
-def webview_supported(page: Any) -> bool:
-    """flet-webview renders on Android, iOS and macOS only (never on web)."""
+def webview_class(page: Any) -> Any:
+    """The WebView control class ``page``'s client renders, or None (never on web):
+
+    * Android, iOS, macOS: flet-webview's ``WebView``;
+    * the Windows desktop build (``flet build windows``): the in-repo ``WindowsWebView``
+      (``flet-glossarion-webview-windows``, WebView2) with the API the Reader, the QA report, the SDLXLIFF
+      Notepad and the hidden pages use (``url``, ``prevent_links``, ``bgcolor``, the page / console / error
+      events, ``load_request`` / ``run_javascript`` / ``get_title``). Under ``flet run`` the stock desktop
+      client has no such control (``windows_webview_available`` is False), so the native views stay;
+    * Linux (Flet Mini's Linux build too): None. No maintained Flutter plugin embeds WebKitGTK in a Flutter 3.44
+      window (flutter_inappwebview's Linux port is a WPE WebKit pre-release, webview_cef downloads CEF), so the
+      Reader uses its lightweight view and the QA report / Notepad their native views.
+    """
     if page is None or getattr(page, "web", False):
-        return False
-    platform = getattr(getattr(page, "platform", None), "value", getattr(page, "platform", None))
-    if str(platform or "").lower() not in ("android", "ios", "macos"):
-        return False
-    try:
-        import flet_webview  # noqa: F401
-    except Exception:
-        return False
-    return True
+        return None
+    platform = str(getattr(getattr(page, "platform", None), "value", getattr(page, "platform", None)) or "").lower()
+    if platform in ("android", "ios", "macos"):
+        try:
+            import flet_webview
+        except Exception:
+            return None
+        return flet_webview.WebView
+    if platform == "windows":
+        try:
+            from flet_glossarion_webview_windows import WindowsWebView, windows_webview_available
+        except Exception:
+            return None
+        return WindowsWebView if windows_webview_available(page) else None
+    return None
+
+
+def webview_supported(page: Any) -> bool:
+    """A WebView renders here (:func:`webview_class`: Android, iOS, macOS, the Windows desktop build)."""
+    return webview_class(page) is not None
+
+
+def make_webview(page: Any, **kwargs: Any) -> Any:
+    """A WebView control for ``page`` (:func:`webview_class`; flet-webview's where none is known, so a caller
+    that already checked :func:`webview_supported` gets the class it checked)."""
+    cls = webview_class(page)
+    if cls is None:
+        import flet_webview as fwv
+
+        cls = fwv.WebView
+    return cls(**kwargs)
 
 
 async def navigate_webview(webview: Any, url: str) -> None:
@@ -1097,10 +1130,9 @@ class ReaderScreen(Screen):
         Each one gets its own key: Flet skips assigning a control equal to the current one (same
         fields), so a rebuilt WebView for the same URL would otherwise never replace the old one,
         and the new key gives it a fresh Flutter State (which loads the URL)."""
-        import flet_webview as fwv
-
         self.webview_serial += 1
-        webview = fwv.WebView(
+        webview = make_webview(
+            self.page,
             url=url,
             key=f"reader-webview-{self.webview_serial}",
             expand=True,
@@ -2236,7 +2268,7 @@ class ReaderScreen(Screen):
             ActionItem("Add bookmark here", lambda: self.add_bookmark(), icon="BOOKMARK_ADD"),
             ActionItem(lightweight_label, lambda: self._apply_settings(
                 {"lightweight": not self.settings.lightweight}, SCOPE_ALL), icon="TEXT_SNIPPET",
-                disabled_reason=None if webview_ok else "The page view needs Android, iOS or macOS"),
+                disabled_reason=None if webview_ok else "The page view needs Android, iOS, macOS or the Windows app"),
             ActionItem("Share chapter", lambda: self._share(share_path), icon="IOS_SHARE",
                        disabled_reason=None if share_path and os.path.isfile(share_path)
                        else "No translated file for this chapter"),

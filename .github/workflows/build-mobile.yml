@@ -283,40 +283,10 @@ jobs:
           echo "PYTHONPYCACHEPREFIX=$RUNNER_TEMP/pycache" >> "$GITHUB_ENV"
 
       - name: Read version (src/app_version.py)
-        id: version
-        env:
-          GLOSSARION_REBUILD: ${{ inputs.rebuild || '0' }}
-        run: uv run --no-project python src/mobile/tools/version_info.py --github-output
-
-      - name: Build metadata
         id: meta
-        env:
-          VI_BUILD_VERSION: ${{ steps.version.outputs.build_version }}
-          VI_BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
-          VI_ARTIFACT_PREFIX: ${{ steps.version.outputs.artifact_prefix }}
-        run: |
-          if [ -z "$VI_BUILD_VERSION" ] || [ -z "$VI_BUILD_NUMBER" ]; then
-            echo "::error::version_info.py --github-output did not write build_version and build_number."
-            exit 1
-          fi
-          case "$VI_BUILD_NUMBER" in
-            *[!0-9]*) echo "::error::build_number '$VI_BUILD_NUMBER' is not an integer."; exit 1 ;;
-          esac
-          prefix="${VI_ARTIFACT_PREFIX:-Glossarion_v${VI_BUILD_VERSION}}"
-          {
-            echo "build_version=$VI_BUILD_VERSION"
-            echo "build_number=$VI_BUILD_NUMBER"
-            echo "artifact_prefix=$prefix"
-          } | tee -a "$GITHUB_OUTPUT"
-          {
-            echo "## Glossarion Mobile $VI_BUILD_VERSION"
-            echo
-            echo "| Key | Value |"
-            echo "|---|---|"
-            echo "| Build version | \`$VI_BUILD_VERSION\` |"
-            echo "| Build number (versionCode / CFBundleVersion) | \`$VI_BUILD_NUMBER\` |"
-            echo "| Artifact prefix | \`$prefix\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
+        uses: ./.github/actions/mobile-version
+        with:
+          rebuild: ${{ inputs.rebuild || '0' }}
 
       - name: Probe optional signing secrets
         id: probe
@@ -356,28 +326,9 @@ jobs:
           uv run --no-project python tools/check_mobile_wheels.py --wheelhouse-plan --platform "$TARGETS" \
             --report build/wheels_report.md
 
-      - name: Collect backend closure
-        working-directory: src/mobile
-        run: |
-          rc=0
-          uv run --no-project python tools/collect_backend.py --out app/backend --report build/backend_report.md || rc=$?
-          # Show the report in the job summary unless the collector already wrote one.
-          if [ ! -s "$GITHUB_STEP_SUMMARY" ] && [ -f build/backend_report.md ]; then
-            { echo "## Mobile backend bundle"; echo; head -c 900000 build/backend_report.md; } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          exit "$rc"
-
-      - name: Verify collected bundle
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
-
-      - name: Prepare assets (tiktoken cache, self-test EPUB)
-        working-directory: src/mobile
-        run: uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} python tools/prepare_assets.py
-
-      - name: Compile app, tools and CI scripts (Python 3.13 syntax)
-        working-directory: src/mobile
-        run: uv run --no-project python -m compileall -q app tools ci tests_host tests extensions/flet_glossarion_native/src extensions/flet_glossarion_native/tests
+      # Collect backend closure, verify it, prepare assets, compile (shared with build-flet-mini.yml)
+      - name: Backend bundle and assets
+        uses: ./.github/actions/mobile-prepare-bundle
 
       - name: Host import smoke (Android and iOS simulation)
         working-directory: src/mobile
@@ -522,21 +473,9 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
           df -h /
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -967,21 +906,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -1057,21 +984,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
@@ -1243,21 +1158,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Download prepared bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: mobile-prepared
-          path: src/mobile/app
-
-      - name: Set up uv (Python 3.13)
-        uses: astral-sh/setup-uv@v10.2.0
-        with:
-          python-version: '3.13'
-          enable-cache: false
-
-      - name: Verify the bundle is the host-tested one
-        working-directory: src/mobile
-        run: uv run --no-project python tools/collect_backend.py --verify
+      # Download prepared bundle, set up uv, verify it is the host-tested one (shared with build-flet-mini.yml)
+      - name: Prepared bundle (host-tested)
+        uses: ./.github/actions/mobile-bundle
 
       - name: Self-built wheels (cryptography, Pillow) for flet build
         uses: ./.github/actions/mobile-wheelhouse
