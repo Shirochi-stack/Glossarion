@@ -36,7 +36,6 @@ name: Build Flet Mini (Windows + macOS + Linux)
 
 on:
   push:
-    branches: [flet-windows-desktop]  # TEMP: branch test runs, remove before merge
     tags:
       - 'v*'  # build, then update that tag's existing release (the mobile workflow's trigger)
   workflow_dispatch:
