@@ -15,8 +15,16 @@ The checks are the desktop's (``services.updates.UpdateService`` over ``update_c
 the page implemented on the Settings home and runs the quiet startup check: once per session,
 after the backend is warm, only in the app on a phone or tablet or in a built Flet Mini app (never in a
 ``flet run`` window, under ``flet test`` or a host test, or with ``GLOSSARION_UPDATE_CHECK=0``), never while a
-self-test runs, and it only speaks up (a snackbar with "View") when a newer release has a file
-for this device.
+self-test runs, and it only speaks up (a snackbar with "Update" / "View" and the notification "Glossarion update
+available" with **Update** / **View**) when a newer release has a file for this device. With "Check on startup"
+on, a session that stays open checks again every :data:`RECHECK_INTERVAL` (a computer that runs for days); each
+release is announced once per session.
+
+The download (from the snackbar, the notification or the screen) goes on in the background with its progress in
+the app and in one quiet notification ("Downloading …"), which then says "Update downloaded" (Flet Mini: with
+**Install and restart**; a job that runs opens the screen, which asks first) or "Update failed" with **Retry**.
+The notifications are the job notifications' (``services.notifications.JobNotifications``), so the phone app and
+the built Flet Mini desktop app (real Windows / macOS / Linux notifications) show the same ones.
 """
 
 from __future__ import annotations
@@ -25,6 +33,7 @@ import asyncio
 import datetime as _dt
 import logging
 import os
+import time
 from typing import Any, Callable, Optional
 
 import flet as ft
@@ -35,12 +44,16 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.page_base import PageScreen, section
 
-__all__ = ["ROUTE", "STARTUP_DELAY", "UpdatesFeature", "UpdatesScreen", "describe_checked"]
+__all__ = ["RECHECK_INTERVAL", "ROUTE", "STARTUP_DELAY", "UpdatesFeature", "UpdatesScreen", "describe_checked"]
 
 log = logging.getLogger("glossarion.updates")
 
 ROUTE = "settings.updates"
 STARTUP_DELAY = 20.0  # seconds after the backend is warm
+#: seconds between the checks of a session that stays open (with "Check on startup" on)
+RECHECK_INTERVAL = 12 * 3600.0
+#: the download notification moves at most this often (seconds), and at every 5 %
+PROGRESS_NOTIFY_INTERVAL = 2.0
 #: ``GLOSSARION_UPDATE_CHECK=0`` turns the startup check off for automation (CI, UI tests).
 DISABLE_ENV = "GLOSSARION_UPDATE_CHECK"
 
@@ -481,16 +494,26 @@ class UpdatesFeature:
     """Installs About › Updates into the app (see the module docstring)."""
 
     def __init__(self, app: Any, *, service: Any = None, startup_delay: float = STARTUP_DELAY,
-                 installer: Any = None) -> None:
+                 installer: Any = None, recheck_interval: float = RECHECK_INTERVAL,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.app = app
         self._service = service
         self._installer = installer
         self.startup_delay = startup_delay
+        self.recheck_interval = recheck_interval
+        self.clock = clock
         self._fallback_factory: Optional[Callable[[RouteMatch], Any]] = None
         self._unsubs: list = []
         self.startup_task: Any = None
+        self.recheck_task: Any = None
         self.startup_result: Any = None
         self.screens_built: list = []
+        #: releases announced in this session (snackbar + notification once per tag)
+        self.announced: set = set()
+        self._watched: Any = None  # the installer whose changes post the download notification
+        self._notified_state = ""
+        self._notified_percent = -1
+        self._notified_at = -1e9
 
     @classmethod
     async def install(cls, app: Any, **kwargs: Any) -> "UpdatesFeature":
@@ -547,6 +570,7 @@ class UpdatesFeature:
 
                 downloader = IpaDownloader if platform == "ios" else ApkInstaller
                 self._installer = downloader(self.service, native, run_io=self._run_io)
+        self._watch(self._installer)
         return self._installer
 
     async def _run_io(self, fn: Callable[..., Any], *args: Any) -> Any:
@@ -680,9 +704,31 @@ class UpdatesFeature:
 
     async def startup_check(self) -> Any:
         await asyncio.sleep(self.startup_delay)
+        result = await self._quiet_check()
+        if self.recheck_task is None and self.recheck_interval and self.recheck_interval > 0:
+            self.recheck_task = self._spawn(self._recheck_loop())
+        return result
+
+    async def _recheck_loop(self) -> None:
+        """A session that stays open checks again every ``recheck_interval`` (the same "Check on startup"
+        setting; a newer release is announced once)."""
+        try:
+            while True:
+                await asyncio.sleep(self.recheck_interval)
+                await self._quiet_check()
+        except asyncio.CancelledError:
+            pass
+
+    async def _quiet_check(self) -> Any:
+        """One automatic check (``manual=False``: the 30-minute cache and the skipped versions count): adopt a
+        verified download from before, announce a newer release. None when it did not run."""
         state = getattr(self.app, "state", None)
         running = getattr(getattr(state, "selftest_running", None), "value", False)
-        if running or not self.service.startup_enabled():
+        try:
+            enabled = self.service.startup_enabled()
+        except Exception:
+            enabled = False
+        if running or not enabled:
             return None
         dispatcher = getattr(self.app, "dispatcher", None)
         try:
@@ -703,17 +749,118 @@ class UpdatesFeature:
                 log.exception("checking downloaded updates failed")
         downloads = getattr(result, "downloads", None)
         if getattr(result, "status", "") in ("update", "hotfix") and downloads is not None and downloads.available:
-            notify = getattr(self.app, "notify", None)
-            if callable(notify):
-                if installer is not None and asset is not None:
-                    notify(result.message, "Update", lambda e=None: self._start_update(installer, asset))
-                else:
-                    notify(result.message, "View", lambda e=None: self._view())
+            await self._announce(result, installer, asset)
         return result
+
+    async def _announce(self, result: Any, installer: Any, asset: Any) -> None:
+        """A newer release for this device: the snackbar and the notification, once per release and session."""
+        key = str(getattr(result, "tag", "") or "") + "|" + str(getattr(asset, "name", "") or "")
+        if key in self.announced:
+            return
+        self.announced.add(key)
+        can_download = installer is not None and asset is not None
+        notify = getattr(self.app, "notify", None)
+        if callable(notify):
+            if can_download:
+                notify(result.message, "Update", lambda e=None: self._start_update(installer, asset))
+            else:
+                notify(result.message, "View", lambda e=None: self._view())
+        if getattr(installer, "state", "idle") in ("ready", "permission", "installing"):
+            return  # the download notification already says it is downloaded
+        notifications = self._notifications()
+        if notifications is not None:
+            try:
+                await notifications.update_available(str(getattr(result, "message", "") or ""),
+                                                     can_download=can_download)
+            except Exception:
+                log.debug("the update notification failed", exc_info=True)
 
     def _start_update(self, installer: Any, asset: Any) -> Any:
         self._view()
         return self._spawn(installer.download(asset))
+
+    # ---- notifications ---------------------------------------------------------------------
+
+    def _notifications(self) -> Any:
+        """The app's ``JobNotifications`` (the jobs feature owns it), None before it is installed."""
+        return getattr(getattr(self.app, "jobs", None), "notifications", None)
+
+    def on_notification_action(self, action: str) -> Any:
+        """**Update** / **Retry** (download) and **Install and restart** from the update notifications
+        (``JobsFeature._on_notification``): the Updates screen opens either way."""
+        from glossarion_mobile.services.notifications import ACTION_INSTALL
+
+        installer = self.installer
+        self._view()
+        if installer is None:
+            return None
+        if action == ACTION_INSTALL:
+            confirm = getattr(installer, "needs_confirmation", None)
+            if getattr(installer, "state", "") != "ready" or (callable(confirm) and confirm()):
+                return None  # a job runs: the screen's Install and restart asks first
+            return self._spawn(installer.install())
+        result = getattr(self.service, "last", None) or self.startup_result
+        asset = getattr(result, "download_asset", getattr(result, "install_asset", None))
+        if asset is None or getattr(installer, "state", "") in ("downloading", "installing"):
+            return None
+        return self._spawn(installer.download(asset))
+
+    def _watch(self, installer: Any) -> None:
+        """Follow ``installer``'s download in the notifications (once per installer)."""
+        if installer is None or installer is self._watched or not hasattr(installer, "subscribe"):
+            return
+        self._watched = installer
+        installer.subscribe(self._on_installer)
+
+    def _on_installer(self, progress_only: bool = False) -> None:
+        installer = self._watched
+        if installer is None:
+            return
+        state = str(getattr(installer, "state", "") or "")
+        now = self.clock()
+        if state == "downloading":
+            percent = int(getattr(installer, "percent", 0) or 0)
+            moved = percent - self._notified_percent
+            if (self._notified_state == "downloading" and moved < 5 and percent < 100
+                    and now - self._notified_at < PROGRESS_NOTIFY_INTERVAL):
+                return
+            if self._notified_state == "downloading" and percent == self._notified_percent:
+                return
+            self._notified_percent, self._notified_at = percent, now
+        elif state == self._notified_state:
+            return
+        self._notified_state = state
+        if state != "downloading":
+            self._notified_percent = -1
+        asset = getattr(installer, "asset", None)
+        # the values of this change (the post runs later, when the download has moved on)
+        snapshot = {"name": str(getattr(asset, "name", "") or "the update"),
+                    "percent": int(getattr(installer, "percent", 0) or 0),
+                    "done_mb": float(getattr(installer, "done_mb", 0) or 0),
+                    "total_mb": float(getattr(installer, "total_mb", 0) or 0),
+                    "error": str(getattr(installer, "error", "") or ""),
+                    "install_action": hasattr(installer, "needs_confirmation")}
+        self._spawn(self._post_installer(state, snapshot))
+
+    async def _post_installer(self, state: str, snapshot: dict) -> None:
+        notifications = self._notifications()
+        if notifications is None:
+            return
+        name = snapshot["name"]
+        try:
+            if state == "downloading":
+                if snapshot["percent"] == 0 or self._notified_at < 0:
+                    await notifications.cancel_update_available()
+                await notifications.update_progress(name, snapshot["percent"], snapshot["done_mb"],
+                                                    snapshot["total_mb"])
+            elif state in ("ready", "permission"):
+                await notifications.update_downloaded(name, install_action=snapshot["install_action"])
+            elif state == "error":
+                await notifications.update_failed(snapshot["error"])
+            else:  # idle (cancelled), installing (the installer / the restart takes over)
+                await notifications.cancel_update_download()
+        except Exception:
+            log.debug("the update download notification failed", exc_info=True)
 
     def _view(self) -> None:
         navigate = getattr(self.app, "navigate_to", None)

@@ -1,8 +1,10 @@
 """Bridge to the in-repo Flet extension ``flet_glossarion_native``.
 
 ``create_native(page, handlers)`` returns the real ``GlossarionNative`` service
-on Android/iOS when the extension imports, otherwise ``NativeStub`` (desktop
-dev, host tests, or a build where the extension failed to load). Both expose
+on Android/iOS and in the built Flet Mini app (Windows / macOS / Linux, where the
+extension serves the notification methods only) when the extension imports,
+otherwise ``NativeStub`` (``flet run``, the web, host tests, or a build where the
+extension failed to load). Both expose
 the same async API with safe defaults, so callers never branch on the platform.
 The event handlers are passed to the constructor, as the extension requires,
 so they are registered before the Dart service starts.
@@ -269,18 +271,21 @@ def _is_mobile_page(page: Any) -> bool:
 
 
 def create_native(page: Any, handlers: Optional[dict[str, Any]] = None) -> Any:
-    """Real ``GlossarionNative`` on Android/iOS, ``NativeStub`` elsewhere.
+    """Real ``GlossarionNative`` on Android/iOS and in the built Flet Mini app, ``NativeStub`` elsewhere.
 
     Must be called with the page as the current Flet context (inside ``main``
     or an event handler) so the service auto-registers. Keep a strong reference
-    to the result: Flet unregisters services nobody references. The desktop
-    Flutter client has no GlossarionNative service, so desktop always gets the
-    stub (the extension would only return defaults there anyway).
+    to the result: Flet unregisters services nobody references. A ``flet run``
+    desktop client has no GlossarionNative service, so it gets the stub; the built
+    Flet Mini app (``desktop_window.is_desktop_build``) has it for notifications
+    (``NativeBridge.desktop``).
     """
+    from glossarion_mobile import desktop_window
+
     handlers = dict(handlers or {})
     if os.environ.get("GLOSSARION_FORCE_NATIVE_STUB") == "1":
         return NativeStub("forced by GLOSSARION_FORCE_NATIVE_STUB", **handlers)
-    if not _is_mobile_page(page):
+    if not _is_mobile_page(page) and not desktop_window.is_desktop_build(page):
         return NativeStub("not a mobile platform", **handlers)
     module = load_extension()
     cls = getattr(module, "GlossarionNative", None) if module is not None else None
@@ -498,6 +503,10 @@ class NativeBridge:
 
     def __init__(self, page: Any = None, *, native: Any = None, timeout: float = DEFAULT_TIMEOUT) -> None:
         self.timeout = timeout
+        self.page = page
+        #: Flet Mini: the name and the absolute icon path its notifications show (``init_notifications``; the
+        #: app sets it, Windows registers both under the toasts' AppUserModelID).
+        self.notification_identity: dict = {}
         self.service_holds = ServiceHolds()
         self._listeners: dict[str, list[Callable[[dict], Any]]] = {name: [] for name in EVENTS}
         handlers = {f"on_{name}": self._make_handler(name) for name in EVENTS}
@@ -509,8 +518,34 @@ class NativeBridge:
         self.native = native  # strong reference keeps the Flet service registered
 
     @property
+    def desktop(self) -> bool:
+        """Flet Mini (the built desktop app): the extension serves the notification methods only
+        (``flet_glossarion_native.DESKTOP_METHODS``), every phone service keeps its stand-in."""
+        if getattr(self.native, "is_stub", False):
+            return False
+        from glossarion_mobile import desktop_window
+
+        return desktop_window.is_desktop_build(self.page)
+
+    @property
+    def desktop_platform(self) -> str:
+        """``windows`` / ``macos`` / ``linux`` in Flet Mini, else ""."""
+        if not self.desktop:
+            return ""
+        from glossarion_mobile import desktop_window
+
+        return desktop_window.desktop_platform(self.page)
+
+    @property
     def is_stub(self) -> bool:
-        return bool(getattr(self.native, "is_stub", False))
+        """No phone services (share intake, camera, in-app browser pages, documents, installer ...): the stub,
+        and Flet Mini, whose extension only posts notifications (``notifications_native``)."""
+        return bool(getattr(self.native, "is_stub", False)) or self.desktop
+
+    @property
+    def notifications_native(self) -> bool:
+        """Notifications reach the operating system: the phone app or Flet Mini."""
+        return not bool(getattr(self.native, "is_stub", False))
 
     # ---- events -----------------------------------------------------------
 
@@ -568,8 +603,12 @@ class NativeBridge:
 
     async def init_notifications(self) -> bool:
         # channels=None -> the extension's DEFAULT_NOTIFICATION_CHANNELS
-        # (jobs.progress / jobs.done / jobs.action); iOS asks for permission here.
-        return bool(await self.call("init_notifications", None, request_permission=True, default=False))
+        # (jobs.progress / jobs.done / jobs.action); iOS and macOS ask for permission here.
+        kwargs: dict = {"request_permission": True}
+        if self.desktop:
+            kwargs.update({key: value for key, value in self.notification_identity.items()
+                           if key in ("app_name", "icon_path") and value})
+        return bool(await self.call("init_notifications", None, default=False, **kwargs))
 
     async def show_notification(
         self, notification_id: int, title: str, body: str, *, channel_id: str = "jobs.action", payload: Optional[str] = None

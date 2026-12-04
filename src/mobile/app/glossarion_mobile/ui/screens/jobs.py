@@ -73,8 +73,10 @@ from glossarion_mobile.services.jobs import (
 )
 from glossarion_mobile.services.notifications import (
     ACTION_ACCEPT,
+    ACTION_INSTALL,
     ACTION_RESUME,
     ACTION_SHARE,
+    ACTION_UPDATE,
     JobNotifications,
     action_notification_id,
     chat_of,
@@ -1110,6 +1112,14 @@ class JobsFeature:
                 return
         if tap.action == ACTION_ACCEPT:
             self.accept_glossary_from_notification(tap)
+        if tap.action in (ACTION_UPDATE, ACTION_INSTALL):
+            # About › Updates' notifications: Update / Retry downloads, Install and restart installs (it opens the
+            # Updates screen itself)
+            updates = getattr(self.app, "updates_feature", None)
+            handler = getattr(updates, "on_notification_action", None)
+            if callable(handler):
+                handler(tap.action)
+                return
         if tap.route:
             navigate = getattr(self.app, "navigate", None)
             if navigate is not None:

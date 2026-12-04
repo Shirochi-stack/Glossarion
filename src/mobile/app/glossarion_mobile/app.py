@@ -131,6 +131,12 @@ class GlossarionApp:
         self.secure_storage = self._make_secure_storage()
         self.opener = InAppUrlOpener(self.dispatcher, self.url_launcher, is_mobile=self.is_mobile)
         self.native.add_listener("share", self._on_share)
+        if self.native.desktop:
+            # Flet Mini posts real OS notifications (Windows toast / macOS / Linux): they show the app's name
+            # and icon, and a click brings the window forward before the tap is routed like on a phone.
+            self.native.notification_identity = {"app_name": "Glossarion", "icon_path": self._notification_icon()}
+            self.native.add_listener("notification", self._bring_window_forward)
+            self.native.add_listener("foreground", self._bring_window_forward)
 
         self.key_status: Optional[secure_keys.KeyStatus] = None
         self.keys_ready = asyncio.Event()  # set once the backend has its encryption keys
@@ -986,6 +992,31 @@ class GlossarionApp:
 
     def _data_dir(self) -> Any:
         return getattr(getattr(self, "paths", None), "data", None)
+
+    def _notification_icon(self) -> Optional[str]:
+        """Flet Mini: the absolute path of the app icon its notifications show (``assets/icon.png``)."""
+        assets = getattr(getattr(self, "paths", None), "assets_dir", None)
+        if not assets:
+            return None
+        icon = os.path.abspath(os.path.join(str(assets), "icon.png"))
+        return icon if os.path.isfile(icon) else None
+
+    async def _bring_window_forward(self, event: dict) -> None:
+        """Flet Mini: a click on one of its notifications (or the job notification's Open) shows the window, the
+        phone app's tap opening the app; the tap itself is routed by its feature (``JobsFeature``)."""
+        if event.get("event") == "foreground" and not (event.get("type") == "tap"
+                                                        or event.get("button_id") == "open"):
+            return
+        window = getattr(self.page, "window", None)
+        if window is None:
+            return
+        try:
+            if getattr(window, "minimized", False):
+                window.minimized = False
+                self.page.update()
+            await window.to_front()
+        except Exception:
+            log.debug("the window was not brought forward", exc_info=True)
 
     def _remember_window(self, force: bool = False) -> None:
         """Flet Mini: keep the window size for the next start (``desktop_window``)."""

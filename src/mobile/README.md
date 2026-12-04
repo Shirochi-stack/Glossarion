@@ -565,9 +565,12 @@ opens resizable at the size it had last time (`desktop_window.json`) or at 1180x
 What each platform includes:
 
 - **Every package of the phone builds**: flet-secure-storage, flet-permission-handler, flet-audio,
-  flet-video, flet-glossarion-native (desktop entries with no native code; the app uses
-  `services/native.py`'s stand-in, so background work just runs, notifications show in the app, and there is
-  no share sheet or camera), psutil, RapidOCR, and the built-in engine.
+  flet-video, flet-glossarion-native (on the desktop it posts the app's notifications as real OS
+  notifications: Windows toasts with the app's name and icon, macOS notifications after the same permission
+  prompt as iOS, Linux freedesktop notifications; the job notification shows a progress bar with Stop and
+  Open, and a click brings the window forward and opens what the phone's tap opens. Every other phone service
+  keeps `services/native.py`'s stand-in, so background work just runs and there is no share sheet or camera),
+  psutil, RapidOCR, and the built-in engine.
 - **Not included anywhere: the Qualcomm NPU / Hexagon files.** They are Android hardware, and the SDK
   licence forbids shipping them. Desktop builds pass `GGML_HEXAGON=OFF`, and both the wheel check and the
   bundle check fail on any `ggml-hexagon` / `ggml-htp` / `.so.dsp` file.

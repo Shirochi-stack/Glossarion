@@ -61,6 +61,16 @@ another instance's runs leaves the service to it. **Stop** stops every running
 job (``request_stop_all``), **Open** / tap opens the Jobs page while more than one
 runs, and a system time limit stops every job that does not only finish.
 
+Flet Mini (the built Windows / macOS / Linux app, ``NativeBridge.desktop``)
+  * the job notification is the Android one without the service: ``start_job_service`` /
+    ``update_job_service`` / ``stop_job_service`` keep one ongoing OS notification with a progress bar
+    (``progress=(done, total)``) and the buttons Stop / Open, which arrive as the same ``on_foreground``
+    events; nothing has to keep the process alive, so there is no battery prompt and no re-post;
+  * macOS asks for the notification permission like iOS (``init_notifications``), Windows and Linux need
+    none: their notifications are set up on the first launch and before each post;
+  * ``notification_status`` reads ``get_platform_info`` (macOS: the authorisation status), and
+    **Open system settings** opens the system's notification settings.
+
 Both: ``Wakelock`` while a job runs when "Keep screen on during jobs" is on
 (Prefs ``keep_screen_on_during_jobs``; default on for iOS, off on Android
 where the foreground service holds a CPU wake lock with the screen off).
@@ -80,6 +90,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import subprocess
 import time
 import uuid
 from typing import Any, Awaitable, Callable, Mapping, Optional
@@ -98,6 +110,7 @@ __all__ = [
     "PREF_NOTIFICATIONS_OFF_HINT",
     "PREF_NOTIFICATION_ASKED",
     "notification_state",
+    "open_desktop_notification_settings",
 ]
 
 log = logging.getLogger("glossarion.background")
@@ -213,6 +226,30 @@ class _PermissionRequester:
 FINISHING_KINDS = frozenset({"compile_epub", "compile_pdf"})
 
 
+#: Flet Mini: the system's notification settings (macOS opens Notifications, where the app is listed once it
+#: posted; Linux desktops have no common page)
+DESKTOP_NOTIFICATION_SETTINGS = {
+    "windows": "ms-settings:notifications",
+    "macos": "x-apple.systempreferences:com.apple.preference.notifications",
+}
+
+
+def open_desktop_notification_settings(platform: str) -> bool:
+    """Open the notification settings of a desktop system; False where there is none (Linux) or it failed."""
+    target = DESKTOP_NOTIFICATION_SETTINGS.get(str(platform or ""))
+    if not target:
+        return False
+    try:
+        if platform == "windows":
+            os.startfile(target)  # type: ignore[attr-defined]  # Windows only
+        else:
+            subprocess.Popen(["open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        log.info("opening the notification settings failed: %s", exc)
+        return False
+    return True
+
+
 def job_finishing(snap: Any) -> bool:
     """The job only finishes: a compile, or a translation whose chapters are all done (its EPUB build)."""
     spec = getattr(snap, "spec", None)
@@ -296,6 +333,32 @@ class BackgroundExecution:
     def is_ios(self) -> bool:
         return self.platform == "ios"
 
+    @property
+    def is_desktop(self) -> bool:
+        """Flet Mini: the extension posts OS notifications (``NativeBridge.desktop``); a ``flet run`` window,
+        the web and host tests have none."""
+        return self.platform not in ("android", "ios") and getattr(self.native, "desktop", False) is True
+
+    @property
+    def desktop_platform(self) -> str:
+        """``windows`` / ``macos`` / ``linux`` in Flet Mini, else ""."""
+        return str(getattr(self.native, "desktop_platform", "") or "") if self.is_desktop else ""
+
+    @property
+    def _service_platform(self) -> bool:
+        """The job notification is ``start/update/stop_job_service``'s: the Android foreground service, and
+        Flet Mini's ongoing progress notification."""
+        return self.is_android or self.is_desktop
+
+    def _job_progress(self, running: list) -> dict:
+        """Flet Mini: ``progress=(done, total)`` for the job notification's bar (every running job's chapters
+        together), else nothing (the Android service shows text rows only)."""
+        if not self.is_desktop:
+            return {}
+        done = sum(int(getattr(getattr(s, "progress", None), "completed", 0) or 0) for s in running)
+        total = sum(int(getattr(getattr(s, "progress", None), "total", 0) or 0) for s in running)
+        return {"progress": (done, total)} if total > 0 else {}
+
     def _pref(self, key: str, default: Any = None) -> Any:
         if self.prefs is None:
             return default
@@ -369,6 +432,11 @@ class BackgroundExecution:
                 await self.notifications.ensure_init()  # iOS asks for notification permission here
             if long_job:
                 await self._notifications_off_hint(None)
+        elif self.is_desktop:
+            if self.notifications is not None:
+                await self.notifications.ensure_init()  # macOS asks for notification permission here
+            if long_job:
+                await self._notifications_off_hint(None)
 
     async def _request_permission(self, name: str) -> str:
         self.calls.append(f"permission:{name}")
@@ -382,7 +450,7 @@ class BackgroundExecution:
     async def ask_notifications_on_launch(self, delay: float = LAUNCH_ASK_DELAY) -> Optional[str]:
         """First launch (U11 item 8): show the system notification dialog by itself instead of waiting for
         the user to find "Allow notifications". Asked until it gets a definite answer, like the Run tap."""
-        if not (self.is_android or self.is_ios) or self._pref(PREF_NOTIFICATION_ASKED, False):
+        if not (self.is_android or self.is_ios or self.is_desktop) or self._pref(PREF_NOTIFICATION_ASKED, False):
             return None
         await asyncio.sleep(delay)  # let the first screen settle (the dialog covers it)
         if self._pref(PREF_NOTIFICATION_ASKED, False) or getattr(self, "_notification_asked_now", False):
@@ -440,7 +508,7 @@ class BackgroundExecution:
         asks (``init_notifications``); the status then comes from the system settings.
         """
         self._notification_asked_now = True
-        if self.is_ios:
+        if self.is_ios or self.is_desktop:
             if self.notifications is not None:
                 await self.notifications.ensure_init()
             status = str((await self.notification_status()).get("status") or "")
@@ -463,7 +531,7 @@ class BackgroundExecution:
         (``with_permission``); iOS: the system's authorisation status (denied = only the Settings app can
         turn it on).
         """
-        if not (self.is_android or self.is_ios):
+        if not (self.is_android or self.is_ios or self.is_desktop):
             return {"state": "unavailable", "granted": None, "enabled": None, "status": "unavailable"}
         info: Mapping = {}
         try:
@@ -480,8 +548,16 @@ class BackgroundExecution:
         if self.is_android:
             granted = flag("post_notifications_granted")
             status = await self._permission_status("NOTIFICATION") if with_permission else ""
+        elif self.is_desktop and self.desktop_platform != "macos":
+            # Windows / Linux ask no permission: the notifications work once set up (a Linux desktop without a
+            # notification server, or Windows with toasts turned off for the app, answers False)
+            initialized = info.get("notifications_initialized") is True
+            status = ("granted" if enabled else "") if initialized else ""
+            granted = True if initialized and enabled else None  # False: turned off in the system (blocked)
+            if not initialized:
+                enabled = None
         else:
-            ios = str(info.get("notification_status") or "")
+            ios = str(info.get("notification_status") or "")  # iOS and macOS: the authorisation status
             status = {"authorized": "granted", "denied": "permanentlyDenied"}.get(ios, ios)
             granted = enabled
         result = {"granted": granted, "enabled": enabled, "status": status}
@@ -501,6 +577,8 @@ class BackgroundExecution:
     async def open_notification_settings(self) -> bool:
         """The app's page in the system settings (a permanently denied permission is only changed there)."""
         self.calls.append("open_app_settings")
+        if self.is_desktop:
+            return await asyncio.to_thread(open_desktop_notification_settings, self.desktop_platform)
         opener = getattr(self.permissions, "open_app_settings", None)
         if not callable(opener):
             return False
@@ -567,16 +645,18 @@ class BackgroundExecution:
         if len(running) > 1:  # another instance's job runs: the notification summarises them all
             headline, first, rows, text = self._notification(snap, running)
             book = "\n".join(r for r in (first, *rows) if r)
-        if self.is_android:
+        if self._service_platform:
             if self.notifications is not None:
                 await self.notifications.ensure_init()
+            progress = self._job_progress(running)
             if self.service_running:
                 # The service stayed up for this queued job (Android does not allow starting a
                 # foreground service while the app is in the background), or another instance's job holds it.
-                await self._native("update_job_service", title=headline, text=book)
+                await self._native("update_job_service", title=headline, text=book, **progress)
             else:
                 started = await self._native("start_job_service", headline, book, default=False,
-                                             buttons=[{"id": "stop", "text": "Stop"}, {"id": "open", "text": "Open"}])
+                                             buttons=[{"id": "stop", "text": "Stop"}, {"id": "open", "text": "Open"}],
+                                             **progress)
                 self.service_running = bool(started)
             self.service_job = snap.id
             holds = service_holds(self.native)
@@ -691,12 +771,13 @@ class BackgroundExecution:
         self._last_update = now
         self._last_text = text
         self._last_lines = (headline, book)
-        if self.is_android and self.service_running:
+        if self._service_platform and self.service_running:
             holds = service_holds(self.native)
             if holds is not None:
                 holds.hold(JOBS_HOLD, headline, book)  # what to show again after a sign-in releases it
             # hotfix 3: the live rows under the book line (the plugin's BigTextStyle shows each line as a row)
-            await self._native("update_job_service", title=headline, text="\n".join(r for r in (book, *rows) if r))
+            await self._native("update_job_service", title=headline, text="\n".join(r for r in (book, *rows) if r),
+                               **self._job_progress(running))
             self._rows_shown = bool(rows)
             self._sync_ticker()  # live rows keep the ticker going, the app visible or not
             return True
@@ -722,13 +803,13 @@ class BackgroundExecution:
             await self.job_progress(others[0], force=True)
             return
         if self._next_job_waiting():
-            if self.is_android and self.service_running:
+            if self._service_platform and self.service_running:
                 await self._native("update_job_service", title="Glossarion", text="Starting the next job…")
                 self._last_text = "Starting the next job…"
                 self._last_lines = ("Glossarion", "Starting the next job…")
             return  # the next queued job inherits the service / background grant / wakelock (and the ticker)
         self._browser_pages(False)
-        if self.is_android and (self.service_running or self.service_job == snap.id):
+        if self._service_platform and (self.service_running or self.service_job == snap.id):
             holds = service_holds(self.native)
             remaining = holds.release(JOBS_HOLD) if holds is not None else None
             if remaining is not None:
@@ -795,7 +876,7 @@ class BackgroundExecution:
     # ---- the ticker: the notification stays current while the app is hidden ------------------------
 
     def _service_up(self) -> bool:
-        return (self.is_android and self.service_running) or (self.is_ios and self.continued_started)
+        return (self._service_platform and self.service_running) or (self.is_ios and self.continued_started)
 
     def _ticker_wanted(self) -> bool:
         """While the app is hidden the UI dispatcher parks the jobs view (``_on_view`` stops calling

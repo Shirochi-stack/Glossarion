@@ -1365,7 +1365,7 @@ class LocalEngineService:
     def npu_failure(self) -> Optional[tuple]:
         """``(step, reason)`` of why the NPU is not offered (the diagnostics line), None when it is."""
         if not self.npu_possible():
-            return "shipped", "this build has no NPU (Android arm64 only)"
+            return "shipped", eng.npu_unavailable_reason()
         state = self._stage1()
         if state is None:
             return "check", "not run yet"
@@ -1807,7 +1807,10 @@ class LocalEngineService:
 
     def npu_fallback(self, stem: Optional[str]) -> Optional[dict]:
         """``{"stem", "reason"}`` while ``stem`` stays off the NPU: until its file, its backend choice or the app
-        version changes, or "Try the NPU again"."""
+        version changes, or "Try the NPU again". None on a build without an NPU (a phone's saved fallback synced to
+        Flet Mini: the model just runs on the CPU / GPU there)."""
+        if not self.npu_possible():
+            return None
         return self._kept_fallback(self._npu_fallbacks(), stem)
 
     def _kept_fallback(self, fallbacks: dict, stem: Optional[str]) -> Optional[dict]:
@@ -1845,7 +1848,9 @@ class LocalEngineService:
     def split_fallback(self, stem: Optional[str], split: str = "layer") -> Optional[dict]:
         """``{"stem", "reason", "split"}`` while ``stem`` runs on the NPU alone instead of that NPU + GPU option
         ("layer": NPU + GPU, "tensor": NPU + GPU, tensor split): until its file, its backend choice or the app version
-        changes, a run mode is saved, or "Try the NPU again"."""
+        changes, a run mode is saved, or "Try the NPU again". None on a build without an NPU."""
+        if not self.npu_possible():
+            return None
         fallback = self._kept_fallback(self._split_fallbacks(split), stem)
         return {**fallback, "split": split} if fallback else None
 
@@ -1889,6 +1894,8 @@ class LocalEngineService:
     def npu_note(self, stem: Optional[str] = None) -> Optional[str]:
         """The NPU line of the engine card and the model's row: the restart message for the model whose first
         NPU load hung in this process, else why ``stem`` (default: the loaded or loading model) runs elsewhere."""
+        if not self.npu_possible():
+            return None  # no NPU in this build: nothing ran elsewhere instead of it
         stem = stem or self._stem
         fallback = self.npu_fallback(stem) if stem else None
         target = self._after_npu_target(stem) if stem else "CPU"

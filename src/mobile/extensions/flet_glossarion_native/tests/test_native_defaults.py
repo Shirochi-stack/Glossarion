@@ -154,7 +154,8 @@ def test_defaults_when_not_attached(name, args, expected):
 
 @pytest.mark.parametrize("platform", [ft.PagePlatform.WINDOWS, ft.PagePlatform.MACOS, ft.PagePlatform.LINUX])
 @pytest.mark.parametrize("name,args,expected", ALL_DEFAULTS)
-def test_defaults_on_desktop(platform, name, args, expected):
+def test_defaults_on_desktop(platform, name, args, expected, monkeypatch):
+    monkeypatch.delenv(gn.native.FLET_PLATFORM_ENV, raising=False)  # flet run: no Dart service
     native = GlossarionNative()
     attach(native, platform)
     forbid_client(native)
@@ -179,6 +180,131 @@ def test_disable_env_forces_defaults(monkeypatch):
     forbid_client(native)
     assert run(native.start_job_service("t", "x")) is False
     assert "disabled" in run(native.get_platform_info())["unavailable_reason"]
+
+
+# ------------------------------------------------- Flet Mini (built desktop app)
+
+DART_DESKTOP = FLUTTER_PKG / "lib" / "src" / "desktop_notifications.dart"
+MAC_PLUGIN = (FLUTTER_PKG / "macos" / "flet_glossarion_native" / "Sources" / "flet_glossarion_native"
+              / "GlossarionNativeMacPlugin.swift")
+
+
+@pytest.mark.parametrize("platform", [ft.PagePlatform.WINDOWS, ft.PagePlatform.MACOS, ft.PagePlatform.LINUX])
+def test_desktop_build_forwards_the_notification_methods_only(platform, monkeypatch):
+    monkeypatch.setenv(gn.native.FLET_PLATFORM_ENV, platform.value)
+    native = GlossarionNative()
+    attach(native, platform)
+    calls = recording_client(native, results={"init_notifications": True, "show_notification": True,
+                                              "start_job_service": True, "is_job_service_running": True,
+                                              "get_platform_info": {"notifications_enabled": True}})
+    assert native.native_available is True and native.desktop is True
+    assert run(native.init_notifications(request_permission=True, app_name="Glossarion",
+                                         icon_path="C:/app/assets/icon.png")) is True
+    assert run(native.show_notification(7, "Done", "Book", channel_id="jobs.progress", progress=(3, 10),
+                                        silent=True, actions=[NotificationAction("open", "Open")])) is True
+    assert run(native.start_job_service("Translating", "Book", buttons=[NotificationButton("stop", "Stop")],
+                                        progress=(1, 4))) is True
+    run(native.update_job_service(title="Translating", text="Ch 2/4", progress=(2, 4)))
+    run(native.cancel_notification(7))
+    run(native.stop_job_service())
+    assert run(native.is_job_service_running()) is True
+    assert run(native.get_platform_info())["native"] is True
+    # every phone-only method keeps its default without a round trip
+    assert run(native.get_initial_shared()) == []
+    assert run(native.take_photo())["error"] == "unavailable"
+    assert run(native.web_open("p1", width=10, height=10))["error"] == "unavailable"
+    assert run(native.pick_folder())["error"] == "unavailable"
+    assert run(native.start_continued_processing(None, "t", "s")) is False
+    names = [name for name, _args, _timeout in calls]
+    assert names == ["init_notifications", "show_notification", "start_job_service", "update_job_service",
+                     "cancel_notification", "stop_job_service", "is_job_service_running", "get_platform_info"]
+    assert set(names) <= gn.DESKTOP_METHODS
+    by_name = {name: args for name, args, _timeout in calls}
+    assert by_name["init_notifications"]["app_name"] == "Glossarion"
+    assert by_name["init_notifications"]["icon_path"] == "C:/app/assets/icon.png"
+    assert by_name["init_notifications"]["request_permission"] is True
+    assert by_name["show_notification"]["progress"] == [3, 10] and by_name["show_notification"]["silent"] is True
+    assert by_name["start_job_service"]["progress"] == [1, 4]
+    assert by_name["update_job_service"] == {"title": "Translating", "text": "Ch 2/4", "progress": [2, 4]}
+
+
+def test_desktop_needs_the_built_client_of_the_same_platform(monkeypatch):
+    native = GlossarionNative()
+    attach(native, ft.PagePlatform.WINDOWS)
+    forbid_client(native)
+    monkeypatch.setenv(gn.native.FLET_PLATFORM_ENV, "linux")  # some other client
+    assert run(native.show_notification(1, "t", "b", channel_id="jobs.done")) is False
+    assert native.desktop is False
+    monkeypatch.setenv(gn.native.FLET_PLATFORM_ENV, "windows")
+    monkeypatch.setenv(gn.native.DISABLE_ENV, "1")
+    assert run(native.init_notifications()) is False and native.desktop is False
+    monkeypatch.delenv(gn.native.DISABLE_ENV)
+    web = GlossarionNative()
+    attach(web, ft.PagePlatform.WINDOWS, web=True)
+    forbid_client(web)
+    assert run(web.init_notifications()) is False
+
+
+def test_mobile_does_not_send_the_desktop_only_arguments():
+    native = GlossarionNative()
+    attach(native, ft.PagePlatform.ANDROID)
+    calls = recording_client(native, results={"init_notifications": True})
+    run(native.init_notifications(request_permission=True))
+    run(native.update_job_service("t", "x"))
+    by_name = {name: args for name, args, _timeout in calls}
+    assert "app_name" not in by_name["init_notifications"] and "icon_path" not in by_name["init_notifications"]
+    assert by_name["update_job_service"] == {"title": "t", "text": "x"}
+
+
+def test_dart_desktop_handles_every_desktop_method():
+    dart = DART_SERVICE.read_text(encoding="utf-8")
+    block = dart[dart.index("Future<dynamic> _invokeMethod"):dart.index("dynamic _defaultResult")]
+    for method in gn.DESKTOP_METHODS - {"get_platform_info"}:
+        case = block[block.index(f"case '{method}':"):]
+        case = case[:case.index("case '", len(f"case '{method}':"))]
+        assert "_desktop" in case or method in ("start_job_service", "update_job_service", "stop_job_service"), method
+    for function in ("_startJobService", "_updateJobService", "_stopJobService"):
+        body = dart[dart.index(f"Future<bool> {function}("):]
+        assert "if (_desktop != null) return _desktop!." in body[:200], function
+    assert "info.addAll(_desktop!.info())" in dart
+
+
+def test_desktop_event_payload_keys_match_dataclasses():
+    dart = DART_DESKTOP.read_text(encoding="utf-8")
+    foreground = set()
+    for body in re.findall(r"onForeground\((.*?)\);", dart, flags=re.S):
+        foreground |= set(re.findall(r"'([a-z_]+)':", body))
+    assert {"type", "button_id", "is_timeout"} <= foreground <= _field_names(ForegroundEvent)
+    types = set(re.findall(r"'type': '([a-z_]+)'", dart))
+    assert types == {"tap", "button", "destroyed"} and types <= {t.value for t in gn.ForegroundEventType}
+    block = dart[dart.index("onNotification(<String, dynamic>{"):]
+    notification = set(re.findall(r"'([a-z_]+)':", block[:block.index("});")]))
+    assert notification == {"notification_id", "action_id", "payload", "launched_app"} <= _field_names(NotificationEvent)
+    assert f"static const int jobId = {gn.JOB_SERVICE_NOTIFICATION_ID};" in dart
+    swift = MAC_PLUGIN.read_text(encoding="utf-8")
+    swift_block = swift[swift.index("didReceive response"):swift.index("private func deliverNotification")]
+    swift_keys = set(re.findall(r'(?:"|event\[")([a-z_]+)"(?:\]|:)', swift_block))
+    assert {"notification_id", "launched_app", "payload", "action_id"} == swift_keys
+
+
+def test_macos_plugin_is_declared_and_uses_the_shared_channel():
+    pubspec = (FLUTTER_PKG / "pubspec.yaml").read_text(encoding="utf-8")
+    macos = pubspec[pubspec.index("      macos:"):pubspec.index("      linux:")]
+    assert "pluginClass: GlossarionNativeMacPlugin" in macos and "dartPluginClass: GlossarionNativeDesktop" in macos
+    swift = MAC_PLUGIN.read_text(encoding="utf-8")
+    assert "public class GlossarionNativeMacPlugin" in swift and 'channelName = "glossarion_native/platform"' in swift
+    assert "import FlutterMacOS" in swift and "registrar.messenger)" in swift
+    for method in ("attach", "init_notifications", "show_notification", "cancel_notification", "get_platform_info"):
+        assert f'case "{method}":' in swift, method
+    assert "FlutterMethodNotImplemented" in swift
+    assert (FLUTTER_PKG / "macos" / "flet_glossarion_native.podspec").is_file()
+    package = (FLUTTER_PKG / "macos" / "flet_glossarion_native" / "Package.swift").read_text(encoding="utf-8")
+    assert '.macOS("10.15")' in package and "FlutterFramework" in package
+    # the AppUserModelID the Windows toasts are registered under, and a GUID the FFI side accepts
+    dart = DART_DESKTOP.read_text(encoding="utf-8")
+    guid = re.search(r"kWindowsActivatorGuid = '([0-9a-f-]+)'", dart).group(1)
+    assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", guid)
+    assert "kWindowsAppUserModelId = 'Glossarion.FletMini'" in dart
 
 
 def test_platform_info_default_shape():

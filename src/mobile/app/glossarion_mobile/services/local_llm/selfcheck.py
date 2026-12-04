@@ -386,7 +386,11 @@ def parallel_generation_check(service: svc.LocalEngineService, stem: str) -> dic
 
 def npu_backend_check() -> dict:
     """The NPU backend as this build has it, without registering anything: whether the wheel has the NPU
-    functions and ships the backend (``npu_backend_shipped``), and whether this platform could use it."""
+    functions and ships the backend (``npu_backend_shipped``), and whether this platform could use it. A platform
+    without an NPU backend (``engine.NPU_BACKENDS``: Flet Mini today) answers without touching the wheel."""
+    if not eng.npu_platform():
+        return {"functions": False, "shipped": None, "platform": False, "device_index": False,
+                "reason": eng.npu_unavailable_reason()}
     ext = importlib.import_module("llama_cpp._ctypes_extensions")
     shipped = getattr(ext, "npu_backend_shipped", None)
     try:

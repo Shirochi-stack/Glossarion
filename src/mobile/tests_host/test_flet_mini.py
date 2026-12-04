@@ -658,8 +658,15 @@ def test_native_extension_builds_on_every_desktop_platform():
                     / "flet_glossarion_native" / "pubspec.yaml")
     platforms = pubspec["flutter"]["plugin"]["platforms"]
     for platform in DESKTOP:
-        assert platforms[platform] == {"dartPluginClass": "GlossarionNativeDesktop"}, platform
+        # macOS adds its native notification plugin (UserNotifications); Windows / Linux post from Dart
+        expected = {"dartPluginClass": "GlossarionNativeDesktop"}
+        if platform == "macos":
+            expected["pluginClass"] = "GlossarionNativeMacPlugin"
+        assert platforms[platform] == expected, platform
     assert {"android", "ios"} <= set(platforms)
+    dependencies = pubspec["dependencies"]
+    assert {"flutter_local_notifications_windows", "flutter_local_notifications_linux"} <= set(dependencies)
+    assert "flutter_local_notifications" not in dependencies  # Android desugaring (extension README)
     windows_pub = _yaml(MOBILE_DIR / "extensions" / "flet_glossarion_webview_windows" / "src" / "flutter"
                         / "flet_glossarion_webview_windows" / "pubspec.yaml")
     assert "webview_windows" in windows_pub["dependencies"]

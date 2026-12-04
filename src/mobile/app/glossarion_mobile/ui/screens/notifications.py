@@ -15,7 +15,10 @@ What the phone needs so long jobs keep going and report back:
 * Android: the battery-optimisation exemption (``IGNORE_BATTERY_OPTIMIZATIONS``) and the "keep the
   screen on during jobs" preference ``BackgroundExecution`` reads (``PREF_KEEP_SCREEN_ON``);
 * iOS: the background limits (a job pauses about 30 s after the app leaves the screen, iOS 26 can
-  continue it with a system progress indicator; a paused job resumes from its saved progress).
+  continue it with a system progress indicator; a paused job resumes from its saved progress);
+* Flet Mini (the built desktop app, ``BackgroundExecution.is_desktop``): the same notifications as real
+  Windows / macOS / Linux notifications (macOS asks for the permission like iOS), so the permission row,
+  the test notification and **Open system settings** work there too; a ``flet run`` window says "Phone only".
 
 No logic lives here: the buttons call the feature's ``request_notifications`` / ``request_battery`` and
 ``BackgroundExecution`` (status, system settings, test notification, Prefs).
@@ -92,8 +95,13 @@ class NotificationsScreen(PageScreen):
         return bool(getattr(self.background, "is_ios", False))
 
     @property
+    def is_desktop(self) -> bool:
+        return bool(getattr(self.background, "is_desktop", False))
+
+    @property
     def native(self) -> bool:
-        return self.is_android or self.is_ios
+        """The notifications reach the system: the phone app or Flet Mini."""
+        return self.is_android or self.is_ios or self.is_desktop
 
     def _keep_screen_on(self) -> bool:
         keep = getattr(self.background, "keep_screen_on", None)

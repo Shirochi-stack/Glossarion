@@ -299,8 +299,10 @@ UTImportedTypeDeclarations = [
 #     Flutter 3.44 / flet 1.0.3, so the Reader uses its lightweight view there (README "Flet Mini").
 # flet-secure-storage, flet-permission-handler, flet-audio and flet-video come from [project].dependencies and
 # have desktop implementations (flutter_secure_storage, permission_handler, audioplayers, media_kit);
-# flet-glossarion-native builds on every platform and the app uses its desktop stand-in there
-# (services/native.py NativeStub: background work just runs, notifications in the app, no share sheet).
+# flet-glossarion-native builds on every platform: on the desktop it posts the app's notifications as real OS
+# notifications (Windows toasts and Linux D-Bus notifications through flutter_local_notifications_windows /
+# _linux, macOS UserNotifications in its macOS plugin) and every other phone service keeps the app's stand-in
+# (services/native.py: background work just runs, no share sheet, no camera).
 [tool.flet.windows]
 dependencies = [
   "psutil==7.2.2",

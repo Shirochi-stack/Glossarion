@@ -785,9 +785,12 @@ def test_native_build_configuration():
     assert "s.version          = '0.1.0'" in podspec
     pubspec = _source(PUBSPEC)
     deps = re.search(r"^dependencies:\n(.*?)^flutter:", pubspec, re.S | re.M).group(1)
-    # image_picker: hotfix 5's ＋ › Camera (the phone's camera app); the in-app browser itself adds nothing
-    assert set(re.findall(r"^  ([a-z_]+):", deps, re.M)) == {"flutter", "flet", "flutter_foreground_task",
-                                                             "image_picker"}
+    # image_picker: hotfix 5's ＋ › Camera (the phone's camera app); the in-app browser itself adds nothing;
+    # flutter_local_notifications_*: Flet Mini's desktop notifications (packages without Android code)
+    assert set(re.findall(r"^  ([a-z_]+):", deps, re.M)) == {
+        "flutter", "flet", "flutter_foreground_task", "image_picker",
+        "flutter_local_notifications_platform_interface", "flutter_local_notifications_windows",
+        "flutter_local_notifications_linux"}
     assert re.search(r"^version: 0\.1\.0$", pubspec, re.M)
     root = ET.parse(MANIFEST).getroot()
     permissions = {p.get(ANDROID_NS + "name") for p in root.findall("uses-permission")}
