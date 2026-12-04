@@ -164,6 +164,7 @@ except Exception as e:
     print(f"Warning: Could not enable HTTP logging: {e}")
 import re
 import base64
+import tts_core
 import contextlib
 import asyncio
 # PIL Image import removed — unused in this module. The top-level import
@@ -3494,6 +3495,7 @@ class UnifiedClient:
         'ollama/': 'ollama',
         'lmstudio/': 'lmstudio',
         'local/': 'local',
+        'inworld-': 'openai',   # Inworld TTS model ids (inworld-tts-2 ...): only text_to_speech uses them, over plain HTTP
         'lr/': 'literouter',
         'lr': 'literouter',
         'ocz/': 'opencode-zen',  # OpenCode Zen free-tier; routed through the OpenCode CLI binary
@@ -5507,6 +5509,9 @@ class UnifiedClient:
         self.current_key_google_creds = None
         self.current_key_azure_endpoint = None
         self.current_key_google_region = None
+        # Audio / TTS pool entry: explicit provider ('' = auto) and voice id of the active key
+        self.current_key_tts_provider = ''
+        self.current_key_tts_voice = ''
         # Optional per-key output token limit (overrides global limit for this key when set)
         self.current_key_output_token_limit = None
         
@@ -5867,6 +5872,8 @@ class UnifiedClient:
         self.current_key_azure_endpoint = azure_endpoint
         self.current_key_azure_api_version = azure_api_version
         self.current_key_use_individual_endpoint = use_individual_endpoint
+        self.current_key_tts_provider = str(self._key_setting(key_entry, key_data, 'tts_provider', '') or '').strip()
+        self.current_key_tts_voice = str(self._key_setting(key_entry, key_data, 'tts_voice', '') or '').strip()
         self.current_key_output_token_limit = output_limit
         self.current_key_request_parameters = request_parameters
         self._per_key_api_delay = active_delay if active_delay > 0 else None
@@ -8432,6 +8439,13 @@ class UnifiedClient:
                 if getattr(temp, 'current_key_use_individual_endpoint', False) and getattr(temp, 'current_key_azure_endpoint', None):
                     temp.client_type = 'openai'
                     temp._apply_individual_key_endpoint_if_needed()
+                elif context == 'tts':
+                    # Text-to-speech speaks plain HTTP (_dispatch_tts_request): any voice model id works
+                    # (inworld-tts-2, kokoro, ...), also ones no chat SDK route knows.
+                    try:
+                        temp._setup_client()
+                    except ValueError:
+                        pass
                 else:
                     temp._setup_client()
                 try:
@@ -10835,6 +10849,14 @@ class UnifiedClient:
     def _dispatch_tts_request_inner(self, text, output_path, voice, audio_format, request_id):
         provider = os.getenv("TTS_PROVIDER", "").lower().strip()
         pool_key_active = bool(getattr(self, "_tts_pool_key_active", False))
+        if pool_key_active:
+            # The pool entry's own provider / voice win over the global TTS settings.
+            entry_provider = str(getattr(self, "current_key_tts_provider", "") or "").lower().strip()
+            if entry_provider:
+                provider = entry_provider
+            entry_voice = str(getattr(self, "current_key_tts_voice", "") or "").strip()
+            if entry_voice:
+                voice = entry_voice
         model_name = (
             ("" if pool_key_active else os.getenv("TTS_MODEL", "")) or self.model or "tts-1"
         ).strip() or "tts-1"
@@ -10872,10 +10894,15 @@ class UnifiedClient:
         # Google Cloud Text-to-Speech OAuth credentials, so route them to Gemini.
         google_cloud_requested = provider in ("google_cloud", "google-cloud", "cloud_tts", "google_cloud_tts") or model_l.startswith(("google-tts", "google/cloud-tts"))
         gemini_requested = provider in ("google", "gemini", "google_ai", "google-ai", "google_tts", "gemini_tts") or model_l.startswith(("gemini-", "models/gemini-"))
-        if google_cloud_requested:
+        inworld_requested = provider in tts_core.TTS_PROVIDER_INWORLD or model_l.startswith("inworld-")
+        openai_forced = provider in tts_core.TTS_PROVIDER_OPENAI
+        if inworld_requested:
+            print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=inworld model={model_name} chars={len(text):,}")
+            result = self._text_to_speech_inworld(text, output_path, voice=voice, audio_format=audio_format, model=model_name)
+        elif google_cloud_requested:
             print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=google_cloud model={model_name} chars={len(text):,}")
             result = self._text_to_speech_google_cloud(text, output_path, voice=voice, audio_format=audio_format)
-        elif (
+        elif not openai_forced and (
             gemini_requested
             or (google_key and not explicit_openai_endpoint and not (use_custom_endpoint and custom_base_url))
         ):
@@ -10924,7 +10951,8 @@ class UnifiedClient:
 
         headers = {"Content-Type": "application/json"}
         api_key = self.api_key or os.getenv("OPENAI_API_KEY") or os.getenv("API_KEY") or ""
-        if api_key:
+        if api_key and api_key != 'dummy-key-for-dedicated-endpoint':
+            # (a keyless local server gets no Authorization header at all)
             headers["Authorization"] = f"Bearer {api_key}"
 
         payload = {
@@ -11038,6 +11066,104 @@ class UnifiedClient:
                 if not self._sleep_with_cancel(wait, 0.1):
                     raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
         raise UnifiedClientError("TTS request failed", error_type="api_error")
+
+    INWORLD_TTS_URL = "https://api.inworld.ai/tts/v1/voice"
+    _INWORLD_ENCODINGS = {"mp3": "MP3", "wav": "LINEAR16", "flac": "FLAC", "ogg": "OGG_OPUS", "opus": "OGG_OPUS"}
+
+    def _text_to_speech_inworld(self, text: str, output_path: str, voice: Optional[str] = None,
+                                audio_format: Optional[str] = None, model: Optional[str] = None) -> str:
+        """Inworld TTS: POST /tts/v1/voice with ``Authorization: Basic <key as given>``.
+
+        The text is split under Inworld's 2,000 UTF-16-unit request limit (1,800 used) and the MP3 parts are
+        joined. The voice id comes from the pool entry / TTS voice setting; nothing is hidden-defaulted."""
+        api_key = str(self.api_key or "").strip()
+        if not api_key or api_key == 'dummy-key-for-dedicated-endpoint':
+            raise UnifiedClientError("Inworld TTS needs an API key (the Base64 key from the Inworld portal).",
+                                     error_type="validation")
+        voice = (voice or os.getenv("TTS_VOICE", "") or "").strip()
+        if not voice:
+            raise UnifiedClientError("Inworld TTS needs a voice id (set it on the TTS key or in the TTS voice setting).",
+                                     error_type="validation")
+        model_id = str(model or self.model or "").strip()
+        if not model_id.lower().startswith("inworld-"):
+            model_id = "inworld-tts-2"
+        fmt = (audio_format or os.getenv("TTS_AUDIO_FORMAT", "mp3") or "mp3").lower().strip()
+        encoding = self._INWORLD_ENCODINGS.get(fmt, "MP3")
+        endpoint = (os.getenv("INWORLD_TTS_ENDPOINT") or self.INWORLD_TTS_URL).strip()
+        auth = api_key if api_key.lower().startswith("basic ") else f"Basic {api_key}"
+        headers = {"Content-Type": "application/json", "Authorization": auth}
+        pieces = tts_core.split_tts_text(text, tts_core.INWORLD_CHUNK_UNITS)
+        if not pieces:
+            raise UnifiedClientError("TTS input text is empty", error_type="validation")
+        timeout = self._get_tts_timeout()
+        max_retries = self._get_max_retries()
+        os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+        blobs = []
+        for piece in pieces:
+            payload = {
+                "text": piece,
+                "voiceId": voice,
+                "modelId": model_id,
+                "audioConfig": {"audioEncoding": encoding, "sampleRateHertz": 24000},
+            }
+            blobs.append(self._inworld_post_piece(endpoint, payload, headers, timeout, max_retries))
+        if self._is_force_stop_requested():
+            raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+        data = tts_core.join_mp3(blobs) if encoding == "MP3" else b"".join(blobs)
+        with open(output_path, "wb") as f:
+            f.write(data)
+        print(f"🔊 [{threading.current_thread().name}] Inworld TTS received {len(data):,} bytes in {len(pieces)} request(s)")
+        return output_path
+
+    def _inworld_post_piece(self, endpoint, payload, headers, timeout, max_retries):
+        for attempt in range(max_retries):
+            try:
+                if self._should_abort_retry():
+                    raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+                resp = self._tts_post_json(endpoint, payload, headers, timeout)
+                if resp.status_code == 429 and attempt < max_retries - 1:
+                    wait = self._respect_retry_after_wait(min(2 ** attempt + random.uniform(0, 1), 30), response=resp, label='TTS')
+                    print(f"⏳ Inworld TTS rate-limited, retrying in {wait:.1f}s")
+                    if not self._sleep_with_cancel(wait, 0.1):
+                        raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+                    continue
+                if resp.status_code not in (200, 201):
+                    err = (resp.text or "")[:500]
+                    try:
+                        body = resp.json()
+                        if isinstance(body, dict):
+                            nested = body.get("error")
+                            err = body.get("message") or (nested.get("message") if isinstance(nested, dict) else nested) or err
+                    except Exception:
+                        pass
+                    raise UnifiedClientError(f"Inworld TTS API error ({resp.status_code}): {err}",
+                                             error_type="api_error", http_status=resp.status_code)
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = None
+                holder = body if isinstance(body, dict) else {}
+                if isinstance(holder.get("result"), dict):
+                    holder = holder["result"]
+                content = holder.get("audioContent")
+                if not content:
+                    raise UnifiedClientError("Inworld TTS returned no audioContent", error_type="api_error",
+                                             http_status=resp.status_code)
+                try:
+                    return base64.b64decode(content)
+                except Exception as exc:
+                    raise UnifiedClientError(f"Inworld TTS audioContent was not valid base64: {exc}", error_type="api_error")
+            except UnifiedClientError:
+                raise
+            except Exception as exc:
+                if self._should_abort_retry():
+                    raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+                if attempt >= max_retries - 1:
+                    raise UnifiedClientError(f"Inworld TTS request failed after {max_retries} attempts: {exc}", error_type="api_error")
+                wait = min(2 ** attempt + random.uniform(0, 1), 30)
+                if not self._sleep_with_cancel(wait, 0.1):
+                    raise UnifiedClientError("Operation cancelled by user", error_type="cancelled")
+        raise UnifiedClientError("Inworld TTS request failed", error_type="api_error")
 
     def _get_tts_timeout(self):
         """Inherit the same HTTP timeout settings used by regular API calls."""

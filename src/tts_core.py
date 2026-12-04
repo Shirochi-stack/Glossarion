@@ -1,0 +1,418 @@
+"""Shared text-to-speech core (GUI-free; no Qt / Flet / subprocess).
+
+Used by the translation pipeline's Audio output mode (text cleanup and the extension rule), by Interactive
+Images (whole-chapter narration files), and by the readers' read-aloud (paragraph queue, prefetch, clip cache).
+
+Everything goes through ``UnifiedClient.text_to_speech`` and therefore through the Audio / TTS key pool.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+try:
+    from bs4 import BeautifulSoup
+except Exception:  # pragma: no cover - bs4 is a hard dependency of the app
+    BeautifulSoup = None
+
+#: the status vocabulary of the Audio output mode's progress records (progress_core / progress_actions)
+STATUS_NO_TTS = 'no_tts'
+STATUS_IN_PROGRESS = 'in_progress'
+STATUS_COMPLETED = 'tts_completed'
+STATUS_FAILED = 'failed'
+
+#: Inworld's non-streaming limit is 2,000 UTF-16 code units per request; stay well under it
+INWORLD_CHUNK_UNITS = 1800
+#: a whole chapter is sent in pieces of about this many characters (OpenAI's limit is 4,096)
+CHAPTER_CHUNK_CHARS = 4000
+
+AUDIO_EXTENSIONS = {'wav', 'mp3', 'pcm', 'm4a', 'aac', 'ogg', 'opus', 'flac'}
+
+_TTS_PROVIDER_GOOGLE_CLOUD = ('google_cloud', 'google-cloud', 'cloud_tts', 'google_cloud_tts')
+_TTS_PROVIDER_GEMINI = ('google', 'gemini', 'google_ai', 'google-ai', 'google_tts', 'gemini_tts')
+TTS_PROVIDER_INWORLD = ('inworld', 'inworld_tts', 'inworld-tts')
+TTS_PROVIDER_OPENAI = ('openai', 'local', 'generic', 'openai_compatible', 'openai-compatible', 'custom')
+
+#: the provider choices a TTS key-pool entry offers ('' = decided by the model / key)
+PROVIDER_CHOICES = ('', 'inworld', 'openai', 'gemini', 'google_cloud')
+INWORLD_MODELS = ('inworld-tts-2', 'inworld-tts-2-flash')
+
+
+# ---------------------------------------------------------------------------------------------
+# Text and the output extension (moved verbatim from TransateKRtoEN; that module keeps aliases)
+# ---------------------------------------------------------------------------------------------
+
+def html_to_tts_text(html_content: str) -> str:
+    try:
+        soup = BeautifulSoup(html_content or "", "html.parser")
+        for tag in soup(["script", "style", "nav"]):
+            tag.decompose()
+        return soup.get_text("\n", strip=True)
+    except Exception:
+        return re.sub(r"<[^>]+>", " ", html_content or "").strip()
+
+
+def preferred_tts_audio_extension(config, client) -> str:
+    """Pick an on-disk extension that matches the TTS route we will use."""
+    audio_format = str(os.getenv("TTS_AUDIO_FORMAT", "mp3") or "mp3").lower().strip().lstrip(".")
+    provider = str(os.getenv("TTS_PROVIDER", "") or "").lower().strip()
+    model = str(os.getenv("TTS_MODEL", "") or getattr(client, "model", "") or "").lower().strip()
+    if provider in TTS_PROVIDER_INWORLD or model.startswith("inworld-"):
+        return "mp3"
+    explicit_openai_endpoint = bool(str(os.getenv("OPENAI_TTS_ENDPOINT", "") or "").strip())
+    custom_base_url = str(os.getenv("OPENAI_CUSTOM_BASE_URL", "") or "").strip()
+    use_custom_endpoint = os.getenv("USE_CUSTOM_OPENAI_ENDPOINT", "0") == "1"
+    google_key = (
+        os.getenv("GOOGLE_TTS_API_KEY")
+        or os.getenv("GOOGLE_API_KEY")
+        or os.getenv("GEMINI_API_KEY")
+        or (getattr(client, "api_key", "") if str(getattr(client, "api_key", "") or "").startswith("AIza") else "")
+    )
+    google_cloud_requested = provider in _TTS_PROVIDER_GOOGLE_CLOUD or model.startswith(("google-tts", "google/cloud-tts"))
+    gemini_requested = provider in _TTS_PROVIDER_GEMINI or model.startswith(("gemini-", "models/gemini-"))
+    gemini_auto = google_key and not explicit_openai_endpoint and not (use_custom_endpoint and custom_base_url)
+    if not google_cloud_requested and (gemini_requested or gemini_auto):
+        return "wav"
+    return audio_format or "mp3"
+
+
+# ---------------------------------------------------------------------------------------------
+# Splitting and joining
+# ---------------------------------------------------------------------------------------------
+
+def utf16_len(text) -> int:
+    """Length in UTF-16 code units (what Inworld's limit counts): characters above U+FFFF count twice."""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in str(text or ''))
+
+
+_SENTENCE_RE = re.compile(r'(?<=[.!?。！？…])["\')\]”」』]*\s+|(?<=[。！？])')
+
+
+def _hard_split(text, limit):
+    out, cur, size = [], [], 0
+    for ch in text:
+        w = 2 if ord(ch) > 0xFFFF else 1
+        if size + w > limit and cur:
+            out.append(''.join(cur))
+            cur, size = [], 0
+        cur.append(ch)
+        size += w
+    if cur:
+        out.append(''.join(cur))
+    return out
+
+
+def split_tts_text(text, limit=INWORLD_CHUNK_UNITS):
+    """Split ``text`` into pieces of at most ``limit`` UTF-16 units: on paragraph breaks first, then sentence
+    ends, then (last resort) anywhere. Pieces are packed greedily so a short text stays one piece."""
+    text = str(text or '').strip()
+    limit = max(int(limit or 0), 2)
+    if not text:
+        return []
+    if utf16_len(text) <= limit:
+        return [text]
+    units = []
+    for para in re.split(r'\n+', text):
+        para = para.strip()
+        if not para:
+            continue
+        if utf16_len(para) <= limit:
+            units.append(para)
+            continue
+        for sent in _SENTENCE_RE.split(para):
+            sent = (sent or '').strip()
+            if not sent:
+                continue
+            if utf16_len(sent) <= limit:
+                units.append(sent)
+            else:
+                units.extend(piece.strip() for piece in _hard_split(sent, limit) if piece.strip())
+    chunks, cur = [], ''
+    for unit in units:
+        joined = f"{cur}\n{unit}" if cur else unit
+        if cur and utf16_len(joined) > limit:
+            chunks.append(cur)
+            cur = unit
+        else:
+            cur = joined
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _strip_id3v2(data: bytes) -> bytes:
+    if len(data) >= 10 and data[:3] == b'ID3':
+        size = ((data[6] & 0x7F) << 21) | ((data[7] & 0x7F) << 14) | ((data[8] & 0x7F) << 7) | (data[9] & 0x7F)
+        return data[10 + size:]
+    return data
+
+
+def join_mp3(parts):
+    """One MP3 from several: MP3 frames concatenate cleanly; the ID3v2 header of the later parts is dropped."""
+    parts = [bytes(p) for p in parts if p]
+    if not parts:
+        return b''
+    return parts[0] + b''.join(_strip_id3v2(p) for p in parts[1:])
+
+
+# ---------------------------------------------------------------------------------------------
+# Chapter narration (Interactive Images, anything that wants one file per chapter)
+# ---------------------------------------------------------------------------------------------
+
+def _safe_ext(ext):
+    ext = str(ext or 'mp3').strip().lower().lstrip('.')
+    return ext if ext in AUDIO_EXTENSIONS else 'mp3'
+
+
+def existing_audio(out_dir, stem, subdir='audio', exts=None):
+    """The path of an already generated, non-empty audio file ``<out_dir>/<subdir>/<stem>.<ext>`` (resume), or ''."""
+    folder = os.path.join(out_dir, subdir) if subdir else out_dir
+    for ext in (exts or sorted(AUDIO_EXTENSIONS)):
+        path = os.path.join(folder, f"{stem}.{ext}")
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                return path
+        except OSError:
+            continue
+    return ''
+
+
+def chapter_audio(client, html_or_text, out_dir, stem, subdir='audio', ext='mp3', log=print, *, voice=None,
+                  is_html=True, chunk_chars=CHAPTER_CHUNK_CHARS, should_stop=None):
+    """Narrate one chapter through ``client.text_to_speech``.
+
+    Returns ``(status, rel_path, error)`` with the Audio output mode's status vocabulary
+    (``tts_completed`` / ``no_tts`` for a chapter without text / ``failed``); ``rel_path`` is
+    ``<subdir>/<file>`` relative to ``out_dir``. An existing non-empty file is reused (no request)."""
+    ext = _safe_ext(ext)
+    found = existing_audio(out_dir, stem, subdir)
+    if found:
+        return STATUS_COMPLETED, _rel(found, out_dir), ''
+    text = html_to_tts_text(html_or_text) if is_html else str(html_or_text or '').strip()
+    if not text.strip():
+        return STATUS_NO_TTS, '', ''
+    folder = os.path.join(out_dir, subdir) if subdir else out_dir
+    final = os.path.join(folder, f"{stem}.{ext}")
+    pieces = split_tts_text(text, chunk_chars) if (ext == 'mp3' and chunk_chars) else [text]
+    tmp_paths = []
+    try:
+        os.makedirs(folder, exist_ok=True)
+        blobs = []
+        for i, piece in enumerate(pieces):
+            if should_stop and should_stop():
+                return STATUS_FAILED, '', 'cancelled'
+            part = f"{final}.part{i}"
+            tmp_paths.append(part)
+            client.text_to_speech(piece, part, voice=voice, audio_format=ext)
+            with open(part, 'rb') as fh:
+                blobs.append(fh.read())
+        data = join_mp3(blobs) if (ext == 'mp3' and len(blobs) > 1) else (blobs[0] if blobs else b'')
+        if not data:
+            return STATUS_FAILED, '', 'empty audio'
+        tmp = final + '.tmp'
+        with open(tmp, 'wb') as fh:
+            fh.write(data)
+        os.replace(tmp, final)
+        return STATUS_COMPLETED, _rel(final, out_dir), ''
+    except Exception as exc:  # the caller records it; one chapter never stops the rest
+        try:
+            log(f"TTS failed for {stem}: {exc}")
+        except Exception:
+            pass
+        return STATUS_FAILED, '', str(exc) or exc.__class__.__name__
+    finally:
+        for part in tmp_paths + [final + '.tmp']:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+
+
+def _rel(path, base):
+    return os.path.relpath(path, base).replace('\\', '/')
+
+
+def tts_record(status, rel_path='', error=''):
+    """The progress sub-record (same keys the Audio output mode writes)."""
+    record = {'tts_status': status, 'tts_at': time.time()}
+    if rel_path:
+        record['tts_file'] = rel_path
+    if error:
+        record['tts_error'] = error
+    return record
+
+
+# ---------------------------------------------------------------------------------------------
+# Reader helpers
+# ---------------------------------------------------------------------------------------------
+
+def paragraphs_from_html(html):
+    """``[{'n': 1, 'text': ...}, ...]`` numbered exactly like Interactive Images' blocks, so a highlight
+    id from the reader and a paragraph number from the planner name the same paragraph."""
+    try:
+        import interactive_images_core as core
+        return [{'n': b.n, 'text': b.text} for b in core.number_blocks(html or '') if b.text.strip()]
+    except Exception:
+        return []
+
+
+_AUDIO_SRC_RE = re.compile(r'<audio\b[^>]*?\bsrc\s*=\s*["\']([^"\']+)["\']|<source\b[^>]*?\bsrc\s*=\s*["\']([^"\']+)["\']',
+                           re.I | re.S)
+
+
+def embedded_audio_for(chapter_html, resolver=None):
+    """The chapter's embedded audio (the first ``<audio src>`` / ``<source src>``), or ''.
+    ``resolver(src) -> path or url`` maps the book-relative name to something playable; '' from it = unusable."""
+    for match in _AUDIO_SRC_RE.finditer(str(chapter_html or '')):
+        src = (match.group(1) or match.group(2) or '').strip()
+        if not src or src.startswith('data:'):
+            continue
+        if resolver is None:
+            return src
+        resolved = resolver(src)
+        if resolved:
+            return resolved
+    return ''
+
+
+def clip_cache_key(text, voice='', model='', provider='', endpoint=''):
+    raw = '\x1f'.join(str(v or '') for v in (text, voice, model, provider, endpoint))
+    return hashlib.sha1(raw.encode('utf-8')).hexdigest()
+
+
+def resolve_tts_setup(config):
+    """What read-aloud would use, for the "no provider / key set" message.
+
+    ``{'ok': bool, 'source': 'pool'|'endpoint'|'key'|'', 'provider', 'voice', 'model', 'endpoint', 'error'}``."""
+    config = config or {}
+    keys = config.get('tts_keys') or []
+    enabled = [k for k in keys if isinstance(k, dict) and k.get('enabled', True)]
+    info = {'ok': False, 'source': '', 'provider': '', 'voice': str(config.get('tts_voice') or ''), 'model': '',
+            'endpoint': str(config.get('openai_tts_endpoint') or ''), 'error': ''}
+    if config.get('use_tts_keys') and enabled:
+        first = enabled[0]
+        info.update(ok=True, source='pool', provider=str(first.get('tts_provider') or ''),
+                    model=str(first.get('model') or ''),
+                    voice=str(first.get('tts_voice') or info['voice']),
+                    endpoint=str(first.get('azure_endpoint') or info['endpoint']) if first.get('use_individual_endpoint') else info['endpoint'])
+        return info
+    if info['endpoint']:
+        info.update(ok=True, source='endpoint')
+        return info
+    if str(config.get('api_key') or config.get('openai_api_key') or '').strip():
+        info.update(ok=True, source='key')
+        return info
+    info['error'] = ("No text-to-speech provider is set. Add a key to the Audio / TTS key pool "
+                     "(Inworld, an OpenAI-compatible or local server, Gemini or Google Cloud).")
+    return info
+
+
+class TtsQueue:
+    """Paragraph playback order with prefetch and a clip cache.
+
+    ``synth(text, out_path)`` writes one audio clip (e.g. ``client.text_to_speech``). ``clip(i)`` returns the
+    clip path of paragraph ``i`` (0-based position in ``paragraphs``), generating it if needed; ``prefetch``
+    starts the next ones in the background. Pure logic: the UI calls ``clip`` off its own thread."""
+
+    def __init__(self, paragraphs, synth, cache_dir, *, voice='', model='', provider='', endpoint='',
+                 ext='mp3', prefetch=1, workers=2):
+        self.paragraphs = list(paragraphs or [])
+        self.synth = synth
+        self.cache_dir = cache_dir
+        self.key_parts = (voice, model, provider, endpoint)
+        self.ext = _safe_ext(ext)
+        self.prefetch_count = max(0, int(prefetch))
+        self.index = 0
+        self.speed = 1.0
+        self.cancelled = False
+        self._pool = ThreadPoolExecutor(max_workers=max(1, int(workers)), thread_name_prefix='tts-clip')
+        self._futures = {}
+        self._lock = threading.Lock()
+        self.requests = 0
+
+    # --- position
+    def __len__(self):
+        return len(self.paragraphs)
+
+    @property
+    def current(self):
+        return self.paragraphs[self.index] if 0 <= self.index < len(self.paragraphs) else None
+
+    def seek(self, index):
+        self.index = max(0, min(int(index), max(len(self.paragraphs) - 1, 0)))
+        return self.current
+
+    def next(self):
+        if self.index + 1 >= len(self.paragraphs):
+            return None
+        self.index += 1
+        return self.current
+
+    def prev(self):
+        if self.index <= 0:
+            return None
+        self.index -= 1
+        return self.current
+
+    def set_speed(self, speed):
+        try:
+            self.speed = max(0.5, min(3.0, float(speed)))
+        except (TypeError, ValueError):
+            pass
+        return self.speed
+
+    # --- clips
+    def clip_path(self, index):
+        text = self.paragraphs[index]['text']
+        key = clip_cache_key(text, *self.key_parts)
+        return os.path.join(self.cache_dir, f"{key}.{self.ext}")
+
+    def _generate(self, index):
+        path = self.clip_path(index)
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                return path
+        except OSError:
+            pass
+        if self.cancelled:
+            raise RuntimeError('cancelled')
+        os.makedirs(self.cache_dir, exist_ok=True)
+        tmp = f"{path}.{threading.get_ident()}.tmp"
+        with self._lock:
+            self.requests += 1
+        self.synth(self.paragraphs[index]['text'], tmp)
+        os.replace(tmp, path)
+        return path
+
+    def _future(self, index):
+        with self._lock:
+            fut = self._futures.get(index)
+            if fut is None or (fut.done() and fut.exception() is not None):
+                fut = self._pool.submit(self._generate, index)
+                self._futures[index] = fut
+            return fut
+
+    def prefetch(self, from_index=None):
+        base = self.index if from_index is None else from_index
+        for i in range(base + 1, min(base + 1 + self.prefetch_count, len(self.paragraphs))):
+            self._future(i)
+
+    def clip(self, index=None, timeout=None):
+        i = self.index if index is None else index
+        path = self._future(i).result(timeout)
+        self.prefetch(i)
+        return path
+
+    def cancel(self):
+        self.cancelled = True
+        with self._lock:
+            for fut in self._futures.values():
+                fut.cancel()
+
+    def close(self):
+        self.cancel()
+        self._pool.shutdown(wait=False)

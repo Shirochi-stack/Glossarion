@@ -3240,6 +3240,8 @@ class EPUBCompiler:
             )
             # Interactive Images (Interactive_Images/Glossarion_*): their own folder, never renamed
             self._add_interactive_images(book)
+            # Enable TTS narration (Interactive_Images/audio/*.mp3): manifest items; the chapters carry the <audio>
+            self._add_interactive_audio(book)
 
             # A reused page or disabled synthetic-page setting must not discard
             # the OPF cover-image metadata used by reader/library thumbnails.
@@ -5800,6 +5802,58 @@ img {
                 self.log(f"[WARNING] Failed to add interactive image {name}: {e}")
         self.log(f"🖼 Added {added} interactive image(s)")
 
+    def _interactive_audio_files(self) -> List[str]:
+        """Narration files of Interactive_Images/audio/ that some chapter file references."""
+        try:
+            from interactive_images_core import AUDIO_MEDIA_TYPES, audio_dir
+            folder = audio_dir(self.output_dir)
+            if not os.path.isdir(folder):
+                return []
+            names = [n for n in os.listdir(folder)
+                     if os.path.splitext(n)[1].lower() in AUDIO_MEDIA_TYPES
+                     and os.path.isfile(os.path.join(folder, n))]
+            if not names:
+                return []
+            referenced = set()
+            for fname in os.listdir(self.output_dir):
+                if not fname.lower().endswith(('.html', '.xhtml', '.htm')):
+                    continue
+                try:
+                    with open(os.path.join(self.output_dir, fname), 'r', encoding='utf-8', errors='ignore') as f:
+                        text = f.read()
+                except OSError:
+                    continue
+                if '<audio' in text:
+                    referenced.update(n for n in names if n in text)
+            return sorted(referenced)
+        except Exception as e:
+            self.log(f"[WARNING] Could not list interactive audio: {e}")
+            return []
+
+    def _add_interactive_audio(self, book: epub.EpubBook) -> None:
+        """Add the referenced narration files under Interactive_Images/audio (EPUB3 allows audio/mpeg)"""
+        from interactive_images_core import AUDIO_MEDIA_TYPES, AUDIO_SUBFOLDER, INTERACTIVE_FOLDER, audio_dir
+        names = self._interactive_audio_files()
+        if not names:
+            return
+        folder = audio_dir(self.output_dir)
+        added = 0
+        for name in names:
+            try:
+                ext = os.path.splitext(name)[1].lower()
+                with open(os.path.join(folder, name), 'rb') as f:
+                    content = f.read()
+                book.add_item(epub.EpubItem(
+                    uid=f"glx_audio_{os.path.splitext(name)[0]}",
+                    file_name=f"{INTERACTIVE_FOLDER}/{AUDIO_SUBFOLDER}/{name}",
+                    media_type=AUDIO_MEDIA_TYPES.get(ext, "audio/mpeg"),
+                    content=content
+                ))
+                added += 1
+            except Exception as e:
+                self.log(f"[WARNING] Failed to add interactive audio {name}: {e}")
+        self.log(f"🔊 Added {added} narration file(s)")
+
     def _font_basename_from_css_url(self, url_val: str) -> str:
         """Return a normalized font filename from a CSS url(...) value."""
         try:
@@ -6566,6 +6620,20 @@ img {
             found_images = 0
             missing_images = []
             
+            # 0) Enable TTS narration: <audio src> keeps its own folder like the interactive images do
+            for media_tag in soup.find_all(['audio', 'source']):
+                media_src = media_tag.get('src', '')
+                try:
+                    from interactive_images_core import AUDIO_SUBFOLDER, INTERACTIVE_FOLDER, is_interactive_audio_src
+                except Exception:
+                    break
+                if media_src and is_interactive_audio_src(media_src):
+                    audio_prefix = "../" if getattr(self, 'legacy_epub_structure', False) else ""
+                    new_audio_src = f"{audio_prefix}{INTERACTIVE_FOLDER}/{AUDIO_SUBFOLDER}/{os.path.basename(media_src.split('?')[0])}"
+                    if media_src != new_audio_src:
+                        media_tag['src'] = new_audio_src
+                        changed = True
+
             # 1) Handle <img> tags that reference files
             for img in soup.find_all('img'):
                 src = img.get('src', '')

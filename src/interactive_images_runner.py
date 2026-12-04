@@ -57,6 +57,8 @@ class RunResult:
     skipped: int = 0
     images: int = 0
     gifs: int = 0
+    tts_done: int = 0
+    tts_failed: int = 0
     stopped: bool = False
     no_image_model: str = ''
     changed_files: List[str] = field(default_factory=list)
@@ -250,8 +252,8 @@ class _Clients:
         self._models = models
         self._config = config
         self._output_dir = output_dir
-        self._idle = {'text': [], 'image': [], 'video': []}
-        self._made = {'text': 0, 'image': 0, 'video': 0}
+        self._idle = {'text': [], 'image': [], 'video': [], 'tts': []}
+        self._made = {'text': 0, 'image': 0, 'video': 0, 'tts': 0}
         self._lock = threading.Lock()
 
     def model(self, kind):
@@ -367,6 +369,9 @@ def _default_client_factory(kind, model, config, output_dir):
         client._forced_image_output_resolution = settings.resolution
         # the aspect ratio is set per image (``_set_image_aspect``: the fixed ratio, or one picked by Auto)
         client._suppress_custom_image_edit_endpoint = True
+    elif kind == 'tts':
+        # Enable TTS: ``text_to_speech`` (no chat request); the Audio / TTS pool key decides the route and model
+        pass
     elif kind == 'video':
         # GIF mode: a clip from a video model; its length and resolution are this client's own (shared with the
         # Video output mode's settings), never the process environment
@@ -1164,6 +1169,16 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
         order = {chapter.key: n for n, chapter in enumerate(work)}
         result.changed_files.sort(key=lambda key: order.get(key, 0))
 
+    if settings.tts and not stop_event.is_set():
+        # Enable TTS: after the image / GIF work, whatever it made of each chapter (a TTS failure never changes it)
+        configure_tts_key_pool(config, log)
+        with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()), \
+                _tts_environment(config):
+            tts_clients = _Clients(client_factory, {'tts': tts_model_for(config)}, config, output_dir)
+            keyset = None if keys is None else {os.path.basename(str(key)) for key in keys}
+            _tts_pass(config, settings, output_dir, path,
+                      [c for c in ipc.open_progress(output_dir, rules).chapters if keyset is None or c.key in keyset],
+                      tts_clients, dispatcher, stop_event, log, on_progress, result, batch)
     try:
         stats = ipc.image_stats(ipc.open_progress(output_dir, rules))
         result.images, result.gifs = stats.get('images', 0), stats.get('gifs', 0)
@@ -1178,6 +1193,174 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
             recompile(output_dir)
         except Exception as exc:
             log(f"⚠️ Interactive Images: recompile failed: {exc}")
+    return result
+
+
+# ---------------------------------------------------------------------------------------------
+# Enable TTS: a narration file per chapter (the Audio output mode's text-to-speech through the Audio / TTS pool)
+# ---------------------------------------------------------------------------------------------
+
+def configure_tts_key_pool(config, log):
+    """The Audio / TTS key pool from the config (``image_job``'s own setup, shared with the Audio output mode)."""
+    configure_image_key_pool(config, log)
+
+
+def tts_model_for(config):
+    """The model a narration client is built with. Like the Audio output mode, the client itself is made from a
+    model the app can route (the Interactive Images text model / main model); the Audio / TTS pool key then
+    decides the provider, model, voice and endpoint of each request."""
+    return str(config.get('interactive_images_text_model') or config.get('model') or 'gpt-4o-mini-tts')
+
+
+@contextlib.contextmanager
+def _tts_environment(config):
+    """The TTS settings the narration reads from the environment (voice, endpoint), set from the config when the
+    process has none, and put back after (the desktop sets them from Other Settings; headless / mobile do not)."""
+    values = {'TTS_VOICE': str(config.get('tts_voice') or '').strip(),
+              'OPENAI_TTS_ENDPOINT': str(config.get('openai_tts_endpoint') or '').strip()}
+    previous = {}
+    try:
+        for name, value in values.items():
+            if value and not os.environ.get(name):
+                previous[name] = None
+                os.environ[name] = value
+        yield
+    finally:
+        for name, old in previous.items():
+            if old is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = old
+
+
+def _narrate_chapter(config, output_dir, path, chapter, clients, dispatcher, stop_event, log, voice=None):
+    """One chapter's narration. Returns ``'done'`` / ``'failed'`` / ``'skipped'``; never raises except ``_Stop``.
+    A failure is logged and recorded (no ``<audio>``; readers then read the chapter live) and never touches the
+    chapter's image status."""
+    import tts_core
+
+    folder = core.interactive_dir(output_dir)
+    try:
+        with open(chapter.path, 'r', encoding='utf-8') as handle:
+            original = handle.read()
+        base = core.strip_injections(original)
+        if not tts_core.html_to_tts_text(base).strip():
+            ipc.set_tts(path, chapter.key, tts_core.tts_record(tts_core.STATUS_NO_TTS))
+            return 'skipped'
+        stem = core.audio_stem(chapter.position)
+        resumed = bool(core.chapter_audio_on_disk(output_dir, chapter.position))
+        if not resumed:
+            ipc.set_tts(path, chapter.key, tts_core.tts_record(tts_core.STATUS_IN_PROGRESS))
+        _check_stop(stop_event)
+        with dispatcher.request('tts'), clients.checkout('tts') as client:
+            ext = tts_core.preferred_tts_audio_extension(config, client)
+            status, rel, error = tts_core.chapter_audio(client, base, folder, stem, core.AUDIO_SUBFOLDER, ext, log,
+                                                        voice=voice, should_stop=stop_event.is_set)
+        _check_stop(stop_event)
+        if status != tts_core.STATUS_COMPLETED:
+            ipc.set_tts(path, chapter.key, tts_core.tts_record(status, '', error))
+            if status == tts_core.STATUS_FAILED:
+                log(f"\u26a0\ufe0f {chapter.key}: TTS failed: {error}")
+                return 'failed'
+            return 'skipped'
+        src = core.audio_src(os.path.basename(rel))
+        latest = core.apply_audio(original, src)
+        ok, hint = core.check_text_unchanged(original, latest)
+        if not ok:
+            raise RuntimeError(f"the narration player would change the text ({hint})")
+        if latest != original:
+            ipc.write_text_atomic(chapter.path, latest)
+        ipc.set_tts(path, chapter.key, tts_core.tts_record(status, rel))
+        log(f"\U0001f50a {chapter.key}: narration {'reused' if resumed else 'saved'} as {os.path.basename(rel)}")
+        return 'done'
+    except _Stop:
+        raise
+    except Exception as exc:
+        if stop_event.is_set():
+            raise _Stop()
+        log(f"\u26a0\ufe0f {chapter.key}: TTS failed: {exc}")
+        try:
+            ipc.set_tts(path, chapter.key, tts_core.tts_record(tts_core.STATUS_FAILED, '', str(exc)))
+        except Exception:
+            pass
+        return 'failed'
+
+
+def _tts_pass(config, settings, output_dir, path, chapters, clients, dispatcher, stop_event, log, on_progress,
+              result, batch=None, voice=None):
+    """Narrate ``chapters`` (translated, not skipped; an existing narration file is reused). Counts into ``result``."""
+    import tts_core
+
+    setup = tts_core.resolve_tts_setup(config)
+    if not setup['ok']:
+        log(f"\u26a0\ufe0f Interactive Images TTS: {setup['error']}")
+        result.errors.append('no TTS provider')
+        return
+    todo = [c for c in chapters if not c.skip_reason and ipc.translation_completed(c)]
+    if not todo:
+        return
+    log(f"\U0001f50a Interactive Images TTS: {len(todo)} chapter(s) through the Audio / TTS key pool")
+    voice = voice or str(config.get('tts_voice') or '').strip() or None
+
+    def one(chapter):
+        if stop_event.is_set():
+            return 'stopped'
+        outcome = _narrate_chapter(config, output_dir, path, chapter, clients, dispatcher, stop_event, log, voice)
+        return outcome
+
+    outcomes = []
+    try:
+        if batch is not None and batch.workers > 1:
+            with ThreadPoolExecutor(max_workers=batch.workers, thread_name_prefix='ii-tts') as pool:
+                for future in [pool.submit(one, c) for c in todo]:
+                    outcomes.append(future.result())
+        else:
+            for chapter in todo:
+                outcomes.append(one(chapter))
+    except _Stop:
+        result.stopped = True
+    result.tts_done += sum(1 for o in outcomes if o == 'done')
+    result.tts_failed += sum(1 for o in outcomes if o == 'failed')
+    if stop_event.is_set():
+        result.stopped = True
+    for chapter, outcome in zip(todo, outcomes):
+        if outcome == 'done' and chapter.key not in result.changed_files:
+            result.changed_files.append(chapter.key)
+    log(f"\U0001f50a Interactive Images TTS done: {result.tts_done} narrated, {result.tts_failed} failed")
+
+
+def run_tts_only(config, output_dir, keys=None, *, log=None, stop_event=None, on_progress=None,
+                 client_factory=None, recompile=None, batch=None):
+    """Narration only (the TTS tab's Generate / Retry): the chapters in ``keys`` (default: every translated chapter
+    without a narration), no planning and no image work. Returns a :class:`RunResult`."""
+    log = log or print
+    stop_event = stop_event or threading.Event()
+    client_factory = client_factory or _default_client_factory
+    result = RunResult()
+    settings = core.settings_from_config(config)
+    os.makedirs(core.interactive_dir(output_dir), exist_ok=True)
+    path = core.progress_path(output_dir)
+    rules = ipc.glossary_skip_rules(config)
+    model = ipc.open_progress(output_dir, rules)
+    wanted = {os.path.basename(str(key)) for key in keys} if keys is not None else None
+    chapters = [c for c in model.chapters if wanted is None or c.key in wanted]
+    if wanted is None:
+        done = {row.key for row in ipc.tts_rows(model) if row.status == 'tts_completed'}
+        chapters = [c for c in chapters if c.key not in done]
+    configure_tts_key_pool(config, log)
+    batch, env_batch = split_batch(batch, None)
+    clients = _Clients(client_factory, {'tts': tts_model_for(config)}, config, output_dir)
+    dispatcher = _Dispatcher(batch, stop_event, None, env_batch)
+    with (_batch_environment(env_batch) if env_batch is not None else contextlib.nullcontext()), _tts_environment(config):
+        _tts_pass(config, settings, output_dir, path, chapters, clients, dispatcher, stop_event, log, on_progress,
+                  result, batch)
+    if (recompile is not None and result.changed_files and settings.recompile_after and not result.stopped
+            and _book_compiled(output_dir)):
+        try:
+            log("\U0001f4e6 Interactive Images: recompiling the book")
+            recompile(output_dir)
+        except Exception as exc:
+            log(f"\u26a0\ufe0f Interactive Images: recompile failed: {exc}")
     return result
 
 

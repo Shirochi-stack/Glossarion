@@ -64,6 +64,7 @@ __all__ = [
     # entries
     "NEW_KEY_ENTRY_FIELDS", "DEFAULT_GOOGLE_REGION", "DEFAULT_AZURE_API_VERSION",
     "missing_model_error", "new_key_entry", "new_main_key_entry", "added_key_extra_info",
+    "TTS_PROVIDER_LABELS", "tts_provider_from_label",
     "validate_entry", "find_duplicate_key",
     # individual endpoint (U9: IndividualEndpointDialog._validate / its shortcut buttons)
     "INDIVIDUAL_ENDPOINT_SHORTCUTS", "is_azure_endpoint", "individual_endpoint_error",
@@ -296,8 +297,8 @@ def dedicated_pool_specs():
             'use_envs': ['USE_TTS_KEYS'],
             'keys_envs': ['TTS_API_KEYS'],
             'description': (
-                "Configure dedicated keys for Audio output mode text-to-speech calls (request context 'tts').\n"
-                "The key's model is the TTS model; an AIza key routes to Gemini TTS, others to the OpenAI-compatible speech endpoint or the key's individual endpoint."
+                "Configure dedicated keys for text-to-speech calls (request context 'tts'): the Audio output mode, Interactive Images narration and the readers.\n"
+                "Each entry can carry its own provider, model, voice id and endpoint: an inworld-* model (or the Inworld provider) uses Inworld, an AIza key Gemini TTS, anything else the OpenAI-compatible speech endpoint (a local server needs no key)."
             ),
         },
     }
@@ -465,15 +466,35 @@ def missing_model_error(model):
     return None
 
 
+#: the Audio / TTS entry's provider choices: the editor label, the stored value
+TTS_PROVIDER_LABELS = (
+    ("Auto (from model / key)", ''),
+    ("Inworld", 'inworld'),
+    ("OpenAI-compatible / local", 'openai'),
+    ("Gemini", 'gemini'),
+    ("Google Cloud", 'google_cloud'),
+)
+
+
+def tts_provider_from_label(label):
+    """The stored ``tts_provider`` of an editor label ('' = auto; a stored value passes through)."""
+    text = str(label or '').strip()
+    for shown, value in TTS_PROVIDER_LABELS:
+        if text == shown or text.lower() == value:
+            return value
+    return ''
+
+
 def new_key_entry(api_key, model, *, google_credentials=None, azure_endpoint=None,
-                  google_region=None, azure_api_version=None, use_individual_endpoint=False):
+                  google_region=None, azure_api_version=None, use_individual_endpoint=False,
+                  tts_provider='', tts_voice=''):
     """New Fallback / Glossary / dedicated pool key (the dict their "Add key" buttons append)."""
     # Per-key output token limit and temperature default to None (global)
     # Users can set these later via the right-click context menu
     individual_output_token_limit = None
     individual_key_temperature = None
 
-    return {
+    entry = {
         'api_key': api_key,
         'model': model,
         'google_credentials': google_credentials,
@@ -487,6 +508,12 @@ def new_key_entry(api_key, model, *, google_credentials=None, azure_endpoint=Non
         'enabled': True,
         'times_used': 0
     }
+    # Audio / TTS entries only (any voice model): written when set
+    if tts_provider:
+        entry['tts_provider'] = str(tts_provider).strip()
+    if tts_voice:
+        entry['tts_voice'] = str(tts_voice).strip()
+    return entry
 
 
 def _api_key_entry_class():

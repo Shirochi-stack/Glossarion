@@ -653,6 +653,134 @@ def set_status(path, key, status, error=''):
     mutate(path, apply)
 
 
+# ---------------------------------------------------------------------------------------------
+# TTS narration (Enable TTS): a per-chapter record kept under the progress file's own ``tts`` key, with the
+# Audio output mode's status vocabulary (tts_status: no_tts / in_progress / tts_completed / failed; tts_file,
+# tts_at, tts_error), so an image rebuild that replaces a chapter entry never loses it
+# ---------------------------------------------------------------------------------------------
+
+TTS_STATUS_LABELS = {'tts_completed': 'TTS done', 'failed': 'TTS failed', 'in_progress': 'TTS in progress',
+                     'no_tts': 'No text', 'pending': 'TTS pending', 'skipped': 'Skipped'}
+TTS_STATUS_ICONS = {'tts_completed': '\u2705', 'failed': '\u274c', 'in_progress': '\U0001f504', 'no_tts': '\u2b1c',
+                    'pending': '\u23f3', 'skipped': '\u23ed\ufe0f'}
+
+
+def set_tts(path, key, record):
+    """Store a chapter's TTS record (``tts_status`` / ``tts_file`` / ``tts_at`` / ``tts_error``)."""
+    def apply(data):
+        data.setdefault('tts', {})[key] = dict(record)
+    mutate(path, apply)
+
+
+def tts_records(model):
+    records = model.data.get('tts') if isinstance(getattr(model, 'data', None), dict) else None
+    return records if isinstance(records, dict) else {}
+
+
+@dataclass
+class TtsRow:
+    key: str
+    display: str
+    status: str                # pending / tts_completed / failed / in_progress / no_tts / skipped
+    icon: str
+    chapter_index: Optional[int] = None
+    file: str = ''
+    error: str = ''
+    record: Any = None
+
+
+def tts_rows(model, chapters=None):
+    """One row per translated chapter: done / failed / pending, or skipped (a chapter glossary extraction
+    skips, an untranslated one, and a chapter without text, ``no_tts``)."""
+    records = tts_records(model)
+    if chapters is None:
+        chapters = [chapter for chapter in model.chapters if chapter_listed(chapter) or chapter_skip(chapter)]
+    rows = []
+    for index, chapter in enumerate(chapters):
+        record = records.get(chapter.key) if isinstance(records.get(chapter.key), dict) else None
+        skip = chapter_skip(chapter)
+        if skip:
+            status = 'skipped'
+        elif record:
+            status = str(record.get('tts_status') or 'pending')
+            if status == 'no_tts':
+                status = 'skipped'
+        else:
+            status = 'pending'
+        file = str(record.get('tts_file') or '') if record else ''
+        if status == 'tts_completed' and file and not os.path.isfile(os.path.join(core.interactive_dir(model.output_dir), file)):
+            status = 'pending'   # the audio file is gone: it is made again
+        label = TTS_STATUS_LABELS.get(status, status)
+        rows.append(TtsRow(chapter.key, f"{chapter.key} - {label}", status, TTS_STATUS_ICONS.get(status, '\u2b1c'),
+                           index, file, str(record.get('tts_error') or '') if record else (SKIP_LABELS.get(skip, '') if skip else ''),
+                           record))
+    return rows
+
+
+def tts_stats(model, rows=None):
+    rows = rows if rows is not None else tts_rows(model)
+    stats = {'done': 0, 'failed': 0, 'pending': 0, 'skipped': 0, 'in_progress': 0}
+    for row in rows:
+        if row.status == 'tts_completed':
+            stats['done'] += 1
+        elif row.status == 'failed':
+            stats['failed'] += 1
+        elif row.status == 'skipped':
+            stats['skipped'] += 1
+        elif row.status == 'in_progress':
+            stats['in_progress'] += 1
+        else:
+            stats['pending'] += 1
+    stats['total'] = len(rows) - stats['skipped']
+    return stats
+
+
+def reset_tts(output_dir, targets):
+    """"Reset TTS Selected": forget the chapters' TTS records, delete their narration files and remove the
+    ``<audio>`` player from the chapter file (text-checked). Returns the number of chapters reset."""
+    keys = _keys(targets)
+    if not keys:
+        return 0
+    path = core.progress_path(output_dir)
+    chapters = {chapter.key: chapter for chapter in translated_chapters(output_dir)}
+    data = read_progress_file(path) if os.path.isfile(path) else {}
+    records = data.get('tts') or {}
+    changed = 0
+    for key in keys:
+        chapter = chapters.get(key)
+        record = records.get(key) or {}
+        names = set()
+        if record.get('tts_file'):
+            names.add(os.path.basename(str(record['tts_file'])))
+        if chapter is not None:
+            on_disk = core.chapter_audio_on_disk(output_dir, chapter.position)
+            if on_disk:
+                names.add(on_disk)
+            try:
+                with open(chapter.path, 'r', encoding='utf-8') as handle:
+                    html = handle.read()
+                if core.has_audio(html):
+                    stripped = core._AUDIO_RE.sub('', html)
+                    ok, _hint = core.check_text_unchanged(html, stripped)
+                    if ok:
+                        write_text_atomic(chapter.path, stripped)
+            except OSError:
+                pass
+        for name in names:
+            try:
+                os.remove(os.path.join(core.audio_dir(output_dir), name))
+            except OSError:
+                pass
+        changed += 1
+
+    def apply(latest):
+        for key in keys:
+            (latest.get('tts') or {}).pop(key, None)
+    if os.path.isfile(path):
+        mutate(path, apply)
+    return changed
+
+
 def set_book_info(path, profile, stylesheet):
     def apply(data):
         data['profile'] = profile

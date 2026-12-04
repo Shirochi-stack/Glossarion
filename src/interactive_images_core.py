@@ -36,6 +36,11 @@ IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp')
 GENERATED_IMAGE_RE = re.compile(r'^Glossarion_ch(\d+)_(\d+)\.(png|jpe?g|webp|gif)$', re.I)
 #: the folder (inside Interactive_Images) that keeps the GIF mode's original video clips
 VIDEOS_SUBFOLDER = 'videos'
+#: the Enable TTS narration: one MP3 per chapter in this folder (inside Interactive_Images), embedded as ``<audio>``
+AUDIO_SUBFOLDER = 'audio'
+AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.m4a', '.opus', '.flac', '.aac')
+AUDIO_MEDIA_TYPES = {'.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4',
+                     '.opus': 'audio/ogg', '.flac': 'audio/flac', '.aac': 'audio/aac'}
 
 #: Block elements that get a paragraph number. ``table`` / ``pre`` are numbered whole.
 BLOCK_TAGS = ('p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'table', 'div')
@@ -91,8 +96,51 @@ def is_interactive_image_src(src):
     return bool(parts) and bool(GENERATED_IMAGE_RE.match(parts[-1]))
 
 
+def is_interactive_audio_src(src):
+    """Whether an ``<audio src>`` names a narration file (``Interactive_Images/audio/``)."""
+    value = str(src or '').split('?', 1)[0].split('#', 1)[0].replace('\\', '/')
+    parts = [part.lower() for part in value.split('/') if part and part != '.']
+    return len(parts) >= 3 and parts[-2] == AUDIO_SUBFOLDER and parts[-3] == INTERACTIVE_FOLDER.lower()
+
+
 def videos_dir(output_dir):
     return os.path.join(interactive_dir(output_dir), VIDEOS_SUBFOLDER)
+
+
+def audio_dir(output_dir):
+    return os.path.join(interactive_dir(output_dir), AUDIO_SUBFOLDER)
+
+
+def audio_stem(chapter_num):
+    """The file stem of a chapter's narration: ``Glossarion_ch012``."""
+    try:
+        number = int(chapter_num)
+    except (TypeError, ValueError):
+        number = 0
+    return f"{IMAGE_PREFIX}ch{number:03d}"
+
+
+def audio_filename(chapter_num, ext='mp3'):
+    ext = str(ext or 'mp3').lower().lstrip('.')
+    return f"{audio_stem(chapter_num)}.{ext}"
+
+
+def audio_src(filename):
+    """The ``src`` a chapter file uses for a narration file: ``Interactive_Images/audio/Glossarion_ch012.mp3``."""
+    return f"{INTERACTIVE_FOLDER}/{AUDIO_SUBFOLDER}/{filename}"
+
+
+def chapter_audio_on_disk(output_dir, chapter_num):
+    """The name of a chapter's non-empty narration file in the audio folder, or ''."""
+    stem = audio_stem(chapter_num)
+    for ext in AUDIO_EXTENSIONS:
+        full = os.path.join(audio_dir(output_dir), stem + ext)
+        try:
+            if os.path.isfile(full) and os.path.getsize(full) > 0:
+                return stem + ext
+        except OSError:
+            continue
+    return ''
 
 
 def video_relpath(filename):
@@ -612,6 +660,8 @@ def fill_placeholders(template, values, drop_empty=()):
 
 FIGURE_TEMPLATE = '<figure class="glx-figure" data-glx="img"><img class="glx-illustration" src="{src}" alt=""/></figure>'
 _FIGURE_RE = re.compile(r'<figure\b[^>]*\bdata-glx\s*=\s*["\']img["\'][^>]*>.*?</figure>', re.S | re.I)
+AUDIO_TEMPLATE = '<audio class="glx-audio" data-glx="audio" controls="controls" preload="none" src="{src}"></audio>'
+_AUDIO_RE = re.compile(r'<audio\b[^>]*\bdata-glx\s*=\s*["\']audio["\'][^>]*>.*?</audio>\s*', re.S | re.I)
 _ATTR_RE_T = r'(\s{name}\s*=\s*)(["\'])(.*?)\2'
 
 
@@ -691,13 +741,37 @@ def strip_injections(html):
     wrapper, and each class named in a ``data-glx-cls`` attribute (plus the attribute). The user's own
     classes stay."""
     text = _FIGURE_RE.sub('', str(html or ''))
+    text = _AUDIO_RE.sub('', text)
     text = _strip_book_wrapper(text)
     return _MARKED_TAG_RE.sub(lambda m: _strip_start_tag(m.group(0)), text)
 
 
 def has_injections(html):
     value = str(html or '')
-    return bool(_FIGURE_RE.search(value) or 'data-glx-cls' in value or BOOK_WRAPPER_OPEN in value)
+    return bool(_FIGURE_RE.search(value) or _AUDIO_RE.search(value) or 'data-glx-cls' in value
+                or BOOK_WRAPPER_OPEN in value)
+
+
+def audio_html(rel):
+    return AUDIO_TEMPLATE.format(src=str(rel).replace('"', '%22'))
+
+
+def apply_audio(html, rel):
+    """``html`` with the narration player as the first thing of the chapter body (inside the ``glx-book``
+    wrapper when there is one). An earlier player is replaced, so a rerun never doubles it."""
+    text = _AUDIO_RE.sub('', str(html or ''))
+    tag = audio_html(rel)
+    wrapper = text.find(BOOK_WRAPPER_OPEN)
+    if wrapper >= 0:
+        at = wrapper + len(BOOK_WRAPPER_OPEN)
+    else:
+        body = re.search(r'<body\b[^>]*>', text, re.I)
+        at = body.end() if body else 0
+    return text[:at] + tag + text[at:]
+
+
+def has_audio(html):
+    return bool(_AUDIO_RE.search(str(html or '')))
 
 
 def apply_plan(html, blocks, images, classes, *, book_class=False):
@@ -1150,6 +1224,9 @@ DEFAULTS = {
     # Media: 'images' (today), 'gifs' (video clips converted to GIFs; experimental, expensive) or 'mixed' (images,
     # with a GIF instead on the chapters the GIF skip range picks). The GIF skip range is stored like the image one
     'interactive_images_media': 'images',
+    # Enable TTS (optional, off): each chapter also gets a narration file (the Audio / TTS key pool; the voice, model
+    # and endpoint are the TTS settings' own)
+    'interactive_images_tts': False,
     'interactive_images_gif_skip_range': '',
     'interactive_images_gif_skip_range_max': '',
     'interactive_images_video_model': '',
@@ -1223,6 +1300,7 @@ def settings_values(config):
         'interactive_images_skip_without_glossary': s.skip_without_glossary,
         'interactive_images_image_workers': normalize_image_workers(s.image_workers),
         'interactive_images_media': s.media,
+        'interactive_images_tts': s.tts,
         'interactive_images_video_model': s.video_model,
     }
 
@@ -1272,7 +1350,7 @@ def coerce_setting(key, value):
             return DEFAULTS[key]
     if key in ('interactive_images_auto_after_translation', 'interactive_images_recompile_after',
                'interactive_images_include_gender', 'interactive_css_enabled', 'interactive_images_reference_auto',
-               'interactive_images_skip_without_glossary'):
+               'interactive_images_skip_without_glossary', 'interactive_images_tts'):
         return _bool(value)
     if key == 'interactive_images_per_chapter':
         return normalize_per_chapter(value)
@@ -1535,6 +1613,7 @@ class InteractiveImagesSettings:
     skip_without_glossary: bool = DEFAULTS['interactive_images_skip_without_glossary']
     image_workers: Optional[int] = None   # parallel image requests; None = Auto (follows the batch size)
     media: str = MEDIA_IMAGES        # 'images' / 'gifs' / 'mixed' (:data:`MEDIA_MODES`)
+    tts: bool = False                # Enable TTS: a narration file per chapter (embedded as <audio>)
     gif_prompt: str = ''             # the video model's request (set from the profile / default by settings_from_config)
     video_model: str = ''            # the video model of GIF mode ('' = the main model when that is a video model)
     video_duration: str = '5'        # clip length in seconds (the Video output mode's key; 5 when it was never set)
@@ -1665,6 +1744,7 @@ def settings_from_config(config):
         profile_max_passages=coerce_setting('interactive_images_profile_max_passages',
                                             _cfg(config, 'interactive_images_profile_max_passages')),
         media=normalize_media(_cfg(config, 'interactive_images_media')),
+        tts=_bool(_cfg(config, 'interactive_images_tts')),
         gif_prompt=nonblank('interactive_images_gif_prompt', pd.DEFAULT_INTERACTIVE_IMAGES_GIF_PROMPT),
         video_model=str(_cfg(config, 'interactive_images_video_model') or '').strip(),
         # the Video output mode's keys, shared (its default clip is 60 s, a GIF's is 5: never set = 5)
