@@ -87,6 +87,7 @@ from glossarion_mobile.ui.settings.model import (
 from glossarion_mobile.ui.theme import HIT_TARGET, number_keyboard, semantic, toggle
 
 __all__ = [
+    "CountRangeTile",
     "DelayRangeTile",
     "DropdownTile",
     "EffectiveConfig",
@@ -733,7 +734,7 @@ class DelayRangeTile(NumberTile):
         return dict(parent) if isinstance(parent, dict) else {}
 
     def build_editor_row(self) -> Optional[ft.Control]:
-        hint = "-1 = global · or 5-7" if self.inherit is not None else "or a range like 5-7"
+        hint = self.editor_hint()
         self.field = commit_on_blur(ft.TextField(
             color=ft.Colors.ON_SURFACE,
             value="", dense=True, width=150, keyboard_type=number_keyboard(),
@@ -764,6 +765,12 @@ class DelayRangeTile(NumberTile):
 
     def refresh_value(self) -> None:
         self.field.value = self.shown_text = self.field_text()
+
+    #: the grey text after the field
+    hint = ""
+
+    def editor_hint(self) -> str:
+        return self.hint or ("-1 = global · or 5-7" if self.inherit is not None else "or a range like 5-7")
 
     def parse(self, raw: Any) -> Any:
         rules = _delay_rules()
@@ -821,6 +828,56 @@ class DelayRangeTile(NumberTile):
 
         self.ctx.say(f"{self.label} reset to default", "Undo", undo)
         return True
+
+
+#: Range fields of whole numbers that share the delay field (the same input forms, min + ``_max`` storage and
+#: normalising: ``settings_rules.parse_delay_range(integers=True)``); blank is a value of its own.
+SKIP_RANGE_KEY = "interactive_images_skip_range"
+COUNT_RANGE_KEYS: tuple = (SKIP_RANGE_KEY,)
+
+
+def _images_core() -> Any:
+    try:
+        import interactive_images_core
+    except Exception:
+        log.debug("interactive_images_core unavailable", exc_info=True)
+        return None
+    return interactive_images_core
+
+
+class CountRangeTile(DelayRangeTile):
+    """Interactive Images' skip range: blank (every chapter), '3' (every 3rd chapter) or '3-7' (a random gap);
+    the text, the values and the message are ``interactive_images_core``'s (shared with the desktop field)."""
+
+    hint = "blank = every chapter · 3 · or 3-7"
+
+    @property
+    def inherit(self) -> Optional[float]:
+        return None
+
+    def field_text(self) -> str:
+        core = _images_core()
+        if core is None:
+            value = self.value()
+            return "" if value in (None, "") else str(value)
+        return core.skip_range_text(self._parent_config())
+
+    def summary(self) -> str:
+        text = self.field_text()
+        if not text or text in ("0", "1"):
+            return "Every chapter"
+        if "-" in text[1:]:
+            return f"A random gap of {text} chapters"
+        return f"Every {text} chapters"
+
+    def parse(self, raw: Any) -> Any:
+        core = _images_core()
+        if core is None:
+            raise ValueError("Interactive Images is unavailable")
+        values = core.skip_range_values(raw)
+        if values is None:
+            raise ValueError(core.SKIP_RANGE_INVALID)
+        return values
 
 
 class SliderTile(NumberTile):
@@ -1654,6 +1711,8 @@ def make_tile(spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
         cls = ProfileTile
     elif key in DELAY_RANGE_KEYS:  # '5' or a range '5-7'
         cls = DelayRangeTile
+    elif key in COUNT_RANGE_KEYS:  # blank, '3' or a range '3-7' (the delay field's rules, whole numbers)
+        cls = CountRangeTile
     elif key == MODEL_KEY and len(config_path(spec)) == 1:
         cls = ModelTile
     else:

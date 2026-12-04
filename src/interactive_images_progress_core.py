@@ -189,8 +189,9 @@ def _stem(name):
 
 
 def glossary_skip_rules(config=None, owner=None):
-    """The glossary's skip rules as ``{'skip_title_header_only': bool, 'special': settings}``: what
-    glossary extraction skips, read from the user's settings the way the glossary run reads them.
+    """The glossary's skip rules as ``{'skip_title_header_only': bool, 'special': settings, 'image_skip_range':
+    (min, max)}``: what glossary extraction skips, read from the user's settings the way the glossary run reads
+    them, plus the Interactive Images skip range (:func:`interactive_images_core.skip_range`; (1, 1) = none).
 
     ``owner`` (the desktop window or a HeadlessOwner): its own run-environment values; otherwise the
     ``config`` keys (the mobile app's snapshot). Neither: the defaults (title/header-only skipped, special
@@ -217,7 +218,10 @@ def glossary_skip_rules(config=None, owner=None):
         })
     if isinstance(skip_title, str):
         skip_title = skip_title.strip().lower() in ('1', 'true', 'yes', 'on')
-    return {'skip_title_header_only': bool(skip_title), 'special': special}
+    # the Interactive Images skip range rides along: every caller (runner, both progress views) already reads these
+    # rules from the same settings, so they agree on which chapters it leaves out
+    return {'skip_title_header_only': bool(skip_title), 'special': special,
+            'image_skip_range': core.skip_range(config)}
 
 
 def book_spine(output_dir):
@@ -354,9 +358,16 @@ def chapter_listed(chapter):
 
 
 #: Row icon and label of each skip reason (the Glossary tab's icons for the same reasons).
-SKIP_ICONS = {'image-only': '📸', 'empty': '📄', 'title/header-only': '🏷️', 'special file': '⏭️'}
+#: A chapter the Interactive Images skip range leaves out ("3" = images in every 3rd chapter, "3-7" = a random gap).
+SKIP_RANGE_REASON = 'skip range'
+SKIP_ICONS = {'image-only': '📸', 'empty': '📄', 'title/header-only': '🏷️', 'special file': '⏭️',
+              SKIP_RANGE_REASON: '⏩'}
 SKIP_LABELS = {'image-only': 'Image Only (Skipped)', 'empty': 'Empty (Skipped)',
-               'title/header-only': 'Title/Header Only (Skipped)', 'special file': 'Special File (Skipped)'}
+               'title/header-only': 'Title/Header Only (Skipped)', 'special file': 'Special File (Skipped)',
+               SKIP_RANGE_REASON: 'Skip Range (Skipped)'}
+#: The statuses a chapter the skip range leaves out shows as Skipped instead of: nothing kept from a build (a chapter
+#: built before the range was set keeps its pictures and its status).
+SKIP_RANGE_REPLACES = ('not_built', 'pending', 'failed', 'rejected', 'skipped')
 
 
 def chapter_skip(chapter):
@@ -415,6 +426,18 @@ def open_progress(output_dir, rules=None):
                        rules=rules)
 
 
+def follow_skip_range(model, config):
+    """Give ``model`` the skip range ``config`` holds now (a view kept open while the setting changed); True when it
+    changed, so the view redraws its rows."""
+    wanted = core.skip_range(config)
+    rules = dict(model.rules if model.rules is not None else glossary_skip_rules())
+    if tuple(rules.get('image_skip_range') or (1, 1)) == wanted:
+        return False
+    rules['image_skip_range'] = wanted
+    model.rules = rules
+    return True
+
+
 def reload_progress(model):
     model.data = read_progress_file(model.path)
     model.chapters = translated_chapters(model.output_dir, rules=model.rules)
@@ -456,6 +479,17 @@ def entry_status(model, chapter, entry=None):
     return status, False
 
 
+def skip_range_left_out(model):
+    """The listed chapters (:func:`chapter_listed`, book order) the skip range of ``model.rules`` leaves out: all but
+    :func:`interactive_images_core.skip_range_picks` of them, seeded with the book's folder name, so the runner and
+    both progress views pick the same chapters on every run, resume and retry. Empty without a skip range."""
+    low, high = (model.rules or {}).get('image_skip_range') or (1, 1)
+    if high <= 1:
+        return set()
+    listed = [chapter.key for chapter in model.chapters if chapter_listed(chapter)]
+    return set(listed) - core.skip_range_picks(listed, low, high, core.skip_range_seed(model.output_dir))
+
+
 def row_display(chapter, status, images, skip=''):
     count = f"{images} image{'s' if images != 1 else ''}" if images else "no images"
     label = SKIP_LABELS.get(skip, STATUS_LABELS['skipped']) if skip else STATUS_LABELS.get(status, status)
@@ -466,15 +500,19 @@ def row_display(chapter, status, images, skip=''):
 def image_rows(model, chapters=None):
     """One row per listed chapter (:func:`chapter_listed`) and per skipped one (:func:`chapter_skip`, a
     "Skipped" row with its reason, like the Glossary tab), in book order; a listed chapter without an images
-    entry is a "Not built" row."""
+    entry is a "Not built" row. A chapter the skip range leaves out (:func:`skip_range_left_out`) with nothing
+    built is a "Skip Range (Skipped)" row: never pending, failed or not built."""
     rows = []
     entries = model.data.get('chapters') or {}
     if chapters is None:
         chapters = [chapter for chapter in model.chapters if chapter_listed(chapter) or chapter_skip(chapter)]
+    left_out = skip_range_left_out(model)
     for index, chapter in enumerate(chapters):
         entry = entries.get(chapter.key)
         skip = chapter_skip(chapter)
         status, stale = ('skipped', False) if skip else entry_status(model, chapter, entry)
+        if not skip and chapter.key in left_out and status in SKIP_RANGE_REPLACES:
+            skip, status, stale = SKIP_RANGE_REASON, 'skipped', False
         images = 0
         error = SKIP_LABELS.get(skip, '') if skip else ''
         if isinstance(entry, dict):
@@ -510,6 +548,13 @@ def needs_build(row):
     if row.status == 'skipped':
         return bool(row.stored_status == 'skipped' and row.error in core.RECHECK_SKIP_REASONS)
     return True
+
+
+def skip_range_keys(model, rows=None):
+    """The chapters shown as "Skip Range (Skipped)": the runner leaves them out like the views do."""
+    rows = rows if rows is not None else image_rows(model)
+    label = SKIP_LABELS[SKIP_RANGE_REASON]
+    return [row.key for row in rows if row.status == 'skipped' and row.error == label]
 
 
 def pending_keys(model):
@@ -884,6 +929,8 @@ def action_reason(action, rows, *, running=False):
     if action == 'delete' and not targets:
         return "Nothing built for the selected chapters"
     if action in ('build', 'mark') and not targets and any(row is not None for row in rows or ()):
+        if all(row.error == SKIP_LABELS[SKIP_RANGE_REASON] for row in rows if row is not None):
+            return "The skip range leaves out the selected chapters"
         return "Glossary extraction skips the selected chapters"
     if action == 'open_images' and not any(row.images for row in targets):
         return "No images yet"
@@ -925,6 +972,8 @@ def plan_text(row):
     """A readable summary of a chapter's plan (Show plan)."""
     entry = row.entry if isinstance(row, ImagesRow) and isinstance(row.entry, dict) else {}
     if not entry:
+        if isinstance(row, ImagesRow) and row.error == SKIP_LABELS[SKIP_RANGE_REASON]:
+            return "The skip range leaves this chapter out: no plan and no images."
         return "No plan yet for this chapter."
     lines = [f"Status: {STATUS_LABELS.get(row.status, row.status)}"]
     for key in ('text_model', 'image_model', 'built_at'):
@@ -962,6 +1011,7 @@ __all__ = [
     'reload_progress', 'set_book_info', 'set_entry', 'set_status', 'strip_chapter_file', 'tab_count_text',
     'translated_chapters', 'translation_completed', 'write_json_atomic', 'write_text_atomic',
     'book_spine', 'chapter_skip_reason', 'glossary_skip_rules', 'chapter_skip', 'SKIP_ICONS', 'SKIP_LABELS',
+    'SKIP_RANGE_REASON', 'skip_range_left_out', 'skip_range_keys', 'follow_skip_range',
     'GalleryDeleteResult', 'GalleryImage', 'delete_gallery_images', 'gallery_chapters', 'gallery_characters',
     'gallery_delete_confirmation', 'gallery_filter', 'gallery_images', 'gallery_thumbnail',
 ]

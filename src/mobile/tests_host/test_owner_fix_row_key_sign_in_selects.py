@@ -40,11 +40,13 @@ def _sheet(tmp_path, *, current="gemini-3.5-flash", signed=(), **env_fields):
     sheet = ModelSheet(current_model=current, signed_in=lambda m: False, env=env,
                        on_select=lambda f, v, chat: selected.append((f, v, chat)))
     sheet.show(page)
-    return sheet, selected, (prefs, store)
+    # the handles keep the fake session alive: a Flet page holds its session through a weak reference, so
+    # a garbage collection mid-test would otherwise destroy it ("An attempt to fetch destroyed session.")
+    return sheet, selected, (prefs, store, conn, session)
 
 
 def _close(handles):
-    prefs, store = handles
+    prefs, store = handles[:2]
     prefs.close()
     store._saver.close()
 

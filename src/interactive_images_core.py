@@ -1115,6 +1115,10 @@ DEFAULTS = {
     'interactive_images_auto_limit': '3',    # Auto: at most this many images per chapter (1..10)
     'interactive_images_skip_without_glossary': True,   # a chapter with no character mentioned gets no request
     'interactive_images_image_workers': 'auto',   # parallel image requests: 'auto' (follows the batch size) or 1..16
+    # images only every N chapters ("3"), or a random gap between two counts ("3-7"); '' (blank), 0 and 1 = every
+    # chapter. Stored like the API call delay field: the min here, the range max under ``..._max`` ('' = fixed)
+    'interactive_images_skip_range': '',
+    'interactive_images_skip_range_max': '',
     'interactive_images_art_style': 'Anime illustration, clean line art, cel shading',
     'interactive_images_include_gender': True,
     'interactive_images_subjects': 'characters',
@@ -1312,6 +1316,67 @@ def normalize_image_workers(value):
     """The stored parallel-image-requests value: ``'auto'`` or a count ``'1'``..``'16'`` as text."""
     number = parse_image_workers(value)
     return IMAGE_WORKERS_AUTO if number is None else str(number)
+
+
+#: The skip range field (both apps): its text parses with the API call delay field's rules
+#: (``settings_rules.parse_delay_range``, whole numbers) and is stored the same way (min + ``_max``).
+SKIP_RANGE_KEY = 'interactive_images_skip_range'
+SKIP_RANGE_MAX_KEY = SKIP_RANGE_KEY + '_max'
+SKIP_RANGE_INVALID = "Enter a number of chapters (3) or a range (3-7)"
+
+
+def skip_range_values(value):
+    """``{SKIP_RANGE_KEY: min, SKIP_RANGE_MAX_KEY: max or ''}`` for the field's text; blank stores
+    ``''`` in both (no skip). None when the text is no skip range (a fraction, a negative, words)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return {SKIP_RANGE_KEY: '', SKIP_RANGE_MAX_KEY: ''}
+    from settings_rules import delay_range_values
+    return delay_range_values(value, SKIP_RANGE_KEY, integers=True)
+
+
+def skip_range_text(config):
+    """What the skip range field shows: '' (blank, the default: no skip), '3' or '3-7'."""
+    config = config if isinstance(config, dict) else {}
+    if config.get(SKIP_RANGE_KEY) in (None, ''):
+        return ''
+    from settings_rules import delay_range_text
+    return delay_range_text(config, SKIP_RANGE_KEY, default=0, default_max=None)
+
+
+def skip_range(config):
+    """``(min, max)`` chapter gap of the skip range in ``config`` (``settings_rules.delay_range_for``, the API call
+    delay field's reading); ``(1, 1)`` = every chapter: blank (the default), 0, 1 or anything that is no number."""
+    from settings_rules import delay_range_for
+    config = config if isinstance(config, dict) else {}
+    low, high = delay_range_for(config, SKIP_RANGE_KEY, default=1, default_max=None)
+    low = max(1, int(low))
+    return low, max(low, int(high))
+
+
+def skip_range_seed(output_dir):
+    """The stable seed of a book's random skip range: its output folder's name (the same on a resume, a retry and
+    in the progress views)."""
+    name = os.path.basename(os.path.normpath(os.path.abspath(str(output_dir or ''))))
+    return int.from_bytes(hashlib.sha256(f"skip-range:{name}".encode('utf-8')).digest()[:8], 'big')
+
+
+def skip_range_picks(keys, low, high, seed=0):
+    """The chapters (``keys``, in book order) that get images under a skip range ``(low, high)``: the first one,
+    then every ``low``-th (fixed) or a gap drawn between ``low`` and ``high`` (inclusive) each time from a
+    generator seeded with ``seed`` (:func:`skip_range_seed`). ``high <= 1`` = every chapter. The picks of a
+    prefix never change when chapters are added after it."""
+    import random
+    keys = list(keys)
+    low = max(1, int(low or 1))
+    high = max(low, int(high or low))
+    if high <= 1:
+        return set(keys)
+    rng = random.Random(seed)
+    picked, index = set(), 0
+    while index < len(keys):
+        picked.add(keys[index])
+        index += low if high == low else rng.randint(low, high)
+    return picked
 
 
 @dataclass
