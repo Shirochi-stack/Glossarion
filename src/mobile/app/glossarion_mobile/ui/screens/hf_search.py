@@ -30,7 +30,7 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.dialogs import close_dialog
 from glossarion_mobile.ui.components.sheet import bottom_sheet, scroll_column, sheet_frame
 from glossarion_mobile.ui.screens.local_models_panel import _push, _small, _vision_line, quant_files, quant_row
-from glossarion_mobile.ui.theme import semantic
+from glossarion_mobile.ui.theme import HIT_TARGET, semantic
 
 __all__ = ["GATED_TEXT", "HfSearchSheet", "SEARCH_TITLE"]
 
@@ -70,6 +70,7 @@ class HfSearchSheet:
                                 options=[ft.DropdownOption(key=key, text=label) for key, label, _api in hf.SORTS],
                                 on_select=lambda e: self.flow.spawn(self.search()))
         self.search_row = ft.Row([self.field, ft.IconButton(icon=ft.Icons.SEARCH, tooltip="Search", key="hf-search-go",
+                                                            size_constraints=HIT_TARGET,
                                                             on_click=lambda e: self.flow.spawn(self.search()))],
                                  spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         self.controls_box = ft.Column([self.search_row, self.sort], spacing=8, tight=True, key="hf-search-controls")
