@@ -12,9 +12,11 @@ The bars stay until the next centre tap (``toggle``), which fades both out or in
 height (``TOP_BAR_HEIGHT`` / ``BOTTOM_BAR_HEIGHT`` below / above the system bars): the Reader keeps the page
 between them at all times. ``set_colours`` paints them from the page in use (``model.bar_colours``).
 
-``SelectionChipRow`` floats above (or below) the page selection: Copy ·
-Google Translate → {language} (Original mode) or Define on web · Add to
-glossary · Ask in chat.
+A small bookmark icon leads the bottom strip while the page on screen has a bookmark (``set_bookmarked``).
+
+``SelectionChipRow`` floats above (or below) the page selection: the highlight colour dots (one tap marks the
+selection in that colour) · Note (marks it and opens the note) · Copy · Google Translate → {language} (Original
+mode) or Define on web · Add to glossary · Ask in chat. The row swipes sideways with no scrollbar drawn.
 """
 
 from __future__ import annotations
@@ -27,7 +29,9 @@ import flet as ft
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.reader import model as rm
-from glossarion_mobile.ui.theme import HIT_TARGET
+from glossarion_mobile.ui.reader.annotations import DEFAULT_COLOUR, HIGHLIGHT_COLOURS
+from glossarion_mobile.ui.reader.sheets import colour_dot
+from glossarion_mobile.ui.theme import HIT_TARGET, hidden_scrollbar
 
 __all__ = ["BAR_PADDING", "BOTTOM_BAR_HEIGHT", "ReaderChrome", "SelectionChipRow", "TOP_BAR_HEIGHT"]
 
@@ -115,6 +119,8 @@ class ReaderChrome:
                                 on_change_end=self._on_slider, key="reader-slider")
         self.page_text = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_LARGE, color=ft.Colors.ON_SURFACE_VARIANT,
                                  max_lines=1, key="reader-page")
+        self.bookmark_icon = ft.Icon(ft.Icons.BOOKMARK, size=16, visible=False, tooltip="This page has a bookmark",
+                                     key="reader-bookmarked")
         self.bottom = ft.Container(
             bgcolor=ft.Colors.SURFACE,
             padding=ft.Padding.only(left=12, right=12, top=BOTTOM_TOP_PADDING, bottom=0),
@@ -123,7 +129,7 @@ class ReaderChrome:
             content=ft.SafeArea(
                 content=ft.Column(
                     [
-                        ft.Container(content=ft.Row([self.chapter_title, self.page_text], spacing=12,
+                        ft.Container(content=ft.Row([self.bookmark_icon, self.chapter_title, self.page_text], spacing=12,
                                                     vertical_alignment=ft.CrossAxisAlignment.CENTER),
                                      height=TITLE_ROW_HEIGHT),
                         ft.Container(content=ft.Row([self.slider]), height=SLIDER_ROW_HEIGHT),
@@ -155,11 +161,23 @@ class ReaderChrome:
             button.icon_color = fg
         self.book_title.color = fg
         self.chapter_title.color = fg
+        self.bookmark_icon.color = fg
         self.page_text.color = ft.Colors.with_opacity(0.75, fg)
         self.slider.active_color = fg
         self.slider.thumb_color = fg
         self.slider.inactive_color = ft.Colors.with_opacity(0.25, fg)
         self._push(self.top, self.bottom)
+
+    def set_bookmarked(self, bookmarked: bool) -> None:
+        """The bookmark icon at the strip's start: shown while the page on screen has a bookmark."""
+        if self.bookmark_icon.visible == bool(bookmarked):
+            return
+        self.bookmark_icon.visible = bool(bookmarked)
+        self._push(self.bookmark_icon)
+
+    @property
+    def bookmarked(self) -> bool:
+        return bool(self.bookmark_icon.visible)
 
     def set_titles(self, chapter: str, book: str) -> None:
         self.chapter_title.value = chapter
@@ -261,12 +279,22 @@ class SelectionChipRow:
         on_define: Callable[[str], Any],
         on_glossary: Callable[[str], Any],
         on_chat: Callable[[str], Any],
+        on_highlight: Optional[Callable[[str, str], Any]] = None,  # (text, colour)
+        on_note: Optional[Callable[[str, str], Any]] = None,  # (text, colour): highlight and open the note
     ) -> None:
         self.text = ""
         self.original_mode = False
+        self.colour = DEFAULT_COLOUR  # the colour Note uses (the last dot tapped)
         self.min_top = 80.0  # the page area's top in the Stack (the Reader sets it): the row never covers the top bar
         self.handlers = {"copy": on_copy, "translate": on_translate, "define": on_define, "glossary": on_glossary,
                          "chat": on_chat}
+        self.on_highlight = on_highlight
+        self.on_note = on_note
+        self.dots = [colour_dot(name, on_click=lambda e, n=name: self._highlight(n), key=f"sel-hl-{name}")
+                     for name in HIGHLIGHT_COLOURS]
+        self.note_chip = ft.Chip(label=ft.Text("Note"), leading=ft.Icon(ft.Icons.EDIT_NOTE, size=16),
+                                 on_click=lambda e: self._note(), key="sel-note")
+        highlight = self.dots + [self.note_chip] if on_highlight is not None else []
         self.copy_chip = ft.Chip(label=ft.Text("Copy"), leading=ft.Icon(ft.Icons.CONTENT_COPY, size=16),
                                  on_click=lambda e: self._fire("copy"), key="sel-copy")
         self.web_chip = ft.Chip(label=ft.Text("Define on web"), leading=ft.Icon(ft.Icons.MENU_BOOK, size=16),
@@ -277,8 +305,8 @@ class SelectionChipRow:
                                      on_click=lambda e: self._fire("glossary"), key="sel-glossary")
         self.chat_chip = ft.Chip(label=ft.Text("Ask in chat"), leading=ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, size=16),
                                  on_click=lambda e: self._fire("chat"), key="sel-chat")
-        self.row = ft.Row([self.copy_chip, self.web_chip, self.glossary_chip, self.chat_chip], spacing=6,
-                          scroll=ft.ScrollMode.AUTO)
+        self.row = ft.Row([*highlight, self.copy_chip, self.web_chip, self.glossary_chip, self.chat_chip], spacing=6,
+                          scroll=hidden_scrollbar(), vertical_alignment=ft.CrossAxisAlignment.CENTER, key="sel-chips")
         self.container = ft.Container(
             content=self.row,
             left=8,
@@ -335,6 +363,16 @@ class SelectionChipRow:
         if not text:
             return
         call_handler(self.handlers.get(name), text)
+
+    def _highlight(self, colour: str) -> None:
+        if not self.text:
+            return
+        self.colour = colour
+        call_handler(self.on_highlight, self.text, colour)
+
+    def _note(self) -> None:
+        if self.text:
+            call_handler(self.on_note, self.text, self.colour)
 
     def _push(self) -> None:
         try:

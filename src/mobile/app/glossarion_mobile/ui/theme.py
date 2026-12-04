@@ -28,6 +28,7 @@ __all__ = [
     "apply_theme",
     "build_theme",
     "build_text_theme",
+    "hidden_scrollbar",
     "hit_target",
     "icon_data",
     "is_dark",
@@ -55,6 +56,12 @@ def hit_target() -> ft.BoxConstraints:
 
 
 HIT_TARGET = hit_target()
+
+
+def hidden_scrollbar() -> ft.Scrollbar:
+    """A ``scroll=`` value for a row that scrolls by swiping but shows no scrollbar (no thumb, no track, zero
+    thickness): Flet's ``ScrollMode.AUTO`` draws a desktop scrollbar under a horizontal row on a phone too."""
+    return ft.Scrollbar(thumb_visibility=False, track_visibility=False, thickness=0, interactive=False)
 
 
 @ft.control("GlossarionScaledSwitch")

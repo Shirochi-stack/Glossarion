@@ -82,6 +82,7 @@ __all__ = [
     "mode_availability",
     "migrate_reader_prefs",
     "percent_for_size",
+    "highlight_css",
     "style_preset_choices",
     "preset_stylesheet",
     "page_colours",
@@ -493,6 +494,19 @@ def preset_stylesheet(config: Optional[Mapping[str, Any]], name: str) -> str:
     return presets.stylesheet_text(css)[0] if css else ""
 
 
+def highlight_css() -> list:
+    """The page rules of the reader's highlights (``annotations.HIGHLIGHT_COLOURS`` at 40 % over the page text,
+    a dotted underline on one with a note): part of the live style, so ``applyStyle`` keeps them."""
+    from glossarion_mobile.ui.reader.annotations import HIGHLIGHT_COLOURS
+
+    rules = ["mark.glrdr-hl { color: inherit; background: transparent; border-radius: 2px; padding: 0; }",
+             'mark.glrdr-hl[data-note] { border-bottom: 2px dotted currentColor; }']
+    for name, colour in HIGHLIGHT_COLOURS.items():
+        r, g, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+        rules.append(f'mark.glrdr-hl[data-c="{name}"] {{ background: rgba({r}, {g}, {b}, 0.4); }}')
+    return rules
+
+
 def override_css(theme: Mapping[str, Any], settings: ReaderSettings, *, layout: Optional[str] = None,
                  font_faces: Optional[Mapping[str, str]] = None, book_style: bool = False) -> str:
     """The live ``<style id="glrdr-live">`` text: theme colours + typography + page margins.
@@ -535,6 +549,7 @@ def override_css(theme: Mapping[str, Any], settings: ReaderSettings, *, layout: 
             f"hr {{ border-color: {border} !important; }}",
         ]
     rules.append("mark.glrdr-hit { background: #ffd54f; color: #000; border-radius: 2px; }")
+    rules.extend(highlight_css())
     # Page margins never go inside the device's safe area (notches, rounded corners).
     sides = (f"padding-left: max({margin}px, env(safe-area-inset-left)) !important; "
              f"padding-right: max({margin}px, env(safe-area-inset-right)) !important;")

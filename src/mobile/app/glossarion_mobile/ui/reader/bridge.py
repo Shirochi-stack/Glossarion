@@ -30,7 +30,12 @@ the shell's own ``GLRDR.post`` (so sequence numbers and transport stay shared):
   it does not change the font size); a single tap on a picture is held for the double
   tap's 300 ms and then does once what a tap at that point does on text (tap zones or the
   chrome). The shell alone made both clicks of a double tap a ``tap``: the chrome
-  toggled twice and was back up behind the viewer.
+  toggled twice and was back up behind the viewer;
+* highlights (``annotations``): the config's ``hl`` list is drawn as ``<mark class="glrdr-hl">`` once the page
+  starts (``hlApply``, anchored with ``ANCHOR_JS``: the same rules as ``annotations.find_anchor``), ``hlGo``
+  pages to one; ``hlSelect(id, colour)`` marks the selection and posts ``hl`` with its anchor (the Reader stores
+  it), ``hlSet`` / ``hlRemove`` change one in place; a tap on a mark posts ``hltap`` (capture phase, before the
+  chrome's tap). The marks are DOM in the text, so paging, reflow and ``applyStyle`` keep them.
 
 ``normalize_event`` accepts the shell's schema (``type``, ``edge: end|start``,
 ``zone``, ``scale``, ``reason``) and the extras'; ``EventDeduper`` drops the second
@@ -48,6 +53,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
 __all__ = [
+    "ANCHOR_JS",
     "CONSOLE_PREFIX",
     "EVENT_TYPES",
     "EventDeduper",
@@ -66,12 +72,48 @@ __all__ = [
 
 CONSOLE_PREFIX = "GLRDR:"  # reader_doc.MOBILE_EVENT_PREFIX
 EVENT_TYPES = frozenset({"ready", "page", "edge", "tap", "sel", "selrect", "pinch", "scroll", "link", "img", "found",
-                         "err"})
+                         "err", "hl", "hltap"})
 _MAX_TEXT = 4000
 PINCH_STEP = 0.12  # one font-size point per 12% of pinch scale
 MAX_PINCH_STEPS = 6
 
-READER_EXTRAS_JS = r"""
+#: The anchor search of ``annotations.find_anchor`` for the page (pure functions on strings, testable alone).
+ANCHOR_JS = r"""
+window.GLANCHOR = window.GLANCHOR || (function () {
+  function squeeze(s) { return String(s || '').replace(/\s+/g, ''); }
+  function tail(a, b) {
+    var n = 0;
+    while (n < a.length && n < b.length && a.charAt(a.length - 1 - n) === b.charAt(b.length - 1 - n)) { n++; }
+    return n;
+  }
+  function head(a, b) {
+    var n = 0;
+    while (n < a.length && n < b.length && a.charAt(n) === b.charAt(n)) { n++; }
+    return n;
+  }
+  function find(canon, a) {
+    var text = squeeze(a.t).slice(0, 2000);
+    if (!text || !canon) { return null; }
+    var pre = squeeze(a.p), suf = squeeze(a.s);
+    var off = (a.o === undefined || a.o === null || isNaN(+a.o)) ? -1 : +a.o, len = +a.n || 0;
+    if (off >= 0 && len > 0 && len !== canon.length) { off = Math.floor(off * canon.length / len + 0.5); }
+    var best = null, at = canon.indexOf(text);
+    while (at >= 0) {
+      var score = tail(pre, canon.slice(Math.max(0, at - pre.length), at)) +
+        head(suf, canon.slice(at + text.length, at + text.length + suf.length));
+      var dist = off >= 0 ? Math.abs(at - off) : 0;
+      if (best === null || score > best.score || (score === best.score && -dist > -best.dist)) {
+        best = {score: score, dist: dist, at: at};
+      }
+      at = canon.indexOf(text, at + 1);
+    }
+    return best === null ? null : [best.at, best.at + text.length];
+  }
+  return {squeeze: squeeze, find: find};
+})();
+"""
+
+READER_EXTRAS_JS = ANCHOR_JS + r"""
 (function () {
   var G = window.GLRDR;
   if (!G || G.__extras) { return; }
@@ -170,6 +212,129 @@ READER_EXTRAS_JS = r"""
     try { window.getSelection().removeAllRanges(); } catch (e) {}
   };
 
+  // ---- highlights ---------------------------------------------------------------------------------
+  var A = window.GLANCHOR, CTX = 32;
+  function hlRoot() { return cols() || document.body; }
+  function textNodes() {
+    var out = [], n, w = document.createTreeWalker(hlRoot(), 4, {acceptNode: function (t) {
+      var p = t.parentNode, tag = p && p.nodeName ? String(p.nodeName).toUpperCase() : '';
+      return (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') ? 2 : 1;
+    }}, false);
+    while ((n = w.nextNode())) { out.push(n); }
+    return out;
+  }
+  function canonMap(nodes) {
+    var s = [], ni = [], oi = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var d = nodes[i].nodeValue || '';
+      for (var j = 0; j < d.length; j++) {
+        var c = d.charAt(j);
+        if (!/\s/.test(c)) { s.push(c); ni.push(i); oi.push(j); }
+      }
+    }
+    return {text: s.join(''), ni: ni, oi: oi};
+  }
+  function canonAt(nodes, container, offset) {
+    var n = 0, probe = document.createRange();
+    try { probe.setStart(container, offset); } catch (e) { return 0; }
+    for (var i = 0; i < nodes.length; i++) {
+      var t = nodes[i], d = t.nodeValue || '';
+      if (t === container) { return n + A.squeeze(d.slice(0, offset)).length; }
+      var before = false;
+      try { before = probe.comparePoint(t, 0) < 0; } catch (e) { before = false; }
+      if (!before) { return n; }
+      n += A.squeeze(d).length;
+    }
+    return n;
+  }
+  function markFor(h) {
+    var m = document.createElement('mark');
+    m.className = 'glrdr-hl';
+    m.setAttribute('data-hl', h.id);
+    m.setAttribute('data-c', h.c || 'yellow');
+    if (h.note) { m.setAttribute('data-note', '1'); }
+    return m;
+  }
+  function wrap(nodes, map, start, end, h) {
+    if (end <= start || end > map.ni.length) { return 0; }
+    var first = map.ni[start], last = map.ni[end - 1], made = 0;
+    for (var k = last; k >= first; k--) {
+      var node = nodes[k], d = node.nodeValue || '';
+      var a = (k === first) ? map.oi[start] : 0, b = (k === last) ? map.oi[end - 1] + 1 : d.length;
+      if (!/\S/.test(d.slice(a, b)) || !node.parentNode) { continue; }
+      var mid = a > 0 ? node.splitText(a) : node;
+      if (b - a < (mid.nodeValue || '').length) { mid.splitText(b - a); }
+      var m = markFor(h);
+      mid.parentNode.insertBefore(m, mid);
+      m.appendChild(mid);
+      made++;
+    }
+    return made;
+  }
+  function marksOf(id) {
+    var out = [], ms = document.querySelectorAll('mark.glrdr-hl');
+    for (var i = 0; i < ms.length; i++) { if (!id || ms[i].getAttribute('data-hl') === id) { out.push(ms[i]); } }
+    return out;
+  }
+  function unwrap(ms) {
+    for (var i = 0; i < ms.length; i++) {
+      var m = ms[i], p = m.parentNode;
+      if (!p) { continue; }
+      while (m.firstChild) { p.insertBefore(m.firstChild, m); }
+      p.removeChild(m);
+      try { p.normalize(); } catch (e) {}
+    }
+  }
+  function hlAt(el) {
+    while (el && el !== document.body && el.nodeType === 1) {
+      if (String(el.tagName).toLowerCase() === 'mark' && el.getAttribute('data-hl')) { return el; }
+      el = el.parentNode;
+    }
+    return null;
+  }
+  G.hlApply = function (list) {
+    unwrap(marksOf(''));
+    var drawn = 0;
+    for (var i = 0; i < (list || []).length; i++) {
+      var nodes = textNodes(), map = canonMap(nodes), r = A.find(map.text, list[i]);
+      if (r && wrap(nodes, map, r[0], r[1], list[i])) { drawn++; }
+    }
+    return drawn;
+  };
+  G.hlRemove = function (id) { unwrap(marksOf(id)); };
+  G.hlSet = function (id, colour, note) {
+    var ms = marksOf(id);
+    for (var i = 0; i < ms.length; i++) {
+      if (colour) { ms[i].setAttribute('data-c', colour); }
+      if (note) { ms[i].setAttribute('data-note', '1'); } else { ms[i].removeAttribute('data-note'); }
+    }
+  };
+  G.hlReveal = function (id) {
+    var ms = marksOf(id);
+    if (ms.length) { reveal(ms[0]); }
+  };
+  var lastSel = null;  // the last non-empty selection: a tap on the chip row may clear the live one first
+  G.hlSelect = function (id, colour) {
+    var s = window.getSelection ? window.getSelection() : null, text = selText(), r = null;
+    if (s && s.rangeCount && text) { r = s.getRangeAt(0); }
+    else if (lastSel) { r = lastSel.range; text = lastSel.text; }
+    lastSel = null;
+    if (!r || !text) { post({type: 'hl', id: id, ok: false}); return; }
+    var nodes = textNodes(), map = canonMap(nodes);
+    var start = canonAt(nodes, r.startContainer, r.startOffset), end = canonAt(nodes, r.endContainer, r.endOffset);
+    if (end <= start || !wrap(nodes, map, start, end, {id: id, c: colour})) {
+      post({type: 'hl', id: id, ok: false});
+      return;
+    }
+    var o = {type: 'hl', ok: true, id: id, c: colour, text: text,
+             pre: map.text.slice(Math.max(0, start - CTX), start), suf: map.text.slice(end, end + CTX),
+             off: C.all ? -1 : start, len: C.all ? 0 : map.text.length,
+             fraction: map.text.length ? start / map.text.length : 0};
+    if (C.all) { var info = chInfo(); o.ch = info.ch; o.chf = info.f; }
+    post(o);
+    G.clearSelection();
+  };
+
   function selText() {
     try { return String(window.getSelection ? window.getSelection() : '').trim(); } catch (e) { return ''; }
   }
@@ -214,6 +379,12 @@ READER_EXTRAS_JS = r"""
   }
   window.addEventListener('click', function (e) {  // capture phase: before the shell's handler
     if (linkOf(e.target) || selText()) { return; }
+    var hm = hlAt(e.target);
+    if (hm) {  // a highlight: its menu, not the chrome
+      e.stopPropagation();
+      post({type: 'hltap', id: hm.getAttribute('data-hl')});
+      return;
+    }
     var img = imageAt(e.target);
     if (img) {
       e.stopPropagation();
@@ -283,6 +454,9 @@ READER_EXTRAS_JS = r"""
       }
       hadSel = true;
       try {
+        if (s && s.rangeCount) { lastSel = {range: s.getRangeAt(0).cloneRange(), text: text}; }
+      } catch (e) {}
+      try {
         if (s && s.rangeCount) {
           var b = s.getRangeAt(0).getBoundingClientRect(), w = window.innerWidth || 1, h = window.innerHeight || 1;
           post({type: 'selrect', x: b.left / w, y: b.top / h, w: b.width / w, h: b.height / h});
@@ -338,11 +512,15 @@ READER_EXTRAS_JS = r"""
     if (document.readyState === 'complete') { setTimeout(restore, 0); }
     else { window.addEventListener('load', function () { setTimeout(restore, 0); }); }
   }
+  if (C.hl && C.hl.length) {
+    try { G.hlApply(C.hl); } catch (e) { post({type: 'err', msg: 'highlights: ' + e}); }
+  }
   var pending = function () {
     if (C.anchor) { G.anchor(C.anchor); }
     if (C.find && C.find.text) { G.find(C.find.text, C.find.occurrence || 0); }
+    if (C.hlGo) { G.hlReveal(C.hlGo); }
   };
-  if (C.anchor || (C.find && C.find.text)) {
+  if (C.anchor || (C.find && C.find.text) || C.hlGo) {
     if (document.readyState === 'complete') { setTimeout(pending, 60); }
     else { window.addEventListener('load', function () { setTimeout(pending, 60); }); }
   }
@@ -361,10 +539,13 @@ def bridge_config(
     find: Optional[Mapping[str, Any]] = None,
     anchor: Optional[str] = None,
     turn: Optional[Mapping[str, Any]] = None,
+    highlights: Optional[list] = None,
+    reveal_highlight: Optional[str] = None,
 ) -> dict:
     """``window.__GLRDR_CFG`` for one page (read by ``READER_EXTRAS_JS``).
 
-    ``turn`` is the page-turn motion handed to the shell's ``GLRDR.setTurn`` (:func:`turn_config`)."""
+    ``turn`` is the page-turn motion handed to the shell's ``GLRDR.setTurn`` (:func:`turn_config`);
+    ``highlights`` the page's marks (``annotations.page_highlights``), ``reveal_highlight`` the one to page to."""
     cfg: dict[str, Any] = {"doc": str(doc), "layout": str(layout), "zones": bool(tap_zones)}
     if turn:
         cfg["turn"] = dict(turn)
@@ -377,6 +558,10 @@ def bridge_config(
         cfg["find"] = {"text": str(find["text"])[:500], "occurrence": int(find.get("occurrence") or 0)}
     if anchor:
         cfg["anchor"] = str(anchor)[:200]
+    if highlights:
+        cfg["hl"] = [dict(h) for h in highlights]
+    if reveal_highlight:
+        cfg["hlGo"] = str(reveal_highlight)[:64]
     return cfg
 
 

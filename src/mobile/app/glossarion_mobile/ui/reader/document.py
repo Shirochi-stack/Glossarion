@@ -49,6 +49,7 @@ from typing import Any, Callable, Mapping, Optional
 from glossarion_mobile.services.library import CoreMissing
 from glossarion_mobile.ui.reader import bridge
 from glossarion_mobile.ui.reader import model as rm
+from glossarion_mobile.ui.reader.annotations import page_highlights
 from glossarion_mobile.ui.reader.blocks import Block, html_to_blocks
 from glossarion_mobile.ui.reader.session import MODE_DUAL, MODE_OVERLAY, MODE_WORKSPACE, ReaderSession
 
@@ -357,11 +358,16 @@ class DocumentBuilder:
         find: Optional[Mapping[str, Any]] = None,
         anchor: Optional[str] = None,
         turn: Optional[Mapping[str, Any]] = None,
+        highlights: Optional[list] = None,
+        reveal_highlight: Optional[str] = None,
     ) -> BuiltDocument:
-        """The page for chapter ``index``. ``turn`` is the page-turn motion (``bridge.turn_config``)."""
+        """The page for chapter ``index``. ``turn`` is the page-turn motion (``bridge.turn_config``);
+        ``highlights`` the book's stored highlights (``annotations``: the page draws those of the chapters it
+        shows), ``reveal_highlight`` the id of one to page to once the page is up."""
         with self._build_lock:
             return self._build(index, settings=settings, layout=layout, theme=theme, doc_id=doc_id,
-                               event_url=event_url, hint=hint, find=find, anchor=anchor, turn=turn)
+                               event_url=event_url, hint=hint, find=find, anchor=anchor, turn=turn,
+                               highlights=highlights, reveal_highlight=reveal_highlight)
 
     def prefetch(self, index: int, layout: str) -> bool:
         """Process chapter ``index`` ahead of a turn to it (blocking; on the io pool): its images are
@@ -380,7 +386,8 @@ class DocumentBuilder:
 
     def _build(self, index: int, *, settings: rm.ReaderSettings, layout: str, theme: Mapping[str, Any],
                doc_id: str, event_url: str, hint: Optional[Mapping[str, Any]], find: Optional[Mapping[str, Any]],
-               anchor: Optional[str], turn: Optional[Mapping[str, Any]]) -> BuiltDocument:
+               anchor: Optional[str], turn: Optional[Mapping[str, Any]], highlights: Optional[list] = None,
+               reveal_highlight: Optional[str] = None) -> BuiltDocument:
         session = self.session
         flavor = session.flavor
         self.forced_style = rm.preset_stylesheet(session.engine.config, settings.style_preset)
@@ -412,7 +419,12 @@ class DocumentBuilder:
         cfg = bridge.bridge_config(doc=doc_id, layout=layout, tap_zones=settings.tap_zones,
                                    chapter=index if layout == rm.LAYOUT_ALL else None,
                                    scroll_all=layout == rm.LAYOUT_ALL, hint=hint, find=find, anchor=anchor,
-                                   turn=turn if paged else None)
+                                   turn=turn if paged else None,
+                                   highlights=page_highlights(
+                                       highlights or (), None if layout == rm.LAYOUT_ALL else session.filenames[index]
+                                       if 0 <= index < len(session.filenames) else "",
+                                       with_offset=layout != rm.LAYOUT_ALL),
+                                   reveal_highlight=reveal_highlight)
         has_shell = bridge.has_shell_bridge(page)
         html = bridge.inject_extras(page, cfg, live_css=rm.override_css(theme, settings, layout=layout,
                                                                        font_faces=self.font_faces,

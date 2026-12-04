@@ -132,7 +132,7 @@ def test_theme_circles_are_book_then_one_per_interactive_style_preset_with_a_che
     names = list(icp.BUILTIN_PRESET_NAMES)
     assert [c.key for c in sheet.swatch_row.controls] == ["aa-theme-book"] + [f"aa-preset-{i}" for i in range(len(names))]
     book, *presets = sheet.swatch_row.controls
-    assert book.bgcolor == "#1f1418" and book.tooltip == "Book" and _checked(book)  # nothing forced: the Book
+    assert book.bgcolor == "#1f1418" and book.tooltip == "Default" and _checked(book)  # nothing forced: Default (the book's own style)
     assert [c.tooltip for c in presets] == names
     rose = presets[names.index("Halgakos Rose")]
     classic = presets[names.index("Classic Book")]
@@ -152,7 +152,7 @@ def test_theme_circles_are_book_then_one_per_interactive_style_preset_with_a_che
     sheet.apply_settings(rm.ReaderSettings(style_preset="Gone"))
     assert _checked(sheet.swatch_row.controls[0])
     # the row scrolls sideways, a trailing more button opens the named list
-    assert sheet.swatch_row.scroll == ft.ScrollMode.AUTO
+    assert isinstance(sheet.swatch_row.scroll, ft.Scrollbar) and sheet.swatch_row.scroll.thickness == 0
     assert not sheet.theme_extras.visible and sheet.theme_more.icon == ft.Icons.MORE_HORIZ
 
 
@@ -176,7 +176,7 @@ def test_the_more_list_names_the_presets_the_plain_themes_follow_app_theme_and_t
     assert sheet.scope_buttons.selected == ["all"]
     tiles = {t.key: t for t in sheet.theme_list.controls if isinstance(t, ft.ListTile)}
     titles = [t.title.value for t in tiles.values()]
-    assert titles[0] == "Book" and titles[1:1 + len(sheet.presets)] == [p["name"] for p in sheet.presets]
+    assert titles[0] == "Default" and titles[1:1 + len(sheet.presets)] == [p["name"] for p in sheet.presets]
     assert titles[1 + len(sheet.presets):] == [t["name"] for t in DESKTOP_THEMES]  # the plain reader colours
     assert tiles["aa-list-book"].trailing is not None  # the Book is in use
     tiles["aa-list-preset-1"].on_click(None)

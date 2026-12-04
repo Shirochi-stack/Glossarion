@@ -21,7 +21,13 @@ with ``run_javascript`` commands. Settings changes restyle live
 proportional page hint. In-progress books poll ``reader_overlay`` every 3 s
 while the Reader is on screen. Reading positions are saved to Prefs
 ``reader_positions`` (1 s debounce, and when the Reader closes); bookmarks to
-``reader_bookmarks``.
+``reader_bookmarks``, highlights to ``reader_highlights`` (``annotations``).
+
+The chapters drawer has Lithium-style tabs, Contents · Bookmarks · Highlights (⋯ › Bookmarks shows the same
+bookmark list in a sheet). The selection chips start with the highlight colours: in the page view a dot marks the
+selection (``GLRDR.hlSelect``) and the page reports the anchor (``hl``), which is stored; a tap on a mark
+(``hltap``) opens its colour / note / delete sheet. The lightweight reader marks a long-pressed paragraph and
+draws the highlights as span backgrounds. A highlight in the list opens its chapter and pages to it.
 
 ⋯ › Translate this chapter runs a ``single_chapter`` job (``force_stream_all``) and opens
 the native ``LivePanel`` fed from the job's log buffer (⋯ › Live view while it runs).
@@ -63,6 +69,7 @@ from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.reader import bridge
 from glossarion_mobile.ui.reader import model as rm
 from glossarion_mobile.ui.reader.aa_sheet import PANEL_WIDTH, SCOPE_ALL, SCOPE_BOOK, AaSheet
+from glossarion_mobile.ui.reader.annotations import DEFAULT_COLOUR, bookmark_at, highlight_snippet, new_highlight_id
 from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT, ReaderChrome, SelectionChipRow
 from glossarion_mobile.ui.reader.document import EMPTY_CHAPTER_TEXT, DocumentBuilder, blocks_empty, build_native_blocks
 from glossarion_mobile.ui.reader.fallback_view import PAGE_EDGE, FallbackPage
@@ -89,7 +96,7 @@ from glossarion_mobile.ui.reader.session import (
     unsupported_file_message,
     workspace_for_chapter_file,
 )
-from glossarion_mobile.ui.reader.sheets import BookmarksSheet, GlossaryEntryStub
+from glossarion_mobile.ui.reader.sheets import BookmarksSheet, GlossaryEntryStub, HighlightEditSheet
 from glossarion_mobile.ui.reader.toc_drawer import ChaptersDrawer, TocRow, toc_rows
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
@@ -337,6 +344,7 @@ class ReaderScreen(Screen):
         self._brightness_set = False  # this Reader changed the app's brightness: give it back when it closes
         self._web_error_check: Any = None
         self._selection_rect: Optional[tuple] = None
+        self._pending_highlights: dict = {}  # id -> {"note": bool}: hlSelect sent, the page's ``hl`` not back yet
         self._pinch_steps = 0
         self.events: list = []  # handled events (diagnostics / tests)
         self.resume_offer: Optional[rm.Position] = None
@@ -510,14 +518,22 @@ class ReaderScreen(Screen):
         self.selection = SelectionChipRow(
             on_copy=self._copy, on_translate=self._google_translate, on_define=self._define,
             on_glossary=self._add_to_glossary, on_chat=self._ask_in_chat,
+            on_highlight=lambda text, colour: self.highlight_selection(colour),
+            on_note=lambda text, colour: self.highlight_selection(colour, note=True),
         )
         self.toc = ChaptersDrawer(on_open=self._on_toc_row, on_native_toc=self._on_native_toc,
-                                  on_special_files=self._on_special_files, dark=bool(self._app_dark()))
+                                  on_special_files=self._on_special_files, dark=bool(self._app_dark()),
+                                  bookmark_label=self._bookmark_label, on_bookmark_open=self.open_bookmark,
+                                  on_bookmark_remove=self.remove_bookmark, on_bookmark_toggle=self.toggle_bookmark,
+                                  highlight_chapter=self._highlight_chapter, on_highlight_open=self.open_highlight,
+                                  on_highlight_edit=lambda h: self.edit_highlight(h.get("id")),
+                                  on_highlight_remove=lambda h: self.remove_highlight(h.get("id")))
         self.toc.set_height(height)
         self.fallback = FallbackPage(
             on_tap_zone=self._on_fallback_tap, on_pinch=self._on_pinch_step, on_pinch_end=self._on_pinch_end,
             on_paragraph=self._on_paragraph, on_scroll=self._on_fallback_scroll,
             on_image=lambda data: self._spawn(self.view_image(data)),
+            on_highlight=lambda hid: self.edit_highlight(hid),
         )
         self.fallback.set_size(*self._page_size())
         # The page sits between the bars, shown or not: their heights stay as a top / bottom inset in the page
@@ -768,7 +784,7 @@ class ReaderScreen(Screen):
 
     def _page_colours(self) -> tuple:
         """``(page, text)`` colours of the page in use: the forced style preset, else the book's own interactive
-        style on the page on screen (the Book circle's colours), else the reader theme."""
+        style on the page on screen (the Default circle's colours), else the reader theme."""
         colours = self._preset_colours() or self._book_colours
         if colours:
             return colours[0], colours[1]
@@ -823,6 +839,10 @@ class ReaderScreen(Screen):
             self._palette = self._page_palette(bg, dark)
             self._palette_dark = dark
         self.chrome.set_colours(bar, ink, self._palette, dark=dark)
+        self.toc.set_colours(bar, ink, self._palette, dark=dark)
+        if self.side_panel.bgcolor != bar:
+            self.side_panel.bgcolor = bar
+            self._update(self.side_panel)
         if self.aa_sheet is not None:
             self.aa_sheet.set_colours(bar, ink, self._palette, dark=dark)
         if status:
@@ -1142,9 +1162,10 @@ class ReaderScreen(Screen):
 
     async def render(self, index: int, *, hint: Optional[Mapping[str, Any]] = None,
                      find: Optional[Mapping[str, Any]] = None, anchor: Optional[str] = None,
-                     enter: int = 0) -> None:
+                     enter: int = 0, highlight: Optional[str] = None) -> None:
         """Show chapter ``index``. ``enter`` is the side a page turn came from (1: the next chapter, its
-        page slides in from the right; -1: the previous one, from the left; 0: no turn animation)."""
+        page slides in from the right; -1: the previous one, from the left; 0: no turn animation);
+        ``highlight`` the id of a stored highlight to page to."""
         session = self.session
         if session is None or not session.count or self.disposed:
             return
@@ -1167,10 +1188,12 @@ class ReaderScreen(Screen):
             builder.font_faces = dict(self.font_faces)
             settings, layout, theme = self.settings, self.layout, self.theme
             turn = self._turn_config(index, enter)
+            marks = self.highlights()
             try:
                 built = await self._io(lambda: builder.build(
                     index, settings=settings, layout=layout, theme=theme, doc_id=doc_id,
-                    event_url=server.event_path, hint=hint, find=find, anchor=anchor, turn=turn))
+                    event_url=server.event_path, hint=hint, find=find, anchor=anchor, turn=turn,
+                    highlights=marks, reveal_highlight=highlight))
             except (LookupError, CoreMissing) as exc:
                 log.info("WebView document unavailable (%s); using the native reader", exc)
                 self.renderer = "native"
@@ -1229,13 +1252,15 @@ class ReaderScreen(Screen):
             self.fallback_chapter = index
             self.fallback.set_size(*self._page_size())
             self.fallback.render(blocks, theme=self.theme, settings=self.settings, images=images,
-                                 keep_offset=not fresh)
+                                 keep_offset=not fresh, highlights=self.chapter_highlights(index))
             self.fallback_generation = generation
             self.page_slot.bgcolor = self._page_bg()
             # a chapter turn: the new chapter starts off to the side it comes from, hidden ...
             sliding = self._set_slot_motion(True, enter=enter if fresh else 0)
             self._update(self.page_slot)
-            if self.last_page:
+            if highlight and await self.fallback.scroll_to_highlight(highlight):
+                pass
+            elif self.last_page:
                 await self.fallback.scroll_to_fraction(1.0)
             elif fresh:
                 await self.fallback.scroll_to_fraction(0.0)
@@ -1304,6 +1329,7 @@ class ReaderScreen(Screen):
         self.chrome.set_progress(index=index, total=session.count, percent=percent, page=self.page_no,
                                  count=self.page_count, paged=rm.is_paged(self.layout),
                                  show_percent=self.settings.show_progress)
+        self.chrome.set_bookmarked(self.bookmark_here() is not None)
 
     def _refresh_toc(self) -> None:
         session = self.session
@@ -1313,6 +1339,16 @@ class ReaderScreen(Screen):
         rows = toc_rows(session.titles(), session.display_numbers, session.statuses(), native)
         self.toc.set_rows(rows, self.index, native_available=bool(session.native_toc),
                           native_on=self.settings.native_toc, show_special=session.show_special)
+        self._refresh_annotations()
+
+    def _refresh_annotations(self) -> None:
+        """The drawer's Bookmarks and Highlights tabs, and the bookmark icon of the page on screen."""
+        prefs = self.deps.prefs
+        available = prefs is not None and bool(self.bid)
+        here = self.bookmark_here()
+        self.toc.set_bookmarks(self.bookmarks(), here=here is not None, available=available)
+        self.toc.set_highlights(self.highlights())
+        self.chrome.set_bookmarked(here is not None)
 
     async def _js(self, script: str) -> bool:
         webview = self.webview
@@ -1329,14 +1365,14 @@ class ReaderScreen(Screen):
 
     async def go_chapter(self, index: int, *, hint: Optional[Mapping[str, Any]] = None, last: bool = False,
                          find: Optional[Mapping[str, Any]] = None, anchor: Optional[str] = None,
-                         enter: int = 0) -> None:
+                         enter: int = 0, highlight: Optional[str] = None) -> None:
         session = self.session
         if session is None or not 0 <= index < session.count:
             return
         self._release_position_hold()
         if last:
             hint = {"last": True}
-        await self.render(index, hint=hint, find=find, anchor=anchor, enter=enter)
+        await self.render(index, hint=hint, find=find, anchor=anchor, enter=enter, highlight=highlight)
 
     # ---- page-turn motion ---------------------------------------------------------------------------
 
@@ -1603,6 +1639,10 @@ class ReaderScreen(Screen):
             self._on_link(event.href, event.external)
         elif kind == "img":
             self._spawn(self._show_image(event.href))
+        elif kind == "hl":
+            self._on_page_highlight(event)
+        elif kind == "hltap":
+            self.edit_highlight(str(event.raw.get("id") or ""))
         elif kind == "found" and event.ok is False:
             self.notify("The match could not be highlighted on this page")
         elif kind == "err":
@@ -1765,6 +1805,9 @@ class ReaderScreen(Screen):
                        icon="TRANSLATE" if original else "MENU_BOOK"),
             ActionItem("Add to glossary", lambda: self._add_to_glossary(text), icon="PLAYLIST_ADD"),
             ActionItem("Ask in chat", lambda: self._ask_in_chat(text), icon="CHAT_BUBBLE_OUTLINE"),
+            ActionItem("Highlight", lambda: self.highlight_selection(self.selection.colour), icon="BORDER_COLOR"),
+            ActionItem("Highlight with note", lambda: self.highlight_selection(self.selection.colour, note=True),
+                       icon="EDIT_NOTE"),
         ]
         ActionSheet(items, title=text[:80] + ("…" if len(text) > 80 else "")).show(self.page)
 
@@ -2173,6 +2216,20 @@ class ReaderScreen(Screen):
             return f"{session.chapter_title(index)} · {percent}%"
         return href
 
+    def bookmarks(self) -> list:
+        prefs = self.deps.prefs
+        if prefs is None or not self.bid:
+            return []
+        return prefs.bookmarks(self.bid)
+
+    def bookmark_here(self) -> Optional[int]:
+        """The index of the bookmark on the page on screen (``annotations.bookmark_at``), or None."""
+        position = self.current_position()
+        if position is None or self.deps.prefs is None or not self.bid:
+            return None
+        return bookmark_at(self.bookmarks(), position.href, position.fraction,
+                           position.pages if rm.is_paged(self.layout) else 0)
+
     def add_bookmark(self) -> Optional[dict]:
         prefs = self.deps.prefs
         position = self.current_position()
@@ -2181,40 +2238,205 @@ class ReaderScreen(Screen):
             return None
         number = self.session.chapter_info(position.chapter).number
         label = f"Ch {number} · {self.session.chapter_title(position.chapter)} · {int(round(position.fraction * 100))}%"
-        return prefs.add_bookmark(self.bid, position.href, position.fraction, label)
+        mark = prefs.add_bookmark(self.bid, position.href, position.fraction, label)
+        self._refresh_annotations()
+        return mark
 
-    def open_bookmarks(self) -> Optional[BookmarksSheet]:
+    def remove_bookmark(self, index: int) -> bool:
         prefs = self.deps.prefs
         if prefs is None or not self.bid:
+            return False
+        removed = prefs.remove_bookmark(self.bid, int(index))
+        self._refresh_annotations()
+        return removed
+
+    def toggle_bookmark(self) -> Optional[dict]:
+        """Bookmark the page on screen, or remove its bookmark when it has one."""
+        here = self.bookmark_here()
+        if here is not None:
+            self.remove_bookmark(here)
+            return None
+        return self.add_bookmark()
+
+    def open_bookmark(self, mark: Mapping[str, Any]) -> None:
+        """A bookmark tapped in the list: its chapter at its place."""
+        session = self.session
+        if session is None:
+            return
+
+        async def go() -> None:
+            await self._close_drawer()
+            position = await self._io(session.position_from_pref, mark)
+            if position is not None and not self.disposed:
+                await self.go_chapter(position.chapter, hint={"fraction": position.fraction})
+
+        self._spawn(go())
+
+    def open_bookmarks(self) -> Optional[BookmarksSheet]:
+        """⋯ › Bookmarks: the same list as the drawer's Bookmarks tab (``BookmarkList``) in a sheet."""
+        if self.deps.prefs is None or not self.bid:
             self.notify("Bookmarks need a Library book")
             return None
         holder: dict = {}
 
+        def refresh() -> None:
+            holder["sheet"].set_items(self.bookmarks(), here=self.bookmark_here() is not None)
+
         def remove(index: int) -> None:
-            prefs.remove_bookmark(self.bid, index)
-            holder["sheet"].set_items(prefs.bookmarks(self.bid))
+            self.remove_bookmark(index)
+            refresh()
 
-        def add() -> None:
-            self.add_bookmark()
-            holder["sheet"].set_items(prefs.bookmarks(self.bid))
+        def toggle() -> None:
+            self.toggle_bookmark()
+            refresh()
 
-        def open_mark(mark: Mapping[str, Any]) -> None:
-            session = self.session
-            if session is None:
-                return
-
-            async def go() -> None:
-                position = await self._io(session.position_from_pref, mark)
-                if position is not None and not self.disposed:
-                    await self.go_chapter(position.chapter, hint={"fraction": position.fraction})
-
-            self._spawn(go())
-
-        sheet = BookmarksSheet(prefs.bookmarks(self.bid), label_for=self._bookmark_label, on_open=open_mark,
-                               on_remove=remove, on_add=add)
+        sheet = BookmarksSheet(self.bookmarks(), label_for=self._bookmark_label, on_open=self.open_bookmark,
+                               on_remove=remove, on_toggle=toggle, here=self.bookmark_here() is not None)
         holder["sheet"] = sheet
         sheet.show(self.page)
         return sheet
+
+    # ---- highlights ---------------------------------------------------------------------------------
+
+    def highlights(self) -> list:
+        prefs = self.deps.prefs
+        getter = getattr(prefs, "highlights", None)
+        if not callable(getter) or not self.bid:
+            return []
+        return getter(self.bid)
+
+    def chapter_highlights(self, index: int) -> list:
+        session = self.session
+        if session is None or not 0 <= index < len(session.filenames):
+            return []
+        href = session.filenames[index]
+        return [h for h in self.highlights() if h.get("href") == href]
+
+    def _highlight_chapter(self, entry: Mapping[str, Any]) -> str:
+        session = self.session
+        href = str(entry.get("href") or "")
+        if session is not None and href in session.filenames:
+            index = session.filenames.index(href)
+            number = session.chapter_info(index).number
+            title = session.chapter_title(index)
+            return f"Ch {number} · {title}" if number is not None else str(title or href)
+        return href
+
+    def highlight_selection(self, colour: str = DEFAULT_COLOUR, *, note: bool = False) -> Optional[str]:
+        """Mark what is selected in ``colour``: the page view marks its selection and reports the anchor back
+        (``hl``); the lightweight reader marks the long-pressed paragraph. Returns the new highlight's id."""
+        session = self.session
+        if self.deps.prefs is None or not self.bid or session is None:
+            self.notify("Highlights need a Library book")
+            return None
+        hid = new_highlight_id()
+        self.selection.hide()
+        if self.renderer == "webview":
+            self._pending_highlights[hid] = {"note": bool(note)}
+            self._spawn(self._js(bridge.js_call("hlSelect", hid, colour)))
+            return hid
+        anchor = self.fallback.paragraph_anchor
+        if not anchor or not 0 <= self.index < len(session.filenames):
+            self.notify("Long-press a paragraph to highlight it")
+            return None
+        entry = self._store_highlight(hid, anchor, colour, self.index)
+        self.fallback.set_highlights(self.chapter_highlights(self.index))
+        if entry is not None and note:
+            self.edit_highlight(hid, focus_note=True)
+        return hid
+
+    def _store_highlight(self, hid: str, anchor: Mapping[str, Any], colour: str, chapter: int) -> Optional[dict]:
+        session = self.session
+        prefs = self.deps.prefs
+        if session is None or prefs is None or not 0 <= chapter < len(session.filenames):
+            return None
+        entry = {"id": hid, "href": session.filenames[chapter], "chapter": chapter, "mode": session.flavor,
+                 "text": str(anchor.get("text") or ""), "prefix": str(anchor.get("prefix") or ""),
+                 "suffix": str(anchor.get("suffix") or ""), "offset": int(anchor.get("offset", -1)),
+                 "length": int(anchor.get("length") or 0), "fraction": float(anchor.get("fraction") or 0.0),
+                 "colour": colour, "note": ""}
+        stored = prefs.add_highlight(self.bid, entry)
+        self._refresh_annotations()
+        return stored
+
+    def _on_page_highlight(self, event: bridge.ReaderEvent) -> Optional[dict]:
+        """The page marked a selection (``hlSelect``): store it with the anchor it reports."""
+        raw = event.raw
+        hid = str(raw.get("id") or "")
+        pending = self._pending_highlights.pop(hid, None)
+        if not hid or pending is None:
+            return None
+        if not event.ok or not event.text.strip():
+            self.notify("This selection could not be highlighted")
+            return None
+        chapter = event.chapter if self.layout == rm.LAYOUT_ALL and event.chapter is not None else self.index
+        fraction = event.chapter_fraction if self.layout == rm.LAYOUT_ALL else raw.get("fraction")
+        anchor = {"text": event.text, "prefix": raw.get("pre"), "suffix": raw.get("suf"),
+                  "offset": _int_or_none(raw.get("off")) if _int_or_none(raw.get("off")) is not None else -1,
+                  "length": _int_or_none(raw.get("len")) or 0, "fraction": fraction or 0.0}
+        colour = str(raw.get("c") or DEFAULT_COLOUR)
+        entry = self._store_highlight(hid, anchor, colour, int(chapter))
+        if entry is not None and pending.get("note"):
+            self.edit_highlight(hid, focus_note=True)
+        return entry
+
+    def _find_highlight(self, hid: Any) -> Optional[dict]:
+        return next((h for h in self.highlights() if h.get("id") == hid), None)
+
+    def edit_highlight(self, hid: Any, *, focus_note: bool = False) -> Optional[HighlightEditSheet]:
+        """A tapped highlight (page or list): its colour, note and Delete."""
+        entry = self._find_highlight(hid)
+        if entry is None:
+            return None
+        sheet = HighlightEditSheet(entry, on_save=lambda colour, note: self.update_highlight(hid, colour, note),
+                                   on_delete=lambda: self.remove_highlight(hid), focus_note=focus_note)
+        sheet.show(self.page)
+        return sheet
+
+    def update_highlight(self, hid: Any, colour: Optional[str] = None, note: Optional[str] = None) -> Optional[dict]:
+        prefs = self.deps.prefs
+        if prefs is None or not self.bid:
+            return None
+        fields = {k: v for k, v in (("colour", colour), ("note", note)) if v is not None}
+        entry = prefs.update_highlight(self.bid, hid, **fields)
+        if entry is None:
+            return None
+        if self.renderer == "webview":
+            self._spawn(self._js(bridge.js_call("hlSet", str(hid), entry.get("colour") or "", bool(entry.get("note")))))
+        else:
+            self.fallback.set_highlights(self.chapter_highlights(self.index))
+        self._refresh_annotations()
+        return entry
+
+    def remove_highlight(self, hid: Any) -> bool:
+        prefs = self.deps.prefs
+        if prefs is None or not self.bid:
+            return False
+        removed = prefs.remove_highlight(self.bid, hid)
+        if removed:
+            if self.renderer == "webview":
+                self._spawn(self._js(bridge.js_call("hlRemove", str(hid))))
+            else:
+                self.fallback.set_highlights(self.chapter_highlights(self.index))
+            self._refresh_annotations()
+        return removed
+
+    def open_highlight(self, entry: Mapping[str, Any]) -> None:
+        """A highlight tapped in the list: its chapter, paged to the mark."""
+        session = self.session
+        if session is None:
+            return
+        hid = str(entry.get("id") or "")
+
+        async def go() -> None:
+            await self._close_drawer()
+            position = await self._io(session.position_from_pref, entry)
+            if position is None or self.disposed:
+                self.notify(f"\u201c{highlight_snippet(entry, 40)}\u201d is not in this book any more")
+                return
+            await self.go_chapter(position.chapter, hint={"fraction": position.fraction}, highlight=hid)
+
+        self._spawn(go())
 
     # ---- ⋯ menu -----------------------------------------------------------------------------------------
 
@@ -2233,6 +2455,8 @@ class ReaderScreen(Screen):
             ActionItem(DETAILS_LABEL, lambda: self._spawn(self.open_book_details()), icon="INFO_OUTLINE",
                        disabled_reason=details_reason, key="reader-more-details"),
             ActionItem("Bookmarks", lambda: self.open_bookmarks(), icon="BOOKMARKS"),
+            ActionItem("Remove bookmark here", lambda: self.toggle_bookmark(), icon="BOOKMARK_REMOVE")
+            if self.bookmark_here() is not None else
             ActionItem("Add bookmark here", lambda: self.add_bookmark(), icon="BOOKMARK_ADD"),
             ActionItem(lightweight_label, lambda: self._apply_settings(
                 {"lightweight": not self.settings.lightweight}, SCOPE_ALL), icon="TEXT_SNIPPET",

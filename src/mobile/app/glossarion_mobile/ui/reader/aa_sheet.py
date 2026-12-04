@@ -7,12 +7,13 @@ a tap outside it or on the settings icon again closes it. From the top:
 * Flow: Paged (Double page only where ``double_allowed``), Scrolled, Scroll all, as icon tiles with
   the current one filled;
 * Brightness (only where the Reader can set the screen brightness);
-* Theme: round circles led by "Book" (the book's own CSS, nothing forced) and one per interactive style
-  preset (``interactive_css_presets``, filled with the preset's page colour), a check on the one in use;
-  ⋯ opens the named list (Book, the presets, the plain reader colours), Follow app theme and the scope
+* Theme: round circles led by "Default" (the book's own CSS, nothing forced; the stored value is still '')
+  and one per interactive style preset (``interactive_css_presets``, filled with the preset's page colour), a
+  check on the one in use; the row swipes sideways with no scrollbar drawn (``theme.hidden_scrollbar``);
+  ⋯ opens the named list (Default, the presets, the plain reader colours), Follow app theme and the scope
   switch **This book · All books**. Picking a preset forces it over the book's own CSS (the Reader
   re-renders the page); picking a plain colour theme clears the preset. When the card opens, the row scrolls only
-  when the circle in use would be off its first screen (``reveal_offset``), so Book stays in view otherwise;
+  when the circle in use would be off its first screen (``reveal_offset``), so Default stays in view otherwise;
 * Text size: a percent (14 pt = 100 %) with − and +;
 * a chevron expands the rest: font family, line spacing, page margins, page turn animation, tap edges
   to turn pages, keep screen on, show progress %, and the theme extras.
@@ -32,9 +33,13 @@ import flet as ft
 
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.reader import model as rm
-from glossarion_mobile.ui.theme import HIT_TARGET, toggle
+from glossarion_mobile.ui.theme import HIT_TARGET, hidden_scrollbar, toggle
 
-__all__ = ["AaSheet", "FLOW_TILES", "PANEL_WIDTH", "SCOPE_ALL", "SCOPE_BOOK", "circles_in_view", "reveal_offset"]
+__all__ = ["AaSheet", "DEFAULT_STYLE_LABEL", "FLOW_TILES", "PANEL_WIDTH", "SCOPE_ALL", "SCOPE_BOOK",
+           "circles_in_view", "reveal_offset"]
+
+#: The first theme circle / list row: the book's own style, nothing forced (``style_preset`` '').
+DEFAULT_STYLE_LABEL = "Default"
 
 SCOPE_BOOK = "book"
 SCOPE_ALL = "all"
@@ -62,7 +67,7 @@ def circles_in_view(card_width: float) -> int:
 
 
 def reveal_offset(index: int, card_width: float) -> Optional[float]:
-    """Where the circle row scrolls to when the card opens: ``None`` (stay at the start, Book in view) while circle
+    """Where the circle row scrolls to when the card opens: ``None`` (stay at the start, Default in view) while circle
     ``index`` is whole on the first screen, else the offset that brings it to the row's end."""
     shown = circles_in_view(card_width)
     if index < shown:
@@ -97,7 +102,7 @@ class AaSheet:
         self.double_allowed = double_allowed
         self.presets = [dict(p) for p in presets or ()]  # interactive style presets: {"name", "bg", "fg"}
         self.has_book_style = bool(has_book_style)
-        self.book_colours = book_colours  # (page, text) of the book's own style, for the "Book" circle
+        self.book_colours = book_colours  # (page, text) of the book's own style, for the "Default" circle
         self.on_change = on_change
         self.on_scope = on_scope
         self.on_brightness = on_brightness
@@ -119,7 +124,7 @@ class AaSheet:
         self.theme_more = ft.IconButton(icon=ft.Icons.MORE_HORIZ, tooltip="More theme options",
                                         size_constraints=HIT_TARGET, on_click=lambda e: self._toggle_extras(),
                                         key="aa-theme-more")
-        self.swatch_row = ft.Row(self._circles(), scroll=ft.ScrollMode.AUTO, spacing=CIRCLE_GAP, expand=True,
+        self.swatch_row = ft.Row(self._circles(), scroll=hidden_scrollbar(), spacing=CIRCLE_GAP, expand=True,
                                  key="aa-swatches")
         self.scope_buttons = ft.SegmentedButton(
             segments=[ft.Segment(value=k, label=ft.Text(v)) for k, v in SCOPE_LABELS.items()],
@@ -211,7 +216,8 @@ class AaSheet:
 
     @property
     def active_preset(self) -> str:
-        """The forced preset in use ('' = the Book: its own CSS, or the plain reader colours without one)."""
+        """The forced preset in use ('' = Default: the book's own CSS, or the plain reader colours without one; a
+        name the presets do not have, such as an old build's "Book", is Default too)."""
         name = self.settings.style_preset
         return name if any(p["name"] == name for p in self.presets) else ""
 
@@ -220,7 +226,7 @@ class AaSheet:
         return str(theme.get("bg") or "#1e1e1e"), str(theme.get("fg") or "#ffffff")
 
     def _book_circle_colours(self) -> tuple:
-        """The Book circle: the book's own style colours, else the plain reader colours it falls back to."""
+        """The Default circle: the book's own style colours, else the plain reader colours it falls back to."""
         return self.book_colours or self._plain_colours()
 
     def _circle(self, bg: str, fg: str, *, selected: bool, tooltip: str, icon: Any, on_click: Callable,
@@ -241,10 +247,10 @@ class AaSheet:
         )
 
     def _circles(self) -> list:
-        """Book, then one circle per interactive style preset."""
+        """Default, then one circle per interactive style preset."""
         active = self.active_preset
         bg, fg = self._book_circle_colours()
-        circles = [self._circle(bg, fg, selected=not active, tooltip="Book", icon=ft.Icons.MENU_BOOK,
+        circles = [self._circle(bg, fg, selected=not active, tooltip=DEFAULT_STYLE_LABEL, icon=ft.Icons.MENU_BOOK,
                                 on_click=lambda e: self._pick_preset(""), key="aa-theme-book")]
         for index, preset in enumerate(self.presets):
             circles.append(self._circle(
@@ -259,13 +265,13 @@ class AaSheet:
                            dense=True, min_height=44, on_click=on_click, key=key)
 
     def _theme_rows(self) -> list:
-        """The full named list: Book, the interactive style presets, then the plain reader colours."""
+        """The full named list: Default, the interactive style presets, then the plain reader colours."""
         label = ft.TextThemeStyle.LABEL_MEDIUM
         active = self.active_preset
         bg, fg = self._book_circle_colours()
         rows: list[ft.Control] = [
             ft.Text("Interactive styles", theme_style=label, color=ft.Colors.ON_SURFACE_VARIANT),
-            self._row("Book", bg, fg, not active, lambda e: self._pick_preset(""), "aa-list-book"),
+            self._row(DEFAULT_STYLE_LABEL, bg, fg, not active, lambda e: self._pick_preset(""), "aa-list-book"),
         ]
         for index, preset in enumerate(self.presets):
             rows.append(self._row(preset["name"], preset["bg"], preset["fg"], preset["name"] == active,
@@ -321,13 +327,13 @@ class AaSheet:
             spacing=4, visible=False, key="aa-rest")
 
     def selected_index(self) -> int:
-        """The circle with the check (0 = Book)."""
+        """The circle with the check (0 = Default)."""
         return next((i for i, c in enumerate(self.swatch_row.controls)
                      if isinstance(c.content, ft.Icon) and c.content.icon == ft.Icons.CHECK), 0)
 
     async def reveal_selected(self) -> None:
         """Scroll the circle row only when the circle in use would be off its first screen (``reveal_offset``):
-        otherwise the row stays at its start and Book stays in view."""
+        otherwise the row stays at its start and Default stays in view."""
         offset = reveal_offset(self.selected_index(), self.card_width)
         if offset is None:
             return
