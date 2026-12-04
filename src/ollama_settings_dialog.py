@@ -539,8 +539,10 @@ class OllamaRouteButtonController(QObject):
     def _begin_install(self):
         self._stop_event.clear()
         self.button.setText("Installing Ollama…")
+        from PySide6.QtWidgets import QApplication
+        # non-modal, so it must belong to an open modal window (the welcome dialog) or that window blocks it
         progress_dialog = QProgressDialog(
-            "Installing Ollama…", "Cancel", 0, 0, self.dialog_parent,
+            "Installing Ollama…", "Cancel", 0, 0, QApplication.activeModalWidget() or self.dialog_parent,
         )
         progress_dialog.setWindowTitle("Download Ollama")
         progress_dialog.setWindowModality(Qt.NonModal)

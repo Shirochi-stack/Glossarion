@@ -124,7 +124,7 @@ def pick_suggestion(tags, ram: Any = None, vram: Any = None) -> Optional[str]:
         return None
     family = tags[0].split(":", 1)[0]
     pool = [t for t in tags if t.split(":", 1)[0] == family and tag_billions(t)]
-    if pool and not (hf._int(ram) or hf._int(vram)):
+    if pool and not (hf.count_int(ram) or hf.count_int(vram)):
         return min(pool, key=lambda t: abs(tag_billions(t) - UNKNOWN_MEMORY_BILLIONS))
     for wanted in ("gpu", "ram"):
         fitting = [t for t in pool if hf.fit_hint(tag_billions(t) * _GB_PER_BILLION * 1024 ** 3, ram, vram)[0] == wanted]
@@ -252,11 +252,29 @@ class WelcomeModelPage(QWidget):
         return [combo.itemText(i) for i in range(combo.count())] if combo is not None else []
 
     def first_model(self, route: str) -> Optional[str]:
-        """The current model when it is on ``route``, else the first model of the route in the model list."""
+        """The current model when it is on ``route``, else the first model of the route in the model list, else
+        in ``model_options``' catalog (the user's list may have none of the route); None when neither has one."""
         current = self._model()
         if current.lower().startswith(route):
             return current
-        return next((m for m in self._models() if m.lower().startswith(route)), None)
+
+        def first(models) -> Optional[str]:
+            # a bare "authnan/" prefix entry names no model
+            return next((m for m in models if m.lower().startswith(route)
+                         and not (route.endswith("/") and m.lower() == route)), None)
+
+        found = first(self._models())
+        if found is None:
+            try:
+                from model_options import get_model_options
+
+                found = first(get_model_options())
+            except Exception:
+                found = None
+        return found
+
+    def _no_model_note(self, route: str) -> None:
+        self.current_label.setText(f"No {route} model found: type one in the Model field")
 
     def _show_current_model(self, *_args) -> None:
         model = self._model()
@@ -308,6 +326,8 @@ class WelcomeModelPage(QWidget):
         model = self.first_model(route)
         if model:
             self._set_model(model)
+        else:
+            self._no_model_note(route)
         try:
             if handler is not None:
                 getattr(self.owner, handler)()
@@ -326,6 +346,8 @@ class WelcomeModelPage(QWidget):
         model = self.first_model(route)
         if model:
             self._set_model(model)
+        else:
+            self._no_model_note(route)
         return model
 
     def _refresh_sign_in_status(self) -> None:
@@ -523,7 +545,8 @@ class WelcomeModelPage(QWidget):
         self._ollama_controller = None
         try:
             from ollama_settings_dialog import OllamaRouteButtonController
-            # its windows belong to the main window, like its own 🦙 button's (the welcome sheet stays out)
+            # its windows belong to the main window, like its own 🦙 button's (the welcome sheet stays out);
+            # only the non-modal install progress goes over the (modal) welcome dialog, so Cancel works
             self._ollama_controller = OllamaRouteButtonController(
                 self.ollama_button, self.owner, self.local_model, self.owner)
         except Exception:

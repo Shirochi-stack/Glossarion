@@ -308,14 +308,16 @@ def pick_projector(projectors: Iterable[HfFile], file: Optional[str] = None) -> 
     return min(projectors, key=lambda p: (p.size or 0, p.path)) if projectors else None
 
 
-def _next_link(headers: Any) -> Optional[str]:
+def _next_link(headers: Any, path: str = "/api/models/") -> Optional[str]:
+    """The ``Link: rel="next"`` page of an answer when it is on ``HF_ENDPOINT`` under ``path`` (a repo's
+    file tree by default, ``/api/models?`` for the model search), else None."""
     link = str(headers.get("Link") or headers.get("link") or "")
     match = re.search(r'<([^>]+)>;\s*rel="next"', link)
     if not match:
         return None
     url = match.group(1)
     # follow only Hugging Face's own API pages (never a host a header names)
-    return url if url.startswith(f"{HF_ENDPOINT}/api/models/") else None
+    return url if url.startswith(f"{HF_ENDPOINT}{path}") else None
 
 
 def _quant_re(quant: str) -> re.Pattern:
@@ -412,11 +414,15 @@ class SearchPage:
     next_url: Optional[str] = None
 
 
-def _int(value: Any) -> int:
+def count_int(value: Any) -> int:
+    """A count or byte size from an API answer or a caller as an int (0 when missing, negative or unreadable)."""
     try:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
         return 0
+
+
+_int = count_int
 
 
 def _model_from_json(entry: Any) -> Optional[HfModel]:
@@ -458,16 +464,6 @@ def search_url(query: str = "", sort: str = "downloads", limit: int = SEARCH_LIM
     return f"{HF_ENDPOINT}/api/models?{urlencode(params)}"
 
 
-def _next_search_link(headers: Any) -> Optional[str]:
-    link = str(headers.get("Link") or headers.get("link") or "")
-    match = re.search(r'<([^>]+)>;\s*rel="next"', link)
-    if not match:
-        return None
-    url = match.group(1)
-    # follow only Hugging Face's own model list (never a host a header names)
-    return url if url.startswith(f"{HF_ENDPOINT}/api/models?") else None
-
-
 def search_models(query: str = "", *, sort: str = "downloads", limit: int = SEARCH_LIMIT,
                   next_url: Optional[str] = None, session: Any = None, cancel: Any = None) -> SearchPage:
     """One page of public GGUF repositories matching ``query`` (all of them when empty), in ``sort`` order;
@@ -480,7 +476,7 @@ def search_models(query: str = "", *, sort: str = "downloads", limit: int = SEAR
     if not isinstance(entries, list):
         raise HfError("Hugging Face sent an unreadable answer")
     results = tuple(m for m in (_model_from_json(e) for e in entries) if m is not None)
-    return SearchPage(results, _next_search_link(getattr(response, "headers", {}) or {}))
+    return SearchPage(results, _next_link(getattr(response, "headers", {}) or {}, "/api/models?"))
 
 
 # ---- describing a listing --------------------------------------------------------------------------

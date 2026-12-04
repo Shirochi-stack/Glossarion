@@ -136,6 +136,12 @@ def test_pagination_follows_the_link_header_on_the_same_endpoint_only(hub):
     assert hf.search_models("qwen").next_url is None
     with pytest.raises(hf.HfError, match="not a Hugging Face search page"):
         hf.search_models(next_url="https://evil.example/api/models?cursor=x")
+    # one Link reader: a repo's tree pages and the search pages each follow only their own kind of page
+    hub.next_link = f"{hub.url}/api/models/u/r/tree/abc?cursor=x"
+    assert hf.search_models("qwen").next_url is None
+    tree = {"Link": f'<{hub.url}/api/models/u/r/tree/abc?cursor=x>; rel="next"'}
+    assert hf._next_link(tree) == f"{hub.url}/api/models/u/r/tree/abc?cursor=x"
+    assert hf._next_link(tree, "/api/models?") is None
 
 
 @pytest.mark.parametrize("status,message", [
@@ -231,3 +237,7 @@ def test_ollama_name_goes_through_the_route_rules():
         hf.ollama_ref("not-a-repo", "Q4_K_M")
     with pytest.raises(hf.HfError):
         hf.ollama_ref("a/b", "Q4 K")
+
+
+def test_count_int():
+    assert hf.count_int("12") == 12 and hf.count_int(None) == 0 and hf.count_int(-3) == 0 and hf.count_int("x") == 0

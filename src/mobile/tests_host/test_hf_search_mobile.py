@@ -340,9 +340,10 @@ def test_welcome_cell_opens_the_search_and_a_pick_counts_like_a_sign_in(tmp_path
     s = screen(**kwargs)
     rows = by_key(s.page_area.content)
     cell = rows["welcome-ondevice-hf-search"]
-    # on the "Run on this phone" heading's own line: page 1 keeps its height and its cells
+    # on the "Run on this phone" heading's own line (no "Run on" row here): page 1 keeps its height and its cells
     assert _texts(cell) == ["🔍 Hugging Face"] and cell.tooltip.startswith("Search Hugging Face")
     assert cell in rows["welcome-ondevice-heading"].controls
+    assert cell.height == 48 and "welcome-run-mode-box" not in rows  # a full tap target
     assert len(rows["welcome-ondevice"].controls) == len(presets.load_presets(kwargs["prefs"])) + \
         len(presets.CUSTOM_FAMILIES)
     flow = s.ondevice_flow()
@@ -362,8 +363,58 @@ def test_welcome_cell_opens_the_search_and_a_pick_counts_like_a_sign_in(tmp_path
     assert s.ondevice_key(presets.load_presets(kwargs["prefs"])[-1]) in rows  # its own cell, like any preset
 
 
+def test_welcome_link_shares_the_run_on_row_when_it_shows(tmp_path):
+    # with "Run on" (an OpenCL phone) the 48 dp link sits beside that dropdown, not on a taller heading line
+    from test_welcome_drawer_compact import _engine_kwargs, by_key, screen
+
+    kwargs, service, _engine = _engine_kwargs(tmp_path)
+    service.gpu_backend = "OpenCL"
+    s = screen(**kwargs)
+    rows = by_key(s.page_area.content)
+    cell = rows["welcome-ondevice-hf-search"]
+    assert cell.height == 48 and "welcome-ondevice-heading" not in rows
+    run_row = rows["welcome-run-mode-box"].content
+    assert run_row.controls[-1] is cell and run_row.controls[0].content is s.ondevice_flow().run_mode
+    assert "Run on this phone (no account needed)" in _texts(rows["welcome-ondevice-box"])
+    service.stop()
+
+
 def test_welcome_without_the_engine_keeps_the_plain_heading():
     from test_welcome_drawer_compact import by_key, screen
 
     rows = by_key(screen().page_area.content)
     assert "welcome-ondevice-hf-search" not in rows and "welcome-ondevice-heading" not in rows
+
+
+@pytest.mark.parametrize("name,core,phone", [
+    ("Qwen3.5-2B-UD-Q4_K_XL.gguf", "UD-Q4_K_XL", "Q4_K_XL"), ("x-TQ1_0.gguf", "TQ1_0", "TQ1_0"),
+    ("gpt-oss-20b-MXFP4.gguf", "MXFP4", "MXFP4"), ("Qwen3.5-2B-Q4_K_M.gguf", "Q4_K_M", "Q4_K_M"),
+    ("LFM2-350M-F16.gguf", "F16", "F16"), ("sub/odd-name.gguf", "", ""),
+])
+def test_one_quant_parser_for_the_desktop_search_and_the_phone(name, core, phone):
+    # presets.file_quant reads the shared hf.quant_label (only Unsloth's "UD-" mark is left out on the phone)
+    assert hf.quant_label(name) == core and presets.file_quant(name) == phone
+
+
+def test_a_full_presets_list_still_downloads_and_uses_the_pick_without_a_preset(tmp_path, fake_hf):
+    flow, prefs, service, used, asked = _flow(tmp_path)
+    rows = presets.load_presets(prefs)
+    rows += [dict(rows[0], name=f"Filler {n}", file=f"filler-{n}.gguf") for n in range(presets.MAX_PRESETS - len(rows))]
+    presets.save_presets(prefs, rows)
+    full = presets.load_presets(prefs)
+    assert len(full) == presets.MAX_PRESETS
+    said, picked = [], []
+    flow.notify = said.append
+
+    async def scenario():
+        flow.custom_used = picked.append
+        sheet, _tasks = await _run(flow, lambda: flow.open_hf_search())
+        await _run(flow, lambda: sheet.open_repo(sheet.results[0]))
+        await _run(flow, lambda: _by_key(sheet.body)["hf-quant-0"].on_click(None))
+        service.stop()
+
+    asyncio.run(scenario())
+    stem = service.registry.find(REPO, "Tiny-Q4_K_M.gguf")
+    assert asked and stem and used == [f"local/{stem}"] and picked == [f"local/{stem}"]
+    assert presets.load_presets(prefs) == full  # nothing added, nothing refused
+    assert any("not saved as one" in s for s in said) and not any("Keep it to" in s for s in said)

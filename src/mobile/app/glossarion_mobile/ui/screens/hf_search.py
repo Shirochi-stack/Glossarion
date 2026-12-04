@@ -195,7 +195,15 @@ class HfSearchSheet:
         self.flow.spawn(self._use(row))
 
     async def _use(self, row: dict) -> Optional[str]:
-        model = await self.flow.get_custom(row)
+        rows = self.flow.presets()
+        if len(rows) >= presets.MAX_PRESETS and not any(
+                str(r.get("repo") or "").casefold() == row["repo"].casefold() and r.get("file") == row.get("file")
+                for r in rows):
+            # a full presets list: used without a preset row, like the paste field without "Save as a preset"
+            self.flow.say(f"{presets.MAX_PRESETS} presets already: this model is not saved as one")
+            model = await self.flow.get_unsaved(row)
+        else:
+            model = await self.flow.get_custom(row)
         if model and self.on_used is not None:
             self.on_used(model)
         return model

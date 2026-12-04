@@ -267,8 +267,7 @@ class WelcomeScreen(Screen):
                 self._section("No account needed"),
                 ft.ResponsiveRow([self._keyless_row(provider, label) for provider, label in KEYLESS],
                                  spacing=8, run_spacing=4, key="welcome-keyless"),
-                self._ondevice_heading(),
-                self._ondevice_section(),
+                self._ondevice_section(),  # "Run on this phone": its heading, the cells, "🔍 Hugging Face"
                 self._section("Your own API key or a model on your PC"),
                 # the Model field above the key, with the PC's local host beside it (one row: page 1 still
                 # fits a 360 x 800 dp phone)
@@ -344,9 +343,11 @@ class WelcomeScreen(Screen):
 
     def _ondevice_content(self) -> ft.Control:
         flow = self.ondevice_flow()
+        heading = self._section("Run on this phone (no account needed)")
         if flow is None:
-            return ft.Row([ft.Text("On-device models", theme_style=ft.TextThemeStyle.BODY_SMALL),
-                           ReasonChip(reason="Model manager › On-device")], wrap=True, key="welcome-ondevice")
+            return ft.Column([heading, ft.Row([ft.Text("On-device models", theme_style=ft.TextThemeStyle.BODY_SMALL),
+                                               ReasonChip(reason="Model manager › On-device")],
+                                              wrap=True, key="welcome-ondevice")], spacing=2, tight=True)
         rows = flow.presets()
         suggested = self.suggested_ondevice(rows)
         from glossarion_mobile.services.local_llm.presets import CUSTOM_FAMILIES
@@ -354,13 +355,18 @@ class WelcomeScreen(Screen):
         cells = [self._ondevice_cell(flow, index, preset, preset.get("name") == suggested)
                  for index, preset in enumerate(rows)]
         cells.extend(self._custom_cell(flow, family) for family in CUSTOM_FAMILIES)
-        lines: list[ft.Control] = [ft.ResponsiveRow(cells, spacing=6, run_spacing=4, key="welcome-ondevice")]
-        if flow.run_mode_options():
+        run_row = bool(flow.run_mode_options())
+        # "🔍 Hugging Face" shares a row that is a 48 dp tap target already: "Run on" when it shows, else the heading
+        lines: list[ft.Control] = [heading if run_row else self._ondevice_heading(heading),
+                                   ft.ResponsiveRow(cells, spacing=6, run_spacing=4, key="welcome-ondevice")]
+        if run_row:
             # the Model manager's "Run on" dropdown and its Q4_0 hint; the mode's line, the layer slider and the
             # GPU fallback line stay in On-device settings to keep Welcome compact.
             section = flow._run_section(key_prefix="welcome")
             # the dropdown's floating label sits above its border: room so it clears the cells above
-            lines.extend(ft.Container(content=control, padding=ft.Padding.only(top=RUN_MODE_GAP),
+            lines.extend(ft.Container(content=ft.Row([ft.Container(content=control, expand=True), self._hf_link()],
+                                                     spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                                      padding=ft.Padding.only(top=RUN_MODE_GAP),
                                       key="welcome-run-mode-box") if control is flow.run_mode else control
                          for control in section if control is flow.run_mode or control is flow.gpu_swap_box)
         # what this render shows, read first: ``_npu_changed`` re-renders when a later notice differs from it
@@ -376,7 +382,7 @@ class WelcomeScreen(Screen):
         if note:
             lines.append(ft.Text(note, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
                                  key="welcome-model-local", max_lines=2, overflow=ft.TextOverflow.ELLIPSIS))
-        return ft.Column(lines, spacing=2, tight=True) if len(lines) > 1 else lines[0]
+        return ft.Column(lines, spacing=2, tight=True)
 
     def suggested_ondevice(self, rows: Sequence[dict]) -> Optional[str]:
         """Light, unless it is too big for this phone: then the biggest preset that fits."""
@@ -468,21 +474,24 @@ class WelcomeScreen(Screen):
             col={"xs": 12 // ONDEVICE_CELLS},
         )
 
-    def _ondevice_heading(self) -> ft.Control:
-        """"Run on this phone" with, where the app has the on-device engine, "🔍 Hugging Face" at its end:
-        the search sheet (``OnDeviceFlow.open_hf_search``) on the heading's own line, so page 1 keeps its
-        height; a picked quant joins the presets as its own cell and counts like a sign-in."""
-        heading = self._section("Run on this phone (no account needed)")
-        if self.ondevice_flow() is None:
-            return heading
-        heading.max_lines, heading.overflow = 1, ft.TextOverflow.ELLIPSIS  # one line beside the link at 360 dp
-        link = ft.Container(
+    def _hf_link(self) -> ft.Control:
+        """"🔍 Hugging Face": the search sheet (``OnDeviceFlow.open_hf_search``); a picked quant joins the presets
+        as its own cell and counts like a sign-in. A full 48 dp tap target (the text alone is ~20 dp tall), so it
+        sits in a row that is that tall anyway ("Run on", or the heading's own row): page 1 keeps its height."""
+        from glossarion_mobile.ui.tokens import SIZES
+
+        return ft.Container(
             content=ft.Text(HF_SEARCH_LINK, theme_style=ft.TextThemeStyle.LABEL_MEDIUM,
                             color=ft.Colors.PRIMARY, weight=ft.FontWeight.W_600, max_lines=1),
-            padding=ft.Padding.symmetric(horizontal=8, vertical=2), border_radius=8, ink=True,
+            height=SIZES["hit_target"], alignment=ft.Alignment.CENTER,
+            padding=ft.Padding.symmetric(horizontal=8), border_radius=8, ink=True,
             tooltip="Search Hugging Face for a GGUF model to run on this phone",
             on_click=lambda e: self.open_hf_search(e), key="welcome-ondevice-hf-search")
-        return ft.Row([ft.Container(content=heading, expand=True), link], spacing=4,
+
+    def _ondevice_heading(self, heading: ft.Text) -> ft.Control:
+        """"Run on this phone" with "🔍 Hugging Face" at the end of its line (no "Run on" row to share)."""
+        heading.max_lines, heading.overflow = 1, ft.TextOverflow.ELLIPSIS  # one line beside the link at 360 dp
+        return ft.Row([ft.Container(content=heading, expand=True), self._hf_link()], spacing=4,
                       vertical_alignment=ft.CrossAxisAlignment.CENTER, key="welcome-ondevice-heading")
 
     def open_hf_search(self, e: Any = None) -> Any:

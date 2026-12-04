@@ -1110,6 +1110,17 @@ class OnDeviceFlow:
         self._render_gpu_swap()
         return model
 
+    async def get_unsaved(self, row: dict) -> Optional[str]:
+        """A quant to run without a preset row (the Hugging Face search when the presets list is full): the same
+        download question, download, load and use as Add from Hugging Face without "Save as a preset"."""
+        try:
+            stem = await self.fetch(hf.HfRef(row["repo"], row.get("file") or None))
+            if stem and await self.activate(stem):
+                return f"local/{stem}"
+        except _Failed as exc:
+            self.say(str(exc))
+        return None
+
     def other_models(self, preset_rows: Optional[list] = None) -> tuple:
         """What no preset row shows: ``([(stem, registry entry)], [(key, running or paused DownloadState)])``
         (user-added Hugging Face files, and their downloads)."""

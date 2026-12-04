@@ -102,6 +102,8 @@ class HfSearchDialog(QDialog):
     picked ("Use with Ollama" accepts the dialog; Close leaves it None)."""
 
     RESULT_COLUMNS = ("Repository", "Downloads", "Likes", "Updated", "Sizes")
+    #: the results column each ``hf.SORTS`` key orders by (Trending: none, the API's order)
+    SORT_COLUMNS = {"downloads": 1, "likes": 2, "updated": 3}
     FILE_COLUMNS = ("Quant", "Size", "Fit on this PC", "File")
 
     def __init__(self, parent=None, on_use: Optional[Callable[[str], Any]] = None, query: str = "",
@@ -122,6 +124,7 @@ class HfSearchDialog(QDialog):
         self._models: dict = {}  # repo -> hf.HfModel
         self._prefetch: list = []
         self._prefetching = False
+        self._listing_running: set = set()  # repos with a listing job in flight (detail or prefetch)
         self._hardware: dict = {}
         self._build(query)
         self.resize(1120, 600)
@@ -176,6 +179,8 @@ class HfSearchDialog(QDialog):
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         for column in range(1, len(self.RESULT_COLUMNS)):
             header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self._header_clicked)
         self.results.itemSelectionChanged.connect(self._result_selected)
         splitter.addWidget(self.results)
 
@@ -279,9 +284,12 @@ class HfSearchDialog(QDialog):
             return
         if kind in ("detail", "prefetch"):
             repo = extra
+            self._listing_running.discard(repo)
             if error:
                 if error != "Cancelled":
                     self._listing_errors[repo] = error
+                elif repo == self.selected_repo() and repo not in self._listings:
+                    QTimer.singleShot(0, self._result_selected)  # cancelled with an old search: list it again
             else:
                 self._listings[repo] = result
                 self._listing_errors.pop(repo, None)
@@ -306,6 +314,7 @@ class HfSearchDialog(QDialog):
         self.more_button.setEnabled(False)
         query = self.query_edit.text().strip()
         sort = self.sort_combo.currentData() or "downloads"
+        self._match_sort(sort)
         self.status_label.setText(f"Searching Hugging Face for “{query}”…" if query
                                   else "Loading the most popular GGUF models…")
         cancel = self._search_cancel
@@ -314,6 +323,23 @@ class HfSearchDialog(QDialog):
             return hf.search_models(query, sort=sort, cancel=cancel)
 
         self._start(_job(("search", self._generation, (query, sort)), task))
+
+    def _match_sort(self, sort: str) -> None:
+        """Order the results like the chosen Hugging Face sort: its column, descending; Trending has no
+        column, so the list keeps the API's order until a column header is clicked."""
+        column = self.SORT_COLUMNS.get(sort)
+        if column is None:
+            self.results.setSortingEnabled(False)
+            self.results.header().setSortIndicator(-1, Qt.DescendingOrder)
+        else:
+            self.results.setSortingEnabled(True)
+            self.results.sortByColumn(column, Qt.DescendingOrder)
+
+    def _header_clicked(self, column: int) -> None:
+        """A header click in the API's own order (Trending) sorts by that column, like with the other sorts."""
+        if not self.results.isSortingEnabled():
+            self.results.setSortingEnabled(True)
+            self.results.sortByColumn(column, Qt.DescendingOrder)
 
     def load_more(self) -> None:
         if not self._next_url:
@@ -331,6 +357,7 @@ class HfSearchDialog(QDialog):
         if not append:
             self.results.clear()
             self._models.clear()
+        sorting = self.results.isSortingEnabled()
         self.results.setSortingEnabled(False)
         for model in page.results:
             if model.repo in self._models:
@@ -338,7 +365,7 @@ class HfSearchDialog(QDialog):
             self._models[model.repo] = model
             self.results.addTopLevelItem(self._result_item(model))
             self._prefetch.append(model.repo)
-        self.results.setSortingEnabled(True)
+        self.results.setSortingEnabled(sorting)
         self._next_url = page.next_url
         self.more_button.setEnabled(bool(page.next_url))
         total = self.results.topLevelItemCount()
@@ -367,9 +394,10 @@ class HfSearchDialog(QDialog):
             return
         while self._prefetch:
             repo = self._prefetch.pop(0)
-            if repo in self._listings or repo in self._listing_errors:
+            if repo in self._listings or repo in self._listing_errors or repo in self._listing_running:
                 continue
             self._prefetching = True
+            self._listing_running.add(repo)
             cancel = self._prefetch_cancel
             self._start(_job(("prefetch", self._generation, repo),
                              lambda _p, r=repo: hf.list_repo(hf.HfRef(r), cancel=cancel)))
@@ -427,6 +455,9 @@ class HfSearchDialog(QDialog):
         self._detail_cancel = threading.Event()
         cancel = self._detail_cancel
         self.files.addTopLevelItem(QTreeWidgetItem(["", "", "", "Listing GGUF files…"]))
+        if repo in self._listing_running:
+            return  # a size lookup is listing it already; its answer fills this pane
+        self._listing_running.add(repo)
         self._start(_job(("detail", self._generation, repo),
                          lambda _p: hf.list_repo(hf.HfRef(repo), cancel=cancel)))
 
@@ -497,8 +528,12 @@ class HfSearchDialog(QDialog):
             return "Gated repository: Ollama cannot download it without a Hugging Face sign-in"
         if file.split:
             return "Split GGUF files cannot be pulled by Ollama"
-        if not hf.quant_label(file.name):
+        quant = hf.quant_label(file.name)
+        if not quant:
             return "This file names no quant Ollama can pick"
+        listing = self._listings.get(repo)
+        if listing is not None and sum(hf.quant_label(f.name) == quant for f in listing.files) > 1:
+            return f"Several files in this repository are {quant}: Ollama could pull any of them"
         return None
 
     def _update_use_button(self) -> None:
@@ -643,5 +678,10 @@ class HfSearchComboItem(QObject):
         """The entry was picked: the previous model comes back, then the search opens."""
         previous = str(self.previous_model() or "")
         self.remove()
+        # back on the previous model's row (removing the entry left the index on a neighbour), so the arrow
+        # keys and the wheel step from it; a typed model that is not in the list only sets the text
+        row = self.combo.findText(previous)
+        if row >= 0:
+            self.combo.setCurrentIndex(row)
         self.combo.setCurrentText(previous)
         QTimer.singleShot(0, self.on_search)

@@ -411,3 +411,116 @@ def test_welcome_get_started_saves_and_keeps_the_page_four_model(qapp, monkeypat
     assert owner.config["glossary_mode_dialog_shown"] is True
     assert owner.config["auto_glossary_mode"] == "balanced"
     assert owner.model_var == "search/gemini" and owner.saves
+
+
+# ---- review fixes --------------------------------------------------------------------------------------
+
+
+def _shown_repos(dialog):
+    return [dialog.results.topLevelItem(i).data(0, Qt.UserRole + 1) for i in range(dialog.results.topLevelItemCount())]
+
+
+def test_results_follow_the_chosen_sort(qapp, hub):
+    # "Recently updated" / "Trending": Hugging Face's order, not re-sorted by downloads
+    hub.pages[0] = [hf_model("a/newest-GGUF", 5, 1, "2026-12-01T00:00:00.000Z"),
+                    hf_model("b/older-GGUF", 500, 90, "2026-01-01T00:00:00.000Z")]
+    dialog = hsd.HfSearchDialog(None, auto_search=False)
+    for key, expected in (("updated", ["a/newest-GGUF", "b/older-GGUF"]), ("trending", ["a/newest-GGUF", "b/older-GGUF"]),
+                          ("downloads", ["b/older-GGUF", "a/newest-GGUF"]), ("likes", ["b/older-GGUF", "a/newest-GGUF"])):
+        dialog.sort_combo.blockSignals(True)
+        dialog.sort_combo.setCurrentIndex(dialog.sort_combo.findData(key))
+        dialog.sort_combo.blockSignals(False)
+        dialog.results.clear()
+        dialog.search()
+        assert wait_for(lambda: dialog.results.topLevelItemCount() == 2), key
+        assert _shown_repos(dialog) == expected, key
+        assert dialog.results.isSortingEnabled() is (key != "trending"), key
+    # Trending: a header click still sorts
+    dialog.sort_combo.setCurrentIndex(dialog.sort_combo.findData("trending"))
+    assert wait_for(lambda: dialog.results.topLevelItemCount() == 2 and not dialog.results.isSortingEnabled())
+    dialog._header_clicked(1)
+    assert _shown_repos(dialog) == ["b/older-GGUF", "a/newest-GGUF"]
+
+
+def hf_model(repo, downloads, likes, modified):
+    from test_hf_search_core import _model
+
+    entry = _model(repo, downloads, likes)
+    entry["lastModified"] = modified
+    return entry
+
+
+def test_a_quant_two_files_share_cannot_be_used(qapp, hub):
+    hub.tree.append({"type": "file", "path": "Qwen3.5-2B-Instruct-Q4_K_M.gguf", "size": 1,
+                     "lfs": {"oid": "d" * 64, "size": int(1.3 * GIB)}})
+    dialog = hsd.HfSearchDialog(None, query="qwen", auto_search=False)
+    dialog.search()
+    assert wait_for(lambda: dialog.files.topLevelItemCount() == 3)
+    q4 = [dialog.files.topLevelItem(i) for i in range(3) if dialog.files.topLevelItem(i).text(0) == "Q4_K_M"]
+    assert len(q4) == 2
+    dialog.files.setCurrentItem(q4[0])
+    assert not dialog.use_button.isEnabled() and "Several files" in dialog.use_button.toolTip()
+    q8 = next(dialog.files.topLevelItem(i) for i in range(3) if dialog.files.topLevelItem(i).text(0) == "Q8_0")
+    dialog.files.setCurrentItem(q8)
+    assert dialog.use_button.isEnabled()
+
+
+def test_the_selected_repo_is_listed_once(qapp, hub):
+    # the first result's size lookup and its details share one listing (one revision request)
+    dialog = hsd.HfSearchDialog(None, query="qwen", auto_search=False)
+    dialog.search()
+    assert wait_for(lambda: dialog.selected_file() is not None)
+    assert wait_for(lambda: not dialog._listing_running and not dialog._prefetching)
+    revisions = [p for p in hub.requests if "Qwen3.5-2B-GGUF/revision" in p]
+    assert len(revisions) == 1, hub.requests
+
+
+def test_choosing_the_entry_puts_the_index_back_on_the_previous_model(qapp):
+    combo = _combo(ITEMS, "claude-sonnet-5")
+    item = hsd.HfSearchComboItem(combo, lambda: None, lambda: "claude-sonnet-5")
+    item.ensure_present()
+    combo.setCurrentIndex(item.index())
+    item.chosen()
+    assert combo.currentIndex() == ITEMS.index("claude-sonnet-5") and combo.currentText() == "claude-sonnet-5"
+    typed = _combo(ITEMS, "my-own/model")  # not in the list: only the text comes back
+    other = hsd.HfSearchComboItem(typed, lambda: None, lambda: "my-own/model")
+    other.ensure_present()
+    typed.setCurrentIndex(other.index())
+    other.chosen()
+    assert typed.currentText() == "my-own/model" and other.index() == -1
+
+
+def test_sign_in_without_a_route_model_falls_back_to_the_catalog_or_says_so(qapp, monkeypatch):
+    import model_options
+
+    owner = FakeOwner(models=["gpt-5", "authnan/"])
+    page = wmp.WelcomeModelPage(owner)
+    monkeypatch.setattr(model_options, "get_model_options", lambda: ["authnan/", "authds/flash", "search/gemini"])
+    assert page.first_model("authds/") == "authds/flash"
+    page.sign_in("authds")
+    assert owner.model_var == "authds/flash" and owner.clicked == ["_authds_login_clicked"]
+    assert page.use_keyless("search/gemini") == "search/gemini"
+    page.sign_in("authnan")  # only the bare prefix exists: the model stays, the page says why
+    assert owner.model_var == "search/gemini" and owner.clicked[-1] == "_authnan_login_clicked"
+    assert "No authnan/ model found" in page.current_label.text()
+    assert page.use_keyless("authchatgpt/") is None
+    assert "No authchatgpt/ model found" in page.current_label.text()
+
+
+def test_ollama_install_progress_goes_over_an_open_modal_window(qapp, monkeypatch):
+    from ollama_settings_dialog import OllamaRouteButtonController
+
+    owner = FakeOwner()
+    modal = QDialog()
+    button = QPushButton()
+    controller = OllamaRouteButtonController(button, owner, lambda: "ollamapull/qwen3.5:2b", owner)
+    monkeypatch.setattr(controller, "_start_job", lambda *a, **k: None)
+    monkeypatch.setattr(QApplication, "activeModalWidget", staticmethod(lambda: modal))
+    controller._begin_install()
+    assert controller._progress_dialog.parent() is modal  # the welcome dialog: its Cancel can be clicked
+    controller._progress_dialog.close()
+    monkeypatch.setattr(QApplication, "activeModalWidget", staticmethod(lambda: None))
+    controller._progress_dialog = None
+    controller._begin_install()
+    assert controller._progress_dialog.parent() is owner  # no modal window: the main window, as before
+    controller._progress_dialog.close()
