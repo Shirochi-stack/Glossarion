@@ -29,7 +29,7 @@ from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subti
 from glossarion_mobile.ui.components.sheet import compact_or_fitted, fits_compact, page_width, sheet_frame, text_height
 from glossarion_mobile.ui.theme import icon_data
 
-__all__ = ["ActionItem", "ActionSheet"]
+__all__ = ["ActionItem", "ActionSheet", "action_tile", "explain_item"]
 
 
 @dataclass
@@ -40,6 +40,33 @@ class ActionItem:
     destructive: bool = False
     disabled_reason: Optional[str] = None  # shown as a ReasonChip; the row is disabled
     key: Optional[str] = None
+
+
+def action_tile(item: ActionItem, on_click: Callable[[Any], Any], **tile: Any) -> ft.ListTile:
+    """One action row (the sheet's rows; the Reader's Settings page lists the same items). A disabled item keeps an
+    enabled row (Flet disables every child of a disabled ListTile, so its ReasonChip would never open): muted label,
+    and ``on_click`` decides what a tap does (the sheet shows the reason, ``explain_item``)."""
+    unavailable = item.disabled_reason is not None
+    color = ft.Colors.ON_SURFACE_VARIANT if unavailable else (ft.Colors.ERROR if item.destructive else None)
+    return ft.ListTile(
+        title=ft.Text(item.label, color=color),
+        subtitle=reason_subtitle(ReasonChip(reason=item.disabled_reason)) if unavailable else None,
+        leading=ft.Icon(icon_data(item.icon), color=color) if item.icon is not None else None,
+        on_click=on_click,
+        min_height=tile.pop("min_height", tokens.SIZES["hit_target"]),
+        key=item.key or item.label,
+        **tile,
+    )
+
+
+def explain_item(page: Any, item: ActionItem) -> Any:
+    """A tap on an unavailable item: its reason (the InfoSheet the ReasonChip opens)."""
+    from glossarion_mobile.ui.components.info_sheet import InfoSheet
+
+    sheet = InfoSheet(title=item.label, body=str(item.disabled_reason or ""))
+    if page is not None:
+        sheet.show(page)
+    return sheet
 
 
 class ActionSheet:
@@ -110,18 +137,7 @@ class ActionSheet:
             self.dialog.on_dismiss = self._on_dismiss
 
     def _tile(self, item: ActionItem) -> ft.ListTile:
-        # A disabled item keeps an enabled row (Flet disables every child of a disabled ListTile, so its
-        # ReasonChip would never open): muted label, and a tap shows the reason instead of selecting.
-        unavailable = item.disabled_reason is not None
-        color = ft.Colors.ON_SURFACE_VARIANT if unavailable else (ft.Colors.ERROR if item.destructive else None)
-        return ft.ListTile(
-            title=ft.Text(item.label, color=color),
-            subtitle=reason_subtitle(ReasonChip(reason=item.disabled_reason)) if unavailable else None,
-            leading=ft.Icon(icon_data(item.icon), color=color) if item.icon is not None else None,
-            on_click=lambda e, it=item: self._on_select(e, it),
-            min_height=tokens.SIZES["hit_target"],
-            key=item.key or item.label,
-        )
+        return action_tile(item, lambda e, it=item: self._on_select(e, it))
 
     def estimated_height(self, width: float) -> float:
         """Upper estimate (dp, at 200 % text) of the header, rows and Cancel at ``width``."""
@@ -176,13 +192,8 @@ class ActionSheet:
 
     def explain(self, item: ActionItem) -> Any:
         """Tap on an unavailable item: its reason (the InfoSheet the ReasonChip opens)."""
-        from glossarion_mobile.ui.components.info_sheet import InfoSheet
-
         self.explained = item
-        sheet = InfoSheet(title=item.label, body=str(item.disabled_reason or ""))
-        if self._page is not None:
-            sheet.show(self._page)
-        return sheet
+        return explain_item(self._page, item)
 
     def item(self, label: str) -> ActionItem:
         for candidate in self.items:

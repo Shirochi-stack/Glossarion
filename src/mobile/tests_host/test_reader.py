@@ -1100,11 +1100,13 @@ def test_reader_screen_opens_natively_and_handles_page_events(novel):
         assert screen.selection.visible and screen.selection.text == "rain"
         assert screen.selection.web_chip.label.value == "Define on web"
         screen.handle_payload({"type": "selrect", "seq": 6, "doc": "d1", "x": 0.2, "y": 0.5, "w": 0.1, "h": 0.03})
-        from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT
+        from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, SEL_HANDLE_CLEARANCE, TOP_BAR_HEIGHT
 
-        # the page area sits between the bars: the rect is a fraction of it, moved down by the top bar
+        # the page area sits between the bars: the rect is a fraction of it, moved down by the top bar; the chips
+        # go under the selection (the system text toolbar takes the space above it)
         page_height = 860 - TOP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT
-        assert screen.selection.container.top == pytest.approx(TOP_BAR_HEIGHT + 0.5 * page_height - 60)
+        assert screen.selection.container.top == pytest.approx(TOP_BAR_HEIGHT + 0.53 * page_height
+                                                               + SEL_HANDLE_CLEARANCE)
         screen.handle_payload({"type": "selection", "seq": 7, "text": "", "doc": "d1"})
         assert not screen.selection.visible
         screen.handle_payload({"type": "scale", "seq": 8, "scale": 1.3, "chapter": 1})  # +2 pt, saved
@@ -1169,8 +1171,10 @@ def test_reader_settings_scopes_and_resume(novel):
         assert screen.deps.prefs.reader_book_settings("ab12cd34ef56") == {"line_spacing": 2.4}
         screen._apply_settings({"tap_zones": False, "keep_screen_on": False}, "all")
         screen._flush_style()
-        assert screen.deps.prefs.get("reader_prefs") == {"version": rm.READER_PREFS_VERSION, "tap_zones": False,
-                                                         "keep_screen_on": False}
+        stored = dict(screen.deps.prefs.get("reader_prefs"))
+        # the card's recent circles (the colour themes picked above, newest first) live beside the switches
+        assert stored.pop("recent_styles") == ["t:Sepia", "t:Forest"]
+        assert stored == {"version": rm.READER_PREFS_VERSION, "tap_zones": False, "keep_screen_on": False}
         await screen.set_mode(rm.TRANSLATED)
         assert screen.session.flavor == rm.TRANSLATED and screen.index == 1  # stays on the resumed chapter
         screen.dispose()
@@ -1368,9 +1372,11 @@ def test_fallback_page_live_panel_aa_sheet_and_drawer():
     assert changes == [({"font_size": 32}, "all"),
                        ({"theme": 5, "follow_app_theme": False, "style_preset": ""}, "all")]
     assert [t.key for t in sheet.flow_row.controls] == ["aa-flow-single_page", "aa-flow-scroll", "aa-flow-all_scroll"]
-    assert [c.key for c in sheet.swatch_row.controls] == ["aa-theme-book"]  # no presets given: Book only
-    styled = AaSheet(rm.ReaderSettings(), DESKTOP_THEMES, presets=[{"name": "Rose", "bg": "#2e1a2e", "fg": "#fff"}])
-    assert len(styled.swatch_row.controls) == 2 and styled.swatch_row.controls[1].bgcolor == "#2e1a2e"
+    # no presets and no book style: Default (the first colour theme), then the other colour themes that fit
+    assert [c.key for c in sheet.swatch_row.controls] == ["aa-theme-book"] + [f"aa-theme-{i}" for i in range(1, 5)]
+    styled = AaSheet(rm.ReaderSettings(style_preset="Rose"), DESKTOP_THEMES,
+                     presets=[{"name": "Rose", "bg": "#2e1a2e", "fg": "#fff"}])
+    assert len(styled.swatch_row.controls) == 5 and styled.swatch_row.controls[1].bgcolor == "#2e1a2e"
     tablet = AaSheet(rm.ReaderSettings(), DESKTOP_THEMES, double_allowed=True)
     assert "aa-flow-double_page" in [t.key for t in tablet.flow_row.controls]
 

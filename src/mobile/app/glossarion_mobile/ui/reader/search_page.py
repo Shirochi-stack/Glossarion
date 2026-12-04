@@ -1,11 +1,12 @@
-"""ReaderSearchSheet (UI_SPEC §3.11 "Search", §5.8).
+"""ReaderSearchPage (UI_SPEC §3.11 "Search", §5.8): the Reader's search, opened at the top like Lithium's.
 
-A ``BottomSheet`` with the field "Search across book…" and the matches as rows
-(chapter title + excerpt of ±34 characters). Typing is debounced 650 ms (the
-desktop ``_SEARCH_DEBOUNCE_MS``); the search itself is the shared
-``reader_doc.search_chapters`` run on a worker thread by the Reader, which
-delivers rows in batches of 120 (``add_batch``). Tapping a row closes the
-sheet and the Reader jumps to the chapter and highlights that occurrence.
+A full-screen page over the Reader (``ReaderScreen.push_page``), in the page's colours: the top bar turns into a
+search bar (back arrow, a borderless "Search" field that takes the focus and the keyboard at once, ✕ to clear it)
+and the matches fill the screen under it, above the keyboard, as rows (chapter title + excerpt of ±34
+characters). Typing is debounced 650 ms (the desktop ``_SEARCH_DEBOUNCE_MS``); the search itself is the shared
+``reader_doc.search_chapters`` run on a worker thread by the Reader, which delivers rows in batches of 120
+(``add_batch``). Tapping a row closes the page and the Reader jumps to the chapter and highlights that
+occurrence; Back (the arrow or the system back) closes it with the Reader where it was.
 States: ``idle`` · ``searching`` · ``results`` · ``none``.
 """
 
@@ -18,24 +19,25 @@ import flet as ft
 
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components._handlers import call_handler
-from glossarion_mobile.ui.components.dialogs import close_dialog
+from glossarion_mobile.ui.reader.pages import ReaderPage
+from glossarion_mobile.ui.theme import HIT_TARGET
 
-__all__ = ["ReaderSearchSheet", "SEARCH_DEBOUNCE", "SEARCH_HINT"]
+__all__ = ["ReaderSearchPage", "SEARCH_DEBOUNCE", "SEARCH_HINT"]
 
 SEARCH_DEBOUNCE = 0.65
-SEARCH_HINT = "Search across book…"
+SEARCH_HINT = "Search"
 MAX_ROWS = 2000
 
 
-class ReaderSearchSheet:
+class ReaderSearchPage(ReaderPage):
     def __init__(
         self,
         *,
         on_search: Callable[[int, str], Any],  # (search id, query): start a search; rows arrive via add_batch
         on_pick: Callable[[Mapping[str, Any]], Any],
+        on_close: Optional[Callable[[Any], Any]] = None,
         unavailable_reason: Optional[str] = None,
         debounce: float = SEARCH_DEBOUNCE,
-        height: Optional[float] = None,
         initial_query: str = "",
     ) -> None:
         self.on_search = on_search
@@ -46,37 +48,39 @@ class ReaderSearchSheet:
         self.state = "idle"
         self.rows: list[dict] = []
         self._timer: Optional[asyncio.TimerHandle] = None
-        self._page: Any = None
         self.field = ft.TextField(
             hint_text=SEARCH_HINT,
             value=initial_query,
             autofocus=True,
-            prefix_icon=ft.Icons.SEARCH,
+            border=ft.InputBorder.NONE,
+            dense=True,
+            expand=True,
+            text_size=18,
             on_change=self._on_change,
             on_submit=lambda e: self.start(e.control.value),
             disabled=unavailable_reason is not None,
-            dense=True,
             key="reader-search-field",
         )
+        self.clear_button = ft.IconButton(icon=ft.Icons.CLOSE, tooltip="Clear", size_constraints=HIT_TARGET,
+                                          visible=bool(initial_query), on_click=lambda e: self.clear(),
+                                          key="reader-search-clear")
         self.status = ft.Text(unavailable_reason or "", theme_style=ft.TextThemeStyle.LABEL_MEDIUM,
                               color=ft.Colors.ON_SURFACE_VARIANT, key="reader-search-status")
         self.progress = ft.ProgressBar(height=2, visible=False)
         self.results = ft.ListView(controls=[], expand=True, spacing=0, key="reader-search-results")
-        body = ft.Container(
-            padding=ft.Padding.only(left=16, right=16, bottom=8),
-            content=ft.Column([self.field, self.progress, self.status, self.results], spacing=6, expand=True),
-        )
-        self.sheet = ft.BottomSheet(
-            content=ft.Container(content=body, height=min(620.0, (height or 800) * 0.8)),
-            show_drag_handle=True,
-            scrollable=False,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-        )
+        body = ft.Column([self.progress,
+                          ft.Container(content=self.status, padding=ft.Padding.only(left=16, right=16, top=4)),
+                          self.results], spacing=4, expand=True)
+        super().__init__(body=body, on_close=on_close, title_control=self.field, actions=[self.clear_button],
+                         key="reader-search-page")
 
     # ---- searching ---------------------------------------------------------------------------
 
     def _on_change(self, e: Any) -> None:
         text = str(e.control.value or "")
+        if self.clear_button.visible != bool(text):
+            self.clear_button.visible = bool(text)
+            self._push(self.clear_button)
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -155,25 +159,29 @@ class ReaderSearchSheet:
         )
 
     def _pick(self, row: dict) -> None:
-        self.close()
+        self.close()  # the Reader takes the page off first, then jumps
         call_handler(self.on_pick, row)
 
     # ---- visibility --------------------------------------------------------------------------
 
-    def show(self, page: Any) -> None:
-        self._page = page
-        page.show_dialog(self.sheet)
+    def clear(self) -> None:
+        """✕: an empty field (the keyboard stays), no results."""
+        self.field.value = ""
+        self.clear_button.visible = False
+        self.push(self.field, self.clear_button)
+        self.start("")
+        try:
+            asyncio.ensure_future(self.field.focus())
+        except Exception:  # no loop / not mounted (host tests)
+            pass
 
-    def close(self) -> None:
+    def did_close(self) -> None:
+        super().did_close()
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
-        close_dialog(self._page, self.sheet)
+        self.search_id += 1  # a search still running stops at its next batch (``is_current``)
 
     @staticmethod
     def _push(*controls: Any) -> None:
-        for control in controls:
-            try:
-                control.update()
-            except Exception:
-                pass
+        ReaderPage.push(*controls)

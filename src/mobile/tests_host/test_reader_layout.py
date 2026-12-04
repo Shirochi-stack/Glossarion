@@ -148,7 +148,8 @@ def test_page_sits_in_a_safe_area_and_the_chrome_stays_edge_to_edge():
     assert isinstance(top_safe, ft.SafeArea) and top_safe.avoid_intrusions_bottom is False
     assert isinstance(bottom_safe, ft.SafeArea) and bottom_safe.avoid_intrusions_top is False
     assert screen.stack.controls[1:] == [screen.settings_scrim, screen.top_slot, screen.bottom_slot,
-                                         screen.settings_slot, screen.selection.container, screen.loading]
+                                         screen.settings_slot, screen.selection.container, screen.loading,
+                                         screen.page_layer]  # the full-screen pages (Settings, Themes, Search) last
     # every page the Reader shows goes into page_slot, so it is always inside the SafeArea
     screen._show_error("x")
     assert screen.stack.controls[0] is area and area.content is screen.page_slot
@@ -199,18 +200,24 @@ def test_selection_chips_float_next_to_the_selection_on_the_inset_page():
     mapped = screen._stack_rect(rect)
     top, height = 52 + TOP_BAR, 815 - BARS  # the page area: below the status bar and the top bar
     assert mapped == pytest.approx((0.1, (top + 0.5 * height) / 915, 0.4, 0.05 * height / 915))
-    assert SelectionChipRow._top_for(mapped, 915, top) == pytest.approx(top + 0.5 * height - 60)
+    from glossarion_mobile.ui.reader.chrome import (SEL_HANDLE_CLEARANCE, SEL_ROW_HEIGHT,
+                                                    SEL_SYSTEM_TOOLBAR_CLEARANCE)
+
+    # below the selection, under its drag handles: the system text toolbar takes the space above it
+    assert SelectionChipRow._top_for(mapped, 915, top) == pytest.approx(top + 0.55 * height + SEL_HANDLE_CLEARANCE)
     # the page's events: the selection, then its rect (the extras stamp their page id)
     screen.current_doc = "d1"
     screen.deduper.set_document("d1", 0)
     screen.handle_payload({"type": "sel", "seq": 1, "text": "검", "chapter": 0})
     assert screen.selection.visible
     screen.handle_payload({"t": "selrect", "seq": 2, "doc": "d1", "x": 0.1, "y": 0.9, "w": 0.4, "h": 0.03})
-    selection_bottom = top + 0.93 * height
-    assert screen.selection.container.top == pytest.approx(top + 0.9 * height - 60)
-    assert screen.selection.container.top < selection_bottom < 915 - 48  # above the navigation bar
+    selection_top = top + 0.9 * height
+    # no room below: above the selection, clear of the system toolbar that sits right over it
+    assert screen.selection.container.top == pytest.approx(selection_top - SEL_SYSTEM_TOOLBAR_CLEARANCE
+                                                           - SEL_ROW_HEIGHT)
+    assert screen.selection.container.top + SEL_ROW_HEIGHT + 48 < selection_top
     screen.handle_payload({"t": "selrect", "seq": 3, "doc": "d1", "x": 0, "y": 0.01, "w": 1, "h": 0.04})
-    assert screen.selection.container.top == pytest.approx(top + 0.05 * height + 12)  # below a selection at the top
+    assert screen.selection.container.top == pytest.approx(top + 0.05 * height + SEL_HANDLE_CLEARANCE)
 
 
 @needs_flet

@@ -1,8 +1,10 @@
-"""The Reader's bars stay until a centre tap (no auto-hide), and a wide (unfolded foldable) screen is a
+"""The Reader's bars: a centre tap shows / hides them and they hide after "Hide bars after" (the Reader's
+timer, 4 s by default; the bars have none of their own), and a wide (unfolded foldable) screen is a
 real reader: the Chapters button is in the top bar at every width and opens a side panel that can be shown
 and hidden.
 
-Owner reports: (1) the bars faded out by themselves without a tap (the 1 s auto-hide is gone); (2) on an unfolded Galaxy Z Fold (about 2176x1812 px, an 800-900 dp wide, nearly square
+Owner reports: (1) the bars faded out by themselves without a tap (the 1 s auto-hide went; v9.15.x brought
+back a 4 s one with a setting, see test_reader_settings_pages.py); (2) on an unfolded Galaxy Z Fold (about 2176x1812 px, an 800-900 dp wide, nearly square
 screen) the Reader kept the chapters list hidden and did not behave like a regular reader.
 
 Run from src/mobile (mobile venv):
@@ -49,20 +51,20 @@ def _chrome():
     from glossarion_mobile.ui.reader.chrome import ReaderChrome
 
     noop = lambda *a: None  # noqa: E731
-    return ReaderChrome(on_back=noop, on_mode=noop, on_search=noop, on_more=noop, on_chapters=noop,
-                        on_settings=noop, on_slider=noop)
+    return ReaderChrome(on_back=noop, on_mode=noop, on_search=noop, on_chapters=noop, on_settings=noop,
+                        on_slider=noop)
 
 
 # ---- the bars stay until a centre tap --------------------------------------------------------------------
 
 
 @needs_flet
-def test_the_bars_do_not_hide_by_themselves():
-    """Owner report (v9.15.26): the menu faded out without a tap. The bars now wait for a centre tap."""
+def test_the_bars_themselves_never_hide_without_the_reader():
+    """The bars have no timer of their own: the Reader hides them ("Hide bars after", ``ReaderScreen._hide_loop``)."""
     async def scenario():
         chrome = _chrome()
         chrome.set_visible(True)
-        await asyncio.sleep(1.6)  # longer than the old 1 s auto-hide plus its fade
+        await asyncio.sleep(1.6)
         assert chrome.visible and chrome.top.visible and chrome.bottom.visible
         assert chrome.top.opacity == 1.0 and not chrome.top.ignore_interactions
         for name in ("auto_hide", "arm", "hold", "release", "touch"):
@@ -83,7 +85,7 @@ def test_the_bars_stay_through_page_events_and_a_centre_tap_toggles_them():
         assert screen.chrome.visible
         screen.handle_payload({"type": "page", "seq": 1, "page": 1, "count": 6, "chapter": 0})  # a swipe
         await asyncio.sleep(1.4)
-        assert screen.chrome.visible  # a swipe neither hides nor re-arms anything
+        assert screen.chrome.visible  # a swipe restarts the 4 s wait (it never hides the bars by itself)
         screen.handle_payload({"type": "tap", "seq": 2, "chapter": 0})  # the centre tap
         assert not screen.chrome.visible
         await asyncio.sleep(0.4)
@@ -96,11 +98,13 @@ def test_the_bars_stay_through_page_events_and_a_centre_tap_toggles_them():
 
 
 @needs_flet
-def test_the_reader_has_no_auto_hide_setting_or_delay():
+def test_the_auto_hide_is_the_readers_with_a_setting():
     from glossarion_mobile.ui.reader import chrome as chrome_module
+    from glossarion_mobile.ui.reader import model as rm
     from glossarion_mobile.ui.reader import reader_view
 
     assert not hasattr(reader_view, "CHROME_AUTO_HIDE") and not hasattr(chrome_module, "AUTO_HIDE_SECONDS")
+    assert rm.MOBILE_DEFAULTS["hide_bars_after"] == 4 and rm.HIDE_BARS_CHOICES == (0, 3, 4, 6, 10)
 
 
 # ---- wide screens ----------------------------------------------------------------------------------------

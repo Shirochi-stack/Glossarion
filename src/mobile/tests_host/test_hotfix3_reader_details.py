@@ -5,7 +5,7 @@ What the owner had: the Reader's only way to the Book page (the desktop Book Det
 third row of the top bar's ⋯ sheet (the top bar fades out 2.5 s after a book opens), and it was disabled
 ("Not a Library book") for every Reader opened by path - the card ⋯ "📖 Open Translated EPUB", Book page ›
 Output, Files › Reader, a chat's raw attachment, Open with - even when that file is a Library book's compiled
-EPUB, raw EPUB or the Library EPUB itself (``reader_view.open_more``: ``not self.args.get("path")`` and
+EPUB, raw EPUB or the Library EPUB itself (``reader_view.reader_actions``: ``not self.args.get("path")`` and
 ``ReaderFeature.has_book_page``).
 
 Now ⋯ has "Open Book Details" (the Library card ⋯ / desktop label; the top bar's ⓘ moved into it with the
@@ -346,14 +346,16 @@ def test_reader_menu_opens_the_book_details_of_a_file_opened_by_path(tmp_path, r
         assert screen.bid != golf_bid and screen.details == (golf_bid, "")
         # the top bar has no ⓘ any more: Book Details is a row of ⋯
         assert "reader-details" not in _top_keys(screen)
-        # ⋯ has "Open Book Details" (the Library card ⋯ label), available
-        menu = screen.open_more()
-        first = next(item for item in menu.items if item.label == DETAILS_LABEL)
+        # ⋮ › Settings has "Open Book Details" (the Library card ⋯ label), available
+        items = screen.reader_actions()
+        first = next(item for item in items if item.label == DETAILS_LABEL)
         assert first.disabled_reason is None
-        assert "Open Book page" not in [item.label for item in menu.items]
+        assert "Open Book page" not in [item.label for item in items]
         # the tap: the book's Book page (its Overview: no tab), the reading position saved first
         env.navigated.clear()
-        menu._on_select(None, first)
+        screen.open_settings_page()
+        first.on_select()
+        assert not screen.pages  # the Settings page made way for the Book page
         assert await _wait(lambda: env.navigated, 5)
         assert env.navigated == [("library.book", {"bid": golf_bid})]
         assert env.app.prefs.reader_position(screen.bid) is not None
@@ -385,8 +387,8 @@ def test_a_file_without_a_book_page_dims_the_row_and_says_why(tmp_path, reader_c
         screen = await _open_screen(env, path=str(books.loose_md))
         assert screen.details == (None, DETAILS_NOT_A_BOOK)
         assert "reader-details" not in _top_keys(screen)
-        menu = screen.open_more()
-        assert next(i for i in menu.items if i.label == DETAILS_LABEL).disabled_reason == DETAILS_NOT_A_BOOK
+        items = screen.reader_actions()
+        assert next(i for i in items if i.label == DETAILS_LABEL).disabled_reason == DETAILS_NOT_A_BOOK
         shown = len(env.app.page.dialogs)
         assert await screen.open_book_details() is None
         assert env.navigated == []
@@ -428,7 +430,7 @@ def test_a_tap_before_the_lookup_finished_waits_for_it(tmp_path, reader_cores):
         env.navigated.clear()  # the Reader's own route
         assert await _wait(lambda: state["scans"] == 1, 5)
         assert screen.details is None  # still looking: the ⋯ row stays available
-        assert next(i for i in screen.open_more().items if i.label == DETAILS_LABEL).disabled_reason is None
+        assert next(i for i in screen.reader_actions() if i.label == DETAILS_LABEL).disabled_reason is None
         tap = asyncio.ensure_future(screen.open_book_details())
         await asyncio.sleep(0.1)
         assert not tap.done() and env.navigated == []
@@ -468,8 +470,9 @@ async def _show_chrome(uf, reader) -> None:
 
 
 async def _tap_details(driver) -> None:
-    """ONE row tap on ⋯ › Open Book Details, through the Flet session (the ⋯ sheet opens first)."""
+    """⋮ › Settings › Open Book Details, through the Flet session (the ⋮ menu, then the Reader's Settings page)."""
     await driver.tap(key="reader-more", timeout=15)
+    await driver.tap(key="reader-more-settings", timeout=15)
     await driver.tap(key="reader-more-details", timeout=15)
 
 
@@ -551,6 +554,7 @@ def test_reader_book_details_in_the_real_app_and_back_returns_to_the_same_page(a
             # ⋯ › Open Book Details by its label does the same
             assert reader.chrome.visible
             await driver.tap(key="reader-more", timeout=15)
+            await driver.tap(key="reader-more-settings", timeout=15)
             await driver.tap(text=DETAILS_LABEL, timeout=15)
             assert await uf._wait(lambda: isinstance(app.shell.top_screen, BookPageScreen)
                                   and app.shell.top_screen.bid == alpha_bid, timeout=15), \

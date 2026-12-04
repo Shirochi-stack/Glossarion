@@ -600,8 +600,9 @@ def test_reader_live_thinking_pane_renders_at_8(app_env, novel, tmp_path, monkey
                                 and app.reader.active.state == "ready", 30)
             screen = app.reader.active
             assert screen.index == 1 and screen.deps.jobs is service
-            # ⋯ › Translate this chapter (chapter 2 is pending: no retranslate question)
+            # ⋮ › Settings › Translate this chapter (chapter 2 is pending: no retranslate question)
             await ui.tap(key="reader-more", timeout=5)
+            await ui.tap(key="reader-more-settings", timeout=5)
             await ui.tap(key="reader-more-translate", timeout=5)
             assert await _until(lambda: screen.live is not None, 10), "Translate this chapter did not start a live run"
             live = screen.live
