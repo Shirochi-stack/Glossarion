@@ -14,6 +14,7 @@ from typing import Any, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_heading
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.router import ROUTES_BY_NAME, RouteMatch
 from glossarion_mobile.ui.screens.base import SHIPPED_MILESTONES, Screen
@@ -89,10 +90,7 @@ class ToolsHubScreen(Screen):
     def build_body(self) -> ft.Control:
         controls: list[ft.Control] = []
         for group, tiles in HUB_GROUPS:
-            controls.append(ft.Container(
-                content=ft.Text(group, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                                weight=ft.FontWeight.W_600),
-                padding=ft.Padding.only(left=4, top=8), key=f"hub-group-{group}"))
+            controls.append(section_heading(group, padding=ft.Padding.only(left=4, top=8), key=f"hub-group-{group}"))
             controls.append(ft.ResponsiveRow([self._tile(t) for t in tiles], spacing=8, run_spacing=8))
         return ft.ListView(controls=controls, expand=True, spacing=tokens.SPACING["sm"],
                            padding=ft.Padding.symmetric(horizontal=12, vertical=8), key="tools-hub")

@@ -27,6 +27,7 @@ import flet as ft
 from glossarion_mobile.ui.theme import toggle
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.dialogs import close_dialog
 from glossarion_mobile.ui.library.models import (
     DENSITY_LABELS,
@@ -140,7 +141,7 @@ class FilterSheet:
 
     @staticmethod
     def _label(text: str) -> ft.Text:
-        return ft.Text(text, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY)
+        return section_title(text)
 
     def _filter_tab(self) -> ft.Control:
         for value, label in FORMATS:

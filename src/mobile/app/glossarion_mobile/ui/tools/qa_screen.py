@@ -34,6 +34,7 @@ from typing import Any, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.field_commit import commit_on_blur
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
@@ -189,8 +190,7 @@ class QaScannerScreen(Screen):
         self._render_targets()
         self._render_run()
         self.body_list = ft.ListView(
-            controls=[ft.Text("Detection mode", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                              weight=ft.FontWeight.W_600),
+            controls=[section_title("Detection mode"),
                       hint_text("Choose how sensitive the duplicate detection should be"),
                       self.mode_row, fields, source, run, settings, reports],
             expand=True, spacing=tokens.SPACING["md"], padding=ft.Padding.symmetric(horizontal=12, vertical=8),

@@ -27,7 +27,7 @@ from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.reader import model as rm
 from glossarion_mobile.ui.reader.blocks import Block
 
-__all__ = ["PAGE_EDGE", "PAGE_SCROLLED", "FallbackPage", "font_family_for"]
+__all__ = ["PAGE_EDGE", "PAGE_SCROLLED", "TEXT_COLUMN_MAX", "FallbackPage", "font_family_for"]
 
 log = logging.getLogger("glossarion.reader")
 
@@ -44,6 +44,9 @@ PAGE_SETTLE = 0.15
 #: saw no event waits this much longer before it calls the chapter short: a busy phone's events late.
 PAGE_LATE_GRACE = 0.2
 EDGE_SLACK = 1.0  # logical pixels from the bound that count as "at the end"
+#: Desktop windows (the wide classes): the text column stops growing here and stays centred, so a line
+#: never runs across a 1600 dp window (the Reader sets :attr:`FallbackPage.text_max`; phones keep None).
+TEXT_COLUMN_MAX = 760.0
 
 
 def font_family_for(family: str) -> Optional[str]:
@@ -79,6 +82,8 @@ class FallbackPage:
         # SafeArea keeps the page out of, and less the tablet chapters panel)
         self.width = 400.0
         self.height = 800.0
+        self.text_max: Optional[float] = None  # the text column's cap (desktop windows), None: the margins only
+        self.margins = float(rm.MOBILE_DEFAULTS["margins"])  # the reader's page margins (``render`` takes the current ones)
         self._pinch_base = 1.0
         # the list's scroll metrics from its last on_scroll event (None: none since the last render)
         self.pixels: Optional[float] = None
@@ -106,6 +111,23 @@ class FallbackPage:
         if height and float(height) != self.height:
             self.height = float(height)
             self.viewport = None  # rotated / resized: the last event's viewport is stale
+        self._apply_padding()
+
+    def side_padding(self) -> float:
+        """The list's left / right padding: the reader's margins, more once a capped column leaves room."""
+        margins = float(self.margins or 0)
+        if not self.text_max or not self.width:
+            return margins
+        return max(margins, (self.width - float(self.text_max)) / 2)
+
+    def _apply_padding(self, *, push: bool = True) -> None:
+        padding = ft.Padding.symmetric(horizontal=self.side_padding(), vertical=16)
+        current = self.list_view.padding
+        if isinstance(current, ft.Padding) and current.left == padding.left and current.top == padding.top:
+            return
+        self.list_view.padding = padding
+        if push:
+            self._push(self.list_view)
 
     def page_step(self) -> float:
         """What an edge tap scrolls: 90 % of the list's visible height (its scroll events' viewport,
@@ -171,7 +193,8 @@ class FallbackPage:
         if not controls:
             controls.append(ft.Text("No readable content found for this chapter.", color=fg))
         self.list_view.controls = controls
-        self.list_view.padding = ft.Padding.symmetric(horizontal=settings.margins, vertical=16)
+        self.margins = float(settings.margins)
+        self._apply_padding(push=False)
         self.container.bgcolor = str(theme.get("bg") or "#1e1e1e")
         self._push(self.container)
 

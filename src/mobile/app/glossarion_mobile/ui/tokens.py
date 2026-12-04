@@ -13,12 +13,14 @@ name and a label for every status.
 
 from __future__ import annotations
 
-from typing import NamedTuple, Optional, Union
+from typing import Any, NamedTuple, Optional, Union
 
 __all__ = [
     "ACCENTS",
     "AMOLED",
     "COMPACT_TEXT_SCALE",
+    "DENSITY",
+    "Density",
     "MONO_FAMILIES",
     "MOTION",
     "RADII",
@@ -36,6 +38,7 @@ __all__ = [
     "RIBBON_STYLE",
     "TypeStyle",
     "StatusStyle",
+    "density",
     "gutter",
     "mono_family",
     "semantic_color",
@@ -259,9 +262,16 @@ SIZES = {
     "bottom_bar": 64,
     "sidebar": 300,
     "sidebar_wide": 320,
+    "sidebar_extra_wide": 340,
     "side_panel": 380,
     "chat_max": 860,
     "large_phone_chat_max": 760,
+    "chat_max_extra_wide": 960,
+    "content_max_wide": 1040,  # screen bodies on desktop windows (responsive.content_max_width)
+    "content_max_extra_wide": 1240,
+    "master_wide": 300,  # master-detail list pane (responsive.master_width)
+    "master_extra_wide": 340,
+    "settings_page_max": 880,  # a Settings section page's cards (the compact reference: ~860)
     "dialog_max": 560,
     "avatar_small": 28,
     "empty_state_art": 64,
@@ -274,9 +284,56 @@ MOTION = {
     "route_ms": 250,
 }
 
-_GUTTERS = {"phone": 12, "large_phone": 16, "tablet": 24, "wide": 24}
+_GUTTERS = {"phone": 12, "large_phone": 16, "tablet": 24, "wide": 24, "extra_wide": 32}
 
 
 def gutter(size_class: str) -> int:
     """Page gutter for a size class value (``responsive.SizeClass``)."""
     return _GUTTERS.get(str(getattr(size_class, "value", size_class)), 12)
+
+
+# --------------------------------------------------------------------------
+# Density (compact settings look, owner 2026-12-04): one table per size class
+# --------------------------------------------------------------------------
+
+
+class Density(NamedTuple):
+    """Spacing and type sizes of the shared rows, cards and lists for one size class.
+
+    The look follows the owner's compact reference: grouped settings in rounded bordered cards with a
+    small bold header, thin dividers between rows, a title and a one-line grey description on the left
+    and the control on the right. Phones stay touch-sized (rows never under 48 dp, icon buttons keep
+    ``SIZES["hit_target"]``); foldables and tablets sit in between; desktop windows (wide, extra wide)
+    are the most compact and get the widest padding.
+    """
+
+    name: str
+    row_min: int  # a setting / list row with its description
+    row_v: int  # vertical padding inside a row
+    row_h: int  # horizontal padding inside a row (and a card header)
+    card_padding: int  # padding of a card whose children are not divided rows
+    card_gap: int  # space between cards in a list
+    header_v: int  # vertical padding of a card's header strip
+    title_size: int  # card header
+    body_size: int  # row title
+    desc_size: int  # row description
+    nav_row: int  # a row of a navigation list (Settings categories, the sidebar)
+
+
+DENSITY: dict[str, Density] = {
+    "phone": Density("touch", row_min=48, row_v=4, row_h=12, card_padding=10, card_gap=10, header_v=8,
+                     title_size=13, body_size=14, desc_size=12, nav_row=48),
+    "large_phone": Density("touch", row_min=48, row_v=4, row_h=14, card_padding=10, card_gap=10, header_v=8,
+                           title_size=13, body_size=14, desc_size=12, nav_row=48),
+    "tablet": Density("medium", row_min=48, row_v=6, row_h=16, card_padding=12, card_gap=12, header_v=10,
+                      title_size=13, body_size=14, desc_size=12, nav_row=44),
+    "wide": Density("desktop", row_min=48, row_v=8, row_h=20, card_padding=12, card_gap=16, header_v=10,
+                    title_size=13, body_size=14, desc_size=12, nav_row=38),
+    "extra_wide": Density("desktop", row_min=50, row_v=9, row_h=20, card_padding=14, card_gap=16, header_v=11,
+                          title_size=13, body_size=14, desc_size=12, nav_row=40),
+}
+
+
+def density(size_class: Any) -> Density:
+    """The :class:`Density` of a size class (enum or value); unknown classes get the phone's."""
+    return DENSITY.get(str(getattr(size_class, "value", size_class) or ""), DENSITY["phone"])

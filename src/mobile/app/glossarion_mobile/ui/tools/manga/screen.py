@@ -18,6 +18,8 @@ from typing import Any, Optional
 
 import flet as ft
 
+from glossarion_mobile.ui.responsive import is_wide
+
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.master_detail import MASTER_WIDTH
 from glossarion_mobile.ui.router import RouteMatch
@@ -34,6 +36,7 @@ _TAB_LABELS = {"files": "Files", "settings": "Settings", "editor": "Editor"}
 
 
 class MangaScreen(Screen):
+    content_width = "full"  # master-detail on desktop windows (Files | Editor · Settings)
     title = "Manga translator"
 
     def __init__(self, match: Optional[RouteMatch], ctx: Any, *, session: Any, feature: Any = None) -> None:
@@ -97,7 +100,7 @@ class MangaScreen(Screen):
 
     def apply_size_class(self, size_class: Any) -> None:
         """Master-detail at >= 1200 dp; the tab on screen stays selected where it still exists."""
-        wide = getattr(size_class, "value", size_class) == "wide"
+        wide = is_wide(size_class)
         if self.layout_slot is None or wide == self.wide:
             return
         self._arrange(wide, self.current_tab)

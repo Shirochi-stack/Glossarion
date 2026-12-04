@@ -144,6 +144,9 @@ __all__ = [
 
 
 class WelcomeScreen(Screen):
+    #: a centred card on desktop windows instead of a phone column stretched across the window
+    content_width = 880
+    content_card = True
     title = "Welcome"
 
     def __init__(

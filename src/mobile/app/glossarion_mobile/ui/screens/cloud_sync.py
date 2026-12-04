@@ -57,6 +57,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
@@ -2338,8 +2339,8 @@ class LibraryCloudTab:
         self._unsubs: list = []
         self._refreshing = False
         self._again = False
-        title = ft.Text(DRIVE_SYNC_TITLE, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY)
-        other = ft.Text("Copies and share links", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY)
+        title = section_title(DRIVE_SYNC_TITLE)
+        other = section_title("Copies and share links")
         self.control = ft.ListView([title, *self.section.controls(intro=False), ft.Divider(), other,
                                     self.device_line, self.share_line, self.open_button],
                                    spacing=tokens.SPACING["sm"], padding=ft.Padding.only(top=12), key="lib-cloud-tab")

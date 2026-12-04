@@ -52,6 +52,9 @@ class MasterDetail:
         self.title_text = ft.Text("", theme_style=ft.TextThemeStyle.TITLE_MEDIUM, weight=ft.FontWeight.W_600,
                                   expand=True, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS)
         self.actions_row = ft.Row([], spacing=0, tight=True)
+        #: an optional bar under the detail (Settings: "Auto-saved" · Backups · Reset section)
+        self.footer = ft.Container(visible=False, border=ft.Border.only(top=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT)),
+                                   padding=ft.Padding.symmetric(horizontal=16, vertical=8))
         self.header = ft.Container(
             content=ft.Row([self.title_text, self.actions_row], spacing=4,
                            vertical_alignment=ft.CrossAxisAlignment.CENTER),
@@ -66,7 +69,8 @@ class MasterDetail:
             expand=True,
         )
         self.detail_pane = ft.Container(
-            content=ft.Column([self.header, ft.Container(content=self.switcher, expand=True)], spacing=0, expand=True),
+            content=ft.Column([self.header, ft.Container(content=self.switcher, expand=True), self.footer], spacing=0,
+                              expand=True),
             expand=True,
             bgcolor=ft.Colors.SURFACE,
         )
@@ -84,6 +88,22 @@ class MasterDetail:
         else:
             self.master_pane.content = None
             self.control.content = self.master
+
+    def set_master_width(self, width: float) -> bool:
+        """The list pane's width (``responsive.master_width`` follows the size class); True when it changed."""
+        width = float(width)
+        if width == self.master_width:
+            return False
+        self.master_width = width
+        self.master_pane.width = width
+        self._push()
+        return True
+
+    def set_footer(self, content: Optional[ft.Control]) -> None:
+        """Show ``content`` in the bar under the detail (None hides the bar)."""
+        self.footer.content = content
+        self.footer.visible = content is not None
+        self._push()
 
     def set_two_pane(self, two_pane: bool) -> bool:
         """Swap between one and two panes; True when it changed. Leaving two panes keeps the

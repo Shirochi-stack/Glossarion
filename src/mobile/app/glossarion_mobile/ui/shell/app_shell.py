@@ -50,9 +50,10 @@ from glossarion_mobile.ui.chat.header import narrow_header
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.dialogs import change_views
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
-from glossarion_mobile.ui.responsive import Layout, SizeClass, layout_for
+from glossarion_mobile.ui.components import content_width
+from glossarion_mobile.ui.responsive import Layout, SizeClass, layout_for, set_current_size_class
 from glossarion_mobile.ui.router import FULLSCREEN, HANDLED, ROOT, ROUTES_BY_NAME, SHEET, RouteMatch, parse_route
-from glossarion_mobile.ui.screens.base import SHIPPED_MILESTONES, Screen, build_screen_view
+from glossarion_mobile.ui.screens.base import SHIPPED_MILESTONES, Screen, build_screen_view, capped_body
 from glossarion_mobile.ui.shell.drawer import ChatDrawer
 from glossarion_mobile.ui.shell.job_strip import JobStrip
 from glossarion_mobile.ui.shell.side_panel import SidePanel
@@ -110,6 +111,7 @@ class AppShell:
         self.screen_factory = screen_factory
         self.on_back = on_back  # tablet main-area back button -> app pops and syncs the route
         self.layout: Layout = layout_for(getattr(page, "width", None) or 0, ts.effective(state))
+        set_current_size_class(self.layout.size_class)  # the density shared components are built with
         self.current: RouteMatch = parse_route("/")  # the chat-root route ("/" or "/chat/<cid>")
         self.stack: list[StackEntry] = []
         self.overlays: list[ft.View] = []
@@ -327,7 +329,7 @@ class AppShell:
                 expand=True,
             ),
         )
-        self.side_panel.set_pin_available(layout.size_class is SizeClass.WIDE)
+        self.side_panel.set_pin_available(layout.size_class.wide)
         # Unlike a phone View, the tablet main pane has no Scaffold app bar or
         # screen SafeArea. Keep its header and bottom actions clear of system
         # bars (including a foldable's taskbar), even as panes/routes change.
@@ -347,6 +349,10 @@ class AppShell:
                 )
             ],
         )
+
+    def main_width(self) -> float:
+        """``surface.main_width``: the main area on tablets and desktop windows, the window on phones."""
+        return self._main_available_width() if self.tablet else float(self.layout.width)
 
     def _main_available_width(self) -> float:
         width = self.layout.width - self.layout.sidebar_width
@@ -385,7 +391,8 @@ class AppShell:
                         spacing=4,
                     ),
                 ),
-                ft.Container(content=entry.screen.get_body(), expand=True),
+                ft.Container(content=capped_body(entry.screen, self._main_available_width(),
+                                                 self.layout.content_max_width), expand=True),
             ],
             spacing=0,
             expand=True,
@@ -401,7 +408,7 @@ class AppShell:
     def _entry_view(self, entry: StackEntry) -> ft.View:
         if entry.view is None:
             entry.footer = ft.Container(content=None)
-            view = build_screen_view(entry.screen, entry.route)
+            view = build_screen_view(entry.screen, entry.route, self.layout.width)
             safe = view.controls[0]
             safe.content = ft.Column([ft.Container(content=safe.content, expand=True), entry.footer], spacing=0, expand=True)
             entry.view = view
@@ -862,6 +869,7 @@ class AppShell:
         """The panel opened or closed: the main area is 380 dp narrower / wider."""
         if not self.tablet or self.main_area is None:
             return
+        content_width.refit(main=self._main_available_width())
         self.chat_view.apply_layout(self.chat_layout())
         self._sync_root_back()  # back closes an open panel first (UI_SPEC §1.6 rule 1)
         if self._top_panel_entry() is None:  # the chat is in the main area: re-centre its column
@@ -894,6 +902,13 @@ class AppShell:
         return (new.compact_text, new.output_row) != (old.compact_text, old.output_row)
 
     def _apply_layout(self, new: Layout) -> bool:
+        changed = self._apply_class(new)
+        # capped screen bodies follow every resize, inside a class too (components.content_width)
+        content_width.refit(main=self._main_available_width() if self.tablet else self.layout.width,
+                            page=self.layout.width)
+        return changed
+
+    def _apply_class(self, new: Layout) -> bool:
         old = self.layout
         if self.drawer_box is not None and self.drawer_box.height is not None:
             self.drawer_box.height = self._drawer_height()
@@ -912,6 +927,7 @@ class AppShell:
                 self.chat_view.apply_layout(chat)
             return False
         self.layout = new
+        set_current_size_class(new.size_class)  # rebuilt panes get the new class's density
         if not new.persistent_sidebar:
             self.side_panel.close()  # phones have no SidePanel: its owner's on_close runs
         self.state.size_class.set(new.size_class)
@@ -922,8 +938,8 @@ class AppShell:
             self.chat_view.apply_layout(self.chat_layout())
             if self.tablet:
                 self.sidebar.width = new.sidebar_width
-                self.side_panel.set_pin_available(new.size_class is SizeClass.WIDE)
-                if new.size_class is not SizeClass.WIDE and self.side_panel.pinned:
+                self.side_panel.set_pin_available(new.size_class.wide)
+                if not new.size_class.wide and self.side_panel.pinned:
                     self.side_panel.pinned = False
                 self.main_area.content = self._main_content()
             else:

@@ -85,6 +85,7 @@ from glossarion_mobile.services.notifications import (
 )
 from glossarion_mobile.services.wakelock import SharedWakelock
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_heading
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
@@ -194,11 +195,7 @@ class JobsScreen(Screen):
 
     def _section(self, title: str, count: Optional[int] = None) -> ft.Control:
         text = f"{title} ({count})" if count is not None else title
-        return ft.Container(
-            content=ft.Text(text, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                            weight=ft.FontWeight.W_600),
-            padding=ft.Padding.only(left=4, top=12, bottom=2),
-        )
+        return section_heading(text)
 
     def _origin_line(self, snap: JobSnapshot) -> str:
         """"Library · Book", with " · Instance 2" for a job of a multi-instance run."""

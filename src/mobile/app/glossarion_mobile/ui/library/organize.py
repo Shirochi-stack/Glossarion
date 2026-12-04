@@ -23,7 +23,7 @@ import flet as ft
 
 from glossarion_mobile.services.library import CoreMissing
 from glossarion_mobile.ui import tokens
-from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_column
+from glossarion_mobile.ui.components.dialogs import close_dialog, dialog_body, dialog_column
 
 __all__ = [
     "ChoiceDialog",
@@ -52,8 +52,7 @@ class ChoiceDialog:
             modal=True,
             scrollable=True,
             title=ft.Text(title),
-            content=ft.Container(width=tokens.SIZES["dialog_max"],
-                                 content=dialog_column([ft.Text(body, selectable=True)], spacing=10)),
+            content=dialog_body(dialog_column([ft.Text(body, selectable=True)], spacing=10)),
             actions=buttons,
             actions_alignment=ft.MainAxisAlignment.END,
         )

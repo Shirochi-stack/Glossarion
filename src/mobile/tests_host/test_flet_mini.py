@@ -682,7 +682,9 @@ def test_window_plan_defaults(tmp_path, monkeypatch):
     monkeypatch.setenv("FLET_PLATFORM", "linux")
     assert desktop_window.is_desktop_build(_page("linux")) and not desktop_window.is_desktop_build(_page("windows"))
     plan = desktop_window.window_plan(_page("linux"), tmp_path)
-    assert plan == {"width": 1180, "height": 820, "min_width": 380, "min_height": 560, "resizable": True}
+    # first launch: 1280 x 800, centred (Linux: no work area to clamp to)
+    assert plan == {"width": 1280, "height": 800, "min_width": 380, "min_height": 560, "resizable": True,
+                    "center": True}
     clock = iter([100.0, 100.5, 102.0])
     assert desktop_window.remember(tmp_path, 1400, 900, clock=lambda: next(clock))
     assert not desktop_window.remember(tmp_path, 1500, 900, clock=lambda: next(clock))  # within a second

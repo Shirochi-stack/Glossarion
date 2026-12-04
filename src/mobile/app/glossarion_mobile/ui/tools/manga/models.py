@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import flet as ft
 
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.services import manga as svc
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.components.sheet import bottom_sheet, scroll_column, sheet_frame
@@ -257,7 +258,7 @@ class ModelManagerSheet:
             members = [e for e in entries if e.kind == kind]
             if not members:
                 continue
-            controls.append(ft.Text(title, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY))
+            controls.append(section_title(title))
             for entry in members:
                 row = ModelDownloadRow(ctx, manager, entry.id, key_prefix=f"mm-{entry.id}",
                                        on_change=self._changed, allow_load=kind not in ("ocr", "ner"))

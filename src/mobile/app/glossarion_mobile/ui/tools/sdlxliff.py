@@ -55,6 +55,7 @@ from typing import Any, Callable, Mapping, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.router import RouteMatch
@@ -527,7 +528,7 @@ class SdlxliffScreen(Screen):
         controls: list = []
         books = binding.books if binding is not None else []
         if len(books) > 1:
-            controls.append(ft.Text("Books", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY))
+            controls.append(section_title("Books"))
             current = str(self.book_dropdown.value or "0")
             for i, book in enumerate(books):
                 label = str(book.get("label") or os.path.basename(str(book.get("output_dir") or "")))
@@ -536,7 +537,7 @@ class SdlxliffScreen(Screen):
                                             key=f"sdl-side-book-{self._layout_gen}-{i}"))
         pieces = binding.pieces if binding is not None else []
         if pieces:
-            controls.append(ft.Text("Pieces", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY))
+            controls.append(section_title("Pieces"))
         for i, piece in enumerate(pieces):
             controls.append(ft.ListTile(
                 leading=ft.Container(width=12, height=12, border_radius=6, bgcolor=self._piece_color(i, piece)),

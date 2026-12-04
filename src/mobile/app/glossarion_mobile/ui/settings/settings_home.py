@@ -20,6 +20,11 @@ Wide screens (>= 1200 dp, UI_SPEC §1.1) show it master-detail: this list on the
 chosen schema section (``SectionPage``, also a search hit with its key) on the right; the
 other Settings pages still open as screens. ``apply_size_class`` swaps between one and two
 panes.
+
+Desktop windows follow the owner's compact reference (2026-12-04): the list becomes a categories sidebar
+(the group cards turn flat, ``SectionCard.set_flat``; the shown section is highlighted), the search field
+shows its Ctrl+F shortcut, the section page's cards stay centred at ``SIZES["settings_page_max"]`` and a
+footer bar under it shows the save state ("Auto-saved") with Backups and Reset section on the right.
 """
 
 from __future__ import annotations
@@ -30,11 +35,14 @@ from typing import Any, Callable, Optional, Sequence
 
 import flet as ft
 
+from glossarion_mobile.ui.responsive import current_size_class, is_wide, master_width
+
 from glossarion_mobile.state.setting_writes import relations_follows_model
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.empty_state import EmptyState
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
+from glossarion_mobile.ui.components.content_width import MaxWidthBox
 from glossarion_mobile.ui.components.master_detail import MasterDetail
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
 from glossarion_mobile.ui.components.section_card import SectionCard
@@ -46,6 +54,16 @@ from glossarion_mobile.ui.settings.schema_access import SearchHit, SectionInfo
 from glossarion_mobile.ui.settings.search import SettingsSearch
 from glossarion_mobile.ui.settings.tiles import EffectiveConfig, SettingTile, listed_setting, make_tile
 from glossarion_mobile.ui.theme import icon_data
+
+def _focus(ctx: Any, field: Any) -> None:
+    """Focus a text field (``TextField.focus`` is a coroutine in Flet 1.0)."""
+    try:
+        result = field.focus()
+    except Exception:
+        return
+    if asyncio.iscoroutine(result):
+        ctx.spawn(result)
+
 
 __all__ = ["PROFILES_REASON", "ROUTE_GROUPS", "ROUTE_SECTIONS", "SettingsHome", "section_screen_for"]
 
@@ -136,6 +154,7 @@ _PROFILES_DETAIL = ("Importing and exporting prompt profiles happens in Settings
 
 class SettingsHome(HubScreen):
     title = "Settings"
+    content_width = "full"  # master-detail: the categories sidebar and the centred section page
 
     def __init__(self, match: RouteMatch, ctx: Any, *, implemented_routes: Sequence[str] = ()) -> None:
         super().__init__(match, navigate=lambda name: ctx.go(name))
@@ -153,6 +172,7 @@ class SettingsHome(HubScreen):
         self.md: Optional[MasterDetail] = None  # wide screens: sections | section page
         self.detail_page: Any = None
         self.selected_section: Optional[str] = None
+        self.detail_box: Optional[MaxWidthBox] = None  # wide: the section page's centring box
 
     # ---- routes --------------------------------------------------------------------------
 
@@ -198,14 +218,42 @@ class SettingsHome(HubScreen):
             expand=True,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,  # full-width search field
         )
+        two_pane = surface.is_wide(self.ctx.page)
         self.md = MasterDetail(
             master,
             placeholder=EmptyState(icon="TUNE", title="Settings",
                                    body="Choose a section on the left to edit it here.", key="settings-detail-empty"),
-            two_pane=surface.is_wide(self.ctx.page),
+            two_pane=two_pane,
+            master_width=master_width(surface.size_class(self.ctx.page)),
             key="settings-md",
         )
+        self._shortcut_hint()
+        self._nav_style(two_pane)
         return self.md.control
+
+    def _shortcut_hint(self) -> None:
+        """Desktop windows: the search field names its shortcut (Ctrl+F; ⌘F on macOS)."""
+        from glossarion_mobile import desktop_window
+
+        platform = desktop_window.desktop_platform(self.ctx.page)
+        field = getattr(self.search, "field", None)
+        if not platform or field is None:
+            return
+        field.suffix = ft.Text("⌘F" if platform == "macos" else "Ctrl+F", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
+
+    def _nav_style(self, two_pane: bool) -> None:
+        """Two panes: the group cards are the categories sidebar (flat lists, the shown section highlighted)."""
+        for card in self._group_cards or []:
+            if isinstance(card, SectionCard):
+                card.set_flat(two_pane)
+
+    def keyboard_search(self) -> bool:
+        """Ctrl+F (``ui.keyboard``): focus the search field."""
+        field = getattr(self.search, "field", None)
+        if field is None:
+            return False
+        _focus(self.ctx, field)
+        return True
 
     def _notice_controls(self) -> list[ft.Control]:
         store = self.ctx.store
@@ -266,6 +314,8 @@ class SettingsHome(HubScreen):
         except RouteError:
             routable = False
         tile = ft.ListTile(
+            selected_tile_color=ft.Colors.SECONDARY_CONTAINER,
+            shape=ft.RoundedRectangleBorder(radius=tokens.RADII["chip"]),
             title=ft.Text(section.title, theme_style=ft.TextThemeStyle.BODY_MEDIUM, color=ft.Colors.ON_SURFACE),
             subtitle=(ft.Text(subtitle, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT)
                       if routable else reason_subtitle(ReasonChip(reason="Unsupported section id"), subtitle)),
@@ -380,16 +430,17 @@ class SettingsHome(HubScreen):
             groups.setdefault(group, []).extend(controls)
         self.group_titles = ordered_groups(names)
         self._group_cards = [
-            SectionCard(title=group, children=groups[group], key=f"settings-group-{group}")
+            SectionCard(title=group, children=groups[group], key=f"settings-group-{group}", divided=True)
             for group in self.group_titles
         ]
         for group, card in zip(self.group_titles, self._group_cards):
             if group == "General":
-                card.padding = ft.Padding.symmetric(horizontal=12, vertical=8)
-                card.content.spacing = 0
                 for tile in card.children:
-                    tile.content_padding = ft.Padding.symmetric(horizontal=4, vertical=0)
-                    tile.min_vertical_padding = 0
+                    if isinstance(tile, ft.ListTile):
+                        tile.min_vertical_padding = 0
+        md = self.md
+        if md is not None and md.two_pane:
+            self._nav_style(True)
         return self._group_cards
 
     def _translation_tabs(self, tiles: dict[str, ft.Control]) -> ft.Tabs:
@@ -439,11 +490,16 @@ class SettingsHome(HubScreen):
         """Two panes at >= 1200 dp; narrower, the list alone (a shown section is closed)."""
         if self.md is None:
             return
-        wide = getattr(size_class, "value", size_class) == "wide"
+        wide = is_wide(size_class)
         if not wide:
             self.md.clear_detail()
+            self.md.set_footer(None)
             self._select(None)
+        self._nav_style(wide)
+        if wide:
+            self.md.set_master_width(master_width(size_class))
         self.md.set_two_pane(wide)
+        self.ctx.push(*(self._group_cards or []))
 
     def _on_config_change(self) -> None:
         if hasattr(self, "content") and not self.search.active:  # posted to a screen whose body was never built
@@ -462,6 +518,35 @@ class SettingsHome(HubScreen):
         self.notices.controls = self._notice_controls()
         self.notices.visible = bool(self.notices.controls)
         self.ctx.push(self.notices)
+        self._refresh_footer()
+
+    # ---- desktop footer (the compact reference) ------------------------------------------------
+
+    def _footer(self, page: Any) -> ft.Control:
+        """The bar under a section page: the save state left, Backups and Reset section right."""
+        self.footer_status = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT, expand=True,
+                                     key="settings-footer-status")
+        buttons: list[ft.Control] = []
+        if "settings.backup" in self.implemented:
+            buttons.append(ft.OutlinedButton(content="Backups", icon=ft.Icons.SETTINGS_BACKUP_RESTORE,
+                                             on_click=lambda e: self.navigate("settings.backup"),
+                                             key="settings-footer-backups"))
+        reset = getattr(page, "_on_reset_section", None)
+        if callable(reset):
+            buttons.append(ft.OutlinedButton(content="Reset section", icon=ft.Icons.RESTART_ALT,
+                                             on_click=lambda e: reset(e), key="settings-footer-reset"))
+        self._refresh_footer(push=False)
+        return ft.Row([self.footer_status, *buttons], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
+    def _refresh_footer(self, push: bool = True) -> None:
+        status = getattr(self, "footer_status", None)
+        if status is None:
+            return
+        error = self.ctx.store.save_error
+        status.value = error or "Auto-saved"
+        status.color = ft.Colors.ERROR if error else ft.Colors.ON_SURFACE_VARIANT
+        if push:
+            self.ctx.push(status)
 
     # ---- navigation / actions ---------------------------------------------------------------
 
@@ -518,8 +603,13 @@ class SettingsHome(HubScreen):
 
             page = SectionPage(match, self.ctx)
         body = page.get_body()
+        if getattr(page, "content_width", "capped") != "full":  # the section's cards stay centred, never edge to edge
+            self.detail_box = MaxWidthBox(body, tokens.SIZES["settings_page_max"], room="main", offset=md.master_width,
+                                          available=surface.main_width(self.ctx.page))
+            body = self.detail_box.control
         if not md.show_detail(page.title, body, actions=page.actions(), owner=page, on_close=page.dispose):
             return False
+        md.set_footer(self._footer(page))
         self.detail_page = page
         self._select(section_id)
         page.did_show()

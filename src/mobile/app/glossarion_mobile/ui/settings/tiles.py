@@ -54,10 +54,12 @@ from glossarion_mobile.state.setting_writes import (
     write_setting,
 )
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.context_menu import context_menu
 from glossarion_mobile.ui.components.field_commit import commit_on_blur
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.components.scroll_anchor import anchored_column
+from glossarion_mobile.ui.responsive import current_density
 from glossarion_mobile.ui.settings.editors import (
     EntryTypePickerEditor,
     EntryTypesEditor,
@@ -248,6 +250,9 @@ def listed_setting(ctx: Any, spec: Any) -> bool:
 
 class SettingTile:
     kind = "text"
+    #: desktop windows (the desktop density): the editor sits right-aligned on the title's row (a compact
+    #: number field, a dropdown), as in the owner's compact reference, instead of on its own row below
+    inline_capable = False
 
     def __init__(self, spec: Any, ctx: Any, *, config: Optional[Mapping] = None,
                  include_dependencies: bool = True) -> None:
@@ -333,6 +338,9 @@ class SettingTile:
         return None
 
     def _build(self) -> None:
+        dens = current_density()
+        self.inline_editor = bool(self.inline_capable and dens.name == "desktop")
+        self.inline_hint = ""  # an editor's min / max hint, shown after the help line when the editor is inline
         self.title_text = ft.Text(self.label, theme_style=ft.TextThemeStyle.BODY_MEDIUM, weight=ft.FontWeight.W_500)
         self.modified_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor=ft.Colors.PRIMARY, visible=False,
                                          tooltip="Modified")
@@ -346,27 +354,32 @@ class SettingTile:
                                          on_click=self.open_help, size_constraints=HIT_TARGET, icon_size=18)
         self.inline = self.build_control()
         self.editor_row = self.build_editor_row()
-        trailing = [c for c in (self.inline, self.info_button) if c is not None]
+        if self.inline_hint:
+            self.help_text.value = " · ".join(p for p in (self.help, self.inline_hint) if p)
+            self.help_text.visible = True
+        inline_editor = self.editor_row if self.inline_editor else None
+        trailing = [c for c in (self.inline, inline_editor, self.info_button) if c is not None]
         self.list_tile = ft.ListTile(
-            title=ft.Row([ft.Container(content=self.title_text, expand=True), self.modified_dot], spacing=6,
-                         vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            title=context_menu(ft.Row([ft.Container(content=self.title_text, expand=True), self.modified_dot],
+                                      spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER), self._on_long_press),
             subtitle=ft.Column([self.help_text, self.value_text, self.badges], spacing=2, tight=True),
             trailing=ft.Row(trailing, spacing=0, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             on_click=self._on_tap,
             on_long_press=self._on_long_press,
-            min_height=tokens.SIZES["hit_target"],
-            content_padding=ft.Padding.only(left=12, right=4),
+            min_height=max(tokens.SIZES["hit_target"], dens.row_min),
+            content_padding=ft.Padding.only(left=dens.row_h, right=4),
         )
         body: list[ft.Control] = [self.list_tile]
-        if self.editor_row is not None:
-            body.append(ft.Container(content=self.editor_row, padding=ft.Padding.only(left=12, right=12, bottom=8)))
-        body.append(ft.Container(content=self.error_text, padding=ft.Padding.only(left=12, right=12)))
+        if self.editor_row is not None and not self.inline_editor:
+            body.append(ft.Container(content=self.editor_row,
+                                     padding=ft.Padding.only(left=dens.row_h, right=dens.row_h, bottom=8)))
+        body.append(ft.Container(content=self.error_text, padding=ft.Padding.only(left=dens.row_h, right=dens.row_h)))
         # the ScrollKey (search's scroll_to target) sits on a marker, not on the tile: Flet 1.0.3 re-keys a
         # ScrollKey'd widget on every build, which remounted the tile and closed the keyboard of its field
+        # the tile has no surface of its own: it is a row of a bordered SectionCard (thin dividers between rows)
         self.control = ft.Container(
             content=anchored_column(self.key, body, horizontal_alignment=ft.CrossAxisAlignment.START),
             border_radius=tokens.RADII["tile"],
-            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
         )
 
     # ---- state ---------------------------------------------------------------------------
@@ -454,7 +467,7 @@ class SettingTile:
 
     def set_highlight(self, on: bool) -> None:
         self.highlighted = on
-        self.control.bgcolor = HIGHLIGHT if on else ft.Colors.SURFACE_CONTAINER_LOW
+        self.control.bgcolor = HIGHLIGHT if on else None
         self.ctx.push(self.control)
 
     # ---- editing ---------------------------------------------------------------------------
@@ -603,6 +616,7 @@ class SwitchTile(SettingTile):
 
 class NumberTile(SettingTile):
     kind = "number"
+    inline_capable = True
 
     @property
     def number_kind(self) -> str:
@@ -626,14 +640,17 @@ class NumberTile(SettingTile):
                                       f"max {summarize(high, 'number')}" if high is not None else "") if p)
         self.field = commit_on_blur(ft.TextField(
             color=ft.Colors.ON_SURFACE,
-            value="", dense=True, width=150, keyboard_type=number_keyboard(),
-            border_radius=tokens.RADII["field"],
+            value="", dense=True, width=110 if self.inline_editor else 150, keyboard_type=number_keyboard(),
+            border_radius=tokens.RADII["field"], **({"text_align": ft.TextAlign.RIGHT} if self.inline_editor else {}),
         ), lambda _text: self._on_submit())
         self.minus = ft.IconButton(icon=ft.Icons.REMOVE, tooltip="Decrease", on_click=lambda e: self.step(-1),
                                    size_constraints=HIT_TARGET)
         self.plus = ft.IconButton(icon=ft.Icons.ADD, tooltip="Increase", on_click=lambda e: self.step(1),
                                   size_constraints=HIT_TARGET)
         controls: list[ft.Control] = [self.minus, self.field, self.plus]
+        if self.inline_editor:  # on the title's row: the hint goes after the help line
+            self.inline_hint = hint
+            return ft.Row(controls, spacing=0, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         if hint:
             controls.append(ft.Text(hint, theme_style=ft.TextThemeStyle.LABEL_SMALL, color=ft.Colors.ON_SURFACE_VARIANT))
         return ft.Row(controls, spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True)
@@ -916,14 +933,16 @@ class SegmentedTile(_ChoiceTile):
 
 class DropdownTile(_ChoiceTile):
     kind = "dropdown"
+    inline_capable = True
 
     def build_editor_row(self) -> Optional[ft.Control]:
         self.dropdown = ft.Dropdown(
             color=ft.Colors.ON_SURFACE,
-            options=[], value=None, dense=True, expand=True, enable_filter=True, editable=False,
+            options=[], value=None, dense=True, expand=not self.inline_editor, enable_filter=True, editable=False,
+            width=240 if self.inline_editor else None,
             border_radius=tokens.RADII["field"], on_select=self._on_dropdown,
         )
-        return ft.Row([self.dropdown])
+        return ft.Row([self.dropdown], tight=self.inline_editor)
 
     def refresh_value(self) -> None:
         self.dropdown.options = [ft.DropdownOption(key=str(i), text=label) for i, (_v, label) in enumerate(self.options())]

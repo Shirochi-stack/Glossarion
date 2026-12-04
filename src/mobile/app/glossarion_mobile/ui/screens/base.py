@@ -22,7 +22,7 @@ from glossarion_mobile.ui.components.empty_state import EmptyState
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
 from glossarion_mobile.ui.router import ROUTES, ROUTES_BY_NAME, RouteMatch, RouteSpec
 
-__all__ = ["HubScreen", "PlaceholderScreen", "Screen", "SHIPPED_MILESTONES", "ROUTE_ICONS", "build_screen_view",
+__all__ = ["HubScreen", "PlaceholderScreen", "Screen", "SHIPPED_MILESTONES", "ROUTE_ICONS", "build_screen_view", "capped_body",
            "intercepts_back", "NOT_IN_BUILD", "unavailable_reason"]
 
 log = logging.getLogger("glossarion.ui")
@@ -67,6 +67,13 @@ class Screen:
     #: Set by the phone shell on the screen's View: ``(on)`` hides / shows its app bar and the JobStrip under it
     #: (``set_immersive``). None on a tablet and outside the app.
     immersive_handler: Optional[Callable[[bool], Any]] = None
+    #: How wide the body grows on desktop windows (``components.content_width``): ``"capped"`` (default)
+    #: stops at ``responsive.content_max_width`` in the main area from the wide class on and stays centred;
+    #: ``"full"``: the screen lays the width out itself (master-detail: Settings, Book page, Manga); a number:
+    #: that cap on every size class, also for a full-screen View (the Welcome flow's centred card).
+    content_width: Any = "capped"
+    #: With a numeric ``content_width``: draw the capped body as a centred bordered card.
+    content_card: bool = False
 
     def __init__(self, match: Optional[RouteMatch] = None) -> None:
         self.match = match
@@ -206,8 +213,30 @@ class HubScreen(Screen):
         return ft.ListView(controls=controls, expand=True, padding=ft.Padding.symmetric(vertical=8))
 
 
-def build_screen_view(screen: Screen, route: str) -> ft.View:
+def capped_body(screen: Screen, available: Optional[float], default_max: Optional[float] = None, *,
+                room: str = "main") -> ft.Control:
+    """``screen``'s body, centred in a ``MaxWidthBox`` when a cap applies (its own numeric ``content_width``,
+    else ``default_max``: the layout's content max on desktop windows); the bare body otherwise (phones and
+    foldables keep their layouts, ``"full"`` screens lay the width out themselves)."""
+    body = screen.get_body()
+    wanted = getattr(screen, "content_width", "capped")
+    if wanted == "full":
+        return body
+    cap = wanted if isinstance(wanted, (int, float)) and not isinstance(wanted, bool) else default_max
+    if not cap:
+        return body
+    from glossarion_mobile.ui.components.content_width import MaxWidthBox
+
+    box = MaxWidthBox(body, cap, room=room, available=available, card=bool(getattr(screen, "content_card", False)))
+    screen.width_box = box
+    return box.control
+
+
+def build_screen_view(screen: Screen, route: str, available: Optional[float] = None) -> ft.View:
     """A pushed phone View: app bar with the implied back arrow + the screen body.
+
+    ``available``: the window width, for a screen with its own numeric ``content_width`` (a full-screen View
+    on a desktop window centres it).
 
     A screen with its own ``build_view(route)`` (the full-screen Reader: no app bar, edge to
     edge, its chapters drawer and back handling) builds the View itself; its first control
@@ -230,7 +259,7 @@ def build_screen_view(screen: Screen, route: str) -> ft.View:
         ),
         padding=0,
         spacing=0,
-        controls=[ft.SafeArea(content=screen.get_body(), expand=True)],
+        controls=[ft.SafeArea(content=capped_body(screen, available, room="page"), expand=True)],
     )
     if intercepts_back(screen):
         view.can_pop = False

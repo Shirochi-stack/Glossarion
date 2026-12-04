@@ -106,7 +106,10 @@ def _remember_window_size(app: Any, force: bool = False) -> None:
         return
     window = getattr(page, "window", None)
     data = getattr(getattr(app, "paths", None), "data", None)
-    desktop_window.remember(data, getattr(window, "width", None), getattr(window, "height", None), force=force)
+    maximized = getattr(window, "maximized", None)
+    desktop_window.remember(data, getattr(window, "width", None), getattr(window, "height", None),
+                            left=getattr(window, "left", None), top=getattr(window, "top", None),
+                            maximized=maximized if isinstance(maximized, bool) else None, force=force)
 
 
 class GlossarionApp:
@@ -234,7 +237,12 @@ class GlossarionApp:
             # Flet Mini (built desktop app): resizable, the size of last time; `flet run`: phone-sized
             try:
                 for name, value in plan.items():
-                    setattr(page.window, name, value)
+                    if name == "center":  # first launch (or a saved spot off every screen): centred
+                        page.window.alignment = ft.Alignment.CENTER
+                    else:
+                        setattr(page.window, name, value)
+                if desktop_window.is_desktop_build(page):
+                    page.window.on_event = self._on_window_event  # moves, maximise / restore are remembered
             except Exception:
                 log.debug("window size not applied", exc_info=True)
         _install_log_handler(self.log_buffer)
@@ -1017,6 +1025,12 @@ class GlossarionApp:
             await window.to_front()
         except Exception:
             log.debug("the window was not brought forward", exc_info=True)
+
+    def _on_window_event(self, e: Any) -> None:
+        """Flet Mini: the window moved, was maximised or restored: remember where it is (``desktop_window``)."""
+        kind = str(getattr(getattr(e, "type", None), "value", getattr(e, "type", "")) or "")
+        if kind in ("moved", "move", "resized", "maximize", "unmaximize", "close"):
+            _remember_window_size(self, force=kind in ("maximize", "unmaximize", "close"))
 
     def _remember_window(self, force: bool = False) -> None:
         """Flet Mini: keep the window size for the next start (``desktop_window``)."""

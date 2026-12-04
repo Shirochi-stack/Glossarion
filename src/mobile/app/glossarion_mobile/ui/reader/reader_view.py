@@ -65,7 +65,7 @@ from glossarion_mobile.ui.reader import model as rm
 from glossarion_mobile.ui.reader.aa_sheet import PANEL_WIDTH, SCOPE_ALL, SCOPE_BOOK, AaSheet
 from glossarion_mobile.ui.reader.chrome import BOTTOM_BAR_HEIGHT, TOP_BAR_HEIGHT, ReaderChrome, SelectionChipRow
 from glossarion_mobile.ui.reader.document import EMPTY_CHAPTER_TEXT, DocumentBuilder, blocks_empty, build_native_blocks
-from glossarion_mobile.ui.reader.fallback_view import PAGE_EDGE, FallbackPage
+from glossarion_mobile.ui.reader.fallback_view import PAGE_EDGE, TEXT_COLUMN_MAX, FallbackPage
 from glossarion_mobile.ui.reader.live import (
     RETRANSLATE_TITLE,
     LiveFeed,
@@ -91,6 +91,7 @@ from glossarion_mobile.ui.reader.session import (
 )
 from glossarion_mobile.ui.reader.sheets import BookmarksSheet, GlossaryEntryStub
 from glossarion_mobile.ui.reader.toc_drawer import ChaptersDrawer, TocRow, toc_rows
+from glossarion_mobile.ui.responsive import SizeClass, size_class_for
 from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
 
@@ -104,6 +105,7 @@ STYLE_SAVE_DELAY = 0.4
 WEB_ERROR_GRACE = 4.0  # seconds the page has to report in after a WebView resource error
 LIVE_FINAL_DRAIN = 0.3  # seconds for the dispatcher to deliver a finished job's last log lines
 TOC_PANEL_WIDTH = 320  # UI_SPEC §3.11: the chapters list as a side panel on tablet
+TOC_PANEL_WIDTH_EXTRA_WIDE = 380  # extra-wide desktop windows (>= 1600 dp)
 # From this width the chapters list is a side panel the ☰ button shows and hides (below it, a drawer). Lower
 # than the shell's 900 dp tablet class so an unfolded foldable (an 800 dp inner screen) is not a phone here:
 # the panel leaves the page at least 400 dp.
@@ -601,12 +603,27 @@ class ReaderScreen(Screen):
         """The chapters list is a persistent side panel at >= 900 dp (the shell's tablet / wide classes)."""
         return self._size()[0] >= TOC_PANEL_MIN_WIDTH
 
-    def toggle_side_panel(self, show: Optional[bool] = None) -> bool:
+    def toggle_side_panel(self, show: Optional[bool] = None, *, auto: bool = False) -> bool:
         """☰ on a tablet: show / hide the side panel (the drawer's content moves into it). Returns the state."""
         wanted = (not self.panel_open) if show is None else bool(show)
+        if not auto and not wanted:
+            self.panel_dismissed = True  # the reader closed it: desktop windows stop re-opening it
         self.panel_open = bool(wanted and self.tablet_layout())
         self._apply_side_panel()
         return self.panel_open
+
+    def desktop_panel(self) -> bool:
+        """Desktop windows (the wide classes, >= 1200 dp): the Contents panel stays open beside the page from the
+        start, wider on extra-wide windows, until the reader closes it with ☰. Smaller windows keep ☰."""
+        width = self._size()[0]
+        self.fallback.text_max = TEXT_COLUMN_MAX if size_class_for(width).wide else None  # a centred text column
+        if not size_class_for(width).wide:
+            return False
+        self.side_panel.width = TOC_PANEL_WIDTH_EXTRA_WIDE if size_class_for(width) is SizeClass.EXTRA_WIDE \
+            else TOC_PANEL_WIDTH
+        if self.panel_open or getattr(self, "panel_dismissed", False):
+            return self.panel_open
+        return self.toggle_side_panel(True, auto=True)
 
     def _apply_side_panel(self) -> None:
         box = self.toc.box
@@ -1029,6 +1046,7 @@ class ReaderScreen(Screen):
         self._hold_position = False
         self.state = "ready"
         self._refresh_toc()
+        self.desktop_panel()
         custom_family = self.settings.font_family not in rm.FONT_FAMILIES
         if custom_family:  # the saved Aa family is an imported font: its @font-face goes into this page
             await self.load_custom_fonts()
@@ -2131,6 +2149,7 @@ class ReaderScreen(Screen):
         if self.panel_open and not self.tablet_layout():  # back to a phone width: the end drawer again
             self.panel_open = False
             self._apply_side_panel()
+        self.desktop_panel()
         self.fallback.set_size(*self._page_size())
         if layout != self.layout:
             self.layout = layout
@@ -2374,6 +2393,10 @@ class ReaderScreen(Screen):
             self._spawn(result)
 
     # ---- search -----------------------------------------------------------------------------------------
+
+    def keyboard_search(self) -> Any:
+        """Ctrl+F (``ui.keyboard``): the search sheet."""
+        return self.open_search() is not None
 
     def open_search(self) -> Optional[ReaderSearchSheet]:
         session = self.session

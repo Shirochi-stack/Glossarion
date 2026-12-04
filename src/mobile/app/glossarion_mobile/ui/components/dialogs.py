@@ -32,6 +32,7 @@ __all__ = [
     "ConfirmDialog",
     "change_views",
     "close_dialog",
+    "dialog_body",
     "dialog_column",
     "install_views_guard",
     "reports_dismissals",
@@ -87,6 +88,12 @@ def close_dialog(page: Any, dialog: Any) -> bool:
     return True
 
 
+def dialog_body(content: ft.Control) -> ft.Container:
+    """An ``AlertDialog``'s content at the dialog width (``SIZES["dialog_max"]``): every dialog and the
+    tablet / desktop form of a bottom sheet (ActionSheet, Series sheets) shares it."""
+    return ft.Container(width=tokens.SIZES["dialog_max"], content=content)
+
+
 def dialog_column(controls: Sequence[ft.Control], spacing: float = 8) -> ft.Column:
     """A dialog body that is only as tall as its content (owner #21).
 
@@ -139,7 +146,7 @@ class ConfirmDialog:
             modal=True,
             scrollable=True,
             title=ft.Text(title),
-            content=ft.Container(width=tokens.SIZES["dialog_max"], content=self.column),
+            content=dialog_body(self.column),
             actions=[self.cancel_button, self.confirm_button],
             actions_alignment=ft.MainAxisAlignment.END,
         )
