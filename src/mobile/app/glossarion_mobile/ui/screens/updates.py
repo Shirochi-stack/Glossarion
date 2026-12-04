@@ -669,6 +669,10 @@ class UpdatesFeature:
     def _on_backend(self, result: Any) -> None:
         if not result or not result.get("ok") or self.startup_task is not None:
             return
+        selftest = self._update_selftest() if self._desktop_build() else None
+        if selftest is not None:
+            self.startup_task = self._spawn(selftest)
+            return
         if not self._startup_allowed():
             self.startup_task = False
             return
@@ -691,6 +695,83 @@ class UpdatesFeature:
         if getattr(getattr(app, "page", None), "test", False):
             return False  # `flet test`
         return True
+
+    # ---- CI update end-to-end test (built Flet Mini app only) ---------------------------------------
+
+    def _update_selftest(self) -> Any:
+        """The CI update test (``update_core`` SELFTEST_ENV with its loopback / local feed; driven by
+        src/mobile/ci/updater_e2e.py) in a built Flet Mini app, once the backend is warm: the coroutine of the
+        restarted app (the relaunch record the installing app left in the data folder: write the marker, exit) or
+        of the installing app (:meth:`update_selftest`); None normally."""
+        from glossarion_mobile.services.updates import _core
+
+        core = _core()
+        data = getattr(getattr(self.app, "paths", None), "data", None)
+        record = core.take_relaunch_record(str(data)) if data is not None else None
+        if record is not None:
+            return self._selftest_relaunched(str(record["marker"]), record)
+        marker = core.selftest_marker_path()
+        if marker is None or not core.selftest_requested():
+            return None
+        if os.environ.get(core.SELFTEST_PHASE_ENV) == "relaunched":
+            return self._selftest_relaunched(marker, None)  # restarted without the record: the marker says so
+        return self.update_selftest(marker)
+
+    async def _selftest_relaunched(self, marker: str, record: Optional[dict]) -> None:
+        from glossarion_mobile.services.updates import _core, running_executable
+
+        _core().write_selftest_marker(marker, record, self._current_version(), executable=running_executable(),
+                                      platform=self._platform())
+        self._selftest_exit(0)
+
+    async def update_selftest(self, marker: str) -> None:
+        """The installing app: check (``manual``), the Flet Mini file for this platform, the verified download,
+        then the real "Install and restart" (:class:`DesktopInstaller`), without a prompt. Each step goes to
+        ``<marker>.first.json``; a failed step ends the app with exit code 1."""
+        from glossarion_mobile.services.updates import _core, running_executable
+
+        core = _core()
+        record_path = None
+        try:
+            service = self.service
+            core.selftest_progress(marker, "start", version=service.current_version,
+                                   real_version=self._current_version(), platform=self._platform(),
+                                   executable=running_executable())
+            result = await self._run_io(lambda: service.check(manual=True))
+            asset = getattr(result, "install_asset", None)
+            if asset is None:
+                raise RuntimeError(f"no Flet Mini file to install ({result.status}: {result.message})")
+            installer = self.installer
+            if installer is None or not hasattr(installer, "app_root"):
+                raise RuntimeError("this is not an installed Flet Mini app (no app folder found)")
+            core.selftest_progress(marker, "picked", asset=asset.name, tag=result.tag, app_root=installer.app_root)
+            state = await installer.download(asset)
+            if state != "ready":
+                raise RuntimeError(f"download ended {state}: {installer.error}")
+            core.selftest_progress(marker, "downloaded", path=installer.path)
+            os.environ[core.SELFTEST_PHASE_ENV] = "relaunched"  # an app restarted with this environment never installs
+            data = getattr(getattr(self.app, "paths", None), "data", None)
+            record_path = core.write_relaunch_record(str(data), marker, service.current_version, asset.name, result.tag)
+            core.selftest_progress(marker, "install")
+            state = await installer.install()  # stages, starts the hand-off and exits the app shortly after
+            if state != "installer":
+                raise RuntimeError(f"install ended {state}: {installer.error}")
+        except Exception as exc:
+            if record_path:
+                try:
+                    os.remove(record_path)
+                except OSError:
+                    pass
+            core.selftest_progress(marker, "failed", error=f"{type(exc).__name__}: {exc}")
+            log.error("update self-test failed: %s", exc)
+            self._selftest_exit(1)
+
+    def _selftest_exit(self, code: int) -> None:
+        try:
+            self._save_before_exit()
+        except Exception:
+            log.debug("flush before the self-test exit failed", exc_info=True)
+        os._exit(code)
 
     def _spawn(self, coro: Any) -> Any:
         dispatcher = getattr(self.app, "dispatcher", None)

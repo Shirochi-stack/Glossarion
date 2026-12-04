@@ -139,7 +139,11 @@ def test_windows_handoff_script_waits_swaps_restores_and_relaunches():
     assert 'tasklist /FI "PID eq 77"' in script
     assert '"C:\\Apps\\App 100%%"' in script and '"C:\\Apps\\App 100%%.old"' in script
     assert 'goto swap0_restore' in script and 'goto update_failed' in script
-    assert script.index('rmdir /s /q "C:\\U\\stage"') < script.index(':update_failed')  # only after a swap worked
+    # the old copy and the staging files go after the new version started, only after a swap worked, retried
+    gate = script.index('if not "%swapped%"=="1" goto finish')
+    assert script.index('start "" ') < gate < script.index('rmdir /s /q "C:\\U\\stage"')
+    assert script.index('set "swapped=1"') < script.index(':update_failed')
+    assert script.count('if %tries% GEQ 15 goto clean') == 3  # stale .old before the swap, .old after, staging
     assert 'start "" "C:\\Apps\\App 100%%\\glossarion.exe"' in script
     assert update_core.handoff_command('windows', 'x.bat') == ['cmd.exe', '/c', 'x.bat']
     assert update_core.handoff_command('linux', 'x.sh') == ['/bin/sh', 'x.sh']

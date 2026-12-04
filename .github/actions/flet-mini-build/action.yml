@@ -10,7 +10,10 @@
 #      smoke; Linux under xvfb-run inside a D-Bus session with an unlocked gnome-keyring, which
 #      flutter_secure_storage's libsecret needs);
 #   5. the release file X_Glossarion_Flet_Mini_v<ver>[_hotfixN]_{Windows_x64.zip|MAC.dmg|Linux.zip} (flet_mini.py
-#      package) as the artifact X_Glossarion-Flet-Mini-{Windows|MAC|Linux}.
+#      package) as the artifact X_Glossarion-Flet-Mini-{Windows|MAC|Linux};
+#   6. the update end-to-end test of that file (src/mobile/ci/updater_e2e.py flet): installed in a temp folder, the
+#      app updates itself from a release served on 127.0.0.1 (real download, SHA-256 check, hand-off script,
+#      swap, restart; macOS: the .app replaced and its quarantine cleared).
 # Needs a checkout, the prepared bundle (.github/actions/mobile-bundle, which sets up uv) and the platform's
 # toolchain (Visual Studio on windows-latest, Xcode on macOS, the GTK packages on Linux) earlier in the job.
 name: Flet Mini build
@@ -94,12 +97,8 @@ runs:
         cmd=(uv run --no-project python src/mobile/ci/flet_mini.py smoke --platform "$PLATFORM" --app "$APP"
              --seconds "$SECONDS_LIMIT" --out "$RUNNER_TEMP/flet-mini-smoke")
         if [ "$PLATFORM" = linux ]; then
-          # A session bus and an unlocked login keyring (Secret Service) for flutter_secure_storage, as on a
-          # desktop session; without them the encryption keys fall back to a file and the strict self-test fails.
-          dbus-run-session -- bash -c '
-            set -e
-            eval "$(printf "glossarion-ci" | gnome-keyring-daemon --unlock --components=secrets | sed "s/^/export /")"
-            exec xvfb-run -a --server-args="-screen 0 1280x1024x24" "$@"' smoke "${cmd[@]}"
+          # A session bus, an unlocked login keyring and an X display, as on a desktop session
+          sh src/mobile/ci/linux_desktop_session.sh "${cmd[@]}"
         else
           "${cmd[@]}"
         fi
@@ -128,11 +127,40 @@ runs:
         retention-days: 7
         compression-level: 0
 
+    - name: Update end-to-end (the packaged app updates itself from a feed on 127.0.0.1)
+      shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        PACKAGE: ${{ steps.package.outputs.asset }}
+      run: |
+        # src/mobile/ci/updater_e2e.py: installs the release file in a temp folder, serves a release v<ver+1> of the
+        # same build (zip: plus a sentinel file; dmg: the .app quarantined) on 127.0.0.1, runs the installed app with
+        # update_core's test feed and GLOSSARION_UPDATE_SELFTEST=1 (check, pick, download, SHA-256, Install and
+        # restart), then checks the swapped app, the restarted app's marker and that nothing is left behind.
+        cmd=(uv run --no-project python src/mobile/ci/updater_e2e.py flet --platform "$PLATFORM" --package "$PACKAGE"
+             --workdir "$RUNNER_TEMP/update-e2e")
+        if [ "$PLATFORM" = linux ]; then
+          sh src/mobile/ci/linux_desktop_session.sh "${cmd[@]}"
+        else
+          "${cmd[@]}"
+        fi
+
     - name: Upload the smoke logs
       if: always()
       uses: actions/upload-artifact@v7
       with:
         name: flet-mini-smoke-logs-${{ inputs.platform }}
         path: ${{ runner.temp }}/flet-mini-smoke/
+        if-no-files-found: ignore
+        retention-days: 14
+
+    - name: Upload the update end-to-end records
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: flet-mini-update-e2e-${{ inputs.platform }}
+        path: |
+          ${{ runner.temp }}/update-e2e/*.json
+          ${{ runner.temp }}/update-e2e/app_output.txt
         if-no-files-found: ignore
         retention-days: 14

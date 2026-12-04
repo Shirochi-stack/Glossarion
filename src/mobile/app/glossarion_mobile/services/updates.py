@@ -201,7 +201,7 @@ def _asset(raw: dict) -> Optional[MobileAsset]:
     name = str(raw.get("name") or "")
     kind = classify_asset(name)
     url = str(raw.get("browser_download_url") or "")
-    if kind is None or not url.startswith("https://"):
+    if kind is None or not _core().UpdateCoreMixin._download_url_allowed(url):  # HTTPS (or the CI test feed)
         return None
     try:
         size = int(raw.get("size") or 0)

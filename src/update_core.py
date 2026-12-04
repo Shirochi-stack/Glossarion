@@ -25,7 +25,10 @@ import requests
 from packaging import version
 
 __all__ = ["UpdateCoreMixin", "HeadlessUpdateChecker", "UpdateVerificationError", "UpdateCancelled",
-           "safe_extract_zip", "handoff_script", "write_handoff_script", "handoff_command", "frozen_child_env"]
+           "safe_extract_zip", "handoff_script", "write_handoff_script", "handoff_command", "frozen_child_env",
+           "update_test_feed", "under_test_feed", "pretend_current_version", "selftest_requested",
+           "selftest_marker_path", "selftest_progress", "write_relaunch_record", "take_relaunch_record",
+           "write_selftest_marker"]
 
 
 class UpdateVerificationError(ValueError):
@@ -212,13 +215,36 @@ class UpdateCoreMixin:
 
     @staticmethod
     def _https_url(url):
+        if under_test_feed(url):  # the CI update test's loopback / local feed (update_test_feed)
+            return str(url)
         parts = urlparse(str(url))
         if parts.scheme != 'https' or not parts.hostname or parts.username or parts.password:
             raise UpdateVerificationError('Update URLs must use HTTPS without embedded credentials.')
         return str(url)
 
     @classmethod
+    def _download_url_allowed(cls, url):
+        """A release file URL the downloader may fetch: HTTPS, or under the active test feed."""
+        try:
+            cls._https_url(url)
+            return True
+        except UpdateVerificationError:
+            return False
+
+    @staticmethod
+    def _latest_release_url():
+        feed = update_test_feed()
+        return feed + TEST_FEED_LATEST if feed else UpdateCoreMixin.GITHUB_LATEST_URL
+
+    @staticmethod
+    def _release_list_url(count):
+        feed = update_test_feed()
+        return feed + TEST_FEED_RELEASES if feed else UpdateCoreMixin.GITHUB_API_URL + '?per_page=' + str(count)
+
+    @classmethod
     def _asset_url(cls, url, provider):
+        if under_test_feed(url):
+            return str(url)
         cls._https_url(url)
         parts = urlparse(url)
         hosts = ('github.com', 'api.github.com') if provider == 'github' else ('gitlab.com',)
@@ -240,6 +266,12 @@ class UpdateCoreMixin:
             deadline = getattr(self, '_update_check_deadline', None)
             remaining = max(0.1, deadline - time.monotonic()) if deadline is not None else None
             timeout = (min(3, remaining), min(5, remaining)) if remaining is not None else (10, 30)
+            if update_test_feed():
+                # The update test reaches its own feed only: no GitHub, no GitLab, no redirect elsewhere.
+                if not under_test_feed(url):
+                    raise UpdateVerificationError('The update test feed allows only its own loopback/local URLs.')
+                if urlparse(str(url)).scheme == 'file':
+                    return _LocalFileResponse(url)
             self._https_url(url)
             response = requests.get(url, headers={'User-Agent': 'Glossarion-Updater',
                                                  'Accept': accept},
@@ -277,7 +309,8 @@ class UpdateCoreMixin:
     @staticmethod
     def _can_fallback(exc):
         # A certificate failure or bad checksum is a hard stop, never an outage workaround.
-        if isinstance(exc, (UpdateVerificationError, requests.exceptions.SSLError)):
+        # The update test feed never falls back to the GitLab mirror (no network beyond the feed).
+        if update_test_feed() or isinstance(exc, (UpdateVerificationError, requests.exceptions.SSLError)):
             return False
         if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
             return True
@@ -384,7 +417,7 @@ class UpdateCoreMixin:
         try:
             if getattr(self, '_release_provider', 'github') == 'gitlab':
                 return self._gitlab_releases(count)
-            raw = self._json(self.GITHUB_API_URL + '?per_page=' + str(count))
+            raw = self._json(self._release_list_url(count))
             if not isinstance(raw, list):
                 raise ValueError('Invalid GitHub release list.')
             releases = []
@@ -405,7 +438,7 @@ class UpdateCoreMixin:
         mirror, retries, last_exc = None, 3, None
         for attempt in range(4):
             try:
-                return self._json(self.GITHUB_LATEST_URL), None, None
+                return self._json(self._latest_release_url()), None, None
             except (requests.RequestException, ValueError) as exc:
                 if not self._can_fallback(exc):
                     raise
@@ -442,7 +475,7 @@ class UpdateCoreMixin:
                     raise github_exc
                 release = self._normalise_release(latest, 'github')
                 self._release_provider = 'github'
-                if (getattr(self, '_build_variant', '') != 'Mobile'
+                if (getattr(self, '_build_variant', '') != 'Mobile' and not update_test_feed()
                         and self._release_version(release['tag_name']) > self._release_version(self.CURRENT_VERSION)
                         and (force_show or release['tag_name'] not in self.main_gui.config.get('skipped_versions', []))
                         and not any(self._compatible_update_asset(a) for a in release['assets'])):
@@ -491,6 +524,26 @@ class UpdateCoreMixin:
         return (self._safe_asset_name(name) and self._installable_asset_name(name)
                 and self._asset_platform(name) == self._detect_platform()
                 and (arch == 'unknown' or current_arch == 'unknown' or arch == current_arch))
+
+    def _pick_update_asset(self, release):
+        """The release file the Update dialog selects by default: of the installable files (at least 60 MB) for
+        this platform and CPU, the one of the running build variant, else the first. None when there is none."""
+        platform, current_arch = self._detect_platform(), self._detect_arch()
+        variant = str(getattr(self, '_build_variant', '') or '').replace(' ', '')
+        first = None
+        for asset in (release or {}).get('assets', []):
+            name = asset.get('name', '')
+            if not (self._installable_asset_name(name) and self._eligible_update_asset(asset)
+                    and self._asset_platform(name) == platform):
+                continue
+            arch = self._asset_arch(name)
+            if not (current_arch == 'unknown' or arch == 'unknown' or arch == current_arch):
+                continue
+            if self._asset_variant(name).replace(' (Manga)', '').replace(' ', '') == variant:
+                return asset
+            if first is None:
+                first = asset
+        return first
 
     def _prepare_update_asset(self, asset, release):
         """Resolve SHA-256 before downloading. Missing metadata is never size-only success."""
@@ -712,28 +765,43 @@ def handoff_script(platform, pid, swaps, launch, remove=(), wait_seconds=HANDOFF
     pid = int(pid)
     if platform == 'windows':
         q = lambda path: '"' + _batch_path(path) + '"'
-        lines = ['@echo off', 'setlocal DisableDelayedExpansion', 'set "waited=0"', ':wait_app',
+        clean_count = [0]
+
+        def clean(path):
+            # Retried: an antivirus scan or a closing process holds new / just-used files for a few seconds,
+            # and a .old copy left behind would block the next update's swap.
+            label = f'clean{clean_count[0]}'
+            clean_count[0] += 1
+            return ['set "tries=0"', f':{label}', f'rmdir /s /q {q(path)} >nul 2>&1', f'del /f /q {q(path)} >nul 2>&1',
+                    f'if not exist {q(path)} goto {label}_done', 'set /a tries+=1',
+                    f'if %tries% GEQ 15 goto {label}_done', 'ping -n 3 127.0.0.1 >nul', f'goto {label}',
+                    f':{label}_done']
+
+        lines = ['@echo off', 'setlocal DisableDelayedExpansion', 'set "swapped=0"', 'set "waited=0"', ':wait_app',
                  f'tasklist /FI "PID eq {pid}" /NH 2>nul | find " {pid} " >nul', 'if errorlevel 1 goto app_closed',
                  'set /a waited+=1', f'if %waited% GEQ {int(wait_seconds)} goto update_failed',
                  'ping -n 2 127.0.0.1 >nul', 'goto wait_app', ':app_closed']
         for index, (staged, target) in enumerate(swaps):
             old = target + '.old'
-            lines += [f'if not exist {q(target)} goto swap{index}_move', f'rmdir /s /q {q(old)} >nul 2>&1',
-                      f'del /f /q {q(old)} >nul 2>&1', 'set "tries=0"', f':swap{index}_aside',
-                      f'move /y {q(target)} {q(old)} >nul 2>&1', f'if not errorlevel 1 goto swap{index}_move',
-                      'set /a tries+=1', 'if %tries% GEQ 15 goto update_failed', 'ping -n 3 127.0.0.1 >nul',
-                      f'goto swap{index}_aside', f':swap{index}_move', f'move /y {q(staged)} {q(target)} >nul 2>&1',
-                      f'if errorlevel 1 goto swap{index}_restore', f'rmdir /s /q {q(old)} >nul 2>&1',
-                      f'del /f /q {q(old)} >nul 2>&1', f'goto swap{index}_done', f':swap{index}_restore',
-                      f'if exist {q(old)} move /y {q(old)} {q(target)} >nul 2>&1', 'goto update_failed',
-                      f':swap{index}_done']
-        for path in remove:
-            lines += [f'rmdir /s /q {q(path)} >nul 2>&1', f'del /f /q {q(path)} >nul 2>&1']
-        lines += ['goto launch_app', ':update_failed', 'echo The update could not be applied; the old version was kept.',
-                  ':launch_app']
+            lines += [f'if not exist {q(target)} goto swap{index}_move'] + clean(old) + [
+                'set "tries=0"', f':swap{index}_aside',
+                f'move /y {q(target)} {q(old)} >nul 2>&1', f'if not errorlevel 1 goto swap{index}_move',
+                'set /a tries+=1', 'if %tries% GEQ 15 goto update_failed', 'ping -n 3 127.0.0.1 >nul',
+                f'goto swap{index}_aside', f':swap{index}_move', f'move /y {q(staged)} {q(target)} >nul 2>&1',
+                f'if errorlevel 1 goto swap{index}_restore', f'goto swap{index}_done', f':swap{index}_restore',
+                f'if exist {q(old)} move /y {q(old)} {q(target)} >nul 2>&1', 'goto update_failed',
+                f':swap{index}_done']
+        lines += ['set "swapped=1"', 'goto launch_app', ':update_failed',
+                  'echo The update could not be applied; the old version was kept.', ':launch_app']
         if launch:
             lines.append('start "" ' + ' '.join(q(arg) for arg in launch))
-        lines += ['(goto) 2>nul & del "%~f0"', '']
+        # The old copies and the staging files go after the new version has started, and only after a swap worked
+        lines.append('if not "%swapped%"=="1" goto finish')
+        for _staged, target in swaps:
+            lines += clean(target + '.old')
+        for path in remove:
+            lines += clean(path)
+        lines += [':finish', '(goto) 2>nul & del "%~f0"', '']
         return '\r\n'.join(lines)
     q = shlex.quote
     lines = ['#!/bin/sh', '# Glossarion update hand-off: runs after the app exits, then deletes itself.',
@@ -793,6 +861,206 @@ def handoff_command(platform, script_path):
     return ['cmd.exe', '/c', str(script_path)] if platform == 'windows' else ['/bin/sh', str(script_path)]
 
 
+# ---------------------------------------------------------------- update end-to-end test (CI only)
+# The CI update test (src/mobile/ci/updater_e2e.py) runs a built app's real update path against a feed it serves
+# itself. Only the test sets these variables; the apps never set them, and without them nothing below changes
+# what the updater does.
+#: A loopback URL (http://127.0.0.1|localhost|[::1][:port]/...) or a local folder / file:// URL holding
+#: latest.json (one release in GitHub's API shape) and releases.json (a list). Any other value is ignored.
+TEST_FEED_ENV = 'GLOSSARION_UPDATE_TEST_FEED'
+#: With an accepted feed: the version the app pretends to run (the update check compares against it).
+TEST_VERSION_ENV = 'GLOSSARION_UPDATE_TEST_VERSION'
+#: '1' (or the PySide app's --update-selftest switch): check, pick, download, verify, install and restart
+#: without asking, then the restarted app writes the marker file and exits. Needs an accepted feed.
+SELFTEST_ENV = 'GLOSSARION_UPDATE_SELFTEST'
+SELFTEST_FLAG = '--update-selftest'
+#: The absolute path of the marker file the restarted app writes (JSON, see write_selftest_marker).
+SELFTEST_MARKER_ENV = 'GLOSSARION_UPDATE_SELFTEST_MARKER'
+#: Set by the self-test before it starts the hand-off, so a restarted app that inherits the environment never
+#: installs again (the macOS app restarted through `open` inherits nothing and reads the relaunch record).
+SELFTEST_PHASE_ENV = 'GLOSSARION_UPDATE_SELFTEST_PHASE'
+TEST_FEED_LATEST = 'latest.json'
+TEST_FEED_RELEASES = 'releases.json'
+#: The self-test's note for the restarted app, written beside it (PySide: next to the executable; Flet Mini:
+#: its data folder) right before the hand-off starts.
+RELAUNCH_RECORD = 'update_selftest_relaunch.json'
+#: A relaunch record older than this is stale (an aborted run) and ignored.
+RELAUNCH_RECORD_MAX_AGE = 900
+_LOOPBACK_HOSTS = ('127.0.0.1', 'localhost', '::1')
+
+
+def update_test_feed(environ=None):
+    """The accepted test feed as a base URL ending in '/', else None. Accepted: http on a loopback host (no
+    credentials), or an existing local folder (a path or a file:// URL without a host). Everything else, an
+    https URL or another host included, is ignored, so the normal updater stays in force."""
+    raw = str((os.environ if environ is None else environ).get(TEST_FEED_ENV) or '').strip()
+    if not raw:
+        return None
+    if os.path.isabs(raw):
+        path = raw
+    else:
+        try:
+            parts = urlparse(raw)
+            host, _port = parts.hostname, parts.port
+        except ValueError:
+            return None
+        if parts.scheme == 'http':
+            if host not in _LOOPBACK_HOSTS or parts.username or parts.password or parts.query or parts.fragment:
+                return None
+            return raw if raw.endswith('/') else raw + '/'
+        if parts.scheme != 'file' or parts.netloc not in ('', 'localhost'):
+            return None
+        from urllib.request import url2pathname
+        path = url2pathname(parts.path)
+    path = os.path.abspath(path)
+    if not os.path.isdir(path):
+        return None
+    import pathlib
+    return pathlib.Path(path).as_uri().rstrip('/') + '/'
+
+
+def under_test_feed(url, environ=None):
+    """``url`` lies under the accepted test feed (same scheme, host and port; a path below the feed's, no ``..``)."""
+    feed = update_test_feed(environ)
+    if not feed or not isinstance(url, str):
+        return False
+    try:
+        base, target = urlparse(feed), urlparse(url)
+        same_origin = (base.scheme, base.hostname, base.port) == (target.scheme, target.hostname, target.port)
+    except ValueError:
+        return False
+    segments = target.path.split('/')
+    return (same_origin and not target.username and not target.password and '..' not in segments
+            and '%2e' not in target.path.lower() and target.path.startswith(base.path))
+
+
+def pretend_current_version(real_version, environ=None):
+    """The version the update check compares against: GLOSSARION_UPDATE_TEST_VERSION while a test feed is
+    accepted (and the value is a version), else ``real_version``."""
+    environ = os.environ if environ is None else environ
+    pretend = str(environ.get(TEST_VERSION_ENV) or '').strip()
+    if pretend and update_test_feed(environ):
+        try:
+            version.Version(pretend.removeprefix('v'))
+            return pretend.removeprefix('v')
+        except version.InvalidVersion:
+            pass
+    return real_version
+
+
+def selftest_requested(argv=None, environ=None):
+    """The update self-test switch is on (--update-selftest or GLOSSARION_UPDATE_SELFTEST=1)."""
+    environ = os.environ if environ is None else environ
+    return SELFTEST_FLAG in (sys.argv if argv is None else argv) or str(environ.get(SELFTEST_ENV) or '') == '1'
+
+
+def selftest_marker_path(environ=None):
+    """The marker path of an update self-test: absolute, with an accepted feed; else None."""
+    environ = os.environ if environ is None else environ
+    marker = str(environ.get(SELFTEST_MARKER_ENV) or '').strip()
+    return marker if marker and os.path.isabs(marker) and update_test_feed(environ) else None
+
+
+def _write_json(path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    temp = path + '.tmp'
+    with open(temp, 'w', encoding='utf-8') as stream:
+        json.dump(data, stream, indent=1, sort_keys=True)
+    os.replace(temp, path)
+
+
+def selftest_progress(marker, step, **details):
+    """Append a step of the installing (first) app to ``<marker>.first.json`` (what the CI log shows on a failure)."""
+    path = marker + '.first.json'
+    try:
+        with open(path, encoding='utf-8') as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        data = {'pid': os.getpid(), 'steps': []}
+    data['steps'].append(dict(details, step=step, at=round(time.time(), 3)))
+    _write_json(path, data)
+
+
+def write_relaunch_record(directory, marker, updated_from, asset_name, tag):
+    """The self-test's note for the restarted app (see :data:`RELAUNCH_RECORD`); returns its path."""
+    path = os.path.join(directory, RELAUNCH_RECORD)
+    _write_json(path, {'schema': 1, 'marker': marker, 'updated_from': str(updated_from), 'asset': str(asset_name),
+                       'tag': str(tag), 'pid': os.getpid(), 'written_at': time.time()})
+    return path
+
+
+def take_relaunch_record(directory):
+    """Read and delete the relaunch record in ``directory``: the record when it is fresh, written by another
+    process and names an absolute marker; else None (a stale or foreign file is removed too)."""
+    if not directory:
+        return None
+    path = os.path.join(directory, RELAUNCH_RECORD)
+    try:
+        with open(path, encoding='utf-8') as stream:
+            record = json.load(stream)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        record = None
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    try:
+        fresh = 0 <= time.time() - float(record['written_at']) <= RELAUNCH_RECORD_MAX_AGE
+        if fresh and int(record['pid']) != os.getpid() and os.path.isabs(str(record['marker'])):
+            return record
+    except (TypeError, KeyError, ValueError):
+        pass
+    return None
+
+
+def write_selftest_marker(marker, record, version_text, executable=None, **details):
+    """The restarted app's proof: its version, pid and executable, whether the update's relaunch record was
+    there (``launched_by_updater``), and what the record says (the version it updated from, the release file
+    and tag, the installing app's pid)."""
+    record = record or {}
+    data = dict(details, version=str(version_text), pid=os.getpid(),
+                executable=os.path.abspath(executable or sys.executable or ''),
+                launched_by_updater=bool(record), updated_from=record.get('updated_from'),
+                asset=record.get('asset'), tag=record.get('tag'), installer_pid=record.get('pid'),
+                written_at=time.time())
+    _write_json(marker, data)
+    return data
+
+
+class _LocalFileResponse:
+    """The part of ``requests.Response`` the downloader uses, for a file:// URL under a local test feed."""
+
+    status_code = 200
+
+    def __init__(self, url):
+        from urllib.request import url2pathname
+        self.path = url2pathname(urlparse(url).path)
+        if not os.path.isfile(self.path):
+            response = requests.Response()
+            response.status_code, response.url = 404, url
+            raise requests.HTTPError(f'404 test feed file not found: {url}', response=response)
+        self.headers = {'Content-Length': str(os.path.getsize(self.path))}
+        self._stream = open(self.path, 'rb')
+
+    def iter_content(self, chunk_size=65536):
+        return iter(lambda: self._stream.read(chunk_size), b'')
+
+    def raise_for_status(self):
+        return None
+
+    def close(self):
+        self._stream.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
 class HeadlessUpdateChecker(UpdateCoreMixin):
     """The ``UpdateCoreMixin`` host without a GUI (the mobile About > Updates screen, tests).
 
@@ -808,4 +1076,4 @@ class HeadlessUpdateChecker(UpdateCoreMixin):
         self._last_check_time = self.main_gui.config.get('last_update_check_time', 0)
         self._check_cache_duration = 1800  # Cache for 30 minutes
         self._build_variant = build_variant if build_variant is not None else self._detect_build_variant()
-        self.CURRENT_VERSION = str(current_version or "0.0.0")
+        self.CURRENT_VERSION = pretend_current_version(str(current_version or "0.0.0"))

@@ -11,7 +11,9 @@
 # wheels-<platform> (.github/workflows/mobile-wheels.yml, job desktop): llama-cpp-python 0.3.37 from the phones'
 # sdist and patch (GGML_NATIVE=OFF; Metal on macOS; no Hexagon NPU), cached. Every other pin installs from
 # PyPI / pypi.flet.dev desktop wheels. Each build job checks the bundle (desktop_wheels.py verify-bundle),
-# smoke-runs the built app ("UI ready", no Traceback; Linux under xvfb-run) and packages it:
+# smoke-runs the built app ("UI ready", no Traceback; Linux under xvfb-run), packages it and runs the update
+# end-to-end test on the package (src/mobile/ci/updater_e2e.py: the installed app updates itself from a release
+# served on 127.0.0.1; its records are the artifact flet-mini-update-e2e-<platform>):
 #
 #   X_Glossarion_Flet_Mini_v<ver>_Windows_x64.zip   artifact X_Glossarion-Flet-Mini-Windows (one top folder)
 #   X_Glossarion_Flet_Mini_v<ver>_MAC.dmg           artifact X_Glossarion-Flet-Mini-MAC (Apple silicon .app)

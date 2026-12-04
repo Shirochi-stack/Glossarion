@@ -575,7 +575,7 @@ def test_build_action_commands_and_names():
     assert wheelhouse["with"]["platform"] == "${{ inputs.platform }}"
     text = _steps_text(steps)
     assert "desktop_wheels.py verify-bundle" in text
-    assert "flet_mini.py smoke" in text and "xvfb-run" in text
+    assert "flet_mini.py smoke" in text and "linux_desktop_session.sh" in text  # xvfb-run inside that script
     assert "flet_mini.py package" in text
     order = [s["name"] for s in steps]
     assert order.index(build["name"]) < order.index("Check the bundle (every pinned package, engine libraries, no NPU files)") \
@@ -702,9 +702,10 @@ def test_window_plan_defaults(tmp_path, monkeypatch):
 def test_linux_smoke_runs_with_a_session_bus_and_an_unlocked_keyring():
     action = _yaml(ACTIONS / "flet-mini-build" / "action.yml")
     smoke = next(s for s in action["runs"]["steps"] if s["name"] == SMOKE_STEP)
-    run = smoke["run"]
+    assert "sh src/mobile/ci/linux_desktop_session.sh" in smoke["run"]  # shared with the update end-to-end step
+    run = (MOBILE_DIR / "ci" / "linux_desktop_session.sh").read_text(encoding="utf-8")
     assert "dbus-run-session" in run and "gnome-keyring-daemon --unlock --components=secrets" in run
-    assert run.index("dbus-run-session") < run.index("xvfb-run")
+    assert run.index("exec dbus-run-session") < run.index("exec xvfb-run")
     assert int(action["inputs"]["smoke-seconds"]["default"]) >= 300
     linux_text = _steps_text(_yaml(FLET_MINI_WF)["jobs"]["linux"]["steps"])
     for package in ("dbus-x11", "gnome-keyring"):
