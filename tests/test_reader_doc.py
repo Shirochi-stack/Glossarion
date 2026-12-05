@@ -280,6 +280,12 @@ def test_all_chapters_html_is_the_scroll_all_loop(legacy_tree):
     old = _member(legacy_tree, "EpubReaderDialog", "_render_current")
     new = _member(ast.parse((SRC / "epub_library.py").read_text(encoding="utf-8-sig")),
                   "EpubReaderDialog", "_render_current")
+    # the one addition since the extraction: without WebEngine (no loadFinished) read-aloud hears of the new page
+    # here (reader_tts_ui.ReaderTtsMixin._tts_on_page_loaded)
+    tts_hook = [n for n in new.body if isinstance(n, ast.If) and ast.unparse(n.test) == "not _HAS_WEBENGINE"
+                and "self._tts_on_page_loaded()" in ast.unparse(n)]
+    assert len(tts_hook) == 1
+    new.body.remove(tts_hook[0])
     extracted = _member(_module_tree("reader_doc"), "ReaderDocMixin", "_all_chapters_html")
     # the extracted body (docstring .. return) is the two statements it replaced
     expected_body = [ast.dump(s) for s in extracted.body[1:-1]]
