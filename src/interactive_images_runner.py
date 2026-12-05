@@ -734,6 +734,11 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                                       budget=budget // 2 if budget else 0)
 
     lock = threading.Lock()
+    # the Art style reference setting's picture (None, or a missing own image: nothing is attached)
+    style_reference = core.style_reference_file(settings) if any(art for _n, _p, art in plan) else None
+    if style_reference and not refs.get('style'):
+        log(f"🎨 Interactive Images: art style reference {core.style_reference_label(settings.style_reference)} "
+            f"is attached to the reference images")
 
     def save():
         core.save_references(output_dir, refs)
@@ -791,11 +796,13 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         if need_art:
             _check_stop(stop_event)
             try:
-                # the user's own art goes with it, listed by {reference_list}: the book's art-style images, then the
-                # other characters' images (never the pictures Glossarion drew), up to the image model's limit
+                # the user's own art goes with it, listed by {reference_list}: the book's art-style images (else the
+                # Art style reference picture), then the other characters' images (never the pictures Glossarion
+                # drew), up to the image model's limit
                 with lock:
                     picked = core.own_art_references(
-                        refs, name, core.effective_reference_count(clients.model('image'), settings.max_references))
+                        refs, name, core.effective_reference_count(clients.model('image'), settings.max_references),
+                        style_reference)
                 prompt = core.reference_request_text(settings, name, entry_text, core.profile_text(refs, name), picked)
                 content = [{'type': 'text', 'text': prompt}]
                 folder = core.interactive_dir(output_dir)
@@ -1025,6 +1032,8 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
         wanted = {row.key for row in rows if ipc.needs_build(row)}
     else:
         wanted = {os.path.basename(str(key)) for key in keys}
+    # a chapter whose translation is not done yet is listed as "Waiting for translation": never built, whoever asked
+    wanted.difference_update(chapter.key for chapter in chapters if ipc.awaiting_translation(chapter))
     # the skip range ("3" / "3-7"): the chapters it leaves out get no request, whoever asked (the same rows the
     # progress views show as Skip Range (Skipped))
     ranged = [key for key in ipc.skip_range_keys(model, rows) if keys is None or key in wanted]

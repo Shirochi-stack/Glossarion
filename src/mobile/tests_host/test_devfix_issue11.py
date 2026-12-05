@@ -202,15 +202,26 @@ async def _tap_segment(phone, screen: Any, mode: str) -> None:
     assert chrome.visible and chrome.top.visible and not chrome.top.ignore_interactions, "the bars are hidden"
     item = chrome.mode_items[mode]
     assert chrome.mode_button.visible and item.disabled is False, (mode, chrome.mode_button.visible)
-    assert phone.session.index.get(item._i) is item, "the mode menu is not on screen"
-    await phone.session.dispatch_event(item._i, "click", None)
+    # the mode button opens its card under the top bar; the tap lands on the card's row
+    await phone.session.dispatch_event(chrome.mode_button._i, "click", None)
+    for _ in range(50):
+        card = screen.settings_slot.content
+        if card is not None and screen.settings_slot.visible:
+            break
+        await asyncio.sleep(0.05)
+    row = next(r for r in card.content.controls if r.key == f"reader-mode-{mode}")
+    assert phone.session.index.get(row._i) is row, "the mode card is not on screen"
+    await phone.session.dispatch_event(row._i, "click", None)
 
 
 async def _slide(phone, screen: Any, index: int) -> None:
-    """The chapter slider dragged to ``index`` (Flutter patches ``value``, then ``change_end``)."""
+    """The slider dragged to chapter ``index`` (Flutter patches ``value``, then ``change_end``); paged layouts count
+    whole-book pages, so that is the chapter's first page."""
     slider = screen.chrome.slider
-    phone.session.apply_patch(slider._i, {"value": index})
-    await D1._fire(phone, slider, "change_end", index)
+    pages = screen.chrome.book_pages
+    value = sum(pages[:index]) + 1 if pages else index
+    phone.session.apply_patch(slider._i, {"value": value})
+    await D1._fire(phone, slider, "change_end", value)
 
 
 def _wire_loads(phone, webview: Any) -> list:
@@ -318,7 +329,8 @@ class Owner:
         assert await D1._wait(lambda: screen.page_no == 1, 10), "a right-edge tap did not turn the page"
         shown = await self.turns.check_shown(LONG, mode="RAW" if mode == ORIGINAL else "EN")
         _expect_version(shown["text"], LONG, mode)
-        assert chrome.page_text.value.startswith("2/")
+        # the whole-book counter: the chapters before this one, then its second page
+        assert chrome.page_text.value.startswith(f"{sum(chrome.book_pages[:LONG]) + 2}/")
         self.note("page tap", LONG, mode, shown)
         await self.centre_tap(True)
         await self.change(lambda: D1._slide_to(self.phone, self.screen, start), start, mode, "chrome prev")

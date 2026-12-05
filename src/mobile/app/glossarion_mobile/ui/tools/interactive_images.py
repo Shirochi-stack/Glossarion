@@ -51,19 +51,22 @@ from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET, toggle
 from glossarion_mobile.ui.tools import targets as tg
-from glossarion_mobile.ui.tools.common import (JobWatch, ask, card, hint_text, recall_workspace, remember_workspace,
-                                               schema_tiles)
+from glossarion_mobile.ui.tools.common import (JobWatch, ask, card, hint_text, moved_workspace, recall_workspace,
+                                               remember_workspace, schema_tiles)
 from glossarion_mobile.ui.tools.review import ReviewProfileSource
 
 __all__ = ["FILTER_KEYS", "GENERATE_CHOICES", "InteractiveImagesProfileSource", "InteractiveImagesScreen",
            "PROMPT_FIELDS", "STYLE_PREVIEW_GRACE", "StylePreview", "TABS", "TAB_ALIASES", "generated_style_name",
-           "interactive_styles_controls", "request_css_job", "save_css_preset"]
+           "interactive_styles_controls", "request_css_job", "save_css_preset",
+           "confirm_existing_images"]
 
 log = logging.getLogger("glossarion.tools.interactive_images")
 
 KIND = "interactive_images"
 #: Prefs: the book the screen showed last, ``{"folder", "title", "source", "at"}`` (the SDLXLIFF reviewer's mechanism)
 LAST_PREF = "interactive_images_last"
+#: job kinds whose book the screen picks on its own when none is chosen (the in-progress input)
+TRANSLATION_KINDS = ("translate", "async_batch", "single_chapter")
 TABS = ("profile", "models", "characters", "styles")
 _TAB_LABELS = {"profile": "Profile", "models": "Models", "characters": "Characters", "styles": "Styles"}
 #: the References tab became Characters: links and ``?tab=references`` still open it
@@ -85,6 +88,8 @@ FILTER_KEYS = ("interactive_images_reference_mode", "interactive_images_referenc
                "interactive_images_profile_max_passages", "interactive_images_reference_auto",
                "interactive_images_skip_without_glossary")
 SKIP_KEY = "interactive_images_skip_without_glossary"
+#: "Run after each translation" (the chat Plan card's Interactive Images ON / OFF button writes it too)
+AUTO_KEY = "interactive_images_auto_after_translation"
 #: "Skip range" (blank / 3 / 3-7): the Settings page's own tile (``tiles.CountRangeTile``, the delay field's rules)
 SKIP_RANGE_KEY = "interactive_images_skip_range"
 GIF_SKIP_RANGE_KEY = "interactive_images_gif_skip_range"
@@ -99,6 +104,8 @@ TTS_KEYS_ROUTE = ("settings.keys.pool", {"pool": "tts"})
 GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile", "art")}
 CHARACTER_THUMB = 192
 THUMB_PX = 72
+#: the Art style reference thumbnail (width, height): the built-in pictures are wide turnarounds
+STYLE_REF_THUMB = (224, 116)
 #: seconds the preview WebView has to report a loaded page before the native view replaces it
 STYLE_PREVIEW_GRACE = 8.0
 PREVIEW_DEBOUNCE = 0.3
@@ -233,13 +240,34 @@ async def request_css_job(ctx: Any) -> Optional[str]:
     return job_id
 
 
+async def confirm_existing_images(ctx: Any, sources: Sequence[str]) -> bool:
+    """Before Interactive Images is turned on / built for ``sources``: when a source EPUB already has pictures
+    besides its cover, ask Continue / Cancel (the desktop's question, ``interactive_images_core``). True = go on."""
+    from glossarion_mobile.ui.glossary.common import ask
+
+    sources = [str(s) for s in sources or () if s]
+    try:
+        text = _core().existing_images_warning(sources)
+    except Exception:
+        text = ""
+    if not text:
+        return True
+    if not await ask(ctx, title=_core().EXISTING_IMAGES_TITLE, body=text, confirm="Continue", cancel="Cancel"):
+        return False
+    _core().confirm_existing_images(sources)
+    return True
+
+
 class StylePreview:
     """The preset preview: the shared ``preview_document(css)`` in a WebView (served by the in-app
     ``ReaderServer``, like the QA report), else the native view (note + defined classes + CSS)."""
 
-    def __init__(self, ctx: Any, *, key: str = "ix-preview") -> None:
+    def __init__(self, ctx: Any, *, key: str = "ix-preview", scale: float = 1.0) -> None:
         self.ctx = ctx
         self.key = key
+        #: below 1 the page is drawn smaller (CSS zoom), so a short slot still shows the heading and a line of
+        #: text (the chat card's style sheet); the Styles tab keeps 1
+        self.scale = float(scale or 1.0)
         self.css = ""
         self.renderer = ""  # "webview" | "native"
         self.server: Any = None
@@ -271,6 +299,9 @@ class StylePreview:
         """Render ``css`` at once (the first show, a preset switch)."""
         self.css = str(css or "")
         self.html = _presets().preview_document(self.css)
+        if self.scale != 1.0:
+            self.html = self.html.replace(
+                "</head>", f"<style>html {{ zoom: {self.scale:g}; }}</style></head>", 1)
         if not self.active and self.renderer != "webview":
             self.renderer = "pending"
             return self.renderer
@@ -419,6 +450,9 @@ class InteractiveImagesScreen(Screen):
         self.css_editor_open = False
         self.last_css_job: Optional[str] = None
         self.tab_built: dict = {}
+        #: the restore of the last book (``open_running_or_last``) while it runs
+        self.restore_task: Any = None
+        self._restoring = False
 
     # ---- layout -----------------------------------------------------------------------------------
 
@@ -490,8 +524,10 @@ class InteractiveImagesScreen(Screen):
         reason = self.build_reason()
         self.build_button.disabled = reason is not None
         self.build_button.tooltip = reason
-        self.progress_button.disabled = not (target is not None and target.bid)
-        self.gallery_button.disabled = not self.folder
+        # while the last book is being restored, both stay usable: a tap opens it once it is back
+        restoring = target is None and self.restoring()
+        self.progress_button.disabled = not (restoring or (target is not None and target.bid))
+        self.gallery_button.disabled = not (restoring or self.folder)
         self.ctx.push(self.book_text, self.build_button, self.progress_button, self.gallery_button)
         if getattr(self, "characters_page", None) is not None:
             self._render_refs()   # the card buttons follow the running job and the chosen book
@@ -515,15 +551,20 @@ class InteractiveImagesScreen(Screen):
         if out:
             self.ctx.spawn(self.preselect_book(out))
         elif self.target is not None:
-            self.ctx.spawn(self.load_references())
-        else:
-            self.ctx.spawn(self.open_last())
+            # the book's folder may have moved since it was chosen (a chat book filed into the Library)
+            self.ctx.spawn(self.follow_moved_book(load=True))
+        elif not self.restoring():
+            self._restoring = True   # (the buttons below already wait for it)
+            self.restore_task = self.ctx.spawn(self.open_running_or_last())
+            self._restoring = self.restore_task is not None
         if self.bar is not None:
             self.bar.load()
         self._render_book()
         self.sync_from_config()
         if self.preview.renderer == "":
             self.preview.show(self._css_for(self.style_name))
+        if getattr(self, "style_ref_thumb", None) is not None:
+            self.ctx.spawn(self.load_style_thumb())
         self._on_tab()
 
     def sync_from_config(self) -> None:
@@ -552,6 +593,9 @@ class InteractiveImagesScreen(Screen):
             if dropdown is not None and dropdown.value != shown:
                 dropdown.value = shown
                 self.ctx.push(dropdown)
+        style_ref = getattr(self, "style_ref_dropdown", None)
+        if style_ref is not None and style_ref.value != values[core.STYLE_REFERENCE_KEY]:
+            self.ctx.spawn(self.load_style_thumb())
         workers = getattr(self, "image_workers", None)
         if workers is not None and workers.value != values["interactive_images_image_workers"]:
             workers.value = values["interactive_images_image_workers"]
@@ -572,14 +616,14 @@ class InteractiveImagesScreen(Screen):
         self.watch.stop()
         self.preview.dispose()
 
-    async def preselect_book(self, bid: str) -> Optional[tg.ToolTarget]:
+    async def preselect_book(self, bid: str, *, remember: bool = True) -> Optional[tg.ToolTarget]:
         service = getattr(self.ctx, "service", None)
         book = service.book_for_bid(bid) if service is not None else None
         if not book:
             return None
         target = await self.ctx.io(tg.target_for_book, service, book)
         if target is not None:
-            self.set_target(target)
+            self.set_target(target, remember=remember)
         return target
 
     def _saved_target(self, saved: dict) -> Optional[tg.ToolTarget]:
@@ -604,16 +648,136 @@ class InteractiveImagesScreen(Screen):
                              folder=folder, source=source, origin="recent", bid=bid,
                              kind=tg.workspace_kind(folder, source))
 
+    def running_translation(self) -> Optional[dict]:
+        """The book of the translation running now (any instance): its Library id, output folder and input."""
+        jobs = self.ctx.jobs
+        view_of = getattr(jobs, "view", None) if jobs is not None else None
+        if not callable(view_of):
+            return None
+        try:
+            view = view_of()
+        except Exception:
+            log.debug("reading the job queue failed", exc_info=True)
+            return None
+        from glossarion_mobile.ui.library.book_page import job_kind_of
+        from glossarion_mobile.ui.screens.jobs import running_jobs
+
+        for snap in running_jobs(view):
+            if snap is None or getattr(snap, "is_terminal", True) or job_kind_of(snap) not in TRANSLATION_KINDS:
+                continue
+            spec = getattr(snap, "spec", None)
+            origin = getattr(spec, "origin", None) or {}
+            inputs = list(getattr(spec, "inputs", ()) or ())
+            folder = str(getattr(snap, "output_dir", "") or "")
+            if origin.get("bid") or folder:
+                return {"bid": str(origin.get("bid") or ""), "folder": folder,
+                        "source": str(inputs[0]) if inputs else ""}
+        return None
+
+    def restoring(self) -> bool:
+        """The last book is being restored (``open_running_or_last`` runs)."""
+        return self._restoring
+
+    async def open_running_or_last(self) -> Optional[tg.ToolTarget]:
+        """No book chosen yet this session: the one being translated now, else the one the screen showed last.
+        The book it opens is remembered like a chosen one, so the next app start opens it again."""
+        self._restoring = True
+        try:
+            running = self.running_translation()
+            target = None
+            if running is not None:
+                if running["bid"]:
+                    target = await self.preselect_book(running["bid"])
+                if target is None and running["folder"] and self.target is None:
+                    target = await self.ctx.io(self._saved_target, {
+                        "folder": running["folder"], "source": running["source"],
+                        "title": os.path.splitext(os.path.basename(running["source"]))[0]})
+                    if target is not None and self.target is None:
+                        self.set_target(target)
+            if target is None:
+                target = await self.open_last()
+            return target
+        finally:
+            self._restoring = False
+            self._render_book()
+
+    def _newest_built(self, service: Any) -> Optional[tuple]:
+        """Blocking: ``(target, time)`` of the translated book whose Interactive Images progress changed last (a
+        build from the Book page or after a chat translation), None without one."""
+        if service is None:
+            return None
+        try:
+            chats_root = str(getattr(self.ctx, "chats_root", "") or "")
+            chat = tg.chat_workspace_targets(chats_root, service=service) if chats_root else []
+            rows = tg.recent_output_targets(service, chat_rows=chat)
+        except Exception:
+            log.debug("listing the recent workspaces failed", exc_info=True)
+            return None
+        best: Optional[tuple] = None
+        for target in rows:
+            try:
+                built = os.path.getmtime(_core().progress_path(target.folder))
+            except OSError:
+                continue
+            if best is None or built > best[1]:
+                best = (target, built)
+        return best
+
+    def _last_book(self) -> Optional[tg.ToolTarget]:
+        """Blocking: the book the screen opens on when none is chosen: the one it showed last (followed to where
+        its folder moved), or a book whose images were built after that (elsewhere: Book page, chat)."""
+        service = getattr(self.ctx, "service", None)
+        saved = recall_workspace(getattr(self.ctx, "prefs", None), LAST_PREF, service=service)
+        newest = self._newest_built(service)
+        if newest is not None:
+            target, built = newest
+            same = saved is not None and os.path.normcase(os.path.abspath(str(saved["folder"]))) == \
+                os.path.normcase(os.path.abspath(target.folder))
+            if saved is None or (not same and built > float(saved.get("at") or 0)):
+                return target
+        return self._saved_target(saved) if saved is not None else None
+
     async def open_last(self) -> Optional[tg.ToolTarget]:
         """No book chosen yet this session: the one the screen showed last (as the SDLXLIFF reviewer does)."""
-        saved = await self.ctx.io(recall_workspace, getattr(self.ctx, "prefs", None), LAST_PREF)
-        if saved is None or self.target is not None:
-            return None
-        target = await self.ctx.io(self._saved_target, saved)
+        target = await self.ctx.io(self._last_book)
         if target is None or self.target is not None:
             return None
-        self.set_target(target, remember=False)
+        self.set_target(target)   # its folder may have moved, and opening it moves its time on
         return target
+
+    def _moved_target(self, target: Optional[tg.ToolTarget]) -> Optional[tg.ToolTarget]:
+        """Blocking: the book of ``target`` where its folder is now, when that folder is gone (a chat book filed
+        into the Library, a joined workspace): its Library row, else ``LibraryService.moved_workspace``."""
+        folder = str(getattr(target, "folder", "") or "")
+        if not folder or os.path.isdir(folder):
+            return None
+        service = getattr(self.ctx, "service", None)
+        if service is None:
+            return None
+        if target.bid and callable(getattr(service, "book_for_bid", None)):
+            try:
+                book = service.book_for_bid(target.bid)
+                moved = tg.target_for_book(service, book) if book else None
+            except Exception:
+                log.debug("finding the moved book by its id failed", exc_info=True)
+                moved = None
+            if moved is not None and moved.folder and os.path.isdir(moved.folder):
+                return moved
+        moved_folder = moved_workspace(service, folder)
+        if not moved_folder:
+            return None
+        return self._saved_target({"folder": moved_folder, "title": target.title, "source": target.source})
+
+    async def follow_moved_book(self, *, load: bool = False) -> Optional[tg.ToolTarget]:
+        """The chosen book again where its folder is now, when it moved; else (``load``) its cards reload."""
+        target = self.target
+        moved = await self.ctx.io(self._moved_target, target) if target is not None else None
+        if moved is not None and self.target is target:
+            self.set_target(moved)   # (loads the cards)
+            return moved
+        if load and self.target is not None:
+            await self.load_references()
+        return None
 
     def open_picker(self) -> Any:
         from glossarion_mobile.ui.tools.source_picker import SourcePicker
@@ -640,7 +804,36 @@ class InteractiveImagesScreen(Screen):
         self._render_book()
         self.ctx.spawn(self.load_references())
 
+    def _when_ready(self, opener: Callable[[], Any]) -> bool:
+        """``opener`` runs once the book is there: after the last book's restore, or after following a chosen
+        book whose folder moved. True when it was deferred."""
+        if self.target is None and self.restoring():
+            self.ctx.spawn(self._open_after(opener, self.restore_task))
+            return True
+        if self.folder and not os.path.isdir(self.folder):
+            self.ctx.spawn(self._open_after(opener, None))
+            return True
+        return False
+
+    async def _open_after(self, opener: Callable[[], Any], task: Any) -> Any:
+        if task is not None and not task.done():
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                log.debug("restoring the last book failed", exc_info=True)
+        else:
+            await self.follow_moved_book()
+        if self.target is None:
+            self._need_book()
+            return None
+        if self.folder and not os.path.isdir(self.folder):
+            self.ctx.say("The book's folder is gone: choose the book again")
+            return None
+        return opener()
+
     def open_progress(self) -> None:
+        if self._when_ready(self.open_progress):
+            return
         if self.target is not None and self.target.bid:
             self.ctx.go("library.book", {"bid": self.target.bid}, {"tab": "images"})
 
@@ -648,6 +841,8 @@ class InteractiveImagesScreen(Screen):
         """🖼 Gallery: the book's images as cards with multi-select delete (``ui.library.images_gallery``)."""
         from glossarion_mobile.ui.library.images_gallery import ImagesGallery
 
+        if self._when_ready(self.open_gallery):
+            return None
         if not self._need_book():
             return None
         bid = getattr(self.target, "bid", "")
@@ -658,10 +853,16 @@ class InteractiveImagesScreen(Screen):
         gallery.show(self.ctx.page)
         return gallery
 
+    def source(self) -> str:
+        """The chosen book's source file ('' when none is known)."""
+        return str(getattr(getattr(self, "target", None), "source", "") or "")
+
     async def build_pending(self) -> Optional[str]:
         reason = self.build_reason()
         if reason is not None:
             self.ctx.say(reason)
+            return None
+        if not await confirm_existing_images(self.ctx, [self.source()]):
             return None
         from glossarion_mobile.services.jobs import JobSpec
 
@@ -761,13 +962,29 @@ class InteractiveImagesScreen(Screen):
                           "art style. "
                           "The step runs after translation: a chapter whose text would change is rejected."),
             ], icon="TUNE", key="ix-profile-card"),
-            card("Prompts", [self.prompt_cards], icon="EDIT_NOTE", key="ix-prompts-card"),
-            card("Placeholder texts", [
-                hint_text("Every word the step puts into a request comes from your prompts or from these texts; an "
-                          "empty text expands to nothing. Shared with the desktop (Edit placeholder text…)."),
-                self.placeholder_rows,
-            ], icon="TEXT_FIELDS", key="ix-placeholders-card"),
+            card("Prompts", [
+                self.prompt_cards,
+                # the placeholder texts have their own sheet, like the desktop's Placeholder texts… window
+                ft.Row([ft.TextButton(content="Placeholder texts…", icon=ft.Icons.TEXT_FIELDS,
+                                      key="ix-placeholders-open", on_click=lambda e: self.open_placeholders())]),
+            ], icon="EDIT_NOTE", key="ix-prompts-card"),
         ], "ix-profile")
+
+    def open_placeholders(self) -> Any:
+        """The placeholder texts in their own sheet (one row each: text, Edit, Reset when edited)."""
+        from glossarion_mobile.ui.glossary.common import SheetHost, sheet
+
+        self.render_placeholders()
+        if getattr(self, "placeholder_host", None) is None:
+            self.placeholder_host = SheetHost(self.ctx)
+        dialog = sheet("Placeholder texts", [
+            hint_text("Every word the step puts into a request comes from your prompts or from these texts; an "
+                      "empty text expands to nothing. Shared with the desktop."),
+            self.placeholder_rows,
+        ], actions=[ft.TextButton(content="Done", key="ix-placeholders-done",
+                                  on_click=lambda e: self.placeholder_host.close())],
+            key="ix-placeholders-sheet")
+        return self.placeholder_host.open(dialog)
 
     def render_placeholders(self) -> None:
         """One row per editable placeholder text: its current text, Edit and (when edited) Reset."""
@@ -779,16 +996,16 @@ class InteractiveImagesScreen(Screen):
             text = core.placeholder_text(config, name)
             edited = text != item["default"]
             rows.append(ft.Container(content=ft.Column([
-                ft.Text("{" + name + "}", weight=ft.FontWeight.W_600),
+                ft.Row([ft.Text("{" + name + "}", weight=ft.FontWeight.W_600, expand=True),
+                        ft.TextButton(content="Reset", key=f"ix-ph-reset-{name}", visible=edited,
+                                      on_click=lambda e, n=name: self.set_placeholder(n, core.placeholder_default(n))),
+                        ft.TextButton(content="Edit", key=f"ix-ph-edit-{name}",
+                                      on_click=lambda e, n=name: self.edit_placeholder(n))],
+                       spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 ft.Text(text if text else "(empty: expands to nothing)", theme_style=ft.TextThemeStyle.BODY_SMALL,
-                        color=ft.Colors.ON_SURFACE_VARIANT, max_lines=3, overflow=ft.TextOverflow.ELLIPSIS,
+                        color=ft.Colors.ON_SURFACE_VARIANT, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS,
                         key=f"ix-ph-text-{name}"),
-                ft.Row([ft.TextButton(content="✏ Edit", key=f"ix-ph-edit-{name}",
-                                      on_click=lambda e, n=name: self.edit_placeholder(n)),
-                        ft.TextButton(content="↺ Reset", key=f"ix-ph-reset-{name}", visible=edited,
-                                      on_click=lambda e, n=name: self.set_placeholder(n, core.placeholder_default(n)))],
-                       spacing=0),
-            ], spacing=1, tight=True), padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+            ], spacing=0, tight=True), padding=ft.Padding.only(left=10, right=4, top=2, bottom=8),
                 bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"], key=f"ix-ph-{name}"))
         self.placeholder_rows.controls = rows
         self.ctx.push(self.placeholder_rows)
@@ -924,7 +1141,6 @@ class InteractiveImagesScreen(Screen):
                                        on_change=self._on_image_model, key="ix-image-model")
         self.ref_note = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, key="ix-ref-note")
         self.pool_note = hint_text("", key="ix-pool-note")
-        pool_tiles, _pool_map = schema_tiles(self.ctx, ("use_inpainter_keys", "inpainter_keys"))
 
         def dropdown(key: str, label: str, choices: Sequence[str], value: Any, width: int = 150) -> ft.Dropdown:
             return ft.Dropdown(label=label, dense=True, width=width, value=str(value), key=f"ix-{key}",
@@ -949,8 +1165,11 @@ class InteractiveImagesScreen(Screen):
                            ("interactive_images_recompile_after",
                             "Recompile the EPUB/PDF afterwards (if it was compiled)"),
                            (SKIP_KEY, "Skip chapters with no glossary")):
-            switch = toggle(value=bool(values[key]), key=f"ix-{key}",
-                            on_change=lambda e, k=key: self.set_value(k, bool(e.control.value)))
+            if key == AUTO_KEY:   # turning it on may ask about a book that already has pictures
+                on_change = lambda e: self.ctx.spawn(self.set_auto(bool(e.control.value)))
+            else:
+                on_change = lambda e, k=key: self.set_value(k, bool(e.control.value))
+            switch = toggle(value=bool(values[key]), key=f"ix-{key}", on_change=on_change)
             self.run_switches[key] = switch
             switches.append(switch_row(switch, label))
         self.image_workers = ft.Dropdown(
@@ -972,13 +1191,12 @@ class InteractiveImagesScreen(Screen):
                                       on_click=lambda e: self.text_model.set_value(""))], wrap=True),
                 self.image_model, self.ref_note,
             ], icon="SMART_TOY", key="ix-models-card"),
+            # one pool (the Image Gen / Edit keys; its own page has the on/off switch): its state and the way there
             card("Image keys", [
-                hint_text("The image requests use the Image Gen / Edit key pool when it is on (desktop 🔑 Image Keys). "
-                      "With no image model set, the pool's model draws; with no pool, the text model does "
-                      "(when it is not known to be text-only)."),
-                *pool_tiles, self.pool_note,
-                ft.Row([ft.TextButton(content="🔑 Image keys", icon=ft.Icons.KEY, key="ix-image-keys",
-                                      on_click=lambda e: self.ctx.go("settings.keys.pool", {"pool": "inpainter"}))]),
+                ft.Row([ft.Container(self.pool_note, expand=True),
+                        ft.TextButton(content="Image keys", icon=ft.Icons.KEY, key="ix-image-keys",
+                                      on_click=lambda e: self.ctx.go("settings.keys.pool", {"pool": "inpainter"}))],
+                       vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ], icon="KEY", key="ix-keys-card"),
             self.video_card,
             self.tts_card,
@@ -1010,37 +1228,29 @@ class InteractiveImagesScreen(Screen):
             on_select=lambda e: self.set_value(core.VIDEO_RESOLUTION_KEY, e.control.value))
         card_control = card("Video (GIFs)", [
             self.video_model,
-            hint_text("Duration and resolution are the Video output mode's settings: changing them here changes them "
-                      "there. Only some routes honour them (NanoGPT clamps to its own resolutions; Gemini and fal "
-                      "ignore both); one reference image goes along where the route takes it."),
-            ft.Row([self.video_duration, self.video_resolution], wrap=True, spacing=8),
-            hint_text("Video requests use the main API key pool (the Video output mode has no pool of its own)."),
-            ft.Row([ft.TextButton(content="🔑 Video keys", icon=ft.Icons.KEY, key="ix-video-keys",
-                                  on_click=lambda e: self.ctx.go(*VIDEO_KEYS_ROUTE))]),
+            ft.Row([self.video_duration, self.video_resolution,
+                    ft.TextButton(content="Video keys", icon=ft.Icons.KEY, key="ix-video-keys",
+                                  on_click=lambda e: self.ctx.go(*VIDEO_KEYS_ROUTE))],
+                   wrap=True, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            hint_text("Shared with the Video output mode; video requests use the main key pool."),
         ], icon="MOVIE", key="ix-video-card")
         card_control.visible = core.makes_gifs(self.ctx.config_snapshot().get(MEDIA_KEY))
         return card_control
 
     def _tts_card(self, core: Any, values: dict) -> ft.Control:
-        """Enable TTS (default off): each chapter also gets a narration MP3 made through the TTS key pool. The voice is
-        the shared ``tts_voice`` / ``tts_model`` / ``tts_audio_format`` settings (the Audio output mode's); a TTS
-        key-pool entry can carry its own model, voice, provider and endpoint. Not in the chat response card or the
-        progress manager settings."""
+        """Enable TTS (default off): each chapter also gets narration audio made through the TTS key pool. The model,
+        voice and provider come from the TTS key (owner, 2026-12-05: no voice / model / format fields here; the
+        Audio output mode's settings still exist for keys that leave them blank). Not in the chat response card or
+        the progress manager settings."""
         self.tts_switch = toggle(value=bool(values[TTS_KEY]), key=f"ix-{TTS_KEY}",
                                  on_change=lambda e: self.set_value(TTS_KEY, bool(e.control.value)))
-        voice_tiles, _voice_map = schema_tiles(self.ctx, ("tts_voice", "tts_model", "tts_audio_format"))
         # the TTS keys button sits right next to the toggle (as in the PySide6 dialog)
-        keys_button = ft.TextButton(content="🔑 TTS keys", icon=ft.Icons.KEY, key="ix-tts-keys",
+        keys_button = ft.TextButton(content="TTS keys", icon=ft.Icons.KEY, key="ix-tts-keys",
                                     on_click=lambda e: self.ctx.go(*TTS_KEYS_ROUTE))
         return card("Narration (TTS)", [
             switch_row(self.tts_switch, "Enable TTS", trailing=[keys_button], expand_label=False,
                        key="ix-tts-row"),
-            hint_text("Each chapter also gets a narration audio file (MP3) in the audio folder next to the images, "
-                      "embedded in the EPUB. A chapter without audio is read aloud live by the reader through the "
-                      "same TTS key pool. The voice, model and format are the Audio output mode's; a key in "
-                      "the TTS pool can carry its own model, voice, provider and endpoint (Inworld, "
-                      "OpenAI-compatible or local servers, Gemini, Google Cloud)."),
-            *voice_tiles,
+            hint_text("Each chapter gets narration audio in the EPUB, read with the voice of your TTS key."),
         ], icon="RECORD_VOICE_OVER", key="ix-tts-card")
 
     def _sync_media(self) -> None:
@@ -1061,6 +1271,18 @@ class InteractiveImagesScreen(Screen):
         if card_control is not None and card_control.visible != core.makes_gifs(media):
             card_control.visible = core.makes_gifs(media)
             self.ctx.push(card_control)
+
+    async def set_auto(self, value: bool) -> bool:
+        """"Run after each translation": turning it on for the chosen book when its EPUB already has pictures
+        besides the cover asks first; Cancel leaves it off (the switch flips back). The value now stored."""
+        was_on = bool(_core().coerce_setting(AUTO_KEY, self.ctx.config_snapshot().get(AUTO_KEY, False)))
+        if value and not was_on and not await confirm_existing_images(self.ctx, [self.source()]):
+            switch = getattr(self, "run_switches", {}).get(AUTO_KEY)
+            if switch is not None and switch.value:
+                switch.value = False
+                self.ctx.push(switch)
+            return False
+        return bool(self.set_value(AUTO_KEY, value))
 
     def set_value(self, key: str, value: Any) -> Any:
         core = _core()
@@ -1120,8 +1342,9 @@ class InteractiveImagesScreen(Screen):
         keys = [k for k in (config.get("inpainter_keys") or ()) if isinstance(k, dict)]
         on = bool(config.get("use_inpainter_keys"))
         pool_model = runner.image_pool_model(config)
-        self.pool_note.value = (f"{len(keys)} key(s) in the pool · {'on' if on else 'off'}"
-                                + (f" · first model: {pool_model}" if pool_model else ""))
+        count = f"{len(keys)} key" + ("" if len(keys) == 1 else "s")
+        self.pool_note.value = (f"{count} · {'on' if on else 'off'}"
+                                + (f" · {pool_model}" if pool_model else ""))
         self.ctx.push(self.ref_note, self.pool_note)
 
     # ---- Characters ---------------------------------------------------------------------------------
@@ -1179,8 +1402,29 @@ class InteractiveImagesScreen(Screen):
                        vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ], icon="FACE", key="ix-refs-card"),
         ]
+        # the Art style reference (every book; the desktop Characters page's Art style box): the picture attached as
+        # the art style to the reference-sheet requests, with its thumbnail; below it the book's own art-style images
+        core = _core()
+        self.style_ref_dropdown = ft.Dropdown(
+            label="Art style reference", dense=True, width=240, key="ix-style-ref",
+            value=core.settings_values(self.ctx.config_snapshot())[core.STYLE_REFERENCE_KEY],
+            options=[ft.DropdownOption(key=value, text=label) for value, label in core.STYLE_REFERENCE_OPTIONS],
+            on_select=lambda e: self.ctx.spawn(self.set_style_reference(e.control.value)))
+        self.style_ref_pick = ft.FilledTonalButton(content="Choose image…", icon=ft.Icons.IMAGE_SEARCH,
+                                                   key="ix-style-ref-pick",
+                                                   on_click=lambda e: self.ctx.spawn(self.pick_style_reference()))
+        self.style_ref_thumb = ft.Container(width=STYLE_REF_THUMB[0], height=STYLE_REF_THUMB[1],
+                                            border_radius=tokens.RADII["card"], bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                                            alignment=ft.Alignment.CENTER, key="ix-style-ref-thumb")
+        self.style_ref_thumbs: dict = {}
+        self._render_style_reference()
         self.characters_bottom = [
             card("Art style", [
+                ft.Row([self.style_ref_dropdown, self.style_ref_pick], wrap=True, spacing=8,
+                       vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.style_ref_thumb,
+                hint_text(core.STYLE_REFERENCE_HINT, key="ix-style-ref-hint"),
+                ft.Text("This book's art-style images", theme_style=ft.TextThemeStyle.LABEL_MEDIUM),
                 self.style_list,
                 ft.Row([ft.FilledTonalButton(content="Add art-style image…", icon=ft.Icons.ADD_PHOTO_ALTERNATE,
                                              on_click=lambda e: self.ctx.spawn(self.add_images(None)),
@@ -1680,6 +1924,82 @@ class InteractiveImagesScreen(Screen):
         self.refs_saves += 1   # as in add_image_paths: an older load must not undo this edit
         await self.ctx.io(_core().remove_reference_image, self.folder, self.refs, rel)
         await self._save_refs()
+
+    # ---- the Art style reference ------------------------------------------------------------------------
+
+    def _style_reference_path(self) -> Optional[str]:
+        core = _core()
+        values = core.settings_values(self.ctx.config_snapshot())
+        return core.style_reference_choice_path(values[core.STYLE_REFERENCE_KEY], values[core.STYLE_REFERENCE_PATH_KEY])
+
+    def _render_style_reference(self) -> None:
+        """The dropdown, Choose image (Your own image only) and the thumbnail from the cache (``load_style_thumb``
+        fills it off the UI loop)."""
+        core = _core()
+        value = core.settings_values(self.ctx.config_snapshot())[core.STYLE_REFERENCE_KEY]
+        custom = value == core.STYLE_REFERENCE_CUSTOM
+        self.style_ref_dropdown.value = value
+        self.style_ref_pick.visible = custom
+        path = self._style_reference_path()
+        self.style_ref_thumb.visible = value != core.STYLE_REFERENCE_NONE
+        data = self.style_ref_thumbs.get(path) if path else None
+        width, height = STYLE_REF_THUMB
+        if data:
+            content: ft.Control = ft.Image(src=data, width=width, height=height, fit=ft.BoxFit.CONTAIN,
+                                           border_radius=tokens.RADII["card"])
+        else:
+            missing = bool(path) and path in self.style_ref_thumbs   # read, and not a picture (or gone)
+            content = ft.Text("No image chosen" if not path else "Image not found" if missing else "…",
+                              theme_style=ft.TextThemeStyle.BODY_SMALL,
+                              color=ft.Colors.ERROR if missing else ft.Colors.ON_SURFACE_VARIANT)
+        self.style_ref_thumb.content = content
+        self.style_ref_thumb.tooltip = path or None
+        self.ctx.push(self.style_ref_dropdown, self.style_ref_pick, self.style_ref_thumb)
+
+    async def load_style_thumb(self) -> Optional[bytes]:
+        """Read the chosen picture's thumbnail (off the UI loop) and show it; a missing file shows as not found."""
+        import interactive_images_progress_core as ipc
+
+        path = self._style_reference_path()
+        if path and path not in self.style_ref_thumbs:
+            data = await self.ctx.io(lambda: ipc.gallery_thumbnail(path, 2 * STYLE_REF_THUMB[0])
+                                     if os.path.isfile(path) else None)
+            self.style_ref_thumbs[path] = data
+        self._render_style_reference()
+        return self.style_ref_thumbs.get(path) if path else None
+
+    async def set_style_reference(self, value: Any) -> str:
+        """Pick an Art style reference (stored right away, like the other settings here); Your own image with no file
+        yet asks for one."""
+        core = _core()
+        value = self.set_value(core.STYLE_REFERENCE_KEY, value)
+        if value == core.STYLE_REFERENCE_CUSTOM and not core.settings_values(
+                self.ctx.config_snapshot())[core.STYLE_REFERENCE_PATH_KEY]:
+            await self.pick_style_reference()
+        await self.load_style_thumb()
+        return value
+
+    async def pick_style_reference(self) -> Optional[str]:
+        """Choose image…: the picked picture is copied into the app's data folder (a picked file's path may not last
+        on a phone) and that copy is remembered."""
+        core = _core()
+        paths = [p for p in await self.pick_image_paths() if p][:1]
+        if not paths:
+            return None
+        if not await self.ctx.io(core.is_reference_image, paths[0]):
+            self.ctx.say("Not a PNG, JPEG or WebP image: " + os.path.basename(paths[0]))
+            return None
+        folder = os.path.join(getattr(self.ctx, "data_dir", "") or os.getcwd(), core.STYLE_REFERENCE_FOLDER)
+        try:
+            stored = await self.ctx.io(core.store_style_reference_image, paths[0], folder)
+        except OSError as exc:
+            self.ctx.say(f"Could not copy {os.path.basename(paths[0])}: {exc}")
+            return None
+        self.style_ref_thumbs.pop(stored, None)   # the same name as the previous copy: read it again
+        self.set_value(core.STYLE_REFERENCE_PATH_KEY, stored)
+        self.set_value(core.STYLE_REFERENCE_KEY, core.STYLE_REFERENCE_CUSTOM)
+        await self.load_style_thumb()
+        return stored
 
     # ---- Styles -------------------------------------------------------------------------------------
 

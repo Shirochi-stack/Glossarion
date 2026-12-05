@@ -30,7 +30,7 @@ from glossarion_mobile.ui.library.common import LibraryContext
 from glossarion_mobile.ui.theme import HIT_TARGET, icon_data
 
 __all__ = ["ChoiceDialog", "JobWatch", "ToolsContext", "action_button", "ask", "card", "failed_job_card", "hint_text",
-           "job_failed", "kv_line", "recall_workspace", "remember_workspace", "schema_tiles", "section_header"]
+           "job_failed", "kv_line", "moved_workspace", "recall_workspace", "remember_workspace", "schema_tiles", "section_header"]
 
 log = logging.getLogger("glossarion.tools")
 
@@ -279,17 +279,43 @@ class JobWatch:
 # ---- widgets -------------------------------------------------------------------------------------
 
 
-def recall_workspace(prefs: Any, key: str, valid: Optional[Callable[[Any], bool]] = None) -> Optional[dict]:
+def recall_workspace(prefs: Any, key: str, valid: Optional[Callable[[Any], bool]] = None,
+                     service: Any = None) -> Optional[dict]:
     """The workspace a tool showed last (``prefs[key]``: ``{"folder", ..., "at"}``) when its folder is still
-    ``valid`` (default: a directory); None otherwise. The SDLXLIFF reviewer and Interactive Images open on it."""
+    ``valid`` (default: a directory); None otherwise. The SDLXLIFF reviewer and Interactive Images open on it.
+    With the Library ``service``, a folder that is gone is followed to where its book moved
+    (``LibraryService.moved_workspace``: a chat book moved into the Library, a joined workspace); the saved
+    dict then comes back with that ``folder``."""
     try:
         saved = prefs.get(key, None) if prefs is not None else None
     except Exception:
         return None
-    check = valid or (lambda folder: bool(folder) and os.path.isdir(str(folder)))
-    if isinstance(saved, dict) and check(saved.get("folder")):
+    if not isinstance(saved, dict):
+        return None
+    check = valid or _is_dir
+    folder = saved.get("folder")
+    if check(folder):
         return saved
-    return None
+    moved = moved_workspace(service, folder, check)
+    return {**saved, "folder": moved} if moved else None
+
+
+def _is_dir(folder: Any) -> bool:
+    return bool(folder) and os.path.isdir(str(folder))
+
+
+def moved_workspace(service: Any, folder: Any, valid: Optional[Callable[[Any], bool]] = None) -> str:
+    """Blocking: where the book of a gone workspace ``folder`` is now (``LibraryService.moved_workspace``), when
+    that folder is ``valid`` (default: a directory); "" when ``folder`` still exists or nothing is found."""
+    finder = getattr(service, "moved_workspace", None) if service is not None else None
+    if not folder or not callable(finder) or os.path.isdir(str(folder)):
+        return ""
+    try:
+        moved = str(finder(str(folder)) or "")
+    except Exception:
+        log.debug("following the moved workspace %s failed", folder, exc_info=True)
+        return ""
+    return moved if moved and (valid or _is_dir)(moved) else ""
 
 
 def remember_workspace(prefs: Any, key: str, folder: str, **extra: Any) -> bool:

@@ -58,9 +58,14 @@ def walk(root):
 
 @pytest.fixture(autouse=True)
 def _session_reset():
+    from glossarion_mobile.ui import responsive
+
     saved = dict(lc.SESSION)
+    saved_class = responsive.current_size_class()
     lc.SESSION["following"] = True
+    responsive.set_current_size_class(responsive.SizeClass.PHONE)  # these are phone checks; chip rows wrap wider
     yield
+    responsive.set_current_size_class(saved_class)
     lc.SESSION.clear()
     lc.SESSION.update(saved)
 

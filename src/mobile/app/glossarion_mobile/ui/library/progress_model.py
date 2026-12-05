@@ -1386,7 +1386,7 @@ def filter_rows(rows: Iterable[Any], status_filter: Optional[str], groups: Mappi
 IMAGES_PALETTE_KEY = {
     "completed": "completed", "css_only": "merged", "partial": "in_progress", "failed": "failed",
     "rejected": "failed", "skipped": "skipped", "in_progress": "in_progress", "pending": "pending",
-    "stale": "in_progress", "not_built": "not_translated",
+    "stale": "in_progress", "not_built": "not_translated", "waiting": "queued",
 }
 IMAGES_KIND = "interactive_images"
 IMAGES_NO_WORKSPACE = "This book has no output workspace yet; translate it first"
@@ -1429,7 +1429,7 @@ class ImagesView:
 
 #: the TTS tab's status -> palette (the Audio output mode's vocabulary: done / failed / pending / skipped)
 TTS_PALETTE_KEY = {"tts_completed": "completed", "failed": "failed", "in_progress": "in_progress",
-                   "pending": "pending", "skipped": "skipped", "no_tts": "skipped"}
+                   "pending": "pending", "skipped": "skipped", "no_tts": "skipped", "waiting": "queued"}
 
 
 @dataclass(frozen=True)
@@ -1454,7 +1454,8 @@ def _tts_row_vm(ipc: Any, row: Any) -> TtsRowVM:
 
 def tts_total_text(stats: Mapping[str, Any]) -> str:
     return (f"Total: {stats.get('total', 0)} · ✅ Done: {stats.get('done', 0)} · ❌ Failed: {stats.get('failed', 0)}"
-            f" · ⏳ Pending: {stats.get('pending', 0)} · ⏭ Skipped: {stats.get('skipped', 0)}")
+            f" · ⏳ Pending: {stats.get('pending', 0)} · ⏭ Skipped: {stats.get('skipped', 0)}"
+            + (f" · 📝 Waiting: {stats['waiting']}" if stats.get("waiting") else ""))
 
 
 def _images_core(service: Any) -> Any:
@@ -1511,6 +1512,19 @@ def images_signature(service: Any, book: Mapping[str, Any]) -> Any:
         return None
 
 
+def images_skip_rules(service: Any, ipc: Any) -> dict:
+    """The glossary's skip rules for the Images / TTS lists, read exactly as the Interactive Images job reads them
+    (``glossary_skip_rules(config, owner)`` over a ``ProgressOwner``: the special-file settings the Glossary tab
+    and the glossary run use), so the list and the runner's choice of chapters agree."""
+    config = service.config_snapshot()
+    try:
+        owner = make_owner(service)
+    except Exception:   # no progress core, or a service without owner config writes: the config keys alone
+        log.debug("images skip rules without a ProgressOwner", exc_info=True)
+        owner = None
+    return ipc.glossary_skip_rules(config, owner)
+
+
 def load_images_view(service: Any, book: Mapping[str, Any], *, previous: Optional[ImagesView] = None) -> ImagesView:
     """Blocking: the Images tab model (rows, stats, staleness) over ``interactive_images_progress_core``."""
     try:
@@ -1523,11 +1537,12 @@ def load_images_view(service: Any, book: Mapping[str, Any], *, previous: Optiona
         return ImagesView(error=IMAGES_NO_WORKSPACE, empty=True, groups=groups)
     model = previous.state if previous is not None and previous.state is not None \
         and _same_folder(previous.output_dir, folder) else None
+    rules = images_skip_rules(service, ipc)
     if model is None:
-        # the glossary's skip settings (special files, title/header-only) from the user's config
-        model = ipc.open_progress(folder, ipc.glossary_skip_rules(service.config_snapshot()))
+        model = ipc.open_progress(folder, rules)
     else:
-        ipc.follow_skip_range(model, service.config_snapshot())   # the skip range may have changed since
+        # the settings may have changed since (special files, the in-between rule, the skip range, the Media mode)
+        model.rules = rules
         ipc.reload_progress(model)
     rows = ipc.image_rows(model)
     stats = ipc.image_stats(model, rows)

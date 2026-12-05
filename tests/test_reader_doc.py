@@ -120,7 +120,11 @@ METHOD_EDITS = {
     ("ReaderDocMixin", "_wrap_html"): [
         ("_has_embedded_css = bool(_use_embedded and _embedded_css_block)\n",
          "_has_embedded_css = bool(_use_embedded and _embedded_css_block)\n"
-         "    _interactive_css_block = self._get_interactive_css()\n"),
+         "    _interactive_css_block = self._get_interactive_css()\n"
+         # a book still translating: the chosen style's glx-book wrapper (interactive_css_presets.pending_book_stylesheet)
+         "    if _interactive_css_block and 'glx-book' not in body_html and self._pending_interactive_css():\n"
+         "        from interactive_images_core import BOOK_WRAPPER_CLOSE, BOOK_WRAPPER_OPEN\n"
+         "        body_html = BOOK_WRAPPER_OPEN + body_html + BOOK_WRAPPER_CLOSE\n"),
         ("</style><script>", "{_interactive_css_block}</style><script>"),
         ("</style></head><body>{body_html}", "{_interactive_css_block}</style></head><body>{body_html}"),
     ],
@@ -607,7 +611,8 @@ def test_reader_threads_match_the_plain_api(legacy, tmp_path, monkeypatch):
 # =============================================================================================
 
 _STUB_METHODS = READER_DOC_METHODS + ("_reader_file_url", "_all_chapters_html",
-                                      "_get_interactive_css", "_interactive_css_dirs")
+                                      "_get_interactive_css", "_interactive_css_dirs",
+                                      "_interactive_output_dir", "_pending_interactive_css")
 
 
 def reader_stub(cls, state: dict):

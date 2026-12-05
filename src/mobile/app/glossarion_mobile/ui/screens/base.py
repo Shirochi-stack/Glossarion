@@ -222,7 +222,9 @@ def capped_body(screen: Screen, available: Optional[float], default_max: Optiona
     wanted = getattr(screen, "content_width", "capped")
     if wanted == "full":
         return body
-    cap = wanted if isinstance(wanted, (int, float)) and not isinstance(wanted, bool) else default_max
+    numeric = isinstance(wanted, (int, float)) and not isinstance(wanted, bool)
+    # a number, or a cap that grows with the room (``content_width.FluidCap``: the Welcome card)
+    cap = wanted if numeric or callable(wanted) else default_max
     if not cap:
         return body
     from glossarion_mobile.ui.components.content_width import MaxWidthBox

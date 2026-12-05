@@ -1059,6 +1059,7 @@ try:  # the pure part above must stay importable without Flet (host tests, servi
     from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
     from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
     from glossarion_mobile.ui.components.field_commit import commit_on_blur
+    from glossarion_mobile.ui.components.flow_row import flow_row
     from glossarion_mobile.ui.components.reason_chip import NOT_ON_MOBILE, ReasonChip, unavailable_tile
     from glossarion_mobile.ui.components.section_card import SectionCard
     from glossarion_mobile.ui.components.sheet import bottom_sheet, scroll_column, sheet_frame
@@ -1249,7 +1250,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
             self.pool_chips[spec.id] = ft.Chip(label=ft.Text(self._chip_label(spec)), selected=spec.id == self.pool,
                                                show_checkmark=False, on_click=lambda e, p=spec.id: self.select_pool(p),
                                                key=ft.ScrollKey(f"pool-{spec.slug}"))
-        self.chip_row = ft.Row(list(self.pool_chips.values()), scroll=ft.ScrollMode.AUTO, spacing=6)
+        self.chip_row = flow_row(list(self.pool_chips.values()), spacing=6)  # wraps from the tablet class on
         self.pool_header = ft.Container()
         self.selection_bar = ft.Container(visible=False)
         self.list_view = ft.ReorderableListView(
@@ -1381,7 +1382,7 @@ class KeysScreen(Screen):  # type: ignore[misc,valid-type]
         opens e.g. the Vision pool lands on a chip far off-screen to the right)."""
         row = getattr(self, "chip_row", None)
         chip = self.pool_chips.get(self.pool)
-        if row is None or chip is None:
+        if row is None or chip is None or getattr(row, "wrap", False):  # a wrapped row (wide classes) shows every chip
             return None
         try:
             row.page  # noqa: B018 - raises until the strip is mounted

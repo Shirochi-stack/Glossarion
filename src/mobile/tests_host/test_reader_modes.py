@@ -79,9 +79,17 @@ def _in_progress_book(folder: Path) -> dict:
 
 
 async def _press(phone, screen: Any, mode: str) -> None:
-    """A SegmentedButton tap as Flutter sends it: ``selected`` patched first, then the ``change`` event."""
-    item = screen.chrome.mode_items[mode]
-    await D1._fire(phone, item, "click")
+    """The owner's pick in the mode menu: the mode button opens its card under the top bar, the tap lands on the
+    card's row (the same flow as test_devfix_issue11's ``_tap_segment``)."""
+    chrome = screen.chrome
+    await D1._fire(phone, chrome.mode_button, "click")
+    for _ in range(50):
+        card = screen.settings_slot.content
+        if card is not None and screen.settings_slot.visible:
+            break
+        await asyncio.sleep(0.05)
+    row = next(r for r in card.content.controls if r.key == f"reader-mode-{mode}")
+    await D1._fire(phone, row, "click")
 
 
 def _page_html(url: str) -> str:
@@ -147,8 +155,11 @@ def test_owner_report_11_every_segment_shows_its_own_text(phone, kind):
                 untranslated = len(TRANSLATED_CHAPTERS)
 
                 async def slide() -> None:
-                    screen.chrome.slider.value = untranslated
-                    await D1._fire(phone, screen.chrome.slider, "change_end", untranslated)
+                    # paged layouts count whole-book pages: the chapter's first page (test_devfix_issue11._slide)
+                    pages = screen.chrome.book_pages
+                    value = sum(pages[:untranslated]) + 1 if pages else untranslated
+                    screen.chrome.slider.value = value
+                    await D1._fire(phone, screen.chrome.slider, "change_end", value)
 
                 shown = await turns.turn(slide, untranslated, mode="RAW")
                 assert _kinds(shown["text"], untranslated) == {"RAW"}

@@ -130,6 +130,7 @@ jobs:
           tests/test_interactive_images_batch.py \
           tests/test_interactive_images_skip_range.py \
           tests/test_interactive_images_gif.py \
+          tests/test_interactive_images_existing_images.py \
           tests/test_tts_core.py \
           tests/test_inworld_tts.py \
           tests/test_interactive_images_tts.py \
@@ -208,6 +209,8 @@ jobs:
           tests/test_placeholder_links.py \
           tests/test_custom_endpoint_discovery.py \
           tests/test_custom_image_references.py \
+          tests/test_interactive_images_style_reference.py \
+          tests/test_interactive_images_style_reference_gui.py \
           tests/parity/test_u9_extractions.py \
           tests/parity/test_u9_gap_moves.py \
           tests/parity/test_u9_gap_round3.py \

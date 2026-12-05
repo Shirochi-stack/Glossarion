@@ -42,7 +42,7 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.empty_state import EmptyState
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
-from glossarion_mobile.ui.components.content_width import MaxWidthBox
+from glossarion_mobile.ui.components.content_width import FluidCap, MaxWidthBox
 from glossarion_mobile.ui.components.master_detail import MasterDetail
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
 from glossarion_mobile.ui.components.section_card import SectionCard
@@ -66,6 +66,9 @@ def _focus(ctx: Any, field: Any) -> None:
 
 
 __all__ = ["PROFILES_REASON", "ROUTE_GROUPS", "ROUTE_SECTIONS", "SettingsHome", "section_screen_for"]
+
+#: the share of the detail pane a section page's cards take once that is more than ``settings_page_max``
+SETTINGS_PAGE_SHARE = 0.85
 
 #: U9: Settings pages that show a schema section on a dedicated screen (the home lists the section once, as
 #: the section; it opens the screen through ``section_screen_for``): route slug -> section id.
@@ -214,9 +217,9 @@ class SettingsHome(HubScreen):
         chip = lambda label, icon, handler, key: ft.Chip(  # noqa: E731
             label=ft.Text(label), leading=ft.Icon(icon_data(icon), size=18), on_click=handler, key=key
         )
-        self.save_chip = chip("Save now", "SAVE_OUTLINED", self._on_save_now, "settings-quick-save")
+        self.save_chip = chip("Save", "SAVE_OUTLINED", self._on_save_now, "settings-quick-save")
         self.backup_chip = chip("Backup", "SETTINGS_BACKUP_RESTORE", self._on_backup, "settings-quick-backup")
-        self.profiles_chip = chip("Move Profiles", "SWAP_VERT", self._on_profiles, "settings-quick-profiles")
+        self.profiles_chip = chip("Move", "SWAP_VERT", self._on_profiles, "settings-quick-profiles")
         self.quick_row = self.search.filter_row
         self.quick_row.controls.extend([self.save_chip, self.backup_chip, self.profiles_chip])
         self.quick_row.key = "settings-actions"
@@ -246,8 +249,10 @@ class SettingsHome(HubScreen):
             placeholder=EmptyState(icon="TUNE", title="Settings",
                                    body="Choose a section on the left to edit it here.", key="settings-detail-empty"),
             two_pane=two_pane,
-            master_width=master_width(surface.size_class(self.ctx.page)),
+            # the categories pane grows with the window too, so the section page does not take every extra dp
+            master_width=master_width(surface.size_class(self.ctx.page), surface.main_width(self.ctx.page)),
             key="settings-md",
+            fluid=True,
         )
         self._shortcut_hint()
         self._nav_style(two_pane)
@@ -532,7 +537,8 @@ class SettingsHome(HubScreen):
             body.controls = panels[self.translation_tab]
             self.ctx.push(tabs)
 
-        bar = ft.TabBar(tabs=[ft.Tab(label=title) for title in titles], scrollable=True, on_click=select)
+        bar = ft.TabBar(tabs=[ft.Tab(label=title) for title in titles], scrollable=True, on_click=select,
+                        divider_color=ft.Colors.TRANSPARENT)
         tabs = ft.Tabs(length=len(titles), selected_index=titles.index(self.translation_tab),
                        content=ft.Column([bar, body], spacing=0, tight=True), key="settings-translation-tabs")
         return tabs
@@ -565,7 +571,7 @@ class SettingsHome(HubScreen):
             self._select(None)
         self._nav_style(wide)
         if wide:
-            self.md.set_master_width(master_width(size_class))
+            self.md.set_master_width(master_width(size_class, surface.main_width(self.ctx.page)))
         self.md.set_two_pane(wide)
         self.ctx.push(*(self._group_cards or []))
 
@@ -672,7 +678,11 @@ class SettingsHome(HubScreen):
             page = SectionPage(match, self.ctx)
         body = page.get_body()
         if getattr(page, "content_width", "capped") != "full":  # the section's cards stay centred, never edge to edge
-            self.detail_box = MaxWidthBox(body, tokens.SIZES["settings_page_max"], room="main", offset=md.master_width,
+            # the offset follows the categories pane, which grows with the window (MasterDetail fluid); the cards
+            # grow a little with a wide detail pane too, never edge to edge
+            cap = FluidCap(tokens.SIZES["settings_page_max"], SETTINGS_PAGE_SHARE, tokens.SIZES["settings_page_max_wide"])
+            self.detail_box = MaxWidthBox(body, cap, room="main",
+                                          offset=lambda md=md: md.master_width,
                                           available=surface.main_width(self.ctx.page))
             body = self.detail_box.control
         if not md.show_detail(page.title, body, actions=page.actions(), owner=page, on_close=page.dispose):

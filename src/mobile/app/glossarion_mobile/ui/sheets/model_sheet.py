@@ -70,6 +70,7 @@ from glossarion_mobile.ui import motion, tokens
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.dialogs import close_dialog
+from glossarion_mobile.ui.components.flow_row import flow_row
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_AVATAR
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
 from glossarion_mobile.ui.components.poll_border import PollBorder
@@ -428,7 +429,7 @@ class ModelSheet:
             self.chips[chip_id] = ft.Chip(label=ft.Text(label), selected=chip_id == self.chip,
                                           on_click=lambda e, c=chip_id: self.set_chip(c), show_checkmark=False,
                                           key=f"model-chip-{chip_id}")
-        self.chip_row = ft.Row(list(self.chips.values()), scroll=ft.ScrollMode.AUTO, spacing=6)
+        self.chip_row = flow_row(list(self.chips.values()), spacing=6)  # wraps from the tablet class on
         self.chat_switch = toggle(label="Apply to this chat only", value=False,
                                      visible=not self.one_shot and not self.field_mode)
         self._chat_scope_initial = False
@@ -2258,14 +2259,18 @@ class ModelPicker(ft.Container):
                                   suffix=ft.Icon(ft.Icons.ARROW_DROP_DOWN), on_click=self.open,
                                   border_radius=tokens.RADII["field"], disabled=disabled)
         self.reason: Optional[ReasonChip] = None
-        self.content = ft.Column([self.field], spacing=4, tight=True)
+        # the field fills the width the picker is given (alone in a Column it kept the TextField's intrinsic
+        # width: half the row on a desktop window's Welcome, owner, Flet Mini); the reason chip keeps its own
+        self.field.expand = True
+        self.field_row = ft.Row([self.field], spacing=0)
+        self.content = ft.Column([self.field_row], spacing=4, tight=True)
         self.refresh_reason()
 
     def refresh_reason(self) -> None:
         """The excluded-route chip follows the current value (shown, rebuilt or dropped on every change)."""
         self.reason = ReasonChip(reason="Not available on mobile", detail=excluded_detail(self.value)) \
             if excluded_route(self.value) else None
-        self.content.controls = [c for c in (self.field, self.reason) if c is not None]
+        self.content.controls = [c for c in (self.field_row, self.reason) if c is not None]
         _push(self.content)
 
     def open(self, e: Any = None) -> ModelSheet:

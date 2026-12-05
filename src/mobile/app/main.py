@@ -23,10 +23,14 @@ if str(APP_DIR) not in sys.path:
 from glossarion_mobile import runtime_bootstrap  # noqa: E402  (stdlib-only module)
 
 PATHS = runtime_bootstrap.bootstrap(app_dir=APP_DIR)
+runtime_bootstrap.start_startup_watchdog()  # Flet Mini: a start that hangs ends with a message, not a stuck window
 
 import flet as ft  # noqa: E402
 
+runtime_bootstrap.startup_stage("loading the app")
 from glossarion_mobile.app import main  # noqa: E402
+
+runtime_bootstrap.startup_stage("connecting to the window")
 
 __all__ = ["main", "PATHS"]
 

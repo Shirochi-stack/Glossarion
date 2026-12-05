@@ -105,12 +105,28 @@ def _remember_window_size(app: Any, force: bool = False) -> None:
     page = getattr(app, "page", None)
     if getattr(app, "is_mobile", True) or not desktop_window.is_desktop_build(page):
         return
+    if not getattr(app, "window_placed", False):
+        return  # the start-up events carry the template's 1280 x 720 at (10, 10), not where the window goes
     window = getattr(page, "window", None)
     data = getattr(getattr(app, "paths", None), "data", None)
     maximized = getattr(window, "maximized", None)
-    desktop_window.remember(data, getattr(window, "width", None), getattr(window, "height", None),
-                            left=getattr(window, "left", None), top=getattr(window, "top", None),
-                            maximized=maximized if isinstance(maximized, bool) else None, force=force)
+    width, height = getattr(window, "width", None), getattr(window, "height", None)
+    left, top = getattr(window, "left", None), getattr(window, "top", None)
+    native = None
+    if desktop_window.native_placement(page):
+        native = desktop_window.read_native_window()
+        if native is None:
+            return  # minimised or hidden: keep the last real spot
+        maximized = native["maximized"]
+        rect, scale = native["rect"], 96.0 / native["dpi"]
+        width, height = round((rect[2] - rect[0]) * scale), round((rect[3] - rect[1]) * scale)  # logical, as Flet's
+        left = top = None  # Flet's logical spot is ambiguous across monitor scales; ``win`` holds the real one
+    desktop_window.remember(data, width, height, left=left, top=top,
+                            maximized=maximized if isinstance(maximized, bool) else None, force=force, native=native)
+    if desktop_window.has_pending():
+        schedule = getattr(app, "_schedule_window_flush", None)
+        if callable(schedule):
+            schedule()
 
 
 class GlossarionApp:
@@ -206,6 +222,9 @@ class GlossarionApp:
         self.drive_sync: Any = None  # Google Drive sync (services/drive_sync.py), set by _install_drive_sync
         self.keyboard: Any = None
         self.freeze_watchdog: Any = None
+        #: Flet Mini: the window is where it belongs (placed, settled); its size / spot are remembered from then on
+        self.window_placed = False
+        self._window_flush: Any = None
 
     @staticmethod
     def _make_secure_storage() -> Any:
@@ -224,6 +243,7 @@ class GlossarionApp:
 
     async def start(self) -> None:
         page = self.page
+        rb.startup_stage("building the first page")
         page.title = desktop_window.window_title(page)  # "Glossarion", Flet Mini included
         from glossarion_mobile.ui.components.keyboard_dismiss import install_tap_outside_dismiss
         from glossarion_mobile.ui.components.sheet import install_close_buttons
@@ -237,9 +257,11 @@ class GlossarionApp:
             install_tap_outside_dismiss(self.native.unfocus)
         apply_theme(page, Appearance.SYSTEM)
         page.padding = 0
-        plan = None if self.is_mobile else desktop_window.window_plan(page, self._data_dir())
+        native_window = not self.is_mobile and desktop_window.native_placement(page)
+        plan = None if self.is_mobile else desktop_window.window_plan(page, self._data_dir(), native=native_window)
         if plan:
             # Flet Mini (built desktop app): resizable, the size of last time; `flet run`: phone-sized
+            log.info("window at start: visible=%s (Flet's first snapshot)", getattr(page.window, "visible", None))
             try:
                 for name, value in plan.items():
                     if name == "center":  # first launch (or a saved spot off every screen): centred
@@ -305,11 +327,13 @@ class GlossarionApp:
         page.on_app_lifecycle_state_change = self.on_lifecycle
         self._first_run_cover = self._cover_for_first_run()
         page.update()
+        if plan:
+            self._place_window(native_window)
 
         rb.set_url_opener(self.opener.open_threadsafe)
         self.initial_route = page.route
         self.ready_at = time.time()
-        rb.emit_marker(rb.MARKER_READY)
+        rb.emit_marker(rb.MARKER_READY)  # also ends the start-up watchdog (runtime_bootstrap)
         log.info("UI ready (%s, %s)", self.shell.size_class.value, getattr(page.platform, "value", page.platform))
 
         self.dispatcher.start()
@@ -320,6 +344,7 @@ class GlossarionApp:
         await self._install_backend_keys()  # before anything imports or uses the backend
         await self._install_settings()  # decrypts config.json with those keys; before the first route
         rb.start_warm_import(on_done=lambda result: self.dispatcher.post(self._on_backend_ready, result))
+        self._watch_backend_start()
         await self._install_jobs()  # JobService + files + intents; the chat submits through it
         await self._install_chat()  # chat history (decrypted keys), runs, sign-in, welcome
         await self._install_models_keys()  # model catalog + ModelSheet services, keys, endpoints
@@ -761,6 +786,27 @@ class GlossarionApp:
         self.navigate_to("home" if chat_view.cid in (None, "1") else "chat",
                          None if chat_view.cid in (None, "1") else {"cid": chat_view.cid})
 
+    #: seconds the warm import may take before Send stops saying "Preparing engine…" and says it failed to load
+    #: (a cold first start measured 25-32 s; a late result still replaces the failure)
+    BACKEND_STALL_SECS = 240.0
+
+    def _watch_backend_start(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.call_later(self.BACKEND_STALL_SECS, self._backend_stalled)
+
+    def _backend_stalled(self) -> None:
+        """The warm import has not finished: the wait ends with "The translation engine failed to load" (View
+        diagnostics) instead of "Preparing engine…" forever; run.log gets where it waits."""
+        if self.state.backend.value is not None:
+            return
+        secs = int(self.BACKEND_STALL_SECS)
+        log.error("backend warm import still running after %d s; threads:\n%s", secs, rb.thread_stacks())
+        self.state.backend.set({"ok": False, "stalled": True, "secs": secs,
+                                "failed": {"warm import": f"still loading after {secs} s (see run.log)"}})
+
     def _on_backend_ready(self, result: dict) -> None:
         self.state.backend.set(dict(result or {}))
         if result and not result.get("ok"):
@@ -1054,6 +1100,53 @@ class GlossarionApp:
         kind = str(getattr(getattr(e, "type", None), "value", getattr(e, "type", "")) or "")
         if kind in ("moved", "move", "resized", "maximize", "unmaximize", "close"):
             _remember_window_size(self, force=kind in ("maximize", "unmaximize", "close"))
+
+    #: seconds after the start-up placement before window events are remembered (the asynchronous moves land)
+    WINDOW_SETTLE = 1.5
+    #: seconds after the first update when a window Flet hid at start is shown again (``desktop_window`` notes)
+    WINDOW_SHOW_CHECKS = (2.0, 6.0)
+
+    def _place_window(self, native: bool) -> None:
+        """Flet Mini, after the first update: Windows places the window natively (``desktop_window``); then, once
+        it settled, window events are remembered and a window Flet hid at start is shown."""
+        if native:
+            try:
+                target = desktop_window.place_native_window(self._data_dir())
+                log.info("window placed: %s", target)
+            except Exception:
+                log.exception("placing the window failed")
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.window_placed = True
+            return
+        loop.call_later(self.WINDOW_SETTLE, self._window_settled)
+        if native:
+            for delay in self.WINDOW_SHOW_CHECKS:
+                loop.call_later(delay, self._check_window_shown)
+
+    def _window_settled(self) -> None:
+        self.window_placed = True
+        _remember_window_size(self, force=True)
+
+    def _check_window_shown(self) -> None:
+        if desktop_window.ensure_window_shown():
+            log.warning("the window was hidden at start (Flet's first window update); shown again")
+
+    def _schedule_window_flush(self) -> None:
+        """A window write held back by ``desktop_window.remember``'s once-a-second limit: written a second later."""
+        if self._window_flush is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        def flush() -> None:
+            self._window_flush = None
+            desktop_window.flush_pending()
+
+        self._window_flush = loop.call_later(1.1, flush)
 
     def _remember_window(self, force: bool = False) -> None:
         """Flet Mini: keep the window size for the next start (``desktop_window``)."""

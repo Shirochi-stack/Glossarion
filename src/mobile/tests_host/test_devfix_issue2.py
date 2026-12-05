@@ -422,7 +422,8 @@ def test_library_txt_books_open_in_the_reader(app_env, tmp_path):
                                    "paginated": True})
             screen.handle_payload({"type": "page", "seq": 2, "page": 3, "count": 6, "chapter": 0, "reason": "next"})
             assert (screen.page_no, screen.page_count) == (3, 6)
-            assert screen.chrome.page_text.value == "4/6"
+            pages = screen.chrome.book_pages  # the whole-book page counter, chapter 0 first
+            assert pages[0] == 6 and screen.chrome.page_text.value == f"4/{sum(pages)}"
             # past the last page: the next section loads into the same WebView
             webview = screen.webview
             shown = await run.turn(screen, lambda: screen.handle_payload(

@@ -113,3 +113,80 @@ def test_every_reader_entry_point_lists_the_interactive_pictures(tmp_path):
 
     manifest = build_workspace_reader_manifest(str(tmp_path))
     assert manifest["image_dirs"] == expected
+
+
+# ---- a book still translating: the style chosen for it (owner report on the in-progress reader) --------------
+
+ROSE = {"interactive_images_auto_after_translation": True, "interactive_css_enabled": True,
+        "interactive_css_preset": "Halgakos Rose"}
+
+
+def _translating(tmp_path):
+    """An output folder mid-translation: progress file, css/images folders, no Interactive_Images, no EPUB."""
+    out = tmp_path / "Output" / "Novel"
+    (out / "css").mkdir(parents=True)
+    (out / "images").mkdir()
+    (out / "translation_progress.json").write_text(json.dumps({"chapters": {}}), encoding="utf-8")
+    return out
+
+
+def test_pending_book_stylesheet_is_the_chosen_style_until_the_step_writes_one(tmp_path):
+    out = _translating(tmp_path)
+    expected = icp.stylesheet_text(icp.BUILTIN_PRESETS["Halgakos Rose"])[0]
+    assert icp.pending_book_stylesheet(ROSE, str(out)) == expected
+    assert icp.pending_book_stylesheet({**ROSE, "interactive_images_auto_after_translation": "false"}, str(out)) == ""
+    assert icp.pending_book_stylesheet({**ROSE, "interactive_css_enabled": False}, str(out)) == ""
+    assert icp.pending_book_stylesheet({}, str(out)) == "" and icp.pending_book_stylesheet(ROSE, "") == ""
+    _write_style(out, "Classic Book")
+    assert icp.pending_book_stylesheet(ROSE, str(out)) == ""  # the file the step wrote is the book's style
+
+
+@pytest.mark.parametrize("paginated", [False, True])
+def test_a_translating_book_shows_the_chosen_style_with_the_book_wrapper(tmp_path, paginated):
+    out = _translating(tmp_path)
+    doc = _doc(translated_css_dirs=[str(out / "css")], extra_image_dirs=[str(out / "images")], config=ROSE)
+    page = doc.wrap("<p>Plain translated text</p>", paginated=paginated)
+    assert "#f4b6bf" in page and "#1f1418" in page  # Halgakos Rose
+    assert '<div class="glx-book" data-glx="book"><p>Plain translated text</p></div>' in page
+    marked = doc.wrap("<div class='glx-book'><p>x</p></div>", paginated=paginated)
+    assert 'data-glx="book"' not in marked  # a chapter the step already marked keeps its own wrapper
+
+
+def test_a_translating_book_gets_no_style_when_none_will_be_applied(tmp_path):
+    out = _translating(tmp_path)
+    dirs = dict(translated_css_dirs=[str(out / "css")])
+    assert _doc(**dirs, config={**ROSE, "interactive_images_auto_after_translation": False})._get_interactive_css() == ""
+    assert _doc(**dirs, config=ROSE, show_raw=True)._get_interactive_css() == ""
+    page = _doc(**dirs, config={})._wrap_html("<p>x</p>")
+    assert 'class="glx-book"' not in page and "#f4b6bf" not in page
+
+
+def test_a_finished_workspace_keeps_what_it_has(tmp_path):
+    out = _translating(tmp_path)
+    (out / "Novel.epub").write_bytes(b"PK")
+    doc = _doc(translated_css_dirs=[str(out / "css")], workspace_mode=True, config=ROSE)
+    assert doc._get_interactive_css() == ""
+
+
+def test_the_desktop_reader_shows_the_chosen_style_on_a_translating_book(tmp_path, monkeypatch):
+    """PySide6 ``EpubReaderDialog`` with the in-progress plan ``library_core`` gives it (raw EPUB + output folders)."""
+    from PySide6.QtWidgets import QApplication
+
+    import epub_library
+
+    app = QApplication.instance() or QApplication([])
+    out = _translating(tmp_path)
+    raw = tmp_path / "raw.epub"
+    with zipfile.ZipFile(raw, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+    monkeypatch.setattr(epub_library, "_HAS_WEBENGINE", False)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_start_loading", lambda self, preserve_shell=False: None)
+    dialog = epub_library.EpubReaderDialog(str(raw), config=dict(ROSE), translated_css_dirs=[str(out / "css")],
+                                           extra_image_dirs=[str(out / "images")], toc_output_dir=str(out))
+    try:
+        page = dialog._wrap_html("<p>Plain translated text</p>")
+        assert "#f4b6bf" in page and '<div class="glx-book" data-glx="book">' in page
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()

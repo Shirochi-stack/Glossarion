@@ -2187,27 +2187,73 @@ class ReaderDocMixin:
         key = (disk, epub if not disk else "", stamp)
         cached = getattr(self, "_interactive_css_cache", None)
         if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
-            return cached[1]
-        css = ""
-        if disk:
-            try:
-                with open(disk, "r", encoding="utf-8", errors="replace") as handle:
-                    css = handle.read()
-            except OSError:
-                css = ""
-        elif epub and stamp is not None and epub.lower().endswith(".epub"):
-            import zipfile
+            css = cached[1]
+        else:
+            css = ""
+            if disk:
+                try:
+                    with open(disk, "r", encoding="utf-8", errors="replace") as handle:
+                        css = handle.read()
+                except OSError:
+                    css = ""
+            elif epub and stamp is not None and epub.lower().endswith(".epub"):
+                import zipfile
 
+                try:
+                    with zipfile.ZipFile(epub, "r") as zf:
+                        for entry in zf.namelist():
+                            if os.path.basename(entry).lower() == STYLESHEET_FILENAME:
+                                css = zf.read(entry).decode("utf-8", errors="replace")
+                                break
+                except Exception:
+                    css = ""
+            css = css.replace("<", "\\3C ")  # book text inside the page's <style>: never closes it
+            self._interactive_css_cache = (key, css)
+        if not css and not disk:
+            # a book still translating: the style chosen for it until the Interactive Images step writes the file
+            css = self._pending_interactive_css().replace("<", "\\3C ")
+        return css
+
+    def _interactive_output_dir(self) -> str:
+        """The translation output folder behind the reader's translated folders ('' for none): the folder of an
+        ``Interactive_Images`` candidate (``_interactive_css_dirs``) that holds ``translation_progress.json``."""
+        from interactive_css_presets import INTERACTIVE_FOLDER
+
+        for folder in self._interactive_css_dirs():
+            folder = os.path.normpath(folder)
+            if os.path.basename(folder).lower() != INTERACTIVE_FOLDER.lower():
+                continue
+            parent = os.path.dirname(folder)
+            if os.path.isfile(os.path.join(parent, "translation_progress.json")):
+                return parent
+        return ""
+
+    def _pending_interactive_css(self) -> str:
+        """For a book still translating (translated chapters read from its output folder, which holds no book
+        stylesheet yet): the style chosen for the run (``interactive_css_presets.pending_book_stylesheet``), else ''.
+        A workspace whose output folder already holds a compiled EPUB / PDF is finished: it keeps what it has."""
+        if getattr(self, "_show_raw", False):
+            return ""
+        output = self._interactive_output_dir()
+        if not output:
+            return ""
+        if getattr(self, "_workspace_mode", False):
             try:
-                with zipfile.ZipFile(epub, "r") as zf:
-                    for entry in zf.namelist():
-                        if os.path.basename(entry).lower() == STYLESHEET_FILENAME:
-                            css = zf.read(entry).decode("utf-8", errors="replace")
-                            break
-            except Exception:
-                css = ""
-        css = css.replace("<", "\\3C ")  # book text inside the page's <style>: never closes it
-        self._interactive_css_cache = (key, css)
+                if any(name.lower().endswith((".epub", ".pdf")) for name in os.listdir(output)):
+                    return ""
+            except OSError:
+                return ""
+        import interactive_css_presets as presets
+
+        config = getattr(self, "_config", None) or {}
+        name = presets.style_choice(config)
+        key = (output, str(config.get(presets.AUTO_AFTER_TRANSLATION_KEY)), name,
+               presets.preset_css(config, name) if name else None)
+        cached = getattr(self, "_pending_css_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
+            return cached[1]
+        css = presets.pending_book_stylesheet(config, output)
+        self._pending_css_cache = (key, css)
         return css
 
     def _resolve_attach_css_to_chapters(self) -> bool:
@@ -2253,6 +2299,12 @@ class ReaderDocMixin:
         _font_px = int(round(self._font_size * 96 / 72))
         _has_embedded_css = bool(_use_embedded and _embedded_css_block)
         _interactive_css_block = self._get_interactive_css()
+        if _interactive_css_block and "glx-book" not in body_html and self._pending_interactive_css():
+            # a chapter of a book still translating has no glx-book wrapper yet (the Interactive Images step adds it):
+            # the same wrapper here, so the chosen style shows as it will once the step ran
+            from interactive_images_core import BOOK_WRAPPER_CLOSE, BOOK_WRAPPER_OPEN
+
+            body_html = BOOK_WRAPPER_OPEN + body_html + BOOK_WRAPPER_CLOSE
         # Older PDF extraction output used <h3> for every body text block.
         # Browser defaults make those paragraphs bold even though the source
         # PDF is regular weight. Scope the compatibility rule to translated
@@ -2913,11 +2965,16 @@ _MOBILE_COMMON_CSS = (
 # column, and on a phone-width column paragraph + picture are taller than the column, so its end (the
 # picture, the paragraph's last lines) was cut off. As blocks the paragraph flows across columns like text
 # and the picture (break-inside avoid, at most a column high) follows whole. (:has() cannot nest.)
+#
+# touch-action: none (it was pan-y): a paged page never scrolls natively (the swipe and the pinch are the shell's
+# own JS), and with pan-y a swipe's vertical drift started a browser scroll that ended in a fling; the next touch
+# only cancelled that fling and Chromium dropped it as a tap, so the first tap after a swipe did not show / hide
+# the bars (owner report). Taps (click) and long-press selection do not depend on touch-action.
 _MOBILE_PAGED_CSS = (
-    "html { height: 100%; height: 100dvh; padding: 0; touch-action: pan-y; }"
+    "html { height: 100%; height: 100dvh; padding: 0; touch-action: none; }"
     "body { height: 100%; height: 100dvh; "
     "padding-top: calc(20px + env(safe-area-inset-top, 0px)); "
-    "padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); touch-action: pan-y; }"
+    "padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); touch-action: none; }"
     "#columns { "
     "height: calc(100vh - 36px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important; "
     "height: calc(100dvh - 36px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important; }"

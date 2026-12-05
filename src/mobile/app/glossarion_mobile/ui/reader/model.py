@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import time
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -909,6 +910,47 @@ def book_percent(index: int, fraction: float, total: int) -> int:
         return 0
     value = (max(0, index) + max(0.0, min(1.0, float(fraction or 0.0)))) / float(total)
     return max(0, min(100, int(math.floor(value * 100 + 1e-9))))
+
+
+_TAG_RE = re.compile(r"<(script|style)\b.*?</\1\s*>|<[^>]+>", re.S | re.I)
+
+
+def text_weight(html: Any) -> int:
+    """How much reading a chapter holds: its visible characters (tags, scripts and spacing left out), at least 1."""
+    text = _TAG_RE.sub(" ", str(html or ""))
+    return max(1, len(re.sub(r"\s+", "", text)))
+
+
+def book_pages(weights: Sequence[int], index: int, count: int) -> list:
+    """Every chapter's page count for the whole-book page counter: the open chapter's real ``count``, the others
+    estimated from their text at the open chapter's pages per character (at least one page each)."""
+    weights = [max(1, int(w or 1)) for w in weights]
+    if not weights or not 0 <= index < len(weights) or not count:
+        return []
+    per_char = max(1, int(count)) / float(weights[index])
+    pages = [max(1, int(round(w * per_char))) for w in weights]
+    pages[index] = max(1, int(count))
+    return pages
+
+
+def book_page(pages: Sequence[int], index: int, page: int) -> int:
+    """The 1-based whole-book page of page ``page`` (0-based) of chapter ``index``."""
+    if not pages:
+        return 1
+    index = max(0, min(int(index), len(pages) - 1))
+    return int(sum(pages[:index])) + min(pages[index], max(0, int(page or 0)) + 1)
+
+
+def book_page_target(pages: Sequence[int], number: int) -> tuple:
+    """``(chapter index, fraction through it)`` of 1-based whole-book page ``number`` (the slider's release)."""
+    if not pages:
+        return 0, 0.0
+    number = max(1, min(int(number), int(sum(pages))))
+    for index, count in enumerate(pages):
+        if number <= count:
+            return index, ((number - 1) / float(count - 1)) if count > 1 else 0.0
+        number -= count
+    return len(pages) - 1, 1.0
 
 
 def page_position(page: int, count: int) -> str:

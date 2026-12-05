@@ -445,15 +445,20 @@ def test_the_mode_menu_is_shown_with_a_second_flavour_and_checks_the_current_mod
     import flet as ft
 
     chrome = _chrome()
-    assert chrome.mode_button.visible is False and isinstance(chrome.mode_button, ft.PopupMenuButton)
+    # an icon button: its menu opens as a card under the top bar (``menu_card("mode")``), like ⋮
+    assert chrome.mode_button.visible is False and isinstance(chrome.mode_button, ft.IconButton)
     chosen = []
     chrome.on_mode = chosen.append
     chrome.set_modes({"original": True, "translated": True, "bilingual": False}, "original", show=True,
                      bilingual_reason="Needs both versions of this chapter")
     assert chrome.mode_button.visible and chrome.mode == "original"
     assert [chrome.mode_items[m].checked for m in ("original", "translated", "bilingual")] == [True, False, False]
-    assert [i.content for i in chrome.mode_button.items] == ["Original", "Translated", "Bilingual"]
+    assert [i.content for i in chrome.mode_menu_items] == ["Original", "Translated", "Bilingual"]
     assert chrome.mode_items["bilingual"].disabled and chrome.mode_items["bilingual"].tooltip
+    card = chrome.menu_card("mode")
+    assert card.key == "reader-mode-card" and [r.key for r in card.content.controls] == [
+        "reader-mode-original", "reader-mode-translated", "reader-mode-bilingual"]
+    assert card.content.controls[2].on_click is None  # a disabled mode is inert in the card
     chrome.mode_items["translated"].on_click(None)
     assert chosen == ["translated"]
     chrome.set_modes({"original": True, "translated": True, "bilingual": True}, "bilingual", show=True)

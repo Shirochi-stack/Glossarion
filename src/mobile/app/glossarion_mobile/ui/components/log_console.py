@@ -52,6 +52,7 @@ import flet as ft
 
 from glossarion_mobile.services.dispatcher import LogBuffer, LogLine, UiDispatcher
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.flow_row import flow_row
 from glossarion_mobile.ui.theme import HIT_TARGET, log_text, text_style
 
 __all__ = ["CHIP_LABEL", "CHIP_LABEL_PADDING", "CHIP_PADDING", "COMPACT_BUTTON", "FILTERS", "LAYOUT_ALL_EXTENT",
@@ -168,8 +169,8 @@ class LogConsole(ft.Column):
             key="log-jump-end",
         )
         self.jump_holder = ft.Container(content=self.jump_button, right=8, bottom=8, visible=False)
-        self.filter_row = ft.Row(list(self.filter_chips.values()), scroll=ft.ScrollMode.AUTO, spacing=4, expand=True,
-                                 key="log-filters")
+        # sideways scroll on phones, wraps from the tablet class on (components.flow_row)
+        self.filter_row = flow_row(list(self.filter_chips.values()), spacing=4, expand=True, key="log-filters")
         self.toolbar = ft.Row(
             [self.filter_row] + ([] if self.header_follow else [self.follow_button]) + [self.copy_button],
             spacing=2,

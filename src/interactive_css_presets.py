@@ -1197,6 +1197,33 @@ def read_book_stylesheet(output_dir):
         return ''
 
 
+#: the Interactive Images "run after each translation" switch (the chat card's Interactive Images ON / OFF)
+AUTO_AFTER_TRANSLATION_KEY = 'interactive_images_auto_after_translation'
+
+
+def _switch_on(value):
+    if isinstance(value, str):
+        return value.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(value)
+
+
+def pending_book_stylesheet(config, output_dir):
+    """The stylesheet a book still translating shows before the Interactive Images step wrote its own: the
+    ``stylesheet_text`` of the style chosen for the run (``style_choice``), when Interactive Images runs after the
+    translation (``AUTO_AFTER_TRANSLATION_KEY``) and ``output_dir`` holds no book stylesheet yet; else ''. The step
+    writes the same text from the same choice when it runs (``interactive_images_runner.prepare_stylesheet``), so the
+    page looks the same before and after."""
+    if not output_dir or os.path.isfile(book_stylesheet_path(output_dir)):
+        return ''
+    if not _switch_on((config or {}).get(AUTO_AFTER_TRANSLATION_KEY)):
+        return ''
+    name = style_choice(config)
+    if not name:
+        return ''
+    css = preset_css(config, name) or BUILTIN_PRESETS[DEFAULT_PRESET]
+    return stylesheet_text(css)[0]
+
+
 # ---------------------------------------------------------------------------------------------
 # Preview: a sample chapter that uses every class
 # ---------------------------------------------------------------------------------------------
@@ -1262,11 +1289,11 @@ def preview_document(css):
 
 
 __all__ = [
-    'BUILTIN_PRESETS', 'BUILTIN_PRESET_NAMES', 'CLASS_VOCABULARY', 'DEFAULT_PRESET', 'ENABLED_KEY',
+    'AUTO_AFTER_TRANSLATION_KEY', 'BUILTIN_PRESETS', 'BUILTIN_PRESET_NAMES', 'CLASS_VOCABULARY', 'DEFAULT_PRESET', 'ENABLED_KEY',
     'INTERACTIVE_FOLDER', 'PLACEHOLDER_IMAGE_URI', 'PRESET_KEY', 'SAMPLE_CHAPTER_HTML', 'STRUCTURAL_CLASSES',
     'STYLESHEET_FILENAME', 'USER_PRESETS_KEY', 'active_preset_name', 'assignable_classes', 'book_stylesheet_path',
     'css_problems', 'defined_classes', 'delete_user_preset', 'duplicate_name', 'extract_css_block',
-    'is_builtin_preset', 'page_colours', 'page_rule', 'preset_css', 'preset_name_for_request',
+    'is_builtin_preset', 'page_colours', 'page_rule', 'pending_book_stylesheet', 'preset_css', 'preset_name_for_request',
     'preset_names', 'preview_document', 'read_book_stylesheet', 'remove_book_stylesheet', 'save_user_preset',
     'scope_css', 'stylesheet_text', 'unique_preset_name', 'user_presets', 'write_book_stylesheet',
 ]

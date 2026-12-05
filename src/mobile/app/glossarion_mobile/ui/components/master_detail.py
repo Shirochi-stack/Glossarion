@@ -38,10 +38,18 @@ class MasterDetail:
         two_pane: bool = False,
         master_width: float = MASTER_WIDTH,
         key: str = "md",
+        fluid: bool = False,
     ) -> None:
         self.master = master
         self.placeholder = placeholder or ft.Container()
         self.master_width = float(master_width)
+        #: the list pane follows the main area on every resize (``responsive.master_width(room=...)``), so the
+        #: detail pane does not take every extra dp of a wide window (``fit_room``, run by ``content_width.refit``)
+        self.fluid = bool(fluid)
+        if self.fluid:
+            from glossarion_mobile.ui.components import content_width
+
+            content_width.track(self)
         self.key = key
         self.two_pane = bool(two_pane)
         self.detail: Optional[ft.Control] = None
@@ -98,6 +106,14 @@ class MasterDetail:
         self.master_pane.width = width
         self._push()
         return True
+
+    def fit_room(self, main: Optional[float]) -> bool:
+        """A fluid master-detail's list pane takes its share of the main area ``main``; True when it changed."""
+        if not self.fluid or not self.two_pane or not main:
+            return False
+        from glossarion_mobile.ui.responsive import current_size_class, master_width
+
+        return self.set_master_width(master_width(current_size_class(), main))
 
     def set_footer(self, content: Optional[ft.Control]) -> None:
         """Show ``content`` in the bar under the detail (None hides the bar)."""

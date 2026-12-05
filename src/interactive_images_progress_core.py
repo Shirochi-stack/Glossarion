@@ -20,7 +20,7 @@ import interactive_images_core as core
 
 PROGRESS_VERSION = 1
 
-#: Stored statuses; ``stale`` and ``not_built`` are derived.
+#: Stored statuses; ``stale``, ``not_built`` and ``waiting`` (the translation is not done yet) are derived.
 STORED_STATUSES = ('pending', 'in_progress', 'completed', 'css_only', 'partial', 'failed', 'rejected', 'skipped',
                    'qa_failed')
 
@@ -36,6 +36,7 @@ STATUS_ICONS = {
     'pending': '❓',
     'stale': '🕒',
     'not_built': '⬜',
+    'waiting': '📝',
 }
 #: What a row's pictures are: ``image`` or ``gif`` (GIF mode; ``''`` = nothing planned, a skipped chapter).
 MEDIA_ICONS = {'image': '🖼', 'gif': '🎞'}
@@ -52,6 +53,7 @@ STATUS_LABELS = {
     'pending': 'Pending',
     'stale': 'Stale (chapter changed)',
     'not_built': 'Not built',
+    'waiting': 'Waiting for translation',
 }
 #: Row colours (the Progress Manager vocabulary where the status exists there).
 STATUS_COLORS = {
@@ -66,6 +68,7 @@ STATUS_COLORS = {
     'pending': 'white',
     'stale': '#d69e2e',
     'not_built': '#2b6cb0',
+    'waiting': '#718096',
 }
 #: Legend groups (the clickable stats chips).
 STATUS_GROUPS = {
@@ -77,6 +80,7 @@ STATUS_GROUPS = {
     'rejected': ('rejected',),
     'qa_failed': ('qa_failed',),
     'not_built': ('not_built', 'pending', 'in_progress'),
+    'waiting': ('waiting',),
 }
 #: The stats chips, in order: (group, label, colour) (desktop tab and mobile Images tab).
 STAT_CHIPS = (
@@ -88,6 +92,7 @@ STAT_CHIPS = (
     ('rejected', "🚫 Rejected", '#e74c3c'),
     ('qa_failed', "🔍 QA failed", '#e67e22'),
     ('not_built', "⬜ Not built", '#5a9fd4'),
+    ('waiting', "📝 Waiting", '#a0aec0'),
 )
 #: Statuses "Build pending" leaves alone (when not stale).
 DONE_STATUSES = ('completed', 'css_only')
@@ -232,12 +237,42 @@ def glossary_skip_rules(config=None, owner=None):
             'media': core.normalize_media(config.get('interactive_images_media'))}
 
 
+_SOURCE_CACHE = {}
+
+
+def book_source_epub(output_dir):
+    """The book's source EPUB, found from its output folder alone (``library_core.find_raw_source_for_folder``:
+    the library registries, then the folder's ``source_epub.txt``; validated against the folder's chapters).
+    '' when there is none or it is not an EPUB. Cached per folder while the file exists."""
+    key = os.path.normcase(os.path.abspath(str(output_dir or '')))
+    cached = _SOURCE_CACHE.get(key)
+    if cached is not None:
+        source, checked = cached
+        if (source and os.path.isfile(source)) or (not source and time.monotonic() - checked < 30):
+            return source   # (none found: looked up again after 30 s, not on every refresh)
+    try:
+        from library_core import find_raw_source_for_folder
+        source = str(find_raw_source_for_folder(output_dir) or '')
+    except Exception:
+        source = ''
+    if not (source.lower().endswith('.epub') and os.path.isfile(source)):
+        source = ''
+    _SOURCE_CACHE[key] = (source, time.monotonic())
+    return source
+
+
 def book_spine(output_dir):
     """The book's OPF spine (HTML file names in reading order); [] when the book has no OPF (text, PDF, ...).
-    The translation's own spine reader (workspace ``content.opf``, then the source EPUB)."""
+    The translation's own spine reader (workspace ``content.opf``, then the run's ``EPUB_PATH``), else the spine of
+    the book's source EPUB (:func:`book_source_epub`: what the Glossary tab reads, and the only one an app process
+    that sets no ``EPUB_PATH`` has while the workspace holds no ``content.opf``)."""
     try:
         from TransateKRtoEN import _single_pass_spine_files
-        return list(_single_pass_spine_files(output_dir) or [])
+        spine = list(_single_pass_spine_files(output_dir) or [])
+        if spine:
+            return spine
+        source = book_source_epub(output_dir)
+        return list(_single_pass_spine_files('', source) or []) if source else []
     except Exception:
         return []
 
@@ -275,11 +310,16 @@ def chapter_skip_reason(path, rules):
     return _SKIP_LABELS.get(kind, '')
 
 
-def translated_chapters(output_dir, *, completed_only=False, rules=None):
+def translated_chapters(output_dir, *, completed_only=False, rules=None, whole_book=False):
     """The book's chapter outputs (HTML) from ``translation_progress.json``, in the book's reading order (the OPF
     spine; chapters the spine does not name follow, by chapter number). ``status`` is the translation status;
     merged chapters (their parent's file) are left out. ``position`` is the unique 1-based place in the book;
-    ``skip_reason`` says why the glossary skips a chapter (``rules``: :func:`glossary_skip_rules`)."""
+    ``skip_reason`` says why the glossary skips a chapter (``rules``: :func:`glossary_skip_rules`).
+
+    ``whole_book`` (the progress views and the runner's model): every chapter of the book, also the ones the
+    translation has not finished yet -- an entry whose output file is not written yet, and a spine document with
+    no entry at all (``status`` '', its key the ``response_<name>.html`` the translation writes). Those are
+    "Waiting for translation" rows (:func:`awaiting_translation`): never built, never failed."""
     path = os.path.join(output_dir, 'translation_progress.json')
     try:
         with open(path, 'r', encoding='utf-8') as handle:
@@ -299,19 +339,30 @@ def translated_chapters(output_dir, *, completed_only=False, rules=None):
             continue
         full = os.path.join(output_dir, output_file)
         if not os.path.isfile(full):
-            continue
+            if not whole_book or completed_only:
+                continue
+            if status.startswith('completed'):
+                status = ''          # recorded as done, but the file is gone: translated again first
         if completed_only and not status.startswith('completed'):
             continue
         seen.add(output_file)
         out.append(TranslatedChapter(output_file, _chapter_number(entry, output_file, index + 1), output_file,
                                      full, status, str(entry.get('title') or ''),
                                      source_name=os.path.basename(str(entry.get('original_basename') or ''))))
-    _place_in_book(out, output_dir, rules if rules is not None else glossary_skip_rules())
+    _place_in_book(out, output_dir, rules if rules is not None else glossary_skip_rules(),
+                   whole_book=whole_book and not completed_only)
     return out
 
 
-def _place_in_book(chapters, output_dir, rules):
-    """Order ``chapters`` by the OPF spine, set each one's ``position``, and mark the ones the glossary skips."""
+def _response_name(source_name):
+    """The output file name the translation writes for a source document (``response_<stem>.html``)."""
+    return f"response_{os.path.splitext(os.path.basename(str(source_name)))[0]}.html"
+
+
+def _place_in_book(chapters, output_dir, rules, whole_book=False):
+    """Order ``chapters`` by the OPF spine, set each one's ``position``, and mark the ones the glossary skips.
+    ``whole_book``: add a not-yet-translated chapter (status '') for each spine document no entry names (only when
+    every entry found its spine place)."""
     from epub_special_files import glossary_special_file_flags
 
     spine = book_spine(output_dir)
@@ -328,6 +379,20 @@ def _place_in_book(chapters, output_dir, rules):
         if hit is not None:
             order[chapter.key] = hit
             chapter.source_name = os.path.basename(spine[hit])
+    if whole_book and spine and len(order) == len(chapters):
+        # every entry has its spine place: the spine documents no entry names yet are the rest of the book (an entry
+        # without a place, e.g. old output names, could be any of them: then none is added rather than a duplicate)
+        placed, keys = set(order.values()), {chapter.key for chapter in chapters}
+        for index, name in enumerate(spine):
+            key = _response_name(name)
+            if index in placed or key in keys or index_of.get(_stem(name)) != index:
+                continue
+            keys.add(key)
+            digits = re.findall(r'\d+', _stem(name))   # the number the translation gives it (chapter0007 -> 7)
+            chapters.append(TranslatedChapter(key, int(digits[-1]) if digits else 0, key,
+                                              os.path.join(output_dir, key), '',
+                                              source_name=os.path.basename(str(name))))
+            order[key] = index
     chapters.sort(key=lambda c: (order[c.key] if c.key in order else len(spine), c.number, c.key))
     unmatched = [c for c in chapters if c.key not in order]
     for chapter in chapters:
@@ -379,13 +444,29 @@ SKIP_RANGE_REPLACES = ('not_built', 'pending', 'failed', 'rejected', 'skipped')
 
 
 def chapter_skip(chapter):
-    """Why a completed translation is a "Skipped" row ('' = not skipped): the glossary's skip reason, or an
-    image-only / empty translated copy."""
+    """Why a chapter is a "Skipped" row ('' = not skipped): a special file (by its name and place in the book, as
+    the glossary decides it, translated yet or not); for a completed translation also the glossary's structural
+    skip reason, or an image-only / empty translated copy."""
+    if chapter.skip_reason == 'special file':
+        return chapter.skip_reason
     if not translation_completed(chapter):
         return ''
     if chapter.skip_reason:
         return chapter.skip_reason
     return {'completed_image_only': 'image-only', 'completed_empty': 'empty'}.get(str(chapter.status or ''), '')
+
+
+def awaiting_translation(chapter):
+    """A chapter whose translation is not done yet and that no skip rule leaves out: a "Waiting for translation"
+    row, never built and never counted as failed (it becomes buildable once its translation completes)."""
+    return not translation_completed(chapter) and not chapter_skip(chapter)
+
+
+def book_rows_chapters(model):
+    """The chapters the Images and TTS lists show, in book order: the buildable ones, the skipped ones and the
+    ones still waiting for their translation -- the whole book."""
+    return [chapter for chapter in model.chapters
+            if chapter_listed(chapter) or chapter_skip(chapter) or awaiting_translation(chapter)]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -430,8 +511,8 @@ def open_progress(output_dir, rules=None):
     (:func:`glossary_skip_rules` of the user's settings; None = the defaults)."""
     path = core.progress_path(output_dir)
     rules = rules if rules is not None else glossary_skip_rules()
-    return ImagesModel(output_dir, path, read_progress_file(path), translated_chapters(output_dir, rules=rules),
-                       rules=rules)
+    return ImagesModel(output_dir, path, read_progress_file(path),
+                       translated_chapters(output_dir, rules=rules, whole_book=True), rules=rules)
 
 
 def follow_skip_range(model, config):
@@ -458,7 +539,7 @@ def follow_skip_range(model, config):
 
 def reload_progress(model):
     model.data = read_progress_file(model.path)
-    model.chapters = translated_chapters(model.output_dir, rules=model.rules)
+    model.chapters = translated_chapters(model.output_dir, rules=model.rules, whole_book=True)
     return model.data
 
 
@@ -548,16 +629,22 @@ def image_rows(model, chapters=None):
     """One row per listed chapter (:func:`chapter_listed`) and per skipped one (:func:`chapter_skip`, a
     "Skipped" row with its reason, like the Glossary tab), in book order; a listed chapter without an images
     entry is a "Not built" row. A chapter the skip range leaves out (:func:`skip_range_left_out`) with nothing
-    built is a "Skip Range (Skipped)" row: never pending, failed or not built."""
+    built is a "Skip Range (Skipped)" row: never pending, failed or not built. A chapter whose translation is not
+    done yet (:func:`awaiting_translation`) is a "Waiting for translation" row."""
     rows = []
     entries = model.data.get('chapters') or {}
     if chapters is None:
-        chapters = [chapter for chapter in model.chapters if chapter_listed(chapter) or chapter_skip(chapter)]
+        chapters = book_rows_chapters(model)
     planned = chapter_media(model)
     for index, chapter in enumerate(chapters):
         entry = entries.get(chapter.key)
         skip = chapter_skip(chapter)
-        status, stale = ('skipped', False) if skip else entry_status(model, chapter, entry)
+        if skip:
+            status, stale = 'skipped', False
+        elif awaiting_translation(chapter):
+            status, stale = 'waiting', False
+        else:
+            status, stale = entry_status(model, chapter, entry)
         if not skip and chapter.key in planned and not planned[chapter.key] and status in SKIP_RANGE_REPLACES:
             skip, status, stale = SKIP_RANGE_REASON, 'skipped', False
         images = gifs = 0
@@ -568,7 +655,9 @@ def image_rows(model, chapters=None):
             built_media, gifs = entry_media(entry)
             error = error or str(entry.get('error') or '')
         # what the row is: what it built, else what the Media mode and ranges plan for it (a skipped row: nothing)
-        media = '' if skip else (built_media or planned.get(chapter.key, '') or 'image')
+        # (a chapter waiting for its translation: nothing planned yet)
+        media = '' if skip or (status == 'waiting' and not built_media) else (
+            built_media or planned.get(chapter.key, '') or 'image')
         rows.append(ImagesRow('chapter', chapter.key, row_display(chapter, status, images, skip, media), status,
                               STATUS_COLORS.get(status, 'white'),
                               SKIP_ICONS.get(skip, STATUS_ICONS['skipped']) if skip else STATUS_ICONS.get(status, '⬜'),
@@ -590,7 +679,7 @@ def image_stats(model, rows=None):
         for group, statuses in STATUS_GROUPS.items():
             if row.status in statuses:
                 stats[group] += 1
-    stats['total'] = len(rows) - stats['skipped']
+    stats['total'] = len(rows) - stats['skipped']   # the whole book: waiting chapters count, skipped ones do not
     stats['images'] = sum(row.images for row in rows)
     stats['gifs'] = sum(row.gifs for row in rows)
     stats['still_images'] = stats['images'] - stats['gifs']
@@ -602,8 +691,9 @@ def image_stats(model, rows=None):
 
 def needs_build(row):
     """A chapter "Build pending" works on. A stored skip is final, except one the Skip chapters with no glossary
-    rule (or Auto, with nothing to draw) wrote: its reason can stop being true, so a run asks again."""
-    if row.status in DONE_STATUSES:
+    rule (or Auto, with nothing to draw) wrote: its reason can stop being true, so a run asks again. A chapter
+    waiting for its translation is never built."""
+    if row.status in DONE_STATUSES or row.status == 'waiting':
         return False
     if row.status == 'skipped':
         return bool(row.stored_status == 'skipped' and row.error in core.RECHECK_SKIP_REASONS)
@@ -678,9 +768,10 @@ def set_failed_with_clips(path, key, error, clip_records):
 # ---------------------------------------------------------------------------------------------
 
 TTS_STATUS_LABELS = {'tts_completed': 'TTS done', 'failed': 'TTS failed', 'in_progress': 'TTS in progress',
-                     'no_tts': 'No text', 'pending': 'TTS pending', 'skipped': 'Skipped'}
+                     'no_tts': 'No text', 'pending': 'TTS pending', 'skipped': 'Skipped',
+                     'waiting': STATUS_LABELS['waiting']}
 TTS_STATUS_ICONS = {'tts_completed': '\u2705', 'failed': '\u274c', 'in_progress': '\U0001f504', 'no_tts': '\u2b1c',
-                    'pending': '\u23f3', 'skipped': '\u23ed\ufe0f'}
+                    'pending': '\u23f3', 'skipped': '\u23ed\ufe0f', 'waiting': STATUS_ICONS['waiting']}
 
 
 def set_tts(path, key, record):
@@ -719,16 +810,19 @@ class TtsRow:
 
 def tts_rows(model, chapters=None):
     """One row per translated chapter: done / failed / pending, or skipped (a chapter glossary extraction
-    skips, an untranslated one, and a chapter without text, ``no_tts``)."""
+    skips, and a chapter without text, ``no_tts``), or waiting (its translation is not done yet: the whole book is
+    listed, like the Images list)."""
     records = tts_records(model)
     if chapters is None:
-        chapters = [chapter for chapter in model.chapters if chapter_listed(chapter) or chapter_skip(chapter)]
+        chapters = book_rows_chapters(model)
     rows = []
     for index, chapter in enumerate(chapters):
         record = records.get(chapter.key) if isinstance(records.get(chapter.key), dict) else None
         skip = chapter_skip(chapter)
         if skip:
             status = 'skipped'
+        elif awaiting_translation(chapter):
+            status = 'waiting'
         elif record:
             status = str(record.get('tts_status') or 'pending')
             if status == 'no_tts':
@@ -745,12 +839,19 @@ def tts_rows(model, chapters=None):
     return rows
 
 
+def tts_targets(rows):
+    """The TTS rows a Generate / Redo / Reset works on: not skipped and not waiting for their translation."""
+    return [row for row in rows or () if row is not None and row.status not in ('skipped', 'waiting')]
+
+
 def tts_stats(model, rows=None):
     rows = rows if rows is not None else tts_rows(model)
-    stats = {'done': 0, 'failed': 0, 'pending': 0, 'skipped': 0, 'in_progress': 0}
+    stats = {'done': 0, 'failed': 0, 'pending': 0, 'skipped': 0, 'in_progress': 0, 'waiting': 0}
     for row in rows:
         if row.status == 'tts_completed':
             stats['done'] += 1
+        elif row.status == 'waiting':
+            stats['waiting'] += 1
         elif row.status == 'failed':
             stats['failed'] += 1
         elif row.status == 'skipped':
@@ -1152,7 +1253,7 @@ def action_targets(action, rows):
     if action == 'delete':
         return deletable_rows(rows)
     if action in ('build', 'mark'):
-        return [row for row in rows or () if row is not None and row.status != 'skipped']
+        return [row for row in rows or () if row is not None and row.status not in ('skipped', 'waiting')]
     return [row for row in rows or () if row is not None]
 
 
@@ -1166,9 +1267,13 @@ def action_reason(action, rows, *, running=False):
     if action == 'delete' and not targets:
         return "Nothing built for the selected chapters"
     if action in ('build', 'mark') and not targets and any(row is not None for row in rows or ()):
+        if all(row.status == 'waiting' for row in rows if row is not None):
+            return "The selected chapters are not translated yet"
         if all(row.error == SKIP_LABELS[SKIP_RANGE_REASON] for row in rows if row is not None):
             return "The skip range leaves out the selected chapters"
         return "Glossary extraction skips the selected chapters"
+    if action == 'open_chapter' and targets and all(row.status == 'waiting' for row in targets):
+        return "The chapter is not translated yet"
     if action == 'open_images' and not any(row.images for row in targets):
         return "No images yet"
     if action not in ('open_folder',) and not targets:
@@ -1267,6 +1372,7 @@ __all__ = [
     'reload_progress', 'set_book_info', 'set_entry', 'set_status', 'strip_chapter_file', 'tab_count_text',
     'translated_chapters', 'translation_completed', 'write_json_atomic', 'write_text_atomic',
     'book_spine', 'chapter_skip_reason', 'glossary_skip_rules', 'chapter_skip', 'SKIP_ICONS', 'SKIP_LABELS',
+    'awaiting_translation', 'book_rows_chapters', 'book_source_epub', 'tts_targets',
     'SKIP_RANGE_REASON', 'skip_range_left_out', 'skip_range_keys', 'follow_skip_range', 'chapter_media',
     'entry_media', 'media_text', 'videos_for_rows', 'MEDIA_ICONS', 'MEDIA_NAMES',
     'GalleryDeleteResult', 'GalleryImage', 'delete_gallery_images', 'gallery_chapters', 'gallery_characters',

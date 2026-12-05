@@ -57,6 +57,9 @@ DOCUMENT_METHODS = ("pick_folder", "pick_save_location", "pick_document", "list_
 #: answers ``{"ok": False, "error": "unavailable"}``. ``services.native_webview`` calls them through
 #: ``NativeBridge.call`` (the extension bounds each one itself; ``web_eval`` by the script's own timeout).
 WEB_METHODS = ("web_open", "web_load", "web_eval", "web_title", "web_close", "web_reset", "web_status")
+#: ``NativeBridge.notification_error`` when Windows' notification service did not answer (``toast_probe``)
+NOTIFICATION_SERVICE_SILENT = ("Windows' notification service is not answering, so notifications were not turned "
+                               "on (asking would freeze the window). Try again later.")
 
 
 def to_plain(value: Any, _depth: int = 0) -> Any:
@@ -507,6 +510,8 @@ class NativeBridge:
         #: Flet Mini: the name and the absolute icon path its notifications show (``init_notifications``; the
         #: app sets it, Windows registers both under the toasts' AppUserModelID).
         self.notification_identity: dict = {}
+        #: why the last ``init_notifications`` did not start notifications ("" when it did or nothing was asked)
+        self.notification_error = ""
         self.service_holds = ServiceHolds()
         self._listeners: dict[str, list[Callable[[dict], Any]]] = {name: [] for name in EVENTS}
         handlers = {f"on_{name}": self._make_handler(name) for name in EVENTS}
@@ -605,6 +610,15 @@ class NativeBridge:
         # channels=None -> the extension's DEFAULT_NOTIFICATION_CHANNELS
         # (jobs.progress / jobs.done / jobs.action); iOS and macOS ask for permission here.
         kwargs: dict = {"request_permission": True}
+        self.notification_error = ""
+        if self.desktop and self.desktop_platform == "windows":
+            from glossarion_mobile.services import toast_probe
+
+            # the toast plug-in's init blocks the window's UI thread while the notification service does not
+            # answer (toast_probe notes): it is only started once the same call answered on a Python thread
+            if not await toast_probe.service_answers():
+                self.notification_error = NOTIFICATION_SERVICE_SILENT
+                return False
         if self.desktop:
             kwargs.update({key: value for key, value in self.notification_identity.items()
                            if key in ("app_name", "icon_path") and value})

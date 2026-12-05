@@ -395,7 +395,10 @@ class AccountsProfilesFeature:
         """Welcome step 4: which permissions are already granted (notifications; Android: battery exemption)."""
         out: dict = {}
         try:
-            out["notifications"] = (await background.notification_status()).get("state") == "on"
+            status = await background.notification_status()
+            out["notifications"] = status.get("state") == "on"
+            if status.get("error"):
+                out["notifications_error"] = str(status["error"])  # shown under the button (Windows)
         except Exception:
             pass
         if getattr(background, "is_android", False):

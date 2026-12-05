@@ -56,7 +56,9 @@ __all__ = ["BOOK_TABS", "BookPageScreen", "GLOSSARY_RUN_KINDS", "TRANSLATION_RUN
 log = logging.getLogger("glossarion.library.ui")
 
 #: "images" (Interactive Images) is appended, so the earlier indices and ``?tab=`` links keep working
-BOOK_TABS = ("overview", "chapters", "glossary", "output", "images")
+#: tabs are addressed by name (route ``tab=``, ``tab_index``), so the order is free: Images before Output (owner,
+#: 2026-12-05), the steps in the order they run
+BOOK_TABS = ("overview", "chapters", "glossary", "images", "output")
 #: Tabs beside the Overview pane on wide screens (master-detail).
 WIDE_TABS = BOOK_TABS[1:]
 _TAB_LABELS = {"overview": "Overview", "chapters": "Chapters", "glossary": "Glossary", "output": "Output",
