@@ -33,7 +33,7 @@ from glossarion_mobile.ui.library.common import BusyBar, stat_chip, status_avata
 from glossarion_mobile.ui.library.selection_bar import BulkAction, BulkActionBar, SelectionTopBar
 from glossarion_mobile.ui.theme import HIT_TARGET, status_color
 
-__all__ = ["ACTION_ICONS", "ImagesSheet", "ImagesTab", "SETTINGS_ROUTE"]
+__all__ = ["ACTION_ICONS", "ImagesSheet", "ImagesTab", "SETTINGS_ROUTE", "TtsPanel"]
 
 log = logging.getLogger("glossarion.library.ui")
 
@@ -41,7 +41,7 @@ SETTINGS_ROUTE = "tools.interactive-images"
 #: action id -> Material icon (the labels are the shared desktop ones)
 ACTION_ICONS = {"build": "IMAGE", "retry": "REPLAY", "mark": "HELP_OUTLINE", "delete": "DELETE_OUTLINE",
                 "open_images": "PHOTO_LIBRARY", "open_chapter": "MENU_BOOK", "show_plan": "LIST_ALT",
-                "open_folder": "FOLDER_OPEN"}
+                "open_folder": "FOLDER_OPEN", "export_videos": "MOVIE", "export_gifs": "GIF_BOX"}
 #: Bulk bar: these first, the rest under More
 PRIMARY_BULK = ("build", "retry", "delete")
 REPLACE_LIMIT = 40
@@ -52,6 +52,7 @@ class ImagesTab:
         self.page = page
         self.ctx = page.ctx
         self.view: Optional[pm.ImagesView] = None
+        self.mode = "images"
         self.filter_group: Optional[str] = None
         self.selected: set = set()
         self.selecting = False
@@ -96,7 +97,7 @@ class ImagesTab:
                                       key="ix", on_scroll_extra=self.pull.handle)
         self.bulk_bar = BulkActionBar(page=self.ctx.page, tablet=self.ctx.tablet,
                                       compact=self.ctx.text_scale >= tokens.COMPACT_TEXT_SCALE, key="ix-bulk")
-        self.root = ft.Column([
+        self.images_pane = ft.Column([
             ft.Container(content=ft.Column([
                 ft.Row([ft.Row([self.build_button], wrap=True, spacing=8, run_spacing=4, expand=True), self.more_menu],
                        spacing=0, vertical_alignment=ft.CrossAxisAlignment.START, key="ix-tools"),
@@ -108,6 +109,20 @@ class ImagesTab:
             ft.Container(content=ft.Column([self.pull.bar, self.notice, self.rows_list.control], spacing=0,
                                            expand=True), expand=True, key="ix-list-holder"),
             self.bulk_bar.control,
+        ], spacing=4, expand=True, key="images-pane")
+        # the narration (TTS) rows and actions are a separate tab beside the image / GIF rows
+        self.tts = TtsPanel(self)
+        self.tts_pane = self.tts.build()
+        self.tts_pane.visible = False
+        self.mode_tabs = ft.SegmentedButton(
+            selected=["images"], show_selected_icon=False, key="ix-mode",
+            segments=[ft.Segment(value="images", label=ft.Text("🖼 Images")),
+                      ft.Segment(value="tts", label=ft.Text("🔊 TTS"))],
+            on_change=lambda e: self.set_mode(next(iter(self.mode_tabs.selected or []), "images")))
+        self.root = ft.Column([
+            ft.Container(content=self.mode_tabs, padding=ft.Padding.only(left=12, right=12, top=4)),
+            self.images_pane,
+            self.tts_pane,
         ], spacing=4, expand=True, key="images")
         if getattr(self.page, "images", None) is not None:
             self.apply(self.page.images)
@@ -137,6 +152,9 @@ class ImagesTab:
     def sync_build_button(self, view: Any = None) -> Optional[str]:
         """The Book page calls this on every JobsView delivery (like the Glossary tab's Extract)."""
         reason = self.build_reason(view)
+        tts = getattr(self, "tts", None)
+        if tts is not None and getattr(tts, "root", None) is not None:
+            tts.sync()
         button = getattr(self, "build_button", None)
         if button is not None and (button.disabled != (reason is not None) or button.tooltip != reason):
             button.disabled = reason is not None
@@ -144,11 +162,21 @@ class ImagesTab:
             self.ctx.push(button)
         return reason
 
+    def set_mode(self, mode: str) -> None:
+        """Images (the image / GIF rows) or TTS (the narration rows)."""
+        self.mode = "tts" if mode == "tts" else "images"
+        if getattr(self, "root", None) is None:
+            return
+        self.images_pane.visible = self.mode == "images"
+        self.tts_pane.visible = self.mode == "tts"
+        self.ctx.push(self.root)
+
     def apply(self, view: pm.ImagesView) -> None:
         previous = {r.key: r for r in (self.view.rows if self.view is not None else ())}
         self.view = view
         if getattr(self, "root", None) is None:
             return
+        self.tts.apply(view)
         self.loading.visible = self.busy.active
         self._render_chips()
         self.total_text.value = view.total_text
@@ -217,8 +245,8 @@ class ImagesTab:
         self._render_notice()
         for row in rows:
             old = previous.get(row.key)
-            if old is None or (old.status, old.images, old.error, old.subtitle) != (
-                    row.status, row.images, row.error, row.subtitle):
+            if old is None or (old.status, old.images, old.error, old.subtitle, old.media, old.gifs) != (
+                    row.status, row.images, row.error, row.subtitle, row.media, row.gifs):
                 self.rows_list.replace(row)
 
     def _replace_keys(self, keys: Any) -> None:
@@ -351,6 +379,8 @@ class ImagesTab:
             if action == "open_images":
                 label = label.replace("Open", "View")
             out.append((action, label))
+        if self.view is not None and self.view.gifs:   # GIF mode: the clips can leave the app
+            out.extend((action, label) for action, (label, _why) in pm.EXPORT_ACTIONS.items())
         return out
 
     def bulk_actions(self, rows: Sequence[pm.ImagesRowVM]) -> tuple:
@@ -396,6 +426,12 @@ class ImagesTab:
         if reason is not None:
             self.ctx.say(reason)
             return None
+        if action in pm.EXPORT_ACTIONS:
+            from glossarion_mobile.ui.library.media_export import export_files
+
+            if self.selecting:
+                self.exit_selection()
+            return await export_files(self.ctx, pm.export_paths(self.view, action, rows))
         import interactive_images_progress_core as ipc
 
         targets = ipc.action_targets(action, [r.raw for r in rows])
@@ -443,6 +479,23 @@ class ImagesTab:
             await self.page.reload_images(force=True)
         return result
 
+    async def submit_tts(self, keys: Optional[Sequence[str]]) -> Optional[str]:
+        """The narration-only job (``pm.tts_spec``); the same one-job-per-book rule as a build."""
+        reason = self.build_reason()
+        if reason is not None:
+            self.ctx.say(reason)
+            return None
+        service = self.page.service
+        try:
+            job_id = await service.submit(pm.tts_spec(service, self.page.book, keys))
+        except Exception as exc:
+            self.ctx.say(f"Could not start: {exc}")
+            return None
+        self.ctx.haptic("medium_impact")
+        self.sync_build_button()
+        self.tts.sync()
+        return job_id
+
     def open_settings(self, tab: str = "models") -> None:
         self.ctx.go(SETTINGS_ROUTE, None, {"out": self.page.bid, "tab": tab})
 
@@ -461,6 +514,132 @@ class ImagesTab:
         self.gallery = gallery
         gallery.show(self.ctx.page)
         return gallery
+
+
+class TtsPanel:
+    """Images › TTS: one row per translated chapter (✅ done / ❌ failed / ⏳ pending / ⏭ skipped), the desktop TTS
+    tab's actions (``Generate TTS`` · ``Redo TTS`` · ``Reset TTS``; ``interactive_images_progress_core.reset_tts``)
+    and the narration-only job. Long-press selects rows; the buttons act on the selection (all pending when none)."""
+
+    def __init__(self, tab: Any) -> None:
+        self.tab = tab
+        self.ctx = tab.ctx
+        self.selected: set = set()
+        self.view: Optional[pm.ImagesView] = None
+
+    def build(self) -> ft.Control:
+        self.generate_button = ft.FilledTonalButton(content="▶ Generate TTS", icon=ft.Icons.RECORD_VOICE_OVER,
+                                                    on_click=lambda e: self.ctx.spawn(self.run("generate")),
+                                                    key="ix-tts-generate")
+        self.redo_button = ft.OutlinedButton(content="🔁 Redo TTS", on_click=lambda e: self.ctx.spawn(self.run("redo")),
+                                             key="ix-tts-redo")
+        self.reset_button = ft.OutlinedButton(content="🗑 Reset TTS", on_click=lambda e: self.ctx.spawn(self.run("reset")),
+                                              key="ix-tts-reset")
+        self.total = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_SMALL, key="ix-tts-total")
+        self.hint = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+                            visible=False, key="ix-tts-hint")
+        self.rows = ft.ListView(spacing=4, expand=True, key="ix-tts-rows")
+        self.root = ft.Column([
+            ft.Container(content=ft.Column([
+                ft.Row([self.generate_button, self.redo_button, self.reset_button], wrap=True, spacing=8,
+                       run_spacing=4, key="ix-tts-tools"),
+                self.total, self.hint,
+            ], spacing=6, tight=True), padding=ft.Padding.only(left=12, right=12, top=4)),
+            ft.Container(content=self.rows, expand=True, padding=ft.Padding.symmetric(horizontal=12)),
+        ], spacing=4, expand=True, key="ix-tts")
+        return self.root
+
+    def apply(self, view: pm.ImagesView) -> None:
+        self.view = view
+        if getattr(self, "root", None) is None:
+            return
+        keys = {r.key for r in view.tts_rows}
+        self.selected &= keys
+        self.total.value = view.tts_text
+        self.hint.value = ("A build narrates every chapter when Enable TTS is on in the Interactive Images settings; "
+                           "Generate TTS here narrates the chapters you choose.")
+        self.hint.visible = True
+        self.rows.controls = [self._row(r) for r in view.tts_rows]
+        self.sync()
+
+    def sync(self) -> None:
+        reason = self.tab.build_reason()
+        for button in (getattr(self, "generate_button", None), getattr(self, "redo_button", None),
+                       getattr(self, "reset_button", None)):
+            if button is not None:
+                button.disabled = reason is not None
+                button.tooltip = reason
+        if getattr(self, "root", None) is not None:
+            self.ctx.push(self.root)
+
+    def _row(self, row: pm.TtsRowVM) -> ft.Control:
+        dark = self.ctx.dark
+        selected = row.key in self.selected
+        lines: list = [ft.Text(row.title, theme_style=ft.TextThemeStyle.BODY_MEDIUM, max_lines=2,
+                               overflow=ft.TextOverflow.ELLIPSIS),
+                       ft.Text(f"{row.icon} {row.label}", size=11, weight=ft.FontWeight.W_600,
+                               color=status_color(row.palette, dark))]
+        if row.subtitle:
+            lines.append(ft.Text(row.subtitle, theme_style=ft.TextThemeStyle.BODY_SMALL, max_lines=2,
+                                 overflow=ft.TextOverflow.ELLIPSIS, color=ft.Colors.ON_SURFACE_VARIANT))
+        return ft.Container(
+            content=ft.Row([status_avatar(row.palette, emoji=row.icon, label=f"{row.title}, {row.label}", dark=dark),
+                            ft.Column(lines, spacing=1, expand=True, tight=True)], spacing=8,
+                           vertical_alignment=ft.CrossAxisAlignment.START),
+            key=ft.ScrollKey(row.key), padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+            border_radius=tokens.RADII["card"],
+            bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else ft.Colors.SURFACE_CONTAINER_LOW,
+            border=ft.Border.all(2, ft.Colors.PRIMARY) if selected else None,
+            on_click=lambda e, r=row: self.toggle(r.key), on_long_press=lambda e, r=row: self.toggle(r.key, True),
+            ink=True)
+
+    def toggle(self, key: str, force: Optional[bool] = None) -> None:
+        on = (key not in self.selected) if force is None else force
+        (self.selected.add if on else self.selected.discard)(key)
+        if self.view is not None:
+            self.apply(self.view)
+
+    def targets(self, action: str) -> list:
+        rows = list(self.view.tts_rows) if self.view is not None else []
+        if self.selected:
+            return [r for r in rows if r.key in self.selected and r.status != "skipped"]
+        if action == "generate":   # nothing selected: every chapter without narration
+            # (an "in progress" left by a run that ended counts too: one job per book, so none is running now)
+            return [r for r in rows if r.status in ("pending", "failed", "in_progress")]
+        return []
+
+    async def run(self, action: str) -> Any:
+        rows = self.targets(action)
+        if not rows:
+            self.ctx.say("Select chapters first" if action != "generate" else "Nothing to narrate")
+            return None
+        keys = [r.key for r in rows]
+        if action == "generate":
+            self.selected.clear()
+            return await self.tab.submit_tts(keys)
+        if self.ctx.page is not None:
+            loop = asyncio.get_running_loop()
+            answer: asyncio.Future = loop.create_future()
+            verb = "Reset" if action == "reset" else "Redo"
+            self.ctx.show(ConfirmDialog(
+                title=f"{verb} TTS", body=f"{verb} the narration of {len(keys)} chapter(s)? The audio files are deleted"
+                                          f"{' and made again' if action == 'redo' else ''}.",
+                confirm_label=verb, destructive=True,
+                on_confirm=lambda: answer.done() or answer.set_result(True),
+                on_cancel=lambda: answer.done() or answer.set_result(False)))
+            if not await answer:
+                return None
+        try:
+            result = await self.ctx.io(pm.run_tts_action, self.tab.page.service, self.view, "reset", rows)
+        except Exception as exc:
+            log.exception("interactive images tts action %s failed", action)
+            self.ctx.say(f"Could not update the TTS progress: {exc}")
+            return None
+        self.selected.clear()
+        await self.tab.page.reload_images(force=True)
+        if action == "redo":
+            return await self.tab.submit_tts(keys)
+        return result
 
 
 class _PlanSheet:

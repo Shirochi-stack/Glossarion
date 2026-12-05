@@ -486,7 +486,11 @@ def style_preview_pool_button(button):
 
 
 def open_multi_api_key_pool_preview(parent, translator_gui, pool_name: str):
-    """Open the Multi API Key Manager focused on one dedicated pool."""
+    """Open the Multi API Key Manager focused on one dedicated pool. ``'video'`` (and ``'main'``) open the manager
+    on the main key pool: video requests (the Video output mode, Interactive Images' GIF mode) use it, there is no
+    dedicated video pool."""
+    if str(pool_name or '').strip().lower() in ('video', 'main'):
+        return MultiAPIKeyDialog.show_dialog(parent, translator_gui)
     return MultiAPIKeyDialog.show_dialog(parent, translator_gui, preview_pool=pool_name)
 
 
@@ -564,9 +568,13 @@ class APIKeyEntry:
                  individual_key_temperature: Optional[float] = None, api_call_delay: float = 0.0,
                  api_call_delay_max=None,
                  request_parameters: Optional[dict] = None, disabled_contexts=None,
-                 disable_schedule=None, queue_schedule=None, instance=1):
+                 disable_schedule=None, queue_schedule=None, instance=1,
+                 tts_provider: str = '', tts_voice: str = ''):
         self.api_key = api_key
         self.model = model
+        # Audio / TTS pool entries: explicit provider ('' = auto from the model / key) and voice id
+        self.tts_provider = str(tts_provider or '').strip()
+        self.tts_voice = str(tts_voice or '').strip()
         self.cooldown = cooldown
         self.enabled = enabled
         # Multi-instance translation: the instance whose runs use this key (instance_plan)
@@ -703,6 +711,9 @@ class APIKeyEntry:
             **({'queue_schedule': dict(self.queue_schedule)} if getattr(self, 'queue_schedule', None) else {}),
             # ... and so is a multi-instance number other than the default 1
             **({'instance': self.instance} if getattr(self, 'instance', 1) != 1 else {}),
+            # Audio / TTS entries only; written when set so other pools' configs stay unchanged
+            **({'tts_provider': self.tts_provider} if getattr(self, 'tts_provider', '') else {}),
+            **({'tts_voice': self.tts_voice} if getattr(self, 'tts_voice', '') else {}),
         }
 
     @classmethod
@@ -734,6 +745,8 @@ class APIKeyEntry:
             disable_schedule=data.get('disable_schedule'),
             queue_schedule=data.get('queue_schedule'),
             instance=data.get('instance', 1),
+            tts_provider=data.get('tts_provider', ''),
+            tts_voice=data.get('tts_voice', ''),
         )
         # Restore persisted usage counter and last-test results
         entry.times_used = data.get('times_used', 0) or 0
@@ -829,6 +842,8 @@ class APIKeyPool:
                     disable_schedule=key_data.get('disable_schedule'),
                     queue_schedule=key_data.get('queue_schedule'),
                     instance=key_data.get('instance', 1),
+                    tts_provider=key_data.get('tts_provider', ''),
+                    tts_voice=key_data.get('tts_voice', ''),
                 )
                 entry._queue_peers = self.keys
                 # Load saved test results and usage counter
@@ -6691,7 +6706,7 @@ class MultiAPIKeyDialog(QDialog):
         clear_delay_callback, test_callback, enable_callback, disable_callback,
         remove_callback, clear_all_callback=None, index_resolver=None,
         configure_contexts_callback=None, anchor_tree=None, anchor_item=None,
-        set_instance_callback=None
+        set_instance_callback=None, edit_tts_callback=None
     ):
         """Shared context menu for every API key tree (*set_instance_callback*: the selected keys'
         multi-instance number).
@@ -6749,6 +6764,8 @@ class MultiAPIKeyDialog(QDialog):
             menu.addAction("🧩 Custom Request Parameters").triggered.connect(
                 lambda i=key_index: configure_parameters_callback(i)
             )
+            if edit_tts_callback:   # the Audio / TTS pool: the entry's own provider and voice
+                menu.addAction("🔊 TTS Provider / Voice…").triggered.connect(lambda i=key_index: edit_tts_callback(i))
             menu.addSeparator()
 
         menu.addAction(selected_label("🎯 Set Output Token Limit")).triggered.connect(set_limit_callback)
@@ -11881,6 +11898,23 @@ class MultiAPIKeyDialog(QDialog):
         add_grid.addWidget(api_version_combo, 3, 4, 1, 1, Qt.AlignLeft)
         self._dedicated_toggle_endpoint_fields(pool_name)
 
+        if pool_name == 'tts':
+            # Any voice model: this entry's own provider, voice id and (above) endpoint / model.
+            endpoint_entry.setPlaceholderText("http://localhost:8000/v1/audio/speech (local OpenAI-compatible server; key optional)")
+            add_grid.addWidget(QLabel("Provider:"), 4, 0, Qt.AlignLeft)
+            provider_combo = QComboBox()
+            provider_combo.addItems(["Auto (from model / key)", "Inworld", "OpenAI-compatible / local", "Gemini", "Google Cloud"])
+            self._apply_combobox_icon(provider_combo)
+            self._disable_combobox_mousewheel(provider_combo)
+            provider_combo.setToolTip("Auto picks Inworld for inworld-* models, Gemini for AIza keys, else the OpenAI-compatible endpoint.")
+            setattr(self, self._dedicated_attr(pool_name, 'tts_provider_combo'), provider_combo)
+            add_grid.addWidget(provider_combo, 4, 1, 1, 2)
+            add_grid.addWidget(QLabel("Voice id:"), 4, 3, Qt.AlignLeft)
+            voice_entry = QLineEdit()
+            voice_entry.setPlaceholderText("e.g. community-5fwhmdpiq45g (Inworld), alloy, a speaker name")
+            setattr(self, self._dedicated_attr(pool_name, 'tts_voice_entry'), voice_entry)
+            add_grid.addWidget(voice_entry, 4, 4)
+
         self._create_dedicated_key_pool_list(frame_layout, pool_name)
         container_layout.addWidget(frame)
         parent_layout.addWidget(container)
@@ -12032,6 +12066,14 @@ class MultiAPIKeyDialog(QDialog):
         azure_endpoint = self._dedicated_widget(pool_name, 'azure_endpoint_entry').text().strip() if use_endpoint else None
         azure_api_version = self._dedicated_widget(pool_name, 'azure_api_version_combo').currentText().strip() if use_endpoint else None
         keys = self._dedicated_keys(pool_name)
+        tts_provider = tts_voice = ''
+        if pool_name == 'tts':
+            provider_combo = getattr(self, self._dedicated_attr(pool_name, 'tts_provider_combo'), None)
+            voice_entry = getattr(self, self._dedicated_attr(pool_name, 'tts_voice_entry'), None)
+            if provider_combo is not None:
+                tts_provider = key_pool_service.tts_provider_from_label(provider_combo.currentText())
+            if voice_entry is not None:
+                tts_voice = voice_entry.text().strip()
         keys.append(key_pool_service.new_key_entry(
             api_key,
             model,
@@ -12040,6 +12082,8 @@ class MultiAPIKeyDialog(QDialog):
             google_region=google_region,
             azure_api_version=azure_api_version,
             use_individual_endpoint=use_endpoint,
+            tts_provider=tts_provider,
+            tts_voice=tts_voice,
         ))
         self._dedicated_set_keys(pool_name, keys, save_config=False, broadcast=False)
         key_entry.clear()
@@ -12049,6 +12093,10 @@ class MultiAPIKeyDialog(QDialog):
         self._dedicated_widget(pool_name, 'google_region_entry').setText("us-east5")
         self._dedicated_widget(pool_name, 'azure_api_version_combo').setCurrentText('2025-01-01-preview')
         self._dedicated_widget(pool_name, 'individual_endpoint_toggle').setChecked(False)
+        if pool_name == 'tts':
+            voice_entry = getattr(self, self._dedicated_attr(pool_name, 'tts_voice_entry'), None)
+            if voice_entry is not None:
+                voice_entry.clear()
         self._dedicated_load_keys(pool_name)
         self._dedicated_status(pool_name, f"Added {spec['label']} key for model: {model}")
         self._schedule_key_pool_config_flush(
@@ -12326,8 +12374,48 @@ class MultiAPIKeyDialog(QDialog):
             disable_callback=lambda: self._dedicated_disable_selected(pool_name),
             remove_callback=lambda: self._dedicated_remove_selected(pool_name),
             clear_all_callback=lambda: self._dedicated_clear_all(pool_name),
+            edit_tts_callback=(lambda i: self._dedicated_edit_tts_voice(pool_name, i)) if pool_name == 'tts' else None,
             **anchor,
         )
+
+    def _dedicated_edit_tts_voice(self, pool_name: str, key_index: int, ask=None):
+        """Edit an existing Audio / TTS entry's provider and voice in place (the Add form's two fields; the Flet key
+        editor edits the same ones). ``ask(kind, title, label, choices_or_text, current_index)`` replaces the
+        input dialogs in tests."""
+        keys = self._dedicated_keys(pool_name)
+        if not (0 <= key_index < len(keys)):
+            return False
+        entry = keys[key_index]
+        current = str(entry.get('tts_provider') or '').strip().lower()
+        choices = key_pool_service.tts_provider_labels(current)
+        labels = [label for label, _value in choices]
+        values = [value for _label, value in choices]
+        index = values.index(current) if current in values else 0
+
+        def default_ask(kind, title, label, data, current_index=0):
+            if kind == 'item':
+                return QInputDialog.getItem(self, title, label, data, current_index, False)
+            return QInputDialog.getText(self, title, label, QLineEdit.Normal, data)
+
+        ask = ask or default_ask
+        label, ok = ask('item', "TTS Provider", "Provider of this key:", labels, index)
+        if not ok:
+            return False
+        voice, ok = ask('text', "TTS Voice", "Voice id (blank = the TTS voice setting):",
+                        str(entry.get('tts_voice') or ''), 0)
+        if not ok:
+            return False
+        provider = key_pool_service.tts_provider_from_label(label)
+        voice = str(voice or '').strip()
+        for name, value in (('tts_provider', provider), ('tts_voice', voice)):
+            if value:
+                entry[name] = value
+            else:
+                entry.pop(name, None)   # written only when set, like the Add form
+        self._dedicated_set_keys(pool_name, keys)
+        self._dedicated_load_keys(pool_name)
+        self._dedicated_status(pool_name, f"TTS provider / voice updated for key #{key_index + 1}")
+        return True
 
     def _dedicated_change_model_for_selected(self, pool_name: str):
         spec = self._dedicated_pool_spec(pool_name)

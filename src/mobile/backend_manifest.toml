@@ -65,8 +65,11 @@ modules = [
   "glossary_progress_core", "reader_overlay",
   # Interactive Images (the step after translation, its progress file and the CSS presets / preview the
   # desktop Progress Manager tab and the mobile Images tab share).
-  "interactive_css_presets", "interactive_images_core", "interactive_images_progress_core",
+  "interactive_css_presets", "interactive_images_core", "interactive_images_media", "interactive_images_progress_core", "tts_core",
   "interactive_images_runner",
+  # The Reader's read-aloud "choose a voice" popup (the Halgakos voice on Inworld; the local voice is desktop-only and
+  # loaded by name, so its engine module is never collected).
+  "tts_voice_setup",
   # U6 shared core: the Glossary Editor document (parse / save / tools / find-replace / backups /
   # prompt-profile config helpers, lifted from GlossaryManager_GUI), the main window's glossary
   # file actions (editor backups, delete / restore glossary files, Map Glossaries, JSON repair,
@@ -118,6 +121,9 @@ extra_modules = []
   "emoticon_patterns", "extract_glossary_from_epub", "glossary_refinement", "prompt_defaults",
   "refinement_prompts", "title_tag_translation",
 ]
+# The local Halgakos voice engine (halgakos_local_voice: torch / Qwen3-TTS) is desktop-only: tts_voice_setup offers it
+# only off phones, so nothing is bundled for it.
+"tts_voice_setup:local_voice_module" = []
 
 # Never bundled (reason required). Every edge into them must be guarded or baselined.
 [exclude]

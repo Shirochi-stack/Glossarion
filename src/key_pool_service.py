@@ -64,6 +64,7 @@ __all__ = [
     # entries
     "NEW_KEY_ENTRY_FIELDS", "DEFAULT_GOOGLE_REGION", "DEFAULT_AZURE_API_VERSION",
     "missing_model_error", "new_key_entry", "new_main_key_entry", "added_key_extra_info",
+    "TTS_PROVIDER_LABELS", "tts_provider_labels", "tts_provider_from_label",
     "validate_entry", "find_duplicate_key",
     # individual endpoint (U9: IndividualEndpointDialog._validate / its shortcut buttons)
     "INDIVIDUAL_ENDPOINT_SHORTCUTS", "is_azure_endpoint", "individual_endpoint_error",
@@ -465,15 +466,51 @@ def missing_model_error(model):
     return None
 
 
+#: the Audio / TTS entry's provider choices: the editor label, the stored value
+TTS_PROVIDER_LABELS = (
+    ("Auto (from model / key)", ''),
+    ("Inworld", 'inworld'),
+    ("OpenAI-compatible / local", 'openai'),
+    ("Gemini", 'gemini'),
+    ("Google Cloud", 'google_cloud'),
+    ("Halgakos local voice", 'halgakos_local'),
+)
+
+
+def tts_provider_labels(stored=''):
+    """``TTS_PROVIDER_LABELS`` for this build: the Halgakos local voice only where it can be offered (not on phones
+    or builds without PyTorch / the voice clip), or when the entry already stores it."""
+    if str(stored or '').strip().lower() == 'halgakos_local':
+        return TTS_PROVIDER_LABELS
+    try:
+        import tts_voice_setup
+        offered = bool(tts_voice_setup.local_voice_status().get('offered'))
+    except Exception:
+        offered = False
+    if offered:
+        return TTS_PROVIDER_LABELS
+    return tuple(pair for pair in TTS_PROVIDER_LABELS if pair[1] != 'halgakos_local')
+
+
+def tts_provider_from_label(label):
+    """The stored ``tts_provider`` of an editor label ('' = auto; a stored value passes through)."""
+    text = str(label or '').strip()
+    for shown, value in TTS_PROVIDER_LABELS:
+        if text == shown or text.lower() == value:
+            return value
+    return ''
+
+
 def new_key_entry(api_key, model, *, google_credentials=None, azure_endpoint=None,
-                  google_region=None, azure_api_version=None, use_individual_endpoint=False):
+                  google_region=None, azure_api_version=None, use_individual_endpoint=False,
+                  tts_provider='', tts_voice=''):
     """New Fallback / Glossary / dedicated pool key (the dict their "Add key" buttons append)."""
     # Per-key output token limit and temperature default to None (global)
     # Users can set these later via the right-click context menu
     individual_output_token_limit = None
     individual_key_temperature = None
 
-    return {
+    entry = {
         'api_key': api_key,
         'model': model,
         'google_credentials': google_credentials,
@@ -487,6 +524,12 @@ def new_key_entry(api_key, model, *, google_credentials=None, azure_endpoint=Non
         'enabled': True,
         'times_used': 0
     }
+    # Audio / TTS entries only (any voice model): written when set
+    if tts_provider:
+        entry['tts_provider'] = str(tts_provider).strip()
+    if tts_voice:
+        entry['tts_voice'] = str(tts_voice).strip()
+    return entry
 
 
 def _api_key_entry_class():
@@ -624,8 +667,9 @@ def validate_entry(entry, pool='main'):
 
 def _duplicate_identity(entry):
     """What makes two entries the same key for a pool: the API key, the model and where / how the
-    request is sent (individual endpoint + API version, Google credentials). ``None`` for an
-    encrypted (``ENC:``) key, which cannot be compared."""
+    request is sent (individual endpoint + API version, Google credentials), and for an Audio / TTS entry its
+    provider and voice (the same key with another voice is another entry; both are empty in every other pool).
+    ``None`` for an encrypted (``ENC:``) key, which cannot be compared."""
     get = entry.get if isinstance(entry, dict) else (lambda name, default=None: getattr(entry, name, default))
     api_key = str(get('api_key') or '').strip()
     if api_key.startswith('ENC:'):
@@ -634,7 +678,8 @@ def _duplicate_identity(entry):
     endpoint = str(get('azure_endpoint') or '').strip() if use_endpoint else ''
     version = str(get('azure_api_version') or '').strip() if use_endpoint else ''
     return (api_key, str(get('model') or '').strip(), use_endpoint, endpoint, version,
-            str(get('google_credentials') or '').strip())
+            str(get('google_credentials') or '').strip(), str(get('tts_provider') or '').strip().lower(),
+            str(get('tts_voice') or '').strip())
 
 
 def find_duplicate_key(keys, entry):

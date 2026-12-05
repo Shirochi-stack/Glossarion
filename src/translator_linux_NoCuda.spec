@@ -92,6 +92,22 @@ datas.append(('Halgakos.ico', '.'))
 datas.append(('Halgakos_NoChibi.png', '.'))
 datas.append(('WhereIsMyOutput.png', '.'))
 
+# The local Halgakos voice (read-aloud fallback, tts_voice_setup / halgakos_local_voice): its reference clip is the
+# build flag (only the PyTorch NoCuda builds ship it) and the Qwen3-TTS engine is bundled when it is installed in the
+# build Python (faster-qwen3-tts==0.5.4 and the qwen-tts package it is built on; see requirements_NoCuda.txt).
+datas.append((os.path.join('local_voice', 'halgakos.wav'), 'local_voice'))
+datas.append((os.path.join('local_voice', 'halgakos.txt'), 'local_voice'))
+import importlib.util as _voice_util
+for _voice_pkg in ('faster_qwen3_tts', 'qwen_tts'):
+    if _voice_util.find_spec(_voice_pkg) is not None:
+        try:
+            _data, _bins, _hidden = collect_all(_voice_pkg)
+            datas.extend(_data)
+            binaries.extend(_bins)
+            hiddenimports.extend(_hidden)
+        except Exception as _voice_exc:
+            print(f"  WARNING: could not collect {_voice_pkg}: {_voice_exc}")
+
 app_files = [
     ('manga_ocr_io.py', '.'),
     ('gemini_policy.py', '.'),
@@ -284,6 +300,7 @@ app_files = [
     # EPUB Library & Reader
     ('epub_library.py', '.'),
     ('library_cloud_ui.py', '.'),  # Library settings / Share (Qt; with epub_library)
+    ('reader_tts_ui.py', '.'),  # read-aloud bar (with epub_library)
 
     # RPG Maker handler
     ('rpgmaker_handler.py', '.'),
@@ -350,6 +367,11 @@ app_files = [
     ('glossary_progress_core.py', '.'),
     ('interactive_css_presets.py', '.'),
     ('interactive_images_core.py', '.'),
+    ('interactive_images_media.py', '.'),
+    ('tts_core.py', '.'),
+    ('tts_voice_setup.py', '.'),
+    ('tts_playback.py', '.'),
+    ('halgakos_local_voice.py', '.'),  # the local Halgakos voice (PyTorch builds only)
     ('interactive_images_progress_core.py', '.'),
     ('qa_image_review_core.py', '.'),
     ('qa_scan_client.py', '.'),
@@ -572,6 +594,7 @@ app_modules = [
     'grpc_gemini_client',  # gRPC Gemini client
     'epub_library',  # EPUB Library & Reader
     'library_cloud_ui',  # Library settings / Share (Qt; with epub_library)
+    'reader_tts_ui',  # read-aloud bar (with epub_library)
     'rpgmaker_handler',  # RPG Maker game file handler
 
     # MAT Inpainting Support
@@ -645,6 +668,11 @@ app_modules = [
     'glossary_progress_core',
     'interactive_css_presets',
     'interactive_images_core',
+    'interactive_images_media',
+    'tts_core',
+    'tts_voice_setup',
+    'tts_playback',
+    'halgakos_local_voice',  # the local Halgakos voice (PyTorch builds only)
     'interactive_images_progress_core',
     'qa_image_review_core',
     'qa_scan_client',

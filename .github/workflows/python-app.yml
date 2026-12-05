@@ -129,6 +129,13 @@ jobs:
           tests/test_interactive_images_routing.py \
           tests/test_interactive_images_batch.py \
           tests/test_interactive_images_skip_range.py \
+          tests/test_interactive_images_gif.py \
+          tests/test_tts_core.py \
+          tests/test_inworld_tts.py \
+          tests/test_interactive_images_tts.py \
+          tests/test_interactive_images_tts_gui.py \
+          tests/test_reader_tts.py \
+          tests/test_tts_voice_setup.py \
           tests/test_glossary_special_rows.py \
           tests/test_image_glossary_header_only.py \
           tests/test_glossary_document.py \

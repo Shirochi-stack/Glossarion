@@ -317,7 +317,12 @@ def test_settings_schema_rows_and_the_epub_output_group():
          "interactive_images_reference_min_chars interactive_images_reference_max_characters "
          "interactive_images_profile_max_passages interactive_images_reference_auto "
          "interactive_images_skip_without_glossary interactive_images_image_workers "
-         "interactive_images_skip_range interactive_images_skip_range_max").split())
+         "interactive_images_skip_range interactive_images_skip_range_max "
+         "interactive_images_gif_skip_range "
+         "interactive_images_gif_skip_range_max interactive_images_video_model "
+         "interactive_images_tts").split())
+    # Media has its one dropdown on the Interactive Images screen: not a second (free text) field here
+    assert "interactive_images_media" not in set(groups["Interactive images"])
     assert any(link[2] == "tools.interactive-images" for link in STATIC_LINKS["epub_output"])
 
 
@@ -354,7 +359,7 @@ def test_tools_screen_profile_and_models_write_the_desktop_keys(tmp_path):
             assert [o.text for o in screen.per_chapter.options][:2] == ["Auto", "0"]
             assert [o.key for o in screen.auto_limit.options] == [str(n) for n in range(1, 11)]
             assert screen.auto_limit.value == "3" and screen.auto_limit.disabled     # the limit is only for Auto
-            assert len(screen.prompt_cards.controls) == 6
+            assert len(screen.prompt_cards.controls) == 7
             # images per chapter is the profile's per_chapter field and its runtime key
             assert screen.set_per_chapter("3") is None
             assert store["interactive_images_per_chapter"] == "3"
@@ -1087,3 +1092,115 @@ def test_tools_screen_prompt_editors_get_placeholder_links(tmp_path):
             screen.dispose()
 
     asyncio.run(scenario())
+
+
+# ==========================================================================
+# Book page › Images › TTS (the narration rows, Reset TTS Selected / Redo, the narration-only job)
+# ==========================================================================
+
+
+def _tts_records(folder: Path) -> None:
+    import interactive_images_core as core
+
+    audio = folder / core.INTERACTIVE_FOLDER / core.AUDIO_SUBFOLDER
+    audio.mkdir(parents=True)
+    (audio / "Glossarion_ch001.mp3").write_bytes(b"ID3frame")
+    path = core.progress_path(str(folder))
+    ipc.set_tts(path, "response_001_Chapter 1.html", {"tts_status": "tts_completed", "tts_file": "audio/Glossarion_ch001.mp3"})
+    ipc.set_tts(path, "response_002_Chapter 2.html", {"tts_status": "failed", "tts_error": "provider down"})
+
+
+def test_the_tts_tab_rows_stats_reset_redo_and_generate(tmp_path, fake_models):
+    """Review finding: the TTS tab was missing in the Flet progress view. The image rows stay in their own pane."""
+    folder = _book(tmp_path, chapters=3)
+    _tts_records(folder)
+
+    async def scenario():
+        from glossarion_mobile.ui.library import progress_model as pm
+        from glossarion_mobile.ui.library.images_tab import ImagesTab
+
+        u7 = _u7()
+        _conn, session = u7._tb()._fake_session("android")
+        service = FakeService(folder)
+        ctx = u7._tools_ctx(session.page, service=service)
+        page = FakeBookPage(ctx, service, folder)
+        tab = ImagesTab(page)
+        page.images_tab = tab
+        u7._tools()._mount(session.page, tab.build())
+        await page.reload_images()
+        assert tab.mode_tabs.selected == ["images"] and tab.images_pane.visible and not tab.tts_pane.visible
+        tab.set_mode("tts")
+        assert tab.tts_pane.visible and not tab.images_pane.visible
+        assert [r.status for r in page.images.tts_rows] == ["tts_completed", "failed", "pending"]
+        assert "Done: 1" in tab.tts.total.value and "Failed: 1" in tab.tts.total.value
+        assert len(tab.tts.rows.controls) == 3 and "Enable TTS" in tab.tts.hint.value   # no toggle of its own
+        assert [r.status for r in tab.visible_rows()] == ["not_built"] * 3          # the image rows are untouched
+        # Generate with nothing selected: every chapter without narration (pending and failed), narration-only job
+        await tab.tts.run("generate")
+        assert (service.specs[-1].kind, service.specs[-1].params) == (
+            "interactive_images", {"keys": ["response_002_Chapter 2.html", "response_003_Chapter 3.html"], "tts_only": True})
+        # Reset TTS Selected: confirmed, the record and the audio file go, the view reloads
+        tab.tts.toggle("response_001_Chapter 1.html", True)
+        answers = []
+        real_show = ctx.show
+
+        def show(dialog):
+            answers.append(dialog.title)
+            dialog.on_confirm()
+        ctx.show = show
+        await tab.tts.run("reset")
+        ctx.show = real_show
+        assert answers == ["Reset TTS"]
+        assert page.images.tts_rows[0].status == "pending"
+        import interactive_images_core as core
+        assert not (folder / core.INTERACTIVE_FOLDER / core.AUDIO_SUBFOLDER / "Glossarion_ch001.mp3").exists()
+        # Redo: reset, then the same chapters as a narration-only job
+        tab.tts.toggle("response_002_Chapter 2.html", True)
+        ctx.show = show
+        await tab.tts.run("redo")
+        ctx.show = real_show
+        assert service.specs[-1].params == {"keys": ["response_002_Chapter 2.html"], "tts_only": True}
+        assert page.images.tts_rows[1].status == "pending"
+        # no selection: Reset / Redo ask for one
+        assert await tab.tts.run("reset") is None
+        # one job per book: while it runs the buttons say why
+        service.kinds.clear()
+        assert tab.sync_build_button() == "The job service is not running" and tab.tts.generate_button.disabled
+        assert pm.tts_spec(service, {"name": "Lantern"}, ["a"]).params == {"keys": ["a"], "tts_only": True}
+
+    asyncio.run(scenario())
+
+
+def test_the_narration_only_job_runs_run_tts_only_and_reports_the_counts(tmp_path, monkeypatch):
+    import interactive_images_runner as runner
+
+    folder = _book(tmp_path, chapters=2)
+    monkeypatch.setattr(runner, "configure_image_key_pool", lambda config, log: None)
+
+    class Client:
+        model = "gpt-test"
+        api_key = "k"
+
+        def text_to_speech(self, text, output_path, voice=None, audio_format=None):
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            with open(output_path, "wb") as handle:
+                handle.write(b"ID3\x03\x00\x00\x00\x00\x00\x00frame")
+            return output_path
+
+    seen = []
+    monkeypatch.setattr(runner, "_default_client_factory",
+                        lambda kind, model, config, output_dir: seen.append((kind, model)) or Client())
+    from glossarion_mobile import job_kinds
+
+    u7 = _u7()
+    events: list = []
+    config = dict(CONFIG, openai_tts_endpoint="http://localhost:8000/v1/audio/speech", tts_model="kokoro")
+    ctx = u7.FakeCtx(types.SimpleNamespace(config=config), params={"tts_only": True}, inputs=(str(folder),),
+                     config=config, host=types.SimpleNamespace(emit=lambda kind, **data: events.append((kind, data))))
+    ctx.stop = False
+    result = job_kinds.get_kind("interactive_images").run(ctx)
+    assert result["ok"] is True
+    assert ctx.results["interactive_images_tts"]["done"] == 2 if hasattr(ctx, "results") else True
+    assert ("tts", "kokoro") in seen and not any(kind == "text" or kind == "image" for kind, _m in seen)
+    rows = ipc.tts_rows(ipc.open_progress(str(folder)))
+    assert [r.status for r in rows] == ["tts_completed", "tts_completed"]

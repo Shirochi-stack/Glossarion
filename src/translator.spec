@@ -291,6 +291,7 @@ app_files = [
 	# EPUB Library & Reader
 	('epub_library.py', '.'),
 	('library_cloud_ui.py', '.'),  # Library settings / Share (Qt; with epub_library)
+	('reader_tts_ui.py', '.'),  # read-aloud bar (with epub_library)
 
 	# RPG Maker handler
 	('rpgmaker_handler.py', '.'),
@@ -356,6 +357,10 @@ app_files = [
     ('glossary_progress_core.py', '.'),
     ('interactive_css_presets.py', '.'),
     ('interactive_images_core.py', '.'),
+    ('interactive_images_media.py', '.'),
+    ('tts_core.py', '.'),
+    ('tts_voice_setup.py', '.'),
+    ('tts_playback.py', '.'),
     ('interactive_images_progress_core.py', '.'),
     ('qa_image_review_core.py', '.'),
     ('qa_scan_client.py', '.'),
@@ -534,6 +539,7 @@ app_modules = [
 	'grpc_gemini_client',  # gRPC Gemini client
 	'epub_library',  # EPUB Library & Reader
 	'library_cloud_ui',  # Library settings / Share (Qt; with epub_library)
+	'reader_tts_ui',  # read-aloud bar (with epub_library)
 	'rpgmaker_handler',  # RPG Maker game file handler
 
     # Added: src modules that were missing from this spec
@@ -609,6 +615,10 @@ app_modules = [
     'glossary_progress_core',
     'interactive_css_presets',
     'interactive_images_core',
+    'interactive_images_media',
+    'tts_core',
+    'tts_voice_setup',
+    'tts_playback',
     'interactive_images_progress_core',
     'qa_image_review_core',
     'qa_scan_client',

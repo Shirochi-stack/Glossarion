@@ -76,6 +76,8 @@ def run(ctx: Any) -> dict:
         return _run_references(ctx, core, ipc, runner, owner, config, folder, references)
     keys = ctx.params.get("keys")
     rules = ipc.glossary_skip_rules(config, owner)   # chapters glossary extraction skips are not built
+    if ctx.params.get("tts_only"):
+        return _run_tts(ctx, core, ipc, runner, owner, config, folder, keys)
     total = len(keys) if keys is not None else len(ipc.pending_keys(ipc.open_progress(folder, rules)))
     done = [0]
     ctx.phase("Illustrating")
@@ -100,6 +102,32 @@ def run(ctx: Any) -> dict:
     if result.errors and not result.processed:
         return {"ok": False, "outputs": [], "error": "; ".join(result.errors[:3])}
     ctx.phase("Interactive Images done")
+    return {"ok": True, "outputs": []}
+
+
+def _run_tts(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, config: Any, folder: str, keys: Any) -> dict:
+    """The TTS tab's Generate / Redo: ``runner.run_tts_only`` (narration only, through the TTS key pool)."""
+    total = len(keys) if keys is not None else len(
+        [row for row in ipc.tts_rows(ipc.open_progress(folder, ipc.glossary_skip_rules(config, owner)))
+         if row.status not in ("tts_completed", "skipped")])
+    done = [0]
+    ctx.phase("Narrating")
+    ctx.host.emit("progress", label="Narrating", completed=0, total=total)
+
+    def on_progress(_key: str, _status: str) -> None:
+        done[0] += 1
+        ctx.host.emit("progress", label="Narrating", completed=min(done[0], max(total, 1)), total=total)
+
+    result = runner.run_tts_only(
+        config, folder, keys, log=ctx.log, stop_event=_CtxStop(ctx), on_progress=on_progress,
+        recompile=runner.owner_recompiler(owner), batch=runner.batch_settings_from_owner(owner))
+    ctx.set_result(interactive_images_tts={"done": result.tts_done, "failed": result.tts_failed,
+                                           "stopped": result.stopped})
+    if result.stopped or ctx.stop_requested():
+        return {"ok": None, "outputs": []}
+    if result.errors and not result.tts_done:
+        return {"ok": False, "outputs": [], "error": "; ".join(result.errors[:3])}
+    ctx.phase("Narration done")
     return {"ok": True, "outputs": []}
 
 

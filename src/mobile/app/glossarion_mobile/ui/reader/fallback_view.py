@@ -88,6 +88,8 @@ class FallbackPage:
         self.highlight_keys: dict = {}  # highlight id -> the key of the first paragraph it marks
         self.highlight_blocks: dict = {}  # highlight id -> the index of that paragraph
         self.block_marks: dict = {}  # block index -> its highlight ranges (``_highlight_ranges``)
+        self.block_boxes: dict = {}  # block index -> the Container drawing it (the read-aloud mark)
+        self.tts_index: Optional[int] = None  # the block being read aloud (set_tts_paragraph)
         self.paragraph_anchor: Optional[dict] = None  # the anchor of the paragraph long-pressed last
         self.paragraph_highlights: list = []  # the ids of the highlights on that paragraph
         self.on_image = on_image
@@ -237,17 +239,19 @@ class FallbackPage:
         px = round(settings.font_size * 96 / 72)
         family = font_family_for(settings.font_family)
         controls: list[ft.Control] = []
+        self.block_boxes = {}
+        self.tts_index = None
         for index, block in enumerate(self.blocks):
             if block.kind == "heading":
                 ranges = marks.get(index)
-                controls.append(ft.Container(
+                controls.append(self.block_boxes.setdefault(index, ft.Container(
                     padding=ft.Padding.only(top=14, bottom=6),
                     content=ft.Text(value="" if ranges else block.text,
                                     spans=self._spans(block.text, (), ranges, "", tappable) if ranges else None,
                                     size=round(px * _HEADING_SCALE.get(block.level or 2, 1.2)),
                                     weight=ft.FontWeight.W_600, color=heading, font_family=family, selectable=False),
                     key=f"reader-fallback-b{index}" if ranges else None,
-                ))
+                )))
             elif block.kind == "rule":
                 controls.append(ft.Divider(color=border, height=24))
             elif block.kind == "image":
@@ -278,8 +282,9 @@ class FallbackPage:
                     italic=block.kind == "quote",
                     selectable=False,  # taps and the long-press below must reach their detectors
                 )
+                box = self.block_boxes[index] = ft.Container(content=text, padding=ft.Padding.symmetric(vertical=4))
                 controls.append(ft.GestureDetector(
-                    content=ft.Container(content=text, padding=ft.Padding.symmetric(vertical=4)),
+                    content=box,
                     on_long_press=lambda e, t=block.text, i=index: self._on_long_press(i, t),
                     key=f"reader-fallback-b{index}" if ranges else None,
                 ))
@@ -310,6 +315,46 @@ class FallbackPage:
         theme, settings, images, _ = drawn
         self.render(self.blocks, theme=theme, settings=settings, images=images, keep_offset=True,
                     highlights=highlights)
+
+    def tts_block_for(self, text: str, after: int = -1) -> Optional[int]:
+        """The block whose text starts like ``text`` (the paragraph being read), searched from ``after`` on first."""
+        key = squeeze(str(text or ""))[:60]
+        if not key:
+            return None
+        order = list(range(max(0, after + 1), len(self.blocks))) + list(range(0, max(0, after + 1)))
+        for index in order:
+            if squeeze(self._block_text(self.blocks[index])).startswith(key):
+                return index
+        return None
+
+    async def set_tts_paragraph(self, text: Optional[str]) -> Optional[int]:
+        """Mark the paragraph being read aloud (None clears it) and bring it into view; returns its block index.
+        The list is lazy: the paragraph's estimated offset (its share of the chapter's text) is scrolled to when it
+        is not near the part on screen."""
+        old = self.block_boxes.get(self.tts_index) if self.tts_index is not None else None
+        if old is not None:
+            old.bgcolor = None
+            self._push(old)
+        self.tts_index = None
+        if not text:
+            return None
+        index = self.tts_block_for(text)
+        box = self.block_boxes.get(index) if index is not None else None
+        if box is None:
+            return None
+        self.tts_index = index
+        box.bgcolor = ft.Colors.with_opacity(0.3, "#ffc83c")
+        self._push(box)
+        try:
+            if self.max_extent and self.pixels is not None and index < len(self.block_spans):
+                start = self.block_spans[index][0]
+                target = (start / float(len(self.canon) or 1)) * self.max_extent
+                view = float(self.viewport or self.height)
+                if not self.pixels - view * 0.1 <= target <= self.pixels + view * 0.7:
+                    await self.list_view.scroll_to(offset=max(0.0, target - self.page_step() / 3), duration=0)
+        except Exception as exc:
+            log.debug("scrolling to the paragraph read aloud failed: %s", exc)
+        return index
 
     async def scroll_to_highlight(self, hid: str) -> bool:
         """Bring the paragraph highlight ``hid`` starts in into view (False: not on this page, or the list could

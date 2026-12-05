@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
 
 import interactive_css_presets as presets
 import interactive_images_core as core
+import interactive_images_media as iim
 import interactive_images_progress_core as ipc
 from qt_widget_helpers import link_placeholders, link_placeholders_in_label
 
@@ -63,6 +64,112 @@ def image_workers_label(value):
     """The dropdown text of a stored parallel-image-requests value: ``Auto`` or the count."""
     number = core.parse_image_workers(value)
     return core.IMAGE_WORKERS_AUTO_LABEL if number is None else str(number)
+
+
+def media_label(value):
+    """The dropdown text of a stored Media value: ``Images``, ``GIFs (experimental, expensive)`` or ``Mixed ...``."""
+    return dict(core.media_options())[core.normalize_media(value)]
+
+
+#: The Video output mode's two settings, which GIF mode shares: config key -> (owner attribute, Other Settings
+#: combo attribute, fallback). The fallback is what a never-set key shows (a GIF is 5 s, not the Video mode's 60).
+VIDEO_SETTINGS = {
+    core.VIDEO_DURATION_KEY: ('nanogpt_video_duration_var', 'video_duration_combo', '5'),
+    core.VIDEO_RESOLUTION_KEY: ('nanogpt_video_resolution_var', 'video_resolution_combo', '480p'),
+}
+
+
+def set_tts_voice(owner, text):
+    """The shared TTS voice (``tts_voice`` in the config, the env the TTS request reads, and Other Settings' own
+    field when that window is open): one setting, whichever screen changes it."""
+    text = str(text or '')
+    try:
+        _config(owner)['tts_voice'] = text
+        os.environ['TTS_VOICE'] = text
+        owner.tts_voice_var = text
+        entry = getattr(owner, 'tts_voice_entry', None)
+        if entry is not None and entry.text() != text:
+            entry.blockSignals(True)
+            entry.setText(text)
+            entry.blockSignals(False)
+    except Exception:
+        pass
+
+
+def set_tts_setting(owner, key, env, text):
+    """The shared TTS model (``tts_model`` / env TTS_MODEL) or format (``tts_audio_format`` / TTS_AUDIO_FORMAT): the
+    Audio output mode's own settings, one value whichever screen changes it."""
+    text = str(text or '').strip()
+    try:
+        config = _config(owner)
+        old = str(config.get(key) or '').strip()
+        config[key] = text
+        if text:
+            os.environ[env] = text
+        elif old and os.environ.get(env) == old:
+            os.environ.pop(env, None)   # only the value this setting put there: a user's own env var stays
+    except Exception:
+        pass
+
+
+def video_setting(owner, key):
+    """What GIF mode uses for a shared video setting (what its dialog shows): the owner's variable (Other Settings'
+    own state, which holds the Video mode's 60 s / 720p until someone picks a value) counts only when it was chosen
+    or differs from the Video mode's default, else the GIF default 5 s / 480p; always a valid choice."""
+    attr = VIDEO_SETTINGS[key][0]
+    config = dict(_config(owner))
+    value = getattr(owner, attr, None)
+    if value not in (None, ''):
+        config[key] = value
+    return core.video_value(config, key)
+
+
+def video_mode_setting(owner, key):
+    """The value the Video output mode itself has for a shared setting (Other Settings' combo): the owner's
+    variable, else the saved config, else the GIF default."""
+    attr, _combo, fallback = VIDEO_SETTINGS[key]
+    value = getattr(owner, attr, None)
+    if value in (None, ''):
+        value = _config(owner).get(key)
+    return core.coerce_setting(key, value if value not in (None, '') else fallback)
+
+
+def set_video_setting(owner, key, value):
+    """Change a shared video setting: the config, the owner's variable (what the Video output mode reads) and both
+    screens' combos follow (no signals), so changing it in Interactive Images or in Other Settings is one change."""
+    attr, _combo, _fallback = VIDEO_SETTINGS[key]
+    value = core.coerce_setting(key, value)
+    _config(owner)[key] = value
+    core.mark_video_chosen(_config(owner), key)   # picked on purpose: counts for GIFs even when it equals 60 s / 720p
+    try:
+        setattr(owner, attr, value)
+    except Exception:
+        pass
+    sync_video_widgets(owner)
+
+
+def sync_video_widgets(owner):
+    """Show the shared video settings in Other Settings' combos and in an open Interactive Images dialog."""
+    dialog = getattr(owner, '_interactive_images_dialog', None)
+    targets = []
+    for key, (_attr, combo_attr, _fallback) in VIDEO_SETTINGS.items():
+        # Other Settings' combo shows the Video mode's own value, the dialog's what GIF mode uses; they are the same
+        # value once either was changed (and differ only for a setting nobody has touched)
+        targets.append((getattr(owner, combo_attr, None), video_mode_setting(owner, key)))
+        if dialog is not None:
+            targets.append((getattr(dialog, 'video_duration_combo' if key == core.VIDEO_DURATION_KEY
+                                    else 'video_resolution_combo', None), video_setting(owner, key)))
+    for combo, shown in targets:
+        if combo is None:
+            continue
+        try:
+            blocked = combo.blockSignals(True)
+            if combo.findText(shown) < 0:
+                combo.addItem(shown)
+            combo.setCurrentText(shown)
+            combo.blockSignals(blocked)
+        except RuntimeError:
+            pass
 
 
 def per_chapter_label(value):
@@ -638,6 +745,7 @@ class PlaceholderTextDialog(QDialog):
             self.editor, lambda: core.PLACEHOLDER_TEXT_TOKENS.get(self.name, ()),
             lambda name: core.describe_placeholder(name, _config(self.owner), owner=self.owner))
         self._note_names = (set(core.PLANNER_PLACEHOLDERS) | set(core.IMAGE_PLACEHOLDERS)
+                            | set(core.GIF_PLACEHOLDERS)
                             | set(core.PLACEHOLDER_TOKEN_DESCRIPTIONS) | {item['name'] for item in self.items})
         self.status = QLabel("")
         self.status.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
@@ -991,16 +1099,41 @@ class InteractiveImagesDialog(QDialog):
         layout.addLayout(per_row)
         self.per_chapter.currentTextChanged.connect(self._sync_auto_limit)
 
+        # Media: Images (as before), GIFs or Mixed. GIFs and Mixed are experimental and expensive: a video model
+        # makes a short clip for every picture (the reference images still come from the image model)
+        media_row = QHBoxLayout()
+        media_row.addWidget(QLabel("Media:"))
+        self.media_combo = QComboBox()
+        self.media = _house_combo(self.media_combo)
+        self.media_combo.addItems([label for _value, label in core.media_options()])
+        self.media_combo.setCurrentText(media_label(config.get('interactive_images_media', 'images')))
+        self.media.setFixedWidth(260)
+        self.media.setToolTip("Images: pictures from the image model, as always.\n"
+                              "GIFs: a video model makes a short clip for every picture and it is converted to a "
+                              "GIF the book embeds (the clips are kept in the Interactive_Images/videos folder). "
+                              "Experimental and expensive.\n"
+                              "Mixed: images, with a GIF instead on the chapters the GIF skip range picks.")
+        media_row.addWidget(self.media)
+        media_hint = QLabel("GIFs and Mixed are experimental and expensive: every GIF is a paid video request")
+        media_hint.setToolTip("Every picture of a GIF chapter is a paid clip (images per chapter = clips).\n"
+                              "Chapters already built keep what they have: mark them to rebuild after switching.")
+        media_hint.setStyleSheet("color: #f6ad55; font-size: 9pt;")
+        media_hint.setWordWrap(True)
+        media_row.addWidget(media_hint, 1)
+        layout.addLayout(media_row)
+
         # skip range: the API call delay field's input forms and storage (settings_rules, whole numbers)
-        range_row = QHBoxLayout()
-        range_row.addWidget(QLabel("Skip range:"))
+        self.image_range_widget = QWidget()
+        range_row = QHBoxLayout(self.image_range_widget)
+        range_row.setContentsMargins(0, 0, 0, 0)
+        range_row.addWidget(QLabel("Image skip range:"))
         self.skip_range_edit = QLineEdit()
         self.skip_range_edit.setStyleSheet(_LINE_STYLE)
         self.skip_range_edit.setText(core.skip_range_text({
             core.SKIP_RANGE_KEY: config.get('interactive_images_skip_range', ''),
             core.SKIP_RANGE_MAX_KEY: config.get('interactive_images_skip_range_max', '')}))
         self.skip_range_edit.setPlaceholderText("every chapter")
-        self.skip_range_edit.setFixedWidth(80)
+        self.skip_range_edit.setFixedWidth(104)
         self.skip_range_edit.setToolTip("Blank = an image in every chapter.\n"
                                         "3 = only every 3rd chapter gets images.\n"
                                         "A range like 3-7 makes the gap to the next chapter with images random "
@@ -1012,8 +1145,37 @@ class InteractiveImagesDialog(QDialog):
         range_hint.setStyleSheet("color: gray; font-size: 9pt;")
         range_hint.setWordWrap(True)
         range_row.addWidget(range_hint, 1)
-        layout.addLayout(range_row)
+        layout.addWidget(self.image_range_widget)
         self.skip_range_edit.editingFinished.connect(self._normalize_skip_range)
+
+        # the GIF skip range (GIFs and Mixed): the same field and storage, its own chapters (its own seed)
+        self.gif_range_widget = QWidget()
+        gif_range_row = QHBoxLayout(self.gif_range_widget)
+        gif_range_row.setContentsMargins(0, 0, 0, 0)
+        gif_range_row.addWidget(QLabel("GIF skip range:"))
+        self.gif_skip_range_edit = QLineEdit()
+        self.gif_skip_range_edit.setStyleSheet(_LINE_STYLE)
+        self.gif_skip_range_edit.setText(core.skip_range_text({
+            core.GIF_SKIP_RANGE_KEY: config.get('interactive_images_gif_skip_range', ''),
+            core.GIF_SKIP_RANGE_MAX_KEY: config.get('interactive_images_gif_skip_range_max', '')},
+            core.GIF_SKIP_RANGE_KEY))
+        self.gif_skip_range_edit.setPlaceholderText("blank")
+        self.gif_skip_range_edit.setFixedWidth(104)
+        self.gif_skip_range_edit.setToolTip("Which chapters get a GIF.\n"
+                                            "GIFs: blank = a GIF in every chapter; 10 = every 10th chapter only.\n"
+                                            "Mixed: blank = no GIFs; 10 = a GIF instead of the image in every "
+                                            "10th chapter (the other chapters keep their image).\n"
+                                            "A range like 8-12 makes the gap random between the two (the same "
+                                            "chapters on every run of this book).")
+        gif_range_row.addWidget(self.gif_skip_range_edit)
+        gif_range_hint = QLabel("GIFs: blank = every chapter. Mixed: blank = no GIFs. 10 = a GIF every 10th chapter, "
+                                "8-12 = a random gap")
+        gif_range_hint.setStyleSheet("color: gray; font-size: 9pt;")
+        gif_range_hint.setWordWrap(True)
+        gif_range_row.addWidget(gif_range_hint, 1)
+        layout.addWidget(self.gif_range_widget)
+        self.gif_skip_range_edit.editingFinished.connect(self._normalize_gif_skip_range)
+        self.media_combo.currentTextChanged.connect(self._sync_media)
 
         # The widgets are bound with ``config.get(key, default)`` (defaults = interactive_images_core.DEFAULTS)
         # so the settings schema generator reads these keys, labels and defaults for the mobile settings.
@@ -1064,6 +1226,7 @@ class InteractiveImagesDialog(QDialog):
                 ('planner', "Planner", core.PLANNER_PLACEHOLDERS),
                 ('image', "Image", core.IMAGE_PLACEHOLDERS),
                 ('image_system', "Image system", ()),
+                ('gif', "GIF", core.GIF_PLACEHOLDERS),
                 ('profile', "Character profile", core.PROFILE_PLACEHOLDERS),
                 ('reference', "Character art", core.REFERENCE_PLACEHOLDERS),
                 ('css', "CSS", core.CSS_PLACEHOLDERS)):
@@ -1075,6 +1238,8 @@ class InteractiveImagesDialog(QDialog):
             tabs.addTab(editor, label)
             self.editors[field_name] = editor
         self.editors['image_system'].setPlaceholderText("Optional system prompt for the image request")
+        self.editors['gif'].setToolTip("The request the video model gets for each GIF (GIFs and Mixed media). "
+                                       "{duration} is the clip length in seconds.")
         layout.addWidget(tabs, 2)
 
         # ---- models -------------------------------------------------------------------------
@@ -1106,6 +1271,109 @@ class InteractiveImagesDialog(QDialog):
         except Exception:
             self.keys_btn = None
         grid.addLayout(image_row)
+        # GIF mode: the video model, its key pool (the Video output mode has none of its own: its requests use the
+        # main key pool, which the button opens) and the clip length / resolution the Video output mode shares
+        self.video_widget = QWidget()
+        video_box = QVBoxLayout(self.video_widget)
+        video_box.setContentsMargins(0, 0, 0, 0)
+        video_row = QHBoxLayout()
+        video_row.addWidget(QLabel("Video model:"))
+        self.video_model_combo = QComboBox()
+        _model_combo(self.video_model_combo, "The main model when it is a video model")
+        self.video_model_combo.setEditText(str(config.get('interactive_images_video_model', '') or ''))
+        self.video_model = self.video_model_combo
+        video_row.addWidget(self.video_model, 1)
+        try:
+            from multi_api_key_manager import create_preview_pool_button
+            self.video_keys_btn = create_preview_pool_button(
+                self, owner, 'video', "🔑 Video Keys",
+                "Video requests use the main API key pool (the Video output mode has no pool of its own): "
+                "opens the Multi API Key Manager.")
+            video_row.addWidget(self.video_keys_btn)
+        except Exception:
+            self.video_keys_btn = None
+        video_box.addLayout(video_row)
+        clip_row = QHBoxLayout()
+        clip_row.addWidget(QLabel("Video duration:"))
+        self.video_duration_combo = QComboBox()
+        self.video_duration = _house_combo(self.video_duration_combo)
+        self.video_duration_combo.addItems(list(iim.VIDEO_DURATIONS))
+        self.video_duration_combo.setCurrentText(video_setting(owner, core.VIDEO_DURATION_KEY))
+        self.video_duration.setFixedWidth(84)
+        self.video_duration.setToolTip("Seconds per clip (shared with Other Settings > Video Duration; "
+                                       "depends on the video model)")
+        clip_row.addWidget(self.video_duration)
+        clip_row.addWidget(QLabel("seconds"))
+        clip_row.addSpacing(8)
+        clip_row.addWidget(QLabel("Video resolution:"))
+        self.video_resolution_combo = QComboBox()
+        self.video_resolution = _house_combo(self.video_resolution_combo)
+        self.video_resolution_combo.addItems(list(iim.VIDEO_RESOLUTIONS))
+        self.video_resolution_combo.setCurrentText(video_setting(owner, core.VIDEO_RESOLUTION_KEY))
+        self.video_resolution.setFixedWidth(100)
+        self.video_resolution.setToolTip("Clip resolution (shared with Other Settings > Video Resolution). A route "
+                                         "that cannot make it uses the nearest one it can; the GIF is scaled "
+                                         "down from it.")
+        clip_row.addWidget(self.video_resolution)
+        clip_row.addStretch(1)
+        video_box.addLayout(clip_row)
+        grid.addWidget(self.video_widget)
+        self.video_duration_combo.currentTextChanged.connect(
+            lambda text: set_video_setting(owner, core.VIDEO_DURATION_KEY, text))
+        self.video_resolution_combo.currentTextChanged.connect(
+            lambda text: set_video_setting(owner, core.VIDEO_RESOLUTION_KEY, text))
+        # Enable TTS (optional, off): each chapter also gets a narration file made through the Audio / TTS key
+        # pool (the Audio output mode's text-to-speech); the voice is the shared TTS voice setting, the model /
+        # endpoint / provider live on the pool's keys. The readers read a chapter without a file live.
+        tts_row = QHBoxLayout()
+        self.tts_cb = _create_styled_checkbox(owner, "Enable TTS")
+        self.tts_cb.setChecked(bool(config.get('interactive_images_tts', False)))
+        self.tts_cb.setToolTip("Also make a narration audio file (MP3) for each chapter through the Audio / TTS key "
+                               "pool and embed it in the EPUB. A chapter without a file is read aloud live by the "
+                               "reader.")
+        tts_row.addWidget(self.tts_cb)
+        tts_row.addWidget(QLabel("TTS voice:"))
+        self.tts_voice_edit = QLineEdit(str(_config(owner).get('tts_voice') or ''))   # (the shared setting: Other Settings' own row)
+        self.tts_voice_edit.setPlaceholderText("e.g. community-5fwhmdpiq45g (Inworld), alloy, a local speaker name")
+        self.tts_voice_edit.setToolTip("The voice id or name: the shared TTS voice setting (Other Settings > TTS "
+                                       "Voice/File). A key in the Audio / TTS pool can carry its own voice.")
+        self.tts_voice = self.tts_voice_edit
+        self.tts_voice_edit.textChanged.connect(lambda text: set_tts_voice(owner, text))
+        tts_row.addWidget(self.tts_voice_edit, 1)
+        tts_settings_row = QHBoxLayout()
+        tts_settings_row.addWidget(QLabel("TTS model:"))
+        self.tts_model_edit = QLineEdit()
+        self.tts_model_edit.setText(str(config.get('tts_model', '') or ''))
+        self.tts_model_edit.setPlaceholderText("e.g. inworld-tts-2, gpt-4o-mini-tts, a local model name")
+        self.tts_model_edit.setToolTip("The speech model (the Audio output mode's TTS model, env TTS_MODEL). Blank = "
+                                       "the model of the first Audio / TTS key. A pool key's own model wins.")
+        self.tts_model = self.tts_model_edit
+        self.tts_model_edit.textChanged.connect(
+            lambda text: set_tts_setting(owner, core.TTS_MODEL_KEY, 'TTS_MODEL', text))
+        tts_settings_row.addWidget(self.tts_model_edit, 1)
+        tts_settings_row.addWidget(QLabel("TTS format:"))
+        self.tts_format_combo = QComboBox()
+        self.tts_format = _house_combo(self.tts_format_combo)
+        self.tts_format_combo.addItems(list(core.TTS_FORMATS))
+        self.tts_format_combo.setCurrentText(
+            str(config.get('tts_audio_format', 'mp3') or 'mp3').lower())
+        self.tts_format_combo.setToolTip("The audio file format (the Audio output mode's TTS audio format, env "
+                                         "TTS_AUDIO_FORMAT). MP3 is the one that joins long chapters; Inworld and "
+                                         "most local servers make MP3.")
+        self.tts_format_combo.currentTextChanged.connect(
+            lambda text: set_tts_setting(owner, core.TTS_FORMAT_KEY, 'TTS_AUDIO_FORMAT', text))
+        tts_settings_row.addWidget(self.tts_format_combo)
+        try:
+            from multi_api_key_manager import create_preview_pool_button
+            self.tts_keys_btn = create_preview_pool_button(
+                self, owner, 'tts', "🔑 TTS Keys",
+                "Open the Multi API Key Manager focused on the Audio/TTS key pool: Inworld, OpenAI-compatible or "
+                "local servers, Gemini, Google Cloud.")
+            tts_row.addWidget(self.tts_keys_btn)
+        except Exception:
+            self.tts_keys_btn = None
+        grid.addLayout(tts_row)
+        grid.addLayout(tts_settings_row)
         self.ref_warning = QLabel("")
         self.ref_warning.setStyleSheet("color: #f6ad55; font-size: 9pt;")
         self.ref_warning.setWordWrap(True)
@@ -1210,6 +1478,15 @@ class InteractiveImagesDialog(QDialog):
         self._show_selected()
         self._update_reference_warning()
         self._sync_ratios_button()
+        self._sync_media()
+
+    def _sync_media(self, *_args):
+        """The ranges and the video settings that matter for the Media mode: the image range with Images and Mixed,
+        the GIF range and the video settings with GIFs and Mixed."""
+        media = core.normalize_media(self.media.currentText())
+        self.image_range_widget.setVisible(core.makes_images(media))
+        self.gif_range_widget.setVisible(core.makes_gifs(media))
+        self.video_widget.setVisible(core.makes_gifs(media))
 
     def _placeholder_value(self, field, name):
         """What ``{name}`` of the ``field`` prompt says now: the settings as this dialog shows them, the book
@@ -1272,6 +1549,15 @@ class InteractiveImagesDialog(QDialog):
             shown = core.skip_range_text(values)
             if text != shown:
                 self.skip_range_edit.setText(shown)
+
+    def _normalize_gif_skip_range(self):
+        """The GIF skip range edited: normalised like the image range."""
+        text = self.gif_skip_range_edit.text()
+        values = core.skip_range_values(text, core.GIF_SKIP_RANGE_KEY)
+        if values is not None:
+            shown = core.skip_range_text(values, core.GIF_SKIP_RANGE_KEY)
+            if text != shown:
+                self.gif_skip_range_edit.setText(shown)
 
     def _sync_auto_limit(self, *_args):
         """The Auto limit only matters with Auto."""
@@ -1347,7 +1633,11 @@ class InteractiveImagesDialog(QDialog):
                            (IMAGE_WORKERS_KEY, core.normalize_image_workers(self.image_workers.currentText())),
                            ('interactive_images_art_style', self.art_style.text().strip()),
                            ('interactive_images_include_gender', bool(self.gender_cb.isChecked())),
-                           ('interactive_images_max_references', int(self.max_refs.value()))):
+                           ('interactive_images_max_references', int(self.max_refs.value())),
+                           ('interactive_images_media', core.normalize_media(self.media.currentText())),
+                           ('interactive_images_video_model', self.video_model.currentText().strip()),
+                           (core.VIDEO_DURATION_KEY, self.video_duration.currentText()),
+                           (core.VIDEO_RESOLUTION_KEY, self.video_resolution.currentText())):
             scratch[key] = value
         for field_name, key in zip(core.InteractiveImagesProfiles.FIELDS, core.InteractiveImagesProfiles.RUNTIME_KEYS):
             editor = self.editors.get(field_name)
@@ -1400,11 +1690,25 @@ class InteractiveImagesDialog(QDialog):
         if skip_range is not None:   # (invalid text never gets here: _save_all stops first)
             config['interactive_images_skip_range'] = skip_range[core.SKIP_RANGE_KEY]
             config['interactive_images_skip_range_max'] = skip_range[core.SKIP_RANGE_MAX_KEY]
+        gif_range = core.skip_range_values(self.gif_skip_range_edit.text(), core.GIF_SKIP_RANGE_KEY)
+        if gif_range is not None:
+            config[core.GIF_SKIP_RANGE_KEY] = gif_range[core.GIF_SKIP_RANGE_KEY]
+            config[core.GIF_SKIP_RANGE_MAX_KEY] = gif_range[core.GIF_SKIP_RANGE_MAX_KEY]
+        config['interactive_images_media'] = core.normalize_media(self.media.currentText())
+        config['interactive_images_tts'] = bool(self.tts_cb.isChecked())
+        config['tts_model'] = self.tts_model.text().strip()
+        config['tts_audio_format'] = self.tts_format.currentText().strip().lower()
+        config['interactive_images_video_model'] = self.video_model.currentText().strip()
+        # the clip length / resolution are written by their combos' own change handlers (set_video_setting): saving
+        # in Images mode must not touch the Video output mode's values
 
     def _save_all(self):
         if core.skip_range_values(self.skip_range_edit.text()) is None:
             # the API call delay field's Save check and message
-            QMessageBox.critical(self, "Invalid Input", "Please enter a valid number for Skip range")
+            QMessageBox.critical(self, "Invalid Input", "Please enter a valid number for Image skip range")
+            return
+        if core.skip_range_values(self.gif_skip_range_edit.text(), core.GIF_SKIP_RANGE_KEY) is None:
+            QMessageBox.critical(self, "Invalid Input", "Please enter a valid number for GIF skip range")
             return
         self.apply_settings()
         if not self._save_profile():
@@ -3474,13 +3778,15 @@ def start_fix(owner, output_dir, image, prompt, *, client_factory=None):
     return True
 
 
-def start_run(owner, output_dir, keys=None):
-    """Start the Interactive Images step for one book on a worker thread. Returns False when one is running."""
+def start_run(owner, output_dir, keys=None, tts_only=False):
+    """Start the Interactive Images step for one book on a worker thread. Returns False when one is running.
+    ``tts_only`` runs just the narration pass (the TTS tab's Generate / Redo), kind ``'tts'``."""
     refused = _refuse_start(owner)
     if refused:
         _log(owner, f"⚠️ {refused}")
         return False
-    from interactive_images_runner import batch_settings_from_owner, owner_recompiler, run_interactive_images
+    from interactive_images_runner import (batch_settings_from_owner, owner_recompiler, run_interactive_images,
+                                           run_tts_only)
 
     bridge = run_bridge(owner)
     stop = job_stop(owner)
@@ -3492,11 +3798,17 @@ def start_run(owner, output_dir, keys=None):
 
     def work():
         try:
-            result = run_interactive_images(
-                _config(owner), output_dir, keys, log=lambda message: _log(owner, message), stop_event=stop,
-                on_progress=lambda key, status: bridge.progress.emit(output_dir, key, status),
-                recompile=owner_recompiler(owner), batch=batch, glossary_path=glossary_path,
-                skip_rules=skip_rules)
+            if tts_only:
+                result = run_tts_only(
+                    _config(owner), output_dir, keys, log=lambda message: _log(owner, message), stop_event=stop,
+                    on_progress=lambda key, status: bridge.progress.emit(output_dir, key, status),
+                    recompile=owner_recompiler(owner), batch=batch)
+            else:
+                result = run_interactive_images(
+                    _config(owner), output_dir, keys, log=lambda message: _log(owner, message), stop_event=stop,
+                    on_progress=lambda key, status: bridge.progress.emit(output_dir, key, status),
+                    recompile=owner_recompiler(owner), batch=batch, glossary_path=glossary_path,
+                    skip_rules=skip_rules)
         except Exception as exc:
             _log(owner, f"❌ Interactive Images failed: {exc}\n{traceback.format_exc()}")
             result = exc
@@ -3504,7 +3816,7 @@ def start_run(owner, output_dir, keys=None):
         bridge.finished.emit(output_dir, result)
 
     thread = threading.Thread(target=work, name='interactive-images', daemon=True)
-    run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'build'}
+    run = {'thread': thread, 'stop': stop, 'output_dir': output_dir, 'kind': 'tts' if tts_only else 'build'}
     begin_job(owner)
     owner._interactive_images_run = run
     thread.start()
@@ -3543,6 +3855,7 @@ class ImagesFilePanel(QWidget):
         self.output_dir = output_dir
         self.model = ipc.open_progress(output_dir, ipc.glossary_skip_rules(_config(owner), owner))
         self._rows = []
+        self._tts_rows = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
@@ -3579,7 +3892,11 @@ class ImagesFilePanel(QWidget):
         self.list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._context_menu)
         self.list.itemDoubleClicked.connect(lambda item: self._show_plan([self._row_for(item)]))
-        layout.addWidget(self.list, 1)
+        # the image / GIF rows keep their own tab; the narration (TTS) rows, stats and actions have a separate one
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.list, "🖼 Images")
+        self.tabs.addTab(self._build_tts_tab(), "🔊 TTS")
+        layout.addWidget(self.tabs, 1)
 
         path_row = QHBoxLayout()
         self.path_label = QLabel(f"📁 {core.interactive_dir(output_dir)}")
@@ -3699,14 +4016,17 @@ class ImagesFilePanel(QWidget):
                 item.setText(row.display)
             item.setForeground(QColor(row.color))
             item.setData(Qt.UserRole, row.status)
-            item.setToolTip(row.error or ipc.STATUS_LABELS.get(row.status, row.status))
+            item.setToolTip((f"{ipc.MEDIA_NAMES[row.media]}: " if row.media else '')
+                            + (row.error or ipc.STATUS_LABELS.get(row.status, row.status)))
             item.setSelected(row.key in selected)
         self._rows = rows
         stats = ipc.image_stats(self.model, rows)
-        self.total_label.setText(f"Total: {stats['total']} | Images: {stats['images']} | ")
+        self.total_label.setText(f"Total: {stats['total']} | {ipc.MEDIA_ICONS['image']} Images: "
+                                 f"{stats['still_images']} | {ipc.MEDIA_ICONS['gif']} GIFs: {stats['gifs']} | ")
         for group, (label, text) in self.stats_labels.items():
             label.setText(f"{text}: {stats.get(group, 0)}")
         self.stats = stats
+        self._refresh_tts()
         callback = getattr(self, 'on_stats', None)
         if callable(callback):
             callback(self, stats)
@@ -3748,7 +4068,8 @@ class ImagesFilePanel(QWidget):
             return
         running_here = bool(run and _pm_key(run['output_dir']) == _pm_key(self.output_dir))
         references_here = running_here and run.get('kind') == 'references'
-        build_here = running_here and run.get('kind') not in ('references', 'fix')   # a fix stops from the main window
+        build_here = running_here and run.get('kind') not in ('references', 'fix', 'tts')   # a fix stops from the main window
+        tts_here = running_here and run.get('kind') == 'tts'
         stopping = bool(running_here and run.get('stopping'))
         idle = run is None and not references_busy(self.owner) and not other_process_running(self.owner)
         self.build_stop.set_running(build_here, stopping)
@@ -3757,6 +4078,7 @@ class ImagesFilePanel(QWidget):
             self.build_btn.setEnabled(idle)
         if not references_here:
             self.references_split.setEnabled(idle)
+        self._update_tts_buttons(idle, tts_here, stopping)
         self.set_reference_default()
 
     def _build_clicked(self):
@@ -3809,6 +4131,171 @@ class ImagesFilePanel(QWidget):
 
     def _build(self, keys):
         if start_run(self.owner, self.output_dir, keys):
+            self._update_buttons()
+
+    # ---- TTS tab (the Audio output mode's progress vocabulary: done / failed / pending / skipped) ----
+    def _build_tts_tab(self):
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(0, 4, 0, 0)
+        box.setSpacing(4)
+        self.tts_stats_label = QLabel("")
+        self.tts_stats_label.setStyleSheet("font-size: 9pt;")
+        box.addWidget(self.tts_stats_label)
+        self.tts_hint = QLabel("")
+        self.tts_hint.setStyleSheet("color: #888; font-size: 8pt;")
+        self.tts_hint.setWordWrap(True)
+        box.addWidget(self.tts_hint)
+        self.tts_list = QListWidget()
+        try:
+            self.owner._apply_compact_inline_list_style(self.tts_list, QFont('Courier', 10))
+        except Exception:
+            self.tts_list.setFont(QFont('Courier', 10))
+        self.tts_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tts_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tts_list.customContextMenuRequested.connect(self._tts_context_menu)
+        box.addWidget(self.tts_list, 1)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.tts_generate_btn = _button("▶ Generate TTS", 'success',
+                                        "Make the narration for the selected chapters (all pending ones when none "
+                                        "is selected) through the Audio / TTS key pool")
+        self.tts_redo_btn = _button("🔁 Redo TTS Selected", 'info',
+                                    "Delete the selected chapters' narration and make it again")
+        self.tts_reset_btn = _button("🗑 Reset TTS Selected", 'danger',
+                                     "Forget the selected chapters' narration: delete the audio file and the "
+                                     "player in the chapter (the reader then reads it live)")
+        self.tts_stop = RunStopButton(self.tts_generate_btn, 'success', "⏹ Stop TTS")
+        for button in (self.tts_generate_btn, self.tts_redo_btn, self.tts_reset_btn):
+            button.setFixedHeight(30)
+            row.addWidget(button)
+        row.addStretch(1)
+        box.addLayout(row)
+        self.tts_generate_btn.clicked.connect(self._tts_generate_clicked)
+        self.tts_redo_btn.clicked.connect(lambda: self.run_tts_action('redo', self.selected_tts_rows()))
+        self.tts_reset_btn.clicked.connect(lambda: self.run_tts_action('reset', self.selected_tts_rows()))
+        return page
+
+    def selected_tts_rows(self):
+        rows = []
+        for item in self.tts_list.selectedItems():
+            index = self.tts_list.row(item)
+            if 0 <= index < len(self._tts_rows):
+                rows.append(self._tts_rows[index])
+        return rows
+
+    def _refresh_tts(self):
+        rows = ipc.tts_rows(self.model)
+        selected = {row.key for row in self.selected_tts_rows()}
+        if [r.key for r in rows] != [r.key for r in self._tts_rows]:
+            self.tts_list.clear()
+            for row in rows:
+                item = QListWidgetItem(row.display)
+                try:
+                    self.owner._set_compact_inline_item_size(self.tts_list, item)
+                except Exception:
+                    pass
+                self.tts_list.addItem(item)
+        colors = {'tts_completed': '#2ecc71', 'failed': '#e74c3c', 'in_progress': '#3498db', 'pending': '#f39c12',
+                  'skipped': '#888888', 'no_tts': '#888888'}
+        for index, row in enumerate(rows):
+            item = self.tts_list.item(index)
+            text = f"{row.icon} {row.display}"
+            if item.text() != text:
+                item.setText(text)
+            item.setForeground(QColor(colors.get(row.status, '#cccccc')))
+            item.setData(Qt.UserRole, row.status)
+            item.setToolTip(row.error or ipc.TTS_STATUS_LABELS.get(row.status, row.status))
+            item.setSelected(row.key in selected)
+        self._tts_rows = rows
+        stats = ipc.tts_stats(self.model, rows)
+        self.tts_stats = stats
+        self.tts_stats_label.setText(
+            f"Total: {stats['total']} | ✅ Done: {stats['done']} | ❌ Failed: {stats['failed']} | "
+            f"⏳ Pending: {stats['pending']} | ⏭ Skipped: {stats['skipped']}")
+        self.tts_hint.setText("A build narrates every chapter when Enable TTS is on in the Interactive Images "
+                              "settings; Generate TTS here narrates the chapters you choose.")
+
+    def _update_tts_buttons(self, idle, tts_here, stopping):
+        if not hasattr(self, 'tts_stop'):
+            return
+        self.tts_stop.set_running(tts_here, stopping)
+        if not tts_here:
+            self.tts_generate_btn.setEnabled(idle)
+        for button in (self.tts_redo_btn, self.tts_reset_btn):
+            button.setEnabled(idle)
+
+    def _tts_generate_clicked(self):
+        if self.tts_stop.running:
+            request_stop(self.owner)
+        else:
+            self.run_tts_action('generate', self.selected_tts_rows())
+
+    def _tts_context_menu(self, pos):
+        rows = self.selected_tts_rows()
+        if not rows:
+            item = self.tts_list.itemAt(pos)
+            if item is None:
+                return
+            item.setSelected(True)
+            rows = self.selected_tts_rows()
+        try:
+            from qt_widget_helpers import CONTEXT_MENU_STYLE
+        except Exception:
+            CONTEXT_MENU_STYLE = ''
+        menu = QMenu(self)
+        menu.setStyleSheet(CONTEXT_MENU_STYLE)
+        running = current_run(self.owner) is not None
+        actions = {}
+        for action, label in (('generate', f"Generate TTS ({len(rows)})"), ('redo', f"Redo TTS Selected ({len(rows)})"),
+                              ('reset', f"Reset TTS Selected ({len(rows)})"), ('open', "Open audio file"),
+                              ('folder', "Open audio folder")):
+            if action == 'open':
+                menu.addSeparator()
+            entry = menu.addAction(label)
+            if action in ('generate', 'redo', 'reset'):
+                entry.setEnabled(not running)
+            elif action == 'open':
+                entry.setEnabled(any(r.file for r in rows))
+            actions[entry] = action
+        chosen = menu.exec(self.tts_list.mapToGlobal(pos))
+        menu.deleteLater()
+        if chosen is not None and chosen in actions:
+            self.run_tts_action(actions[chosen], rows)
+
+    def run_tts_action(self, action, rows):
+        rows = [r for r in rows if r is not None]
+        if action == 'folder':
+            self._open_path(core.audio_dir(self.output_dir), make=True)
+        elif action == 'open':
+            for row in rows[:5]:
+                if row.file:
+                    self._open_path(os.path.join(core.interactive_dir(self.output_dir), row.file))
+        elif action == 'generate':
+            keys = [r.key for r in rows if r.status != 'skipped']
+            self._tts_run(keys or None)
+        elif action in ('reset', 'redo'):
+            targets = [r for r in rows if r.status != 'skipped']
+            if not targets:
+                return
+            verb = "Reset" if action == 'reset' else "Redo"
+            try:
+                from review_dialog import confirm_prompt_profile_action
+                ok = confirm_prompt_profile_action(
+                    self, f"{verb} TTS", f"{verb} the narration of {len(targets)} chapter(s)? The audio files are "
+                                          f"deleted{' and made again' if action == 'redo' else ''}.")
+            except Exception:
+                ok = True
+            if not ok:
+                return
+            count = ipc.reset_tts(self.output_dir, [r.key for r in targets])
+            _log(self.owner, f"🗑 Interactive Images: reset the TTS of {count} chapter(s)")
+            self.refresh(force=True)
+            if action == 'redo':
+                self._tts_run([r.key for r in targets])
+
+    def _tts_run(self, keys):
+        if start_run(self.owner, self.output_dir, keys, tts_only=True):
             self._update_buttons()
 
     # ---- context menu ---------------------------------------------------------------------------

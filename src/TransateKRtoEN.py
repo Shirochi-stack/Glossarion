@@ -33,6 +33,7 @@ from chapter_display_numbering import (
     nonreset_chapter_display_numbers,
 )
 import mobile_runtime
+import tts_core
 from epub_package import find_epub_opf_member, find_opf_path
 from title_tag_translation import (
     DEFAULT_IMAGE_ONLY_TITLE_TAG_SYSTEM_PROMPT,
@@ -19515,14 +19516,7 @@ def _find_existing_translated_output(out_dir, chapter, actual_num, progress_mana
         pass
     return expected, None
 
-def _html_to_tts_text(html_content: str) -> str:
-    try:
-        soup = BeautifulSoup(html_content or "", "html.parser")
-        for tag in soup(["script", "style", "nav"]):
-            tag.decompose()
-        return soup.get_text("\n", strip=True)
-    except Exception:
-        return re.sub(r"<[^>]+>", " ", html_content or "").strip()
+_html_to_tts_text = tts_core.html_to_tts_text
 
 def _backup_unrefined_file(source_path: str, backup_dir: str) -> str:
     os.makedirs(backup_dir, exist_ok=True)
@@ -19534,26 +19528,7 @@ def _backup_unrefined_file(source_path: str, backup_dir: str) -> str:
     shutil.move(source_path, target)
     return target
 
-def _preferred_tts_audio_extension(config, client) -> str:
-    """Pick an on-disk extension that matches the TTS route we will use."""
-    audio_format = str(os.getenv("TTS_AUDIO_FORMAT", "mp3") or "mp3").lower().strip().lstrip(".")
-    provider = str(os.getenv("TTS_PROVIDER", "") or "").lower().strip()
-    model = str(os.getenv("TTS_MODEL", "") or getattr(client, "model", "") or "").lower().strip()
-    explicit_openai_endpoint = bool(str(os.getenv("OPENAI_TTS_ENDPOINT", "") or "").strip())
-    custom_base_url = str(os.getenv("OPENAI_CUSTOM_BASE_URL", "") or "").strip()
-    use_custom_endpoint = os.getenv("USE_CUSTOM_OPENAI_ENDPOINT", "0") == "1"
-    google_key = (
-        os.getenv("GOOGLE_TTS_API_KEY")
-        or os.getenv("GOOGLE_API_KEY")
-        or os.getenv("GEMINI_API_KEY")
-        or (getattr(client, "api_key", "") if str(getattr(client, "api_key", "") or "").startswith("AIza") else "")
-    )
-    google_cloud_requested = provider in ("google_cloud", "google-cloud", "cloud_tts", "google_cloud_tts") or model.startswith(("google-tts", "google/cloud-tts"))
-    gemini_requested = provider in ("google", "gemini", "google_ai", "google-ai", "google_tts", "gemini_tts") or model.startswith(("gemini-", "models/gemini-"))
-    gemini_auto = google_key and not explicit_openai_endpoint and not (use_custom_endpoint and custom_base_url)
-    if not google_cloud_requested and (gemini_requested or gemini_auto):
-        return "wav"
-    return audio_format or "mp3"
+_preferred_tts_audio_extension = tts_core.preferred_tts_audio_extension
 
 
 def _process_direct_text_tts_input(input_path: str, out: str, config, client, check_stop) -> str:

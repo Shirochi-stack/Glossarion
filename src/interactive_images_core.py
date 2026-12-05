@@ -32,7 +32,19 @@ REFERENCES_SUBFOLDER = 'references'
 IMAGE_PREFIX = 'Glossarion_'
 IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp')
 #: Glossarion's own image names: ``Glossarion_ch012_1.png`` (chapter 12, first image)
-GENERATED_IMAGE_RE = re.compile(r'^Glossarion_ch(\d+)_(\d+)\.(png|jpe?g|webp)$', re.I)
+#: (a GIF-mode picture is ``.gif``; its video clip lives in the ``videos`` subfolder, which the book never packs)
+GENERATED_IMAGE_RE = re.compile(r'^Glossarion_ch(\d+)_(\d+)\.(png|jpe?g|webp|gif)$', re.I)
+#: the folder (inside Interactive_Images) that keeps the GIF mode's original video clips
+VIDEOS_SUBFOLDER = 'videos'
+#: the Enable TTS narration: one MP3 per chapter in this folder (inside Interactive_Images), embedded as ``<audio>``
+AUDIO_SUBFOLDER = 'audio'
+AUDIO_EXTENSIONS = ('.mp3', '.wav', '.ogg', '.m4a', '.opus', '.flac', '.aac')
+#: the narration's shared TTS settings (the Audio output mode's model / format; env TTS_MODEL / TTS_AUDIO_FORMAT)
+TTS_MODEL_KEY = 'tts_model'
+TTS_FORMAT_KEY = 'tts_audio_format'
+TTS_FORMATS = ('mp3', 'wav', 'opus', 'flac', 'aac')
+AUDIO_MEDIA_TYPES = {'.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4',
+                     '.opus': 'audio/ogg', '.flac': 'audio/flac', '.aac': 'audio/aac'}
 
 #: Block elements that get a paragraph number. ``table`` / ``pre`` are numbered whole.
 BLOCK_TAGS = ('p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'table', 'div')
@@ -86,6 +98,72 @@ def is_interactive_image_src(src):
     if any(part.lower() == INTERACTIVE_FOLDER.lower() for part in parts[:-1]):
         return True
     return bool(parts) and bool(GENERATED_IMAGE_RE.match(parts[-1]))
+
+
+def is_interactive_audio_src(src):
+    """Whether an ``<audio src>`` names a narration file (``Interactive_Images/audio/``)."""
+    value = str(src or '').split('?', 1)[0].split('#', 1)[0].replace('\\', '/')
+    parts = [part.lower() for part in value.split('/') if part and part != '.']
+    return len(parts) >= 3 and parts[-2] == AUDIO_SUBFOLDER and parts[-3] == INTERACTIVE_FOLDER.lower()
+
+
+def videos_dir(output_dir):
+    return os.path.join(interactive_dir(output_dir), VIDEOS_SUBFOLDER)
+
+
+def audio_dir(output_dir):
+    return os.path.join(interactive_dir(output_dir), AUDIO_SUBFOLDER)
+
+
+def audio_stem(chapter_num):
+    """The file stem of a chapter's narration: ``Glossarion_ch012``."""
+    try:
+        number = int(chapter_num)
+    except (TypeError, ValueError):
+        number = 0
+    return f"{IMAGE_PREFIX}ch{number:03d}"
+
+
+def audio_filename(chapter_num, ext='mp3'):
+    ext = str(ext or 'mp3').lower().lstrip('.')
+    return f"{audio_stem(chapter_num)}.{ext}"
+
+
+def audio_src(filename):
+    """The ``src`` a chapter file uses for a narration file: ``Interactive_Images/audio/Glossarion_ch012.mp3``."""
+    return f"{INTERACTIVE_FOLDER}/{AUDIO_SUBFOLDER}/{filename}"
+
+
+def chapter_audio_on_disk(output_dir, chapter_num):
+    """The name of a chapter's non-empty narration file in the audio folder, or ''."""
+    stem = audio_stem(chapter_num)
+    for ext in AUDIO_EXTENSIONS:
+        full = os.path.join(audio_dir(output_dir), stem + ext)
+        try:
+            if os.path.isfile(full) and os.path.getsize(full) > 0:
+                return stem + ext
+        except OSError:
+            continue
+    return ''
+
+
+def video_relpath(filename):
+    """The progress record's ``video`` value for a clip file name: ``videos/Glossarion_ch012_1.mp4``."""
+    return f"{VIDEOS_SUBFOLDER}/{filename}"
+
+
+def chapter_videos_on_disk(output_dir, chapter_num):
+    """The kept video clips of one chapter (``Glossarion_ch<num>_*`` in the ``videos`` folder, sorted by k)."""
+    found = []
+    try:
+        names = os.listdir(videos_dir(output_dir))
+    except OSError:
+        return []
+    for name in names:
+        match = re.match(r'^Glossarion_ch(\d+)_(\d+)\.[A-Za-z0-9]+$', name)
+        if match and int(match.group(1)) == int(chapter_num):
+            found.append((int(match.group(2)), name))
+    return [name for _k, name in sorted(found)]
 
 
 def chapter_images_on_disk(output_dir, chapter_num):
@@ -544,6 +622,8 @@ PLANNER_PLACEHOLDERS = ('images_per_chapter', 'character_names', 'image_subjects
                         'paragraphs')
 IMAGE_PLACEHOLDERS = ('scene_prompt', 'characters', 'art_style', 'glossary_entries', 'character_profiles',
                       'reference_list')
+#: The GIF prompt (the video model's request): the image prompt's placeholders plus the clip length.
+GIF_PLACEHOLDERS = IMAGE_PLACEHOLDERS + ('duration',)
 CSS_PLACEHOLDERS = ('user_request', 'css_classes')
 #: The character profile prompt and the character reference (art) prompt: one character per request.
 PROFILE_PLACEHOLDERS = ('character_name', 'glossary_entry', 'gender', 'passages')
@@ -584,6 +664,8 @@ def fill_placeholders(template, values, drop_empty=()):
 
 FIGURE_TEMPLATE = '<figure class="glx-figure" data-glx="img"><img class="glx-illustration" src="{src}" alt=""/></figure>'
 _FIGURE_RE = re.compile(r'<figure\b[^>]*\bdata-glx\s*=\s*["\']img["\'][^>]*>.*?</figure>', re.S | re.I)
+AUDIO_TEMPLATE = '<audio class="glx-audio" data-glx="audio" controls="controls" preload="none" src="{src}"></audio>'
+_AUDIO_RE = re.compile(r'<audio\b[^>]*\bdata-glx\s*=\s*["\']audio["\'][^>]*>.*?</audio>', re.S | re.I)
 _ATTR_RE_T = r'(\s{name}\s*=\s*)(["\'])(.*?)\2'
 
 
@@ -663,13 +745,47 @@ def strip_injections(html):
     wrapper, and each class named in a ``data-glx-cls`` attribute (plus the attribute). The user's own
     classes stay."""
     text = _FIGURE_RE.sub('', str(html or ''))
+    text = _AUDIO_RE.sub('', text)
     text = _strip_book_wrapper(text)
     return _MARKED_TAG_RE.sub(lambda m: _strip_start_tag(m.group(0)), text)
 
 
 def has_injections(html):
     value = str(html or '')
-    return bool(_FIGURE_RE.search(value) or 'data-glx-cls' in value or BOOK_WRAPPER_OPEN in value)
+    return bool(_FIGURE_RE.search(value) or _AUDIO_RE.search(value) or 'data-glx-cls' in value
+                or BOOK_WRAPPER_OPEN in value)
+
+
+def audio_html(rel):
+    return AUDIO_TEMPLATE.format(src=str(rel).replace('"', '%22'))
+
+
+def apply_audio(html, rel):
+    """``html`` with the narration player as the first thing of the chapter body (inside the ``glx-book``
+    wrapper when there is one). An earlier player is replaced, so a rerun never doubles it."""
+    text = _AUDIO_RE.sub('', str(html or ''))
+    tag = audio_html(rel)
+    wrapper = text.find(BOOK_WRAPPER_OPEN)
+    if wrapper >= 0:
+        at = wrapper + len(BOOK_WRAPPER_OPEN)
+    else:
+        body = re.search(r'<body\b[^>]*>', text, re.I)
+        at = body.end() if body else 0
+    return text[:at] + tag + text[at:]
+
+
+def has_audio(html):
+    return bool(_AUDIO_RE.search(str(html or '')))
+
+
+def carry_audio(original, html):
+    """``html`` (rebuilt from :func:`strip_injections` of ``original``) with ``original``'s narration player put back:
+    an image rebuild or an image reset never drops a chapter's narration (only Reset TTS removes it)."""
+    match = _AUDIO_RE.search(str(original or ''))
+    if not match:
+        return html
+    src = _get_attr(match.group(0), 'src')
+    return apply_audio(html, src) if src else html
 
 
 def apply_plan(html, blocks, images, classes, *, book_class=False):
@@ -1119,6 +1235,15 @@ DEFAULTS = {
     # chapter. Stored like the API call delay field: the min here, the range max under ``..._max`` ('' = fixed)
     'interactive_images_skip_range': '',
     'interactive_images_skip_range_max': '',
+    # Media: 'images' (today), 'gifs' (video clips converted to GIFs; experimental, expensive) or 'mixed' (images,
+    # with a GIF instead on the chapters the GIF skip range picks). The GIF skip range is stored like the image one
+    'interactive_images_media': 'images',
+    # Enable TTS (optional, off): each chapter also gets a narration file (the Audio / TTS key pool; the voice, model
+    # and endpoint are the TTS settings' own)
+    'interactive_images_tts': False,
+    'interactive_images_gif_skip_range': '',
+    'interactive_images_gif_skip_range_max': '',
+    'interactive_images_video_model': '',
     'interactive_images_art_style': 'Anime illustration, clean line art, cel shading',
     'interactive_images_include_gender': True,
     'interactive_images_subjects': 'characters',
@@ -1188,6 +1313,9 @@ def settings_values(config):
         'interactive_images_profile_max_passages': s.profile_max_passages,
         'interactive_images_skip_without_glossary': s.skip_without_glossary,
         'interactive_images_image_workers': normalize_image_workers(s.image_workers),
+        'interactive_images_media': s.media,
+        'interactive_images_tts': s.tts,
+        'interactive_images_video_model': s.video_model,
     }
 
 
@@ -1236,7 +1364,7 @@ def coerce_setting(key, value):
             return DEFAULTS[key]
     if key in ('interactive_images_auto_after_translation', 'interactive_images_recompile_after',
                'interactive_images_include_gender', 'interactive_css_enabled', 'interactive_images_reference_auto',
-               'interactive_images_skip_without_glossary'):
+               'interactive_images_skip_without_glossary', 'interactive_images_tts'):
         return _bool(value)
     if key == 'interactive_images_per_chapter':
         return normalize_per_chapter(value)
@@ -1244,6 +1372,14 @@ def coerce_setting(key, value):
         return str(parse_auto_limit(value))
     if key == 'interactive_images_image_workers':
         return normalize_image_workers(value)
+    if key == 'interactive_images_media':
+        return normalize_media(value)
+    if key == VIDEO_DURATION_KEY:
+        import interactive_images_media as iim
+        return iim.coerce_duration(value)
+    if key == VIDEO_RESOLUTION_KEY:
+        import interactive_images_media as iim
+        return iim.coerce_resolution(value)
     if key == 'interactive_images_reference_mode':
         value = str(value or '').strip().lower()
         return value if value in REFERENCE_MODES else DEFAULTS[key]
@@ -1318,46 +1454,139 @@ def normalize_image_workers(value):
     return IMAGE_WORKERS_AUTO if number is None else str(number)
 
 
-#: The skip range field (both apps): its text parses with the API call delay field's rules
+#: The skip range fields (both apps): the text parses with the API call delay field's rules
 #: (``settings_rules.parse_delay_range``, whole numbers) and is stored the same way (min + ``_max``).
+#: ``SKIP_RANGE_KEY`` is the image range; the GIF range (GIFs and Mixed media) is stored the same way.
 SKIP_RANGE_KEY = 'interactive_images_skip_range'
 SKIP_RANGE_MAX_KEY = SKIP_RANGE_KEY + '_max'
+GIF_SKIP_RANGE_KEY = 'interactive_images_gif_skip_range'
+GIF_SKIP_RANGE_MAX_KEY = GIF_SKIP_RANGE_KEY + '_max'
+SKIP_RANGE_KEYS = {'image': SKIP_RANGE_KEY, 'gif': GIF_SKIP_RANGE_KEY}
 SKIP_RANGE_INVALID = "Enter a number of chapters (3) or a range (3-7)"
 
+#: Media (the main settings' dropdown): what a chapter's pictures are
+MEDIA_IMAGES, MEDIA_GIFS, MEDIA_MIXED = 'images', 'gifs', 'mixed'
+MEDIA_MODES = (MEDIA_IMAGES, MEDIA_GIFS, MEDIA_MIXED)
+MEDIA_LABELS = {MEDIA_IMAGES: "Images", MEDIA_GIFS: "GIFs", MEDIA_MIXED: "Mixed"}
+#: The dropdown of both apps: ``(stored value, label)``; GIFs and Mixed are experimental and expensive
+MEDIA_OPTIONS = ((MEDIA_IMAGES, "Images"), (MEDIA_GIFS, "GIFs (experimental, expensive)"),
+                 (MEDIA_MIXED, "Mixed (experimental, expensive)"))
+NO_OPENCV_SUFFIX = " (experimental; needs OpenCV, not in this build)"
 
-def skip_range_values(value):
-    """``{SKIP_RANGE_KEY: min, SKIP_RANGE_MAX_KEY: max or ''}`` for the field's text; blank stores
-    ``''`` in both (no skip). None when the text is no skip range (a fraction, a negative, words)."""
+
+def media_options():
+    """:data:`MEDIA_OPTIONS` for this build: GIFs and Mixed say they need OpenCV when it cannot be imported (the Lite
+    builds leave it out; the run refuses them before any paid request)."""
+    import interactive_images_media as iim
+
+    if iim.gif_conversion_available():
+        return MEDIA_OPTIONS
+    return tuple((value, label if value == MEDIA_IMAGES else MEDIA_LABELS[value] + NO_OPENCV_SUFFIX)
+                 for value, label in MEDIA_OPTIONS)
+#: The Video output mode's own keys: GIF mode shares them, so changing one screen changes the other
+VIDEO_DURATION_KEY = 'nanogpt_video_duration'
+VIDEO_RESOLUTION_KEY = 'nanogpt_video_resolution'
+#: The Video output mode's own defaults (60 s, 720p). Desktop settings saves write them into the config whether or not
+#: anyone chose them, so GIF mode cannot tell "never set" from "chose 60 s" by the key alone: a key counts as chosen
+#: for GIFs when it is listed under VIDEO_CHOSEN_KEY (set by every change in either screen) or differs from these.
+VIDEO_MODE_DEFAULTS = {VIDEO_DURATION_KEY: '60', VIDEO_RESOLUTION_KEY: '720p'}
+VIDEO_GIF_DEFAULTS = {VIDEO_DURATION_KEY: '5', VIDEO_RESOLUTION_KEY: '480p'}
+VIDEO_CHOSEN_KEY = 'interactive_images_video_chosen'
+
+
+def video_value(config, key):
+    """The clip length / resolution GIF mode uses: the shared key's value when someone chose it (changed it in
+    Interactive Images or Other Settings, or it is not the Video mode's own default), else the GIF default
+    (5 s, 480p). Always a valid choice."""
+    config = config or {}
+    raw = config.get(key)
+    default = VIDEO_GIF_DEFAULTS[key]
+    if raw in (None, ''):
+        return coerce_setting(key, default)
+    chosen = config.get(VIDEO_CHOSEN_KEY)
+    if isinstance(chosen, str):
+        chosen = [chosen]
+    if key not in (chosen or ()) and str(raw).strip().lower() == VIDEO_MODE_DEFAULTS[key]:
+        return coerce_setting(key, default)
+    return coerce_setting(key, raw)
+
+
+def mark_video_chosen(config, key):
+    """Record that ``key`` (a shared video setting) was picked on purpose, so a value equal to the Video mode's
+    default still counts for GIFs."""
+    chosen = config.get(VIDEO_CHOSEN_KEY)
+    chosen = [chosen] if isinstance(chosen, str) else list(chosen or ())
+    if key not in chosen:
+        chosen.append(key)
+    config[VIDEO_CHOSEN_KEY] = chosen
+
+
+def normalize_media(value):
+    """``'images'`` / ``'gifs'`` / ``'mixed'`` from a stored value or a label (anything else = Images)."""
+    text = str(value or '').strip().lower()
+    for mode in MEDIA_MODES:
+        if text == mode or text.startswith(MEDIA_LABELS[mode].lower()):
+            return mode
+    return MEDIA_IMAGES
+
+
+def makes_gifs(media):
+    return normalize_media(media) in (MEDIA_GIFS, MEDIA_MIXED)
+
+
+def makes_images(media):
+    return normalize_media(media) in (MEDIA_IMAGES, MEDIA_MIXED)
+
+
+def _range_key(kind_or_key):
+    return SKIP_RANGE_KEYS.get(kind_or_key, kind_or_key or SKIP_RANGE_KEY)
+
+
+def skip_range_values(value, key=SKIP_RANGE_KEY):
+    """``{key: min, key + '_max': max or ''}`` for the field's text (``key``: the image range by default, or
+    :data:`GIF_SKIP_RANGE_KEY`); blank stores ``''`` in both (no skip). None when the text is no skip range (a
+    fraction, a negative, words)."""
+    key = _range_key(key)
     if value is None or (isinstance(value, str) and not value.strip()):
-        return {SKIP_RANGE_KEY: '', SKIP_RANGE_MAX_KEY: ''}
+        return {key: '', key + '_max': ''}
     from settings_rules import delay_range_values
-    return delay_range_values(value, SKIP_RANGE_KEY, integers=True)
+    return delay_range_values(value, key, integers=True)
 
 
-def skip_range_text(config):
+def skip_range_text(config, key=SKIP_RANGE_KEY):
     """What the skip range field shows: '' (blank, the default: no skip), '3' or '3-7'."""
+    key = _range_key(key)
     config = config if isinstance(config, dict) else {}
-    if config.get(SKIP_RANGE_KEY) in (None, ''):
+    if config.get(key) in (None, ''):
         return ''
     from settings_rules import delay_range_text
-    return delay_range_text(config, SKIP_RANGE_KEY, default=0, default_max=None)
+    return delay_range_text(config, key, default=0, default_max=None)
 
 
-def skip_range(config):
+def skip_range(config, key=SKIP_RANGE_KEY):
     """``(min, max)`` chapter gap of the skip range in ``config`` (``settings_rules.delay_range_for``, the API call
     delay field's reading); ``(1, 1)`` = every chapter: blank (the default), 0, 1 or anything that is no number."""
     from settings_rules import delay_range_for
+    key = _range_key(key)
     config = config if isinstance(config, dict) else {}
-    low, high = delay_range_for(config, SKIP_RANGE_KEY, default=1, default_max=None)
+    low, high = delay_range_for(config, key, default=1, default_max=None)
     low = max(1, int(low))
     return low, max(low, int(high))
 
 
-def skip_range_seed(output_dir):
+def skip_range_is_set(config, key=SKIP_RANGE_KEY):
+    """Whether the range field holds anything (blank = not set). Matters in Mixed media, where a blank GIF range
+    means no GIFs, while in GIFs media it means every chapter."""
+    return skip_range_text(config, key) != ''
+
+
+def skip_range_seed(output_dir, kind='image'):
     """The stable seed of a book's random skip range: its output folder's name (the same on a resume, a retry and
-    in the progress views)."""
+    in the progress views). The GIF range has its own seed, so the two ranges do not move in lockstep; the image
+    seed is the one books were already planned with."""
     name = os.path.basename(os.path.normpath(os.path.abspath(str(output_dir or ''))))
-    return int.from_bytes(hashlib.sha256(f"skip-range:{name}".encode('utf-8')).digest()[:8], 'big')
+    label = 'gif-skip-range' if kind in ('gif', GIF_SKIP_RANGE_KEY) else 'skip-range'
+    return int.from_bytes(hashlib.sha256(f"{label}:{name}".encode('utf-8')).digest()[:8], 'big')
 
 
 def skip_range_picks(keys, low, high, seed=0):
@@ -1377,6 +1606,34 @@ def skip_range_picks(keys, low, high, seed=0):
         picked.add(keys[index])
         index += low if high == low else rng.randint(low, high)
     return picked
+
+
+def plan_media(keys, media, image_range, gif_range, gif_range_set, output_dir):
+    """``{key: 'image' | 'gif' | ''}`` for the chapters ``keys`` (book order): what each one gets; '' = left out by a
+    skip range. One function for the runner, both progress views and the tests, built on :func:`skip_range_picks`
+    for both ranges (different seeds, so they do not move in lockstep).
+
+    * Images: the image range decides (blank = every chapter).
+    * GIFs: the GIF range decides (blank = every chapter).
+    * Mixed: a chapter the GIF range picks gets a GIF instead of the image (GIF wins where both pick it); the
+      other chapters the image range picks get images. A blank GIF range means NO GIFs here (``gif_range_set``
+      False), so image range blank + GIF range 10 = images everywhere except a GIF every 10th chapter."""
+    keys = list(keys)
+    media = normalize_media(media)
+    image_picks = skip_range_picks(keys, image_range[0], image_range[1], skip_range_seed(output_dir, 'image'))
+    gif_picks = skip_range_picks(keys, gif_range[0], gif_range[1], skip_range_seed(output_dir, 'gif'))
+    plan = {}
+    for key in keys:
+        if media == MEDIA_GIFS:
+            plan[key] = 'gif' if key in gif_picks else ''
+        elif media == MEDIA_MIXED:
+            if gif_range_set and key in gif_picks:
+                plan[key] = 'gif'
+            else:
+                plan[key] = 'image' if key in image_picks else ''
+        else:
+            plan[key] = 'image' if key in image_picks else ''
+    return plan
 
 
 @dataclass
@@ -1414,6 +1671,12 @@ class InteractiveImagesSettings:
     auto_limit: int = 3
     skip_without_glossary: bool = DEFAULTS['interactive_images_skip_without_glossary']
     image_workers: Optional[int] = None   # parallel image requests; None = Auto (follows the batch size)
+    media: str = MEDIA_IMAGES        # 'images' / 'gifs' / 'mixed' (:data:`MEDIA_MODES`)
+    tts: bool = False                # Enable TTS: a narration file per chapter (embedded as <audio>)
+    gif_prompt: str = ''             # the video model's request (set from the profile / default by settings_from_config)
+    video_model: str = ''            # the video model of GIF mode ('' = the main model when that is a video model)
+    video_duration: str = '5'        # clip length in seconds (the Video output mode's key; 5 when it was never set)
+    video_resolution: str = '480p'   # clip resolution (the Video output mode's key)
 
 
 def _cfg(config, key):
@@ -1539,7 +1802,27 @@ def settings_from_config(config):
         reference_auto=_bool(_cfg(config, 'interactive_images_reference_auto')),
         profile_max_passages=coerce_setting('interactive_images_profile_max_passages',
                                             _cfg(config, 'interactive_images_profile_max_passages')),
+        media=normalize_media(_cfg(config, 'interactive_images_media')),
+        tts=_bool(_cfg(config, 'interactive_images_tts')),
+        gif_prompt=nonblank('interactive_images_gif_prompt', pd.DEFAULT_INTERACTIVE_IMAGES_GIF_PROMPT),
+        video_model=str(_cfg(config, 'interactive_images_video_model') or '').strip(),
+        # the Video output mode's keys, shared (its default clip is 60 s, a GIF's is 5: never set = 5)
+        video_duration=video_value(config, VIDEO_DURATION_KEY),
+        video_resolution=video_value(config, VIDEO_RESOLUTION_KEY),
     )
+
+
+def resolve_video_model(config, settings):
+    """The model GIF mode asks for clips: the Video model setting, else the main model when it is a video model
+    (by name, as the API client routes them), else ''."""
+    if settings.video_model:
+        return settings.video_model
+    main = str((config or {}).get('model') or '').strip()
+    try:
+        from unified_api_client import UnifiedClient
+        return main if main and UnifiedClient._is_video_gen_model(main) else ''
+    except Exception:
+        return ''
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1765,6 +2048,7 @@ def aspect_ratio_for_size(width, height):
 #: The prompt editors of a profile: field -> the placeholders its request replaces.
 PROMPT_FIELD_PLACEHOLDERS = {
     'planner': PLANNER_PLACEHOLDERS, 'image': IMAGE_PLACEHOLDERS, 'image_system': (), 'css': CSS_PLACEHOLDERS,
+    'gif': GIF_PLACEHOLDERS,
     'profile': PROFILE_PLACEHOLDERS, 'reference': REFERENCE_PLACEHOLDERS,
 }
 _CHARACTER_PREVIEW_LIMIT = 12
@@ -1821,7 +2105,7 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
                 'text': text,
                 'extra': ("The selected book's glossary characters (a gender only when confident)."
                           if lines else "The selected book's glossary has no characters.")}
-    elif field == 'image':
+    elif field in ('image', 'gif'):
         values['scene_prompt'] = per_request("the planned scene description of the image being drawn.")
         values['characters'] = per_request(
             "the characters of that scene (with a gender when confident); a scene without characters removes "
@@ -1838,6 +2122,10 @@ def prompt_placeholder_values(field, config, output_dir=None, owner=None):
         values['reference_list'] = per_request(
             "one line per attached reference image: " + fill_placeholders(
                 settings.reference_line, {'n': 1, 'name': placeholder_text(settings, 'style_reference')}))
+        if field == 'gif':
+            values['duration'] = {
+                'text': settings.video_duration,
+                'extra': "The clip length in seconds (Interactive Images and the Video output mode share it)."}
     elif field == 'profile':
         values['character_name'] = per_request("the character the profile is for (its glossary translated name).")
         values['glossary_entry'] = per_request(
@@ -2383,6 +2671,7 @@ def builtin_profile_texts(per_chapter, auto_limit=None):
         'per_chapter': str(per_chapter),
         'profile': pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT,
         'reference': pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT,
+        'gif': pd.DEFAULT_INTERACTIVE_IMAGES_GIF_PROMPT,
     }
 
 
@@ -2395,7 +2684,7 @@ class InteractiveImagesProfiles(_profiles_base()):
     (``interactive_images_*_prompt``, ``interactive_images_per_chapter``) into ``owner.config``."""
 
     FIELDS = ('planner', 'image_system', 'image', 'css', 'per_chapter', 'art_style', 'profile', 'reference',
-              'auto_limit')
+              'auto_limit', 'gif')
     PROFILES_KEY = 'interactive_images_prompt_profiles'
     DEFAULT_KEY = 'interactive_images_prompt_profile_default'
     ACTIVE_KEY = 'active_interactive_images_prompt_profile'
@@ -2409,6 +2698,7 @@ class InteractiveImagesProfiles(_profiles_base()):
         'interactive_images_profile_prompt',
         'interactive_images_reference_prompt',
         'interactive_images_auto_limit',
+        'interactive_images_gif_prompt',
     )
     LABEL = 'interactive images prompt profile'
     DEFAULT_BUILTIN = builtin_profile_texts(1)
@@ -2453,6 +2743,7 @@ def profile_texts_for_run(config):
         'profile': settings.profile_prompt,
         'reference': settings.reference_prompt,
         'auto_limit': str(settings.auto_limit),
+        'gif': settings.gif_prompt,
     }
 
 

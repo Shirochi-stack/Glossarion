@@ -140,7 +140,10 @@ METHOD_EDITS = {
 
 #: EpubReaderDialog methods that changed in place (Phase 1: they now call shared code).
 READER_DIALOG_CHANGED = {"_finalize_post_load", "_render_current", "_open_google_translate",
-                         "_open_web_define", "_drain_live_queue", "_finish_live_translation"}
+                         "_open_web_define", "_drain_live_queue", "_finish_live_translation",
+                         # read-aloud (reader_tts_ui.ReaderTtsMixin): the toolbar button, the bar's place, the page-load
+                         # hook and the shutdown call
+                         "_setup_ui", "_on_reader_load_finished", "closeEvent"}
 
 
 # =============================================================================================
@@ -277,6 +280,12 @@ def test_all_chapters_html_is_the_scroll_all_loop(legacy_tree):
     old = _member(legacy_tree, "EpubReaderDialog", "_render_current")
     new = _member(ast.parse((SRC / "epub_library.py").read_text(encoding="utf-8-sig")),
                   "EpubReaderDialog", "_render_current")
+    # the one addition since the extraction: without WebEngine (no loadFinished) read-aloud hears of the new page
+    # here (reader_tts_ui.ReaderTtsMixin._tts_on_page_loaded)
+    tts_hook = [n for n in new.body if isinstance(n, ast.If) and ast.unparse(n.test) == "not _HAS_WEBENGINE"
+                and "self._tts_on_page_loaded()" in ast.unparse(n)]
+    assert len(tts_hook) == 1
+    new.body.remove(tts_hook[0])
     extracted = _member(_module_tree("reader_doc"), "ReaderDocMixin", "_all_chapters_html")
     # the extracted body (docstring .. return) is the two statements it replaced
     expected_body = [ast.dump(s) for s in extracted.body[1:-1]]

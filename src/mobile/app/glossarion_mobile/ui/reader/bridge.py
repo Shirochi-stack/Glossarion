@@ -209,6 +209,30 @@ READER_EXTRAS_JS = ANCHOR_JS + r"""
     var el = document.getElementById(id) || (document.getElementsByName(id) || [])[0];
     if (el) { reveal(el); }
   };
+  // Read aloud: mark the paragraph being read (the smallest block whose text starts like ``text``) and bring it
+  // into view (the page holding it in a paged layout).
+  G.ttsMark = function (text) {
+    G.ttsClear();
+    var key = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (!key) { return; }
+    if (!document.getElementById('glrdr-tts-style')) {
+      document.head.insertAdjacentHTML('beforeend', '<style id="glrdr-tts-style">.glrdr-tts-now{background:rgba(255,200,60,.35)!important;border-radius:3px;}</style>');
+    }
+    var els = document.querySelectorAll('p,li,blockquote,h1,h2,h3,h4,h5,h6,div,span');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (el.querySelector && el.querySelector('p,li,blockquote,h1,h2,h3,h4,h5,h6,div')) { continue; }
+      if (String(el.textContent || '').replace(/\s+/g, ' ').trim().indexOf(key) === 0) {
+        el.classList.add('glrdr-tts-now');
+        reveal(el);
+        return;
+      }
+    }
+  };
+  G.ttsClear = function () {
+    var old = document.querySelectorAll('.glrdr-tts-now');
+    for (var i = 0; i < old.length; i++) { old[i].classList.remove('glrdr-tts-now'); }
+  };
   G.applyStyle = function (css) {
     var s = document.getElementById('glrdr-live');
     if (!s) {

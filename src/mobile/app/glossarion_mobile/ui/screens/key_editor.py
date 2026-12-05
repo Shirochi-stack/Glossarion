@@ -473,6 +473,7 @@ class KeyEditor(FullScreenEditor):
                                         border_radius=tokens.RADII["field"])
         self.region_field = ft.TextField(value=str(entry.get("google_region") or ""), label="Google region",
                                          hint_text="us-east5", dense=True, border_radius=tokens.RADII["field"])
+        self.tts_section = self._tts_section(entry) if self.pool_id == "tts" else None
         self.params_column = ft.Column([], spacing=6, tight=True)
         params = entry.get("request_parameters") or {}
         if isinstance(params, Mapping):
@@ -493,6 +494,7 @@ class KeyEditor(FullScreenEditor):
             self.enabled_switch,
             instance_section,
             _section("Limits", numbers),
+            *([self.tts_section] if self.tts_section is not None else []),
             _section("Individual endpoint", [self.endpoint_switch, self.endpoint_box]),
             _section("Google Cloud", [self.creds_field,
                                       ft.Row([ft.TextButton(content="Import credentials…", icon=ft.Icons.FILE_OPEN_OUTLINED,
@@ -515,6 +517,28 @@ class KeyEditor(FullScreenEditor):
                 self.context_presets,
                 ft.Row(context_controls, wrap=True, spacing=6, run_spacing=6)]))
         return ft.ListView(controls=sections, expand=True, spacing=12, padding=ft.Padding.only(left=4, right=4, bottom=24))
+
+    def _tts_section(self, entry: Mapping[str, Any]) -> ft.Control:
+        """The Audio / TTS entry's own provider and voice id (any voice model: Inworld, an OpenAI-compatible or local
+        server, Gemini, Google Cloud). The model and endpoint fields below are the entry's too."""
+        import key_pool_service as kps
+
+        stored = str(entry.get("tts_provider") or "")
+        choices = kps.tts_provider_labels(stored)
+        shown = next((label for label, value in choices if value == stored), choices[0][0])
+        self.tts_provider = ft.Dropdown(
+            value=shown, label="Provider", dense=True, key="key-tts-provider",
+            options=[ft.DropdownOption(key=label, text=label) for label, _value in choices])
+        self.tts_voice = ft.TextField(
+            value=str(entry.get("tts_voice") or ""), label="Voice id", dense=True, key="key-tts-voice",
+            hint_text="e.g. community-5fwhmdpiq45g (Inworld), alloy, a speaker name",
+            border_radius=tokens.RADII["field"])
+        return _section("🔊 Voice", [
+            ft.Text("Auto picks Inworld for inworld-* models, Gemini for AIza keys, else the OpenAI-compatible "
+                    "endpoint. A local speech server (Kokoro, Orpheus, XTTS wrappers, LM Studio) needs only the "
+                    "endpoint, model and voice: the key may stay empty.", theme_style=ft.TextThemeStyle.BODY_SMALL,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+            self.tts_provider, self.tts_voice])
 
     def open_credentials(self) -> Any:
         """The settings PathEditor (Import… copies the service-account JSON into app data)."""
@@ -649,6 +673,16 @@ class KeyEditor(FullScreenEditor):
             "google_credentials": creds or None,
             "google_region": (self.region_field.value or "").strip() or None,
         })
+        if self.tts_section is not None:  # only written when used, like the desktop add form
+            import key_pool_service as kps
+
+            provider = kps.tts_provider_from_label(self.tts_provider.value)
+            voice = (self.tts_voice.value or "").strip()
+            for name, value in (("tts_provider", provider), ("tts_voice", voice)):
+                if value:
+                    entry[name] = value
+                else:
+                    entry.pop(name, None)
         from settings_rules import store_key_delay
 
         store_key_delay(entry, self._number("api_call_delay") or 0.0)  # api_call_delay (+ its range max)

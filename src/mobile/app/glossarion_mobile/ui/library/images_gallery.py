@@ -42,6 +42,13 @@ def _core() -> Any:
     return interactive_images_core
 
 
+def _caption(image: Any) -> str:
+    """The card text; a GIF carries its type icon (``interactive_images_progress_core.MEDIA_ICONS``)."""
+    if getattr(image, "media", "image") == "gif":
+        return f"{_ipc().MEDIA_ICONS['gif']} {image.caption}"
+    return image.caption
+
+
 class ImagesGallery:
     """The gallery of one book's output ``folder``. ``open_chapter(image)`` opens the image's chapter (the
     caller's Reader / Book page); ``on_changed()`` runs after images were deleted."""
@@ -78,11 +85,14 @@ class ImagesGallery:
                                                on_click=lambda e: self.select_all())
         self.cancel_button = ft.TextButton(content="Cancel", key=f"{key}-cancel",
                                            on_click=lambda e: self.exit_selection())
+        self.export_button = ft.TextButton(content="🎬 Export clips", key=f"{key}-export", visible=False,
+                                           on_click=lambda e: self.ctx.spawn(self.export_selected()))
         self.delete_button = ft.FilledButton(content="🗑 Delete selected", key=f"{key}-delete",
                                              style=ft.ButtonStyle(bgcolor=ft.Colors.ERROR,
                                                                   color=ft.Colors.ON_ERROR),
                                              on_click=lambda e: self.ctx.spawn(self.delete_selected()))
-        self.selection_bar = ft.Row([self.select_text, self.select_all_button, self.cancel_button, self.delete_button],
+        self.selection_bar = ft.Row([self.select_text, self.select_all_button, self.cancel_button, self.export_button,
+                                     self.delete_button],
                                     spacing=4, wrap=True, visible=False, key=f"{key}-selection")
         self.grid = ft.GridView(max_extent=170, child_aspect_ratio=0.78, spacing=8, run_spacing=8, expand=True,
                                 key=f"{key}-grid")
@@ -168,7 +178,7 @@ class ImagesGallery:
         return ft.Container(
             content=ft.Column([
                 ft.Stack(layers, expand=True),
-                ft.Text(image.caption, size=11, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+                ft.Text(_caption(image), size=11, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
             ], spacing=2),
             key=f"{self.key}-card-{image.id}", padding=4, border_radius=tokens.RADII["card"],
             bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else ft.Colors.SURFACE_CONTAINER_LOW,
@@ -193,7 +203,8 @@ class ImagesGallery:
         self.select_text.value = f"{count} selected"
         self.delete_button.content = f"🗑 Delete selected ({count})" if count else "🗑 Delete selected"
         self.delete_button.disabled = count == 0
-        self.ctx.push(self.selection_bar, self.hint, self.select_text, self.delete_button)
+        self.export_button.visible = bool(self.selected_clips())
+        self.ctx.push(self.selection_bar, self.hint, self.select_text, self.delete_button, self.export_button)
 
     # ---- selection --------------------------------------------------------------------------------
 
@@ -234,6 +245,15 @@ class ImagesGallery:
 
     def selected_images(self) -> list:
         return [image for image in self.images if image.id in self.selected]
+
+    def selected_clips(self) -> list:
+        """The kept video files of the selected GIFs (the originals before the conversion)."""
+        return [image.video for image in self.selected_images() if getattr(image, "video", "")]
+
+    async def export_selected(self) -> Any:
+        from glossarion_mobile.ui.library.media_export import export_files
+
+        return await export_files(self.ctx, self.selected_clips())
 
     # ---- delete / viewer ---------------------------------------------------------------------------
 
@@ -285,7 +305,7 @@ class ImagesGallery:
         if image is None:
             return None
         viewer = ImageViewer(self.ctx, image, key=self.key, go_to_chapter=self.go_to_chapter if self.open_chapter else None,
-                             delete=self.delete_images)
+                             delete=self.delete_images, export=True)
         self.viewer = viewer
         page = self._page or getattr(self.ctx, "page", None)
         if page is not None:
@@ -335,7 +355,7 @@ class ImageViewer:
     are optional, and a button whose callback is missing is hidden. The gallery and the Characters tab share it."""
 
     def __init__(self, ctx: Any, image: Any, *, key: str = "ixg", go_to_chapter: Optional[Callable[[Any], Any]] = None,
-                 delete: Optional[Callable[[Sequence[Any]], Any]] = None) -> None:
+                 delete: Optional[Callable[[Sequence[Any]], Any]] = None, export: bool = False) -> None:
         self.ctx = ctx
         self.key = key
         self._delete = delete
@@ -347,7 +367,10 @@ class ImageViewer:
                 data = handle.read()
         except OSError:
             data = None
-        details = [image.caption]
+        details = [_caption(image)]
+        clip = str(getattr(image, "video", "") or "")
+        gif = getattr(image, "media", "image") == "gif"
+        self.clip = clip
         if image.aspect_ratio:
             details.append(f"Ratio {image.aspect_ratio}")
         picture = (ft.Image(src=data, fit=ft.BoxFit.CONTAIN, border_radius=tokens.RADII["card"],
@@ -363,6 +386,10 @@ class ImageViewer:
                     ft.TextButton(content="📄 Go to chapter", key=f"{key}-viewer-chapter",
                                   visible=go_to_chapter is not None,
                                   on_click=lambda e: go_to_chapter(image)),
+                    ft.TextButton(content="🎬 Export video", key=f"{key}-viewer-export-video",
+                                  visible=export and bool(clip), on_click=lambda e: ctx.spawn(self.export(clip))),
+                    ft.TextButton(content="🎞 Export GIF", key=f"{key}-viewer-export-gif",
+                                  visible=export and gif, on_click=lambda e: ctx.spawn(self.export(image.path))),
                     ft.TextButton(content="🗑 Delete", key=f"{key}-viewer-delete", visible=delete is not None,
                                   style=ft.ButtonStyle(color=ft.Colors.ERROR),
                                   on_click=lambda e: ctx.spawn(self.delete())),
@@ -370,6 +397,12 @@ class ImageViewer:
                 ], alignment=ft.MainAxisAlignment.END, wrap=True),
             ], tight=True, scroll=ft.ScrollMode.AUTO, spacing=8), padding=16),
             show_drag_handle=True, scrollable=True, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH)
+
+    async def export(self, path: str) -> Any:
+        """Per-clip export: the file's export options (share / save), the app's own FileBridge."""
+        from glossarion_mobile.ui.library.media_export import export_files
+
+        return await export_files(self.ctx, [path])
 
     async def delete(self) -> int:
         count = await self._delete([self.image]) if self._delete is not None else 0

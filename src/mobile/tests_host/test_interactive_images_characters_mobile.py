@@ -538,8 +538,8 @@ def test_profile_tab_has_the_two_character_prompt_cards_with_their_placeholders(
         screen, _ctx, store, _jobs = _screen(tmp_path, folder, settings=True)
         try:
             keys = [c.key for c in screen.prompt_cards.controls]
-            assert keys[-2:] == ["ix-char-profile-card", "ix-char-art-card"]
-            assert [f[0] for f in _ix().PROMPT_FIELDS][-2:] == ["profile", "reference"]
+            assert keys[-3:-1] == ["ix-char-profile-card", "ix-char-art-card"]
+            assert [f[0] for f in _ix().PROMPT_FIELDS][-3:-1] == ["profile", "reference"]
             for field, placeholders in (("profile", core.PROFILE_PLACEHOLDERS), ("reference", core.REFERENCE_PLACEHOLDERS)):
                 editor = screen.edit_prompt(field)
                 assert editor is not None
