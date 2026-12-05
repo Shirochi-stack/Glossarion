@@ -766,6 +766,10 @@ def test_reader_html_reserves_extra_space_below_page_content():
         def _get_embedded_css():
             return ""
 
+        @staticmethod
+        def _get_interactive_css():  # no Interactive Images style for this book
+            return ""
+
     paginated = EpubReaderDialog._wrap_html(
         ReaderStub(), "<p>Page text</p>", paginated=True
     )
@@ -805,6 +809,10 @@ def test_translated_pdf_workspace_normalizes_legacy_h3_body_weight():
         @staticmethod
         def _get_embedded_css():
             return "h3 { font-weight: bold; }"
+
+        @staticmethod
+        def _get_interactive_css():  # no Interactive Images style for this book
+            return ""
 
     expected = (
         "body h3 { font-size: 1em; font-weight: normal !important; margin: 0.6em 0; "
@@ -2618,6 +2626,10 @@ def test_leading_workspace_pdf_image_does_not_start_on_blank_column(tmp_path):
 
         @staticmethod
         def _get_embedded_css():
+            return ""
+
+        @staticmethod
+        def _get_interactive_css():  # no Interactive Images style for this book
             return ""
 
     wrapped = EpubReaderDialog._wrap_html(
