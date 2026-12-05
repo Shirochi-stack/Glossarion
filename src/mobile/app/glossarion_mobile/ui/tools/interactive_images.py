@@ -237,9 +237,12 @@ class StylePreview:
     """The preset preview: the shared ``preview_document(css)`` in a WebView (served by the in-app
     ``ReaderServer``, like the QA report), else the native view (note + defined classes + CSS)."""
 
-    def __init__(self, ctx: Any, *, key: str = "ix-preview") -> None:
+    def __init__(self, ctx: Any, *, key: str = "ix-preview", scale: float = 1.0) -> None:
         self.ctx = ctx
         self.key = key
+        #: below 1 the page is drawn smaller (CSS zoom), so a short slot still shows the heading and a line of
+        #: text (the chat card's style sheet); the Styles tab keeps 1
+        self.scale = float(scale or 1.0)
         self.css = ""
         self.renderer = ""  # "webview" | "native"
         self.server: Any = None
@@ -271,6 +274,9 @@ class StylePreview:
         """Render ``css`` at once (the first show, a preset switch)."""
         self.css = str(css or "")
         self.html = _presets().preview_document(self.css)
+        if self.scale != 1.0:
+            self.html = self.html.replace(
+                "</head>", f"<style>html {{ zoom: {self.scale:g}; }}</style></head>", 1)
         if not self.active and self.renderer != "webview":
             self.renderer = "pending"
             return self.renderer
@@ -761,13 +767,29 @@ class InteractiveImagesScreen(Screen):
                           "art style. "
                           "The step runs after translation: a chapter whose text would change is rejected."),
             ], icon="TUNE", key="ix-profile-card"),
-            card("Prompts", [self.prompt_cards], icon="EDIT_NOTE", key="ix-prompts-card"),
-            card("Placeholder texts", [
-                hint_text("Every word the step puts into a request comes from your prompts or from these texts; an "
-                          "empty text expands to nothing. Shared with the desktop (Edit placeholder text…)."),
-                self.placeholder_rows,
-            ], icon="TEXT_FIELDS", key="ix-placeholders-card"),
+            card("Prompts", [
+                self.prompt_cards,
+                # the placeholder texts have their own sheet, like the desktop's Placeholder texts… window
+                ft.Row([ft.TextButton(content="Placeholder texts…", icon=ft.Icons.TEXT_FIELDS,
+                                      key="ix-placeholders-open", on_click=lambda e: self.open_placeholders())]),
+            ], icon="EDIT_NOTE", key="ix-prompts-card"),
         ], "ix-profile")
+
+    def open_placeholders(self) -> Any:
+        """The placeholder texts in their own sheet (one row each: text, Edit, Reset when edited)."""
+        from glossarion_mobile.ui.glossary.common import SheetHost, sheet
+
+        self.render_placeholders()
+        if getattr(self, "placeholder_host", None) is None:
+            self.placeholder_host = SheetHost(self.ctx)
+        dialog = sheet("Placeholder texts", [
+            hint_text("Every word the step puts into a request comes from your prompts or from these texts; an "
+                      "empty text expands to nothing. Shared with the desktop."),
+            self.placeholder_rows,
+        ], actions=[ft.TextButton(content="Done", key="ix-placeholders-done",
+                                  on_click=lambda e: self.placeholder_host.close())],
+            key="ix-placeholders-sheet")
+        return self.placeholder_host.open(dialog)
 
     def render_placeholders(self) -> None:
         """One row per editable placeholder text: its current text, Edit and (when edited) Reset."""
@@ -779,16 +801,16 @@ class InteractiveImagesScreen(Screen):
             text = core.placeholder_text(config, name)
             edited = text != item["default"]
             rows.append(ft.Container(content=ft.Column([
-                ft.Text("{" + name + "}", weight=ft.FontWeight.W_600),
+                ft.Row([ft.Text("{" + name + "}", weight=ft.FontWeight.W_600, expand=True),
+                        ft.TextButton(content="Reset", key=f"ix-ph-reset-{name}", visible=edited,
+                                      on_click=lambda e, n=name: self.set_placeholder(n, core.placeholder_default(n))),
+                        ft.TextButton(content="Edit", key=f"ix-ph-edit-{name}",
+                                      on_click=lambda e, n=name: self.edit_placeholder(n))],
+                       spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 ft.Text(text if text else "(empty: expands to nothing)", theme_style=ft.TextThemeStyle.BODY_SMALL,
-                        color=ft.Colors.ON_SURFACE_VARIANT, max_lines=3, overflow=ft.TextOverflow.ELLIPSIS,
+                        color=ft.Colors.ON_SURFACE_VARIANT, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS,
                         key=f"ix-ph-text-{name}"),
-                ft.Row([ft.TextButton(content="✏ Edit", key=f"ix-ph-edit-{name}",
-                                      on_click=lambda e, n=name: self.edit_placeholder(n)),
-                        ft.TextButton(content="↺ Reset", key=f"ix-ph-reset-{name}", visible=edited,
-                                      on_click=lambda e, n=name: self.set_placeholder(n, core.placeholder_default(n)))],
-                       spacing=0),
-            ], spacing=1, tight=True), padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+            ], spacing=0, tight=True), padding=ft.Padding.only(left=10, right=4, top=2, bottom=8),
                 bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=tokens.RADII["card"], key=f"ix-ph-{name}"))
         self.placeholder_rows.controls = rows
         self.ctx.push(self.placeholder_rows)
@@ -924,7 +946,6 @@ class InteractiveImagesScreen(Screen):
                                        on_change=self._on_image_model, key="ix-image-model")
         self.ref_note = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, key="ix-ref-note")
         self.pool_note = hint_text("", key="ix-pool-note")
-        pool_tiles, _pool_map = schema_tiles(self.ctx, ("use_inpainter_keys", "inpainter_keys"))
 
         def dropdown(key: str, label: str, choices: Sequence[str], value: Any, width: int = 150) -> ft.Dropdown:
             return ft.Dropdown(label=label, dense=True, width=width, value=str(value), key=f"ix-{key}",
@@ -972,13 +993,12 @@ class InteractiveImagesScreen(Screen):
                                       on_click=lambda e: self.text_model.set_value(""))], wrap=True),
                 self.image_model, self.ref_note,
             ], icon="SMART_TOY", key="ix-models-card"),
+            # one pool (the Image Gen / Edit keys; its own page has the on/off switch): its state and the way there
             card("Image keys", [
-                hint_text("The image requests use the Image Gen / Edit key pool when it is on (desktop 🔑 Image Keys). "
-                      "With no image model set, the pool's model draws; with no pool, the text model does "
-                      "(when it is not known to be text-only)."),
-                *pool_tiles, self.pool_note,
-                ft.Row([ft.TextButton(content="🔑 Image keys", icon=ft.Icons.KEY, key="ix-image-keys",
-                                      on_click=lambda e: self.ctx.go("settings.keys.pool", {"pool": "inpainter"}))]),
+                ft.Row([ft.Container(self.pool_note, expand=True),
+                        ft.TextButton(content="Image keys", icon=ft.Icons.KEY, key="ix-image-keys",
+                                      on_click=lambda e: self.ctx.go("settings.keys.pool", {"pool": "inpainter"}))],
+                       vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ], icon="KEY", key="ix-keys-card"),
             self.video_card,
             self.tts_card,
@@ -1010,37 +1030,29 @@ class InteractiveImagesScreen(Screen):
             on_select=lambda e: self.set_value(core.VIDEO_RESOLUTION_KEY, e.control.value))
         card_control = card("Video (GIFs)", [
             self.video_model,
-            hint_text("Duration and resolution are the Video output mode's settings: changing them here changes them "
-                      "there. Only some routes honour them (NanoGPT clamps to its own resolutions; Gemini and fal "
-                      "ignore both); one reference image goes along where the route takes it."),
-            ft.Row([self.video_duration, self.video_resolution], wrap=True, spacing=8),
-            hint_text("Video requests use the main API key pool (the Video output mode has no pool of its own)."),
-            ft.Row([ft.TextButton(content="🔑 Video keys", icon=ft.Icons.KEY, key="ix-video-keys",
-                                  on_click=lambda e: self.ctx.go(*VIDEO_KEYS_ROUTE))]),
+            ft.Row([self.video_duration, self.video_resolution,
+                    ft.TextButton(content="Video keys", icon=ft.Icons.KEY, key="ix-video-keys",
+                                  on_click=lambda e: self.ctx.go(*VIDEO_KEYS_ROUTE))],
+                   wrap=True, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            hint_text("Shared with the Video output mode; video requests use the main key pool."),
         ], icon="MOVIE", key="ix-video-card")
         card_control.visible = core.makes_gifs(self.ctx.config_snapshot().get(MEDIA_KEY))
         return card_control
 
     def _tts_card(self, core: Any, values: dict) -> ft.Control:
-        """Enable TTS (default off): each chapter also gets a narration MP3 made through the TTS key pool. The voice is
-        the shared ``tts_voice`` / ``tts_model`` / ``tts_audio_format`` settings (the Audio output mode's); a TTS
-        key-pool entry can carry its own model, voice, provider and endpoint. Not in the chat response card or the
-        progress manager settings."""
+        """Enable TTS (default off): each chapter also gets narration audio made through the TTS key pool. The model,
+        voice and provider come from the TTS key (owner, 2026-12-05: no voice / model / format fields here; the
+        Audio output mode's settings still exist for keys that leave them blank). Not in the chat response card or
+        the progress manager settings."""
         self.tts_switch = toggle(value=bool(values[TTS_KEY]), key=f"ix-{TTS_KEY}",
                                  on_change=lambda e: self.set_value(TTS_KEY, bool(e.control.value)))
-        voice_tiles, _voice_map = schema_tiles(self.ctx, ("tts_voice", "tts_model", "tts_audio_format"))
         # the TTS keys button sits right next to the toggle (as in the PySide6 dialog)
-        keys_button = ft.TextButton(content="🔑 TTS keys", icon=ft.Icons.KEY, key="ix-tts-keys",
+        keys_button = ft.TextButton(content="TTS keys", icon=ft.Icons.KEY, key="ix-tts-keys",
                                     on_click=lambda e: self.ctx.go(*TTS_KEYS_ROUTE))
         return card("Narration (TTS)", [
             switch_row(self.tts_switch, "Enable TTS", trailing=[keys_button], expand_label=False,
                        key="ix-tts-row"),
-            hint_text("Each chapter also gets a narration audio file (MP3) in the audio folder next to the images, "
-                      "embedded in the EPUB. A chapter without audio is read aloud live by the reader through the "
-                      "same TTS key pool. The voice, model and format are the Audio output mode's; a key in "
-                      "the TTS pool can carry its own model, voice, provider and endpoint (Inworld, "
-                      "OpenAI-compatible or local servers, Gemini, Google Cloud)."),
-            *voice_tiles,
+            hint_text("Each chapter gets narration audio in the EPUB, read with the voice of your TTS key."),
         ], icon="RECORD_VOICE_OVER", key="ix-tts-card")
 
     def _sync_media(self) -> None:
@@ -1120,8 +1132,9 @@ class InteractiveImagesScreen(Screen):
         keys = [k for k in (config.get("inpainter_keys") or ()) if isinstance(k, dict)]
         on = bool(config.get("use_inpainter_keys"))
         pool_model = runner.image_pool_model(config)
-        self.pool_note.value = (f"{len(keys)} key(s) in the pool · {'on' if on else 'off'}"
-                                + (f" · first model: {pool_model}" if pool_model else ""))
+        count = f"{len(keys)} key" + ("" if len(keys) == 1 else "s")
+        self.pool_note.value = (f"{count} · {'on' if on else 'off'}"
+                                + (f" · {pool_model}" if pool_model else ""))
         self.ctx.push(self.ref_note, self.pool_note)
 
     # ---- Characters ---------------------------------------------------------------------------------

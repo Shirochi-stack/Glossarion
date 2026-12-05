@@ -100,19 +100,16 @@ def test_generate_all_picks_up_a_chapter_left_in_progress(tmp_path):
     assert [r.key for r in TtsPanel.targets(panel, "generate")] == ["a", "b", "d"]
 
 
-def test_the_voice_is_the_shared_tts_voice_setting(tmp_path):
-    from glossarion_mobile.ui.tools.common import schema_tiles
-
+def test_the_tts_card_has_no_voice_model_or_format_fields(tmp_path):
     async def scenario():
         screen, ctx, store = _gif()._screen(tmp_path)
         try:
-            tiles, tile_map = schema_tiles(ctx, ("tts_voice",))
-            # the card builds its voice tile from the same schema key the Audio output mode uses (one key)
+            # the TTS key carries the model and voice (owner, 2026-12-05): the card is the switch, the keys button
+            # and one line
             card = _gif()._find(screen.tabs, "ix-tts-card")
             assert card is not None
-            assert len(tiles) == len(tile_map)
-            if tiles:
-                assert "tts_voice" in tile_map
+            for key in ("tts_voice", "tts_model", "tts_audio_format"):
+                assert _gif()._find(card, f"setting-{key}") is None and _gif()._find(card, key) is None
         finally:
             screen.dispose()
     asyncio.run(scenario())

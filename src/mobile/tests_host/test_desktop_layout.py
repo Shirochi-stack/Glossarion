@@ -228,7 +228,9 @@ def test_section_card_compact_look_divided_rows_and_flat_mode():
     card = SectionCard(title="Models", children=rows, divided=True)
     assert card.border is not None and card.border_radius == tokens.RADII["card"] and card.padding == 0
     header, line, body = card.content.controls
-    assert header.visible and line.visible and card.title_text.weight == ft.FontWeight.W_600
+    # the softened look (owner, 2026-12-05): no line under the header, a faint inset separator between rows
+    assert header.visible and not line.visible and card.title_text.weight == ft.FontWeight.W_600
+    assert body.controls[1].leading_indent == 16 and body.controls[1].trailing_indent == 16
     assert [type(c).__name__ for c in body.controls] == ["Text", "Divider", "Text", "Divider", "Text"]
     assert card.set_flat(True) and card.border is None and card.bgcolor is None and not line.visible
     assert not any(c.visible for c in body.controls if isinstance(c, ft.Divider))

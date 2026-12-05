@@ -1,9 +1,10 @@
 """SectionCard (UI_SPEC §5.7 / mobile-app design §8.4) and the shared section headings.
 
-The compact look (owner, 2026-12-04, from a reference screenshot of a more compact Glossarion): a rounded,
-bordered card; a header strip (optional icon, a small bold title, subtitle, trailing control, "modified"
-dot) over a thin divider; then the card's controls. ``divided=True`` (Settings groups: rows of tiles) puts a
-thin divider between the rows and no padding around them; otherwise the controls sit in the card's padding.
+The compact look (owner, 2026-12-04, from a reference screenshot of a more compact Glossarion), softened on
+2026-12-05 (owner: the hard outlines looked ugly): a rounded tonal card with a faint hairline edge; a header
+strip (optional icon, a small bold primary title, subtitle, trailing control, "modified" dot) with no line
+under it; then the card's controls. ``divided=True`` (Settings groups: rows of tiles) puts a faint, inset
+separator between the rows and no padding around them; otherwise the controls sit in the card's padding.
 ``collapsible`` turns the card into an ``ExpansionTile`` (same border). Spacing comes from the live size
 class's density (``responsive.current_density``), so phones, foldables and desktop windows share one card.
 
@@ -31,8 +32,13 @@ from glossarion_mobile.ui.theme import icon_data
 __all__ = ["SectionCard", "card_border", "card_section", "divided", "section_heading", "section_title"]
 
 
+#: the card's hairline edge and the row separators: the outline colour, faded, so cards read as soft tonal panels
+_EDGE = ft.Colors.with_opacity(0.45, ft.Colors.OUTLINE_VARIANT)
+_SEPARATOR = ft.Colors.with_opacity(0.35, ft.Colors.OUTLINE_VARIANT)
+
+
 def card_border() -> ft.Border:
-    return ft.Border.all(1, ft.Colors.OUTLINE_VARIANT)
+    return ft.Border.all(1, _EDGE)
 
 
 def section_title(text: str, *, key: Optional[str] = None, weight: Any = ft.FontWeight.W_600,
@@ -54,7 +60,7 @@ def divided(rows: Sequence[ft.Control]) -> list[ft.Control]:
     out: list[ft.Control] = []
     for index, row in enumerate(rows):
         if index:
-            out.append(ft.Divider(height=1, thickness=1, color=ft.Colors.OUTLINE_VARIANT))
+            out.append(ft.Divider(height=1, thickness=1, color=_SEPARATOR, leading_indent=16, trailing_indent=16))
         out.append(row)
     return out
 
@@ -77,7 +83,7 @@ def card_section(title: str, controls: list, *, key: Optional[str] = None, subti
         bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
         elevation=0,
         margin=ft.Margin.all(0),
-        shape=ft.RoundedRectangleBorder(radius=tokens.RADII["card"], side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT)),
+        shape=ft.RoundedRectangleBorder(radius=tokens.RADII["card"], side=ft.BorderSide(1, _EDGE)),
         clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
         key=key,
     )
@@ -101,7 +107,7 @@ class SectionCard(ft.Container):
     def init(self) -> None:
         super().init()
         dens = current_density()
-        self.title_text = ft.Text(self.title, size=dens.title_size, color=ft.Colors.ON_SURFACE,
+        self.title_text = ft.Text(self.title, size=dens.title_size, color=ft.Colors.PRIMARY,
                                   weight=ft.FontWeight.W_600)
         self.modified_dot = ft.Container(
             width=8,
@@ -158,8 +164,8 @@ class SectionCard(ft.Container):
             padding=ft.Padding.symmetric(horizontal=dens.row_h, vertical=dens.header_v),
             visible=has_header,
         )
-        self.header_divider = ft.Divider(height=1, thickness=1, color=ft.Colors.OUTLINE_VARIANT,
-                                         visible=bool(self.children) and has_header)
+        # kept as a control (set_flat and tests address it) but never drawn: the header sits on the card itself
+        self.header_divider = ft.Divider(height=1, thickness=1, color=_SEPARATOR, visible=False)
         if self.divided:
             self.body = ft.Column(divided(list(self.children)), spacing=0, tight=True)
         else:
@@ -181,11 +187,11 @@ class SectionCard(ft.Container):
         self.flat = flat
         self.border = None if flat else card_border()
         self.bgcolor = None if flat else ft.Colors.SURFACE_CONTAINER_LOW
-        self.title_text.color = ft.Colors.ON_SURFACE_VARIANT if flat else ft.Colors.ON_SURFACE
+        self.title_text.color = ft.Colors.ON_SURFACE_VARIANT if flat else ft.Colors.PRIMARY
         self.title_text.size = 12 if flat else current_density().title_size
         self.header.padding = (ft.Padding.only(left=12, right=12, top=10, bottom=2) if flat else
                                ft.Padding.symmetric(horizontal=current_density().row_h, vertical=current_density().header_v))
-        self.header_divider.visible = not flat and bool(self.children) and self.header.visible
+        self.header_divider.visible = False
         rows = self.body.controls if isinstance(self.body, ft.Column) else []
         for control in rows:
             if isinstance(control, ft.Divider):

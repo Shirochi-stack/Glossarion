@@ -222,7 +222,9 @@ class StyleSheet:
     as rows; the header shows the selected style with a small preview. On the phone app it opens short on the
     header (``preview_sheet``), the list under a swipe up."""
 
-    PREVIEW_HEIGHT = 110
+    PREVIEW_HEIGHT = 72
+    #: the sample page drawn at this size, so the short slot shows the heading and the first lines
+    PREVIEW_SCALE = 0.5
 
     def __init__(self, ctx: Any, *, choice: str, config: Callable[[], dict], on_choose: Callable[[str], Any],
                  on_new: Callable[[], Any]) -> None:
@@ -245,7 +247,7 @@ class StyleSheet:
         if webview_ok:
             from glossarion_mobile.ui.tools.interactive_images import StylePreview
 
-            self.preview = StylePreview(ctx, key="ps-preview")
+            self.preview = StylePreview(ctx, key="ps-preview", scale=self.PREVIEW_SCALE)
             self.preview.slot.height = self.PREVIEW_HEIGHT
             self.preview_slot = self.preview.control
         self.classes_text = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
@@ -263,8 +265,11 @@ class StyleSheet:
         rows.append(self.new_tile)
         self.rows = rows
         self.done_button = ft.TextButton(content="Done", on_click=lambda e: self.host.close(), key="ps-done")
+        # the short phone sheet draws this title; the ordinary sheet has its own, so it is hidden there (show)
+        self.header_title = ft.Text(self.title, theme_style=ft.TextThemeStyle.TITLE_MEDIUM, weight=ft.FontWeight.W_600,
+                                    visible=False)
         self.header_box = ft.Column(
-            [ft.Text(self.title, theme_style=ft.TextThemeStyle.TITLE_MEDIUM, weight=ft.FontWeight.W_600),
+            [self.header_title,
              ft.Row([ft.Text("🎨"), self.selected_text], spacing=6),
              *([self.preview_slot] if self.preview_slot is not None else []), self.classes_text],
             spacing=6, tight=True)
@@ -337,6 +342,7 @@ class StyleSheet:
     def show(self, page: Any = None, *, preview: bool = True) -> "StyleSheet":
         page = page if page is not None else getattr(self.ctx, "page", None)
         self.native = bool(preview) and self._use_preview(page)
+        self.header_title.visible = self.native
         if self.preview is not None:
             self.preview.activate()
         self.host.open(self.dialog)

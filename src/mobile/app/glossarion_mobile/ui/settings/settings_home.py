@@ -214,9 +214,9 @@ class SettingsHome(HubScreen):
         chip = lambda label, icon, handler, key: ft.Chip(  # noqa: E731
             label=ft.Text(label), leading=ft.Icon(icon_data(icon), size=18), on_click=handler, key=key
         )
-        self.save_chip = chip("Save now", "SAVE_OUTLINED", self._on_save_now, "settings-quick-save")
+        self.save_chip = chip("Save", "SAVE_OUTLINED", self._on_save_now, "settings-quick-save")
         self.backup_chip = chip("Backup", "SETTINGS_BACKUP_RESTORE", self._on_backup, "settings-quick-backup")
-        self.profiles_chip = chip("Move Profiles", "SWAP_VERT", self._on_profiles, "settings-quick-profiles")
+        self.profiles_chip = chip("Move", "SWAP_VERT", self._on_profiles, "settings-quick-profiles")
         self.quick_row = self.search.filter_row
         self.quick_row.controls.extend([self.save_chip, self.backup_chip, self.profiles_chip])
         self.quick_row.key = "settings-actions"
@@ -532,7 +532,8 @@ class SettingsHome(HubScreen):
             body.controls = panels[self.translation_tab]
             self.ctx.push(tabs)
 
-        bar = ft.TabBar(tabs=[ft.Tab(label=title) for title in titles], scrollable=True, on_click=select)
+        bar = ft.TabBar(tabs=[ft.Tab(label=title) for title in titles], scrollable=True, on_click=select,
+                        divider_color=ft.Colors.TRANSPARENT)
         tabs = ft.Tabs(length=len(titles), selected_index=titles.index(self.translation_tab),
                        content=ft.Column([bar, body], spacing=0, tight=True), key="settings-translation-tabs")
         return tabs
