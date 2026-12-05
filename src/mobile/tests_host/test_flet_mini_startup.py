@@ -362,7 +362,7 @@ def test_placement_moves_first_then_sizes_when_the_scale_differs(tmp_path):
         def ShowWindowAsync(self, hwnd, cmd):
             calls.append(("show", cmd))
 
-    import ctypes  # noqa: F401  (_window_rect builds a RECT)
+    pytest.importorskip("ctypes.wintypes")  # _window_rect builds a RECT
 
     target = desktop_window.place_native_window(tmp_path, hwnd=1, user32=User32(), screens=SCREENS[:1])
     assert target["dpi"] == 144
