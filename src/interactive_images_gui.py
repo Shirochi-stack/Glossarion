@@ -415,6 +415,36 @@ def _model_combo(combo, placeholder):
     return combo
 
 
+def _open_sources(owner, include_last=True):
+    """The source files the user has open (selected files), then the last EPUB opened (``include_last``; with
+    ``include_last='fallback'`` only when no file is selected)."""
+    sources = []
+    for attr in ('selected_files',):
+        value = getattr(owner, attr, None)
+        if isinstance(value, (list, tuple)):
+            sources.extend(str(v) for v in value if v)
+    last = _config(owner).get('last_epub_path')
+    if last and (include_last is True or (include_last == 'fallback' and not sources)):
+        sources.append(str(last))
+    return sources
+
+
+def confirm_existing_images(owner, parent, sources):
+    """Before Interactive Images is turned on / built for ``sources``: when a source EPUB already has pictures
+    besides its cover, ask Continue / Cancel (``interactive_images_core.existing_images_warning``). True = go on."""
+    sources = [s for s in sources or () if s]
+    try:
+        text = core.existing_images_warning(sources)
+    except Exception:
+        text = ''
+    if not text:
+        return True
+    if not _ask(parent, core.EXISTING_IMAGES_TITLE, text):
+        return False
+    core.confirm_existing_images(sources)
+    return True
+
+
 def _book_output_dirs(owner, extra=None):
     """``[(label, output_dir)]`` for the books the user has open (selected files) plus ``extra``."""
     found = []
@@ -425,14 +455,7 @@ def _book_output_dirs(owner, extra=None):
 
     for label, folder in extra or ():
         add(label, folder)
-    sources = []
-    for attr in ('selected_files',):
-        value = getattr(owner, attr, None)
-        if isinstance(value, (list, tuple)):
-            sources.extend(str(v) for v in value if v)
-    last = _config(owner).get('last_epub_path')
-    if last:
-        sources.append(str(last))
+    sources = _open_sources(owner)
     try:
         from progress_core import resolve_output_dir
     except Exception:
@@ -1421,7 +1444,7 @@ class InteractiveImagesDialog(QDialog):
         self.auto_cb.setChecked(bool(config.get('interactive_images_auto_after_translation', False)))
         # the quick switch's key: ticking it here writes + saves + refreshes every quick control right away
         # (the same call the quick switch makes), not only on Save
-        self.auto_cb.toggled.connect(lambda checked: set_auto_after(owner, checked))
+        self.auto_cb.toggled.connect(self._on_auto_toggled)
         self.recompile_cb = _create_styled_checkbox(owner, "Recompile the EPUB/PDF afterwards (if it was compiled)")
         self.recompile_cb.setChecked(bool(config.get('interactive_images_recompile_after', True)))
         run_row.addWidget(self.auto_cb)
@@ -1520,6 +1543,14 @@ class InteractiveImagesDialog(QDialog):
         popup.set_selected(self.aspect_choices)
         popup.popup_below(self.ratios_btn)
         return popup
+
+    def _on_auto_toggled(self, checked):
+        """"Run after each translation" ticked / unticked: the quick switch's call (it may ask about a book that
+        already has pictures); a Cancel unticks the box again."""
+        if set_auto_after(self.owner, checked, self) != bool(checked):
+            blocked = self.auto_cb.blockSignals(True)
+            self.auto_cb.setChecked(False)
+            self.auto_cb.blockSignals(blocked)
 
     def _on_ratios(self, selected):
         self.aspect_choices = list(selected)
@@ -2721,11 +2752,18 @@ class QuickStyleCombo(QComboBox):
         super().showPopup()
 
 
-def set_auto_after(owner, on):
-    """Turn "Run after each translation" on/off (the key the settings dialog's checkbox writes) and save."""
+def set_auto_after(owner, on, parent=None):
+    """Turn "Run after each translation" on/off (the key the settings dialog's checkbox writes) and save. Turning
+    it on for an open EPUB that already has pictures besides the cover asks first; Cancel leaves it off (and the
+    switches show it). Returns the value now stored."""
+    if on and not bool(_config(owner).get(AUTO_KEY, False)) and \
+            not confirm_existing_images(owner, parent, _open_sources(owner, include_last='fallback')):
+        notify_quick_controls(owner)
+        return False
     _config(owner)[AUTO_KEY] = bool(on)
     _persist(owner)
     notify_quick_controls(owner)
+    return bool(on)
 
 
 def set_skip_without_glossary(owner, on):
@@ -2844,7 +2882,7 @@ class InteractiveQuickControls(QWidget):
         return bool(_config(self.owner).get(AUTO_KEY, False))
 
     def toggle(self):
-        set_auto_after(self.owner, not self.is_on())
+        set_auto_after(self.owner, not self.is_on(), self)
 
     def choose(self, name):
         if name == NEW_STYLE_ENTRY:
@@ -3848,11 +3886,12 @@ def _pm_key(path):
 class ImagesFilePanel(QWidget):
     """One book's Interactive Images progress (the PM tab page of the file in the shared dropdown)."""
 
-    def __init__(self, owner, window, output_dir, parent=None):
+    def __init__(self, owner, window, output_dir, parent=None, *, source_path=None):
         super().__init__(parent)
         self.owner = owner
         self.window_ref = window
         self.output_dir = output_dir
+        self.source_path = source_path   # the source file (Build asks first when its EPUB already has pictures)
         self.model = ipc.open_progress(output_dir, ipc.glossary_skip_rules(_config(owner), owner))
         self._rows = []
         self._tts_rows = []
@@ -4130,6 +4169,8 @@ class ImagesFilePanel(QWidget):
             self.refresh(force=True)
 
     def _build(self, keys):
+        if not confirm_existing_images(self.owner, self, [self.source_path]):
+            return
         if start_run(self.owner, self.output_dir, keys):
             self._update_buttons()
 
@@ -4431,7 +4472,7 @@ def build_images_page(owner, window, host):
         key = _pm_key(fp)
         panel = panels.get(key)
         if panel is None:
-            panel = ImagesFilePanel(owner, window, folder, stack)
+            panel = ImagesFilePanel(owner, window, folder, stack, source_path=fp)
             panel.on_stats = on_stats
             panels[key] = panel
             stack.addWidget(panel)

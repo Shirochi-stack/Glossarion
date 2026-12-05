@@ -92,6 +92,19 @@ class EnvToolsContext:
     def webview_ok(self) -> bool:
         return False
 
+    @property
+    def extras(self) -> dict:
+        extras = getattr(self.env, "extras", None)
+        return extras if isinstance(extras, dict) else {}
+
+    def show(self, dialog: Any) -> None:
+        """A dialog (the Continue / Cancel question) on the chat's page."""
+        shower = getattr(self.env, "show_dialog", None)
+        if callable(shower):
+            shower(dialog)
+        elif self.page is not None:
+            self.page.show_dialog(dialog)
+
 
 class PlanImagesControls:
     """The three controls (``controls``, a wrapping row) of one Plan card.
@@ -108,7 +121,11 @@ class PlanImagesControls:
         self.sheet: Optional["StyleSheet"] = None
         self.last_css_job: Optional[str] = None
         self.watch: Any = None
-        self.toggle = ft.Chip(label=ft.Text(""), on_click=lambda e: self.flip(), key=f"{key}-toggle",
+        #: the Plan card's file (set at each card build): turning the switch on asks first when its EPUB already
+        #: has pictures besides the cover
+        self.source_path = ""
+        self.toggle = ft.Chip(label=ft.Text(""), on_click=lambda e: self.ctx.spawn(self.flip_checked()),
+                              key=f"{key}-toggle",
                               show_checkmark=False, shape=ft.StadiumBorder())
         self.keys = ft.Chip(label=ft.Text("Image keys"), leading=ft.Icon(ft.Icons.KEY, size=16),
                             on_click=lambda e: self.open_keys(), key=f"{key}-keys")
@@ -163,6 +180,16 @@ class PlanImagesControls:
         self.ctx.set_cfg(AUTO_KEY, value)
         self.refresh()
         return value
+
+    async def flip_checked(self) -> bool:
+        """The button's click: :meth:`flip`, but turning it on for a Plan card file whose EPUB already has pictures
+        besides the cover asks Continue / Cancel first (Cancel leaves it off). The value now stored."""
+        if not self.enabled:
+            from glossarion_mobile.ui.tools.interactive_images import confirm_existing_images
+
+            if not await confirm_existing_images(self.ctx, [self.source_path]):
+                return False
+        return self.flip()
 
     def open_keys(self) -> Any:
         return self.navigate(*KEYS_ROUTE)

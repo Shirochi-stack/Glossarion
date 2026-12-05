@@ -411,6 +411,11 @@ class ImagesTab:
         if reason is not None:
             self.ctx.say(reason)
             return None
+        from glossarion_mobile.ui.tools.interactive_images import confirm_existing_images
+
+        book = self.page.book or {}
+        if not await confirm_existing_images(self.ctx, [str(book.get("raw_source_path") or "")]):
+            return None
         service = self.page.service
         try:
             job_id = await service.submit(pm.images_spec(service, self.page.book, keys))
