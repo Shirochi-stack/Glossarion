@@ -420,18 +420,21 @@ def test_settings_at_each_width(app_env, name):
             cards = home.group_cards()
             assert cards and all(card.flat == wide for card in cards)  # desktop: a categories sidebar
             assert all(card.divided and card.padding == 0 for card in cards)
-            if wide:
-                assert home.md.master_width == responsive.master_width(app.shell.size_class)
+            if wide:  # the categories pane takes its share of the main area (Flet Mini: no fat third column)
+                main = app.shell._main_available_width()
+                assert home.md.master_width == responsive.master_width(app.shell.size_class, main)
+                assert home.md.master_width >= responsive.master_width(app.shell.size_class)
             if not home.section_tiles:
                 pytest.skip("settings schema not available")
             section_id = next(iter(home.section_tiles))
             home.open_section(section_id)
             if wide:
                 assert home.md.footer.visible and home.footer_status.value == "Auto-saved"
-                box = home.detail_box  # the section's cards stay centred at the settings page width
-                assert box is not None and box.max_width == tokens.SIZES["settings_page_max"]
+                box = home.detail_box  # the section's cards stay centred, 880 dp growing with a wide pane
+                assert box is not None
+                assert tokens.SIZES["settings_page_max"] <= box.max_width <= tokens.SIZES["settings_page_max_wide"]
                 room = WIDTHS[name] - app.shell.layout.sidebar_width - home.md.master_width
-                assert box.capped == (room > tokens.SIZES["settings_page_max"]) and box.capped == (name == "extra_large")
+                assert box.capped == (room > box.max_width) and box.capped == (name == "extra_large")
             else:
                 assert await _UF._wait(lambda: app.shell.current_route == f"/settings/s/{section_id}")
                 page_screen = app.shell.top_screen
@@ -460,8 +463,12 @@ def test_library_and_welcome_at_each_width(app_env, name):
                 pytest.skip("welcome flow not installed")
             # a centred bordered card on desktop windows; the phone column elsewhere
             assert _width_box(welcome) == (name in ("foldable", "large", "extra_large"))
-            if _width_box(welcome):
-                assert welcome.width_box.card and welcome.width_box.max_width == 880
+            if _width_box(welcome):  # 880 dp, growing with the window (Flet Mini: fill a large display)
+                from glossarion_mobile.ui.screens import welcome as W
+
+                assert welcome.width_box.card
+                expected = max(W.WELCOME_CARD_MIN, min(W.WELCOME_CARD_MAX, (WIDTHS[name] - 48) * W.WELCOME_CARD_SHARE))
+                assert welcome.width_box.max_width == pytest.approx(expected)
         finally:
             await _UF._stop(app)
 
@@ -488,6 +495,148 @@ def test_resizing_switches_layouts_live(app_env):
             assert _width_box(library)
             await session.dispatch_event(page._i, "resize", {"width": 1250, "height": 800})  # inside the wide class
             assert not library.width_box.capped  # 1250 - 320 dp is narrower than the cap: it fills again
+        finally:
+            await _UF._stop(app)
+
+    asyncio.run(scenario())
+
+
+# ==========================================================================
+# Flet Mini on a desktop display (owner, v9.15.26 draft): the window's room is used, no sideways scroll bars
+# ==========================================================================
+
+
+def test_master_width_grows_with_the_main_area():
+    """Problem 6: the Settings categories pane stayed 300 / 340 dp while the section pane took every extra dp
+    ("a fat 3rd column"); with the main area it now takes its share, between the base width and master_max."""
+    wide, extra = SizeClass.WIDE, SizeClass.EXTRA_WIDE
+    assert responsive.master_width(wide) == tokens.SIZES["master_wide"]  # no room given: the base, as before
+    assert responsive.master_width(wide, 960) == tokens.SIZES["master_wide"]  # a 1280 dp window: 30 % < base
+    assert responsive.master_width(wide, 1280) == int(1280 * responsive.MASTER_SHARE)  # a 1600 dp window
+    assert responsive.master_width(extra, 1580) == tokens.SIZES["master_max"]  # 1920 dp: capped
+    assert responsive.master_width(extra, 1300) == int(1300 * responsive.MASTER_SHARE)
+    assert responsive.master_width(extra, 900) == tokens.SIZES["master_extra_wide"]
+    widths = [responsive.master_width(extra, room) for room in range(1200, 2600, 100)]
+    assert widths == sorted(widths)  # grows (never shrinks) as the window grows
+
+
+@needs_flet
+def test_fluid_cap_and_callable_offset():
+    import flet as ft
+
+    from glossarion_mobile.ui.components.content_width import FluidCap, MaxWidthBox, refit
+
+    cap = FluidCap(880, 0.7, 1240)
+    assert cap(600) == 880 and cap(1400) == pytest.approx(980) and cap(3000) == 1240 and float(cap) == 880
+    card = MaxWidthBox(ft.Text("welcome"), cap, room="page", available=1280, card=True)
+    assert card.capped and card.max_width == 880 and card.inner.width == 880
+    assert card.fit(1920, push=False) and card.inner.width == 1240  # a larger window: the card grows
+    assert card.fit(1600, push=False) and card.inner.width == pytest.approx((1600 - 48) * 0.7)
+    assert card.fit(900, push=False) and not card.capped and card.inner.expand  # phone column again
+    master = {"width": 300.0}
+    detail = MaxWidthBox(ft.Text("detail"), 880, available=1300, offset=lambda: master["width"])
+    assert detail.capped  # 1300 - 300 > 880
+    master["width"] = 440.0
+    refit(main=1300)
+    assert not detail.capped  # the offset followed the master pane: 1300 - 440 < 880
+
+
+@needs_flet
+def test_fluid_master_detail_follows_refit():
+    import flet as ft
+
+    from glossarion_mobile.ui.components.content_width import refit
+    from glossarion_mobile.ui.components.master_detail import MasterDetail
+
+    responsive.set_current_size_class(SizeClass.EXTRA_WIDE)
+    md = MasterDetail(ft.Text("list"), two_pane=True, master_width=340, fluid=True)
+    fixed = MasterDetail(ft.Text("list"), two_pane=True, master_width=340)
+    refit(main=1400)
+    assert md.master_width == int(1400 * responsive.MASTER_SHARE) and md.master_pane.width == md.master_width
+    assert fixed.master_width == 340  # not fluid: as before
+    refit(main=2400)
+    assert md.master_width == tokens.SIZES["master_max"]
+    md.set_two_pane(False)
+    refit(main=1300)
+    assert md.master_width == tokens.SIZES["master_max"]  # single pane: nothing to fit
+
+
+@needs_flet
+def test_flow_rows_wrap_from_the_tablet_class_and_scroll_on_phones():
+    """Problem 7: chip rows scrolled sideways everywhere, so a desktop window drew a horizontal scroll bar under
+    them (Settings' Modified · Locked · Advanced · Save · Backup · Move, the Log's filters in a job's details)."""
+    import flet as ft
+
+    from glossarion_mobile.ui.components import flow_row as F
+
+    assert not F.wraps(SizeClass.PHONE) and not F.wraps(SizeClass.LARGE_PHONE)
+    assert F.wraps(SizeClass.TABLET) and F.wraps(SizeClass.WIDE) and F.wraps("extra_wide")
+    responsive.set_current_size_class(SizeClass.PHONE)
+    row = F.flow_row([ft.Chip(label=ft.Text("a")), ft.Chip(label=ft.Text("b"))], spacing=4)
+    assert not row.wrap and row.scroll == ft.ScrollMode.AUTO and row.run_spacing == 4
+    assert F.reflow(SizeClass.WIDE) >= 1 and row.wrap and row.scroll is None
+    assert F.reflow(SizeClass.EXTRA_WIDE) == 0 or row.wrap  # already wrapping: unchanged
+    F.reflow(SizeClass.PHONE)
+    assert not row.wrap and row.scroll == ft.ScrollMode.AUTO
+    responsive.set_current_size_class(SizeClass.WIDE)
+    assert F.flow_row([]).wrap
+
+
+@needs_flet
+def test_log_console_and_settings_chip_rows_are_flow_rows():
+    from glossarion_mobile.services.dispatcher import LogBuffer
+    from glossarion_mobile.ui.components import flow_row as F
+    from glossarion_mobile.ui.components.log_console import LogConsole
+
+    responsive.set_current_size_class(SizeClass.WIDE)
+    console = LogConsole(buffer=LogBuffer(10, name="t"), dispatcher=None, list_height=200)
+    assert console.filter_row in F.live_rows() and console.filter_row.wrap and console.filter_row.scroll is None
+    responsive.set_current_size_class(SizeClass.PHONE)
+    phone = LogConsole(buffer=LogBuffer(10, name="t2"), dispatcher=None, list_height=200)
+    assert not phone.filter_row.wrap and phone.filter_row.scroll is not None  # phones: sideways, as before
+    src = (UI_DIR / "settings" / "search.py").read_text(encoding="utf-8")
+    assert "flow_row(list(self.filter_chips.values())" in src
+    for rel in ("screens/keys.py", "sheets/model_sheet.py", "screens/model_manager.py"):
+        assert "flow_row(" in (UI_DIR / rel).read_text(encoding="utf-8"), rel
+
+
+@needs_flet
+def test_model_picker_field_fills_its_row():
+    """Problem 4: Welcome page 1's Model field kept the TextField's intrinsic width (half the row) on a desktop
+    window, beside a full-width API key field."""
+    import flet as ft
+
+    from glossarion_mobile.ui.sheets.model_sheet import ModelPicker
+
+    picker = ModelPicker(value="gpt-4o", label="Model")
+    assert picker.field.expand and isinstance(picker.content.controls[0], ft.Row)
+    assert picker.content.controls[0].controls == [picker.field]
+
+
+@needs_flet
+def test_settings_panes_follow_a_resize_inside_the_class(app_env):
+    async def scenario():
+        _m, conn, session, page, app = await _UF._start("android", width=1300)
+        try:
+            await app.navigate("/settings")
+            home = app.shell.top_screen
+            if not home.section_tiles:
+                pytest.skip("settings schema not available")
+            home.open_section(next(iter(home.section_tiles)))
+            seen = []
+            for width in (1300, 1600, 1920, 2400, 1600):
+                await session.dispatch_event(page._i, "resize", {"width": width, "height": 1000})
+                main = app.shell._main_available_width()
+                assert home.md.master_width == responsive.master_width(app.shell.size_class, main)
+                box = home.detail_box
+                assert box.offset == home.md.master_width
+                assert box.capped == (main - home.md.master_width > box.max_width)
+                seen.append(home.md.master_width)
+            assert seen[0] < seen[1] < seen[2] <= seen[3] and seen[4] == seen[1]
+            # the chip row under the search field wraps on desktop windows (no sideways scroll bar)
+            assert home.quick_row.wrap and home.quick_row.scroll is None
+            await session.dispatch_event(page._i, "resize", {"width": 412, "height": 900})
+            assert not home.quick_row.wrap and home.quick_row.scroll is not None  # phones: as before
         finally:
             await _UF._stop(app)
 

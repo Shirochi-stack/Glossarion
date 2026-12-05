@@ -47,6 +47,7 @@ import flet as ft
 
 from glossarion_mobile.ui import motion
 from glossarion_mobile.ui.components._handlers import call_handler
+from glossarion_mobile.ui.components.content_width import FluidCap
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_ASSET
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.screens.base import Screen
@@ -94,6 +95,8 @@ OTHER_SIGN_INS = SIGN_INS[1:]
 KEYLESS = (("authchatgpt", "ChatGPT web chat"), ("authnd", "NVIDIA free models"))
 #: the Halgakos logo beside the step-1 title (was 96 dp above it)
 WELCOME_LOGO = 56
+#: the desktop card (``WelcomeScreen.content_width``): 880 dp, growing to 70 % of the window up to 1240 dp
+WELCOME_CARD_MIN, WELCOME_CARD_SHARE, WELCOME_CARD_MAX = 880, 0.7, 1240
 #: output-token slider range (the mobile default is 16,384; the field takes any value)
 TOKEN_SLIDER = (1024, 131072)
 #: batch-size slider range; the field takes any larger value
@@ -153,8 +156,10 @@ __all__ = [
 
 
 class WelcomeScreen(Screen):
-    #: a centred card on desktop windows instead of a phone column stretched across the window
-    content_width = 880
+    #: a centred card on desktop windows instead of a phone column stretched across the window; it grows with the
+    #: window (most of a large display, never edge to edge; owner, Flet Mini: the first page "didn't auto fill
+    #: for my display") from 880 dp up to the extra-wide content max
+    content_width = FluidCap(WELCOME_CARD_MIN, WELCOME_CARD_SHARE, WELCOME_CARD_MAX)
     content_card = True
     title = "Welcome"
 

@@ -50,7 +50,7 @@ from glossarion_mobile.ui.chat.header import narrow_header
 from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.dialogs import change_views
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
-from glossarion_mobile.ui.components import content_width
+from glossarion_mobile.ui.components import content_width, flow_row
 from glossarion_mobile.ui.responsive import Layout, SizeClass, layout_for, set_current_size_class
 from glossarion_mobile.ui.router import FULLSCREEN, HANDLED, ROOT, ROUTES_BY_NAME, SHEET, RouteMatch, parse_route
 from glossarion_mobile.ui.screens.base import SHIPPED_MILESTONES, Screen, build_screen_view, capped_body
@@ -928,6 +928,7 @@ class AppShell:
             return False
         self.layout = new
         set_current_size_class(new.size_class)  # rebuilt panes get the new class's density
+        flow_row.reflow(new.size_class)  # chip rows wrap from the tablet class on, scroll sideways on phones
         if not new.persistent_sidebar:
             self.side_panel.close()  # phones have no SidePanel: its owner's on_close runs
         self.state.size_class.set(new.size_class)

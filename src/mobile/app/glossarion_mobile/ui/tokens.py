@@ -271,7 +271,9 @@ SIZES = {
     "content_max_extra_wide": 1240,
     "master_wide": 300,  # master-detail list pane (responsive.master_width)
     "master_extra_wide": 340,
+    "master_max": 440,  # the list pane grows with the window up to this (responsive.master_width(room=...))
     "settings_page_max": 880,  # a Settings section page's cards (the compact reference: ~860)
+    "settings_page_max_wide": 1080,  # ... grown with a wide detail pane (settings_home.SETTINGS_PAGE_SHARE)
     "dialog_max": 560,
     "avatar_small": 28,
     "empty_state_art": 64,
