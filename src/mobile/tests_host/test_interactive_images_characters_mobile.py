@@ -774,3 +774,44 @@ def test_the_last_book_opens_again_through_the_shared_workspace_prefs(tmp_path):
         assert tg.ToolTarget  # (import used)
 
     asyncio.run(scenario())
+
+
+def test_no_book_chosen_picks_the_book_being_translated_before_the_last_one(tmp_path):
+    from types import SimpleNamespace
+
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.tools import interactive_images as ix
+
+    folder = _book_with_references(tmp_path)
+    running = tmp_path / "Ineo"
+    running.mkdir()
+    (running / "response_0001.html").write_text("<p>x</p>", encoding="utf-8")
+    source = tmp_path / "Ineo.epub"
+    source.write_bytes(b"")
+
+    def snap(kind, out):
+        return SimpleNamespace(kind=kind, is_terminal=False, output_dir=str(out),
+                               spec=SimpleNamespace(kind=kind, origin={}, inputs=(str(source),)))
+
+    async def scenario():
+        screen, ctx, _store, _jobs = _screen(tmp_path, folder)  # remembers Lantern as the last book
+        screen.dispose()
+        real_jobs = ctx.jobs
+        try:
+            for active, expected in ((snap("translate", running), str(running)),
+                                     (snap("qa_scan", running), str(folder)),  # not a translation: last book
+                                     (None, str(folder))):
+                ctx.jobs = SimpleNamespace(view=lambda a=active: SimpleNamespace(active=a, running=(), queue=()))
+                fresh = ix.InteractiveImagesScreen(parse_route("/tools/interactive-images"), ctx)
+                ctx.tool_state.clear()
+                fresh.target = None
+                try:
+                    fresh.build_body()
+                    target = await fresh.open_running_or_last()
+                    assert target is not None and fresh.folder == expected, (active, fresh.folder)
+                finally:
+                    fresh.dispose()
+        finally:
+            ctx.jobs = real_jobs
+
+    asyncio.run(scenario())

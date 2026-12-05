@@ -3,8 +3,8 @@
 Laid out like the Lithium EPUB reader. Top bar: back arrow on the left; on the right search, Original /
 Translated / Bilingual (a translate icon opening a small menu with a check on the current mode; shown
 only when the book has a second flavour, like the desktop Raw pill), reader settings (TT with a small cog
-over its corner), Chapters and more (⋮); under them the book title. ⋮ opens a small menu anchored at the
-top right, over the bar: Add bookmark (Remove bookmark while the page on screen has one) and Settings (the
+over its corner), Chapters and more (⋮); under them the book title. ⋮ opens a small card under the
+bar, top right (where the reader settings card opens): Add bookmark (Remove bookmark while the page on screen has one) and Settings (the
 Reader's full-screen Settings page). Bottom bar: one compact strip, the chapter title with the page position
 ("3/9" in paged layouts, the book percent in scroll layouts) and the chapter ``Slider`` under it. Previous /
 next chapter are a swipe past the chapter's edge, the slider and the Chapters list.
@@ -101,7 +101,12 @@ class ReaderChrome:
         on_open_settings: Optional[Callable[..., Any]] = None,
         on_interaction: Optional[Callable[[], Any]] = None,
         on_read_aloud: Optional[Callable[..., Any]] = None,
+        on_more: Optional[Callable[..., Any]] = None,
+        on_more_close: Optional[Callable[..., Any]] = None,
     ) -> None:
+        #: ⋮ opens / closes the small card under the top bar (the Reader places it, like the reader settings card)
+        self.on_more = on_more
+        self.on_more_close = on_more_close
         self.on_mode = on_mode
         self.on_slider = on_slider
         self.on_bookmark = on_bookmark
@@ -121,15 +126,11 @@ class ReaderChrome:
                                    on_click=lambda e, m=mode: self._on_mode(m), key=f"reader-mode-{mode}")
             for mode in rm.READER_MODES
         }
-        self.mode_button = ft.PopupMenuButton(
-            icon=MODE_ICON,
-            tooltip=MODE_TOOLTIP,
-            items=[self.mode_items[m] for m in (rm.ORIGINAL, rm.TRANSLATED, rm.BILINGUAL)],
-            visible=False,
-            on_open=lambda e: self._menu(True),
-            on_cancel=lambda e: self._menu(False),
-            key="reader-mode",
-        )
+        # the mode menu opens as a card under the bar too (``menu_card``), like ⋮ and the reader settings card
+        self.mode_menu_items = [self.mode_items[m] for m in (rm.ORIGINAL, rm.TRANSLATED, rm.BILINGUAL)]
+        self.mode_button = _icon_button(MODE_ICON, MODE_TOOLTIP, lambda e=None: self._open_card("mode"),
+                                        "reader-mode")
+        self.mode_button.visible = False
         self.back_button = _icon_button(ft.Icons.ARROW_BACK, "Back", on_back, "reader-back")
         self.search_button = _icon_button(ft.Icons.SEARCH, "Search", self._wrap(on_search), "reader-search")
         self.settings_glyph, self.settings_badge = settings_glyph()
@@ -147,17 +148,12 @@ class ReaderChrome:
         self.settings_item = ft.PopupMenuItem(content=SETTINGS_LABEL, icon=ft.Icons.SETTINGS_OUTLINED,
                                               height=MENU_ITEM_HEIGHT, on_click=self._on_settings_item,
                                               key="reader-more-settings")
-        # ⋮: a small menu over the top bar's right end (Material's popup menu opens over its button)
-        self.more_button = ft.PopupMenuButton(
-            icon=ft.Icons.MORE_VERT,
-            tooltip="More",
-            items=[self.bookmark_item, self.read_item, self.settings_item],
-            menu_position=ft.PopupMenuPosition.OVER,
-            menu_padding=ft.Padding.symmetric(vertical=4),
-            on_open=lambda e: self._menu(True),
-            on_cancel=lambda e: self._menu(False),
-            key="reader-more",
-        )
+        # ⋮: a small card under the top bar, top right, like the reader settings card (owner, 2026-12-05: Material's
+        # popup menu opened over the bar and covered it). The items hold each row's label, icon and handler;
+        # ``more_card`` draws them.
+        self.more_items = [self.bookmark_item, self.read_item, self.settings_item]
+        self.more_button = _icon_button(ft.Icons.MORE_VERT, "More", lambda e=None: self._open_card("more"),
+                                        "reader-more")
         self.colours: tuple = (None, None)  # (bar colour, icon / text colour) from ``set_colours``
         self.top = ft.Container(
             bgcolor=ft.Colors.SURFACE,
@@ -184,8 +180,9 @@ class ReaderChrome:
             key="reader-top",
         )
         self.slider = ft.Slider(min=0, max=1, value=0, divisions=1, expand=True, label="{value}",
-                                on_change_start=self._on_slider_start, on_change_end=self._on_slider,
-                                key="reader-slider")
+                                on_change_start=self._on_slider_start, on_change=self._on_slider_change,
+                                on_change_end=self._on_slider, key="reader-slider")
+        self.book_pages: list = []  # set_progress: every chapter's pages while the slider counts book pages
         self.page_text = ft.Text("", theme_style=ft.TextThemeStyle.LABEL_LARGE, color=ft.Colors.ON_SURFACE_VARIANT,
                                  max_lines=1, key="reader-page")
         self.bookmark_icon = ft.Icon(ft.Icons.BOOKMARK, size=16, visible=False, tooltip="This page has a bookmark",
@@ -232,8 +229,6 @@ class ReaderChrome:
         # a Stack in an IconButton does not take its icon_color (the TT drew in the theme's grey): paint both icons
         self.settings_glyph.controls[0].color = fg
         self.settings_badge.content.color = fg
-        for menu in (self.more_button, self.mode_button):
-            menu.bgcolor = bg
         self.book_title.color = fg
         self.chapter_title.color = fg
         self.bookmark_icon.color = fg
@@ -281,17 +276,36 @@ class ReaderChrome:
         return next((m for m, item in self.mode_items.items() if item.checked), rm.TRANSLATED)
 
     def set_progress(self, *, index: int, total: int, page: Optional[int], count: Optional[int], paged: bool,
-                     percent: int, show_percent: bool = True) -> None:
-        """The slider is the chapter slider; the strip's right end is the page ("3/9") or the book percent."""
+                     percent: int, show_percent: bool = True, weights: Optional[list] = None) -> None:
+        """Paged layouts: the slider and the strip's right end count pages of the whole book ("57/412"; the other
+        chapters' pages estimated from ``weights``, ``rm.book_pages``). Scroll layouts: the slider is the chapter
+        slider and the right end the book percent."""
+        if self.slider_dragging:
+            return  # a drag owns the slider and the counter until it ends
         total = max(1, int(total))
-        self.slider.max = max(1, total - 1)
-        self.slider.divisions = max(1, total - 1)
-        self.slider.value = max(0, min(int(index), total - 1))
-        self.slider.disabled = total <= 1
-        if paged and count:
-            self.page_text.value = rm.page_position(page or 0, count)
+        pages = rm.book_pages(weights or [], index, count or 0) if paged and count and weights else []
+        self.book_pages = pages if len(pages) == total else []
+        if self.book_pages:
+            all_pages = int(sum(self.book_pages))
+            number = rm.book_page(self.book_pages, index, page or 0)
+            self.slider.min = 1
+            self.slider.max = max(2, all_pages)
+            self.slider.divisions = None  # hundreds of pages: no dots
+            self.slider.label = None
+            self.slider.value = number
+            self.slider.disabled = all_pages <= 1
+            self.page_text.value = f"{number}/{all_pages}"
         else:
-            self.page_text.value = f"{percent}%" if show_percent else ""
+            self.slider.min = 0
+            self.slider.max = max(1, total - 1)
+            self.slider.divisions = max(1, total - 1)
+            self.slider.label = "{value}"
+            self.slider.value = max(0, min(int(index), total - 1))
+            self.slider.disabled = total <= 1
+            if paged and count:
+                self.page_text.value = rm.page_position(page or 0, count)
+            else:
+                self.page_text.value = f"{percent}%" if show_percent else ""
         self._push(self.slider, self.page_text)
 
     # ---- visibility --------------------------------------------------------------------------
@@ -348,34 +362,89 @@ class ReaderChrome:
         self.menu_open = bool(opened)
         self._touched()
 
-    def _on_bookmark_item(self, e: Any = None) -> None:
+    def _open_card(self, kind: str) -> None:
+        self._touched()
+        call_handler(self.on_more, kind)
+
+    def more_card(self) -> ft.Container:
+        """The ⋮ card (bookmark, read aloud, settings)."""
+        return self.menu_card("more")
+
+    def menu_card(self, kind: str) -> ft.Container:
+        """A top-bar menu as a card under the bar (``kind``: "more" = ⋮, "mode" = Original / Translated / Bilingual):
+        one compact row per visible item with its label and icon as they are now, a check on the selected mode,
+        dimmed and inert when disabled; in the bars' colours."""
+        bg, fg = self.colours
+        items = self.more_items if kind == "more" else self.mode_menu_items
+        rows = []
+        for item in items:
+            if not item.visible:
+                continue
+            colour = ft.Colors.with_opacity(0.45, fg) if (item.disabled and fg) else fg
+            if kind == "mode":
+                lead = ft.Icon(ft.Icons.CHECK, size=20, color=colour, opacity=1 if item.checked else 0)
+            else:
+                lead = ft.Icon(item.icon, size=22, color=colour)
+            rows.append(ft.Container(
+                content=ft.Row([lead, ft.Text(str(item.content), color=colour, opacity=0.5 if item.disabled else 1)],
+                               spacing=14, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                height=MENU_ITEM_HEIGHT + 8, padding=ft.Padding.symmetric(horizontal=16),
+                on_click=None if item.disabled else item.on_click, ink=not item.disabled, key=item.key,
+                tooltip=item.tooltip))
+        return ft.Container(
+            content=ft.Column(rows, spacing=0, tight=True), width=220,
+            padding=ft.Padding.symmetric(vertical=4), border_radius=12,
+            bgcolor=bg or ft.Colors.SURFACE_CONTAINER_HIGH, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            shadow=ft.BoxShadow(blur_radius=12, color=ft.Colors.with_opacity(0.35, ft.Colors.BLACK)),
+            key=f"reader-{kind}-card")
+
+    def _close_more(self) -> None:
         self._menu(False)
+        call_handler(self.on_more_close)
+
+    def _on_bookmark_item(self, e: Any = None) -> None:
+        self._close_more()
         call_handler(self.on_bookmark)
 
     def _on_read_item(self, e: Any = None) -> None:
-        self._menu(False)
+        self._close_more()
         call_handler(self.on_read_aloud)
 
     def _on_settings_item(self, e: Any = None) -> None:
-        self._menu(False)
+        self._close_more()
         call_handler(self.on_open_settings)
 
     def _on_mode(self, mode: str) -> None:
-        self._menu(False)
+        self._close_more()
         call_handler(self.on_mode, mode)
 
     def _on_slider_start(self, e: Any = None) -> None:
         self.slider_dragging = True
         self._touched()
 
+    def _on_slider_change(self, e: Any) -> None:
+        """While dragging the book-page slider the counter follows the thumb."""
+        if not self.book_pages:
+            return
+        try:
+            number = int(round(float(e.control.value)))
+        except (TypeError, ValueError):
+            return
+        self.page_text.value = f"{number}/{int(sum(self.book_pages))}"
+        self._push(self.page_text)
+
     def _on_slider(self, e: Any) -> None:
         self.slider_dragging = False
         self._touched()
         try:
-            index = int(round(float(e.control.value)))
+            value = int(round(float(e.control.value)))
         except (TypeError, ValueError):
             return
-        call_handler(self.on_slider, index)
+        if self.book_pages:
+            index, fraction = rm.book_page_target(self.book_pages, value)
+            call_handler(self.on_slider, index, fraction)
+            return
+        call_handler(self.on_slider, value)
 
     @staticmethod
     def _push(*controls: Any) -> None:

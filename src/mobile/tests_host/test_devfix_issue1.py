@@ -892,10 +892,20 @@ async def _fire(phone, control: Any, event: str, data: Any = None) -> None:
     await phone.session.dispatch_event(control._i, event, data)
 
 
+async def _pick_mode(phone, screen, mode: str) -> None:
+    """The mode (language) button opens its card under the top bar; a tap on the ``mode`` row picks it."""
+    screen.toggle_more("mode")
+    row = next(r for r in screen.settings_slot.content.content.controls if r.key == f"reader-mode-{mode}")
+    await _fire(phone, row, "click")
+
+
 async def _slide_to(phone, screen, index: int) -> None:
-    """The chapter slider released on ``index`` (the bars have no previous / next buttons any more)."""
-    screen.chrome.slider.value = index
-    await _fire(phone, screen.chrome.slider, "change_end", index)
+    """The slider released on chapter ``index`` (the bars have no previous / next buttons any more): paged layouts
+    count whole-book pages, so that is the chapter's first page."""
+    pages = screen.chrome.book_pages
+    value = sum(pages[:index]) + 1 if pages else index
+    screen.chrome.slider.value = value
+    await _fire(phone, screen.chrome.slider, "change_end", value)
 
 
 def _flow_tile(aa: Any, layout: str) -> Any:
@@ -942,7 +952,12 @@ class Turns:
         assert {i for kind, i in _marks(shown["text"]) if kind == mode} == {index}
         assert screen.index == index
         assert screen.chrome.chapter_title.value == session.chapter_title(index)
-        assert screen.chrome.slider.value == index and screen.chrome.slider.max == session.count - 1
+        pages = screen.chrome.book_pages
+        if pages:  # paged layouts: the slider counts pages of the whole book, this chapter's are in its range
+            assert len(pages) == session.count and screen.chrome.slider.max == max(2, sum(pages))
+            assert sum(pages[:index]) < screen.chrome.slider.value <= sum(pages[:index + 1])
+        else:
+            assert screen.chrome.slider.value == index and screen.chrome.slider.max == session.count - 1
         assert await _wait(lambda: screen.page_no == max(0, shown["page"]), 5)
         saved = screen.save_position()
         assert saved is not None and saved["href"] == session.filenames[index] and saved["chapter"] == index
@@ -981,7 +996,9 @@ class Turns:
         for page in range(shown["page"] + 1, count):
             await self.tap(RIGHT)
             assert await _wait(lambda: screen.page_no == page, 10), f"page {page + 1}/{count} never arrived"
-            assert screen.chrome.page_text.value == f"{page + 1}/{count}"
+            pages = screen.chrome.book_pages  # the counter is the whole book's page
+            assert pages[screen.index] == count
+            assert screen.chrome.page_text.value == f"{sum(pages[:screen.index]) + page + 1}/{sum(pages)}"
             assert (await self.shown())["page"] == page
         return count
 
@@ -1056,9 +1073,9 @@ def test_owner_report_1_every_chapter_change_turns_the_page(phone, platform):
             await turns.turn(lambda: _fire(phone, sheet.results.controls[0], "click"), 3)
             assert await _wait(lambda: any(e.type == "found" and e.ok for e in turns.accepted_since(before)), 10)
 
-            await turns.turn(lambda: _fire(phone, screen.chrome.mode_items["original"], "click"), 3, mode="RAW")  # Original
+            await turns.turn(lambda: _pick_mode(phone, screen, "original"), 3, mode="RAW")  # Original
             assert session.flavor == "original"
-            await turns.turn(lambda: _fire(phone, screen.chrome.mode_items["translated"], "click"), 3)
+            await turns.turn(lambda: _pick_mode(phone, screen, "translated"), 3)
 
             screen.open_aa()                                                                          # Aa layout
             aa = screen.aa_sheet

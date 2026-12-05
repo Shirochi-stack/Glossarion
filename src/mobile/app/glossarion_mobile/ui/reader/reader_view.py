@@ -583,11 +583,15 @@ class ReaderScreen(Screen):
             on_search=lambda e=None: self.open_search(),
             on_chapters=lambda e=None: self._spawn(self.open_chapters()),
             on_settings=lambda e=None: self.toggle_aa(),
-            on_slider=lambda index: self._spawn(self.go_chapter(index)),
+            # paged layouts: a whole-book page (chapter + how far through it); scroll layouts: a chapter
+            on_slider=lambda index, fraction=None: self._spawn(self.go_chapter(
+                index, hint=None if fraction is None else {"fraction": fraction})),
             on_bookmark=lambda: self.toggle_bookmark(),
             on_open_settings=lambda: self.open_settings_page(),
             on_interaction=self._bars_touched,
             on_read_aloud=lambda e=None: self.toggle_read_aloud(),
+            on_more=lambda kind="more": self.toggle_more(kind),
+            on_more_close=lambda e=None: self.close_more(),
         )
         self.selection = SelectionChipRow(
             on_copy=self._copy, on_translate=self._google_translate, on_define=self._define,
@@ -1475,7 +1479,8 @@ class ReaderScreen(Screen):
         percent = rm.book_percent(index, self.fraction, session.count)
         self.chrome.set_progress(index=index, total=session.count, percent=percent, page=self.page_no,
                                  count=self.page_count, paged=rm.is_paged(self.layout),
-                                 show_percent=self.settings.show_progress)
+                                 show_percent=self.settings.show_progress,
+                                 weights=session.chapter_weights() if rm.is_paged(self.layout) else None)
         self.chrome.set_bookmarked(self.bookmark_here() is not None)
         self._refresh_reader_actions()
 
@@ -2106,11 +2111,47 @@ class ReaderScreen(Screen):
         else:
             self.open_aa()
 
+    def toggle_more(self, kind: str = "more") -> None:
+        """⋮ ("more": bookmark, read aloud, settings) and the mode button ("mode": Original / Translated /
+        Bilingual): a small card in the settings panel's place under the top bar, top right; a tap outside or on a
+        row closes it, and the same button again too."""
+        if getattr(self, "more_open", False):
+            same = getattr(self, "more_kind", "more") == kind
+            self.close_more()
+            if same:
+                return
+        if self.aa_sheet is not None:
+            self.close_aa()
+        self.more_kind = kind
+        insets = self._system_insets()
+        slot = self.settings_slot
+        slot.content = self.chrome.menu_card(kind)
+        slot.top = insets[1] + TOP_BAR_HEIGHT + 4
+        slot.right = 8 + insets[2]
+        slot.left = None
+        slot.visible = True
+        self.settings_scrim.visible = True
+        self.more_open = True
+        self.chrome.menu_open = True
+        self._update(self.settings_scrim, slot)
+
+    def close_more(self) -> None:
+        if not getattr(self, "more_open", False):
+            return
+        self.more_open = False
+        self.chrome.menu_open = False
+        self.settings_slot.visible = False
+        self.settings_slot.content = None
+        self.settings_scrim.visible = False
+        self._update(self.settings_scrim, self.settings_slot)
+        self._bars_touched()
+
     def open_aa(self) -> None:
         """The settings panel under the top bar, top right (most of the width on a phone); the page stays
         undimmed behind it and a tap outside closes it (``settings_scrim``)."""
         if self.aa_sheet is not None:
             return
+        self.close_more()   # the ⋮ card shares the slot
         width, height = self._size()
         insets = self._system_insets()
         top = insets[1] + TOP_BAR_HEIGHT + 4
@@ -2185,6 +2226,8 @@ class ReaderScreen(Screen):
             log.debug("resetting the screen brightness failed", exc_info=True)
 
     def close_aa(self) -> None:
+        if getattr(self, "more_open", False):   # the scrim's tap closes the ⋮ card too
+            self.close_more()
         if self.aa_sheet is None:
             return
         self.aa_sheet = None

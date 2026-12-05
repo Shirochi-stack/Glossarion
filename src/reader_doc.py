@@ -2913,11 +2913,16 @@ _MOBILE_COMMON_CSS = (
 # column, and on a phone-width column paragraph + picture are taller than the column, so its end (the
 # picture, the paragraph's last lines) was cut off. As blocks the paragraph flows across columns like text
 # and the picture (break-inside avoid, at most a column high) follows whole. (:has() cannot nest.)
+#
+# touch-action: none (it was pan-y): a paged page never scrolls natively (the swipe and the pinch are the shell's
+# own JS), and with pan-y a swipe's vertical drift started a browser scroll that ended in a fling; the next touch
+# only cancelled that fling and Chromium dropped it as a tap, so the first tap after a swipe did not show / hide
+# the bars (owner report). Taps (click) and long-press selection do not depend on touch-action.
 _MOBILE_PAGED_CSS = (
-    "html { height: 100%; height: 100dvh; padding: 0; touch-action: pan-y; }"
+    "html { height: 100%; height: 100dvh; padding: 0; touch-action: none; }"
     "body { height: 100%; height: 100dvh; "
     "padding-top: calc(20px + env(safe-area-inset-top, 0px)); "
-    "padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); touch-action: pan-y; }"
+    "padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); touch-action: none; }"
     "#columns { "
     "height: calc(100vh - 36px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important; "
     "height: calc(100dvh - 36px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important; }"

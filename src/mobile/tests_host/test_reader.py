@@ -1090,7 +1090,9 @@ def test_reader_screen_opens_natively_and_handles_page_events(novel):
         screen.handle_payload({"type": "ready", "seq": 1, "page": 2, "count": 5, "chapter": 1})
         screen.handle_payload({"type": "page", "seq": 2, "page": 4, "count": 5, "chapter": 1, "reason": "next"})
         assert (screen.page_no, screen.page_count, screen.last_page, screen.fraction) == (4, 5, True, 1.0)
-        assert screen.chrome.page_text.value == "5/5"
+        # the counter is the whole book's page (chapter 0's pages estimated before chapter 1's five)
+        pages = screen.chrome.book_pages
+        assert pages[1] == 5 and screen.chrome.page_text.value == f"{sum(pages[:1]) + 5}/{sum(pages)}"
         assert screen.handle_payload({"type": "page", "seq": 2, "page": 4, "count": 5, "chapter": 1,
                                       "reason": "next"}) is None  # the fetch copy
         assert screen.handle_payload({"type": "page", "seq": 3, "page": 0, "chapter": 0}) is None  # stale page
@@ -1581,7 +1583,8 @@ def test_reader_in_app_shell_with_webview_and_server(android_shell, monkeypatch)
             assert (await asyncio.to_thread(_get, feature.server.origin + feature.server.event_path, data=payload,
                                             method="POST", headers={"Content-Type": "application/json"}))[0] == 204
             assert await android_shell.helpers._wait(lambda: screen.page_no == 3, 5)
-            assert screen.chrome.page_text.value == "4/4"
+            pages = screen.chrome.book_pages  # whole-book page counter
+            assert pages[1] == 4 and screen.chrome.page_text.value == f"{sum(pages[:1]) + 4}/{sum(pages)}"
             doc, webview = screen.current_doc, screen.webview
             # owner's device report #1: past the last page the next chapter must really load in the WebView
             screen.handle_payload({"type": "edge", "seq": 3, "edge": "end", "chapter": 1})

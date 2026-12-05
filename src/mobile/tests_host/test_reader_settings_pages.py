@@ -89,13 +89,21 @@ def test_more_is_a_compact_menu_at_the_top_right_with_bookmark_and_settings(nove
     async def scenario():
         screen = _screen(novel)
         await screen.open()
-        more = screen.chrome.more_button
-        assert isinstance(more, ft.PopupMenuButton) and more.key == "reader-more" and more.icon == ft.Icons.MORE_VERT
-        assert more.menu_position == ft.PopupMenuPosition.OVER  # opens over the bar's right end
-        assert [i.key for i in more.items] == ["reader-more-bookmark", "reader-more-tts",
-                                           "reader-more-settings"]  # bookmark, read aloud, settings
+        button = screen.chrome.more_button
+        assert isinstance(button, ft.IconButton) and button.key == "reader-more" and button.icon == ft.Icons.MORE_VERT
+        # ⋮ opens a card under the top bar in the settings card's slot (owner, 2026-12-05), not a menu over the bar
+        button.on_click(None)
+        assert screen.more_open and screen.settings_slot.visible and screen.settings_scrim.visible
+        card = screen.settings_slot.content
+        assert card.key == "reader-more-card"
+        assert [r.key for r in card.content.controls] == ["reader-more-bookmark", "reader-more-tts",
+                                                          "reader-more-settings"]  # bookmark, read aloud, settings
+        from glossarion_mobile.ui.reader import reader_view as rv
+        assert screen.settings_slot.top >= rv.TOP_BAR_HEIGHT
+        screen.settings_scrim.on_tap(None)  # a tap outside closes it
+        assert not screen.more_open and not screen.settings_slot.visible
+        more = type("M", (), {"items": screen.chrome.more_items})()
         assert [i.content for i in more.items] == ["Add bookmark", "Read aloud", "Settings"]
-        assert all(i.height == 40 for i in more.items)  # compact rows
         more.items[0].on_click(None)  # Add bookmark
         assert len(screen.deps.prefs.bookmarks("ab12cd34ef56")) == 1 and screen.chrome.bookmarked
         assert more.items[0].content == "Remove bookmark" and more.items[0].icon == ft.Icons.BOOKMARK_REMOVE

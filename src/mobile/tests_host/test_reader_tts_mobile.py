@@ -131,7 +131,7 @@ async def _until(predicate, timeout=5.0):
 def test_the_more_menu_has_read_aloud_and_it_shows_the_strip():
     screen = _fit()._screen(412, 915, (0, 52, 0, 48))
     chrome = screen.chrome
-    assert chrome.read_item in chrome.more_button.items and chrome.read_item.content == "Read aloud"
+    assert chrome.read_item in chrome.more_items and chrome.read_item.content == "Read aloud"
     assert screen.tts.strip in screen.stack.controls and screen.tts.strip.visible is False
     chrome.read_item.on_click(None)
     assert screen.tts.visible and screen.tts.strip.visible

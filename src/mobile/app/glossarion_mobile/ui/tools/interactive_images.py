@@ -64,6 +64,8 @@ log = logging.getLogger("glossarion.tools.interactive_images")
 KIND = "interactive_images"
 #: Prefs: the book the screen showed last, ``{"folder", "title", "source", "at"}`` (the SDLXLIFF reviewer's mechanism)
 LAST_PREF = "interactive_images_last"
+#: job kinds whose book the screen picks on its own when none is chosen (the in-progress input)
+TRANSLATION_KINDS = ("translate", "async_batch", "single_chapter")
 TABS = ("profile", "models", "characters", "styles")
 _TAB_LABELS = {"profile": "Profile", "models": "Models", "characters": "Characters", "styles": "Styles"}
 #: the References tab became Characters: links and ``?tab=references`` still open it
@@ -523,7 +525,7 @@ class InteractiveImagesScreen(Screen):
         elif self.target is not None:
             self.ctx.spawn(self.load_references())
         else:
-            self.ctx.spawn(self.open_last())
+            self.ctx.spawn(self.open_running_or_last())
         if self.bar is not None:
             self.bar.load()
         self._render_book()
@@ -578,14 +580,14 @@ class InteractiveImagesScreen(Screen):
         self.watch.stop()
         self.preview.dispose()
 
-    async def preselect_book(self, bid: str) -> Optional[tg.ToolTarget]:
+    async def preselect_book(self, bid: str, *, remember: bool = True) -> Optional[tg.ToolTarget]:
         service = getattr(self.ctx, "service", None)
         book = service.book_for_bid(bid) if service is not None else None
         if not book:
             return None
         target = await self.ctx.io(tg.target_for_book, service, book)
         if target is not None:
-            self.set_target(target)
+            self.set_target(target, remember=remember)
         return target
 
     def _saved_target(self, saved: dict) -> Optional[tg.ToolTarget]:
@@ -609,6 +611,50 @@ class InteractiveImagesScreen(Screen):
         return tg.ToolTarget(title=str(saved.get("title") or os.path.basename(os.path.normpath(folder))),
                              folder=folder, source=source, origin="recent", bid=bid,
                              kind=tg.workspace_kind(folder, source))
+
+    def running_translation(self) -> Optional[dict]:
+        """The book of the translation running now (any instance): its Library id, output folder and input."""
+        jobs = self.ctx.jobs
+        view_of = getattr(jobs, "view", None) if jobs is not None else None
+        if not callable(view_of):
+            return None
+        try:
+            view = view_of()
+        except Exception:
+            log.debug("reading the job queue failed", exc_info=True)
+            return None
+        from glossarion_mobile.ui.library.book_page import job_kind_of
+        from glossarion_mobile.ui.screens.jobs import running_jobs
+
+        for snap in running_jobs(view):
+            if snap is None or getattr(snap, "is_terminal", True) or job_kind_of(snap) not in TRANSLATION_KINDS:
+                continue
+            spec = getattr(snap, "spec", None)
+            origin = getattr(spec, "origin", None) or {}
+            inputs = list(getattr(spec, "inputs", ()) or ())
+            folder = str(getattr(snap, "output_dir", "") or "")
+            if origin.get("bid") or folder:
+                return {"bid": str(origin.get("bid") or ""), "folder": folder,
+                        "source": str(inputs[0]) if inputs else ""}
+        return None
+
+    async def open_running_or_last(self) -> Optional[tg.ToolTarget]:
+        """No book chosen yet this session: the one being translated now, else the one the screen showed last."""
+        running = self.running_translation()
+        target = None
+        if running is not None:
+            if running["bid"]:
+                # an automatic pick: the book the user chose last stays the remembered one
+                target = await self.preselect_book(running["bid"], remember=False)
+            if target is None and running["folder"] and self.target is None:
+                target = await self.ctx.io(self._saved_target, {
+                    "folder": running["folder"], "source": running["source"],
+                    "title": os.path.splitext(os.path.basename(running["source"]))[0]})
+                if target is not None and self.target is None:
+                    self.set_target(target, remember=False)
+        if target is None:
+            target = await self.open_last()
+        return target
 
     async def open_last(self) -> Optional[tg.ToolTarget]:
         """No book chosen yet this session: the one the screen showed last (as the SDLXLIFF reviewer does)."""

@@ -277,8 +277,8 @@ def test_routes_book_tab_and_hub_tile():
     from glossarion_mobile.ui.tools.feature import SCREEN_ROUTES
     from glossarion_mobile.ui.tools.hub import HUB_GROUPS
 
-    assert BOOK_TABS == ("overview", "chapters", "glossary", "output", "images")  # appended: old indices keep
-    assert WIDE_TABS[-1] == "images"
+    assert BOOK_TABS == ("overview", "chapters", "glossary", "images", "output")  # Images before Output
+    assert WIDE_TABS[-2] == "images"
     assert parse_route("/library/book/0123456789ab?tab=images").get("tab") == "images"
     assert parse_route("/tools/interactive-images").name == "tools.interactive-images"
     assert parse_route("/tools/progress/images?out=0123456789ab").name == "tools.progress.images"

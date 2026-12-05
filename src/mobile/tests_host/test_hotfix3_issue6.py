@@ -192,6 +192,14 @@ async def _read_to(run, reader, chapter: int) -> None:
     assert abs(reader.fraction - 0.5) < 1e-6, reader.fraction
 
 
+async def _more_settings(model, reader) -> None:
+    """⋮ › Settings: open the ⋮ card under the top bar, then tap its Settings row."""
+    reader.toggle_more()
+    await model.settle()
+    rows = reader.settings_slot.content.content.controls
+    await model.tap(next(r for r in rows if r.key == "reader-more-settings"))
+
+
 async def _show_bars(run, reader) -> None:
     """The bars stay up from the moment the book opens (no auto-hide). A centre tap hides them and the next
     one brings them back (the page script's ``tap`` event, what the WebView sends for a centre tap)."""
@@ -604,8 +612,8 @@ def test_menu_row_and_reason_sheet_on_the_phone_client_model(app_env, tmp_path):
         await _show_bars(run, reader)
         spot, loads = _spot(reader), len(_reader_loads(run))
 
-        # ⋮ › Settings › Open Book Details: a popup menu and the Reader's own Settings page (no sheet at all)
-        await model.tap(reader.chrome.settings_item)
+        # ⋮ › Settings › Open Book Details: the ⋮ card under the bar and the Reader's own Settings page (no sheet)
+        await _more_settings(model, reader)
         assert await model.wait_until(lambda: reader.settings_page is not None), model.top()
         assert model.top() == ("page", reader_route) and model.modals() == []
         settings = reader.settings_page
@@ -637,7 +645,7 @@ def test_menu_row_and_reason_sheet_on_the_phone_client_model(app_env, tmp_path):
         assert reader.details == (None, DETAILS_NOT_A_BOOK)
         await _show_bars(run, reader)
         for close in ("button", "swipe"):
-            await model.tap(reader.chrome.settings_item)  # ⋮ › Settings: Book Details is dimmed with its reason
+            await _more_settings(model, reader)  # ⋮ › Settings: Book Details is dimmed with its reason
             assert await model.wait_until(lambda: reader.settings_page is not None), model.top()
             settings = reader.settings_page
             row = sheets._find(settings.control, lambda c: getattr(c, "key", None) == "reader-more-details")

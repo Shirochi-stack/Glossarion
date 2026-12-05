@@ -912,6 +912,19 @@ class ReaderSession:
                            title_translated=str(translated[0] or ""), number=number, status=status,
                            has_raw=has_raw, has_translation=has_translation)
 
+    def chapter_weights(self) -> list:
+        """Every chapter's visible text length in the flavour on screen (``rm.text_weight``), for the whole-book
+        page counter; cached until a chapter's HTML is replaced (an in-progress book's chapters come in)."""
+        with self.lock:
+            source = list(self.raw_chapters if self.flavor == rm.ORIGINAL else self._translated_list())
+        key = (self.flavor, tuple(id(html) for _t, html in source))
+        cached = getattr(self, "_weights_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        weights = [rm.text_weight(html) for _t, html in source]
+        self._weights_cache = (key, weights)
+        return weights
+
     def titles(self) -> list:
         source = self.raw_chapters if self.flavor == rm.ORIGINAL else self._translated_list()
         return [str(t or "") for t, _h in source]

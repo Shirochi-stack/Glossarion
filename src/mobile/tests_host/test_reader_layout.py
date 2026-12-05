@@ -334,9 +334,10 @@ def test_mobile_paged_css_adds_the_insets_once_and_sizes_the_columns_from_what_i
     padded = [r for r in rules if "env(safe-area-inset-top" in r or "env(safe-area-inset-bottom" in r]
     # no rule pads html and body together with an inset (the U8 rule counted the top inset twice)
     assert not any(r.startswith("html, body") for r in padded), padded
-    assert "html { height: 100%; height: 100dvh; padding: 0; touch-action: pan-y; }" in css
+    # touch-action none: no browser scroll (and fling) to swallow the first tap after a swipe
+    assert "html { height: 100%; height: 100dvh; padding: 0; touch-action: none; }" in css
     assert ("body { height: 100%; height: 100dvh; padding-top: calc(20px + env(safe-area-inset-top, 0px)); "
-            "padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); touch-action: pan-y; }") in css
+            "padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); touch-action: none; }") in css
     insets = "env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)"
     for unit in ("100vh", "100dvh"):
         assert f"height: calc({unit} - 36px - {insets}) !important;" in css  # beats the inline innerHeight - 36

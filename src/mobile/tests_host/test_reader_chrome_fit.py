@@ -93,9 +93,45 @@ def test_the_top_bar_is_back_then_search_mode_settings_chapters_more_over_the_bo
     assert title_row.content is chrome.book_title
     assert chrome.book_title.theme_style == ft.TextThemeStyle.TITLE_MEDIUM
     # proper icons everywhere: icon buttons with a tooltip, no emoji text labels
-    for button in (chrome.back_button, chrome.search_button, chrome.settings_button, chrome.toc_button):
+    # the more and mode buttons open a card under the bar (like the Aa panel), not a popup menu over it
+    for button in (chrome.back_button, chrome.search_button, chrome.settings_button, chrome.toc_button,
+                   chrome.more_button, chrome.mode_button):
         assert isinstance(button, ft.IconButton) and button.tooltip
-    assert isinstance(chrome.more_button, ft.PopupMenuButton) and chrome.more_button.tooltip
+
+
+def test_whole_book_pages_are_estimated_from_each_chapters_text():
+    from glossarion_mobile.ui.reader import model as rm
+
+    assert rm.text_weight("<p>ab c</p><script>var x=1</script>") == 3
+    # chapter 1 is open with 10 pages for 100 characters: the others get 0.1 page per character
+    pages = rm.book_pages([200, 100, 55, 1], 1, 10)
+    assert pages == [20, 10, 6, 1]
+    assert rm.book_page(pages, 0, 0) == 1 and rm.book_page(pages, 1, 0) == 21 and rm.book_page(pages, 3, 0) == 37
+    assert rm.book_page_target(pages, 1) == (0, 0.0)
+    assert rm.book_page_target(pages, 20) == (0, 1.0)
+    assert rm.book_page_target(pages, 21) == (1, 0.0)
+    assert rm.book_page_target(pages, 37) == (3, 0.0)
+    assert rm.book_pages([], 0, 5) == [] and rm.book_pages([5], 0, 0) == []
+
+
+@needs_flet
+def test_paged_layouts_count_pages_of_the_whole_book_not_of_the_chapter():
+    screen = _screen(412, 915, (0, 52, 0, 48))
+    chrome = screen.chrome
+    calls = []
+    chrome.on_slider = lambda *args: calls.append(args)
+    chrome.set_progress(index=1, total=3, page=2, count=10, paged=True, percent=40, weights=[100, 100, 300])
+    assert chrome.book_pages == [10, 10, 30]
+    assert chrome.page_text.value == "13/50"
+    assert chrome.slider.min == 1 and chrome.slider.max == 50 and chrome.slider.value == 13
+    # releasing the thumb on book page 30 opens chapter 3 at the right fraction
+    chrome._on_slider(types.SimpleNamespace(control=types.SimpleNamespace(value=30.2)))
+    assert calls[-1] == (2, 9 / 29)
+    # scroll layouts keep the chapter slider and the book percent
+    chrome.set_progress(index=1, total=3, page=None, count=None, paged=False, percent=40, weights=None)
+    assert chrome.book_pages == [] and chrome.page_text.value == "40%" and chrome.slider.max == 2
+    chrome._on_slider(types.SimpleNamespace(control=types.SimpleNamespace(value=2)))
+    assert calls[-1] == (2,)
 
 
 @needs_flet
