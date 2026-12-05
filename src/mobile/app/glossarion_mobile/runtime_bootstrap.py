@@ -1063,7 +1063,10 @@ def _skip_wmi_queries() -> None:
     busy or broken WMI service (a fresh login, a repository repair) then blocks the caller indefinitely; here
     that is ``_prime_platform_processor`` and the boot marker, on the main thread before Flet starts (the window
     stays on "Starting translation engine…"), and later every SDK that builds a user agent from
-    ``platform.platform()``. ``platform`` itself falls back on ``OSError``, so the query just raises one."""
+    ``platform.platform()``. ``platform`` itself falls back on ``OSError``, so the query just raises one; its
+    fallback would then run ``cmd /c ver`` (``_syscmd_ver``: a process spawn and a console window from a GUI
+    app), so the version comes from ``sys.getwindowsversion()`` instead (its ``platform_version`` is the real
+    OS version, as ``ver`` prints it)."""
     if os.name != "nt":
         return
     try:
@@ -1075,7 +1078,21 @@ def _skip_wmi_queries() -> None:
         def _no_wmi_query(*_args: Any, **_kwargs: Any) -> Any:
             raise OSError("WMI not queried (runtime_bootstrap._skip_wmi_queries)")
 
+        def _no_ver_command(system: str = "", release: str = "", version: str = "", *_args: Any,
+                            **_kwargs: Any) -> tuple:
+            winver = sys.getwindowsversion()
+            major, minor, build = (getattr(winver, "platform_version", None) or tuple(winver[:3]))[:3]
+            try:  # the build "ver" prints (kernel32's file version lags behind after an enablement package)
+                import winreg
+
+                with winreg.OpenKeyEx(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
+                    build = int(winreg.QueryValueEx(key, "CurrentBuildNumber")[0])
+            except (OSError, ValueError):
+                pass
+            return system, release, version or f"{major}.{minor}.{build}"
+
         _platform._wmi_query = _no_wmi_query
+        _platform._syscmd_ver = _no_ver_command
     except Exception:
         pass
 

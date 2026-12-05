@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import platform as std_platform
+import re
 import sys
 import threading
 import time
@@ -159,13 +160,22 @@ def test_the_welcome_says_why_notifications_could_not_be_asked():
 
 @pytest.mark.skipif(os.name != "nt", reason="platform asks WMI on Windows only")
 def test_platform_answers_without_wmi(monkeypatch):
+    import subprocess
+
     monkeypatch.setattr(std_platform, "_wmi_query", std_platform._wmi_query)
+    monkeypatch.setattr(std_platform, "_syscmd_ver", std_platform._syscmd_ver)
     monkeypatch.setattr(std_platform, "_uname_cache", None, raising=False)
     rb._skip_wmi_queries()
     with pytest.raises(OSError):
         std_platform._wmi_query("OS", "Version")
+
+    def no_spawn(*args, **kwargs):  # the fallback must not run "cmd /c ver" either
+        raise AssertionError(f"spawned {args}")
+
+    monkeypatch.setattr(subprocess, "check_output", no_spawn)
     version = sys.getwindowsversion()
-    assert std_platform.uname().version.startswith(f"{version.major}.{version.minor}.{version.build}")
+    major, minor, _build = (version.platform_version or version[:3])[:3]
+    assert re.fullmatch(rf"{major}\.{minor}\.\d+", std_platform.uname().version)
     assert std_platform.machine() in ("AMD64", "ARM64", "x86")
 
 
