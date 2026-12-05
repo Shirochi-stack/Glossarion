@@ -601,8 +601,10 @@ class TtsPanel:
 
     def targets(self, action: str) -> list:
         rows = list(self.view.tts_rows) if self.view is not None else []
-        if self.selected:
-            return [r for r in rows if r.key in self.selected and r.status != "skipped"]
+        if self.selected:   # (not skipped, not waiting for the translation: the shared rule)
+            import interactive_images_progress_core as ipc
+
+            return ipc.tts_targets([r for r in rows if r.key in self.selected])
         if action == "generate":   # nothing selected: every chapter without narration
             # (an "in progress" left by a run that ended counts too: one job per book, so none is running now)
             return [r for r in rows if r.status in ("pending", "failed", "in_progress")]

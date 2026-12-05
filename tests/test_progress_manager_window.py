@@ -445,5 +445,5 @@ def test_images_tab_count_is_built_over_listed_chapters_before_the_tab_is_built(
     done, total = _label_counts(label)
     folder = next(iter(window._pm_images_output_dirs.values()))
     model = ipc.open_progress(folder)
-    assert (done, total) == (0, len(ipc.image_rows(model))) and total > 0
+    assert (done, total) == (0, ipc.image_stats(model)['total']) and total > 0
     assert getattr(window, "_pm_images_page", None) is None

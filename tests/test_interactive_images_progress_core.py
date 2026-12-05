@@ -123,20 +123,21 @@ def test_translated_chapters_and_rows_before_any_build(book):
         ('response_003_ch3.html', 3, 'in_progress')]
     model = ipc.open_progress(str(book))
     rows = ipc.image_rows(model)
-    # the list: translated chapters whose translation completed; the in-progress one is not listed
-    assert [r.key for r in rows] == ['response_001_ch1.html', 'response_002_ch2.html']
-    assert [r.status for r in rows] == ['not_built'] * 2
+    # the list: the whole book; the in-progress translation is a "Waiting for translation" row, never built
+    assert [r.key for r in rows] == ['response_001_ch1.html', 'response_002_ch2.html', 'response_003_ch3.html']
+    assert [r.status for r in rows] == ['not_built', 'not_built', 'waiting']
     stats = ipc.image_stats(model, rows)
-    assert stats['not_built'] == 2 and stats['total'] == 2
-    assert ipc.tab_count_text(stats) == '0/2'
+    assert stats['not_built'] == 2 and stats['waiting'] == 1 and stats['total'] == 3 and stats['failed'] == 0
+    assert ipc.tab_count_text(stats) == '0/3'
     assert ipc.pending_keys(model) == ['response_001_ch1.html', 'response_002_ch2.html']
     assert ipc.find_progress(str(book)) is None
 
 
 def test_list_is_every_completed_translation_with_not_built_rows_and_a_built_count(book):
     """Every chapter whose translation completed is listed (a Not built row without an images entry); image-only
-    and empty copies are Skipped rows; skipped, failed and in-progress translations are not listed. The tab count
-    is built/total over the buildable rows: stale, partial and failed chapters are not built."""
+    and empty copies are Skipped rows; skipped, failed and in-progress translations are "Waiting for translation"
+    rows (counted in the total, never as failed). The tab count is built/total over the whole book: stale, partial,
+    failed and waiting chapters are not built."""
     chapters = {
         'a': ('response_001_ch1.html', 'completed'), 'b': ('response_002_ch2.html', 'completed'),
         'c': ('response_003_ch3.html', 'in_progress'), 'e': ('response_005_img.html', 'completed_image_only'),
@@ -157,18 +158,27 @@ def test_list_is_every_completed_translation_with_not_built_rows_and_a_built_cou
     ipc.set_entry(path, 'response_009_ch9.html', {'status': 'completed', 'source_hash': 'old text', 'images': []})
     model = ipc.open_progress(str(book))
     rows = {r.key: r for r in ipc.image_rows(model)}
-    assert list(rows) == ['response_001_ch1.html', 'response_002_ch2.html', 'response_005_img.html',
-                          'response_006_empty.html', 'response_009_ch9.html', 'response_010_ch10.html']
+    assert list(rows) == ['response_001_ch1.html', 'response_002_ch2.html', 'response_003_ch3.html',
+                          'response_005_img.html', 'response_006_empty.html', 'response_007_skip.html',
+                          'response_008_bad.html', 'response_009_ch9.html', 'response_010_ch10.html']
+    assert [key for key, row in rows.items() if row.status == 'waiting'] == [
+        'response_003_ch3.html', 'response_007_skip.html', 'response_008_bad.html']
     assert rows['response_005_img.html'].status == 'skipped' and rows['response_006_empty.html'].status == 'skipped'
     assert rows['response_010_ch10.html'].status == 'not_built' and not rows['response_010_ch10.html'].stored_status
     assert rows['response_009_ch9.html'].status == 'stale'
     assert rows['response_002_ch2.html'].status == 'failed'
     stats = ipc.image_stats(model)
     # chapter 1 has classes recorded but its file carries no Glossarion markup: stale as well
-    assert (stats['total'], stats['stale'], stats['failed'], stats['not_built'], stats['skipped']) == (4, 2, 1, 1, 2)
-    # stale and failed are not built
+    assert (stats['total'], stats['stale'], stats['failed'], stats['not_built'], stats['skipped'],
+            stats['waiting']) == (7, 2, 1, 1, 2, 3)
+    # stale, failed and waiting are not built
     assert stats['built'] == 0
-    assert ipc.tab_count_text(stats) == "0/4, 2 stale"
+    assert ipc.tab_count_text(stats) == "0/7, 2 stale"
+    # a waiting chapter is never built, whoever asks
+    waiting = rows['response_008_bad.html']
+    assert not ipc.needs_build(waiting) and waiting.key not in ipc.pending_keys(model)
+    assert ipc.action_targets('build', [waiting]) == []
+    assert ipc.action_reason('build', [waiting]) == "The selected chapters are not translated yet"
     # Not built rows can be built; there is nothing to delete or retry on them
     row = rows['response_010_ch10.html']
     assert ipc.action_reason('build', [row]) is None
@@ -227,11 +237,12 @@ def test_run_builds_images_classes_and_records_entries(book):
     model = ipc.open_progress(str(book))
     rows = {r.key: r for r in ipc.image_rows(model)}
     assert rows['response_001_ch1.html'].status == 'completed' and rows['response_001_ch1.html'].images == 1
-    assert 'response_003_ch3.html' not in rows  # its translation has not completed: not listed
+    # its translation has not completed: listed as waiting, not built and no entry written
+    assert rows['response_003_ch3.html'].status == 'waiting' and not rows['response_003_ch3.html'].stored_status
     entry = model.data['chapters']['response_001_ch1.html']
     assert entry['images'][0]['refs'] == ['references/mira_1.png', 'references/style_1.png']
     assert entry['source_hash'] == core.visible_text_hash(CH1)
-    assert ipc.tab_count_text(ipc.image_stats(model)) == '2/2'
+    assert ipc.tab_count_text(ipc.image_stats(model)) == '2/3'   # the waiting chapter counts in the total
 
 
 def test_retranslated_chapter_shows_stale_and_a_rerun_replaces_images(book):

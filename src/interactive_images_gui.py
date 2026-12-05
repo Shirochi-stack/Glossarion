@@ -3877,7 +3877,7 @@ class ImagesFilePanel(QWidget):
             label.setToolTip("Click to select the next row with this status")
             label.mousePressEvent = self._make_cycle(ipc.STATUS_GROUPS[group])
             stats.addWidget(label)
-            if group != 'not_built':
+            if group != ipc.STAT_CHIPS[-1][0]:
                 stats.addWidget(QLabel("|"))
             self.stats_labels[group] = (label, text)
         stats.addStretch(1)
@@ -4197,7 +4197,7 @@ class ImagesFilePanel(QWidget):
                     pass
                 self.tts_list.addItem(item)
         colors = {'tts_completed': '#2ecc71', 'failed': '#e74c3c', 'in_progress': '#3498db', 'pending': '#f39c12',
-                  'skipped': '#888888', 'no_tts': '#888888'}
+                  'skipped': '#888888', 'no_tts': '#888888', 'waiting': ipc.STATUS_COLORS['waiting']}
         for index, row in enumerate(rows):
             item = self.tts_list.item(index)
             text = f"{row.icon} {row.display}"
@@ -4212,7 +4212,8 @@ class ImagesFilePanel(QWidget):
         self.tts_stats = stats
         self.tts_stats_label.setText(
             f"Total: {stats['total']} | ✅ Done: {stats['done']} | ❌ Failed: {stats['failed']} | "
-            f"⏳ Pending: {stats['pending']} | ⏭ Skipped: {stats['skipped']}")
+            f"⏳ Pending: {stats['pending']} | ⏭ Skipped: {stats['skipped']} | "
+            f"{ipc.STATUS_ICONS['waiting']} Waiting: {stats.get('waiting', 0)}")
         self.tts_hint.setText("A build narrates every chapter when Enable TTS is on in the Interactive Images "
                               "settings; Generate TTS here narrates the chapters you choose.")
 
@@ -4272,10 +4273,12 @@ class ImagesFilePanel(QWidget):
                 if row.file:
                     self._open_path(os.path.join(core.interactive_dir(self.output_dir), row.file))
         elif action == 'generate':
-            keys = [r.key for r in rows if r.status != 'skipped']
-            self._tts_run(keys or None)
+            targets = ipc.tts_targets(rows)
+            if rows and not targets:
+                return   # only skipped / not yet translated chapters chosen: nothing to narrate
+            self._tts_run([r.key for r in targets] or None)
         elif action in ('reset', 'redo'):
-            targets = [r for r in rows if r.status != 'skipped']
+            targets = ipc.tts_targets(rows)
             if not targets:
                 return
             verb = "Reset" if action == 'reset' else "Redo"
