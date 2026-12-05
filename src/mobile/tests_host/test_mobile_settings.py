@@ -1204,7 +1204,8 @@ def test_settings_home_groups_chips_banners(tmp_path, test_key):
         assert home.quick_row is home.search.filter_row and len(home.quick_row.controls) == 6
         assert not home.quick_row.wrap and not hasattr(home, "banner")
         general = next(card for card in home.content.controls if card.title == "General")
-        assert general.content.spacing == 0 and general.padding.top == 8
+        # the compact look: a bordered card, its rows divided and flush (no padding, no gaps)
+        assert general.content.spacing == 0 and general.padding == 0 and general.divided and general.border
         assert all(tile.min_vertical_padding == 0 for tile in general.children)
         store.set_job_running(True)
         assert not hasattr(home, "banner")
@@ -1516,7 +1517,7 @@ def test_settings_tabs_survive_edits_back_and_reopen(app_env, caplog, platform, 
                     await session.dispatch_event(bar._i, "click", index)
                     assert tabs.selected_index == index and key in screen.visible_keys
                     tile = screen.tile(key)
-                    assert tile.control in screen.list_view.controls and tile.editable
+                    assert tile.control in screen.shown_tile_controls() and tile.editable
                     if key in expected:
                         assert tile.value() == expected[key]
                     value = not bool(tile.value())

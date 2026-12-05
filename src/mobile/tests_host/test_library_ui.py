@@ -311,14 +311,14 @@ def test_continue_button_only_from_m_up_and_the_title_shrinks_to_fit_two_lines()
     model = build_card(_book("in_progress"), key="k", bid="b", has_continue=True)
     small = BookCard(model, card_w=110, cover_h=162, show_continue=False)
     large = BookCard(model, card_w=180, cover_h=260)
-    stacks = {card: card.control.content.content.controls[0] for card in (small, large)}
+    stacks = {card: card.control.content.content.content.controls[0] for card in (small, large)}
     assert not [c for c in stacks[small].controls if c.key == "continue"]
     assert [c for c in stacks[large].controls if c.key == "continue"]
     unread = build_card(_book("in_progress"), key="unread", bid="u", can_read=True)
     unread_large = BookCard(unread, card_w=180, cover_h=260)
-    unread_stack = unread_large.control.content.content.controls[0]
+    unread_stack = unread_large.control.content.content.content.controls[0]  # right-click detector > Semantics > Column
     assert next(c for c in unread_stack.controls if c.key == "continue").content.tooltip == "Start reading"
-    title = large.control.content.content.controls[1]
+    title = large.control.content.content.content.controls[1]
     assert title.key == "title" and title.size == large.title_size() and title.max_lines == 2
 
 

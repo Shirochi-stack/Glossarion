@@ -12,6 +12,11 @@ import time
 import re
 import hashlib
 import json
+import shlex
+import shutil
+import stat
+import tempfile
+import zipfile
 from urllib.parse import quote, urlparse, urljoin
 from datetime import datetime, timezone
 from typing import Any, Optional, Dict, Tuple, List
@@ -19,7 +24,11 @@ from typing import Any, Optional, Dict, Tuple, List
 import requests
 from packaging import version
 
-__all__ = ["UpdateCoreMixin", "HeadlessUpdateChecker", "UpdateVerificationError", "UpdateCancelled"]
+__all__ = ["UpdateCoreMixin", "HeadlessUpdateChecker", "UpdateVerificationError", "UpdateCancelled",
+           "safe_extract_zip", "handoff_script", "write_handoff_script", "handoff_command", "frozen_child_env",
+           "update_test_feed", "under_test_feed", "pretend_current_version", "selftest_requested",
+           "selftest_marker_path", "selftest_progress", "write_relaunch_record", "take_relaunch_record",
+           "write_selftest_marker"]
 
 
 class UpdateVerificationError(ValueError):
@@ -148,7 +157,51 @@ class UpdateCoreMixin:
         return 'unknown'
 
     GITLAB_API_URL = "https://gitlab.com/api/v4/projects/87623444"
-    INSTALLABLE_SUFFIXES = ('.exe', '.dmg', '.appimage', '.deb', '.tar.gz')
+    # .zip: the PyInstaller Linux builds (Z_Glossarion[_NoCuda|_TurboLite]_v<ver>_Linux.zip, one binary
+    # inside, build-linux.yml "Create Linux ZIP"); a zip for any other platform is never installable here.
+    INSTALLABLE_SUFFIXES = ('.exe', '.dmg', '.appimage', '.deb', '.tar.gz', '.zip')
+    #: The Flet app's desktop builds (X_Glossarion_Flet_Mini_v<ver>_<platform>, build-flet-mini.yml) update
+    #: through the Flet app's own updater (mobile services/updates.py), never through the PySide one.
+    FLET_MINI_MARKER = 'flet_mini'
+
+    @classmethod
+    def _is_flet_mini_asset(cls, asset_name: str) -> bool:
+        normalised = re.sub(r'[\s.\-]+', '_', str(asset_name or '').lower())
+        return cls.FLET_MINI_MARKER in normalised
+
+    @classmethod
+    def _installable_asset_name(cls, asset_name: str) -> bool:
+        """A PySide desktop installer or package: an installable suffix, never a Flet Mini file, and a
+        .zip only for Linux (the Windows Structured zip and other zips are not installers)."""
+        name_lower = str(asset_name or '').lower()
+        if not name_lower.endswith(cls.INSTALLABLE_SUFFIXES) or cls._is_flet_mini_asset(asset_name):
+            return False
+        if name_lower.endswith('.zip') and cls._asset_platform(asset_name) != 'linux':
+            return False
+        return True
+
+    @staticmethod
+    def _asset_variant(asset_name: str) -> str:
+        """The build variant a PySide release file carries (the Update dialog's label): OmegaLite,
+        SuperLite, TurboLite, NoCuda (Manga), Lite, Standard, else the file name."""
+        fname_lower = str(asset_name or '').lower()
+        if 'omegalite' in fname_lower:
+            return "OmegaLite"
+        if 'superlite' in fname_lower:
+            return "SuperLite"
+        if 'turbolite' in fname_lower:
+            return "TurboLite"
+        if 'nocuda' in fname_lower or fname_lower.startswith('n_'):
+            return "NoCuda (Manga)"
+        if 'lite' in fname_lower and (fname_lower.startswith('l_') or fname_lower.endswith('.dmg')):
+            return "Lite"
+        first_letter = asset_name[0].upper() if asset_name else ''
+        if first_letter == 'G':
+            return "Standard"
+        # Linux zips carry a Z_ prefix: Z_Glossarion_v<ver>_Linux.zip is the Standard build
+        if re.match(r'z_glossarion_v\d', fname_lower) and fname_lower.endswith('_linux.zip'):
+            return "Standard"
+        return asset_name
 
     @staticmethod
     def _release_version(tag):
@@ -162,13 +215,36 @@ class UpdateCoreMixin:
 
     @staticmethod
     def _https_url(url):
+        if under_test_feed(url):  # the CI update test's loopback / local feed (update_test_feed)
+            return str(url)
         parts = urlparse(str(url))
         if parts.scheme != 'https' or not parts.hostname or parts.username or parts.password:
             raise UpdateVerificationError('Update URLs must use HTTPS without embedded credentials.')
         return str(url)
 
     @classmethod
+    def _download_url_allowed(cls, url):
+        """A release file URL the downloader may fetch: HTTPS, or under the active test feed."""
+        try:
+            cls._https_url(url)
+            return True
+        except UpdateVerificationError:
+            return False
+
+    @staticmethod
+    def _latest_release_url():
+        feed = update_test_feed()
+        return feed + TEST_FEED_LATEST if feed else UpdateCoreMixin.GITHUB_LATEST_URL
+
+    @staticmethod
+    def _release_list_url(count):
+        feed = update_test_feed()
+        return feed + TEST_FEED_RELEASES if feed else UpdateCoreMixin.GITHUB_API_URL + '?per_page=' + str(count)
+
+    @classmethod
     def _asset_url(cls, url, provider):
+        if under_test_feed(url):
+            return str(url)
         cls._https_url(url)
         parts = urlparse(url)
         hosts = ('github.com', 'api.github.com') if provider == 'github' else ('gitlab.com',)
@@ -190,6 +266,12 @@ class UpdateCoreMixin:
             deadline = getattr(self, '_update_check_deadline', None)
             remaining = max(0.1, deadline - time.monotonic()) if deadline is not None else None
             timeout = (min(3, remaining), min(5, remaining)) if remaining is not None else (10, 30)
+            if update_test_feed():
+                # The update test reaches its own feed only: no GitHub, no GitLab, no redirect elsewhere.
+                if not under_test_feed(url):
+                    raise UpdateVerificationError('The update test feed allows only its own loopback/local URLs.')
+                if urlparse(str(url)).scheme == 'file':
+                    return _LocalFileResponse(url)
             self._https_url(url)
             response = requests.get(url, headers={'User-Agent': 'Glossarion-Updater',
                                                  'Accept': accept},
@@ -227,7 +309,8 @@ class UpdateCoreMixin:
     @staticmethod
     def _can_fallback(exc):
         # A certificate failure or bad checksum is a hard stop, never an outage workaround.
-        if isinstance(exc, (UpdateVerificationError, requests.exceptions.SSLError)):
+        # The update test feed never falls back to the GitLab mirror (no network beyond the feed).
+        if update_test_feed() or isinstance(exc, (UpdateVerificationError, requests.exceptions.SSLError)):
             return False
         if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
             return True
@@ -334,7 +417,7 @@ class UpdateCoreMixin:
         try:
             if getattr(self, '_release_provider', 'github') == 'gitlab':
                 return self._gitlab_releases(count)
-            raw = self._json(self.GITHUB_API_URL + '?per_page=' + str(count))
+            raw = self._json(self._release_list_url(count))
             if not isinstance(raw, list):
                 raise ValueError('Invalid GitHub release list.')
             releases = []
@@ -355,7 +438,7 @@ class UpdateCoreMixin:
         mirror, retries, last_exc = None, 3, None
         for attempt in range(4):
             try:
-                return self._json(self.GITHUB_LATEST_URL), None, None
+                return self._json(self._latest_release_url()), None, None
             except (requests.RequestException, ValueError) as exc:
                 if not self._can_fallback(exc):
                     raise
@@ -392,7 +475,7 @@ class UpdateCoreMixin:
                     raise github_exc
                 release = self._normalise_release(latest, 'github')
                 self._release_provider = 'github'
-                if (getattr(self, '_build_variant', '') != 'Mobile'
+                if (getattr(self, '_build_variant', '') != 'Mobile' and not update_test_feed()
                         and self._release_version(release['tag_name']) > self._release_version(self.CURRENT_VERSION)
                         and (force_show or release['tag_name'] not in self.main_gui.config.get('skipped_versions', []))
                         and not any(self._compatible_update_asset(a) for a in release['assets'])):
@@ -438,9 +521,29 @@ class UpdateCoreMixin:
         name = asset.get('name', '')
         arch = self._asset_arch(name)
         current_arch = self._detect_arch()
-        return (self._safe_asset_name(name) and name.lower().endswith(self.INSTALLABLE_SUFFIXES)
+        return (self._safe_asset_name(name) and self._installable_asset_name(name)
                 and self._asset_platform(name) == self._detect_platform()
                 and (arch == 'unknown' or current_arch == 'unknown' or arch == current_arch))
+
+    def _pick_update_asset(self, release):
+        """The release file the Update dialog selects by default: of the installable files (at least 60 MB) for
+        this platform and CPU, the one of the running build variant, else the first. None when there is none."""
+        platform, current_arch = self._detect_platform(), self._detect_arch()
+        variant = str(getattr(self, '_build_variant', '') or '').replace(' ', '')
+        first = None
+        for asset in (release or {}).get('assets', []):
+            name = asset.get('name', '')
+            if not (self._installable_asset_name(name) and self._eligible_update_asset(asset)
+                    and self._asset_platform(name) == platform):
+                continue
+            arch = self._asset_arch(name)
+            if not (current_arch == 'unknown' or arch == 'unknown' or arch == current_arch):
+                continue
+            if self._asset_variant(name).replace(' (Manga)', '').replace(' ', '') == variant:
+                return asset
+            if first is None:
+                first = asset
+        return first
 
     def _prepare_update_asset(self, asset, release):
         """Resolve SHA-256 before downloading. Missing metadata is never size-only success."""
@@ -572,6 +675,420 @@ class UpdateCoreMixin:
         self.main_gui.save_config(show_message=False)
         return version_tag
 
+    @classmethod
+    def _linux_update_plan(cls, update_zip, current_exe, pid):
+        """Frozen PySide Linux builds (one PyInstaller onefile binary; build-linux.yml zips it alone as
+        Z_Glossarion*_v<ver>_Linux.zip): unpack the verified zip next to the running binary as
+        ``<new name>.new`` (executable) and write the hand-off script (``update_glossarion.sh`` beside it)
+        that, once this process (``pid``) has exited, moves the new binary into place, removes the old
+        binary when the new one has another name (each version carries its number) and the zip, and starts
+        the new binary. Nothing is launched here. Returns ``script_path``, ``staged``, ``target``, ``launch``."""
+        directory = os.path.dirname(os.path.abspath(current_exe))
+        staging = tempfile.mkdtemp(prefix='.glossarion-update-', dir=directory)
+        try:
+            safe_extract_zip(update_zip, staging)
+            files = [os.path.join(root, name) for root, _dirs, names in os.walk(staging) for name in names]
+            if len(files) != 1 or 'glossarion' not in os.path.basename(files[0]).casefold():
+                raise UpdateVerificationError('The Linux update zip must hold exactly one Glossarion binary.')
+            name = os.path.basename(files[0])
+            if not cls._safe_asset_name(name):
+                raise UpdateVerificationError('Unsafe binary name in the Linux update zip.')
+            target = os.path.join(directory, name)
+            staged = target + '.new'
+            os.replace(files[0], staged)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        os.chmod(staged, 0o755)
+        remove = []
+        if os.path.normcase(os.path.abspath(current_exe)) != os.path.normcase(os.path.abspath(target)):
+            remove.append(os.path.abspath(current_exe))
+        remove.append(os.path.abspath(update_zip))
+        script_path = write_handoff_script('linux', directory, pid, [(staged, target)], [target], remove=remove)
+        return {'script_path': script_path, 'staged': staged, 'target': target, 'launch': target}
+
+
+# ---------------------------------------------------------------- install hand-off (frozen desktop builds)
+#: The hand-off waits this long for the app to exit before it gives up (the update stays staged).
+HANDOFF_WAIT_SECONDS = 90
+
+
+def safe_extract_zip(zip_path, dest):
+    """Extract a verified release zip into ``dest``: no absolute, drive or parent paths; Unix modes are kept
+    (the executable bit of a Linux binary) and symlinks are restored when they point inside ``dest`` (a Linux
+    bundle's libraries). Returns the top-level names in archive order."""
+    dest = os.path.abspath(dest)
+    os.makedirs(dest, exist_ok=True)
+    tops = []
+    with zipfile.ZipFile(zip_path) as archive:
+        for info in archive.infolist():
+            name = info.filename.replace('\\', '/')
+            parts = [part for part in name.split('/') if part not in ('', '.')]
+            if not parts or name.startswith('/') or re.match(r'^[A-Za-z]:', name) or '..' in parts:
+                raise UpdateVerificationError(f'Unsafe path in the update archive: {info.filename!r}')
+            target = os.path.join(dest, *parts)
+            if parts[0] not in tops:
+                tops.append(parts[0])
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                link = archive.read(info).decode('utf-8')
+                resolved = os.path.normpath(os.path.join(os.path.dirname(target), link))
+                if os.path.isabs(link) or not (resolved == dest or resolved.startswith(dest + os.sep)):
+                    raise UpdateVerificationError(f'Unsafe link in the update archive: {info.filename!r}')
+                if os.name == 'nt':
+                    raise UpdateVerificationError('The update archive holds a symlink, which Windows builds never do.')
+                os.symlink(link, target)
+                continue
+            with archive.open(info) as source, open(target, 'wb') as out:
+                shutil.copyfileobj(source, out, 1024 * 1024)
+            if os.name != 'nt' and mode & 0o777:
+                os.chmod(target, mode & 0o777)
+    return tops
+
+
+def _batch_path(path):
+    return str(path).replace('%', '%%')
+
+
+def handoff_script(platform, pid, swaps, launch, remove=(), wait_seconds=HANDOFF_WAIT_SECONDS, log_path=None):
+    """The script that finishes an update after the app (process ``pid``) has exited: a batch file for
+    ``platform`` 'windows', else a POSIX sh script (Linux, macOS).
+
+    ``swaps``: ``(staged, target)`` files or folders; the target moves aside to ``<target>.old``, the staged
+    copy takes its place and the old copy is removed (put back when the move fails, and then nothing else
+    changes). ``remove``: paths deleted after every swap worked. ``launch``: the argv started at the end
+    (detached), also after a failed swap (the old app is back in place). The script deletes itself.
+    ``log_path``: a file the script writes what it does to (started afresh each run; it stays afterwards)."""
+    swaps = [(str(staged), str(target)) for staged, target in swaps]
+    pid = int(pid)
+    if platform == 'windows':
+        q = lambda path: '"' + _batch_path(path) + '"'
+        clean_count = [0]
+        # System tools by full path: a PATH with Git's or MSYS's usr/bin first finds their Unix `find`, which
+        # takes " <pid> " for a folder, fails, and the script would think the app had exited at once.
+        tasklist, find, ping = (rf'"%SystemRoot%\System32\{name}.exe"' for name in ('tasklist', 'find', 'ping'))
+        # The moves' messages go to the log; the started app never inherits the log (no redirect on `start`).
+        sink = f'>>{q(log_path)} 2>&1' if log_path else '>nul 2>&1'
+
+        def note(text, first=False):
+            return [f'{">" if first else ">>"}{q(log_path)} echo [%date% %time%] {text}'] if log_path else []
+
+        def clean(path):
+            # Retried: an antivirus scan or a closing process holds new / just-used files for a few seconds,
+            # and a .old copy left behind would block the next update's swap.
+            label = f'clean{clean_count[0]}'
+            clean_count[0] += 1
+            return ['set "tries=0"', f':{label}', f'rmdir /s /q {q(path)} >nul 2>&1', f'del /f /q {q(path)} >nul 2>&1',
+                    f'if not exist {q(path)} goto {label}_done', 'set /a tries+=1',
+                    f'if %tries% GEQ 15 goto {label}_done', f'{ping} -n 3 127.0.0.1 >nul', f'goto {label}',
+                    f':{label}_done'] + ([f'if exist {q(path)} >>{q(log_path)} echo [%date% %time%] could not remove '
+                                         f'{q(path)}'] if log_path else [])
+
+        lines = ['@echo off', 'setlocal DisableDelayedExpansion'] + note(
+            f'Glossarion update hand-off: waiting for process {pid} to exit', first=True) + [
+                 'set "swapped=0"', 'set "waited=0"', ':wait_app',
+                 f'{tasklist} /FI "PID eq {pid}" /NH 2>nul | {find} " {pid} " >nul', 'if errorlevel 1 goto app_closed',
+                 'set /a waited+=1', f'if %waited% GEQ {int(wait_seconds)} goto app_running',
+                 f'{ping} -n 2 127.0.0.1 >nul', 'goto wait_app', ':app_running'] + note(
+            f'process {pid} is still running after {int(wait_seconds)} s') + [
+                 'goto update_failed', ':app_closed'] + note(f'process {pid} has exited')
+        for index, (staged, target) in enumerate(swaps):
+            old = target + '.old'
+            lines += [f'if not exist {q(target)} goto swap{index}_move'] + clean(old) + [
+                'set "tries=0"', f':swap{index}_aside',
+                f'move /y {q(target)} {q(old)} {sink}', f'if not errorlevel 1 goto swap{index}_move',
+                'set /a tries+=1', 'if %tries% GEQ 15 goto update_failed', f'{ping} -n 3 127.0.0.1 >nul',
+                f'goto swap{index}_aside', f':swap{index}_move'] + note(f'moving {q(staged)} to {q(target)}') + [
+                f'move /y {q(staged)} {q(target)} {sink}',
+                f'if errorlevel 1 goto swap{index}_restore', f'goto swap{index}_done', f':swap{index}_restore'] + note(
+                f'could not move {q(staged)}; putting the old app back') + [
+                f'if exist {q(old)} move /y {q(old)} {q(target)} {sink}', 'goto update_failed',
+                f':swap{index}_done']
+        lines += ['set "swapped=1"', 'goto launch_app', ':update_failed',
+                  'echo The update could not be applied; the old version was kept.'] + note(
+            'the update could not be applied; the old version was kept') + [':launch_app']
+        if launch:
+            command = ' '.join(q(arg) for arg in launch)
+            lines += note(f'starting {command}') + ['start "" ' + command]
+            if log_path:
+                lines.append(f'if errorlevel 1 >>{q(log_path)} echo [%date% %time%] start failed (error %errorlevel%)')
+        # The old copies and the staging files go after the new version has started, and only after a swap worked
+        lines.append('if not "%swapped%"=="1" goto finish')
+        for _staged, target in swaps:
+            lines += clean(target + '.old')
+        for path in remove:
+            lines += clean(path)
+        lines += [':finish'] + note('finished') + ['(goto) 2>nul & del "%~f0"', '']
+        return '\r\n'.join(lines)
+    q = shlex.quote
+    lines = ['#!/bin/sh', '# Glossarion update hand-off: runs after the app exits, then deletes itself.']
+    if log_path:
+        # Everything below goes to the log (a log that cannot be written leaves the output where it was)
+        lines += [f'if ( : > {q(log_path)} ) 2>/dev/null; then exec >> {q(log_path)} 2>&1; fi',
+                  f'echo "$(date "+%F %T") Glossarion update hand-off: waiting for process {pid} to exit"']
+    lines += [f'pid={pid}', 'waited=0', 'while kill -0 "$pid" 2>/dev/null; do', '  waited=$((waited + 1))',
+              f'  if [ "$waited" -ge {int(wait_seconds) * 2} ]; then',
+              '    echo "Glossarion did not exit; the update was not applied." >&2', '    rm -f "$0"', '    exit 1',
+              '  fi', '  sleep 0.5', 'done', 'ok=1']
+    if log_path:
+        lines += ['echo "$(date "+%F %T") process $pid has exited"', 'set -x']
+    for staged, target in swaps:
+        old = target + '.old'
+        lines += ['if [ "$ok" = 1 ]; then',
+                  f'  if [ -e {q(target)} ] || [ -L {q(target)} ]; then',
+                  f'    rm -rf {q(old)}', f'    mv -f {q(target)} {q(old)} || ok=0', '  fi', 'fi',
+                  'if [ "$ok" = 1 ]; then',
+                  f'  if mv -f {q(staged)} {q(target)}; then', f'    rm -rf {q(old)}',
+                  f'    [ "$(uname -s)" = Darwin ] && xattr -dr com.apple.quarantine {q(target)} 2>/dev/null',
+                  '  else', '    ok=0', f'    [ -e {q(old)} ] && mv -f {q(old)} {q(target)}', '  fi', 'fi']
+    if remove:
+        lines += ['if [ "$ok" = 1 ]; then'] + [f'  rm -rf {q(path)}' for path in remove] + ['fi']
+    lines.append('[ "$ok" = 1 ] || echo "The update could not be applied; the old version was kept." >&2')
+    if launch:
+        lines.append('nohup ' + ' '.join(q(arg) for arg in launch) + ' >/dev/null 2>&1 &')
+    if log_path:
+        lines += ['set +x', 'echo "$(date "+%F %T") finished (started process $!)"']
+    lines += ['rm -f "$0"', '']
+    return '\n'.join(lines)
+
+
+def write_handoff_script(platform, directory, pid, swaps, launch, remove=(), wait_seconds=HANDOFF_WAIT_SECONDS,
+                         log_path=None):
+    """Write :func:`handoff_script` to ``directory`` (``update_glossarion.bat`` / ``.sh``, owner-only
+    executable on POSIX) and return its path. The caller starts it detached and exits."""
+    script = handoff_script(platform, pid, swaps, launch, remove=remove, wait_seconds=wait_seconds, log_path=log_path)
+    path = os.path.join(directory, 'update_glossarion.bat' if platform == 'windows' else 'update_glossarion.sh')
+    with open(path, 'w', encoding='utf-8', newline='') as stream:
+        stream.write(script)
+    if platform != 'windows':
+        os.chmod(path, 0o700)
+    return path
+
+
+def frozen_child_env(env=None):
+    """The environment for a program a frozen (PyInstaller) build starts that must not use the bundle's
+    libraries: the update hand-off and the relaunched app. PyInstaller points ``LD_LIBRARY_PATH`` (Linux) /
+    ``DYLD_LIBRARY_PATH`` (macOS) at its ``_MEI`` folder, which the exiting app deletes; the user's own value is
+    kept in ``<name>_ORIG`` (restored here) or there was none (removed). ``PYINSTALLER_RESET_ENVIRONMENT=1``
+    makes the relaunched onefile build extract afresh instead of reusing the old folder."""
+    env = dict(os.environ if env is None else env)
+    for name in ('LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH'):
+        original = env.pop(name + '_ORIG', None)
+        if original is not None:
+            env[name] = original
+        else:
+            env.pop(name, None)
+    env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+    return env
+
+
+def handoff_command(platform, script_path):
+    """The argv that runs a written hand-off script."""
+    return ['cmd.exe', '/c', str(script_path)] if platform == 'windows' else ['/bin/sh', str(script_path)]
+
+
+# ---------------------------------------------------------------- update end-to-end test (CI only)
+# The CI update test (src/mobile/ci/updater_e2e.py) runs a built app's real update path against a feed it serves
+# itself. Only the test sets these variables; the apps never set them, and without them nothing below changes
+# what the updater does.
+#: A loopback URL (http://127.0.0.1|localhost|[::1][:port]/...) or a local folder / file:// URL holding
+#: latest.json (one release in GitHub's API shape) and releases.json (a list). Any other value is ignored.
+TEST_FEED_ENV = 'GLOSSARION_UPDATE_TEST_FEED'
+#: With an accepted feed: the version the app pretends to run (the update check compares against it).
+TEST_VERSION_ENV = 'GLOSSARION_UPDATE_TEST_VERSION'
+#: '1' (or the PySide app's --update-selftest switch): check, pick, download, verify, install and restart
+#: without asking, then the restarted app writes the marker file and exits. Needs an accepted feed.
+SELFTEST_ENV = 'GLOSSARION_UPDATE_SELFTEST'
+SELFTEST_FLAG = '--update-selftest'
+#: The absolute path of the marker file the restarted app writes (JSON, see write_selftest_marker).
+SELFTEST_MARKER_ENV = 'GLOSSARION_UPDATE_SELFTEST_MARKER'
+#: Set by the self-test before it starts the hand-off, so a restarted app that inherits the environment never
+#: installs again (the macOS app restarted through `open` inherits nothing and reads the relaunch record).
+SELFTEST_PHASE_ENV = 'GLOSSARION_UPDATE_SELFTEST_PHASE'
+TEST_FEED_LATEST = 'latest.json'
+TEST_FEED_RELEASES = 'releases.json'
+#: The self-test's note for the restarted app, written beside it (PySide: next to the executable; Flet Mini:
+#: its data folder) right before the hand-off starts.
+RELAUNCH_RECORD = 'update_selftest_relaunch.json'
+#: A relaunch record older than this is stale (an aborted run) and ignored.
+RELAUNCH_RECORD_MAX_AGE = 900
+_LOOPBACK_HOSTS = ('127.0.0.1', 'localhost', '::1')
+
+
+def update_test_feed(environ=None):
+    """The accepted test feed as a base URL ending in '/', else None. Accepted: http on a loopback host (no
+    credentials), or an existing local folder (a path or a file:// URL without a host). Everything else, an
+    https URL or another host included, is ignored, so the normal updater stays in force."""
+    raw = str((os.environ if environ is None else environ).get(TEST_FEED_ENV) or '').strip()
+    if not raw:
+        return None
+    if os.path.isabs(raw):
+        path = raw
+    else:
+        try:
+            parts = urlparse(raw)
+            host, _port = parts.hostname, parts.port
+        except ValueError:
+            return None
+        if parts.scheme == 'http':
+            if host not in _LOOPBACK_HOSTS or parts.username or parts.password or parts.query or parts.fragment:
+                return None
+            return raw if raw.endswith('/') else raw + '/'
+        if parts.scheme != 'file' or parts.netloc not in ('', 'localhost'):
+            return None
+        from urllib.request import url2pathname
+        path = url2pathname(parts.path)
+    path = os.path.abspath(path)
+    if not os.path.isdir(path):
+        return None
+    import pathlib
+    return pathlib.Path(path).as_uri().rstrip('/') + '/'
+
+
+def under_test_feed(url, environ=None):
+    """``url`` lies under the accepted test feed (same scheme, host and port; a path below the feed's, no ``..``)."""
+    feed = update_test_feed(environ)
+    if not feed or not isinstance(url, str):
+        return False
+    try:
+        base, target = urlparse(feed), urlparse(url)
+        same_origin = (base.scheme, base.hostname, base.port) == (target.scheme, target.hostname, target.port)
+    except ValueError:
+        return False
+    segments = target.path.split('/')
+    return (same_origin and not target.username and not target.password and '..' not in segments
+            and '%2e' not in target.path.lower() and target.path.startswith(base.path))
+
+
+def pretend_current_version(real_version, environ=None):
+    """The version the update check compares against: GLOSSARION_UPDATE_TEST_VERSION while a test feed is
+    accepted (and the value is a version), else ``real_version``."""
+    environ = os.environ if environ is None else environ
+    pretend = str(environ.get(TEST_VERSION_ENV) or '').strip()
+    if pretend and update_test_feed(environ):
+        try:
+            version.Version(pretend.removeprefix('v'))
+            return pretend.removeprefix('v')
+        except version.InvalidVersion:
+            pass
+    return real_version
+
+
+def selftest_requested(argv=None, environ=None):
+    """The update self-test switch is on (--update-selftest or GLOSSARION_UPDATE_SELFTEST=1)."""
+    environ = os.environ if environ is None else environ
+    return SELFTEST_FLAG in (sys.argv if argv is None else argv) or str(environ.get(SELFTEST_ENV) or '') == '1'
+
+
+def selftest_marker_path(environ=None):
+    """The marker path of an update self-test: absolute, with an accepted feed; else None."""
+    environ = os.environ if environ is None else environ
+    marker = str(environ.get(SELFTEST_MARKER_ENV) or '').strip()
+    return marker if marker and os.path.isabs(marker) and update_test_feed(environ) else None
+
+
+def _write_json(path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    temp = path + '.tmp'
+    with open(temp, 'w', encoding='utf-8') as stream:
+        json.dump(data, stream, indent=1, sort_keys=True)
+    os.replace(temp, path)
+
+
+def selftest_progress(marker, step, **details):
+    """Append a step of the installing (first) app to ``<marker>.first.json`` (what the CI log shows on a failure)."""
+    path = marker + '.first.json'
+    try:
+        with open(path, encoding='utf-8') as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        data = {'pid': os.getpid(), 'steps': []}
+    data['steps'].append(dict(details, step=step, at=round(time.time(), 3)))
+    _write_json(path, data)
+
+
+def write_relaunch_record(directory, marker, updated_from, asset_name, tag):
+    """The self-test's note for the restarted app (see :data:`RELAUNCH_RECORD`); returns its path."""
+    path = os.path.join(directory, RELAUNCH_RECORD)
+    _write_json(path, {'schema': 1, 'marker': marker, 'updated_from': str(updated_from), 'asset': str(asset_name),
+                       'tag': str(tag), 'pid': os.getpid(), 'written_at': time.time()})
+    return path
+
+
+def take_relaunch_record(directory):
+    """Read and delete the relaunch record in ``directory``: the record when it is fresh, written by another
+    process and names an absolute marker; else None (a stale or foreign file is removed too)."""
+    if not directory:
+        return None
+    path = os.path.join(directory, RELAUNCH_RECORD)
+    try:
+        with open(path, encoding='utf-8') as stream:
+            record = json.load(stream)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        record = None
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    try:
+        fresh = 0 <= time.time() - float(record['written_at']) <= RELAUNCH_RECORD_MAX_AGE
+        if fresh and int(record['pid']) != os.getpid() and os.path.isabs(str(record['marker'])):
+            return record
+    except (TypeError, KeyError, ValueError):
+        pass
+    return None
+
+
+def write_selftest_marker(marker, record, version_text, executable=None, **details):
+    """The restarted app's proof: its version, pid and executable, whether the update's relaunch record was
+    there (``launched_by_updater``), and what the record says (the version it updated from, the release file
+    and tag, the installing app's pid)."""
+    record = record or {}
+    data = dict(details, version=str(version_text), pid=os.getpid(),
+                executable=os.path.abspath(executable or sys.executable or ''),
+                launched_by_updater=bool(record), updated_from=record.get('updated_from'),
+                asset=record.get('asset'), tag=record.get('tag'), installer_pid=record.get('pid'),
+                written_at=time.time())
+    _write_json(marker, data)
+    return data
+
+
+class _LocalFileResponse:
+    """The part of ``requests.Response`` the downloader uses, for a file:// URL under a local test feed."""
+
+    status_code = 200
+
+    def __init__(self, url):
+        from urllib.request import url2pathname
+        self.path = url2pathname(urlparse(url).path)
+        if not os.path.isfile(self.path):
+            response = requests.Response()
+            response.status_code, response.url = 404, url
+            raise requests.HTTPError(f'404 test feed file not found: {url}', response=response)
+        self.headers = {'Content-Length': str(os.path.getsize(self.path))}
+        self._stream = open(self.path, 'rb')
+
+    def iter_content(self, chunk_size=65536):
+        return iter(lambda: self._stream.read(chunk_size), b'')
+
+    def raise_for_status(self):
+        return None
+
+    def close(self):
+        self._stream.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
 
 class HeadlessUpdateChecker(UpdateCoreMixin):
     """The ``UpdateCoreMixin`` host without a GUI (the mobile About > Updates screen, tests).
@@ -588,4 +1105,4 @@ class HeadlessUpdateChecker(UpdateCoreMixin):
         self._last_check_time = self.main_gui.config.get('last_update_check_time', 0)
         self._check_cache_duration = 1800  # Cache for 30 minutes
         self._build_variant = build_variant if build_variant is not None else self._detect_build_variant()
-        self.CURRENT_VERSION = str(current_version or "0.0.0")
+        self.CURRENT_VERSION = pretend_current_version(str(current_version or "0.0.0"))

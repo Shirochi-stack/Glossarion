@@ -38,6 +38,8 @@ from typing import Any, Mapping, Optional
 
 import flet as ft
 
+from glossarion_mobile.ui.responsive import is_wide
+
 from glossarion_mobile.services.library import CoreMissing, Poller, book_identity
 from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components import surface
@@ -138,6 +140,7 @@ def run_wait_reason(view: Any, bid: str, book: Mapping[str, Any], *, folder: Opt
 
 
 class BookPageScreen(Screen):
+    content_width = "full"  # master-detail on desktop windows (Overview | tabs)
     def __init__(self, match: Any, ctx: LibraryContext) -> None:
         super().__init__(match)
         self.ctx = ctx
@@ -334,7 +337,7 @@ class BookPageScreen(Screen):
         leaving the wide layout from it). The Overview uses two columns on a large phone in landscape."""
         if getattr(self, "layout_slot", None) is not None:
             self.overview.apply_layout(size_class)
-        wide = getattr(size_class, "value", size_class) == "wide"
+        wide = is_wide(size_class)
         if getattr(self, "layout_slot", None) is None or wide == self.wide:
             return
         self._arrange(wide, self.current_tab)

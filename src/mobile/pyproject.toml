@@ -131,7 +131,9 @@ copyright = "Copyright (C) 2026 Glossarion contributors"
 bundle_id = "com.glossarion.app"
 # ebooklib 0.18 ships only an sdist; langdetect 1.0.9 ships only a py2 wheel.
 source_packages = ["langdetect", "ebooklib"]
-dev_packages = { "flet-glossarion-native" = "extensions/flet_glossarion_native" }
+# flet-glossarion-webview-windows is listed only in [tool.flet.windows].dependencies (flet build replaces a
+# dev package only where it is a dependency), so Android and iOS never build it.
+dev_packages = { "flet-glossarion-native" = "extensions/flet_glossarion_native", "flet-glossarion-webview-windows" = "extensions/flet_glossarion_webview_windows" }
 
 [tool.flet.app]
 path = "app"
@@ -278,4 +280,59 @@ UTImportedTypeDeclarations = [
   { UTTypeIdentifier = "com.glossarion.app.ass", UTTypeConformsTo = ["public.plain-text"], UTTypeDescription = "ASS/SSA", UTTypeTagSpecification = { "public.filename-extension" = ["ass", "ssa"] } },
   { UTTypeIdentifier = "com.glossarion.app.sdlxliff", UTTypeConformsTo = ["public.xml"], UTTypeDescription = "SDLXLIFF", UTTypeTagSpecification = { "public.filename-extension" = ["sdlxliff"] } },
   { UTTypeIdentifier = "com.glossarion.app.xliff", UTTypeConformsTo = ["public.xml"], UTTypeDescription = "XLIFF", UTTypeTagSpecification = { "public.filename-extension" = ["xliff", "xlf"] } },
+]
+
+# Flet Mini: the same app as a minimalist alternate desktop GUI ("Glossarion Mobile for Windows / macOS /
+# Linux"; the PySide6 GUI stays the main desktop app). Built by .github/workflows/build-flet-mini.yml with
+# `flet build windows|macos|linux`; src/mobile/README.md "Flet Mini". Every package of the phone builds ships
+# here too; only the Qualcomm NPU files stay out (the Android arm64 engine's Hexagon backend: Android
+# hardware + the Hexagon SDK licence, README "NPU (Snapdragon)"). Desktop pip installs natively (no
+# --platform), so these resolve from PyPI's desktop wheels except:
+#   * llama-cpp-python: the built-in engine, the same pin and patch as the phones, CPU builds of our own
+#     (GGML_NATIVE=OFF; Metal in the macOS build): mobile-wheels.yml platform=windows|macos|linux, handed
+#     to flet build through PIP_FIND_LINKS (.github/actions/mobile-wheelhouse);
+#   * psutil: free RAM for the on-device model checks (every use is guarded);
+#   * RapidOCR (manga OCR) as on Android/iOS;
+#   * Windows only, flet-glossarion-webview-windows: the Reader / QA report / SDLXLIFF Notepad / hidden-page
+#     WebView (WebView2 through the webview_windows Flutter plugin; flet-webview draws nothing on Windows).
+#     macOS keeps flet-webview (WKWebView). Linux has no maintained embeddable WebKitGTK plugin for
+#     Flutter 3.44 / flet 1.0.3, so the Reader uses its lightweight view there (README "Flet Mini").
+# flet-secure-storage, flet-permission-handler, flet-audio and flet-video come from [project].dependencies and
+# have desktop implementations (flutter_secure_storage, permission_handler, audioplayers, media_kit);
+# flet-glossarion-native builds on every platform: on the desktop it posts the app's notifications as real OS
+# notifications (Windows toasts and Linux D-Bus notifications through flutter_local_notifications_windows /
+# _linux, macOS UserNotifications in its macOS plugin) and every other phone service keeps the app's stand-in
+# (services/native.py: background work just runs, no share sheet, no camera).
+# Desktop keeps the site-packages sources (a larger download, no APK size limit there): some packages read their
+# own .py files at import (opencv's loader runs cv2/config*.py), which compile.packages would delete.
+[tool.flet.windows]
+compile = { packages = false }
+dependencies = [
+  "psutil==7.2.2",
+  "websocket-client==1.9.0",                   # cdp_browser: the Chrome / Edge DevTools logins and hidden pages
+  "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
+  "llama-cpp-python==0.3.37",                  # built-in engine, see [tool.flet.android]
+  "flet-glossarion-webview-windows==0.1.0",    # in-repo extension (dev_packages)
+]
+
+# Apple silicon only: serious_python installs one site-packages per macOS arch, and the engine wheel (and
+# some index wheels) exist for arm64 only, so an Intel slice would build llama-cpp-python from source as arm64.
+[tool.flet.macos]
+compile = { packages = false }  # see [tool.flet.windows]
+target_arch = ["arm64"]
+dependencies = [
+  "psutil==7.2.2",
+  "websocket-client==1.9.0",                   # cdp_browser: the Chrome / Edge DevTools logins and hidden pages
+  "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
+  "llama-cpp-python==0.3.37",                  # built-in engine, see [tool.flet.android]
+]
+
+[tool.flet.linux]
+compile = { packages = false }  # see [tool.flet.windows]
+categories = ["Office", "Utility"]
+dependencies = [
+  "psutil==7.2.2",
+  "websocket-client==1.9.0",                   # cdp_browser: the Chrome / Edge DevTools logins and hidden pages
+  "rapidocr-onnxruntime==1.2.3", "pyclipper==1.4.0", "shapely==2.1.2",
+  "llama-cpp-python==0.3.37",                  # built-in engine, see [tool.flet.android]
 ]

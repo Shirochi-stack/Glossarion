@@ -20,6 +20,7 @@ from typing import Any, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.settings.model import help_line, label_for, sample_value, spec_attr, tile_kind
@@ -114,7 +115,7 @@ class AllPromptsView(ft.Column):
                 last_group = entry.group
                 controls.append(ft.Container(
                     padding=ft.Padding.only(left=16, top=10, bottom=2),
-                    content=ft.Text(entry.group, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY),
+                    content=section_title(entry.group),
                 ))
             subtitle = ft.Text(entry.section_title + (f" · {entry.help}" if entry.help else ""), max_lines=2,
                                overflow=ft.TextOverflow.ELLIPSIS, theme_style=ft.TextThemeStyle.BODY_SMALL,

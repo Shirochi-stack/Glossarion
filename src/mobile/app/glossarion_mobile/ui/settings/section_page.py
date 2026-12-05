@@ -25,6 +25,8 @@ import flet as ft
 from glossarion_mobile.state.setting_writes import (RELATIONS_FRESH_DEFAULT_KEYS, relations_follows_model,
                                                     reset_relations_toggle)
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import SectionCard, section_heading
+from glossarion_mobile.ui.responsive import current_density
 from glossarion_mobile.ui.components.dialogs import ConfirmDialog
 from glossarion_mobile.ui.components.empty_state import EmptyState
 from glossarion_mobile.ui.router import RouteMatch
@@ -271,7 +273,7 @@ class SectionPage(Screen):
                                           key="settings-window-later")
         self.list_view = ft.ListView(
             expand=True,
-            spacing=tokens.SPACING["xs"],
+            spacing=current_density().card_gap,
             padding=ft.Padding.symmetric(horizontal=tokens.SPACING["md"], vertical=tokens.SPACING["sm"]),
             build_controls_on_demand=False,
             auto_scroll=False,
@@ -332,17 +334,20 @@ class SectionPage(Screen):
         if tab is None and start > 0:
             self.earlier_button.content = f"Show earlier settings ({start})"
             controls.append(self.earlier_button)
+        # the compact look: each sub-heading's settings are one bordered card (thin dividers between the rows)
+        groups: list[tuple[Optional[str], list[ft.Control]]] = []
         heading = None
         for key in self.keys[start:end]:
-            current = self.headings.get(key)
-            if current and current != heading:
-                controls.append(self._heading(current))
-            heading = current
+            current = self.headings.get(key) or None
+            if not groups or (current and current != heading):
+                groups.append((current, []))
+            heading = current if current else heading
             tile = self.tile(key)
             tile.refresh(push=False)
-            controls.append(tile.control)
+            groups[-1][1].append(tile.control)
             if key in self.after_tiles:
-                controls.append(self.after_tiles[key])
+                groups[-1][1].append(self.after_tiles[key])
+        controls.extend(self._group_card(title, rows, index) for index, (title, rows) in enumerate(groups))
         if tab is None and end < total:
             self.later_button.content = f"Show more settings ({total - end})"
             controls.append(self.later_button)
@@ -418,13 +423,26 @@ class SectionPage(Screen):
             tile.refresh(push=False)
         return [tile.control for tile in self.pool_tiles]
 
+    def shown_tile_controls(self) -> list[ft.Control]:
+        """The rows the window shows, in order, out of their cards (tile controls, after-tile controls)."""
+        out: list[ft.Control] = []
+        for control in (self.list_view.controls if self.list_view is not None else []):
+            if isinstance(control, SectionCard):
+                out.extend(control.children)
+            else:
+                out.append(control)
+        return out
+
+    def _group_card(self, title: Optional[str], rows: list[ft.Control], index: int) -> ft.Control:
+        """One sub-heading's rows as a bordered card (``SectionCard(divided=True)``); its key follows the window
+        and the heading, so a re-render never reuses a frozen card for other rows."""
+        start = self.window[0]
+        return SectionCard(title=title or "", children=rows, divided=True,
+                           key=f"settings-card-{self.section_id}-{start}-{index}-{title or ''}")
+
     @staticmethod
     def _heading(text: str) -> ft.Control:
-        return ft.Container(
-            content=ft.Text(text, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                            weight=ft.FontWeight.W_600),
-            padding=ft.Padding.only(left=12, top=tokens.SPACING["md"], bottom=2),
-        )
+        return section_heading(text, padding=ft.Padding.only(left=12, top=tokens.SPACING["md"], bottom=2))
 
     def _on_earlier(self, e: Any = None) -> None:
         self.render_window(self.window[0] - self.window_size // 2)

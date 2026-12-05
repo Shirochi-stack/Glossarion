@@ -33,6 +33,7 @@ import flet as ft
 
 from glossarion_mobile.state.store import Signal
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_heading
 from glossarion_mobile.ui.chat.mode_options_sheet import MODE_HINTS
 from glossarion_mobile.ui.chat.output_mode_row import OutputModeRow
 from glossarion_mobile.ui.components.dialogs import close_dialog
@@ -187,10 +188,7 @@ class PlusSheet:
 
     @staticmethod
     def _header(text: str) -> ft.Control:
-        return ft.Container(
-            padding=ft.Padding.only(left=16, top=12, bottom=4),
-            content=ft.Text(text, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY),
-        )
+        return section_heading(text, padding=ft.Padding.only(left=16, top=12, bottom=4))
 
     def _tile(self, tile_id: str, label: str, icon: str, reason: Optional[str]) -> ft.Control:
         """An outlined tile sharing the row equally (Claude's "Add context" tiles): icon over label."""

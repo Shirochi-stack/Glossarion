@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 import flet as ft
 
 from glossarion_mobile.ui import motion, tokens
+from glossarion_mobile.ui.components.section_card import SectionCard
 from glossarion_mobile.ui.components._handlers import await_handler, call_handler
 from glossarion_mobile.ui.settings.editors import FullScreenEditor
 from glossarion_mobile.ui.settings.model import mask_secret
@@ -710,10 +711,4 @@ class KeyEditor(FullScreenEditor):
 
 
 def _section(title: str, controls: Sequence[ft.Control]) -> ft.Control:
-    return ft.Container(
-        content=ft.Column([ft.Text(title, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY,
-                                   weight=ft.FontWeight.W_600), *controls], spacing=8, tight=True),
-        padding=ft.Padding.all(12),
-        border_radius=tokens.RADII["card"],
-        bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-    )
+    return SectionCard(title=title, children=list(controls))

@@ -45,6 +45,13 @@
 # generator). The HTP skeletons are neither built nor shipped: the app downloads them from llama.cpp's own
 # release at first NPU use, and verify-native fails a wheel that carries one. [hexagon] enabled = false: no
 # download, no backend. See src/mobile/README.md "NPU (Snapdragon)".
+#
+# Flet Mini (platform windows / macos / linux; build-flet-mini.yml calls it once per platform): job desktop
+# builds only llama-cpp-python, from the same sdist (sha256 from wheelhouse.toml) and the same mobile.patch,
+# with src/mobile/ci/wheels/desktop_wheels.py: CPU (GGML_NATIVE=OFF; x86-64 AVX2/FMA/F16C baseline on Windows
+# and Linux), libmtmd, Metal on macOS arm64; never the Hexagon NPU backend. Every other desktop pin comes from
+# PyPI / pypi.flet.dev, whose desktop wheels serious_python installs natively. Linux builds on ubuntu-24.04, so
+# the wheel needs glibc 2.39+. Same artifact name (mobile-wheelhouse-<platform>) and cache rules.
 
 name: Mobile wheels (cryptography, Pillow, llama-cpp-python)
 
@@ -52,7 +59,7 @@ on:
   workflow_call:
     inputs:
       platform:
-        description: android or ios
+        description: android or ios (phones), windows, macos or linux (Flet Mini)
         type: string
         required: true
       fresh:
@@ -65,7 +72,7 @@ on:
       platform:
         description: Platform to build
         type: choice
-        options: [android, ios]
+        options: [android, ios, windows, macos, linux]
         default: android
       fresh:
         description: Ignore the wheel cache and build again
@@ -94,6 +101,8 @@ env:
 jobs:
   build:
     name: Build mobile wheels (${{ inputs.platform }})
+    # Flet Mini's desktop platforms build in job desktop; anything else is checked (and refused) here.
+    if: ${{ !contains(fromJSON('["windows", "macos", "linux"]'), inputs.platform) }}
     runs-on: ${{ inputs.platform == 'ios' && 'macos-26' || 'ubuntu-24.04' }}
     # llama.cpp + libmtmd per ABI / iOS slice is the long part (cached afterwards)
     timeout-minutes: 120
@@ -324,6 +333,86 @@ jobs:
             ${{ runner.temp }}/forge/errors/
           if-no-files-found: warn
           retention-days: 14
+
+  desktop:
+    name: Build Flet Mini engine wheel (${{ inputs.platform }})
+    if: contains(fromJSON('["windows", "macos", "linux"]'), inputs.platform)
+    runs-on: ${{ inputs.platform == 'windows' && 'windows-latest' || inputs.platform == 'macos' && 'macos-26' || 'ubuntu-24.04' }}
+    # llama.cpp + libmtmd once (cached afterwards)
+    timeout-minutes: 90
+    env:
+      PLATFORM: ${{ inputs.platform }}
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv (Python 3.13)
+        uses: astral-sh/setup-uv@v10.2.0
+        with:
+          python-version: '3.13'
+          enable-cache: false
+
+      - name: Pinned inputs
+        run: |
+          {
+            echo "WHEELHOUSE=$RUNNER_TEMP/wheelhouse"
+            echo "WHEELCACHE=$RUNNER_TEMP/wheelcache/desktop-llama-cpp-python"
+            echo "CMAKE_ARGS=$(uv run --no-project python src/mobile/ci/wheels/desktop_wheels.py cmake-args --platform "$PLATFORM")"
+          } >> "$GITHUB_ENV"
+          if [ "$PLATFORM" = macos ]; then
+            echo "MACOSX_DEPLOYMENT_TARGET=$(uv run --no-project python -c 'import sys; sys.path.insert(0, "src/mobile/ci/wheels"); import desktop_wheels; print(desktop_wheels.MACOS_DEPLOYMENT_TARGET)')" >> "$GITHUB_ENV"
+          fi
+
+      - name: Restore the cached engine wheel
+        id: cache
+        if: ${{ !inputs.fresh }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/wheelcache/desktop-llama-cpp-python
+          key: mobile-wheels-v1-${{ inputs.platform }}-desktop-llama-cpp-python-${{ hashFiles('src/mobile/ci/wheels/wheelhouse.toml', 'src/mobile/ci/wheels/desktop_wheels.py', 'src/mobile/ci/wheels/recipes/llama-cpp-python/**') }}
+
+      - name: Linux toolchain (cmake, ninja, patch)
+        if: inputs.platform == 'linux' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build patch
+          ldd --version | head -1
+
+      - name: Build llama-cpp-python (patched sdist)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf "$WHEELCACHE" && mkdir -p "$WHEELCACHE"
+          uv run --no-project python src/mobile/ci/wheels/desktop_wheels.py sdist --dest "$RUNNER_TEMP/sdist" --extract "$RUNNER_TEMP/llama-src"
+          patch -d "$RUNNER_TEMP/llama-src" -p1 --ignore-whitespace --input "$GITHUB_WORKSPACE/src/mobile/ci/wheels/recipes/llama-cpp-python/patches/mobile.patch"
+          uv venv "$RUNNER_TEMP/venv" --python 3.13 --seed
+          if [ "$PLATFORM" = windows ]; then py="$RUNNER_TEMP/venv/Scripts/python.exe"; else py="$RUNNER_TEMP/venv/bin/python"; fi
+          echo "CMAKE_ARGS=$CMAKE_ARGS"
+          "$py" -m pip wheel --no-deps -v -w "$WHEELCACHE" "$RUNNER_TEMP/llama-src" 2>&1 | tail -n 80
+          ls -l "$WHEELCACHE"
+
+      - name: Assemble and verify the wheelhouse
+        run: |
+          rm -rf "$WHEELHOUSE" && mkdir -p "$WHEELHOUSE"
+          cp "$WHEELCACHE"/*.whl "$WHEELHOUSE"/
+          uv run --no-project python src/mobile/ci/wheels/desktop_wheels.py verify --platform "$PLATFORM" --sums "$WHEELHOUSE"
+
+      - name: Save the engine wheel to the cache
+        if: success() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/wheelcache/desktop-llama-cpp-python
+          key: mobile-wheels-v1-${{ inputs.platform }}-desktop-llama-cpp-python-${{ hashFiles('src/mobile/ci/wheels/wheelhouse.toml', 'src/mobile/ci/wheels/desktop_wheels.py', 'src/mobile/ci/wheels/recipes/llama-cpp-python/**') }}
+
+      - name: Upload the wheelhouse
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-wheelhouse-${{ inputs.platform }}
+          path: ${{ runner.temp }}/wheelhouse/
+          if-no-files-found: error
+          retention-days: 7
 
   arm64-cpu-variants:
     name: Engine CPU variants / GPU loader (Linux arm64 + qemu)

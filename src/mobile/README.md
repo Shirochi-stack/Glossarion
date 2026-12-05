@@ -506,6 +506,128 @@ handles; shared *text* goes through the clipboard. Manga page images arrive the 
 pictures, and the IntentRouter shows "Manga translator" for them (Android "Open with" lists the
 app for `image/*` too).
 
+## Flet Mini (Windows, macOS, Linux)
+
+Flet Mini is this app built for the desktop with `flet build windows|macos|linux`. The window title reads
+"Glossarion Mobile for Windows / macOS / Linux". It is an alternate, minimalist desktop build. The PySide6
+GUI stays Glossarion's main desktop app, and Flet Mini never shares its config: its data lives in the
+per-user app data folder that Flet's build template provides.
+
+Build and release: `.github/workflows/build-flet-mini.yml` ("Build Flet Mini"), a separate workflow that
+triggers like build-mobile.yml: a `v*` tag push, a manual dispatch (`rebuild` 0-99, `targets` all / windows /
+macos / linux, `require_python_ci`, plus `fresh_wheels`), or `workflow_call` (`targets`). It shares
+build-mobile.yml's steps through composite actions in `.github/actions`: `mobile-version`,
+`mobile-prepare-bundle`, `mobile-bundle`, `mobile-wheelhouse`, `require-python-ci` (waits for python-app.yml
+on the commit before packaging), `update-tag-release` (the release upload), and `flet-mini-build` for the
+desktop steps. A dispatch with `rebuild` N > 0 names the files `X_Glossarion_Flet_Mini_v<ver>_hotfixN_<platform>`,
+the hotfix convention of the mobile files.
+
+| Platform | Runner | Release file (artifact) |
+|---|---|---|
+| Windows x64 | windows-latest | `X_Glossarion_Flet_Mini_v<ver>_Windows_x64.zip` (`X_Glossarion-Flet-Mini-Windows`), one `Glossarion_Flet_Mini` folder |
+| macOS (Apple silicon) | macos-26 | `X_Glossarion_Flet_Mini_v<ver>_MAC.dmg` (`X_Glossarion-Flet-Mini-MAC`): `Glossarion.app` + an Applications link |
+| Linux x64 | ubuntu-24.04 | `X_Glossarion_Flet_Mini_v<ver>_Linux.zip` (`X_Glossarion-Flet-Mini-Linux`), one folder, symlinks and modes kept |
+
+Each build job runs these steps:
+
+1. Fetch the engine wheel. `mobile-wheels.yml` job `desktop` builds llama-cpp-python 0.3.37 from the phones'
+   sdist with the same `mobile.patch`, using `ci/wheels/desktop_wheels.py`.
+2. Run `flet build <platform>`.
+3. Check the bundle with `desktop_wheels.py verify-bundle`. Every pin of `[project]` plus
+   `[tool.flet.<platform>]` must be installed at its version, the engine's five libraries must be present,
+   there must be no NPU file, and the WebView2 extension may appear only on Windows.
+4. Smoke-run the app with `ci/flet_mini.py smoke`. The app starts with `GLOSSARION_CI_SELFTEST=smoke` and
+   `GLOSSARION_SELFTEST_STRICT=1`, so it runs the strict self-test smoke suite once the backend is warm
+   (packages, the engine's libraries, Library / Reader, glossary + QA, scan interpreters, encryption keys).
+   The run must show "UI ready", `GLOSSARION_BACKEND_READY` and `GLOSSARION_SELFTEST PASS {"suite":"smoke"`,
+   with no Traceback, "Fatal Python error" or FAIL marker in the output or logs, and the app must still be
+   running a few seconds later. On Linux this runs under `xvfb-run` inside `dbus-run-session` with an
+   unlocked gnome-keyring, which flutter_secure_storage needs.
+5. Package the release file.
+
+On a tag, `update-release` attaches the files to that tag's existing release with `--clobber`, the same
+`update-tag-release` step as build-mobile.yml. It never creates a release; without one it uploads nothing.
+
+Local build (needs Flutter's desktop toolchain: Visual Studio with C++ on Windows, Xcode on macOS, or the GTK
+packages listed in the workflow's Linux job):
+
+```
+cd src/mobile
+python tools/collect_backend.py --out app/backend && python tools/prepare_assets.py
+flet build windows        # or macos / linux; the outputs land in build/<platform>
+python ci/flet_mini.py locate --platform windows
+```
+
+Under `flet run` the window stays phone-sized (412x860), so the phone layout is easy to check. A built app
+opens resizable at the size it had last time (`desktop_window.json`) or at 1180x820, and its minimum size is
+380x560. See `glossarion_mobile/desktop_window.py`.
+
+What each platform includes:
+
+- **Every package of the phone builds**: flet-secure-storage, flet-permission-handler, flet-audio,
+  flet-video, flet-glossarion-native (on the desktop it posts the app's notifications as real OS
+  notifications: Windows toasts with the app's name and icon, macOS notifications after the same permission
+  prompt as iOS, Linux freedesktop notifications; the job notification shows a progress bar with Stop and
+  Open, and a click brings the window forward and opens what the phone's tap opens. Every other phone service
+  keeps `services/native.py`'s stand-in, so background work just runs and there is no share sheet or camera),
+  psutil, RapidOCR, and the built-in engine.
+- **Not included anywhere: the Qualcomm NPU / Hexagon files.** They are Android hardware, and the SDK
+  licence forbids shipping them. Desktop builds pass `GGML_HEXAGON=OFF`, and both the wheel check and the
+  bundle check fail on any `ggml-hexagon` / `ggml-htp` / `.so.dsp` file.
+- **Engine**: a CPU build with `GGML_NATIVE=OFF`. On Windows and Linux it targets the x86-64 AVX2 / FMA /
+  F16C baseline (Intel Haswell 2013+, AMD Excavator 2015+). The patched CPU-variant loader knows only
+  Linux `.so` names, so desktop builds link one CPU backend. macOS adds Metal. There is no Vulkan or CUDA.
+- **WebView**: on Windows, `extensions/flet_glossarion_webview_windows` (Microsoft Edge WebView2 through
+  `webview_windows`; flet-webview 1.0.3 draws nothing on Windows). On macOS, flet-webview (WKWebView).
+  Linux has none: no maintained Flutter plugin embeds WebKitGTK in a Flutter 3.44 window
+  (flutter_inappwebview's Linux port is a WPE WebKit pre-release, and webview_cef downloads CEF). The
+  Reader therefore uses its lightweight view on Linux, and the QA report and SDLXLIFF Notepad use their
+  native views. The Windows control keeps its WebView2 profile (the in-app browser's logins) in
+  `<app data>/webview2`, never beside the exe, so updates keep it. `prevent_links` cancels link clicks and
+  `window.open`; a script navigation or form post to a prevented URL is undone as soon as WebView2 reports it
+  (webview_windows does not expose NavigationStarting, so that page can show for a moment).
+- **Sign-ins and browser routes: no phone gate on a desktop.** `services/platform_caps.py` is the one place that
+  knows the client is a desktop, and the screens ask it instead of branching on the OS. The OAuth providers
+  (ChatGPT, Claude, Grok, Vertex, NanoGPT) open the system browser and listen on the loopback
+  (`authgem_auth.begin_oauth` / `complete_from_redirect` through `OAuthBridge`). The Gemini subscription
+  (`authgem/`) signs in with `gemini_free.login` and DeepSeek (`authds/`) with `authds_auth.login`: the PySide
+  app's own Chrome / Edge profile logins over `cdp_browser` (`services/desktop_login.py`), and
+  `platform_caps.configure_desktop_routes` points `AUTHDS_MODE` / `AUTHGEM_WEB_MODE` (and `AUTHCHATGPT_MODE` where
+  no WebView driver runs) at those same browsers, so a sign-in and its requests share one session. `authnd/` and
+  `search/gemini` need an embedded page (QtWebEngine in the PySide app, which Flet Mini does not ship): they run on
+  the Windows / macOS WebView driver, and on Linux and a `flet run` window on `services/desktop_browser.py`, the
+  same `browser_driver` contract over a headless Chrome / Edge tab. Without Chrome or Edge those rows say
+  "Needs Chrome or Edge". The desktop bundle adds `websocket-client` (`cdp_browser`); the Android / iOS bundles
+  are unchanged.
+- **macOS** is Apple silicon only (`target_arch = ["arm64"]`). The engine wheel and some index wheels
+  exist only for arm64. The app is not notarized, so the first start needs right-click › Open. Flutter's
+  .app also starts on an Intel Mac; the app then says that its native parts cannot load there.
+- **Linux** is built on ubuntu-24.04, so it needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13,
+  Fedora 40 or later) and GTK 3. Video playback needs libmpv.
+
+Updates (About › Updates): on a built Flet Mini app (`FLET_PLATFORM` set by the build template), the
+updater works like this:
+
+1. It picks only this platform's `X_Glossarion_Flet_Mini_*` file (`services/updates.py`
+   `select_downloads`).
+   Windows on Arm takes the x64 file. Like the phones, it offers a newer `_hotfixN` file of the running
+   release: the updater records the file it installed (`flet_mini_installed.json` in the app data folder).
+2. It downloads the file with progress and checks it against the release's size and SHA-256 digest. A
+   download (also from the startup "Update" snackbar) stops at "Downloaded and verified".
+3. "Install and restart" asks first while a job runs. It refuses a macOS app run from the dmg or under App
+   Translocation ("Move Glossarion to the Applications folder first") and a folder the user cannot write.
+   It unpacks the file beside the installed app (`.glossarion-update`; a dmg is mounted read-only and
+   copied with `ditto`).
+4. It writes `update_core`'s hand-off script (a batch file on Windows, sh elsewhere), starts it detached,
+   saves the settings, preferences, window size and logs, and quits.
+5. Once the app has exited, the script moves the old app aside, puts the new one in place (putting the old
+   one back if that fails), removes the leftovers, and starts the new version.
+
+The phones' updater and the PySide updater never offer Flet Mini files. The PySide updater uses the same
+hand-off for its frozen Linux builds (`Z_Glossarion*_v<ver>_Linux.zip`, same variant), started without
+the onefile's `LD_LIBRARY_PATH`. Each version's binary carries its number, so the hand-off removes the old
+binary: a desktop shortcut that points at it must be updated to the new name.
+
 ## Signing
 
 All secrets are optional; without them CI ships a debug-signed APK and an unsigned IPA.

@@ -15,7 +15,10 @@ What the phone needs so long jobs keep going and report back:
 * Android: the battery-optimisation exemption (``IGNORE_BATTERY_OPTIMIZATIONS``) and the "keep the
   screen on during jobs" preference ``BackgroundExecution`` reads (``PREF_KEEP_SCREEN_ON``);
 * iOS: the background limits (a job pauses about 30 s after the app leaves the screen, iOS 26 can
-  continue it with a system progress indicator; a paused job resumes from its saved progress).
+  continue it with a system progress indicator; a paused job resumes from its saved progress);
+* Flet Mini (the built desktop app, ``BackgroundExecution.is_desktop``): the same notifications as real
+  Windows / macOS / Linux notifications (macOS asks for the permission like iOS), so the permission row,
+  the test notification and **Open system settings** work there too; a ``flet run`` window says "Phone only".
 
 No logic lives here: the buttons call the feature's ``request_notifications`` / ``request_battery`` and
 ``BackgroundExecution`` (status, system settings, test notification, Prefs).
@@ -92,8 +95,13 @@ class NotificationsScreen(PageScreen):
         return bool(getattr(self.background, "is_ios", False))
 
     @property
+    def is_desktop(self) -> bool:
+        return bool(getattr(self.background, "is_desktop", False))
+
+    @property
     def native(self) -> bool:
-        return self.is_android or self.is_ios
+        """The notifications reach the system: the phone app or Flet Mini."""
+        return self.is_android or self.is_ios or self.is_desktop
 
     def _keep_screen_on(self) -> bool:
         keep = getattr(self.background, "keep_screen_on", None)
@@ -145,8 +153,12 @@ class NotificationsScreen(PageScreen):
         rows: list = [ft.Row([allow, self.open_settings_button], wrap=True, spacing=8), self.notification_status,
                       self.test_button, self.test_status]
         if not self.native:
-            rows.append(ReasonChip(reason=NO_NATIVE_REASON, detail="Notifications and background execution are run by "
-                                                                   "the Android / iOS app."))
+            from glossarion_mobile.services import platform_caps
+
+            rows.append(ReasonChip(reason=NO_NATIVE_REASON, detail=(
+                "Desktop notifications come with the installed Glossarion Mobile app; a development window "
+                "(flet run) does not post them." if platform_caps.is_desktop() else
+                "Notifications and background execution are run by the Android / iOS app.")))
         controls = [section("Notifications", rows + channels, key="notif-card",
                             subtitle="Progress, finished jobs and jobs that need you.")]
         self.auto_accept = toggle(value=bool(self._pref(AUTO_ACCEPT_GLOSSARY_PREF, False)),

@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.context_menu import context_menu
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_ASSET
 from glossarion_mobile.ui.library.colors import pill_colors, ribbon_colors, type_badge, warning_colors
 from glossarion_mobile.ui.library.common import tinted
@@ -233,8 +234,9 @@ class BookCard(_CardBase):
         pill_row = _pill_row(model, self.dark)
         if pill_row is not None:
             rows.append(pill_row)
-        self.control.content = ft.Semantics(content=ft.Column(rows, spacing=3, expand=True),
-                                            label=model.semantics, selected=model.selected, button=True)
+        self.control.content = context_menu(ft.Semantics(content=ft.Column(rows, spacing=3, expand=True),
+                                                         label=model.semantics, selected=model.selected, button=True),
+                                            self._long)
         self.control.bgcolor = (ft.Colors.SECONDARY_CONTAINER if model.selected else ft.Colors.SURFACE_CONTAINER_LOW)
         self.control.border = ft.Border.all(2, ft.Colors.PRIMARY) if model.selected else None
 
@@ -290,9 +292,9 @@ class BookListRow(_CardBase):
         if self.show_more:
             row.append(ft.IconButton(icon=ft.Icons.MORE_VERT, tooltip="Book actions", on_click=self._more,
                                      size_constraints=HIT_TARGET, key="more"))
-        self.control.content = ft.Semantics(
+        self.control.content = context_menu(ft.Semantics(
             content=ft.Row(row, spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            label=model.semantics, selected=model.selected, button=True)
+            label=model.semantics, selected=model.selected, button=True), self._long)
         self.control.bgcolor = ft.Colors.SECONDARY_CONTAINER if model.selected else None
 
 

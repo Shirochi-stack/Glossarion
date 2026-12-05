@@ -20,7 +20,8 @@ from PySide6.QtCore import Qt, QTimer, QObject, QThread, Signal, Slot, QUrl, QRu
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PySide6.QtGui import QFont, QIcon, QPixmap, QTextCursor, QTextDocument, QImage, QDesktopServices
 from datetime import datetime
-from update_core import UpdateCoreMixin, HeadlessUpdateChecker, UpdateCancelled, UpdateVerificationError
+from update_core import (UpdateCoreMixin, HeadlessUpdateChecker, UpdateCancelled, UpdateVerificationError,
+                         frozen_child_env, handoff_command, pretend_current_version)
 
 
 def _expand_release_emoji_aliases(line):
@@ -624,6 +625,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
                 self.CURRENT_VERSION = title.split('v')[-1].strip()
             else:
                 self.CURRENT_VERSION = "0.0.0"
+        # The CI update test's pretend version (only with its loopback/local feed; update_core)
+        self.CURRENT_VERSION = pretend_current_version(self.CURRENT_VERSION)
 
     def _load_halgakos_pixmap(self, logical_size: int = 72):
         """Load Halgakos icon with HiDPI scaling."""
@@ -1150,8 +1153,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
         
         if release_to_check:
             # Get downloadable files from the first/latest release (.exe for Windows, .dmg for macOS)
-            all_installable = [a for a in release_to_check.get('assets', []) 
-                               if a['name'].lower().endswith(('.exe', '.dmg', '.appimage', '.deb', '.tar.gz'))
+            all_installable = [a for a in release_to_check.get('assets', [])
+                               if self._installable_asset_name(a['name'])
                                and self._eligible_update_asset(a)]
 
             # Partition into same-platform and cross-platform assets
@@ -1185,10 +1188,11 @@ class UpdateManager(UpdateCoreMixin, QObject):
                 asset_layout.setColumnStretch(0, 1)
                 asset_layout.setColumnStretch(1, 1)
                 
+                # The default choice (update_core): this build's variant on this platform/CPU, else the first
+                default_asset = self._pick_update_asset(release_to_check)
                 if len(all_installable) > 1:
                     # Multiple files - show radio buttons to choose
                     self.asset_button_group = QButtonGroup()
-                    first_native_set = False  # track whether we set a default
 
                     for i, asset in enumerate(all_installable):
                         filename = asset['name']
@@ -1201,21 +1205,8 @@ class UpdateManager(UpdateCoreMixin, QObject):
                             (current_arch == 'unknown' or asset_arch == 'unknown' or asset_arch == current_arch)
                         )
                         
-                        # Identify variant type from filename keywords
-                        fname_lower = filename.lower()
-                        if 'omegalite' in fname_lower:
-                            variant_type = "OmegaLite"
-                        elif 'superlite' in fname_lower:
-                            variant_type = "SuperLite"
-                        elif 'turbolite' in fname_lower:
-                            variant_type = "TurboLite"
-                        elif 'nocuda' in fname_lower or fname_lower.startswith('n_'):
-                            variant_type = "NoCuda (Manga)"
-                        elif 'lite' in fname_lower and (fname_lower.startswith('l_') or fname_lower.endswith('.dmg')):
-                            variant_type = "Lite"
-                        else:
-                            first_letter = filename[0].upper() if filename else ''
-                            variant_type = "Standard" if first_letter == 'G' else filename
+                        # Identify variant type from filename keywords (update_core: Linux Z_ zips too)
+                        variant_type = self._asset_variant(filename)
 
                         # Mark if this matches current running build (variant + platform)
                         is_current = (
@@ -1258,15 +1249,9 @@ class UpdateManager(UpdateCoreMixin, QObject):
                         
                         # Auto-select: exact variant match on current platform wins;
                         # otherwise first native asset is the default
-                        if is_current:
+                        if asset is default_asset:
                             rb.setChecked(True)
                             self.selected_asset = asset
-                            first_native_set = True
-                        elif is_native_arch and not first_native_set:
-                            # Tentative default — may be overridden by an exact variant match
-                            rb.setChecked(True)
-                            self.selected_asset = asset
-                            first_native_set = True
                     
                     # Add listener for selection changes
                     def on_asset_change(button_id):
@@ -1276,7 +1261,7 @@ class UpdateManager(UpdateCoreMixin, QObject):
                 else:
                     # Only one installable file - just show it and set it as selected
                     asset = all_installable[0]
-                    self.selected_asset = asset if self._compatible_update_asset(asset) else None
+                    self.selected_asset = default_asset
                     filename = asset['name']
                     size_mb = asset['size'] / (1024 * 1024)
                     asset_label = QLabel(f"{filename} ({size_mb:.1f} MB)")
@@ -1516,10 +1501,7 @@ class UpdateManager(UpdateCoreMixin, QObject):
             # We're up to date but have downloadable files
             # Check if there are multiple downloadable files
             release_to_check = self.latest_release or (self.all_releases[0] if self.all_releases else None)
-            exe_count = 0
-            if release_to_check:
-                exe_count = len([a for a in release_to_check.get('assets', []) 
-                               if a['name'].lower().endswith(('.exe', '.dmg'))])
+            exe_count = self._download_choice_count(release_to_check)
             
             if exe_count > 1:
                 # Multiple versions available
@@ -1711,6 +1693,16 @@ class UpdateManager(UpdateCoreMixin, QObject):
         msg.setText(error_msg)
         msg.exec()
 
+    def _update_download_path(self, asset):
+        """Where a release file is downloaded: beside the running executable (frozen; ``.new`` when the name is
+        the running file's own), else in the app folder."""
+        current_exe = sys.executable if getattr(sys, 'frozen', False) else None
+        directory = os.path.dirname(current_exe) if current_exe else self.base_dir
+        path = os.path.join(directory, asset['name'])
+        if current_exe and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(current_exe)):
+            path += '.new'
+        return path
+
     def download_update(self, dialog):
         """Download and verify in a background thread; only verified bytes reach install."""
         if getattr(self, 'download_thread', None) and self.download_thread.is_alive():
@@ -1724,11 +1716,7 @@ class UpdateManager(UpdateCoreMixin, QObject):
             self._show_download_error(dialog, "Update must contain Glossarion in its filename and be at least 60 MB. "
                                              + asset.get('_verification_error', ''))
             return
-        current_exe = sys.executable if getattr(sys, 'frozen', False) else None
-        directory = os.path.dirname(current_exe) if current_exe else self.base_dir
-        path = os.path.join(directory, asset['name'])
-        if current_exe and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(current_exe)):
-            path += '.new'
+        path = self._update_download_path(asset)
         self._current_download_path = path
         self._verified_download_asset = None
         self._download_cancelled = False
@@ -1857,79 +1845,188 @@ class UpdateManager(UpdateCoreMixin, QObject):
         # orphan .exe / .exe.new files in the directory).
         self.install_update(file_path)
     
+    def _download_choice_count(self, release):
+        """How many files the up-to-date dialog's download button chooses from ("Download Different Path"
+        when more than one): .exe/.dmg files as before on Windows and macOS; on Linux this platform's
+        installable files (the Z_ zips, .deb, .AppImage, .tar.gz), never a Flet Mini file."""
+        assets = (release or {}).get('assets', [])
+        if self._detect_platform() == 'linux':
+            return len([a for a in assets if self._installable_asset_name(a['name'])
+                        and self._asset_platform(a['name']) == 'linux'])
+        return len([a for a in assets if a['name'].lower().endswith(('.exe', '.dmg'))])
+
+    def _install_linux_update(self, update_file):
+        """Frozen Linux build: the verified Z_Glossarion*_Linux.zip holds the new onefile binary of the same
+        variant. update_core stages it next to the running one and writes the hand-off script; it runs
+        detached once this process exits (replace, chmod +x kept, remove the old binary, start the new one)."""
+        import subprocess
+        plan = self._linux_update_plan(update_file, sys.executable, os.getpid())
+        self.main_gui.save_config(show_message=False)
+        # Without the onefile's LD_LIBRARY_PATH (its _MEI folder is about to go) and with a fresh extraction
+        restart_env = frozen_child_env()
+        proc = subprocess.Popen(
+            handoff_command('linux', plan['script_path']),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True, env=restart_env,
+        )
+        print(f"[DEBUG] Linux update hand-off {plan['script_path']} (PID {proc.pid}) will start {plan['launch']}")
+        os._exit(0)
+
     def install_update(self, update_file):
         """Launch the update installer and exit current app"""
         try:
-            self._verify_downloaded_update(update_file, getattr(self, '_verified_download_asset', None))
-            if self._detect_platform() != 'windows':
-                # Existing packages are opened for manual installation; never run a Windows
-                # replacement batch or delete the running app on macOS/Linux.
-                if not QDesktopServices.openUrl(QUrl.fromLocalFile(update_file)):
-                    raise ValueError("Cannot open the verified package. Install it manually from: " + update_file)
-                return
-            # Save current state/config if needed
-            self.main_gui.save_config(show_message=False)
-            
-            # The updated program outlives this process. Force a new onefile
-            # extraction instead of borrowing our soon-to-be-deleted _MEIPASS.
-            # Set the public flag on a child-only copy; leave PATH and the
-            # parent/build environment untouched, and let PyInstaller reset
-            # its own private _PYI_* variables.
-            restart_env = os.environ.copy()
-            restart_env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
-
-            # Get current executable path
-            if getattr(sys, 'frozen', False):
-                current_exe = sys.executable
-                current_dir = os.path.dirname(current_exe)
-                
-                # Create a batch file to handle the update
-                # Note: uses ping instead of timeout for compatibility
-                # with CREATE_NO_WINDOW (timeout requires console input)
-                batch_content, launch_path = _windows_update_script(current_exe, update_file)
-                batch_path = os.path.join(current_dir, "update_glossarion.bat")
-                with open(batch_path, 'w') as f:
-                    f.write(batch_content)
-                
-                # Run the batch file detached from this process so it
-                # survives our exit.  Redirect all handles to DEVNULL
-                # (close_fds=True conflicts with creationflags on Windows
-                # and silently fails to spawn).
-                import subprocess
-                DETACHED_PROCESS = 0x00000008
-                CREATE_NEW_PROCESS_GROUP = 0x00000200
-                CREATE_NO_WINDOW = 0x08000000
-                proc = subprocess.Popen(
-                    ['cmd.exe', '/c', batch_path],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
-                    env=restart_env,
-                )
-                
-                print(f"[DEBUG] Update batch file created: {batch_path}")
-                print(f"[DEBUG] Batch process PID: {proc.pid}")
-                print(f"[DEBUG] Current executable: {current_exe}")
-                print(f"[DEBUG] Will start: {launch_path}")
-            else:
-                # Running as script, just start the new exe
-                import subprocess
-                subprocess.Popen([update_file], env=restart_env)
-            
-            # Hard-exit so QApplication cleanup doesn't kill children.
-            # os._exit skips atexit handlers and Python cleanup, which
-            # is exactly what we want – the batch must outlive us.
-            print("[DEBUG] Closing application for update...")
-            try:
-                self.main_gui.save_config(show_message=False)
-            except Exception:
-                pass
-            os._exit(0)
-            
+            self._start_install(update_file)
         except Exception as e:
             msg = QMessageBox(self.dialog if hasattr(self.dialog, 'show') else None)
             msg.setIcon(QMessageBox.Critical)
             msg.setWindowTitle("Installation Error")
             msg.setText(f"Could not start update process:\n{str(e)}")
             msg.exec()
+
+    def _start_install(self, update_file):
+        """Re-verify the download, start the hand-off and exit (frozen Windows / Linux); macOS and other
+        packages are opened for manual installation and this returns. Raises on any failure."""
+        self._verify_downloaded_update(update_file, getattr(self, '_verified_download_asset', None))
+        if (self._detect_platform() == 'linux' and getattr(sys, 'frozen', False)
+                and update_file.lower().endswith('.zip')):
+            self._install_linux_update(update_file)
+            return
+        if self._detect_platform() != 'windows':
+            # Existing packages are opened for manual installation; never run a Windows
+            # replacement batch or delete the running app on macOS/Linux.
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(update_file)):
+                raise ValueError("Cannot open the verified package. Install it manually from: " + update_file)
+            return
+        # Save current state/config if needed
+        self.main_gui.save_config(show_message=False)
+        
+        # The updated program outlives this process. Force a new onefile
+        # extraction instead of borrowing our soon-to-be-deleted _MEIPASS.
+        # Set the public flag on a child-only copy; leave PATH and the
+        # parent/build environment untouched, and let PyInstaller reset
+        # its own private _PYI_* variables.
+        restart_env = os.environ.copy()
+        restart_env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+
+        # Get current executable path
+        if getattr(sys, 'frozen', False):
+            current_exe = sys.executable
+            current_dir = os.path.dirname(current_exe)
+            
+            # Create a batch file to handle the update
+            # Note: uses ping instead of timeout for compatibility
+            # with CREATE_NO_WINDOW (timeout requires console input)
+            batch_content, launch_path = _windows_update_script(current_exe, update_file)
+            batch_path = os.path.join(current_dir, "update_glossarion.bat")
+            with open(batch_path, 'w') as f:
+                f.write(batch_content)
+            
+            # Run the batch file detached from this process so it
+            # survives our exit.  Redirect all handles to DEVNULL
+            # (close_fds=True conflicts with creationflags on Windows
+            # and silently fails to spawn).
+            import subprocess
+            DETACHED_PROCESS = 0x00000008
+            CREATE_NEW_PROCESS_GROUP = 0x00000200
+            CREATE_NO_WINDOW = 0x08000000
+            proc = subprocess.Popen(
+                ['cmd.exe', '/c', batch_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+                env=restart_env,
+            )
+            
+            print(f"[DEBUG] Update batch file created: {batch_path}")
+            print(f"[DEBUG] Batch process PID: {proc.pid}")
+            print(f"[DEBUG] Current executable: {current_exe}")
+            print(f"[DEBUG] Will start: {launch_path}")
+        else:
+            # Running as script, just start the new exe
+            import subprocess
+            subprocess.Popen([update_file], env=restart_env)
+        
+        # Hard-exit so QApplication cleanup doesn't kill children.
+        # os._exit skips atexit handlers and Python cleanup, which
+        # is exactly what we want – the batch must outlive us.
+        print("[DEBUG] Closing application for update...")
+        try:
+            self.main_gui.save_config(show_message=False)
+        except Exception:
+            pass
+        os._exit(0)
+
+
+class _SelfTestConfig:
+    """The update self-test's ``main_gui``: settings in memory only (never the user's config.json)."""
+
+    def __init__(self, app_version):
+        self.config = {}
+        self.__version__ = app_version
+
+    def save_config(self, show_message=False):
+        pass
+
+
+def run_update_selftest(app_version, base_dir=None):
+    """The CI update end-to-end test inside the PySide app (``--update-selftest`` / GLOSSARION_UPDATE_SELFTEST=1,
+    started from translator_gui before the GUI imports; src/mobile/ci/updater_e2e.py drives it).
+
+    Needs update_core's test feed (loopback or local only) and an absolute GLOSSARION_UPDATE_SELFTEST_MARKER;
+    otherwise it does nothing and returns 2. The first run takes the real update path without a dialog: the check
+    (``_check_for_updates_core``), the dialog's default file (``_pick_update_asset``: this variant on this
+    platform), the verified download beside the executable, then ``_start_install`` (the hand-off script that
+    swaps the binary and starts the new one; the process exits there). It records each step in
+    ``<marker>.first.json`` and leaves a relaunch record beside the executable; the restarted build finds that
+    record and writes the marker (its version, pid, executable, launched_by_updater) and returns 0.
+    Returns 1 when a step fails (the reason is in ``<marker>.first.json``)."""
+    import update_core as core
+
+    marker = core.selftest_marker_path()
+    if marker is None:
+        print("[update self-test] needs GLOSSARION_UPDATE_TEST_FEED (a loopback URL or a local folder) and an "
+              "absolute GLOSSARION_UPDATE_SELFTEST_MARKER", file=sys.stderr)
+        return 2
+    frozen = bool(getattr(sys, 'frozen', False))
+    here = (os.path.dirname(os.path.abspath(sys.executable)) if frozen
+            else os.path.abspath(base_dir or os.path.dirname(os.path.abspath(__file__))))
+    manager = UpdateManager(_SelfTestConfig(app_version), here)
+    record = core.take_relaunch_record(here)
+    if record is not None or os.environ.get(core.SELFTEST_PHASE_ENV) == 'relaunched':
+        core.write_selftest_marker(marker, record, app_version, variant=manager._build_variant, frozen=frozen)
+        return 0
+    record_path = None
+    try:
+        core.selftest_progress(marker, 'start', version=manager.CURRENT_VERSION, real_version=str(app_version),
+                               variant=manager._build_variant, platform=manager._detect_platform(),
+                               executable=os.path.abspath(sys.executable), frozen=frozen)
+        available, release = manager._check_for_updates_core(force_show=True)
+        if not available or not release:
+            raise RuntimeError(f"the test feed has no release newer than {manager.CURRENT_VERSION}")
+        asset = manager._pick_update_asset(release)
+        if asset is None:
+            raise RuntimeError(f"{release.get('tag_name')} has no installable file for this platform and variant")
+        manager.latest_release, manager.selected_asset = release, asset
+        core.selftest_progress(marker, 'picked', asset=asset['name'], tag=release['tag_name'])
+        path = manager._update_download_path(asset)
+        manager._verified_download_asset = manager._download_verified_update(
+            asset, release, path, lambda *progress: None, lambda: False)
+        core.selftest_progress(marker, 'downloaded', path=path, size=manager._verified_download_asset['size'],
+                               sha256=manager._verified_download_asset['_sha256'])
+        # A restarted build that inherits this environment never installs again
+        os.environ[core.SELFTEST_PHASE_ENV] = 'relaunched'
+        record_path = core.write_relaunch_record(here, marker, manager.CURRENT_VERSION, asset['name'],
+                                                 release['tag_name'])
+        core.selftest_progress(marker, 'install')
+        manager._start_install(path)  # exits once the hand-off runs
+        raise RuntimeError("this platform opens the package for a manual install; nothing was replaced")
+    except Exception as exc:
+        if record_path:
+            try:
+                os.remove(record_path)
+            except OSError:
+                pass
+        core.selftest_progress(marker, 'failed', error=f"{type(exc).__name__}: {exc}")
+        print(f"[update self-test] failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1

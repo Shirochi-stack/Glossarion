@@ -252,7 +252,8 @@ def test_unsafe_name_rejected(checker, http, name):
 
 @pytest.mark.parametrize('platform,arch,name,compatible', [('windows','x64',NAME,True),
     ('macos','arm64','Glossarion_MAC_Intel.dmg',False), ('macos','arm64','Glossarion_MAC.dmg',True),
-    ('windows','x64','Glossarion_MAC.dmg',False), ('linux','x64','Glossarion_Linux.zip',False)])
+    ('windows','x64','Glossarion_MAC.dmg',False), ('linux','x64','Glossarion_Linux.zip',True),
+    ('windows','x64','Glossarion_Windows_Structured.zip',False)])
 def test_platform_and_architecture(checker, monkeypatch, platform, arch, name, compatible):
     monkeypatch.setattr(checker, '_detect_platform', lambda: platform)
     monkeypatch.setattr(checker, '_detect_arch', lambda: arch)

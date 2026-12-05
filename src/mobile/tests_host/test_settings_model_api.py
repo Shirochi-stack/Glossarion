@@ -58,10 +58,10 @@ def test_page_builds_the_model_row_before_the_api_key_row(tmp_path):
         page, store, _ctx, screen = _page(tmp_path, {"api_key": "sk-abcdefghijklmnop1234"})
         assert screen.keys[:2] == ["model", "api_key"]
         assert screen.headings["model"] == screen.headings["api_key"] == "Model & API key"
-        rendered = [getattr(c, "content", None) for c in screen.list_view.controls]
-        titles = [c.value for c in rendered if hasattr(c, "value")]
+        titles = [c.title for c in screen.list_view.controls if getattr(c, "title", None)]  # the group cards
         assert titles[0] == "Model & API key"  # the first heading of the page
-        order = [screen.list_view.controls.index(screen.tiles[k].control) for k in ("model", "api_key")]
+        rows = screen.shown_tile_controls()
+        order = [rows.index(screen.tiles[k].control) for k in ("model", "api_key")]
         assert order[0] < order[1]
         store._saver.close()
 

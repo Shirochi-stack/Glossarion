@@ -5,7 +5,16 @@
 | phone       | < 600      | modal drawer, min(0.8*w, 360) wide      | full, 12 dp gutter|
 | large_phone | 600-899    | modal drawer (max 360)                  | max 760, 16 dp    |
 | tablet      | >= 900     | persistent 300 dp sidebar + SidePanel   | max 860, 24 dp    |
-| wide        | >= 1200    | 320 dp sidebar, SidePanel can be pinned | max 860, 24 dp    |
+| wide        | 1200-1599  | 320 dp sidebar, SidePanel can be pinned | max 860, 24 dp    |
+| extra_wide  | >= 1600    | 340 dp sidebar, SidePanel can be pinned | max 960, 32 dp    |
+
+``wide`` and ``extra_wide`` are Material 3's *large* and *extra-large* window classes: desktop windows
+(Flet Mini) and big tablets. Both lay Settings, the Book page and Manga out master-detail (``SizeClass.wide``,
+:func:`is_wide`), cap screen bodies at :func:`content_max_width` (centred, never edge to edge) and use the
+desktop :data:`tokens.DENSITY`. Phones, large phones and foldables / tablets (< 1200 dp) keep their layouts.
+The live size class (:func:`current_size_class`, set by the shell on every class change, so resizing a
+desktop window switches layouts live) picks the density shared components are built with
+(:func:`current_density`).
 
 The shell is rebuilt only when the class changes (the composer's output-mode style is
 re-applied without a rebuild when only the chat column changes).
@@ -22,12 +31,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from glossarion_mobile.ui.chat.output_modes import OUTPUT_MODES  # pure module, no Flet
-from glossarion_mobile.ui.tokens import COMPACT_TEXT_SCALE, SIZES, gutter
+from glossarion_mobile.ui.tokens import COMPACT_TEXT_SCALE, SIZES, Density, density, gutter
 
 __all__ = [
+    "EXTRA_WIDE_MIN",
     "LARGE_PHONE_MIN",
     "TABLET_MIN",
     "WIDE_MIN",
@@ -35,16 +45,23 @@ __all__ = [
     "SizeClass",
     "action_row_width",
     "chat_column_width",
+    "content_max_width",
+    "current_density",
+    "current_size_class",
     "drawer_width",
+    "is_wide",
     "layout_for",
+    "master_width",
     "mode_control_width",
     "output_row_style",
+    "set_current_size_class",
     "size_class_for",
 ]
 
 LARGE_PHONE_MIN = 600
 TABLET_MIN = 900
 WIDE_MIN = 1200
+EXTRA_WIDE_MIN = 1600
 
 # Composer action row (UI_SPEC §2.3 item 3). Widths in dp; they mirror ui/chat/composer.py
 # and ui/chat/output_mode_row.py.
@@ -67,10 +84,49 @@ class SizeClass(str, Enum):
     LARGE_PHONE = "large_phone"
     TABLET = "tablet"
     WIDE = "wide"
+    EXTRA_WIDE = "extra_wide"
 
     @property
     def persistent_sidebar(self) -> bool:
-        return self in (SizeClass.TABLET, SizeClass.WIDE)
+        return self in (SizeClass.TABLET, SizeClass.WIDE, SizeClass.EXTRA_WIDE)
+
+    @property
+    def wide(self) -> bool:
+        """Master-detail and capped content widths (>= 1200 dp: Material 3 large and extra-large)."""
+        return self in (SizeClass.WIDE, SizeClass.EXTRA_WIDE)
+
+    @property
+    def density(self) -> Density:
+        return density(self.value)
+
+
+def is_wide(size_class: Any) -> bool:
+    """True for the wide and extra-wide classes; takes a :class:`SizeClass` or its value (screens' handlers
+    get either)."""
+    value = str(getattr(size_class, "value", size_class) or "")
+    return value in (SizeClass.WIDE.value, SizeClass.EXTRA_WIDE.value)
+
+
+_CURRENT: list = [SizeClass.PHONE]
+
+
+def set_current_size_class(size_class: Any) -> SizeClass:
+    """The shell's live size class (it calls this before it builds or re-arranges for a class)."""
+    try:
+        value = SizeClass(getattr(size_class, "value", size_class))
+    except ValueError:
+        value = SizeClass.PHONE
+    _CURRENT[0] = value
+    return value
+
+
+def current_size_class() -> SizeClass:
+    return _CURRENT[0]
+
+
+def current_density() -> Density:
+    """The density controls built now use (:data:`tokens.DENSITY` of the live size class)."""
+    return _CURRENT[0].density
 
 
 def _width(width: Optional[float]) -> float:
@@ -82,6 +138,8 @@ def _width(width: Optional[float]) -> float:
 
 def size_class_for(width: Optional[float]) -> SizeClass:
     w = _width(width)
+    if w >= EXTRA_WIDE_MIN:
+        return SizeClass.EXTRA_WIDE
     if w >= WIDE_MIN:
         return SizeClass.WIDE
     if w >= TABLET_MIN:
@@ -100,6 +158,8 @@ def drawer_width(width: Optional[float]) -> float:
 
 
 def _sidebar_width(size_class: SizeClass) -> int:
+    if size_class is SizeClass.EXTRA_WIDE:
+        return SIZES["sidebar_extra_wide"]
     return SIZES["sidebar_wide"] if size_class is SizeClass.WIDE else SIZES["sidebar"]
 
 
@@ -108,7 +168,26 @@ def _chat_max(size_class: SizeClass) -> Optional[int]:
         return None
     if size_class is SizeClass.LARGE_PHONE:
         return SIZES["large_phone_chat_max"]
+    if size_class is SizeClass.EXTRA_WIDE:
+        return SIZES["chat_max_extra_wide"]
     return SIZES["chat_max"]
+
+
+def content_max_width(size_class: Any) -> Optional[int]:
+    """The widest a screen body grows in the main area (centred beyond it); None below 1200 dp, where
+    bodies fill the main area as before."""
+    value = str(getattr(size_class, "value", size_class) or "")
+    if value == SizeClass.EXTRA_WIDE.value:
+        return SIZES["content_max_extra_wide"]
+    if value == SizeClass.WIDE.value:
+        return SIZES["content_max_wide"]
+    return None
+
+
+def master_width(size_class: Any) -> int:
+    """The list pane of a master-detail screen (Settings categories, the Book page Overview, Manga Files)."""
+    value = str(getattr(size_class, "value", size_class) or "")
+    return SIZES["master_extra_wide"] if value == SizeClass.EXTRA_WIDE.value else SIZES["master_wide"]
 
 
 def chat_column_width(width: Optional[float], *, side_panel: bool = False) -> float:
@@ -217,6 +296,7 @@ class Layout:
     chat_width: float = 0.0  # the chat column (``chat_column_width``); ``output_row`` is picked for it
     text_scale: float = 1.0  # the effective text scale the layout was computed for
     side_panel: bool = False  # the tablet SidePanel was open (``chat_width`` excludes it)
+    content_max_width: Optional[int] = None  # screen bodies (``content_max_width``)
 
     @property
     def persistent_sidebar(self) -> bool:
@@ -224,8 +304,12 @@ class Layout:
 
     @property
     def wide(self) -> bool:
-        """Master-detail layouts (Settings, Book page, Manga; UI_SPEC §1.1)."""
-        return self.size_class is SizeClass.WIDE
+        """Master-detail layouts (Settings, Book page, Manga; UI_SPEC §1.1): wide and extra wide."""
+        return self.size_class.wide
+
+    @property
+    def density(self) -> Density:
+        return self.size_class.density
 
 
 def layout_for(width: Optional[float], text_scale: float = 1.0, *, side_panel: bool = False) -> Layout:
@@ -248,4 +332,5 @@ def layout_for(width: Optional[float], text_scale: float = 1.0, *, side_panel: b
         chat_width=column,
         text_scale=float(text_scale or 1.0),
         side_panel=bool(side_panel and size_class.persistent_sidebar),
+        content_max_width=content_max_width(size_class),
     )

@@ -1,0 +1,32 @@
+# A build job's copy of the host-tested backend bundle: download the prepared artifact (uploaded by the
+# prepare job, rooted at src/mobile/app), set up uv (Python 3.13, no cache) and check with
+# `collect_backend.py --verify` that it is the bundle the prepare job tested.
+# Shared by build-mobile.yml and build-flet-mini.yml. Needs a checkout earlier in the job.
+name: Mobile bundle
+description: Download the prepared backend bundle, set up uv and verify the bundle.
+
+inputs:
+  artifact:
+    description: The prepared bundle's artifact name
+    required: false
+    default: mobile-prepared
+
+runs:
+  using: composite
+  steps:
+    - name: Download prepared bundle
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.artifact }}
+        path: src/mobile/app
+
+    - name: Set up uv (Python 3.13)
+      uses: astral-sh/setup-uv@v10.2.0
+      with:
+        python-version: '3.13'
+        enable-cache: false
+
+    - name: Verify the bundle is the host-tested one
+      shell: bash
+      working-directory: src/mobile
+      run: uv run --no-project python tools/collect_backend.py --verify

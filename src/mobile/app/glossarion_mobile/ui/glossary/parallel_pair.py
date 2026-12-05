@@ -39,6 +39,7 @@ import flet as ft
 
 from glossarion_mobile.services.glossary import CoreMissing
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.windowed_list import WindowedList
 from glossarion_mobile.ui.glossary.common import ask, prompt_text
@@ -216,9 +217,9 @@ class ParallelPairScreen(Screen):
         if self.profiles_ready:
             self._render_profiles()
         self.root = ft.ListView(controls=[
-            ft.Text("1. EPUBs", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY),
+            section_title("1. EPUBs"),
             self.raw_card, self.translated_card,
-            ft.Text("2. Mapping", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY),
+            section_title("2. Mapping"),
             ft.Row([self.auto_offset,
                     ft.TextButton(content="Re-map", icon=ft.Icons.AUTORENEW, on_click=lambda e: self.remap(),
                                   key="pp-remap")], wrap=True),
@@ -230,7 +231,7 @@ class ParallelPairScreen(Screen):
                     self.unmap_button], wrap=True),
             self.status,
             self.rows_holder,
-            ft.Text("3. Prompts", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY),
+            section_title("3. Prompts"),
             ft.Row([self.profile_dropdown,
                     ft.IconButton(icon=ft.Icons.ADD, tooltip="New Profile", size_constraints=HIT_TARGET,
                                   on_click=lambda e: self.ctx.spawn(self.new_profile()), key="pp-new"),
@@ -244,7 +245,7 @@ class ParallelPairScreen(Screen):
             *self.placeholder_rows,
             self.wrapper_marked.body,
             ft.Row([self.wrapper_marked.toggle], alignment=ft.MainAxisAlignment.END),
-            ft.Text("4. Accept", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY),
+            section_title("4. Accept"),
             ft.Row([self.accept_button,
                     ft.TextButton(content="Glossary progress", icon=ft.Icons.PLAYLIST_ADD_CHECK, key="pp-progress",
                                   on_click=lambda e: self.open_progress())], wrap=True),

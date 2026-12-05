@@ -54,7 +54,9 @@ from typing import Any, Callable, Mapping, Optional
 
 import flet as ft
 
+from glossarion_mobile.services import platform_caps
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.router import RouteMatch
@@ -429,10 +431,11 @@ class SdlxliffScreen(Screen):
             ft.Row([self.prev_button, self.piece_dropdown, self.next_button, self.piece_menu],
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
             self.summary, self.legend,
-            ft.Row([self.mt_button, self.flag_button, self.options_button, notepad_toggle], spacing=6,
+            ft.Row([self.mt_button, self.flag_button, self.options_button,
+                    *([notepad_toggle] if webview or not platform_caps.is_desktop() else [])], spacing=6,
                    vertical_alignment=ft.CrossAxisAlignment.CENTER, key="sdl-actions"),
         ]
-        if not webview:
+        if not webview and not platform_caps.is_desktop():
             header_rows.append(ReasonChip(reason=NOTEPAD_REASON, detail="The Notepad layout is the desktop's live "
                                                                         "HTML editor: the chapter as it reads, edited "
                                                                         "in place. It runs in the in-app browser."))
@@ -527,7 +530,7 @@ class SdlxliffScreen(Screen):
         controls: list = []
         books = binding.books if binding is not None else []
         if len(books) > 1:
-            controls.append(ft.Text("Books", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY))
+            controls.append(section_title("Books"))
             current = str(self.book_dropdown.value or "0")
             for i, book in enumerate(books):
                 label = str(book.get("label") or os.path.basename(str(book.get("output_dir") or "")))
@@ -536,7 +539,7 @@ class SdlxliffScreen(Screen):
                                             key=f"sdl-side-book-{self._layout_gen}-{i}"))
         pieces = binding.pieces if binding is not None else []
         if pieces:
-            controls.append(ft.Text("Pieces", theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY))
+            controls.append(section_title("Pieces"))
         for i, piece in enumerate(pieces):
             controls.append(ft.ListTile(
                 leading=ft.Container(width=12, height=12, border_radius=6, bgcolor=self._piece_color(i, piece)),
@@ -902,7 +905,7 @@ class SdlxliffScreen(Screen):
             return None
         view = NotepadView(core=binding.core, session=binding.session, piece_index=piece_index, server=server,
                            io=self.ctx.io, spawn=self.ctx.spawn, save=binding.save_document,
-                           on_saved=self._notepad_saved)
+                           on_saved=self._notepad_saved, page=self.ctx.page)
         error = ""
         try:
             url: Optional[str] = await self.ctx.io(view.build_page)

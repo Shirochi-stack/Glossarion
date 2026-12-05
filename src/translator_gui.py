@@ -25,6 +25,15 @@ if __name__ == '__main__':
         # to talk to, so exit silently instead of showing an error dialog.
         _early_sys.exit(0)
 
+    # The CI update end-to-end test (src/mobile/ci/updater_e2e.py; update_core SELFTEST_FLAG / SELFTEST_ENV):
+    # with its loopback/local feed only, check, download, verify and install the feed's newer build without a
+    # dialog; the restarted build writes the marker file and exits. Before the GUI imports.
+    import os as _early_os
+    if "--update-selftest" in _early_sys.argv or _early_os.environ.get("GLOSSARION_UPDATE_SELFTEST") == "1":
+        from app_version import APP_VERSION as _selftest_version
+        from update_manager import run_update_selftest
+        raise SystemExit(run_update_selftest(_selftest_version))
+
     # PyInstaller-safe metadata translation worker. Keep this before the GUI
     # imports so a batch of EPUB metadata jobs does not initialize Qt in every
     # child process.

@@ -55,6 +55,7 @@ import flet as ft
 from glossarion_mobile.state.app_state import AppState
 from glossarion_mobile.state.chat_index import ChatSummary
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.context_menu import context_menu
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_AVATAR
 from glossarion_mobile.ui.components.status import count_badge
 from glossarion_mobile.ui.theme import HIT_TARGET, icon_data, semantic
@@ -267,6 +268,10 @@ class ChatDrawer:
 
     # ---- subscriptions -----------------------------------------------------------
 
+    def keyboard_search(self) -> Any:
+        """Ctrl+F on the chat (``ui.keyboard``): focus the chat list's search field (sidebar / drawer)."""
+        return self.search_field.focus()
+
     def attach(self) -> None:
         """Follow the app state (call once the drawer is part of the page)."""
         if self._unsubs:
@@ -312,7 +317,8 @@ class ChatDrawer:
         if chat.pinned:
             trailing.append(ft.Icon(ft.Icons.PUSH_PIN, size=16, color=ft.Colors.ON_SURFACE_VARIANT))
         row = ft.ListTile(
-            title=ft.Text(chat.title, theme_style=ft.TextThemeStyle.BODY_MEDIUM, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+            title=context_menu(ft.Text(chat.title, theme_style=ft.TextThemeStyle.BODY_MEDIUM, max_lines=1,
+                                       overflow=ft.TextOverflow.ELLIPSIS), lambda e, c=chat: self._long_press(c)),
             trailing=ft.Row(trailing, spacing=6, tight=True) if trailing else None,
             selected=chat.cid == self.state.current_chat.value,
             selected_tile_color=ft.Colors.SECONDARY_CONTAINER,

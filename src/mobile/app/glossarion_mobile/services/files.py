@@ -580,7 +580,7 @@ class FileBridge:
         options = [ExportOption("share", "Share…", "IOS_SHARE"), ExportOption("save", "Save to…", "SAVE_ALT")]
         if self.platform == "android":
             options.append(ExportOption("downloads", "Save to Downloads", "DOWNLOAD"))
-        else:
+        elif self.platform not in ("windows", "macos", "linux", "desktop"):
             options.append(ExportOption("downloads", "Save to Downloads", "DOWNLOAD",
                                         disabled_reason="Android only"))
         if self.platform == "ios":

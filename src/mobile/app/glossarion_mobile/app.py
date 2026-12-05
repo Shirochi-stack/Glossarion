@@ -47,6 +47,7 @@ from urllib.parse import quote
 import flet as ft
 
 from glossarion_mobile import SELFTEST_ROUTE
+from glossarion_mobile import desktop_window
 from glossarion_mobile import runtime_bootstrap as rb
 from glossarion_mobile.services import secure_keys
 from glossarion_mobile.services.browser import InAppUrlOpener
@@ -98,6 +99,20 @@ def _install_log_handler(buffer: Any) -> None:
         logger.setLevel(logging.INFO)
 
 
+def _remember_window_size(app: Any, force: bool = False) -> None:
+    """Flet Mini: store the built desktop app's window size (``desktop_window``); nothing on a phone, the web
+    or under ``flet run``. Tolerates partial app objects (the resize / lifecycle handlers run early)."""
+    page = getattr(app, "page", None)
+    if getattr(app, "is_mobile", True) or not desktop_window.is_desktop_build(page):
+        return
+    window = getattr(page, "window", None)
+    data = getattr(getattr(app, "paths", None), "data", None)
+    maximized = getattr(window, "maximized", None)
+    desktop_window.remember(data, getattr(window, "width", None), getattr(window, "height", None),
+                            left=getattr(window, "left", None), top=getattr(window, "top", None),
+                            maximized=maximized if isinstance(maximized, bool) else None, force=force)
+
+
 class GlossarionApp:
     def __init__(self, page: ft.Page) -> None:
         self.page = page
@@ -120,6 +135,12 @@ class GlossarionApp:
         self.secure_storage = self._make_secure_storage()
         self.opener = InAppUrlOpener(self.dispatcher, self.url_launcher, is_mobile=self.is_mobile)
         self.native.add_listener("share", self._on_share)
+        if self.native.desktop:
+            # Flet Mini posts real OS notifications (Windows toast / macOS / Linux): they show the app's name
+            # and icon, and a click brings the window forward before the tap is routed like on a phone.
+            self.native.notification_identity = {"app_name": "Glossarion", "icon_path": self._notification_icon()}
+            self.native.add_listener("notification", self._bring_window_forward)
+            self.native.add_listener("foreground", self._bring_window_forward)
 
         self.key_status: Optional[secure_keys.KeyStatus] = None
         self.keys_ready = asyncio.Event()  # set once the backend has its encryption keys
@@ -188,18 +209,22 @@ class GlossarionApp:
 
     @staticmethod
     def _make_secure_storage() -> Any:
+        """Flet ``SecureStorage``. macOS (Flet Mini) uses the login (file-based) keychain: the data protection
+        keychain, flutter_secure_storage's default there, needs a keychain-access-groups entitlement, which only
+        a provisioning profile of a paid Apple team grants; the unsigned / ad-hoc signed Flet Mini .app gets
+        errSecMissingEntitlement (-34018) on every write and would keep its keys in the fallback file."""
         try:
-            from flet_secure_storage import SecureStorage
+            from flet_secure_storage import MacOsOptions, SecureStorage
         except ImportError as exc:
             log.warning("flet_secure_storage unavailable (%s); encryption keys use the fallback file", exc)
             return None
-        return SecureStorage()
+        return SecureStorage(macos_options=MacOsOptions(uses_data_protection_keychain=False))
 
     # ---- start ------------------------------------------------------------------------
 
     async def start(self) -> None:
         page = self.page
-        page.title = "Glossarion"
+        page.title = desktop_window.window_title(page)  # "Glossarion", Flet Mini included
         from glossarion_mobile.ui.components.keyboard_dismiss import install_tap_outside_dismiss
         from glossarion_mobile.ui.components.sheet import install_close_buttons
         from glossarion_mobile.ui.components.tap_away import install_tap_away
@@ -212,11 +237,17 @@ class GlossarionApp:
             install_tap_outside_dismiss(self.native.unfocus)
         apply_theme(page, Appearance.SYSTEM)
         page.padding = 0
-        if not self.is_mobile and not getattr(page, "web", False) and page.platform is not None:
-            try:  # phone-sized window for desktop dev (flet run); desktop-sized from launch_Flet_Mini
-                flet_mini = bool(os.environ.get("GLOSSARION_FLET_MINI"))
-                page.window.width = 1280 if flet_mini else 412
-                page.window.height = 800 if flet_mini else 860
+        plan = None if self.is_mobile else desktop_window.window_plan(page, self._data_dir())
+        if plan:
+            # Flet Mini (built desktop app): resizable, the size of last time; `flet run`: phone-sized
+            try:
+                for name, value in plan.items():
+                    if name == "center":  # first launch (or a saved spot off every screen): centred
+                        page.window.alignment = ft.Alignment.CENTER
+                    else:
+                        setattr(page.window, name, value)
+                if desktop_window.is_desktop_build(page):
+                    page.window.on_event = self._on_window_event  # moves, maximise / restore are remembered
                 # the window / taskbar icon: Halgakos.ico (as in the PySide app); macOS / Linux get the same art
                 # as PNG (icon_macos.png / icon_linux.png, also what `flet build` uses for those platforms)
                 assets = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
@@ -225,7 +256,7 @@ class GlossarionApp:
                 if os.path.isfile(icon):
                     page.window.icon = icon
             except Exception:
-                pass
+                log.debug("window size not applied", exc_info=True)
         _install_log_handler(self.log_buffer)
 
         dark = is_dark(page)
@@ -282,6 +313,10 @@ class GlossarionApp:
         log.info("UI ready (%s, %s)", self.shell.size_class.value, getattr(page.platform, "value", page.platform))
 
         self.dispatcher.start()
+        from glossarion_mobile.services import platform_caps
+
+        platform_caps.configure(page)  # Windows / macOS / Linux: the desktop routes and wording, never a phone gate
+        platform_caps.configure_desktop_routes()  # authds/ + authgem/ on the Chrome / Edge profile from the first tap
         await self._install_backend_keys()  # before anything imports or uses the backend
         await self._install_settings()  # decrypts config.json with those keys; before the first route
         rb.start_warm_import(on_done=lambda result: self.dispatcher.post(self._on_backend_ready, result))
@@ -464,6 +499,13 @@ class GlossarionApp:
             await WebViewBridgeFeature.install(self)  # sets self.webview_bridge (None when unsupported)
         except Exception:
             log.exception("webview bridge unavailable; authnd/ and search/gemini report it")
+        try:
+            from glossarion_mobile.services import platform_caps
+
+            # a desktop: authds/ and authgem/ on the PySide app's Chrome / Edge profile, the others on the driver
+            platform_caps.configure_desktop_routes(getattr(getattr(self, "webview_bridge", None), "name", None))
+        except Exception:
+            log.exception("desktop routes could not be set")
         try:
             from glossarion_mobile.services import google_signin
 
@@ -730,6 +772,10 @@ class GlossarionApp:
 
     async def _after_ready(self) -> None:
         """Native probes that must not delay GLOSSARION_READY."""
+        cpu_note = desktop_window.unsupported_cpu(self.page)
+        if cpu_note:  # Flet Mini's Apple-silicon build started on an Intel Mac
+            log.warning("%s", cpu_note)
+            self.notify(cpu_note)
         try:
             items = await self.native.initial_shared()
         except Exception as exc:
@@ -975,7 +1021,46 @@ class GlossarionApp:
 
     # ---- resize / lifecycle -----------------------------------------------------------
 
+    def _data_dir(self) -> Any:
+        return getattr(getattr(self, "paths", None), "data", None)
+
+    def _notification_icon(self) -> Optional[str]:
+        """Flet Mini: the absolute path of the app icon its notifications show (``assets/icon.png``)."""
+        assets = getattr(getattr(self, "paths", None), "assets_dir", None)
+        if not assets:
+            return None
+        icon = os.path.abspath(os.path.join(str(assets), "icon.png"))
+        return icon if os.path.isfile(icon) else None
+
+    async def _bring_window_forward(self, event: dict) -> None:
+        """Flet Mini: a click on one of its notifications (or the job notification's Open) shows the window, the
+        phone app's tap opening the app; the tap itself is routed by its feature (``JobsFeature``)."""
+        if event.get("event") == "foreground" and not (event.get("type") == "tap"
+                                                        or event.get("button_id") == "open"):
+            return
+        window = getattr(self.page, "window", None)
+        if window is None:
+            return
+        try:
+            if getattr(window, "minimized", False):
+                window.minimized = False
+                self.page.update()
+            await window.to_front()
+        except Exception:
+            log.debug("the window was not brought forward", exc_info=True)
+
+    def _on_window_event(self, e: Any) -> None:
+        """Flet Mini: the window moved, was maximised or restored: remember where it is (``desktop_window``)."""
+        kind = str(getattr(getattr(e, "type", None), "value", getattr(e, "type", "")) or "")
+        if kind in ("moved", "move", "resized", "maximize", "unmaximize", "close"):
+            _remember_window_size(self, force=kind in ("maximize", "unmaximize", "close"))
+
+    def _remember_window(self, force: bool = False) -> None:
+        """Flet Mini: keep the window size for the next start (``desktop_window``)."""
+        _remember_window_size(self, force)
+
     def on_resize(self, e: Any) -> None:
+        _remember_window_size(self)
         width = getattr(e, "width", None) or getattr(self.page, "width", None)
         self.state.width.set(float(width or 0))
         if self.shell.apply_width(width, getattr(e, "height", None)):
@@ -987,6 +1072,7 @@ class GlossarionApp:
         name = getattr(state, "value", str(state))
         if name in ("inactive", "hide", "pause", "detach"):
             rb.flush_logs()
+            _remember_window_size(self, force=True)
         if name == "detach":
             bridge = getattr(self, "webview_bridge", None)
             if bridge is not None:

@@ -126,7 +126,8 @@ def test_real_translator_gui_bom_is_handled():
     assert data.startswith(b"\xef\xbb\xbf"), "translator_gui.py is expected to carry a UTF-8 BOM"
     text = cb.decode_source(data)
     assert not text.startswith("﻿")
-    compile(text[:2000].rsplit("\n", 1)[0] + "\n", "probe", "exec", flags=ast.PyCF_ONLY_AST)
+    # the whole file: a 2000-character slice can end inside a bracketed expression
+    compile(text, "translator_gui.py", "exec", flags=ast.PyCF_ONLY_AST)
 
 
 # ============================================================================ classification

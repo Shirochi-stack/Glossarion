@@ -104,7 +104,7 @@ progress_log = logging.getLogger("glossarion.local_llm.progress")
 __all__ = ["ENGINE_VERSION", "ContextOverflow", "EngineUnavailable", "FakeEngine", "GenerationStopped",
            "GpuUnavailable", "LlamaEngine", "NpuUnavailable", "SPLITS", "SplitUnavailable", "cpu_variant",
            "default_threads", "device_index",
-           "engine_status", "gpu_offer", "gpu_state", "hex_log_lines", "npu_failure", "npu_passed", "npu_platform",
+           "engine_status", "gpu_offer", "gpu_state", "hex_log_lines", "npu_backend", "npu_failure", "npu_passed", "npu_platform",
            "npu_precheck", "npu_precheck_failure", "npu_skeleton_file", "npu_skeleton_source", "npu_state",
            "system_info", "vision_status"]
 
@@ -184,15 +184,40 @@ _HEX_HOOK: list = []  # the installed log callback (kept alive: ctypes calls it 
 _NPU_STATE: dict = {}  # the last ``npu_state`` answer of this process
 
 
-def npu_platform(platform: Optional[str] = None, machine: Optional[str] = None) -> bool:
-    """Android arm64: the only builds that can carry the Hexagon backend (nothing is imported)."""
+#: The NPU backends a build of this app can carry, per platform (``GLOSSARION_PLATFORM``): the CPU architectures
+#: (``platform.machine()``), the llama.cpp registry name and the label the diagnostics use. The one capability check
+#: (``npu_backend`` / ``npu_platform``) reads only this table, so a desktop NPU later is one entry here plus its
+#: engine functions; the screens, the run modes and the saved NPU choices follow ``LocalEngineService.npu_possible``.
+#: Flet Mini (Windows / macOS / Linux) has none today: its NPU choices fall back to the CPU / GPU and nothing NPU is
+#: imported or probed there.
+NPU_BACKENDS: dict = {
+    "android": {"machines": ("aarch64", "arm64", "arm64-v8a"), "backend": NPU_BACKEND, "label": "Android arm64"},
+}
+
+
+def npu_backend(platform: Optional[str] = None, machine: Optional[str] = None) -> Optional[dict]:
+    """The ``NPU_BACKENDS`` entry of this platform and CPU, None where no build can have an NPU (nothing is
+    imported)."""
     name = (platform or os.environ.get("GLOSSARION_PLATFORM") or "").strip().lower()
-    if name != "android":
-        return False
+    entry = NPU_BACKENDS.get(name)
+    if entry is None:
+        return None
     import platform as _platform
 
     arch = (machine if machine is not None else _platform.machine()).strip().lower()
-    return arch in ("aarch64", "arm64", "arm64-v8a")
+    return entry if arch in entry["machines"] else None
+
+
+def npu_platform(platform: Optional[str] = None, machine: Optional[str] = None) -> bool:
+    """A build for this platform and CPU can carry an NPU backend (``NPU_BACKENDS``; Android arm64's Hexagon
+    today). Nothing is imported."""
+    return npu_backend(platform, machine) is not None
+
+
+def npu_unavailable_reason() -> str:
+    """Why a build has no NPU, from ``NPU_BACKENDS`` ("this build has no NPU (Android arm64 only)")."""
+    labels = " / ".join(str(entry.get("label") or name) for name, entry in NPU_BACKENDS.items())
+    return f"this build has no NPU ({labels} only)" if labels else "this build has no NPU"
 
 
 def _extensions() -> Any:

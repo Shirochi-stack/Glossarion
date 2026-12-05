@@ -24,6 +24,7 @@ import flet as ft
 
 from glossarion_mobile.services.glossary import GlossaryFile
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.context_menu import context_menu
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.empty_state import EmptyState
 from glossarion_mobile.ui.components.error_card import ErrorCard
@@ -244,7 +245,8 @@ class GlossariesScreen(Screen):
             for row in rows:
                 tile = ft.ListTile(
                     leading=ft.Icon(icon_data(kind_icon(row.kind))),
-                    title=ft.Text(row.name, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+                    title=context_menu(ft.Text(row.name, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+                                       lambda e, r=row: self.open_row_sheet(r)),
                     subtitle=ft.Text(self._subtitle(row), max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
                     trailing=ft.IconButton(icon=ft.Icons.MORE_VERT, tooltip="Glossary actions",
                                            size_constraints=HIT_TARGET, on_click=lambda e, r=row: self.open_row_sheet(r)),

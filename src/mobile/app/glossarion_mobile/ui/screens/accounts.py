@@ -29,7 +29,7 @@ from typing import Any, Callable, Optional
 
 import flet as ft
 
-from glossarion_mobile.services import webview_bridge
+from glossarion_mobile.services import platform_caps, webview_bridge
 from glossarion_mobile.state import remote_routes
 from glossarion_mobile.services.oauth import PROVIDER_INFO, PROVIDERS, OAuthBridge, SignInState, provider_for_model
 from glossarion_mobile.ui import tokens
@@ -72,6 +72,11 @@ UNAVAILABLE_ACCOUNTS = (
 ANTIGRAVITY_ABOUT = ("Antigravity models (antigravity/…) run through the Antigravity proxy, which a phone cannot "
                      "install or start. Glossarion on your PC runs it and keeps its accounts; the phone sends its "
                      "requests to that proxy over your Wi-Fi.")
+ANTIGRAVITY_DESKTOP_ABOUT = ("Antigravity models (antigravity/…) run through the Antigravity proxy, which the main "
+                             "Glossarion app starts and keeps its accounts in. Point this app at that proxy.")
+ANTIGRAVITY_DESKTOP_STEPS = ("1. In the main Glossarion app, pick an antigravity/ model once so it starts its proxy "
+                             "(port 3000).  2. Enter http://127.0.0.1:3000 here, or the address of the PC that runs it.  "
+                             "Keep that app running while translating.")
 ANTIGRAVITY_STEPS = ("1. On the PC, pick an antigravity/ model once so Glossarion starts its proxy (port 3000).  "
                      "2. Allow it through the PC's firewall on your private network.  "
                      "3. Enter http://<PC address>:3000 here (ipconfig shows the address). Keep the PC on while translating.")
@@ -81,6 +86,12 @@ ZAI_ABOUT = ("Z.AI models (authza/…) run through the GLM proxy, which signs in
              "auto-provisioned API key with Z.AI General API\" on, provisions the General API key. A phone cannot run it: "
              "Glossarion on your PC does, and the phone sends its requests there. With no address set, the phone never "
              "tries to sign in or provision a key.")
+ZAI_DESKTOP_ABOUT = ("Z.AI models (authza/…) run through the GLM proxy, which the main Glossarion app starts: it signs "
+                     "in to Z.AI and, with \"Use auto-provisioned API key with Z.AI General API\" on, provisions the "
+                     "General API key. Point this app at that proxy.")
+ZAI_DESKTOP_STEPS = ("1. In the main Glossarion app, sign in to Z.AI and use an authza/ model once so the proxy starts.  "
+                     "2. Enter http://127.0.0.1:18870 (the default port), or the address of the PC that runs it, and the "
+                     "proxy_api_key from its GLM proxy secrets file.")
 ZAI_STEPS = ("1. On the PC, set GLM_PROXY_LISTEN_HOST=0.0.0.0 before starting Glossarion, sign in to Z.AI (and set the "
              "General API toggle there if you use it), and use an authza/ model once so the proxy starts.  "
              "2. Allow its port through the PC's firewall on your private network.  "
@@ -646,7 +657,12 @@ class GcpProjectPicker:
 
 
 async def deepseek_session_present(run_io: Optional[Callable[..., Any]] = None) -> bool:
-    """Whether the in-app browser holds a DeepSeek session (``authds_auth.driver_session_present``)."""
+    """Whether the in-app browser holds a DeepSeek session (``authds_auth.driver_session_present``); on a desktop
+    the PySide app's DeepSeek Login marker (``authds_auth.has_session``)."""
+    if platform_caps.signin_route() == "desktop":
+        from glossarion_mobile.services import desktop_login
+
+        return desktop_login.deepseek_signed_in()
     try:
         import authds_auth
 
@@ -685,6 +701,8 @@ def show_deepseek_sign_in(page: Any, *, run_io: Optional[Callable[..., Any]] = N
     # one at a time (v9.15.7 hotfix 3, owner: sign-in "crashes the mobile app"): a second tap before the first
     # sheet was drawn opened a second sheet with the same key; Flet diffs a keyed pair as frozen, and the
     # frozen sheet's dismiss raised "Frozen controls cannot be updated", leaving both sheets stuck
+    if platform_caps.signin_route() == "desktop":
+        return _show_desktop_deepseek_sign_in(page, run_io, on_signed_in, on_closed)
     dialogs = getattr(page, "_dialogs", None)
     for dialog in list(getattr(dialogs, "controls", None) or []):
         if getattr(dialog, "key", None) == DEEPSEEK_SHEET_KEY and getattr(dialog, "open", False):
@@ -758,6 +776,36 @@ def show_deepseek_sign_in(page: Any, *, run_io: Optional[Callable[..., Any]] = N
     page.show_dialog(sheet)
     call_handler(watch)
     return sheet
+
+
+#: desktop: the DeepSeek Login windows under way (one at a time)
+_desktop_deepseek_running: set = set()
+
+
+def _show_desktop_deepseek_sign_in(page: Any, run_io: Optional[Callable[..., Any]],
+                                   on_signed_in: Optional[Callable[[], Any]],
+                                   on_closed: Optional[Callable[[], Any]]) -> Any:
+    """The desktop's DeepSeek sign-in: ``authds_auth.login`` opens DeepSeek in a Chrome / Edge window and returns once
+    the user signed in (the same login as the PySide app's "DeepSeek Login"). ``on_signed_in`` follows a sign-in,
+    ``on_closed`` a window closed or timed out without one. Returns the running task (None when one is open)."""
+    from glossarion_mobile.services import desktop_login
+
+    if "authds" in _desktop_deepseek_running:
+        return None
+    _desktop_deepseek_running.add("authds")
+
+    async def run() -> None:
+        try:
+            signed = await desktop_login.deepseek_sign_in(run_io)
+        finally:
+            _desktop_deepseek_running.discard("authds")
+        callback = on_signed_in if signed else on_closed
+        if callback is not None:
+            result = callback()
+            if asyncio.iscoroutine(result):
+                await result
+
+    return call_handler(run)
 
 
 class AccountsScreen(Screen):
@@ -861,8 +909,11 @@ class AccountsScreen(Screen):
 
     def _antigravity_card(self) -> ft.Control:
         current = remote_routes.saved_url(self.prefs, "antigravity")
-        self.antigravity_field = ft.TextField(label="Proxy address on your PC", value=current, dense=True,
-                                              hint_text="http://192.168.1.10:3000", expand=True,
+        desktop = platform_caps.is_desktop()
+        self.antigravity_field = ft.TextField(label="Proxy address" if desktop else "Proxy address on your PC",
+                                              value=current, dense=True,
+                                              hint_text="http://127.0.0.1:3000" if desktop else "http://192.168.1.10:3000",
+                                              expand=True,
                                               keyboard_type=ft.KeyboardType.URL, key="account-antigravity-url")
         self.antigravity_status = ft.Text("Not tested" if current else "Not set up",
                                           theme_style=ft.TextThemeStyle.BODY_SMALL,
@@ -870,10 +921,12 @@ class AccountsScreen(Screen):
         return ft.Container(
             content=ft.Column([
                 ft.Row([ft.Icon(ft.Icons.COMPUTER),
-                        ft.Text("Antigravity (antigravity/) via your PC", theme_style=ft.TextThemeStyle.TITLE_SMALL,
-                                expand=True),
-                        ReasonChip(reason=EXPERIMENTAL_CHIP, detail=ANTIGRAVITY_ABOUT)], spacing=8),
-                ft.Text(ANTIGRAVITY_STEPS, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Text("Antigravity (antigravity/)" if desktop else "Antigravity (antigravity/) via your PC",
+                                theme_style=ft.TextThemeStyle.TITLE_SMALL, expand=True),
+                        ReasonChip(reason=EXPERIMENTAL_CHIP,
+                                   detail=ANTIGRAVITY_DESKTOP_ABOUT if desktop else ANTIGRAVITY_ABOUT)], spacing=8),
+                ft.Text(ANTIGRAVITY_DESKTOP_STEPS if desktop else ANTIGRAVITY_STEPS,
+                        theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
                 ft.Row([self.antigravity_field,
                         ft.FilledTonalButton(content="Save & test", key="account-antigravity-test",
                                              on_click=lambda e: call_handler(self.test_antigravity))], spacing=8),
@@ -909,20 +962,27 @@ class AccountsScreen(Screen):
     def _zai_card(self) -> ft.Control:
         current = remote_routes.saved_url(self.prefs, "authza")
         has_key = remote_routes.has_secret(self.prefs, "authza")
-        self.zai_url = ft.TextField(label="GLM proxy address on your PC", value=current, dense=True,
-                                    hint_text="http://192.168.1.10:18870", keyboard_type=ft.KeyboardType.URL,
+        desktop = platform_caps.is_desktop()
+        self.zai_url = ft.TextField(label="GLM proxy address" if desktop else "GLM proxy address on your PC",
+                                    value=current, dense=True,
+                                    hint_text="http://127.0.0.1:18870" if desktop else "http://192.168.1.10:18870",
+                                    keyboard_type=ft.KeyboardType.URL,
                                     key="account-zai-url")
         self.zai_key = ft.TextField(label="Proxy API key", password=True, can_reveal_password=True, dense=True,
-                                    hint_text="A key is saved" if has_key else "proxy_api_key from the PC",
+                                    hint_text="A key is saved" if has_key else
+                                    ("proxy_api_key of the proxy" if desktop else "proxy_api_key from the PC"),
                                     key="account-zai-key")
         self.zai_status = ft.Text("Not tested" if current else "Not set up", key="account-zai-status",
                                   theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT)
         return ft.Container(
             content=ft.Column([
                 ft.Row([ft.Icon(ft.Icons.COMPUTER),
-                        ft.Text("Z.AI (authza/) via your PC", theme_style=ft.TextThemeStyle.TITLE_SMALL, expand=True),
-                        ReasonChip(reason=EXPERIMENTAL_CHIP, detail=ZAI_ABOUT)], spacing=8),
-                ft.Text(ZAI_STEPS, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Text("Z.AI (authza/)" if desktop else "Z.AI (authza/) via your PC",
+                                theme_style=ft.TextThemeStyle.TITLE_SMALL, expand=True),
+                        ReasonChip(reason=EXPERIMENTAL_CHIP, detail=ZAI_DESKTOP_ABOUT if desktop else ZAI_ABOUT)],
+                       spacing=8),
+                ft.Text(ZAI_DESKTOP_STEPS if desktop else ZAI_STEPS, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
                 self.zai_url,
                 self.zai_key,
                 ft.Row([ft.FilledTonalButton(content="Save & test", key="account-zai-test",
@@ -1048,15 +1108,16 @@ class AccountsScreen(Screen):
 
     def _deepseek_card(self) -> ft.Control:
         """DeepSeek web sign-in (``authds/``): DeepSeek's own site in a visible in-app browser; the hidden
-        pages that translate share its storage (the in-app browser of ``services.webview_bridge``)."""
-        available, reason = webview_bridge.availability()
+        pages that translate share its storage (the in-app browser of ``services.webview_bridge``). On a desktop a
+        Chrome / Edge window of the PySide app's DeepSeek Login."""
+        available, reason = webview_bridge.deepseek_availability()
         signed = self._deepseek_signed()
         self.deepseek_status = ft.Text("✓ Signed in" if signed else "Not signed in",
                                        theme_style=ft.TextThemeStyle.BODY_SMALL,
                                        color=ft.Colors.PRIMARY if signed else ft.Colors.ON_SURFACE_VARIANT,
                                        key="account-authds-status")
         if not available:
-            return unavailable_tile("DeepSeek (authds/)", reason=NEEDS_WEBVIEW_CHIP, detail=reason,
+            return unavailable_tile("DeepSeek (authds/)", reason=webview_bridge.needs_chip(), detail=reason,
                                     subtitle="authds/flash · authds/pro", dense=False, key="account-authds")
         return ft.Container(
             content=ft.Column([
@@ -1109,12 +1170,13 @@ class AccountsScreen(Screen):
                     key=f"experimental-{route}",
                     title=ft.Text(label),
                     subtitle=reason_subtitle(ReasonChip(reason=EXPERIMENTAL_CHIP, detail=webview_bridge.limitations()),
-                                             ft.Text(f"{route} · no sign-in · hidden in-app browser",
+                                             ft.Text(platform_caps.desktop_words(
+                                                         f"{route} · no sign-in · hidden in-app browser"),
                                                      theme_style=ft.TextThemeStyle.BODY_SMALL)),
                     on_click=lambda e, title=label, text=about: self.show_experimental(title, text),
                 ))
             else:
-                rows.append(unavailable_tile(label, reason=NEEDS_WEBVIEW_CHIP, detail=reason, subtitle=route,
+                rows.append(unavailable_tile(label, reason=webview_bridge.needs_chip(), detail=reason, subtitle=route,
                                              dense=False, key=f"experimental-{route}"))
         return ft.ExpansionTile(
             title=f"Experimental ({len(EXPERIMENTAL_ACCOUNTS)})",
@@ -1125,7 +1187,7 @@ class AccountsScreen(Screen):
 
     def show_experimental(self, title: str, about: str) -> InfoSheet:
         """How an Experimental route works and its limitations (InfoSheet)."""
-        sheet = InfoSheet(title=title, body=f"{about}\n\n{webview_bridge.limitations()}")
+        sheet = InfoSheet(title=title, body=platform_caps.desktop_words(f"{about}\n\n{webview_bridge.limitations()}"))
         page = self._page()
         if page is not None:
             sheet.show(page)

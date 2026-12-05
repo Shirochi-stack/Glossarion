@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.section_card import section_title as shared_section_title
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.theme import HIT_TARGET, icon_data, resolve_color, status_color
 
@@ -445,7 +446,7 @@ def mode_badge(text: str, *, key: Optional[str] = None) -> ft.Container:
 
 
 def section_title(text: str) -> ft.Text:
-    return ft.Text(text, theme_style=ft.TextThemeStyle.TITLE_SMALL, color=ft.Colors.PRIMARY, weight=ft.FontWeight.W_600)
+    return shared_section_title(text)
 
 
 def run_handler(handler: Any, *args: Any) -> Any:

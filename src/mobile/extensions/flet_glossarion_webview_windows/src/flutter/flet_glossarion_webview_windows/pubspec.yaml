@@ -1,0 +1,19 @@
+name: flet_glossarion_webview_windows
+description: Glossarion's Windows WebView (Microsoft Edge WebView2) control for Flet 1.0.3 (Flet Mini).
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+  flutter: '>=3.44.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Lockstep with the app: the Flet 1.0.3 build template pins `flet: 1.0.3`.
+  flet: 1.0.3
+
+  # Microsoft Edge WebView2 as a Flutter texture (Windows 10 1809+; the WebView2 Runtime ships with
+  # Windows 11 and current Windows 10). Its CMake fetches the WebView2 SDK through NuGet at build time.
+  webview_windows: ^0.4.0

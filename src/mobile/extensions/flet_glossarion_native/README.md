@@ -505,6 +505,42 @@ available (template fork, init script, or a future Flet hook), switching back
 to `flutter_local_notifications` is a Dart-only change in
 `native_service.dart`.
 
+### Flet Mini (Windows, macOS, Linux)
+
+The desktop builds post the same notifications through the same Python API
+(`flet_glossarion_native.DESKTOP_METHODS`; the Python side forwards only those, and
+only in the built app, whose client sets `FLET_PLATFORM`). The desktop packages of
+flutter_local_notifications are separate pub packages without Android code, so they
+are dependencies (`lib/src/desktop_notifications.dart`):
+
+- **Windows**: `flutter_local_notifications_windows` 3.x (FFI, WinRT toasts). The
+  toasts are posted under the AppUserModelID `Glossarion.FletMini`, which the
+  package registers in HKCU with the app name and icon `init_notifications` passes
+  (`app_name`, `icon_path`). Progress notifications and the job notification use
+  data bindings (`{gl_title}`, `{gl_body}`, `{gl_status}` and the bar's value), so
+  updates change the shown toast without a new pop-up. An unpackaged app has no
+  package identity, so Windows does not let it remove a toast it showed
+  (`ToastNotificationHistory.Remove`): a cancelled progress toast and the stopped
+  job notification are set to a full bar instead. Clicking a toast reaches the
+  running app (the package's COM activator); a toast clicked after the app quit
+  does not start it.
+- **Linux**: `flutter_local_notifications_linux` 8.x over D-Bus
+  (`org.freedesktop.Notifications`): the same id replaces the shown notification,
+  the `value` hint carries the percentage for servers that draw it.
+- **macOS**: `GlossarionNativeMacPlugin.swift` (UserNotifications, like the iOS
+  code: `request_permission` asks, the same identifier replaces, actions are
+  categories, quiet updates use `.list` only and the passive interruption level).
+  The plugin is the notification center's delegate and activates the app on a
+  click; a click that launched the app is the launch notification.
+
+`start_job_service` / `update_job_service` / `stop_job_service` show the Android
+service's notification there: one ongoing notification (id 41100) with a
+progress bar (`progress=(done, total)`) and the Stop / Open buttons, whose clicks
+arrive as `on_foreground` events (`button` / `tap`, and `destroyed` on stop).
+Updates are merged to one per second (Windows), two seconds (Linux) or ten
+seconds (macOS). The 3.x / 8.x majors are the newest that Flet 1.0.3's Flutter
+can resolve (the next ones need Dart 3.12).
+
 On iOS the Flet template's AppDelegate never sets
 `UNUserNotificationCenter.delegate`, which `flutter_local_notifications` and
 `flutter_foreground_task` both ask the app to do. Without it, taps and
