@@ -562,6 +562,9 @@ class BackgroundExecution:
             granted = enabled
         result = {"granted": granted, "enabled": enabled, "status": status}
         result["state"] = notification_state(result)
+        error = getattr(self.native, "notification_error", "")
+        if isinstance(error, str) and error and result["state"] != "on":
+            result["error"] = error  # Windows: the notification service did not answer (toast_probe)
         return result
 
     async def _permission_status(self, name: str) -> str:

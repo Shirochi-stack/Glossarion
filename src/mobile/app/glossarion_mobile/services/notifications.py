@@ -179,13 +179,18 @@ class JobNotifications:
         self.last_result: Optional[dict] = None
 
     async def ensure_init(self) -> bool:
-        """Create the channels once (iOS also asks for permission here)."""
+        """Create the channels once (iOS also asks for permission here). Not started because the system did not
+        answer (``NativeBridge.notification_error``, Windows): asked again by the next call."""
         if self._initialised is None:
             try:
                 self._initialised = bool(await self.native.init_notifications())
             except Exception as exc:
                 log.warning("init_notifications failed: %s", exc)
                 self._initialised = False
+            error = getattr(self.native, "notification_error", "")
+            if not self._initialised and isinstance(error, str) and error:
+                self._initialised = None
+                return False
         return bool(self._initialised)
 
     async def _show(self, notification_id: int, title: str, body: str, *, channel: str, route: Optional[str],
