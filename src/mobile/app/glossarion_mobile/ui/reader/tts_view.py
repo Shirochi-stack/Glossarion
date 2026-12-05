@@ -27,6 +27,8 @@ from typing import Any, Callable, Optional
 
 import flet as ft
 
+from glossarion_mobile.ui.theme import HIT_TARGET
+
 import tts_core
 import tts_voice_setup
 
@@ -335,7 +337,7 @@ class ReaderTts:
     def _build_strip(self) -> None:
         def button(icon: Any, tooltip: str, handler: Callable[..., Any], key: str) -> ft.IconButton:
             return ft.IconButton(icon=icon, tooltip=tooltip, on_click=handler, key=key, icon_size=22,
-                                 style=ft.ButtonStyle(padding=ft.Padding.all(6)))
+                                 size_constraints=HIT_TARGET, style=ft.ButtonStyle(padding=ft.Padding.all(6)))
 
         self.prev_button = button(ft.Icons.SKIP_PREVIOUS, "Previous paragraph", lambda e=None: self.previous(),
                                   "reader-tts-prev")
@@ -354,7 +356,7 @@ class ReaderTts:
         self.auto_button = ft.IconButton(
             icon=ft.Icons.PLAYLIST_PLAY, tooltip="Auto-continue into the next chapter", icon_size=22,
             selected=self.auto_continue, on_click=lambda e=None: self.toggle_auto(), key="reader-tts-auto",
-            style=ft.ButtonStyle(padding=ft.Padding.all(6)))
+            size_constraints=HIT_TARGET, style=ft.ButtonStyle(padding=ft.Padding.all(6)))
         self.keys_button = button(ft.Icons.KEY, "TTS keys: the Audio / TTS key pool", lambda e=None: self.open_keys(),
                                   "reader-tts-keys")
         self.close_button = button(ft.Icons.CLOSE, "Close read-aloud", lambda e=None: self.close(), "reader-tts-close")
