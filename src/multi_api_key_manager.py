@@ -12386,9 +12386,10 @@ class MultiAPIKeyDialog(QDialog):
         if not (0 <= key_index < len(keys)):
             return False
         entry = keys[key_index]
-        labels = [label for label, _value in key_pool_service.TTS_PROVIDER_LABELS]
-        values = [value for _label, value in key_pool_service.TTS_PROVIDER_LABELS]
         current = str(entry.get('tts_provider') or '').strip().lower()
+        choices = key_pool_service.tts_provider_labels(current)
+        labels = [label for label, _value in choices]
+        values = [value for _label, value in choices]
         index = values.index(current) if current in values else 0
 
         def default_ask(kind, title, label, data, current_index=0):

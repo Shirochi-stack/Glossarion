@@ -64,7 +64,7 @@ __all__ = [
     # entries
     "NEW_KEY_ENTRY_FIELDS", "DEFAULT_GOOGLE_REGION", "DEFAULT_AZURE_API_VERSION",
     "missing_model_error", "new_key_entry", "new_main_key_entry", "added_key_extra_info",
-    "TTS_PROVIDER_LABELS", "tts_provider_from_label",
+    "TTS_PROVIDER_LABELS", "tts_provider_labels", "tts_provider_from_label",
     "validate_entry", "find_duplicate_key",
     # individual endpoint (U9: IndividualEndpointDialog._validate / its shortcut buttons)
     "INDIVIDUAL_ENDPOINT_SHORTCUTS", "is_azure_endpoint", "individual_endpoint_error",
@@ -475,6 +475,21 @@ TTS_PROVIDER_LABELS = (
     ("Google Cloud", 'google_cloud'),
     ("Halgakos local voice", 'halgakos_local'),
 )
+
+
+def tts_provider_labels(stored=''):
+    """``TTS_PROVIDER_LABELS`` for this build: the Halgakos local voice only where it can be offered (not on phones
+    or builds without PyTorch / the voice clip), or when the entry already stores it."""
+    if str(stored or '').strip().lower() == 'halgakos_local':
+        return TTS_PROVIDER_LABELS
+    try:
+        import tts_voice_setup
+        offered = bool(tts_voice_setup.local_voice_status().get('offered'))
+    except Exception:
+        offered = False
+    if offered:
+        return TTS_PROVIDER_LABELS
+    return tuple(pair for pair in TTS_PROVIDER_LABELS if pair[1] != 'halgakos_local')
 
 
 def tts_provider_from_label(label):

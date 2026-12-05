@@ -593,3 +593,14 @@ def test_the_specs_ship_the_setup_everywhere_and_the_local_voice_only_in_the_pyt
         assert (files.count('halgakos_local_voice'), modules.count('halgakos_local_voice')) == ((1, 1) if local
                                                                                                  else (0, 0)), spec.name
         assert ("'halgakos.wav'), 'local_voice'))" in source) == local, spec.name
+
+
+def test_provider_labels_hide_the_local_voice_where_it_is_not_offered(monkeypatch):
+    import key_pool_service as kps
+    monkeypatch.setattr(setup, "local_voice_status", lambda: {"offered": False})
+    values = [v for _l, v in kps.tts_provider_labels('')]
+    assert 'halgakos_local' not in values and 'inworld' in values
+    # an entry that already stores it keeps it, so the editor can show it
+    assert 'halgakos_local' in [v for _l, v in kps.tts_provider_labels('halgakos_local')]
+    monkeypatch.setattr(setup, "local_voice_status", lambda: {"offered": True})
+    assert 'halgakos_local' in [v for _l, v in kps.tts_provider_labels('')]

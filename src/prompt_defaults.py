@@ -97,7 +97,7 @@ Chapter: {chapter_title}
 
 DEFAULT_INTERACTIVE_IMAGES_IMAGE_SYSTEM_PROMPT = ""
 
-# GIF mode: the request the video model gets for each scene (DRAFT wording, pending the owner's approval).
+# GIF mode: the request the video model gets for each scene (wording approved by the owner).
 DEFAULT_INTERACTIVE_IMAGES_GIF_PROMPT = """Animate this scene as a {duration}-second clip.
 Art style: {art_style}
 {scene_prompt}

@@ -523,10 +523,11 @@ class KeyEditor(FullScreenEditor):
         import key_pool_service as kps
 
         stored = str(entry.get("tts_provider") or "")
-        shown = next((label for label, value in kps.TTS_PROVIDER_LABELS if value == stored), kps.TTS_PROVIDER_LABELS[0][0])
+        choices = kps.tts_provider_labels(stored)
+        shown = next((label for label, value in choices if value == stored), choices[0][0])
         self.tts_provider = ft.Dropdown(
             value=shown, label="Provider", dense=True, key="key-tts-provider",
-            options=[ft.DropdownOption(key=label, text=label) for label, _value in kps.TTS_PROVIDER_LABELS])
+            options=[ft.DropdownOption(key=label, text=label) for label, _value in choices])
         self.tts_voice = ft.TextField(
             value=str(entry.get("tts_voice") or ""), label="Voice id", dense=True, key="key-tts-voice",
             hint_text="e.g. community-5fwhmdpiq45g (Inworld), alloy, a speaker name",
