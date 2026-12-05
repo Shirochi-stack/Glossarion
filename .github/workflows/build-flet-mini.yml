@@ -147,12 +147,12 @@ jobs:
         with:
           title: Flet Mini backend bundle
 
-      - name: Flet Mini host tests (updater, window, workflow, dependency sets)
+      - name: Flet Mini host tests (updater, window, start-up, workflow, dependency sets)
         env:
           PYTEST_ADDOPTS: ${{ inputs.require_python_ci && '--runxfail' || '' }}
         run: >-
           uv run ${UV_LOCK_ARG:+"$UV_LOCK_ARG"} --directory src/mobile pytest -q -rs
-          tests_host/test_flet_mini.py -m "not online"
+          tests_host/test_flet_mini.py tests_host/test_flet_mini_startup.py -m "not online"
 
       # Wait for python-app.yml on this commit before anything is packaged (shared with build-mobile.yml)
       - name: Require successful Python CI on this commit

@@ -1111,8 +1111,14 @@ class WelcomeScreen(Screen):
         if self.permission_state.get(key):
             return ft.Row([ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.PRIMARY), ft.Text(granted_label)],
                           key=f"welcome-granted-{key}")
-        return ft.FilledTonalButton(content=button_label, key=f"welcome-ask-{key}",
-                                    on_click=lambda e: call_handler(self._ask_permission, handler))
+        button = ft.FilledTonalButton(content=button_label, key=f"welcome-ask-{key}",
+                                      on_click=lambda e: call_handler(self._ask_permission, handler))
+        error = self.permission_state.get(f"{key}_error")
+        if not error:
+            return button
+        # the request could not be made (Windows: the notification service did not answer): say so, never silence
+        return ft.Column([button, ft.Text(str(error), theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ERROR,
+                                          key=f"welcome-error-{key}")], spacing=4, tight=True)
 
     async def _ask_permission(self, handler: Optional[Callable[[], Any]]) -> None:
         if handler is not None:

@@ -17,9 +17,23 @@ The PySide6 GUI stays Glossarion's main desktop app; Flet Mini is the same app a
 * :func:`unsupported_cpu`: why this computer cannot run every part of the built app (the macOS build is Apple
   silicon only, but Flutter's .app also launches on an Intel Mac), else "".
 * :func:`remember`: store the size, position and maximised state (the app calls it on resize and window moves, at
-  most once a second, and when it goes to the background or the window is maximised / restored).
+  most once a second, and when it goes to the background or the window is maximised / restored). A write that the
+  once-a-second limit holds back is kept and written by :func:`flush_pending` (the app calls it a second later),
+  so the last spot of a move is never lost.
 
-Pure module: no Flet import, no backend import.
+Windows (the built app): the window is placed natively (:func:`place_native_window`), not through Flet's logical
+``left`` / ``top`` / ``alignment``. Flet's window_manager converts those with the scale of the monitor the window
+is on *now*, so a spot saved on a monitor with another scale (150 % next to 100 %) comes back on the wrong monitor,
+straddling the edge, where every DPI change resizes it again; and the window showed at the template's
+(10, 10) / 1280 x 720 first, then jumped twice. The native placement stores the window's screen rectangle in
+physical pixels with the monitor's DPI (:func:`read_native_window`), restores it onto the monitor it is on when
+that monitor is still there (rescaled when that monitor's scale changed), else centres the window on the monitor
+it opened on, and moves it with asynchronous ``SetWindowPos`` calls (the Python thread never waits for the UI
+thread). :func:`ensure_window_shown` shows the window when Flet hid it at start: Flet's first window state snapshot
+can be taken before the runner shows the window (``visible: false``), and its first window update then hides the
+window for good (the process runs, nothing is on screen: "it did not launch the first time").
+
+Pure module: no Flet import, no backend import (ctypes only, on Windows).
 """
 
 from __future__ import annotations
@@ -30,8 +44,10 @@ import platform as _platform
 import time
 from typing import Any, Optional
 
-__all__ = ["DEFAULT_SIZE", "DEV_SIZE", "MIN_SIZE", "STATE_FILE", "desktop_platform", "is_desktop_build",
-           "remember", "saved_size", "saved_state", "screen_size", "unsupported_cpu", "window_plan", "window_title"]
+__all__ = ["DEFAULT_SIZE", "DEV_SIZE", "MIN_SIZE", "STATE_FILE", "desktop_platform", "ensure_window_shown",
+           "flush_pending", "has_pending", "is_desktop_build", "monitors", "native_placement", "native_target",
+           "own_window", "place_native_window", "read_native_window", "remember", "saved_size", "saved_state", "screen_size", "unsupported_cpu",
+           "window_plan", "window_title"]
 
 #: A built app's first window (logical pixels): the wide desktop layout (sidebar, chat, side panel room)
 DEFAULT_SIZE = (1280, 800)
@@ -45,7 +61,12 @@ DEV_SIZE = (412, 860)
 MAX_SIDE = 8000
 STATE_FILE = "desktop_window.json"
 PLATFORM_NAMES = {"windows": "Windows", "macos": "macOS", "linux": "Linux"}
+#: Larger physical sides of a saved native rectangle are ignored (a 4K monitor at 300 % stays well below)
+MAX_PHYSICAL_SIDE = 20000
+#: The Flutter runner's top-level window class (flet build template, windows/runner/win32_window.cpp)
+RUNNER_WINDOW_CLASS = "FLUTTER_RUNNER_WIN32_WINDOW"
 _LAST_WRITE: list = [0.0, None]
+_PENDING: list = [None, None]  # [data_dir, record] held back by the once-a-second limit
 
 
 def desktop_platform(page: Any) -> str:
@@ -105,7 +126,27 @@ def saved_state(data_dir: Any) -> Optional[dict]:
         pass
     if isinstance(data.get("maximized"), bool):
         state["maximized"] = data["maximized"]
+    native = _valid_native(data.get("win"))
+    if native:
+        state["win"] = native
     return state
+
+
+def _valid_native(value: Any) -> Optional[dict]:
+    """A stored native window record ``{"rect": [l, t, r, b], "dpi": int, "maximized": bool}`` (physical pixels,
+    screen coordinates) when it is usable, else None."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        left, top, right, bottom = (int(v) for v in value["rect"])
+        dpi = int(value.get("dpi") or 96)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (0 < right - left <= MAX_PHYSICAL_SIDE and 0 < bottom - top <= MAX_PHYSICAL_SIDE):
+        return None
+    if max(abs(left), abs(top)) > 4 * MAX_PHYSICAL_SIDE or not 48 <= dpi <= 960:
+        return None
+    return {"rect": [left, top, right, bottom], "dpi": dpi, "maximized": value.get("maximized") is True}
 
 
 def saved_size(data_dir: Any) -> Optional[tuple]:
@@ -144,21 +185,32 @@ def _clamped(width: int, height: int, screen: Optional[tuple]) -> tuple:
             max(MIN_SIZE[1], min(height, screen[1] - SCREEN_MARGIN)))
 
 
-def window_plan(page: Any, data_dir: Any = None, *, screen: Any = "auto") -> Optional[dict]:
+def native_placement(page: Any) -> bool:
+    """The built Windows app: the window is placed with :func:`place_native_window` (see the module notes)."""
+    return os.name == "nt" and desktop_platform(page) == "windows" and is_desktop_build(page)
+
+
+def window_plan(page: Any, data_dir: Any = None, *, screen: Any = "auto", native: bool = False) -> Optional[dict]:
     """The window settings for ``page`` (None on a phone, a tablet or the web). ``screen``: the work area
-    ``(width, height)`` to clamp to (default: :func:`screen_size`; None: no clamping)."""
+    ``(width, height)`` to clamp to (default: :func:`screen_size`; None: no clamping). ``native``
+    (:func:`native_placement`): size, spot and maximised state are left to :func:`place_native_window`.
+
+    A built app's plan always says ``visible: True``: Flet's first window snapshot can say ``visible: false``
+    (taken before the runner showed the window), and its first window update would then hide the window."""
     platform = desktop_platform(page)
     if not platform:
         return None
     if not is_desktop_build(page):
         width, height = DEV_SIZE
         return {"width": width, "height": height}
+    if native:
+        return {"min_width": MIN_SIZE[0], "min_height": MIN_SIZE[1], "resizable": True, "visible": True}
     if screen == "auto":
         screen = screen_size(platform)
     state = saved_state(data_dir) or {"width": DEFAULT_SIZE[0], "height": DEFAULT_SIZE[1]}
     width, height = _clamped(state["width"], state["height"], screen)
     plan: dict = {"width": width, "height": height, "min_width": MIN_SIZE[0], "min_height": MIN_SIZE[1],
-                  "resizable": True}
+                  "resizable": True, "visible": True}
     left, top = state.get("left"), state.get("top")
     on_screen = left is not None and top is not None and (
         not screen or (-width + 64 <= left <= screen[0] - 64 and 0 <= top <= screen[1] - 32))
@@ -172,10 +224,12 @@ def window_plan(page: Any, data_dir: Any = None, *, screen: Any = "auto") -> Opt
 
 
 def remember(data_dir: Any, width: Any, height: Any, *, left: Any = None, top: Any = None,
-             maximized: Optional[bool] = None, force: bool = False, clock: Any = time.monotonic) -> bool:
+             maximized: Optional[bool] = None, force: bool = False, clock: Any = time.monotonic,
+             native: Optional[dict] = None) -> bool:
     """Store the window size, position and maximised state (at most once a second unless ``force``); True when
     it was written. While maximised the size and position of the restored window are kept as they were, so
-    un-maximising next time goes back to them."""
+    un-maximising next time goes back to them. A write held back by the once-a-second limit is kept for
+    :func:`flush_pending`. ``native``: :func:`read_native_window` (Windows), stored as ``win``."""
     try:
         size = (int(width), int(height))
     except (TypeError, ValueError):
@@ -196,9 +250,20 @@ def remember(data_dir: Any, width: Any, height: Any, *, left: Any = None, top: A
             record["left"], record["top"] = position
         if maximized is not None:
             record["maximized"] = False
+    native = _valid_native(native)
+    if native:
+        record["win"] = native
     now = clock()
-    if record == _LAST_WRITE[1] or (not force and now - _LAST_WRITE[0] < 1.0):
+    if record == _LAST_WRITE[1]:
+        _PENDING[:] = [None, None]
         return False
+    if not force and now - _LAST_WRITE[0] < 1.0:
+        _PENDING[:] = [data_dir, record]  # written by flush_pending: the last spot of a move must not be lost
+        return False
+    return _write(data_dir, record, now)
+
+
+def _write(data_dir: Any, record: dict, now: float) -> bool:
     path = os.path.join(str(data_dir), STATE_FILE)
     try:
         os.makedirs(str(data_dir), exist_ok=True)
@@ -209,4 +274,261 @@ def remember(data_dir: Any, width: Any, height: Any, *, left: Any = None, top: A
     except OSError:
         return False
     _LAST_WRITE[0], _LAST_WRITE[1] = now, record
+    _PENDING[:] = [None, None]
+    return True
+
+
+def has_pending() -> bool:
+    """A write :func:`remember` held back (the app then calls :func:`flush_pending` a second later)."""
+    return _PENDING[1] is not None
+
+
+def flush_pending(clock: Any = time.monotonic) -> bool:
+    """Write the record :func:`remember` held back by its once-a-second limit; True when one was written."""
+    data_dir, record = _PENDING
+    if record is None:
+        return False
+    if record == _LAST_WRITE[1]:
+        _PENDING[:] = [None, None]
+        return False
+    return _write(data_dir, record, clock())
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Windows: native placement (physical pixels, per-monitor DPI)
+# ---------------------------------------------------------------------------------------------------------------
+
+_SWP_NOSIZE = 0x0001
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_ASYNCWINDOWPOS = 0x4000
+_SW_SHOW = 5
+_SW_MAXIMIZE = 3
+_OWN_WINDOW: list = [None]
+
+
+def _user32() -> Any:
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        return ctypes.windll.user32
+    except Exception:
+        return None
+
+
+def own_window(user32: Any = None) -> Optional[int]:
+    """This process's Flutter runner window (the app runs Python inside the runner process), else None."""
+    user32 = user32 or _user32()
+    if user32 is None:
+        return None
+    cached = _OWN_WINDOW[0]
+    if cached and user32.IsWindow(cached):
+        return cached
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        found: list = []
+        pid = os.getpid()
+        proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def visit(hwnd: Any, _param: Any) -> bool:
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid:
+                name = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(hwnd, name, 64)
+                if name.value == RUNNER_WINDOW_CLASS:
+                    found.append(hwnd)
+                    return False
+            return True
+
+        user32.EnumWindows(proc(visit), 0)
+    except Exception:
+        return None
+    _OWN_WINDOW[0] = found[0] if found else None
+    return _OWN_WINDOW[0]
+
+
+def monitors(user32: Any = None) -> list:
+    """Every monitor: ``{"rect", "work": (l, t, r, b) physical screen pixels, "dpi", "primary"}``."""
+    user32 = user32 or _user32()
+    if user32 is None:
+        return []
+    out: list = []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MonitorInfo(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD)]
+
+        proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT),
+                                  wintypes.LPARAM)
+
+        def visit(handle: Any, _dc: Any, _rect: Any, _param: Any) -> bool:
+            info = MonitorInfo()
+            info.cbSize = ctypes.sizeof(MonitorInfo)
+            if user32.GetMonitorInfoW(handle, ctypes.byref(info)):
+                dpi_x, dpi_y = wintypes.UINT(96), wintypes.UINT(96)
+                try:
+                    ctypes.windll.shcore.GetDpiForMonitor(handle, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
+                except Exception:
+                    pass
+                m, w = info.rcMonitor, info.rcWork
+                out.append({"rect": (m.left, m.top, m.right, m.bottom), "work": (w.left, w.top, w.right, w.bottom),
+                            "dpi": int(dpi_x.value or 96), "primary": bool(info.dwFlags & 1)})
+            return True
+
+        user32.EnumDisplayMonitors(None, None, proc(visit), 0)
+    except Exception:
+        return []
+    return out
+
+
+def _overlap(a: Any, b: Any) -> tuple:
+    return max(0, min(a[2], b[2]) - max(a[0], b[0])), max(0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def _monitor_for(rect: Any, screens: list) -> Optional[dict]:
+    """The monitor whose work area shows most of ``rect``; None when no work area shows a grabbable strip of it
+    (64 x 32 physical pixels: the title bar can still be reached)."""
+    best, best_area = None, 0
+    for screen in screens:
+        width, height = _overlap(rect, screen["work"])
+        if width >= 64 and height >= 32 and width * height > best_area:
+            best, best_area = screen, width * height
+    return best
+
+
+def native_target(saved: Optional[dict], screens: list, *, opened_on: Any = None) -> Optional[dict]:
+    """Where the window goes: ``{"rect": [l, t, r, b], "dpi", "maximized"}`` in physical screen pixels.
+
+    ``saved`` (``win`` from :func:`saved_state`) comes back onto the monitor that shows it, its size rescaled when
+    that monitor's DPI is not the one it was saved with, clamped into the work area. Without one, or when the
+    monitor it was on is gone, the window is :data:`DEFAULT_SIZE` (at the monitor's scale) centred on the monitor
+    it opened on (``opened_on``: its current rectangle), else the primary one. Pure function."""
+    if not screens:
+        return None
+    native = _valid_native(saved)
+    screen = _monitor_for(native["rect"], screens) if native else None
+    if screen is not None:
+        left, top, right, bottom = native["rect"]
+        scale = screen["dpi"] / float(native["dpi"])
+        width, height = round((right - left) * scale), round((bottom - top) * scale)
+        maximized = native["maximized"]
+    else:
+        screen = (_monitor_for(opened_on, screens) if opened_on else None) or next(
+            (s for s in screens if s["primary"]), screens[0])
+        scale = screen["dpi"] / 96.0
+        width, height = round(DEFAULT_SIZE[0] * scale), round(DEFAULT_SIZE[1] * scale)
+        left = top = None
+        maximized = False
+    wl, wt, wr, wb = screen["work"]
+    margin = round(SCREEN_MARGIN * screen["dpi"] / 96.0)
+    width = max(1, min(width, wr - wl - margin))
+    height = max(1, min(height, wb - wt - margin))
+    if left is None:
+        left, top = wl + (wr - wl - width) // 2, wt + (wb - wt - height) // 2
+    left = max(wl, min(left, wr - width))
+    top = max(wt, min(top, wb - height))
+    return {"rect": [left, top, left + width, top + height], "dpi": screen["dpi"], "maximized": maximized}
+
+
+def _window_rect(user32: Any, hwnd: Any) -> Optional[list]:
+    import ctypes
+    from ctypes import wintypes
+
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
+    return [rect.left, rect.top, rect.right, rect.bottom]
+
+
+def read_native_window(hwnd: Any = None, user32: Any = None) -> Optional[dict]:
+    """The window as :func:`native_target` takes it back: its restored (not maximised) screen rectangle in
+    physical pixels, the DPI of the monitor showing it and whether it is maximised. None while it is minimised
+    or hidden (nothing worth keeping), off Windows, or when it cannot be read."""
+    user32 = user32 or _user32()
+    hwnd = hwnd or own_window(user32)
+    if user32 is None or not hwnd:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return None
+        maximized = bool(user32.IsZoomed(hwnd))
+        rect = _window_rect(user32, hwnd)
+        if rect is None:
+            return None
+        if maximized:
+            class Placement(ctypes.Structure):
+                _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+                            ("ptMinPosition", wintypes.POINT), ("ptMaxPosition", wintypes.POINT),
+                            ("rcNormalPosition", wintypes.RECT)]
+
+            placement = Placement()
+            placement.length = ctypes.sizeof(Placement)
+            if not user32.GetWindowPlacement(hwnd, ctypes.byref(placement)):
+                return None
+            normal = placement.rcNormalPosition
+            # rcNormalPosition is in workspace coordinates (the primary monitor's work area is the origin)
+            primary = next((s for s in monitors(user32) if s["primary"]), None)
+            dx = primary["work"][0] - primary["rect"][0] if primary else 0
+            dy = primary["work"][1] - primary["rect"][1] if primary else 0
+            rect = [normal.left + dx, normal.top + dy, normal.right + dx, normal.bottom + dy]
+        screen = _monitor_for(rect, monitors(user32))
+        dpi = screen["dpi"] if screen else int(user32.GetDpiForWindow(hwnd) or 96)
+    except Exception:
+        return None
+    return _valid_native({"rect": rect, "dpi": dpi, "maximized": maximized})
+
+
+def place_native_window(data_dir: Any, hwnd: Any = None, user32: Any = None,
+                        screens: Optional[list] = None) -> Optional[dict]:
+    """Windows: put the window where :func:`native_target` says, with asynchronous ``SetWindowPos`` calls (posted
+    to the UI thread: the caller never waits for it). Crossing to a monitor with another DPI moves the window
+    first and sizes it second, so the runner's own DPI-change resize cannot leave it at the wrong size. Returns
+    the target, None when nothing was done."""
+    user32 = user32 or _user32()
+    hwnd = hwnd or own_window(user32)
+    if user32 is None or not hwnd:
+        return None
+    try:
+        screens = screens if screens is not None else monitors(user32)
+        state = saved_state(data_dir) or {}
+        target = native_target(state.get("win"), screens, opened_on=_window_rect(user32, hwnd))
+        if target is None:
+            return None
+        left, top, right, bottom = target["rect"]
+        flags = _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_ASYNCWINDOWPOS
+        current_dpi = int(user32.GetDpiForWindow(hwnd) or 0)
+        if current_dpi and current_dpi != target["dpi"]:
+            user32.SetWindowPos(hwnd, None, left, top, 0, 0, flags | _SWP_NOSIZE)
+        user32.SetWindowPos(hwnd, None, left, top, right - left, bottom - top, flags)
+        if target["maximized"]:
+            user32.ShowWindowAsync(hwnd, _SW_MAXIMIZE)
+    except Exception:
+        return None
+    return target
+
+
+def ensure_window_shown(hwnd: Any = None, user32: Any = None) -> bool:
+    """Windows: show the window when it is hidden (Flet's start-up race, see the module notes) and not minimised;
+    True when it had to. Asynchronous (``ShowWindowAsync``)."""
+    user32 = user32 or _user32()
+    hwnd = hwnd or own_window(user32)
+    if user32 is None or not hwnd:
+        return False
+    try:
+        if user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return False
+        user32.ShowWindowAsync(hwnd, _SW_SHOW)
+    except Exception:
+        return False
     return True
