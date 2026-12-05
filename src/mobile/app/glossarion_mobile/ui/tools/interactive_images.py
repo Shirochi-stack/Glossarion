@@ -51,8 +51,8 @@ from glossarion_mobile.ui.router import RouteMatch
 from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.theme import HIT_TARGET, toggle
 from glossarion_mobile.ui.tools import targets as tg
-from glossarion_mobile.ui.tools.common import (JobWatch, ask, card, hint_text, recall_workspace, remember_workspace,
-                                               schema_tiles)
+from glossarion_mobile.ui.tools.common import (JobWatch, ask, card, hint_text, moved_workspace, recall_workspace,
+                                               remember_workspace, schema_tiles)
 from glossarion_mobile.ui.tools.review import ReviewProfileSource
 
 __all__ = ["FILTER_KEYS", "GENERATE_CHOICES", "InteractiveImagesProfileSource", "InteractiveImagesScreen",
@@ -427,6 +427,9 @@ class InteractiveImagesScreen(Screen):
         self.css_editor_open = False
         self.last_css_job: Optional[str] = None
         self.tab_built: dict = {}
+        #: the restore of the last book (``open_running_or_last``) while it runs
+        self.restore_task: Any = None
+        self._restoring = False
 
     # ---- layout -----------------------------------------------------------------------------------
 
@@ -498,8 +501,10 @@ class InteractiveImagesScreen(Screen):
         reason = self.build_reason()
         self.build_button.disabled = reason is not None
         self.build_button.tooltip = reason
-        self.progress_button.disabled = not (target is not None and target.bid)
-        self.gallery_button.disabled = not self.folder
+        # while the last book is being restored, both stay usable: a tap opens it once it is back
+        restoring = target is None and self.restoring()
+        self.progress_button.disabled = not (restoring or (target is not None and target.bid))
+        self.gallery_button.disabled = not (restoring or self.folder)
         self.ctx.push(self.book_text, self.build_button, self.progress_button, self.gallery_button)
         if getattr(self, "characters_page", None) is not None:
             self._render_refs()   # the card buttons follow the running job and the chosen book
@@ -523,9 +528,12 @@ class InteractiveImagesScreen(Screen):
         if out:
             self.ctx.spawn(self.preselect_book(out))
         elif self.target is not None:
-            self.ctx.spawn(self.load_references())
-        else:
-            self.ctx.spawn(self.open_running_or_last())
+            # the book's folder may have moved since it was chosen (a chat book filed into the Library)
+            self.ctx.spawn(self.follow_moved_book(load=True))
+        elif not self.restoring():
+            self._restoring = True   # (the buttons below already wait for it)
+            self.restore_task = self.ctx.spawn(self.open_running_or_last())
+            self._restoring = self.restore_task is not None
         if self.bar is not None:
             self.bar.load()
         self._render_book()
@@ -638,34 +646,110 @@ class InteractiveImagesScreen(Screen):
                         "source": str(inputs[0]) if inputs else ""}
         return None
 
+    def restoring(self) -> bool:
+        """The last book is being restored (``open_running_or_last`` runs)."""
+        return self._restoring
+
     async def open_running_or_last(self) -> Optional[tg.ToolTarget]:
-        """No book chosen yet this session: the one being translated now, else the one the screen showed last."""
-        running = self.running_translation()
-        target = None
-        if running is not None:
-            if running["bid"]:
-                # an automatic pick: the book the user chose last stays the remembered one
-                target = await self.preselect_book(running["bid"], remember=False)
-            if target is None and running["folder"] and self.target is None:
-                target = await self.ctx.io(self._saved_target, {
-                    "folder": running["folder"], "source": running["source"],
-                    "title": os.path.splitext(os.path.basename(running["source"]))[0]})
-                if target is not None and self.target is None:
-                    self.set_target(target, remember=False)
-        if target is None:
-            target = await self.open_last()
-        return target
+        """No book chosen yet this session: the one being translated now, else the one the screen showed last.
+        The book it opens is remembered like a chosen one, so the next app start opens it again."""
+        self._restoring = True
+        try:
+            running = self.running_translation()
+            target = None
+            if running is not None:
+                if running["bid"]:
+                    target = await self.preselect_book(running["bid"])
+                if target is None and running["folder"] and self.target is None:
+                    target = await self.ctx.io(self._saved_target, {
+                        "folder": running["folder"], "source": running["source"],
+                        "title": os.path.splitext(os.path.basename(running["source"]))[0]})
+                    if target is not None and self.target is None:
+                        self.set_target(target)
+            if target is None:
+                target = await self.open_last()
+            return target
+        finally:
+            self._restoring = False
+            self._render_book()
+
+    def _newest_built(self, service: Any) -> Optional[tuple]:
+        """Blocking: ``(target, time)`` of the translated book whose Interactive Images progress changed last (a
+        build from the Book page or after a chat translation), None without one."""
+        if service is None:
+            return None
+        try:
+            chats_root = str(getattr(self.ctx, "chats_root", "") or "")
+            chat = tg.chat_workspace_targets(chats_root, service=service) if chats_root else []
+            rows = tg.recent_output_targets(service, chat_rows=chat)
+        except Exception:
+            log.debug("listing the recent workspaces failed", exc_info=True)
+            return None
+        best: Optional[tuple] = None
+        for target in rows:
+            try:
+                built = os.path.getmtime(_core().progress_path(target.folder))
+            except OSError:
+                continue
+            if best is None or built > best[1]:
+                best = (target, built)
+        return best
+
+    def _last_book(self) -> Optional[tg.ToolTarget]:
+        """Blocking: the book the screen opens on when none is chosen: the one it showed last (followed to where
+        its folder moved), or a book whose images were built after that (elsewhere: Book page, chat)."""
+        service = getattr(self.ctx, "service", None)
+        saved = recall_workspace(getattr(self.ctx, "prefs", None), LAST_PREF, service=service)
+        newest = self._newest_built(service)
+        if newest is not None:
+            target, built = newest
+            same = saved is not None and os.path.normcase(os.path.abspath(str(saved["folder"]))) == \
+                os.path.normcase(os.path.abspath(target.folder))
+            if saved is None or (not same and built > float(saved.get("at") or 0)):
+                return target
+        return self._saved_target(saved) if saved is not None else None
 
     async def open_last(self) -> Optional[tg.ToolTarget]:
         """No book chosen yet this session: the one the screen showed last (as the SDLXLIFF reviewer does)."""
-        saved = await self.ctx.io(recall_workspace, getattr(self.ctx, "prefs", None), LAST_PREF)
-        if saved is None or self.target is not None:
-            return None
-        target = await self.ctx.io(self._saved_target, saved)
+        target = await self.ctx.io(self._last_book)
         if target is None or self.target is not None:
             return None
-        self.set_target(target, remember=False)
+        self.set_target(target)   # its folder may have moved, and opening it moves its time on
         return target
+
+    def _moved_target(self, target: Optional[tg.ToolTarget]) -> Optional[tg.ToolTarget]:
+        """Blocking: the book of ``target`` where its folder is now, when that folder is gone (a chat book filed
+        into the Library, a joined workspace): its Library row, else ``LibraryService.moved_workspace``."""
+        folder = str(getattr(target, "folder", "") or "")
+        if not folder or os.path.isdir(folder):
+            return None
+        service = getattr(self.ctx, "service", None)
+        if service is None:
+            return None
+        if target.bid and callable(getattr(service, "book_for_bid", None)):
+            try:
+                book = service.book_for_bid(target.bid)
+                moved = tg.target_for_book(service, book) if book else None
+            except Exception:
+                log.debug("finding the moved book by its id failed", exc_info=True)
+                moved = None
+            if moved is not None and moved.folder and os.path.isdir(moved.folder):
+                return moved
+        moved_folder = moved_workspace(service, folder)
+        if not moved_folder:
+            return None
+        return self._saved_target({"folder": moved_folder, "title": target.title, "source": target.source})
+
+    async def follow_moved_book(self, *, load: bool = False) -> Optional[tg.ToolTarget]:
+        """The chosen book again where its folder is now, when it moved; else (``load``) its cards reload."""
+        target = self.target
+        moved = await self.ctx.io(self._moved_target, target) if target is not None else None
+        if moved is not None and self.target is target:
+            self.set_target(moved)   # (loads the cards)
+            return moved
+        if load and self.target is not None:
+            await self.load_references()
+        return None
 
     def open_picker(self) -> Any:
         from glossarion_mobile.ui.tools.source_picker import SourcePicker
@@ -692,7 +776,36 @@ class InteractiveImagesScreen(Screen):
         self._render_book()
         self.ctx.spawn(self.load_references())
 
+    def _when_ready(self, opener: Callable[[], Any]) -> bool:
+        """``opener`` runs once the book is there: after the last book's restore, or after following a chosen
+        book whose folder moved. True when it was deferred."""
+        if self.target is None and self.restoring():
+            self.ctx.spawn(self._open_after(opener, self.restore_task))
+            return True
+        if self.folder and not os.path.isdir(self.folder):
+            self.ctx.spawn(self._open_after(opener, None))
+            return True
+        return False
+
+    async def _open_after(self, opener: Callable[[], Any], task: Any) -> Any:
+        if task is not None and not task.done():
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                log.debug("restoring the last book failed", exc_info=True)
+        else:
+            await self.follow_moved_book()
+        if self.target is None:
+            self._need_book()
+            return None
+        if self.folder and not os.path.isdir(self.folder):
+            self.ctx.say("The book's folder is gone: choose the book again")
+            return None
+        return opener()
+
     def open_progress(self) -> None:
+        if self._when_ready(self.open_progress):
+            return
         if self.target is not None and self.target.bid:
             self.ctx.go("library.book", {"bid": self.target.bid}, {"tab": "images"})
 
@@ -700,6 +813,8 @@ class InteractiveImagesScreen(Screen):
         """🖼 Gallery: the book's images as cards with multi-select delete (``ui.library.images_gallery``)."""
         from glossarion_mobile.ui.library.images_gallery import ImagesGallery
 
+        if self._when_ready(self.open_gallery):
+            return None
         if not self._need_book():
             return None
         bid = getattr(self.target, "bid", "")
