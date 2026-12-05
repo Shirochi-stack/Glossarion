@@ -2378,9 +2378,10 @@ class ChatView:
                                  on_click=lambda e: self.open_chat_settings(), key=f"{key}-policy"))
         return chips
 
-    def _plan_images_row(self) -> Any:
+    def _plan_images_row(self, path: str = "") -> Any:
         """The Plan card's Interactive Images row (``plan_images.PlanImagesControls``: ON / OFF button · Image keys ·
-        styles chip); one instance per chat view, re-read from the config at each card build."""
+        styles chip); one instance per chat view, re-read from the config at each card build. ``path``: the card's
+        file (turning the switch on asks first when that EPUB already has pictures)."""
         from glossarion_mobile.ui.chat.plan_images import EnvToolsContext, PlanImagesControls
 
         controls = getattr(self, "_plan_images", None)
@@ -2398,6 +2399,7 @@ class ChatView:
                 navigate=lambda route, params=None: self.navigate(route, params))
         else:
             controls.refresh(push=False)
+        controls.source_path = str(path or "")
         return controls.controls
 
     def _plan_controls(self, plan: dict, card: Any = None, *, panel: Optional[RunOptionsPanel] = None,
@@ -2479,7 +2481,7 @@ class ChatView:
             facts,
             conversion,
             ft.Row(chips, wrap=True, spacing=6, run_spacing=6),
-            self._plan_images_row(),
+            self._plan_images_row(path),
             closes_on_tap_away(panel.control),
             ft.Row(buttons, wrap=True, spacing=4),
         ]

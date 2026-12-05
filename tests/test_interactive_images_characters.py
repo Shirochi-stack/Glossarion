@@ -39,7 +39,7 @@ def _png(color=(200, 20, 20)):
 # ---------------------------------------------------------------------------------------------
 
 def test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths():
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 408
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 345   # - "where they say nothing, choose details" (63)
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 284   # + the simple-pose line (78)
     assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT.endswith('Appearance: {character_profile}\n{reference_list}')
     assert 'reference_list' in core.REFERENCE_PLACEHOLDERS
@@ -231,8 +231,7 @@ def test_the_profile_request_is_the_filled_template_and_drops_the_lines_that_are
     assert text == ("Describe how Mira looks, for an illustrator.\nMira: a young mage\nGender: female\n"
                     "Passages from the novel that mention Mira:\nMira walked in.\nMira smiled.\n"
                     "Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and "
-                    "anything else that identifies them at a glance. Keep to what the passages and the glossary say; where "
-                    "they say nothing, choose details that fit the character.")
+                    "anything else that identifies them at a glance. Keep to what the passages and the glossary say.")
     bare = core.profile_request_text(settings, 'Mira', '', '', [])
     assert bare.split('\n')[:3] == ['Describe how Mira looks, for an illustrator.',
                                     'Passages from the novel that mention Mira:', '']      # no glossary line, no gender line
@@ -433,8 +432,7 @@ def test_profiles_are_written_from_the_chapters_then_the_pictures_are_drawn_from
     assert [r['kind'] for r in fleet.sent] == ['text', 'image'] * 3
     profile_requests = {name: fleet.text(r) for name, r in zip(('Mira', 'Tomas', 'Hana'), fleet.of('text', runner.PROFILE_CONTEXT))}
     tail = ("Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything "
-            "else that identifies them at a glance. Keep to what the passages and the glossary say; where they say nothing, "
-            "choose details that fit the character.")
+            "else that identifies them at a glance. Keep to what the passages and the glossary say.")
     # Mira: glossary line with the description, a confident gender, the paragraph that names her
     assert profile_requests['Mira'] == (
         "Describe how Mira looks, for an illustrator.\nMira: a young mage\nGender: female\n"

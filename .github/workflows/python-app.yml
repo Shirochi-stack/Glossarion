@@ -130,6 +130,7 @@ jobs:
           tests/test_interactive_images_batch.py \
           tests/test_interactive_images_skip_range.py \
           tests/test_interactive_images_gif.py \
+          tests/test_interactive_images_existing_images.py \
           tests/test_tts_core.py \
           tests/test_inworld_tts.py \
           tests/test_interactive_images_tts.py \

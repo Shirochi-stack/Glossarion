@@ -57,7 +57,8 @@ from glossarion_mobile.ui.tools.review import ReviewProfileSource
 
 __all__ = ["FILTER_KEYS", "GENERATE_CHOICES", "InteractiveImagesProfileSource", "InteractiveImagesScreen",
            "PROMPT_FIELDS", "STYLE_PREVIEW_GRACE", "StylePreview", "TABS", "TAB_ALIASES", "generated_style_name",
-           "interactive_styles_controls", "request_css_job", "save_css_preset"]
+           "interactive_styles_controls", "request_css_job", "save_css_preset",
+           "confirm_existing_images"]
 
 log = logging.getLogger("glossarion.tools.interactive_images")
 
@@ -87,6 +88,8 @@ FILTER_KEYS = ("interactive_images_reference_mode", "interactive_images_referenc
                "interactive_images_profile_max_passages", "interactive_images_reference_auto",
                "interactive_images_skip_without_glossary")
 SKIP_KEY = "interactive_images_skip_without_glossary"
+#: "Run after each translation" (the chat Plan card's Interactive Images ON / OFF button writes it too)
+AUTO_KEY = "interactive_images_auto_after_translation"
 #: "Skip range" (blank / 3 / 3-7): the Settings page's own tile (``tiles.CountRangeTile``, the delay field's rules)
 SKIP_RANGE_KEY = "interactive_images_skip_range"
 GIF_SKIP_RANGE_KEY = "interactive_images_gif_skip_range"
@@ -233,6 +236,24 @@ async def request_css_job(ctx: Any) -> Optional[str]:
     job_id = await ctx.submit(spec)
     ctx.say("Asking the text model for a stylesheet…")
     return job_id
+
+
+async def confirm_existing_images(ctx: Any, sources: Sequence[str]) -> bool:
+    """Before Interactive Images is turned on / built for ``sources``: when a source EPUB already has pictures
+    besides its cover, ask Continue / Cancel (the desktop's question, ``interactive_images_core``). True = go on."""
+    from glossarion_mobile.ui.glossary.common import ask
+
+    sources = [str(s) for s in sources or () if s]
+    try:
+        text = _core().existing_images_warning(sources)
+    except Exception:
+        text = ""
+    if not text:
+        return True
+    if not await ask(ctx, title=_core().EXISTING_IMAGES_TITLE, body=text, confirm="Continue", cancel="Cancel"):
+        return False
+    _core().confirm_existing_images(sources)
+    return True
 
 
 class StylePreview:
@@ -825,10 +846,16 @@ class InteractiveImagesScreen(Screen):
         gallery.show(self.ctx.page)
         return gallery
 
+    def source(self) -> str:
+        """The chosen book's source file ('' when none is known)."""
+        return str(getattr(getattr(self, "target", None), "source", "") or "")
+
     async def build_pending(self) -> Optional[str]:
         reason = self.build_reason()
         if reason is not None:
             self.ctx.say(reason)
+            return None
+        if not await confirm_existing_images(self.ctx, [self.source()]):
             return None
         from glossarion_mobile.services.jobs import JobSpec
 
@@ -1131,8 +1158,11 @@ class InteractiveImagesScreen(Screen):
                            ("interactive_images_recompile_after",
                             "Recompile the EPUB/PDF afterwards (if it was compiled)"),
                            (SKIP_KEY, "Skip chapters with no glossary")):
-            switch = toggle(value=bool(values[key]), key=f"ix-{key}",
-                            on_change=lambda e, k=key: self.set_value(k, bool(e.control.value)))
+            if key == AUTO_KEY:   # turning it on may ask about a book that already has pictures
+                on_change = lambda e: self.ctx.spawn(self.set_auto(bool(e.control.value)))
+            else:
+                on_change = lambda e, k=key: self.set_value(k, bool(e.control.value))
+            switch = toggle(value=bool(values[key]), key=f"ix-{key}", on_change=on_change)
             self.run_switches[key] = switch
             switches.append(switch_row(switch, label))
         self.image_workers = ft.Dropdown(
@@ -1234,6 +1264,18 @@ class InteractiveImagesScreen(Screen):
         if card_control is not None and card_control.visible != core.makes_gifs(media):
             card_control.visible = core.makes_gifs(media)
             self.ctx.push(card_control)
+
+    async def set_auto(self, value: bool) -> bool:
+        """"Run after each translation": turning it on for the chosen book when its EPUB already has pictures
+        besides the cover asks first; Cancel leaves it off (the switch flips back). The value now stored."""
+        was_on = bool(_core().coerce_setting(AUTO_KEY, self.ctx.config_snapshot().get(AUTO_KEY, False)))
+        if value and not was_on and not await confirm_existing_images(self.ctx, [self.source()]):
+            switch = getattr(self, "run_switches", {}).get(AUTO_KEY)
+            if switch is not None and switch.value:
+                switch.value = False
+                self.ctx.push(switch)
+            return False
+        return bool(self.set_value(AUTO_KEY, value))
 
     def set_value(self, key: str, value: Any) -> Any:
         core = _core()

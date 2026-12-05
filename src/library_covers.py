@@ -458,6 +458,137 @@ def _find_halgakos_icon() -> str | None:
     return None
 
 
+# The cover member of an EPUB without reading its bytes (Interactive Images counts a book's own pictures, cover
+# left out). These follow :func:`_extract_cover`'s steps in the same order; ``_extract_cover`` itself stays as it
+# was moved (tests/test_library_core.py pins its body against the legacy copy), so it does not call them.
+
+#: The image files the cover chain looks at (by name).
+EPUB_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp")
+
+
+def _opf_cover_member(zf, names, names_set):
+    """Steps 1-4 of :func:`_extract_cover`: the member named by the OPF ``<meta name="cover">`` (an image), else the
+    manifest item with ``properties="cover-image"``, else the first image with "cover" in its file name (None)."""
+    import posixpath
+    from xml.etree import ElementTree as ET
+
+    # --- Step 1: Find and parse the OPF file ---
+    opf_path = find_epub_opf_member(zf)
+
+    opf_dir = ""
+    manifest_items = {}  # id -> (href, media_type, properties)
+    cover_meta_id = None
+
+    if opf_path and opf_path in names_set:
+        try:
+            opf_xml = zf.read(opf_path).decode("utf-8", errors="replace")
+            opf_tree = ET.fromstring(opf_xml)
+            opf_dir = posixpath.dirname(opf_path)
+
+            # Find cover image ID from <meta name="cover" content="..."/>
+            for meta_el in opf_tree.findall(".//{http://www.idpf.org/2007/opf}meta"):
+                if meta_el.get("name") == "cover":
+                    cover_meta_id = meta_el.get("content")
+                    break
+
+            # Build manifest lookup
+            for item_el in opf_tree.findall(".//{http://www.idpf.org/2007/opf}item"):
+                item_id = item_el.get("id", "")
+                item_href = unquote(item_el.get("href", ""))
+                item_media = item_el.get("media-type", "")
+                item_props = item_el.get("properties", "")
+                full_href = posixpath.normpath(posixpath.join(opf_dir, item_href)) if item_href else ""
+                manifest_items[item_id] = (full_href, item_media, item_props)
+        except Exception:
+            pass
+
+    # --- Step 2: Try cover by OPF metadata ID ---
+    if cover_meta_id and cover_meta_id in manifest_items:
+        href, media_type, _ = manifest_items[cover_meta_id]
+        if href in names_set and media_type.startswith("image/"):
+            return href
+
+    # --- Step 3: Try cover by properties="cover-image" (EPUB3) ---
+    for item_id, (href, media_type, props) in manifest_items.items():
+        if "cover-image" in props and href in names_set:
+            return href
+
+    # --- Step 4: Try images with "cover" in filename ---
+    for zname in names:
+        lower = zname.lower()
+        if any(lower.endswith(ext) for ext in EPUB_IMAGE_EXTS) and "cover" in os.path.basename(lower):
+            return zname
+    return None
+
+
+def _cover_page_img_sources(zf, names):
+    """Step 5 of :func:`_extract_cover`, lazily: ``(src, member)`` for the first ``<img>`` of each HTML file, cover
+    pages (a file name with "cover") first; ``member`` is the normalised zip path, None for an http(s) image."""
+    import posixpath
+    from html import unescape
+
+    html_exts = (".xhtml", ".html", ".htm")
+    html_names = [
+        zname for zname in names
+        if any(zname.lower().endswith(ext) for ext in html_exts)
+    ]
+    # A cover document may only reference a remote image and
+    # therefore have no manifest image item. Prefer files such
+    # as cover.html before falling back to ordinary chapters.
+    html_names.sort(key=lambda zname: (
+        0 if "cover" in os.path.basename(zname).casefold() else 1,
+        zname.casefold(),
+    ))
+    for zname in html_names:
+        html = zf.read(zname).decode("utf-8", errors="replace")
+        img_match = re.search(
+            r"<img\b[^>]*\bsrc\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^'\"\s>]+))",
+            html,
+            re.IGNORECASE,
+        )
+        if img_match:
+            src = unescape(next(
+                (g for g in img_match.groups() if g),
+                "",
+            ))
+            if re.match(r"^https?://", src, re.IGNORECASE):
+                yield src, None
+                continue
+            html_dir = posixpath.dirname(zname)
+            yield src, posixpath.normpath(posixpath.join(html_dir, src))
+
+
+def _first_image_member(names):
+    """Step 6 of :func:`_extract_cover`: the first image file in the zip (None)."""
+    for zname in names:
+        if any(zname.lower().endswith(ext) for ext in EPUB_IMAGE_EXTS):
+            return zname
+    return None
+
+
+def find_epub_cover_member(zf):
+    """The zip member :func:`_extract_cover` takes as the cover of an open EPUB ``zf`` (the same order: OPF
+    meta, cover-image, a file named "cover", the first local ``<img>`` of a cover page / chapter, the first
+    image), without downloading a remote cover; None when there is no image."""
+    names = zf.namelist()
+    names_set = set(names)
+    member = _opf_cover_member(zf, names, names_set)
+    if member:
+        return member
+    try:
+        for _src, img_path in _cover_page_img_sources(zf, names):
+            if img_path is not None and img_path in names_set:
+                return img_path
+    except Exception:
+        pass
+    return _first_image_member(names)
+
+
+def epub_image_members(zf):
+    """Every image file of an open EPUB ``zf`` by name (the extensions the cover chain looks at), in zip order."""
+    return [name for name in zf.namelist() if any(name.lower().endswith(ext) for ext in EPUB_IMAGE_EXTS)]
+
+
 def _extract_cover(epub_path: str) -> str | None:
     cache_dir = _cover_cache_dir()
     name_hash = hashlib.md5(epub_path.encode("utf-8")).hexdigest()[:12]

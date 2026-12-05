@@ -107,6 +107,77 @@ def is_interactive_audio_src(src):
     return len(parts) >= 3 and parts[-2] == AUDIO_SUBFOLDER and parts[-3] == INTERACTIVE_FOLDER.lower()
 
 
+# ---------------------------------------------------------------------------------------------
+# A source EPUB that already has pictures (the warning when Interactive Images is turned on or built)
+# ---------------------------------------------------------------------------------------------
+
+EXISTING_IMAGES_TITLE = "Book already has images"
+#: ``(path, size, mtime) -> count`` (one zip read per file version)
+_EXISTING_IMAGE_COUNTS: Dict[tuple, int] = {}
+#: the sources the user already said Continue for (this run of the app): not asked again
+_EXISTING_IMAGES_CONFIRMED: set = set()
+
+
+def epub_existing_image_count(path):
+    """How many images the EPUB at ``path`` already has, not counting its cover (found the way the Library finds
+    covers, ``library_covers.find_epub_cover_member``) nor Glossarion's own Interactive Images. Reads the zip's
+    file list (and, only when it has images, the OPF / cover page); nothing is extracted. 0 for anything that is
+    not a readable EPUB."""
+    path = str(path or '')
+    if not path.lower().endswith('.epub') or not os.path.isfile(path):
+        return 0
+    try:
+        stat = os.stat(path)
+        key = (os.path.normcase(os.path.abspath(path)), stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return 0
+    if key in _EXISTING_IMAGE_COUNTS:
+        return _EXISTING_IMAGE_COUNTS[key]
+    count = 0
+    try:
+        import zipfile
+        from library_covers import epub_image_members, find_epub_cover_member
+
+        with zipfile.ZipFile(path, 'r') as zf:
+            images = [name for name in epub_image_members(zf) if not is_interactive_image_src(name)]
+            if images:
+                cover = find_epub_cover_member(zf)
+                count = len([name for name in images if name != cover])
+    except Exception:
+        count = 0
+    _EXISTING_IMAGE_COUNTS[key] = count
+    return count
+
+
+def _source_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def existing_images_warning(paths):
+    """The Continue / Cancel question for the sources in ``paths`` whose EPUB already has images besides the cover
+    ('' = nothing to ask: no such EPUB, or the user already said Continue for it)."""
+    found = []
+    for path in dict.fromkeys(str(p) for p in (paths or ()) if p):
+        if _source_key(path) in _EXISTING_IMAGES_CONFIRMED:
+            continue
+        count = epub_existing_image_count(path)
+        if count:
+            found.append((os.path.splitext(os.path.basename(path))[0], count))
+    if not found:
+        return ''
+    lines = [f"{name}: {count} image{'s' if count != 1 else ''} besides the cover" for name, count in found]
+    return ("This EPUB already has pictures of its own:\n" if len(found) == 1 else
+            "These EPUBs already have pictures of their own:\n") + '\n'.join(lines) + \
+        "\n\nInteractive Images adds its pictures next to them. Continue?"
+
+
+def confirm_existing_images(paths):
+    """The user said Continue for ``paths``: not asked again for them in this run of the app."""
+    for path in paths or ():
+        if path:
+            _EXISTING_IMAGES_CONFIRMED.add(_source_key(path))
+
+
 def videos_dir(output_dir):
     return os.path.join(interactive_dir(output_dir), VIDEOS_SUBFOLDER)
 
@@ -1727,6 +1798,24 @@ def upgrade_old_reference_prompt(text):
     return current if str(text) == PRIOR_DEFAULT_REFERENCE_PROMPT else text
 
 
+#: the character profile default that asked the model to invent looks the passages do not give (the source of the
+#: generic brown-hair, brown-eyes characters)
+PRIOR_DEFAULT_PROFILE_PROMPT = (
+    "Describe how {character_name} looks, for an illustrator.\n{glossary_entry}\n{gender}\n"
+    "Passages from the novel that mention {character_name}:\n{passages}\n"
+    "Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything "
+    "else that identifies them at a glance. Keep to what the passages and the glossary say; where they say nothing, "
+    "choose details that fit the character.")
+
+
+def upgrade_old_profile_prompt(text):
+    """A stored character profile prompt that is exactly the earlier default becomes the current one, so an unedited
+    profile stops inventing hair and eye colours; any text the user edited stays as it is."""
+    import prompt_defaults as pd
+
+    return pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT if str(text) == PRIOR_DEFAULT_PROFILE_PROMPT else text
+
+
 #: the reference-art default before the ``{reference_list}`` line
 PRIOR_DEFAULT_REFERENCE_PROMPT = (
     "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, plain "
@@ -1745,6 +1834,8 @@ def settings_from_config(config):
             value = upgrade_old_image_prompt(value)
         if value is not None and key == 'interactive_images_reference_prompt':
             value = upgrade_old_reference_prompt(value)
+        if value is not None and key == 'interactive_images_profile_prompt':
+            value = upgrade_old_profile_prompt(value)
         return default if value is None else str(value)
 
     def nonblank(key, default):
@@ -2716,6 +2807,7 @@ class InteractiveImagesProfiles(_profiles_base()):
         cleaned['planner'] = upgrade_draft_planner(cleaned.get('planner', ''))
         cleaned['image'] = upgrade_old_image_prompt(cleaned.get('image', ''))
         cleaned['reference'] = upgrade_old_reference_prompt(cleaned.get('reference', ''))
+        cleaned['profile'] = upgrade_old_profile_prompt(cleaned.get('profile', ''))
         return cleaned
 
     def _write_runtime(self, texts):
