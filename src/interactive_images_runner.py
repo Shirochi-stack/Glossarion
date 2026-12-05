@@ -1025,6 +1025,8 @@ def run_interactive_images(config, output_dir, keys=None, *, log=None, stop_even
         wanted = {row.key for row in rows if ipc.needs_build(row)}
     else:
         wanted = {os.path.basename(str(key)) for key in keys}
+    # a chapter whose translation is not done yet is listed as "Waiting for translation": never built, whoever asked
+    wanted.difference_update(chapter.key for chapter in chapters if ipc.awaiting_translation(chapter))
     # the skip range ("3" / "3-7"): the chapters it leaves out get no request, whoever asked (the same rows the
     # progress views show as Skip Range (Skipped))
     ranged = [key for key in ipc.skip_range_keys(model, rows) if keys is None or key in wanted]

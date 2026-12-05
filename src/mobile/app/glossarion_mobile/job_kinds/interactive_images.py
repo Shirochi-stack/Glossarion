@@ -109,7 +109,7 @@ def _run_tts(ctx: Any, core: Any, ipc: Any, runner: Any, owner: Any, config: Any
     """The TTS tab's Generate / Redo: ``runner.run_tts_only`` (narration only, through the TTS key pool)."""
     total = len(keys) if keys is not None else len(
         [row for row in ipc.tts_rows(ipc.open_progress(folder, ipc.glossary_skip_rules(config, owner)))
-         if row.status not in ("tts_completed", "skipped")])
+         if row.status not in ("tts_completed", "skipped", "waiting")])
     done = [0]
     ctx.phase("Narrating")
     ctx.host.emit("progress", label="Narrating", completed=0, total=total)
