@@ -32,6 +32,15 @@ AUTO_CONTINUE_KEY = 'epub_reader_tts_auto_continue'
 DEFAULT_SPEED = 1.0
 POOL = 'tts'
 
+
+def _style_combo(combo):
+    """The app's dropdown look (Halgakos icon arrow, no wheel changes): ``qt_widget_helpers.style_combo``."""
+    try:
+        from qt_widget_helpers import style_combo
+        style_combo(combo)
+    except Exception:
+        pass
+
 _HIGHLIGHT_CSS = ("<style id=\"glx-tts-style\">.glx-tts-now{background:rgba(255,200,60,.35)!important;"
                   "border-radius:3px;outline:2px solid rgba(255,200,60,.55);}</style>")
 
@@ -209,6 +218,7 @@ class TtsSetupDialog(QDialog):
             self.local_combo = QComboBox()
             for model_id, label, size in tts_voice_setup.LOCAL_MODELS:
                 self.local_combo.addItem(f"{label}: about {size:g} GB", model_id)
+            _style_combo(self.local_combo)
             row.addWidget(self.local_combo, 1)
             self.local_btn = QPushButton("Install and read")
             self.local_btn.clicked.connect(self._install_local)
