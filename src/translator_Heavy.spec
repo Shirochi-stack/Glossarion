@@ -585,6 +585,10 @@ app_files = [
 ]
 # Add application files to datas
 datas.extend(app_files)
+# Interactive Images' built-in art style reference pictures (interactive_images_core.STYLE_REFERENCE_BUILTINS)
+datas.append((os.path.join('art_style_refs', 'halgakos_human.jpg'), 'art_style_refs'))
+datas.append((os.path.join('art_style_refs', 'halgakos_features.jpg'), 'art_style_refs'))
+datas.append((os.path.join('art_style_refs', 'lilith.jpg'), 'art_style_refs'))
 datas.append(('memory_usage_reporter.py', '.'))
 datas.append(('tqdm_safety.py', '.'))
 datas.append(('debug_env_vars.py', '.'))

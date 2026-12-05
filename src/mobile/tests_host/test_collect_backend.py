@@ -671,6 +671,10 @@ def test_real_repo_ratchet_fails_on_new_violations(tmp_path, repo_cache):
     src.mkdir()
     for p in SRC.glob("*.py"):
         shutil.copyfile(p, src / p.name)
+    for pattern in cb.load_manifest(cb.DEFAULT_MANIFEST).data_files:   # the [data].files the bundle ships
+        for p in SRC.glob(pattern):
+            (src / p.relative_to(SRC)).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, src / p.relative_to(SRC))
     # A new spawn through an alias, a new lazy Qt import and a module-scope import of an
     # excluded module, each in a bundled module.
     with open(src / "language_options.py", "a", encoding="utf-8") as f:

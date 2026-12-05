@@ -415,7 +415,10 @@ def book(tmp_path):
     return out
 
 
-CONFIG = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview'}
+#: (no Art style reference picture: these tests count the user's own images; tests/test_interactive_images_style_reference.py
+#: covers the built-in one, which is on by default)
+CONFIG = {'model': 'gpt-test', 'interactive_images_image_model': 'gemini-3-pro-image-preview',
+          'interactive_images_style_reference': 'none'}
 
 
 def _build(book, fleet, config=None, **kwargs):

@@ -1759,6 +1759,8 @@ class InteractiveImagesDialog(QDialog):
 
 #: The size a character's reference image shows at in its card (portrait, like the 3:4 art Glossarion draws).
 PORTRAIT = (96, 128)
+#: The Art style reference thumbnail (the built-in pictures are wide turnarounds)
+STYLE_REFERENCE_THUMB = (176, 92)
 #: The art slot of a card that has no image at all.
 NO_IMAGE_HINT = "Add your art first, or Generate"
 REDRAW_TOOLTIP_IDLE = "Redraw the selected characters that have none of your art, to match yours."
@@ -2118,8 +2120,36 @@ class ReferencesEditor(QWidget):
         self.scroll.setWidget(self.cards_host)
         layout.addWidget(self.scroll, 1)
 
+        # ---- art style: the Art style reference picture (every book) and the book's own art-style images ---------
+        style_box = QGroupBox("Art style")
+        style_layout = QVBoxLayout(style_box)
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel("Art style reference:"))
+        self.style_ref_combo = _house_combo(QComboBox())
+        for value, label in core.STYLE_REFERENCE_OPTIONS:
+            self.style_ref_combo.addItem(label, value)
+        self.style_ref_combo.setFixedWidth(210)
+        self.style_ref_combo.setToolTip(core.STYLE_REFERENCE_HINT)
+        self.style_ref_path = str(config.get('interactive_images_style_reference_path', '') or '')
+        self.style_ref_combo.setCurrentIndex(max(0, self.style_ref_combo.findData(core.coerce_style_reference(
+            config.get('interactive_images_style_reference', 'halgakos_human')))))
+        preset_row.addWidget(self.style_ref_combo)
+        self.style_ref_pick = _button("📁 Choose image…", 'default', "Pick your own art style picture (PNG, JPEG or WebP)")
+        self.style_ref_pick.clicked.connect(self._pick_style_reference)
+        preset_row.addWidget(self.style_ref_pick)
+        self.style_ref_thumb = QLabel()
+        self.style_ref_thumb.setFixedSize(*STYLE_REFERENCE_THUMB)
+        self.style_ref_thumb.setAlignment(Qt.AlignCenter)
+        self.style_ref_thumb.setStyleSheet("background-color: #2a2d33; border: 1px solid #3a4555; border-radius: 3px; "
+                                           "color: #6b7280; font-size: 9pt;")
+        preset_row.addWidget(self.style_ref_thumb)
+        preset_hint = QLabel(core.STYLE_REFERENCE_HINT)
+        preset_hint.setWordWrap(True)
+        preset_hint.setStyleSheet("color: gray; font-size: 9pt;")
+        preset_row.addWidget(preset_hint, 1)
+        style_layout.addLayout(preset_row)
         style_row = QHBoxLayout()
-        style_row.addWidget(QLabel("Art style:"))
+        style_row.addWidget(QLabel("This book's art-style images:"))
         self.style_list = QListWidget()
         self.style_list.setMaximumHeight(64)
         self.style_list.setFlow(QListWidget.LeftToRight)
@@ -2130,7 +2160,12 @@ class ReferencesEditor(QWidget):
         remove_style.clicked.connect(self._remove_style)
         style_row.addWidget(add_style)
         style_row.addWidget(remove_style)
-        layout.addLayout(style_row)
+        style_layout.addLayout(style_row)
+        layout.addWidget(style_box)
+        self.style_ref_combo.currentIndexChanged.connect(lambda _i: self._sync_style_reference())
+        # "Your own image" picked by hand with no file yet: ask for the file right away
+        self.style_ref_combo.activated.connect(lambda _i: self._style_reference_activated())
+        self._sync_style_reference()
 
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
@@ -2167,7 +2202,46 @@ class ReferencesEditor(QWidget):
             'interactive_images_reference_max_characters': int(self.max_chars_spin.value()),
             'interactive_images_profile_max_passages': int(self.passages_spin.value()),
             'interactive_images_reference_auto': bool(self.auto_cb.isChecked()),
+            'interactive_images_style_reference': self.style_reference_value(),
+            'interactive_images_style_reference_path': self.style_ref_path,
         }
+
+    # ---- the Art style reference ---------------------------------------------------------------------
+    def style_reference_value(self):
+        return core.coerce_style_reference(self.style_ref_combo.currentData())
+
+    def _sync_style_reference(self):
+        """The thumbnail of the chosen picture and the Choose image button (Your own image only)."""
+        value = self.style_reference_value()
+        custom = value == core.STYLE_REFERENCE_CUSTOM
+        self.style_ref_pick.setVisible(custom)
+        path = core.style_reference_choice_path(value, self.style_ref_path)
+        pixmap = _portrait(path, STYLE_REFERENCE_THUMB) if path and os.path.isfile(path) else None
+        self.style_ref_thumb.setVisible(value != core.STYLE_REFERENCE_NONE)
+        if pixmap is not None:
+            self.style_ref_thumb.setPixmap(pixmap)
+            self.style_ref_thumb.setToolTip(path)
+        else:
+            self.style_ref_thumb.setPixmap(QPixmap())
+            self.style_ref_thumb.setText("No image chosen" if custom and not path else "Image not found")
+            self.style_ref_thumb.setToolTip(path or "")
+
+    def _style_reference_activated(self):
+        if self.style_reference_value() == core.STYLE_REFERENCE_CUSTOM and not self.style_ref_path:
+            self._pick_style_reference()
+
+    def _pick_style_reference(self):
+        """📁 Choose image…: the file is remembered by its path (saved with the settings)."""
+        path, _f = QFileDialog.getOpenFileName(self, "Select an art style picture", "",
+                                               "Images (*.png *.jpg *.jpeg *.webp)")
+        if not path:
+            return None
+        if not core.is_reference_image(path):
+            QMessageBox.warning(self, "Art style reference", "Not a PNG, JPEG or WebP image:\n" + path)
+            return None
+        self.style_ref_path = path
+        self._sync_style_reference()
+        return path
 
     def _on_min_chars(self, value):
         changed = getattr(self, 'min_chars', None) != value

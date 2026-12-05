@@ -104,6 +104,8 @@ TTS_KEYS_ROUTE = ("settings.keys.pool", {"pool": "tts"})
 GENERATE_CHOICES = {"profile": ("profile",), "art": ("art",), "both": ("profile", "art")}
 CHARACTER_THUMB = 192
 THUMB_PX = 72
+#: the Art style reference thumbnail (width, height): the built-in pictures are wide turnarounds
+STYLE_REF_THUMB = (224, 116)
 #: seconds the preview WebView has to report a loaded page before the native view replaces it
 STYLE_PREVIEW_GRACE = 8.0
 PREVIEW_DEBOUNCE = 0.3
@@ -561,6 +563,8 @@ class InteractiveImagesScreen(Screen):
         self.sync_from_config()
         if self.preview.renderer == "":
             self.preview.show(self._css_for(self.style_name))
+        if getattr(self, "style_ref_thumb", None) is not None:
+            self.ctx.spawn(self.load_style_thumb())
         self._on_tab()
 
     def sync_from_config(self) -> None:
@@ -589,6 +593,9 @@ class InteractiveImagesScreen(Screen):
             if dropdown is not None and dropdown.value != shown:
                 dropdown.value = shown
                 self.ctx.push(dropdown)
+        style_ref = getattr(self, "style_ref_dropdown", None)
+        if style_ref is not None and style_ref.value != values[core.STYLE_REFERENCE_KEY]:
+            self.ctx.spawn(self.load_style_thumb())
         workers = getattr(self, "image_workers", None)
         if workers is not None and workers.value != values["interactive_images_image_workers"]:
             workers.value = values["interactive_images_image_workers"]
@@ -1395,8 +1402,29 @@ class InteractiveImagesScreen(Screen):
                        vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ], icon="FACE", key="ix-refs-card"),
         ]
+        # the Art style reference (every book; the desktop Characters page's Art style box): the picture attached as
+        # the art style to the reference-sheet requests, with its thumbnail; below it the book's own art-style images
+        core = _core()
+        self.style_ref_dropdown = ft.Dropdown(
+            label="Art style reference", dense=True, width=240, key="ix-style-ref",
+            value=core.settings_values(self.ctx.config_snapshot())[core.STYLE_REFERENCE_KEY],
+            options=[ft.DropdownOption(key=value, text=label) for value, label in core.STYLE_REFERENCE_OPTIONS],
+            on_select=lambda e: self.ctx.spawn(self.set_style_reference(e.control.value)))
+        self.style_ref_pick = ft.FilledTonalButton(content="Choose image…", icon=ft.Icons.IMAGE_SEARCH,
+                                                   key="ix-style-ref-pick",
+                                                   on_click=lambda e: self.ctx.spawn(self.pick_style_reference()))
+        self.style_ref_thumb = ft.Container(width=STYLE_REF_THUMB[0], height=STYLE_REF_THUMB[1],
+                                            border_radius=tokens.RADII["card"], bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                                            alignment=ft.Alignment.CENTER, key="ix-style-ref-thumb")
+        self.style_ref_thumbs: dict = {}
+        self._render_style_reference()
         self.characters_bottom = [
             card("Art style", [
+                ft.Row([self.style_ref_dropdown, self.style_ref_pick], wrap=True, spacing=8,
+                       vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.style_ref_thumb,
+                hint_text(core.STYLE_REFERENCE_HINT, key="ix-style-ref-hint"),
+                ft.Text("This book's art-style images", theme_style=ft.TextThemeStyle.LABEL_MEDIUM),
                 self.style_list,
                 ft.Row([ft.FilledTonalButton(content="Add art-style image…", icon=ft.Icons.ADD_PHOTO_ALTERNATE,
                                              on_click=lambda e: self.ctx.spawn(self.add_images(None)),
@@ -1896,6 +1924,82 @@ class InteractiveImagesScreen(Screen):
         self.refs_saves += 1   # as in add_image_paths: an older load must not undo this edit
         await self.ctx.io(_core().remove_reference_image, self.folder, self.refs, rel)
         await self._save_refs()
+
+    # ---- the Art style reference ------------------------------------------------------------------------
+
+    def _style_reference_path(self) -> Optional[str]:
+        core = _core()
+        values = core.settings_values(self.ctx.config_snapshot())
+        return core.style_reference_choice_path(values[core.STYLE_REFERENCE_KEY], values[core.STYLE_REFERENCE_PATH_KEY])
+
+    def _render_style_reference(self) -> None:
+        """The dropdown, Choose image (Your own image only) and the thumbnail from the cache (``load_style_thumb``
+        fills it off the UI loop)."""
+        core = _core()
+        value = core.settings_values(self.ctx.config_snapshot())[core.STYLE_REFERENCE_KEY]
+        custom = value == core.STYLE_REFERENCE_CUSTOM
+        self.style_ref_dropdown.value = value
+        self.style_ref_pick.visible = custom
+        path = self._style_reference_path()
+        self.style_ref_thumb.visible = value != core.STYLE_REFERENCE_NONE
+        data = self.style_ref_thumbs.get(path) if path else None
+        width, height = STYLE_REF_THUMB
+        if data:
+            content: ft.Control = ft.Image(src=data, width=width, height=height, fit=ft.BoxFit.CONTAIN,
+                                           border_radius=tokens.RADII["card"])
+        else:
+            missing = bool(path) and path in self.style_ref_thumbs   # read, and not a picture (or gone)
+            content = ft.Text("No image chosen" if not path else "Image not found" if missing else "…",
+                              theme_style=ft.TextThemeStyle.BODY_SMALL,
+                              color=ft.Colors.ERROR if missing else ft.Colors.ON_SURFACE_VARIANT)
+        self.style_ref_thumb.content = content
+        self.style_ref_thumb.tooltip = path or None
+        self.ctx.push(self.style_ref_dropdown, self.style_ref_pick, self.style_ref_thumb)
+
+    async def load_style_thumb(self) -> Optional[bytes]:
+        """Read the chosen picture's thumbnail (off the UI loop) and show it; a missing file shows as not found."""
+        import interactive_images_progress_core as ipc
+
+        path = self._style_reference_path()
+        if path and path not in self.style_ref_thumbs:
+            data = await self.ctx.io(lambda: ipc.gallery_thumbnail(path, 2 * STYLE_REF_THUMB[0])
+                                     if os.path.isfile(path) else None)
+            self.style_ref_thumbs[path] = data
+        self._render_style_reference()
+        return self.style_ref_thumbs.get(path) if path else None
+
+    async def set_style_reference(self, value: Any) -> str:
+        """Pick an Art style reference (stored right away, like the other settings here); Your own image with no file
+        yet asks for one."""
+        core = _core()
+        value = self.set_value(core.STYLE_REFERENCE_KEY, value)
+        if value == core.STYLE_REFERENCE_CUSTOM and not core.settings_values(
+                self.ctx.config_snapshot())[core.STYLE_REFERENCE_PATH_KEY]:
+            await self.pick_style_reference()
+        await self.load_style_thumb()
+        return value
+
+    async def pick_style_reference(self) -> Optional[str]:
+        """Choose image…: the picked picture is copied into the app's data folder (a picked file's path may not last
+        on a phone) and that copy is remembered."""
+        core = _core()
+        paths = [p for p in await self.pick_image_paths() if p][:1]
+        if not paths:
+            return None
+        if not await self.ctx.io(core.is_reference_image, paths[0]):
+            self.ctx.say("Not a PNG, JPEG or WebP image: " + os.path.basename(paths[0]))
+            return None
+        folder = os.path.join(getattr(self.ctx, "data_dir", "") or os.getcwd(), core.STYLE_REFERENCE_FOLDER)
+        try:
+            stored = await self.ctx.io(core.store_style_reference_image, paths[0], folder)
+        except OSError as exc:
+            self.ctx.say(f"Could not copy {os.path.basename(paths[0])}: {exc}")
+            return None
+        self.style_ref_thumbs.pop(stored, None)   # the same name as the previous copy: read it again
+        self.set_value(core.STYLE_REFERENCE_PATH_KEY, stored)
+        self.set_value(core.STYLE_REFERENCE_KEY, core.STYLE_REFERENCE_CUSTOM)
+        await self.load_style_thumb()
+        return stored
 
     # ---- Styles -------------------------------------------------------------------------------------
 

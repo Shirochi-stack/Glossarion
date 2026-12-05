@@ -6502,6 +6502,8 @@ SETTINGS = {
      'type': 'bool',
      'ui_group': 'Which characters',
      'ui_sites': ('other.meta_data',)},
+    'interactive_images_style_reference': {'type': 'str', 'ui_sites': ('other.meta_data',)},
+    'interactive_images_style_reference_path': {'type': 'path', 'ui_sites': ('other.meta_data',)},
     'interactive_images_subjects': {'default': 'characters',
      'default_source': 'dialog',
      'dialog_default': 'characters',

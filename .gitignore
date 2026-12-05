@@ -57,6 +57,9 @@ src/**
 !src/local_voice/
 !src/local_voice/halgakos.wav
 !src/local_voice/halgakos.txt
+# Interactive Images' built-in art style reference pictures (every desktop spec and the Flet bundle ship them)
+!src/art_style_refs/
+!src/art_style_refs/*.jpg
 
 # Mobile app (Flet, Android + iOS). Generated build inputs stay ignored.
 !src/mobile/
