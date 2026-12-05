@@ -1229,14 +1229,21 @@ def select_references(refs, scene_characters, max_refs):
     return picked
 
 
-def own_art_references(refs, name, max_refs):
+def own_art_references(refs, name, max_refs, style_reference=None):
     """``[(name, relative path)]`` attached to the reference-art request of ``name``: the art-style images
     (name ``None``) first, then the user's own images of the OTHER characters (first image of each, then each
-    one's second, ...), up to ``max_refs``. Pictures Glossarion drew are never attached."""
+    one's second, ...), up to ``max_refs``. Pictures Glossarion drew are never attached.
+
+    ``style_reference`` is the Art style reference setting's picture (an absolute path, see
+    :func:`style_reference_file`): it is the art-style image when the book has none of its own (the book's own
+    art-style images win), and it takes one of the ``max_refs`` slots like any other image."""
     max_refs = max(0, int(max_refs or 0))
     chars = (refs or {}).get('characters') or {}
     own = lookup_name(chars, name)
-    picked = [(None, path) for path in ((refs or {}).get('style') or ())][:max_refs]
+    styles = list((refs or {}).get('style') or ())
+    if not styles and style_reference:
+        styles = [style_reference]
+    picked = [(None, path) for path in styles][:max_refs]
     lists = []
     for other in chars:
         if other == own:
@@ -1281,6 +1288,108 @@ def reference_list_text(picked, line_template, style_label=''):
     for index, (name, _path) in enumerate(picked, 1):
         lines.append(fill_placeholders(line_template, {'n': index, 'name': name or style_label}))
     return '\n'.join(lines)
+
+
+# ---------------------------------------------------------------------------------------------
+# Art style reference: one picture attached as the art style to every character reference-sheet request
+# ---------------------------------------------------------------------------------------------
+
+STYLE_REFERENCE_KEY = 'interactive_images_style_reference'
+#: the "Your own image" file (desktop: the picked file; Flet: its copy in the app's data folder)
+STYLE_REFERENCE_PATH_KEY = 'interactive_images_style_reference_path'
+STYLE_REFERENCE_NONE = 'none'
+STYLE_REFERENCE_CUSTOM = 'custom'
+STYLE_REFERENCE_DEFAULT = 'halgakos_human'
+#: the folder beside this module that holds the built-in pictures (the PyInstaller specs and the Flet bundle's
+#: ``[data].files`` ship it)
+STYLE_REFERENCE_FOLDER = 'art_style_refs'
+#: ``(stored value, label, file in STYLE_REFERENCE_FOLDER)`` of the built-in pictures
+STYLE_REFERENCE_BUILTINS = (
+    ('halgakos_human', 'Halgakos (human)', 'halgakos_human.jpg'),
+    ('halgakos_features', 'Halgakos (full features)', 'halgakos_features.jpg'),
+    ('lilith', 'Lilith', 'lilith.jpg'),
+)
+#: The dropdown of both apps: ``(stored value, label)``
+STYLE_REFERENCE_OPTIONS = ((STYLE_REFERENCE_NONE, 'None'),) + tuple(
+    (value, label) for value, label, _file in STYLE_REFERENCE_BUILTINS) + ((STYLE_REFERENCE_CUSTOM, 'Your own image'),)
+#: The hint both apps show under the dropdown
+STYLE_REFERENCE_HINT = ("Attached as the art style to every character reference-sheet request, so the drawn characters "
+                        "follow its look. A book's own art-style images (below) take its place; it counts against the "
+                        "image model's reference limit.")
+#: the name the "Your own image" copy gets in the Flet app's data folder (plus the picked file's extension)
+STYLE_REFERENCE_COPY_STEM = 'art_style_reference'
+
+
+def coerce_style_reference(value):
+    """A stored Art style reference value (a dropdown label also works); unknown = the default."""
+    text = str(value or '').strip()
+    for stored, label in STYLE_REFERENCE_OPTIONS:
+        if text == stored or text.casefold() == label.casefold():
+            return stored
+    return STYLE_REFERENCE_DEFAULT
+
+
+def style_reference_label(value):
+    return dict(STYLE_REFERENCE_OPTIONS)[coerce_style_reference(value)]
+
+
+def builtin_style_reference_path(value):
+    """The absolute path of a built-in picture (None for None / Your own image)."""
+    value = coerce_style_reference(value)
+    for stored, _label, filename in STYLE_REFERENCE_BUILTINS:
+        if stored == value:
+            return os.path.join(os.path.dirname(os.path.abspath(__file__)), STYLE_REFERENCE_FOLDER, filename)
+    return None
+
+
+def style_reference_choice_path(value, own_path=''):
+    """The picture a choice stands for (may not exist): the built-in file, ``own_path`` for Your own image, None
+    for None."""
+    value = coerce_style_reference(value)
+    if value == STYLE_REFERENCE_CUSTOM:
+        return str(own_path or '').strip() or None
+    return builtin_style_reference_path(value)
+
+
+def style_reference_file(source):
+    """The Art style reference picture to attach (``source``: an owner config or :class:`InteractiveImagesSettings`),
+    or None: None chosen, or the file is missing / not an image (a moved own image is skipped, never an error)."""
+    if isinstance(source, dict) or source is None:
+        value = _cfg(source, STYLE_REFERENCE_KEY)
+        own = _cfg(source, STYLE_REFERENCE_PATH_KEY)
+    else:
+        value = getattr(source, 'style_reference', STYLE_REFERENCE_DEFAULT)
+        own = getattr(source, 'style_reference_path', '')
+    path = style_reference_choice_path(value, own)
+    return path if path and os.path.isfile(path) and is_reference_image(path) else None
+
+
+def store_style_reference_image(source, folder, *, data=None, ext=None):
+    """Copy the picked "Your own image" into ``folder`` (the Flet app's data folder: a picked file's path may not
+    last on a phone) as ``art_style_reference<ext>``, replacing the previous copy. ``data`` (bytes) replaces reading
+    ``source``. Returns the new file's path."""
+    ext = (ext or os.path.splitext(str(source or ''))[1] or '.png').lower()
+    if not ext.startswith('.'):
+        ext = '.' + ext
+    if ext not in IMAGE_EXTENSIONS:
+        ext = '.png'
+    os.makedirs(folder, exist_ok=True)
+    target = os.path.join(folder, STYLE_REFERENCE_COPY_STEM + ext)
+    temp = target + '.part'
+    if data is not None:
+        with open(temp, 'wb') as handle:
+            handle.write(data)
+    else:
+        shutil.copyfile(source, temp)
+    os.replace(temp, target)
+    for other in IMAGE_EXTENSIONS:   # an older copy under another extension
+        stale = os.path.join(folder, STYLE_REFERENCE_COPY_STEM + other)
+        if other != ext and os.path.exists(stale):
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
+    return target
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1331,6 +1440,10 @@ DEFAULTS = {
     'interactive_images_reference_auto': True,
     # paragraphs that mention a character, handed to its profile prompt as {passages}
     'interactive_images_profile_max_passages': 12,
+    # Art style reference: the picture attached as the art style to character reference-sheet requests (None, a
+    # built-in picture, or 'custom' = the file under ..._path); a book's own art-style images take its place
+    'interactive_images_style_reference': 'halgakos_human',
+    'interactive_images_style_reference_path': '',
     'interactive_css_enabled': False,
     'interactive_css_preset': 'Classic Book',
 }
@@ -1387,6 +1500,8 @@ def settings_values(config):
         'interactive_images_media': s.media,
         'interactive_images_tts': s.tts,
         'interactive_images_video_model': s.video_model,
+        STYLE_REFERENCE_KEY: s.style_reference,
+        STYLE_REFERENCE_PATH_KEY: s.style_reference_path,
     }
 
 
@@ -1479,6 +1594,8 @@ def coerce_setting(key, value):
         return value if value in SUBJECTS else DEFAULTS[key]
     if key == 'interactive_images_aspect_choices':
         return coerce_aspect_choices(value)
+    if key == STYLE_REFERENCE_KEY:
+        return coerce_style_reference(value)
     return str(value or '').strip()
 
 
@@ -1748,6 +1865,8 @@ class InteractiveImagesSettings:
     video_model: str = ''            # the video model of GIF mode ('' = the main model when that is a video model)
     video_duration: str = '5'        # clip length in seconds (the Video output mode's key; 5 when it was never set)
     video_resolution: str = '480p'   # clip resolution (the Video output mode's key)
+    style_reference: str = STYLE_REFERENCE_DEFAULT   # the Art style reference choice (STYLE_REFERENCE_OPTIONS)
+    style_reference_path: str = ''   # the "Your own image" file
 
 
 def _cfg(config, key):
@@ -1900,6 +2019,8 @@ def settings_from_config(config):
         # the Video output mode's keys, shared (its default clip is 60 s, a GIF's is 5: never set = 5)
         video_duration=video_value(config, VIDEO_DURATION_KEY),
         video_resolution=video_value(config, VIDEO_RESOLUTION_KEY),
+        style_reference=coerce_style_reference(_cfg(config, STYLE_REFERENCE_KEY)),
+        style_reference_path=str(_cfg(config, STYLE_REFERENCE_PATH_KEY) or '').strip(),
     )
 
 

@@ -256,7 +256,8 @@ idlelib = "Tk"
 
 # Extra non-.py files copied next to the modules (globs relative to src/).
 [data]
-files = []
+# Interactive Images' built-in art style reference pictures (interactive_images_core.STYLE_REFERENCE_BUILTINS)
+files = ["art_style_refs/*.jpg"]
 
 # Functions that wrap subprocess calls; calls to them count as spawn sites.
 [spawn.wrappers]
