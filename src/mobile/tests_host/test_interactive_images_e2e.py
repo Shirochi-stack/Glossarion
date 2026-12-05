@@ -81,8 +81,9 @@ def test_translate_then_build_interactive_images_from_the_images_tab(isolated):
             assert await I7._until(lambda: book_page.images is not None and book_page.images.rows, 60), \
                 book_page.images
             view = book_page.images
-            chapters = len(view.rows)
-            assert chapters >= I7.CHAPTERS and {r.status for r in view.rows} == {"not_built"}, view.rows
+            built = [r for r in view.rows if r.status != "skipped"]  # notices / nav pages are listed as Skipped
+            chapters = len(built)
+            assert chapters >= I7.CHAPTERS and {r.status for r in built} == {"not_built"}, view.rows
             assert book_page.images_tab.build_reason() is None
 
             # 3. ▶ Build pending: the job, then the rows turn Built
@@ -97,7 +98,7 @@ def test_translate_then_build_interactive_images_from_the_images_tab(isolated):
             kinds = [r.kind for r in server.requests[before:]]
             assert kinds.count("planner") == chapters and kinds.count("image_generation") == chapters, kinds
             assert await I7._until(lambda: book_page.images is not None
-                                   and {r.status for r in book_page.images.rows} == {"completed"}, 30), \
+                                   and {r.status for r in book_page.images.rows} - {"skipped"} == {"completed"}, 30), \
                 [r.status for r in book_page.images.rows]
             assert book_page.images.tab_count == f"{chapters}/{chapters}"
 
@@ -160,7 +161,7 @@ def test_run_after_each_translation_illustrates_inside_the_translation_job(isola
             import interactive_images_progress_core as ipc
 
             model = ipc.open_progress(book["output_folder"])
-            assert {r.status for r in ipc.image_rows(model)} == {"completed"}
+            assert {r.status for r in ipc.image_rows(model)} - {"skipped"} == {"completed"}
         except Exception:
             for row in run.tester.dump(200):
                 print(row)
