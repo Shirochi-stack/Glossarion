@@ -25,6 +25,7 @@ __all__ = ["ALL_CHAPTERS", "ALL_CHARACTERS", "ImageViewer", "ImagesGallery", "TH
 log = logging.getLogger("glossarion.library.ui")
 
 THUMB_SIZE = 256
+POLL_INTERVAL = 2.0   # seconds between the open sheet's checks for new images (the Book page's poll)
 ALL_CHARACTERS = "All characters"
 ALL_CHAPTERS = "All chapters"
 _ANY = "*"   # the dropdowns' "no filter" key (a dropdown option needs a non-empty key)
@@ -98,11 +99,20 @@ class ImagesGallery:
                                 key=f"{key}-grid")
         self.empty_text = ft.Text("No images yet. Build the chapters first.", color=ft.Colors.ON_SURFACE_VARIANT,
                                   visible=False, key=f"{key}-empty")
+        #: the progress files the grid was read from (``book_signature``): a run that finishes a chapter while
+        #: the sheet is open changes it, and the 2 s poll reads the images again
+        self.signature: Any = None
+        from glossarion_mobile.services.library import Poller
+
+        self.poller = Poller(self._tick, interval=POLL_INTERVAL, visible=lambda: self.sheet is not None,
+                             foreground=getattr(ctx, "foreground", None) or (lambda: True),
+                             spawn=getattr(ctx, "spawn", None), name="gallery")
 
     # ---- data -------------------------------------------------------------------------------------
 
     def _read(self) -> tuple:
         ipc, core = _ipc(), _core()
+        self.signature = ipc.book_signature(self.folder)   # before reading: a write meanwhile reads again
         model = ipc.open_progress(self.folder)
         images = ipc.gallery_images(model)
         names = core.character_names(core.load_glossary_entries(
@@ -126,6 +136,14 @@ class ImagesGallery:
         self._fill_filters()
         self.render()
         return images
+
+    async def _tick(self) -> None:
+        """The poll: the images again when a run wrote the book's images (or translation) progress since."""
+        if self.sheet is None or not self.folder:
+            return
+        signature = await self.ctx.io(_ipc().book_signature, self.folder)
+        if signature != self.signature:
+            await self.load()
 
     def _fill_filters(self) -> None:
         ipc = _ipc()
@@ -337,13 +355,21 @@ class ImagesGallery:
     def show(self, page: Any = None) -> "ImagesGallery":
         self._page = page or getattr(self.ctx, "page", None)
         self.sheet = ft.BottomSheet(content=self.build(), scrollable=True, show_drag_handle=True,
-                                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH)
+                                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH, on_dismiss=self._dismissed)
         if self._page is not None:
             self._page.show_dialog(self.sheet)
         self.ctx.spawn(self.load())
+        self.poller.start()
         return self
 
+    def _dismissed(self, e: Any = None) -> None:
+        """Swiped down or tapped outside: the sheet is gone, and so is its poll."""
+        if e is None or getattr(e, "control", None) is self.sheet:
+            self.sheet = None
+            self.poller.stop()
+
     def close(self) -> None:
+        self.poller.stop()
         sheet, self.sheet = self.sheet, None
         if sheet is not None and self._page is not None:
             close_dialog(self._page, sheet)

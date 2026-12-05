@@ -891,6 +891,7 @@ def test_tools_screen_gallery_button_needs_a_book(tmp_path):
 
         screen, ctx, _store, _jobs = _screen(tmp_path)
         try:
+            await screen.restore_task   # nothing remembered: no book after the restore
             assert screen.gallery_button.disabled is True and screen.open_gallery() is None
             screen.set_target(tg.ToolTarget(title="Gallery", folder=str(folder), bid="0123456789ab"))
             assert screen.gallery_button.disabled is False
@@ -899,8 +900,80 @@ def test_tools_screen_gallery_button_needs_a_book(tmp_path):
             assert len(gallery.images) == 3
             gallery.open_chapter(gallery.images[0])
             assert ctx.navigated[-1][0] == "library.book" and ctx.navigated[-1][2] == {"tab": "images"}
+            gallery.close()
         finally:
             screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def _add_gallery_chapter(folder: Path, n: int) -> None:
+    """A run finished chapter ``n``: its file, its picture and its progress entry (as the runner writes them)."""
+    name = f"response_{n:03d}_Chapter {n}.html"
+    image = f"Glossarion_ch{n:03d}_1.png"
+    html = f"<html><body><p>Chapter {n} text.</p>{core.figure_html(core.image_src(image))}</body></html>"
+    (folder / name).write_text(html, encoding="utf-8")
+    (folder / core.INTERACTIVE_FOLDER / image).write_bytes(_png())
+    progress = json.loads((folder / "translation_progress.json").read_text(encoding="utf-8"))
+    progress["chapters"][str(n)] = {"output_file": name, "status": "completed", "actual_num": n}
+    (folder / "translation_progress.json").write_text(json.dumps(progress), encoding="utf-8")
+    ipc.set_entry(core.progress_path(str(folder)), name, {
+        "chapter": n, "status": "completed", "source_hash": core.visible_text_hash(html),
+        "images": [{"file": image, "status": "completed", "characters": [], "scene": [], "prompt": "new"}],
+        "classes": []})
+
+
+def test_open_gallery_shows_images_a_run_finishes_while_it_is_open(tmp_path):
+    """Owner: the gallery said "0 of 0 images" while a run was making them, until the app was restarted. The open
+    sheet now reads the images again whenever the book's progress files change (the Book page's 2 s poll)."""
+    async def scenario():
+        from glossarion_mobile.ui.library import images_gallery as ig
+
+        gallery, ctx, folder = _gallery(tmp_path)
+        # an empty book first: the run has not finished a chapter yet
+        progress = core.progress_path(str(folder))
+        saved = Path(progress).read_text(encoding="utf-8")
+        Path(progress).write_text(json.dumps(ipc.empty_progress()), encoding="utf-8")
+        gallery.show(None)
+        try:
+            assert gallery.poller.running
+            await gallery.load()
+            assert gallery.images == [] and gallery.count_text.value == "0 of 0 images"
+            # nothing changed on disk: the poll does not read the book again
+            loads: list = []
+            real_load = gallery.load
+
+            async def counting_load():
+                loads.append(1)
+                return await real_load()
+
+            gallery.load = counting_load
+            await gallery._tick()
+            assert loads == []
+            # the run writes its chapters: the next poll shows them without reopening the sheet
+            Path(progress).write_text(saved, encoding="utf-8")
+            _add_gallery_chapter(folder, 4)
+            await gallery.poller.run_once()
+            assert loads == [1] and len(gallery.images) == 4
+            assert gallery.count_text.value == "4 of 4 images"
+            assert ig.POLL_INTERVAL == 2.0
+        finally:
+            gallery.close()
+        assert not gallery.poller.running and gallery.sheet is None
+
+    asyncio.run(scenario())
+
+
+def test_gallery_poll_stops_when_the_sheet_is_swiped_away(tmp_path):
+    async def scenario():
+        gallery, _ctx, _folder = _gallery(tmp_path)
+        gallery.show(None)
+        sheet = gallery.sheet
+        assert gallery.poller.running and gallery.poller.active()
+        gallery._dismissed(types.SimpleNamespace(control=object()))   # another sheet's dismiss: still open
+        assert gallery.sheet is sheet and gallery.poller.running
+        gallery._dismissed(types.SimpleNamespace(control=sheet))
+        assert gallery.sheet is None and not gallery.poller.running and not gallery.poller.active()
 
     asyncio.run(scenario())
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import os
 import sys
 import types
 from pathlib import Path
@@ -740,6 +741,15 @@ def test_characters_appear_after_a_run_finishes_and_when_the_tab_is_shown_and_ke
     asyncio.run(scenario())
 
 
+async def _references_loaded(screen, folder, timeout: float = 120.0) -> None:
+    """Wait until the cards were read for ``folder`` (``load_references`` runs on the io pool)."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while screen.refs_loading or screen.refs_folder != str(folder):
+        assert loop.time() < end, "the character cards never loaded"
+        await asyncio.sleep(0.05)
+
+
 def test_the_last_book_opens_again_through_the_shared_workspace_prefs(tmp_path):
     from glossarion_mobile.ui.tools import interactive_images as ix
     from glossarion_mobile.ui.tools import targets as tg
@@ -764,7 +774,8 @@ def test_the_last_book_opens_again_through_the_shared_workspace_prefs(tmp_path):
             fresh.build_body()
             target = await fresh.open_last()
             assert target is not None and fresh.folder == str(folder) and fresh.target.title == "Lantern"
-            await asyncio.sleep(0.2)
+            # (the first read of a glossary can take many seconds on a cold host: a fixed short sleep was flaky)
+            await _references_loaded(fresh, folder)
             assert "ix-ref-Mira" in [c.key for c in fresh.refs_list.controls]
         finally:
             fresh.dispose()
@@ -798,9 +809,12 @@ def test_no_book_chosen_picks_the_book_being_translated_before_the_last_one(tmp_
         screen.dispose()
         real_jobs = ctx.jobs
         try:
-            for active, expected in ((snap("translate", running), str(running)),
-                                     (snap("qa_scan", running), str(folder)),  # not a translation: last book
-                                     (None, str(folder))):
+            for active, expected in ((snap("qa_scan", running), str(folder)),  # not a translation: last book
+                                     (None, str(folder)),
+                                     (snap("translate", running), str(running)),
+                                     # the book the screen showed is remembered: after a restart with nothing
+                                     # running it opens again (owner: "it was not auto selected after a restart")
+                                     (None, str(running))):
                 ctx.jobs = SimpleNamespace(view=lambda a=active: SimpleNamespace(active=a, running=(), queue=()))
                 fresh = ix.InteractiveImagesScreen(parse_route("/tools/interactive-images"), ctx)
                 ctx.tool_state.clear()
@@ -815,3 +829,192 @@ def test_no_book_chosen_picks_the_book_being_translated_before_the_last_one(tmp_
             ctx.jobs = real_jobs
 
     asyncio.run(scenario())
+
+
+# ---- the last book after an app restart ------------------------------------------------------------------------
+
+
+def _shown_screen(tmp_path, *, prefs, jobs=None, service=None):
+    """A fresh Interactive Images screen (a new app session: empty tool state) over ``prefs``, shown."""
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.tools import interactive_images as ix
+
+    u7 = _base()._u7()
+    _conn, session = u7._tb()._fake_session("android")
+    ctx = u7._tools_ctx(session.page, store={}, jobs=jobs if jobs is not None else u7.U7Jobs(), prefs=prefs,
+                        service=service)
+    ctx._keepalive = (_conn, session)   # the page only holds a weak reference to its session
+    screen = ix.InteractiveImagesScreen(parse_route("/tools/interactive-images"), ctx)
+    u7._tools()._mount(session.page, screen.get_body())
+    screen.did_show()
+    return screen, ctx
+
+
+def _running(kind, folder, source):
+    from types import SimpleNamespace
+
+    snap = SimpleNamespace(kind=kind, is_terminal=False, output_dir=str(folder),
+                           spec=SimpleNamespace(kind=kind, origin={}, inputs=(str(source),)))
+    return SimpleNamespace(view=lambda: SimpleNamespace(active=snap, running=(), queue=()))
+
+
+def test_a_restart_opens_the_book_the_screen_picked_on_its_own_and_the_gallery_waits_for_it(tmp_path):
+    """Owner: "I had to manually select the last input, it was not auto selected after a restart". The screen
+    picked the book being translated on its own and never wrote it to mobile_state.json, so the next app start
+    said "No book chosen". It is remembered now; on the next start Gallery / Images tab are usable while it is
+    restored, and a tap on Gallery opens the gallery of that book."""
+    from glossarion_mobile.state.prefs import Prefs
+
+    folder = _book_with_references(tmp_path)
+    source = tmp_path / "Lantern.epub"
+    source.write_bytes(b"")
+    path = tmp_path / "mobile_state.json"
+
+    async def scenario():
+        prefs = Prefs(path, debounce=60)
+        prefs.load()
+        screen, _ctx = _shown_screen(tmp_path, prefs=prefs, jobs=_running("translate", folder, source))
+        try:
+            await screen.restore_task
+            assert screen.folder == str(folder)
+        finally:
+            screen.dispose()
+        prefs.close()   # the app goes away (its lifecycle flush)
+
+        # the next app start: nothing running, a new Prefs read from disk, an empty tool state
+        again = Prefs(path, debounce=60)
+        again.load()
+        assert again.get("interactive_images_last")["folder"] == str(folder)
+        screen, ctx = _shown_screen(tmp_path, prefs=again)
+        try:
+            assert screen.target is None and screen.restoring()
+            assert screen.gallery_button.disabled is False and screen.progress_button.disabled is False
+            assert screen.open_gallery() is None   # a tap before the restore finished: it opens after it
+            await screen.restore_task
+            assert screen.folder == str(folder) and not screen.restoring()
+            assert "No book chosen" not in screen.book_text.value and "Lantern" in screen.book_text.value
+            for _ in range(200):
+                if getattr(screen, "gallery", None) is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert screen.gallery.folder == str(folder)
+            screen.gallery.close()
+            assert screen.gallery_button.disabled is False
+            assert screen.progress_button.disabled is True   # no Library id: no Book page to open
+        finally:
+            screen.dispose()
+            again.close()
+
+    asyncio.run(scenario())
+
+
+def test_the_last_book_follows_its_folder_when_it_moved(tmp_path):
+    """A remembered (or chosen) book whose folder moved (a chat book filed into the Library at the end of its run
+    or at the next start) opens where it is now instead of being dropped: ``LibraryService.moved_workspace``."""
+    from types import SimpleNamespace
+
+    from glossarion_mobile.ui.tools import interactive_images as ix
+    from glossarion_mobile.ui.tools import targets as tg
+    from glossarion_mobile.ui.tools.common import recall_workspace, remember_workspace
+
+    folder = _book_with_references(tmp_path)
+    gone = tmp_path / "direct_text_runs" / "run1" / "Lantern"
+    asked: list = []
+
+    def moved_workspace(path):
+        asked.append(path)
+        return str(folder) if os.path.basename(path) == "Lantern" else ""
+
+    service = SimpleNamespace(moved_workspace=moved_workspace)
+
+    async def scenario():
+        prefs = _base()._u7()._tools().FakePrefs()
+        remember_workspace(prefs, ix.LAST_PREF, str(gone), title="Lantern")
+        assert recall_workspace(prefs, ix.LAST_PREF) is None   # without the Library: gone
+        assert recall_workspace(prefs, ix.LAST_PREF, service=service)["folder"] == str(folder)
+        screen, ctx = _shown_screen(tmp_path, prefs=prefs, service=service)
+        try:
+            await screen.restore_task
+            assert screen.folder == str(folder) and screen.target.title == "Lantern"
+            assert prefs.get(ix.LAST_PREF)["folder"] == str(folder)   # the new place is remembered
+            # a chosen book whose folder moves while the screen is open: Gallery follows it
+            elsewhere = tmp_path / "Attachments" / "Lantern"
+            screen.set_target(tg.ToolTarget(title="Lantern", folder=str(elsewhere)))
+            assert screen.open_gallery() is None   # deferred: the folder is gone
+            for _ in range(200):
+                if getattr(screen, "gallery", None) is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert screen.gallery.folder == str(folder) and screen.folder == str(folder)
+            screen.gallery.close()
+            # nothing to follow: the gallery does not open and says why
+            asked.clear()
+            screen.set_target(tg.ToolTarget(title="Other", folder=str(tmp_path / "nowhere" / "Other")))
+            screen.gallery = None
+            screen.open_gallery()
+            for _ in range(100):
+                if asked and ctx.notes and "gone" in ctx.notes[-1]:
+                    break
+                await asyncio.sleep(0.01)
+            assert screen.gallery is None and "gone" in ctx.notes[-1]
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_no_book_remembered_opens_the_book_whose_images_were_built_last(tmp_path, monkeypatch):
+    """Images built elsewhere (the Book page, after a chat translation) after the screen last showed a book: the
+    screen opens that book, as the SDLXLIFF reviewer opens the workspace a job worked on since."""
+    import time
+    from types import SimpleNamespace
+
+    from glossarion_mobile.ui.tools import interactive_images as ix
+    from glossarion_mobile.ui.tools import targets as tg
+    from glossarion_mobile.ui.tools.common import remember_workspace
+
+    lantern = _book_with_references(tmp_path)
+    progress = _touch(core.progress_path(str(lantern)))   # its images were built an hour ago
+    earlier = time.time() - 3600
+    os.utime(progress, (earlier, earlier))
+    other = tmp_path / "Output" / "Other"
+    other.mkdir(parents=True)
+    rows = [tg.ToolTarget(title="Other", folder=str(other)), tg.ToolTarget(title="Lantern", folder=str(lantern))]
+    monkeypatch.setattr(tg, "recent_output_targets", lambda service, **kw: list(rows))
+    monkeypatch.setattr(tg, "chat_workspace_targets", lambda root, **kw: [])
+    service = SimpleNamespace()
+
+    async def scenario():
+        prefs = _base()._u7()._tools().FakePrefs()
+        # nothing remembered: the book with images
+        screen, _ctx = _shown_screen(tmp_path, prefs=prefs, service=service)
+        try:
+            await screen.restore_task
+            assert screen.folder == str(lantern)
+        finally:
+            screen.dispose()
+        # the screen showed Other after Lantern's images were built: Other stays
+        remember_workspace(prefs, ix.LAST_PREF, str(other), title="Other")
+        screen, _ctx = _shown_screen(tmp_path, prefs=prefs, service=service)
+        try:
+            await screen.restore_task
+            assert screen.folder == str(other)
+        finally:
+            screen.dispose()
+        # Lantern's images are built again later: it opens
+        later = time.time() + 60
+        os.utime(progress, (later, later))
+        screen, _ctx = _shown_screen(tmp_path, prefs=prefs, service=service)
+        try:
+            await screen.restore_task
+            assert screen.folder == str(lantern)
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
+
+
+def _touch(path):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text('{"chapters": {}}', encoding="utf-8")
+    return path
