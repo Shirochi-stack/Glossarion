@@ -185,8 +185,7 @@ class TtsSetupDialog:
             self.local_label = ft.Text(reason, theme_style=small, color=ft.Colors.ON_SURFACE_VARIANT,
                                        visible=bool(reason), key="reader-tts-setup-local-status")
             sections.append(_section("Install the local Halgakos voice", [
-                ft.Text("Runs on this computer, free and offline after a one-time download from Hugging Face. "
-                        "Slow without an NVIDIA graphics card.", theme_style=small),
+                ft.Text(tts_voice_setup.LOCAL_NOTE, theme_style=small),
                 self.model_choice, self.local_button, self.local_progress, self.local_label]))
         self.other_button = ft.OutlinedButton(content="TTS keys…", icon=ft.Icons.KEY,
                                               on_click=lambda e=None: self.use_other(), key="reader-tts-setup-other")

@@ -52,6 +52,8 @@ LOCAL_MODELS = (
     ("Qwen/Qwen3-TTS-12Hz-0.6B-Base", "Qwen3-TTS 0.6B (lighter, faster on a CPU)", 2.5),
 )
 LOCAL_DEFAULT_MODEL = LOCAL_MODELS[0][0]
+LOCAL_NOTE = ("Runs on this computer, free and offline after a one-time download from Hugging Face. Without a CUDA "
+              "graphics card it runs on the processor and each paragraph takes a while (the 0.6B model is quicker).")
 #: the Halgakos AI voice settings (Halgakos-AI config.toml [tts]): timbre-only cloning, 12 steps per chunk
 LOCAL_CLONE_MODE = "xvec"
 LOCAL_CHUNK_STEPS = 12

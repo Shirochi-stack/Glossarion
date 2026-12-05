@@ -202,8 +202,7 @@ class TtsSetupDialog(QDialog):
         self.local_combo = self.local_btn = self.local_progress = self.local_label = None
         if self.local_status.get('offered'):
             box = self._section(layout, "Install the local Halgakos voice")
-            text = QLabel("Runs on this computer, free and offline after a one-time download from Hugging Face. "
-                          "Slow without an NVIDIA graphics card.")
+            text = QLabel(tts_voice_setup.LOCAL_NOTE)
             text.setWordWrap(True)
             box.addWidget(text)
             row = QHBoxLayout()

@@ -199,9 +199,13 @@ def synthesize(text, output_path, model_id=setup.LOCAL_DEFAULT_MODEL, voice=setu
     with _LOCK:
         started = time.time()
         samples, rate = _voice(model_id, factory).speak(text)
-    print(f"🔊 Local Halgakos voice: {len(text):,} chars -> {len(samples) / max(1, rate):.1f} s of audio "
-          f"in {time.time() - started:.1f} s")
-    return write_wav(output_path, samples, rate)
+    path = write_wav(output_path, samples, rate)
+    try:
+        print(f"🔊 Local Halgakos voice: {len(text):,} chars -> {len(samples) / max(1, rate):.1f} s of audio "
+              f"in {time.time() - started:.1f} s")
+    except Exception:   # a console that cannot print the emoji must not cost the clip
+        pass
+    return path
 
 
 def unload():
