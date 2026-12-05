@@ -184,10 +184,20 @@ def content_max_width(size_class: Any) -> Optional[int]:
     return None
 
 
-def master_width(size_class: Any) -> int:
-    """The list pane of a master-detail screen (Settings categories, the Book page Overview, Manga Files)."""
+#: the share of the main area a master-detail list pane takes once that is more than the class's base width
+MASTER_SHARE = 0.3
+
+
+def master_width(size_class: Any, room: Optional[float] = None) -> int:
+    """The list pane of a master-detail screen (Settings categories, the Book page Overview, Manga Files).
+
+    ``room``: the main area the two panes share. The pane then grows with the window (``MASTER_SHARE`` of it,
+    up to ``SIZES["master_max"]``) instead of staying at the class's base width while the detail pane takes
+    every extra dp (owner, Flet Mini: "a fat 3rd column in the settings" that squeezed the others)."""
     value = str(getattr(size_class, "value", size_class) or "")
-    return SIZES["master_extra_wide"] if value == SizeClass.EXTRA_WIDE.value else SIZES["master_wide"]
+    base = SIZES["master_extra_wide"] if value == SizeClass.EXTRA_WIDE.value else SIZES["master_wide"]
+    share = _width(room) * MASTER_SHARE
+    return int(max(base, min(share, SIZES["master_max"])))
 
 
 def chat_column_width(width: Optional[float], *, side_panel: bool = False) -> float:

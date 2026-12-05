@@ -47,6 +47,7 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.action_sheet import ActionItem, ActionSheet
 from glossarion_mobile.ui.components.dialogs import ConfirmDialog, close_dialog
 from glossarion_mobile.ui.components.error_card import ErrorCard
+from glossarion_mobile.ui.components.flow_row import flow_row
 from glossarion_mobile.ui.components.reason_chip import ReasonChip
 from glossarion_mobile.ui.components.skeleton import Skeleton
 from glossarion_mobile.ui.components.windowed_list import WindowedList
@@ -254,7 +255,7 @@ class ModelManagerScreen(Screen):
                                                 key="mm-poll")
         self.poll_text = ft.Text(self.poll_status, theme_style=ft.TextThemeStyle.BODY_SMALL,
                                  color=ft.Colors.ON_SURFACE_VARIANT)
-        self.status_row = ft.Row([], scroll=ft.ScrollMode.AUTO, spacing=6)
+        self.status_row = flow_row([], spacing=6)  # wraps from the tablet class on
         self.hint = ft.Text("", theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT)
         self.auth_panel = ft.Column([], spacing=6, tight=True, visible=False, key="mm-auths")
         self.models_header = ft.Column([

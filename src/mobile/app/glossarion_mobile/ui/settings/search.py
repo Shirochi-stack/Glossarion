@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterable, Optional
 import flet as ft
 
 from glossarion_mobile.ui import tokens
+from glossarion_mobile.ui.components.flow_row import flow_row
 from glossarion_mobile.ui.settings.model import config_path, label_for, summarize, tile_kind
 from glossarion_mobile.ui.settings.schema_access import SEARCH_LIMIT, SearchHit
 from glossarion_mobile.ui.settings.tiles import EffectiveConfig, listed_setting
@@ -119,7 +120,8 @@ class SettingsSearch:
             )
             for fid, label in FILTERS
         }
-        self.filter_row = ft.Row(list(self.filter_chips.values()), spacing=6, scroll=ft.ScrollMode.AUTO)
+        # wraps on desktop windows and tablets (no sideways scroll bar in the categories pane), scrolls on phones
+        self.filter_row = flow_row(list(self.filter_chips.values()), spacing=6)
         self.results = ft.ListView(expand=True, spacing=2, padding=ft.Padding.symmetric(vertical=4))
         self.result_rows: dict[str, ft.ListTile] = {}
 
