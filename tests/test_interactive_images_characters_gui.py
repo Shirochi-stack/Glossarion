@@ -387,6 +387,10 @@ def test_the_progress_manager_button_opens_the_dialog_on_the_characters_page(boo
     panel = ixg.ImagesFilePanel(owner, None, str(book))
     assert panel.characters_btn.text() == '👤 Characters'
     panel.characters_btn.click()
+    # owner 2026-12-06: the button says it is opening (painted at once), then the window is built
+    assert panel.characters_btn.text() == ixg.OPENING_LABEL
+    _app().processEvents()
+    assert panel.characters_btn.text() == '👤 Characters'
     dialog = owner._interactive_images_dialog
     assert dialog.isVisible() and dialog.main_tabs.currentWidget() is dialog.references
     assert dialog.references.output_dir == str(book)

@@ -421,11 +421,15 @@ def test_gallery_is_reachable_from_the_progress_tab_and_the_settings(tmp_path, m
     owner = _owner()
     panel = ixg.ImagesFilePanel(owner, None, str(out))
     assert panel.gallery_btn.text() == '🖼 Gallery'
+    from PySide6.QtWidgets import QApplication
     panel.gallery_btn.click()
+    assert panel.gallery_btn.text() == ixg.OPENING_LABEL                # painted before the window is built
+    QApplication.processEvents()
+    assert panel.gallery_btn.text() == '🖼 Gallery'
     dialog = owner._interactive_gallery_dialog
     assert dialog.isVisible() and dialog.list.count() == 3
-    panel.gallery_btn.click()                                           # the same button closes it
-    assert not dialog.isVisible()
+    panel.gallery_btn.click()                                           # the same button closes it (no label)
+    assert not dialog.isVisible() and panel.gallery_btn.text() == '🖼 Gallery'
     settings = ixg.InteractiveImagesDialog(owner, None, output_dir=str(out))
     settings.gallery_btn.click()
     assert owner._interactive_gallery_dialog.isVisible()

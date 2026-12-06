@@ -300,6 +300,38 @@ def _stay_above(window, owner_widget):
         pass
 
 
+OPENING_LABEL = "⏳ Opening…"
+
+
+def _open_with_feedback(button, owner, attr, open_window):
+    """Run ``open_window`` (it builds a window on the GUI thread) after ``button`` has painted "⏳ Opening…", then
+    put its label back (owner 2026-12-06: the Settings button "still has a delay in feedback ... make it ... saying
+    opening"). A click that closes the open window (``owner.<attr>`` visible) needs no label."""
+    try:
+        window = getattr(owner, attr, None) if attr else None
+        closing = window is not None and window.isVisible()
+    except RuntimeError:
+        closing = False
+    if closing or button.text() == OPENING_LABEL:
+        if not closing:
+            return   # a second click while it opens
+        open_window()
+        return
+    label = button.text()
+    button.setText(OPENING_LABEL)
+    button.repaint()   # paint now: the window is built before the event loop paints again
+
+    def run():
+        try:
+            open_window()
+        finally:
+            try:
+                button.setText(label)
+            except RuntimeError:   # the panel closed meanwhile
+                pass
+    QTimer.singleShot(0, run)
+
+
 def toggle_window(owner, attr, factory):
     """Show the window stored as ``owner.<attr>`` (made by ``factory()``), or close it when it is open:
     the button that opens it closes it on the second click."""
@@ -4010,12 +4042,20 @@ class ImagesFilePanel(QWidget):
         self.build_btn.clicked.connect(self._build_clicked)
         self.references_split.triggered.connect(self._generate_references)
         self.references_split.stop_clicked.connect(lambda: request_stop(self.owner))
-        settings_btn.clicked.connect(lambda: open_settings_dialog(self.owner, self, self.output_dir))
-        characters_btn.clicked.connect(
-            lambda: open_settings_dialog(self.owner, self, self.output_dir, focus='characters'))
+        settings_btn.clicked.connect(lambda: _open_with_feedback(
+            settings_btn, self.owner, '_interactive_images_dialog',
+            lambda: open_settings_dialog(self.owner, self, self.output_dir)))
+        characters_btn.clicked.connect(lambda: _open_with_feedback(
+            characters_btn, self.owner, None,
+            lambda: open_settings_dialog(self.owner, self, self.output_dir, focus='characters')))
+        self.settings_btn = settings_btn
         self.characters_btn = characters_btn
-        styles_btn.clicked.connect(lambda: open_styles_dialog(self.owner, self, self.output_dir))
-        gallery_btn.clicked.connect(lambda: open_gallery_dialog(self.owner, self, self.output_dir))
+        styles_btn.clicked.connect(lambda: _open_with_feedback(
+            styles_btn, self.owner, '_interactive_styles_dialog',
+            lambda: open_styles_dialog(self.owner, self, self.output_dir)))
+        gallery_btn.clicked.connect(lambda: _open_with_feedback(
+            gallery_btn, self.owner, '_interactive_gallery_dialog',
+            lambda: open_gallery_dialog(self.owner, self, self.output_dir)))
         self.gallery_btn = gallery_btn
         self.refresh_btn.clicked.connect(self.full_refresh)
         actions.setSpacing(6)
