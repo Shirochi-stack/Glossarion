@@ -1206,7 +1206,7 @@ def test_the_tts_tab_rows_stats_reset_redo_and_generate(tmp_path, fake_models):
         assert tab.tts_pane.visible and not tab.images_pane.visible
         assert [r.status for r in page.images.tts_rows] == ["tts_completed", "failed", "pending"]
         assert "Done: 1" in tab.tts.total.value and "Failed: 1" in tab.tts.total.value
-        assert len(tab.tts.rows.controls) == 3 and "Enable TTS" in tab.tts.hint.value   # no toggle of its own
+        assert len(tab.tts.rows.controls) == 3 and "Narrate chapters aloud" in tab.tts.hint.value   # no toggle of its own
         assert [r.status for r in tab.visible_rows()] == ["not_built"] * 3          # the image rows are untouched
         # Generate with nothing selected: every chapter without narration (pending and failed), narration-only job
         await tab.tts.run("generate")

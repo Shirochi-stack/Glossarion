@@ -1247,8 +1247,8 @@ class InteractiveImagesScreen(Screen):
         # the TTS keys button sits right next to the toggle (as in the PySide6 dialog)
         keys_button = ft.TextButton(content="TTS keys", icon=ft.Icons.KEY, key="ix-tts-keys",
                                     on_click=lambda e: self.ctx.go(*TTS_KEYS_ROUTE))
-        return card("Narration (TTS)", [
-            switch_row(self.tts_switch, "Enable TTS", trailing=[keys_button], expand_label=False,
+        return card("Narration", [
+            switch_row(self.tts_switch, "Narrate chapters aloud", trailing=[keys_button], expand_label=False,
                        key="ix-tts-row"),
             hint_text("Each chapter gets narration audio in the EPUB, read with the voice of your TTS key."),
         ], icon="RECORD_VOICE_OVER", key="ix-tts-card")

@@ -1318,13 +1318,13 @@ class InteractiveImagesDialog(QDialog):
         # tts_voice / tts_model / tts_audio_format are still read as fallbacks. The readers read a chapter without
         # a file live.
         tts_row = QHBoxLayout()
-        self.tts_cb = _create_styled_checkbox(owner, "Enable TTS")
+        # owner 2026-12-06: users may not know what TTS stands for; the keys button sits beside the toggle
+        self.tts_cb = _create_styled_checkbox(owner, "Narrate chapters aloud")
         self.tts_cb.setChecked(bool(config.get('interactive_images_tts', False)))
         self.tts_cb.setToolTip("Also make a narration audio file for each chapter through the Audio / TTS key pool "
                                "and embed it in the EPUB, read with the voice of your TTS key. A chapter without a "
                                "file is read aloud live by the reader.")
         tts_row.addWidget(self.tts_cb)
-        tts_row.addStretch(1)   # the button under Image Keys
         try:
             from multi_api_key_manager import create_preview_pool_button
             self.tts_keys_btn = create_preview_pool_button(
@@ -1334,6 +1334,7 @@ class InteractiveImagesDialog(QDialog):
             tts_row.addWidget(self.tts_keys_btn)
         except Exception:
             self.tts_keys_btn = None
+        tts_row.addStretch(1)
         grid.addLayout(tts_row)
         self.ref_warning = QLabel("")
         self.ref_warning.setStyleSheet("color: #f6ad55; font-size: 9pt;")
@@ -4247,7 +4248,7 @@ class ImagesFilePanel(QWidget):
                 except Exception:
                     pass
                 self.tts_list.addItem(item)
-        colors = {'tts_completed': '#2ecc71', 'failed': '#e74c3c', 'in_progress': '#3498db', 'pending': '#f39c12',
+        colors = {'tts_completed': '#2ecc71', 'failed': '#e74c3c', 'in_progress': '#3498db', 'pending': ipc.STATUS_COLORS['not_built'],
                   'skipped': '#888888', 'no_tts': '#888888', 'waiting': ipc.STATUS_COLORS['waiting']}
         for index, row in enumerate(rows):
             item = self.tts_list.item(index)
@@ -4263,9 +4264,9 @@ class ImagesFilePanel(QWidget):
         self.tts_stats = stats
         self.tts_stats_label.setText(
             f"Total: {stats['total']} | ✅ Done: {stats['done']} | ❌ Failed: {stats['failed']} | "
-            f"⏳ Pending: {stats['pending']} | ⏭ Skipped: {stats['skipped']} | "
+            f"⬜ Not built: {stats['pending']} | ⏭ Skipped: {stats['skipped']} | "
             f"{ipc.STATUS_ICONS['waiting']} Waiting: {stats.get('waiting', 0)}")
-        self.tts_hint.setText("A build narrates every chapter when Enable TTS is on in the Interactive Images "
+        self.tts_hint.setText("A build narrates every chapter when Narrate chapters aloud is on in the Interactive Images "
                               "settings; Generate TTS here narrates the chapters you choose.")
 
     def _update_tts_buttons(self, idle, tts_here, stopping):

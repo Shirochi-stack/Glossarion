@@ -1454,7 +1454,7 @@ def _tts_row_vm(ipc: Any, row: Any) -> TtsRowVM:
 
 def tts_total_text(stats: Mapping[str, Any]) -> str:
     return (f"Total: {stats.get('total', 0)} · ✅ Done: {stats.get('done', 0)} · ❌ Failed: {stats.get('failed', 0)}"
-            f" · ⏳ Pending: {stats.get('pending', 0)} · ⏭ Skipped: {stats.get('skipped', 0)}"
+            f" · ⬜ Not built: {stats.get('pending', 0)} · ⏭ Skipped: {stats.get('skipped', 0)}"
             + (f" · 📝 Waiting: {stats['waiting']}" if stats.get("waiting") else ""))
 
 

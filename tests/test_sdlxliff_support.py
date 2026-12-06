@@ -3448,7 +3448,8 @@ def test_retranslation_show_model_info_defaults_on_but_respects_saved_false():
     assert mixin._get_retranslation_show_model_info_state() is False
 
 
-def test_dynamic_request_splitting_defaults_off(tmp_path, monkeypatch):
+def test_dynamic_request_splitting_defaults_on(tmp_path, monkeypatch):
+    """Owner 2026-12-06: "update dynamic request splitting to be enabled by default on desktop/mobile"."""
     import settings_schema
     from _headless_env import run_envs
 
@@ -3460,24 +3461,24 @@ def test_dynamic_request_splitting_defaults_off(tmp_path, monkeypatch):
     glossary_manager = (SRC / "GlossaryManager.py").read_text(encoding="utf-8")
     schema_data = (SRC / "settings_schema_data.py").read_text(encoding="utf-8")
 
-    assert "config.get('glossary_enable_chapter_split', False)" in glossary_gui
-    assert "glossary_enable_chapter_split_checkbox.setChecked(False)" in glossary_gui
-    assert "'glossary_enable_chapter_split',\n            False," in translator_gui
+    assert "config.get('glossary_enable_chapter_split', True)" in glossary_gui
+    assert "glossary_enable_chapter_split_checkbox.setChecked(True)" in glossary_gui
+    assert "'glossary_enable_chapter_split',\n            True," in translator_gui
     assert "return '1', '99', '1' if chapter_split else '0'" in translator_gui
     assert "os.environ['GLOSSARY_ENABLE_CHAPTER_SPLIT'] = _balanced_chapter_split" in translator_gui
-    assert "self.gui.config.get('glossary_enable_chapter_split', False)" in async_processor
-    assert 'os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "0") == "1"' in txt_extractor
-    assert 'os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "0") == "1"' in epub_extractor
-    assert 'os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "0") == "1"' in glossary_manager
-    # The mobile settings schema (generated from the desktop) shows it off, and the mobile
-    # owner (HeadlessOwner running the desktop env code) exports it off on a fresh install.
-    assert settings_schema.spec("glossary_enable_chapter_split").default is False
-    assert settings_schema.effective_default("glossary_enable_chapter_split") is False
+    assert "self.gui.config.get('glossary_enable_chapter_split', True)" in async_processor
+    assert 'os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "1") == "1"' in txt_extractor
+    assert 'os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "1") == "1"' in epub_extractor
+    assert 'os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "1") == "1"' in glossary_manager
+    # The mobile settings schema (generated from the desktop) shows it on, and the mobile
+    # owner (HeadlessOwner running the desktop env code) exports it on for a fresh install.
+    assert settings_schema.spec("glossary_enable_chapter_split").default is True
+    assert settings_schema.effective_default("glossary_enable_chapter_split") is True
     fresh = run_envs(tmp_path / "fresh", monkeypatch, {})
-    enabled = run_envs(tmp_path / "enabled", monkeypatch, {"glossary_enable_chapter_split": True})
+    disabled = run_envs(tmp_path / "disabled", monkeypatch, {"glossary_enable_chapter_split": False})
     for site in ("translation", "glossary"):
-        assert fresh[site]["GLOSSARY_ENABLE_CHAPTER_SPLIT"] == "0", site
-        assert enabled[site]["GLOSSARY_ENABLE_CHAPTER_SPLIT"] == "1", site
+        assert fresh[site]["GLOSSARY_ENABLE_CHAPTER_SPLIT"] == "1", site
+        assert disabled[site]["GLOSSARY_ENABLE_CHAPTER_SPLIT"] == "0", site
 
     combined = "\n".join([
         glossary_gui,
@@ -3488,9 +3489,9 @@ def test_dynamic_request_splitting_defaults_off(tmp_path, monkeypatch):
         glossary_manager,
         schema_data,
     ])
-    assert "glossary_enable_chapter_split', True" not in combined
-    assert 'glossary_enable_chapter_split", True' not in combined
-    assert 'os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "1")' not in combined
+    assert "glossary_enable_chapter_split', False" not in combined
+    assert 'glossary_enable_chapter_split", False' not in combined
+    assert 'os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "0")' not in combined
 
 
 def test_retranslation_autogenerates_sdlxliff_sidecars_from_completed_entries(tmp_path, monkeypatch):

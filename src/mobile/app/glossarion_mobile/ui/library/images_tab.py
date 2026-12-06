@@ -561,7 +561,7 @@ class TtsPanel:
         keys = {r.key for r in view.tts_rows}
         self.selected &= keys
         self.total.value = view.tts_text
-        self.hint.value = ("A build narrates every chapter when Enable TTS is on in the Interactive Images settings; "
+        self.hint.value = ("A build narrates every chapter when Narrate chapters aloud is on in the Interactive Images settings; "
                            "Generate TTS here narrates the chapters you choose.")
         self.hint.visible = True
         self.rows.controls = [self._row(r) for r in view.tts_rows]

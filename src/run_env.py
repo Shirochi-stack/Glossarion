@@ -608,7 +608,7 @@ class RunEnvMixin:
             'glossary_enable_chapter_split_checkbox',
             'glossary_enable_chapter_split_var',
             'glossary_enable_chapter_split',
-            False,
+            True,
         )
         if force_balanced_request_merging:
             return '1', '99', '1' if chapter_split else '0'

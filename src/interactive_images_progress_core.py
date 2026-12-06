@@ -768,10 +768,10 @@ def set_failed_with_clips(path, key, error, clip_records):
 # ---------------------------------------------------------------------------------------------
 
 TTS_STATUS_LABELS = {'tts_completed': 'TTS done', 'failed': 'TTS failed', 'in_progress': 'TTS in progress',
-                     'no_tts': 'No text', 'pending': 'TTS pending', 'skipped': 'Skipped',
+                     'no_tts': 'No text', 'pending': STATUS_LABELS['not_built'], 'skipped': 'Skipped',
                      'waiting': STATUS_LABELS['waiting']}
 TTS_STATUS_ICONS = {'tts_completed': '\u2705', 'failed': '\u274c', 'in_progress': '\U0001f504', 'no_tts': '\u2b1c',
-                    'pending': '\u23f3', 'skipped': '\u23ed\ufe0f', 'waiting': STATUS_ICONS['waiting']}
+                    'pending': STATUS_ICONS['not_built'], 'skipped': '\u23ed\ufe0f', 'waiting': STATUS_ICONS['waiting']}
 
 
 def set_tts(path, key, record):

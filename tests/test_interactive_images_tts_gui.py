@@ -58,8 +58,12 @@ def test_the_dialog_has_the_toggle_and_the_tts_key_pool_redirect(tmp_path, monke
     monkeypatch.setattr(manager, 'open_multi_api_key_pool_preview', lambda parent, owner, pool: calls.append(pool))
     owner = _owner()
     dialog = ixg.InteractiveImagesDialog(owner, None, output_dir=str(tmp_path))
-    assert dialog.tts_cb.text() == 'Enable TTS' and not dialog.tts_cb.isChecked()       # off by default
+    # owner 2026-12-06: a plain label (not "Enable TTS") and the TTS Keys button right beside the toggle
+    assert dialog.tts_cb.text() == 'Narrate chapters aloud' and not dialog.tts_cb.isChecked()   # off by default
     assert dialog.tts_keys_btn is not None and 'TTS Keys' in dialog.tts_keys_btn.text()
+    from PySide6.QtWidgets import QHBoxLayout
+    rows = [lay for lay in dialog.findChildren(QHBoxLayout) if lay.indexOf(dialog.tts_cb) >= 0]
+    assert len(rows) == 1 and rows[0].indexOf(dialog.tts_keys_btn) == rows[0].indexOf(dialog.tts_cb) + 1
     dialog.tts_keys_btn.click()
     assert calls == ['tts']                                                              # the Audio / TTS pool
     dialog.tts_cb.setChecked(True)
@@ -148,7 +152,7 @@ def test_the_progress_manager_has_a_separate_tts_tab_with_reset_and_redo(tmp_pat
     assert [r.status for r in panel._tts_rows] == ['tts_completed', 'failed', 'pending']
     assert panel.tts_list.count() == 3 and 'TTS done' in panel.tts_list.item(0).text()
     assert 'Done: 1' in panel.tts_stats_label.text() and 'Failed: 1' in panel.tts_stats_label.text()
-    assert 'Enable TTS' in panel.tts_hint.text()          # points at the setting; the tab has no toggle of its own
+    assert 'Narrate chapters aloud' in panel.tts_hint.text()          # points at the setting; the tab has no toggle of its own
     assert 'interactive_images_tts' not in Path(ixg.__file__).read_text(encoding='utf-8').split('class ImagesFilePanel')[1]
     # Generate: the selected rows, else every chapter without narration; a narration-only run
     panel.tts_list.item(2).setSelected(True)

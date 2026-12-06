@@ -4892,9 +4892,9 @@ SETTINGS = {
      'ui_sites': ('glossary.anti_duplicate', 'glossary.other'),
      'var_names': ('glossary_enable_anti_duplicate_var',),
      'widget_sources': ('config:glossary_enable_anti_duplicate',)},
-    'glossary_enable_chapter_split': {'default': False,
+    'glossary_enable_chapter_split': {'default': True,
      'default_source': 'dialog',
-     'dialog_default': False,
+     'dialog_default': True,
      'label': 'Dynamic request splitting',
      'origins': ('dialog',),
      'tooltip': 'Automatically split large chapters using token/output limits\n'

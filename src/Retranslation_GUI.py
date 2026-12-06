@@ -10650,12 +10650,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             p_layout = QVBoxLayout(panel)
             p_layout.setContentsMargins(4, 4, 4, 4)
             
-            if book_title:
-                bt_label = QLabel(f"📖 {book_title}")
-                bt_label.setStyleSheet("color: #94a3b8; font-style: italic; font-size: 10pt;")
-                p_layout.addWidget(bt_label)
-            else:
-                bt_label = None
+            # No book-title line: the window's file list already names the book (owner 2026-12-06).
+            bt_label = None
 
             missing_progress_label = QLabel(
                 "⚠️ Progress file was deleted. Waiting for a new glossary progress file…"
@@ -12460,15 +12456,14 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             gp_content_layout.setSpacing(6)
             host.layout().addWidget(gp_content)
 
-            # Title + note
-            gp_title = QLabel("Glossary Extraction Progress")
-            gp_title.setStyleSheet("color: #52b788; font-size: 11pt; font-weight: bold;")
+            # One header line: title + the modes it tracks
+            gp_title = QLabel(
+                "<span style='color:#52b788; font-size:11pt; font-weight:bold;'>Glossary Extraction Progress</span>"
+                "<span style='color:#7a8a9e; font-size:8pt; font-style:italic;'>"
+                " &nbsp;·&nbsp; Balanced / Full auto modes</span>"
+            )
+            gp_title.setTextFormat(Qt.RichText)
             gp_content_layout.addWidget(gp_title)
-
-            gp_note = QLabel("ℹ️ Tracks Balanced / Full auto glossary modes (Extract Glossary logic)")
-            gp_note.setStyleSheet("color: #7a8a9e; font-size: 8pt; font-style: italic;")
-            gp_note.setWordWrap(True)
-            gp_content_layout.addWidget(gp_note)
 
             # One page per file of the window, built when the file is first selected.
             gp_stack = QStackedWidget(gp_content)
