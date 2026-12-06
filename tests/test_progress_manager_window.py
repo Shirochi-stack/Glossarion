@@ -61,7 +61,7 @@ def _books(base, count):
     return sources, dict(config, output_directory=str(base / "out"))
 
 
-def _open(tmp_path, count):
+def _open(tmp_path, count, settle=True):
     sources, config = _books(tmp_path, count)
     host = pl.make_host(pl.current_rg(), config)
     host.selected_files = list(sources)
@@ -73,7 +73,24 @@ def _open(tmp_path, count):
         window = host._multi_file_retranslation_dialog
         pl.pump(30, until=lambda: not getattr(window, "_multi_file_tabs_building", True), timeout=20)
     pl.pump(30, timeout=0.3)
+    if settle:
+        _settle_labels(window)
     return host, window, sources
+
+
+LOADING = "⏳ Loading"
+
+
+def _loading_tabs(window):
+    tabs = window._pm_tabs
+    return [tabs.tabText(i) for i in range(tabs.count()) if tabs.tabText(i).startswith(LOADING)]
+
+
+def _settle_labels(window, timeout=20.0):
+    """Wait until no tab label reads "Loading ..." (the Glossary / Interactive Images counts
+    build on worker threads)."""
+    window._pm_update_tab_counts()
+    assert pl.pump(10, until=lambda: not _loading_tabs(window), timeout=timeout), _loading_tabs(window)
 
 
 def _tab_name(window):
@@ -143,7 +160,7 @@ def test_glossary_tab_and_its_file_pages_build_lazily(tmp_path, monkeypatch):
 
     assert not window._pm_tab_pages["images"].findChildren(ixg.ImagesFilePanel)
     window._pm_show_tab("images")
-    pl.pump(30, timeout=0.3)
+    pl.pump(10, until=lambda: window._pm_tab_pages["images"].findChildren(ixg.ImagesFilePanel), timeout=20)
     panels = window._pm_tab_pages["images"].findChildren(ixg.ImagesFilePanel)
     assert len(panels) == 1
     assert os.path.normcase(panels[0].output_dir) == os.path.normcase(
@@ -447,3 +464,54 @@ def test_images_tab_count_is_built_over_listed_chapters_before_the_tab_is_built(
     model = ipc.open_progress(folder)
     assert (done, total) == (0, ipc.image_stats(model)['total']) and total > 0
     assert getattr(window, "_pm_images_page", None) is None
+
+
+def test_slow_tab_counts_read_loading_and_never_block_the_ui(tmp_path, monkeypatch):
+    """The Glossary and Interactive Images numbers (the images one reads every chapter file of
+    the book) load on worker threads: the window, the Translation page and the labels update
+    at once, the slow tabs read "Loading ..." until their numbers are in, and the Interactive
+    Images page shows its own loading text until the book has loaded."""
+    import threading
+    import time
+
+    import interactive_images_gui as ixg
+    import interactive_images_progress_core as ipc
+
+    gate = threading.Event()
+    rg = pl.current_rg()
+    original_stats = rg.glossary_progress_legend_stats
+    original_open = ipc.open_progress
+
+    def held_stats(*args, **kwargs):
+        gate.wait(20)
+        return original_stats(*args, **kwargs)
+
+    def held_open(*args, **kwargs):
+        if threading.current_thread() is not threading.main_thread():
+            gate.wait(20)
+        return original_open(*args, **kwargs)
+
+    monkeypatch.setattr(rg, "glossary_progress_legend_stats", held_stats)
+    monkeypatch.setattr(ipc, "open_progress", held_open)
+    try:
+        _host, window, _sources = _open(tmp_path, 1, settle=False)
+        assert window.isVisible() and window._pm_page_data
+        started = time.time()
+        window._pm_update_tab_counts()
+        assert time.time() - started < 0.5
+        assert _tab_label(window, "glossary") == "⏳ Loading Glossary…"
+        assert _tab_label(window, "images") == "⏳ Loading Interactive…"
+        assert _tab_label(window, "translation").startswith("📖 Translation (")
+
+        window._pm_show_tab("images")
+        pl.pump(10, timeout=0.2)
+        page = window._pm_tab_pages["images"]
+        assert not page.findChildren(ixg.ImagesFilePanel)
+        assert page._ix_stack.currentWidget().text() == "Loading Interactive Images..."
+        assert _tab_label(window, "images") == "⏳ Loading Interactive…"
+    finally:
+        gate.set()
+    assert pl.pump(10, until=lambda: page.findChildren(ixg.ImagesFilePanel), timeout=20)
+    assert _tab_label(window, "images").startswith("🖼 Interactive Images (")
+    assert _settled_glossary_label(window).startswith("📚 Glossary (")
+
