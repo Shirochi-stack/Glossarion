@@ -4459,6 +4459,10 @@ def build_images_page(owner, window, host):
     empty.setAlignment(Qt.AlignCenter)
     empty.setStyleSheet("color: #7a8a9e; font-size: 10pt; font-weight: bold;")
     stack.addWidget(empty)
+    loading = QLabel("Loading Interactive Images...")
+    loading.setAlignment(Qt.AlignCenter)
+    loading.setStyleSheet("color: #94a3b8; font-size: 10pt; font-weight: bold; padding: 18px;")
+    stack.addWidget(loading)
     panels = {}
     host._ix_panels = panels
     host._ix_stack = stack
@@ -4484,6 +4488,14 @@ def build_images_page(owner, window, host):
             return None
         key = _pm_key(fp)
         panel = panels.get(key)
+        images_ready = getattr(window, '_pm_images_ready', None)
+        if panel is None and callable(images_ready) and not images_ready(folder, lambda: _show_if_current(fp)):
+            # the book's first load (every chapter file) runs on a worker thread
+            stack.setCurrentWidget(loading)
+            set_loading = getattr(window, '_pm_set_tab_loading', None)
+            if callable(set_loading):
+                set_loading('images')
+            return None
         if panel is None:
             panel = ImagesFilePanel(owner, window, folder, stack, source_path=fp)
             panel.on_stats = on_stats
@@ -4493,6 +4505,14 @@ def build_images_page(owner, window, host):
         panel.refresh()
         on_stats(panel, getattr(panel, 'stats', {}))
         return panel
+
+    def _show_if_current(fp):
+        try:
+            current = window._pm_current_file()
+            if current is not None and _pm_key(current) == _pm_key(fp) and window._pm_current_tab_name() == 'images':
+                show_file(fp)
+        except RuntimeError:
+            pass
 
     timer = QTimer(host)
     timer.setInterval(2000)

@@ -442,6 +442,11 @@ def _pm_file_key(path):
     return os.path.normcase(os.path.abspath(str(path or "")))
 
 
+#: A Progress Manager tab count that is still being built on a worker thread (the tab label
+#: reads "Loading ..." until it is ready).
+_PM_COUNT_LOADING = object()
+
+
 class _ProgressWindowEventFilter(QObject):
     """Tells the Progress Manager window when it is shown or hidden, so the current tab can
     start or stop its live refresh (the window's own showEvent is patched by the pages)."""
@@ -8059,6 +8064,11 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         ('glossary', "📚 Glossary"),
         ('images', "🖼 Interactive Images"),
     )
+    # Tab labels while a tab's numbers are still loading on a worker thread
+    _PM_TAB_LOADING_TITLES = {
+        'glossary': "⏳ Loading Glossary…",
+        'images': "⏳ Loading Interactive…",
+    }
 
     def _build_progress_manager_window(
         self,
@@ -8163,6 +8173,27 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         dialog._pm_notebook = _DropdownNotebook(dialog)
         dialog._pm_glossary_counts = {}
         dialog._pm_glossary_count_providers = {}
+        dialog._pm_registered_files = set()
+
+        def _run_on_ui(callback):
+            if callable(callback):
+                try:
+                    callback()
+                except RuntimeError:  # window already deleted
+                    pass
+                except Exception as exc:
+                    print(f"⚠️ Progress Manager update failed: {exc}")
+
+        ui_bridge = _GlossaryProgressAsyncBridge(on_finished=_run_on_ui, parent=dialog)
+
+        def _call_on_ui(callback):
+            """Run ``callback`` on the UI thread (safe to call from a worker thread)."""
+            try:
+                ui_bridge.finished.emit(callback)
+            except RuntimeError:  # window already deleted
+                pass
+
+        dialog._pm_call_on_ui = _call_on_ui
 
         def _update_nav():
             idx = combo.currentIndex()
@@ -8212,11 +8243,31 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 return
             _set_tab_count('translation', f"{done}/{total}" if total else None)
 
+        def _set_tab_loading(name):
+            page = pages.get(name)
+            label = self._PM_TAB_LOADING_TITLES.get(name)
+            if page is None or not label:
+                return
+            idx = tabs.indexOf(page)
+            if idx >= 0 and tabs.tabText(idx) != label:
+                tabs.setTabText(idx, label)
+
+        def _page_pending(key):
+            """The file's own page is still being built (it has not registered its glossary
+            or images data yet): its tab counts are not known yet."""
+            if key is None or getattr(dialog, '_pm_pages_settled', False):
+                return False
+            file_key = _pm_file_key(key)
+            if file_key in dialog._pm_registered_files:
+                return False
+            return not any(_pm_file_key(k) == file_key for k in dialog._pm_page_data)
+
         def _update_glossary_count():
             """Glossary tab label: completed/total of the CURRENT file, the numbers its
             panel's legend shows ("Completed" / "Total"). Once the panel is built it
             reports them itself; before that the file's count provider computes them
-            from the progress file with the panel's own model."""
+            from the progress file with the panel's own model, on a worker thread (the
+            label reads "Loading Glossary\u2026" until the first numbers are ready)."""
             if 'glossary' not in pages:
                 return
             key = _current_file()
@@ -8227,36 +8278,96 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             provider = dialog._pm_glossary_count_providers.get(_pm_file_key(key))
             if not isinstance(stats, dict) and callable(provider):
                 try:
-                    stats = provider()  # None: no glossary progress (or its count is still being built)
+                    # None: no glossary progress; _PM_COUNT_LOADING: the first count is still building
+                    stats = provider(on_ready=lambda: _call_on_ui(_update_glossary_count))
                 except Exception as exc:
                     print(f"\u26a0\ufe0f Glossary tab count failed: {exc}")
                     stats = None
+            elif not isinstance(stats, dict) and _page_pending(key):
+                stats = _PM_COUNT_LOADING
+            if stats is _PM_COUNT_LOADING:
+                _set_tab_loading('glossary')
+                return
             total = stats.get('total', 0) if isinstance(stats, dict) else 0
             done = stats.get('completed', 0) if isinstance(stats, dict) else 0
             _set_tab_count('glossary', f"{done}/{total}" if total else None)
 
+        images_jobs = set()
+        images_waiters = {}
+
+        def _images_count_text(folder, on_ready=None):
+            """The folder's Interactive Images count text (``tab_count_text``), or
+            _PM_COUNT_LOADING while its first count builds. The images model is built on a
+            worker thread whenever the progress files change: its first build reads every
+            chapter file of the book (seconds on a long book). ``on_ready`` runs on the UI
+            thread when a build finishes."""
+            import interactive_images_progress_core as ipc
+            signature = ipc.book_signature(folder)
+            cached = dialog._pm_images_counts.get(folder)
+            if cached is not None and cached[0] == signature:
+                return cached[1]
+            if callable(on_ready):
+                images_waiters.setdefault(folder, []).append(on_ready)
+            if folder not in images_jobs:
+                images_jobs.add(folder)
+                rules = ipc.glossary_skip_rules(getattr(self, 'config', None), self)
+
+                def _build_count():
+                    try:
+                        model = ipc.open_progress(folder, rules)
+                        text = ipc.tab_count_text(ipc.image_stats(model))
+                    except Exception as exc:
+                        print(f"\u26a0\ufe0f Interactive Images tab count failed: {exc}")
+                        text = cached[1] if cached is not None else None
+
+                    def _done():
+                        dialog._pm_images_counts[folder] = (signature, text)
+                        images_jobs.discard(folder)
+                        for callback in images_waiters.pop(folder, []):
+                            _run_on_ui(callback)
+                        _update_images_count()
+
+                    _call_on_ui(_done)
+
+                threading.Thread(target=_build_count, name="images-tab-count", daemon=True).start()
+            return cached[1] if cached is not None else _PM_COUNT_LOADING
+
+        def _images_ready(folder, on_ready):
+            """True when the folder's images data has loaded once in this window (the
+            Interactive Images page then builds its panel at once); else starts the load on
+            a worker thread and calls ``on_ready`` on the UI thread when it is done."""
+            if folder in dialog._pm_images_counts:
+                return True
+            try:
+                _images_count_text(folder, on_ready)
+            except Exception as exc:
+                print(f"\u26a0\ufe0f Interactive Images load failed: {exc}")
+                return True
+            return False
+
         def _update_images_count():
             """Interactive Images tab label before the tab is built (the built tab reports its
-            own numbers): built/total over the listed chapters, the shared tab_count_text."""
+            own numbers): built/total over the listed chapters, the shared tab_count_text,
+            built on a worker thread ("Loading Interactive\u2026" until the first count is ready)."""
             if 'images' not in pages or built.get('images'):
                 return
             key = _current_file()
             folder = dialog._pm_images_output_dirs.get(_pm_file_key(key)) if key is not None else None
+            if not folder and _page_pending(key):
+                _set_tab_loading('images')
+                return
             if not folder or not os.path.isdir(folder):
                 _set_tab_count('images')
                 return
             try:
-                import interactive_images_progress_core as ipc
-                signature = ipc.book_signature(folder)
-                cached = dialog._pm_images_counts.get(folder)
-                if cached is None or cached[0] != signature:
-                    model = ipc.open_progress(folder, ipc.glossary_skip_rules(getattr(self, 'config', None), self))
-                    cached = (signature, ipc.tab_count_text(ipc.image_stats(model)))
-                    dialog._pm_images_counts[folder] = cached
-                _set_tab_count('images', cached[1])
+                text = _images_count_text(folder)
             except Exception as exc:
                 print(f"\u26a0\ufe0f Interactive Images tab count failed: {exc}")
-                _set_tab_count('images')
+                text = None
+            if text is _PM_COUNT_LOADING:
+                _set_tab_loading('images')
+            else:
+                _set_tab_count('images', text)
 
         def _set_glossary_count(key, stats):
             """A file's built glossary panel reports its legend numbers (on every change)."""
@@ -8410,10 +8521,12 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             dialog._gp_panel_builders[_pm_file_key(key)] = builder
             if callable(count_provider):
                 dialog._pm_glossary_count_providers[_pm_file_key(key)] = count_provider
+            dialog._pm_registered_files.add(_pm_file_key(key))
             _register_tab_factory('glossary', page_factory)
             added = getattr(dialog, '_pm_glossary_builder_added', None)
             if callable(added):
                 added(key)
+            QTimer.singleShot(0, _update_glossary_count)
 
         def _window_gp_refresh_visible(*args, **kwargs):
             # Glossary Manager toggles refresh every visible window that has this.
@@ -8440,6 +8553,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         dialog._pm_select_file = _select_file
         dialog._pm_show_tab = _show_tab
         dialog._pm_set_tab_count = _set_tab_count
+        dialog._pm_set_tab_loading = _set_tab_loading
+        dialog._pm_images_ready = _images_ready
         dialog._pm_update_nav = _update_nav
         dialog._pm_update_translation_count = _update_translation_count
         dialog._pm_update_glossary_count = _update_glossary_count
@@ -8455,6 +8570,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
         def _register_images(key, output_dir):
             # A file's page registers its output folder for the Interactive Images tab.
+            dialog._pm_registered_files.add(_pm_file_key(key))
             if output_dir:
                 dialog._pm_images_output_dirs[_pm_file_key(key)] = output_dir
                 QTimer.singleShot(0, _update_images_count)
@@ -8540,6 +8656,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         glossary_progress_source_filenames
                     ),
                 )
+                dialog._pm_pages_settled = True  # the tab labels stop waiting for the page
                 if not result:
                     dialog.hide()
                     pending = getattr(self, '_subtitle_bundle_progress_shell', None)
@@ -12270,12 +12387,13 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         _gp_count_cache = {}
         _gp_count_jobs = set()
 
-        def _gp_count_stats():
+        def _gp_count_stats(on_ready=None):
             """This file's legend numbers from its progress file, without building the
             panel (the panel's own model). Never blocks the UI: the model is rebuilt on a
-            worker thread when the progress file changes (or after 30 s), and the Progress
-            Manager's count timer shows the new numbers on its next tick. None until the
-            first build finishes, and when the file has no glossary progress."""
+            worker thread when the progress file changes (or after 30 s); ``on_ready`` (a
+            thread-safe callback) runs when a build is done, and the Progress Manager's
+            count timer also shows the new numbers on its next tick. _PM_COUNT_LOADING
+            until the first build finishes; None when the file has no glossary progress."""
             gp = _find_gp_for_file(file_path)
             if not gp or not os.path.isfile(gp):
                 return None
@@ -12294,9 +12412,11 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                         stats = cached[2] if cached else None
                     _gp_count_cache[gp] = (signature, time.time(), stats)
                     _gp_count_jobs.discard(gp)
+                    if callable(on_ready):
+                        on_ready()
 
                 threading.Thread(target=_build_count, name="glossary-tab-count", daemon=True).start()
-            return cached[2] if cached else None
+            return cached[2] if cached else _PM_COUNT_LOADING
 
         def _show_glossary_progress():
             """Show glossary extraction progress on the Progress Manager's Glossary tab."""
@@ -15942,6 +16062,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
             def _finish_streamed_tabs():
                 dialog._multi_file_tabs_building = False
+                dialog._pm_pages_settled = True  # the tab labels stop waiting for the pages
 
                 if image_files and not build_state['tabs_created']:
                     image_tab_result = self._create_individual_images_tab(
