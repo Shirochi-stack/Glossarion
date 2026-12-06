@@ -2316,6 +2316,11 @@ class ReferencesEditor(QWidget):
         rows = self._card_rows()
         names = [name for name, _note in rows]
         if names != self._card_names:
+            bar = self.scroll.verticalScrollBar()
+            keep = bar.value() if self._card_names is not None else None   # a new book starts at the top
+            if keep is not None:
+                # the new cards' layout settles after this event; put the view back where it was then
+                QTimer.singleShot(0, lambda b=bar, v=keep: b.setValue(min(v, b.maximum())))
             for card in self._cards.values():
                 card.setParent(None)
                 card.deleteLater()
@@ -2639,7 +2644,8 @@ class ReferencesEditor(QWidget):
     def _on_finished(self, result):
         self._running = None
         self.refs = core.load_references(self.output_dir) if self.output_dir else core.empty_references()
-        self._card_names = None
+        # the cards are refreshed in place (rebuilt only when the list of names changed): a rebuild threw the scroll
+        # position away (owner 2026-12-06: "regenerate art scroll my down to the bottom when it received a result")
         self._render()
         self._set_busy(False)
         job_finished(self.owner)

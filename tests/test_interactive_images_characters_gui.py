@@ -657,3 +657,29 @@ def test_redraw_others_with_only_a_style_image_and_respects_the_run_guard(book, 
     assert editor.redraw_others() is True
     _wait(editor)
     assert calls[-1]['names'] == ['Mira', 'Tomas', 'Hana'] and calls[-1]['regenerate'] and calls[-1]['steps'] == ('art',)
+
+
+def test_a_finished_job_keeps_the_scroll_position(book):
+    """Owner 2026-12-06: "why does clicking regenerate art scroll my down to the bottom when it received a result":
+    the cards are refreshed in place, so the view stays where it was."""
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import Qt
+
+    _owner_, editor = _editor(book)
+    editor.setAttribute(Qt.WA_DontShowOnScreen, True)
+    editor.resize(900, 420)
+    editor.show()
+    _app().processEvents()
+    bar = editor.scroll.verticalScrollBar()
+    assert bar.maximum() > 0, "the cards should not all fit"
+    cards = dict(editor._cards)
+    bar.setValue(bar.maximum() // 2)
+    kept = bar.value()
+    editor._running = {'thread': None}
+    editor._on_finished(SimpleNamespace(profiles=0, images=1, failed=0, stopped=False, no_image_model=''))
+    for _ in range(3):
+        _app().processEvents()
+    assert bar.value() == kept and editor._cards == cards     # same cards, same place
+    editor.hide()
+    editor.deleteLater()
