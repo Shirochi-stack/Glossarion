@@ -416,6 +416,10 @@ def _get_static_model_options() -> List[str]:
         "ocagy/claude-opus-4-6-thinking-max",
 
         # Antigravity Cloud Code proxy (Shirochi-stack/antigravity-proxy catalog)
+        "antigravity/gemini-4-argon",
+        "antigravity/gemini-4-argon-low",
+        "antigravity/gemini-4-argon-medium",
+        "antigravity/gemini-4-argon-high",
         "antigravity/gemini-3-flash",
         "antigravity/gemini-3-flash-agent",
         "antigravity/gemini-3.1-flash-image",
@@ -1346,6 +1350,9 @@ def _normalize_catalog_model_id(spec: ProviderCatalogSpec, model_id: object) -> 
         return None
     if value.lower().startswith(("http://", "https://")):
         return None
+    if spec.name == "antigravity" and value.casefold().endswith("-disabled"):
+        # Google's placeholder for an untiered model (gemini-4-argon-disabled) is not servable.
+        return None
     if spec.prefix and not value.casefold().startswith(spec.prefix.casefold()):
         value = f"{spec.prefix}{value}"
     return value
@@ -1925,12 +1932,19 @@ def due_provider_catalog_for_model(
     custom_routes: object = None,
     *,
     max_age: int = _MODEL_CATALOG_CACHE_TTL_SECONDS,
+    starts_antigravity_proxy: bool = False,
 ) -> Optional[str]:
-    """Return the selected provider when it is credentialed and due for auto-polling."""
+    """Return the selected provider when it is credentialed and due for auto-polling.
+
+    ``starts_antigravity_proxy``: the caller starts or checks the local
+    Antigravity proxy before polling (the desktop app), so ``antigravity`` is
+    returned when it is due.
+    """
     provider = catalog_provider_for_model(active_model, custom_routes)
     # The Antigravity catalog lives behind a local proxy. Typing/selecting its
-    # prefix must not spend the 24-hour attempt TTL while that proxy is offline;
-    # its dedicated proxy-start hook polls once the service is healthy instead.
+    # prefix must not spend the 24-hour attempt TTL while that proxy is offline,
+    # so only a successful poll counts here; the caller starts the proxy first
+    # and polls through its proxy-start hook once the service is healthy.
     if provider == "autharena":
         try:
             from autharena_proxy import list_accounts
@@ -1940,7 +1954,10 @@ def due_provider_catalog_for_model(
         if not list_accounts():
             return None
     if provider == "antigravity":
-        return None
+        if not starts_antigravity_proxy:
+            return None
+        due = provider_model_catalog_refresh_due(provider, max_age=max_age, successful_only=True)
+        return provider if due else None
     if not provider:
         return None
     if (not provider_model_catalog_refresh_due(provider, max_age=max_age)

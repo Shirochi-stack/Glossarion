@@ -1318,6 +1318,10 @@ def test_model_options_match_current_antigravity_dashboard_catalog():
     }
 
     expected = {
+        "antigravity/gemini-4-argon",
+        "antigravity/gemini-4-argon-low",
+        "antigravity/gemini-4-argon-medium",
+        "antigravity/gemini-4-argon-high",
         "antigravity/gemini-3-flash",
         "antigravity/gemini-3-flash-agent",
         "antigravity/gemini-3.1-flash-image",
@@ -1444,6 +1448,193 @@ def test_cached_runtime_update_compares_running_proxy_version(tmp_path, monkeypa
     assert antigravity_proxy._cached_runtime_needs_update(
         str(tmp_path), running_version="0.7.1"
     ) is True
+
+
+class _ThrottledResponse(FakeHTTPResponse):
+    def raise_for_status(self):
+        raise antigravity_proxy.requests.HTTPError("429 temporarily being throttled")
+
+
+def test_latest_proxy_release_reads_git_refs_when_github_api_is_throttled(monkeypatch):
+    """GitHub's REST API answering 429 must not drop the check to the stale GitLab fork."""
+    revision = "d" * 40
+    refs = (
+        b"001e# service=git-upload-pack\n0000"
+        + f"0155{'b' * 40} HEAD\x00multi_ack side-band-64k\n".encode()
+        + f"003f{revision} refs/heads/main\n".encode()
+        + b"0000"
+    )
+    requested = []
+
+    def fake_get(url, headers=None, timeout=15, params=None):
+        requested.append(url)
+        if url == antigravity_proxy.PROXY_GITHUB_API_MAIN:
+            return _ThrottledResponse()
+        if url == f"{antigravity_proxy.PROXY_REPO_URL}.git/info/refs":
+            assert params == {"service": "git-upload-pack"}
+            return FakeHTTPResponse(content=refs)
+        if url == antigravity_proxy.PROXY_GITHUB_RAW_PACKAGE_URL.format(revision=revision):
+            return FakeHTTPResponse(json_data={"version": "0.7.17"})
+        raise AssertionError(f"unexpected request: {url}")
+
+    monkeypatch.delenv("ANTIGRAVITY_PROXY_TAG", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_PROXY_VERSION", raising=False)
+    monkeypatch.setattr(antigravity_proxy.requests, "get", fake_get)
+
+    release = antigravity_proxy._latest_proxy_release()
+
+    assert release["tag"] == f"main-{'d' * 12}"
+    assert release["version"] == "0.7.17"
+    assert release["resolved"] is True
+    assert not any("gitlab.com" in url for url in requested)
+
+
+def test_cached_runtime_update_never_downgrades_to_older_fork_snapshot(tmp_path, monkeypatch):
+    """The GitLab fork's main (0.7.11) is not an update for a running 0.7.16 proxy."""
+    runtime_dir = tmp_path / "runtime" / "main-new"
+    runtime_dir.mkdir(parents=True)
+    monkeypatch.setattr(antigravity_proxy, "_cached_runtime_needs_patch", lambda _data: False)
+    monkeypatch.setattr(antigravity_proxy, "_latest_existing_runtime", lambda _root: str(runtime_dir))
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_read_runtime_metadata",
+        lambda _runtime: {"tag": "main-13793ea8f456", "version": "0.7.16"},
+    )
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_latest_proxy_release",
+        lambda: {"tag": "main-27e15defff3f", "version": "0.7.11", "resolved": True},
+    )
+
+    assert antigravity_proxy._cached_runtime_needs_update(
+        str(tmp_path), running_version="0.7.16", force_update_check=True,
+    ) is False
+    assert antigravity_proxy._cached_runtime_needs_update(
+        str(tmp_path), force_update_check=True,
+    ) is False
+    # A proxy still labelled with the inherited upstream 1.7.1 is older than any 0.7.x fork release.
+    assert antigravity_proxy._cached_runtime_needs_update(
+        str(tmp_path), running_version="1.7.1", force_update_check=True,
+    ) is True
+
+
+def test_forced_update_check_skips_interval_and_failed_download_block(tmp_path, monkeypatch):
+    release_calls = []
+    monkeypatch.setattr(antigravity_proxy, "_cached_runtime_needs_patch", lambda _data: False)
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_latest_proxy_release",
+        lambda: release_calls.append(True) or {
+            "tag": "main-d58dbcd9ff9a", "version": "0.7.17", "resolved": True,
+        },
+    )
+    monkeypatch.setattr(antigravity_proxy.time, "monotonic", lambda: 1000.0)
+    antigravity_proxy._proxy_last_update_check_at = 990.0
+    antigravity_proxy._block_proxy_update_retry_until_new_run()
+
+    assert antigravity_proxy._cached_runtime_needs_update(
+        str(tmp_path), running_version="0.7.16",
+    ) is False
+    assert release_calls == []
+
+    assert antigravity_proxy._cached_runtime_needs_update(
+        str(tmp_path), running_version="0.7.16", force_update_check=True,
+    ) is True
+    assert release_calls == [True]
+    assert antigravity_proxy.last_update_check()["version"] == "0.7.17"
+
+
+def test_forced_update_check_keeps_an_up_to_date_proxy_running(tmp_path, monkeypatch):
+    killed = []
+    monkeypatch.setattr(antigravity_proxy, "_ensure_proxy_config", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "check_proxy_health",
+        lambda: {"healthy": True, "details": {"version": "0.7.17"}},
+    )
+    monkeypatch.setattr(antigravity_proxy, "_cached_runtime_needs_patch", lambda _data: False)
+    monkeypatch.setattr(antigravity_proxy, "_latest_existing_runtime", lambda _root: None)
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_latest_proxy_release",
+        lambda: {"tag": "main-d58dbcd9ff9a", "version": "0.7.17", "resolved": True},
+    )
+    monkeypatch.setattr(antigravity_proxy, "_kill_proxy_by_port", lambda port: killed.append(port))
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_ensure_proxy_runtime",
+        lambda *_a, **_k: pytest.fail("an up-to-date proxy must not be re-downloaded"),
+    )
+    antigravity_proxy._proxy_last_update_check_at = time.monotonic()
+
+    status = antigravity_proxy.ensure_proxy_running(notify_started=False, force_update_check=True)
+
+    assert status == {"running": True, "auto_launched": False, "version": "0.7.17"}
+    assert killed == []
+
+
+def _fake_fork_runtime(root, name, version, mtime):
+    runtime = root / name
+    (runtime / "src" / "utils").mkdir(parents=True)
+    (runtime / "src" / "server.ts").write_text("// server", encoding="utf-8")
+    (runtime / "package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+    (runtime / "src" / "utils" / "transform.ts").write_text(
+        "GEMINI_37_FLASH_ALIASES GEMINI_37_FLASH_WIRE_MODEL gemini-3.7-flash-high "
+        "GEMINI_31_PRO_HIGH_WIRE_MODEL GEMINI_35_FLASH_ALIASES gemini35FlashWireModel",
+        encoding="utf-8",
+    )
+    (runtime / ".glossarion-runtime.json").write_text(
+        json.dumps({"tag": name.rsplit("-ag-", 1)[0], "version": version,
+                    "client_version": "2.24.0",
+                    "patch_version": antigravity_proxy.RUNTIME_PATCH_VERSION}),
+        encoding="utf-8",
+    )
+    os.utime(runtime, (mtime, mtime))
+    return runtime
+
+
+def test_latest_existing_runtime_ranks_by_version_not_download_time(tmp_path):
+    root = tmp_path / "runtime"
+    newer = _fake_fork_runtime(root, "main-13793ea8f456-ag-2.24.0", "0.7.16", 1000)
+    _fake_fork_runtime(root, "main-27e15defff3f-ag-2.24.0", "0.7.11", 3000)
+    _fake_fork_runtime(root, "main-6aea7945cbff-ag-2.2.1", "1.7.1", 2000)
+
+    assert antigravity_proxy._latest_existing_runtime(str(root)) == str(newer)
+
+
+def test_ensure_runtime_keeps_newer_cache_when_only_an_older_release_resolves(tmp_path, monkeypatch):
+    data_dir = tmp_path
+    root = data_dir / "runtime"
+    newer = _fake_fork_runtime(root, "main-13793ea8f456-ag-2.24.0", "0.7.16", 1000)
+    _fake_fork_runtime(root, "main-27e15defff3f-ag-2.24.0", "0.7.11", 3000)
+    logs = []
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_latest_proxy_release",
+        lambda: {"tag": "main-27e15defff3f", "version": "0.7.11", "resolved": True,
+                 "archive_url": "https://gitlab.example/archive.zip"},
+    )
+    monkeypatch.setattr(antigravity_proxy, "_latest_antigravity_client_version", lambda: "2.24.0")
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "_download_proxy_runtime",
+        lambda *_a, **_k: pytest.fail("an older release must not be downloaded"),
+    )
+
+    chosen = antigravity_proxy._ensure_proxy_runtime(str(data_dir), log_fn=logs.append)
+
+    assert chosen == str(newer)
+    assert any("keeping the cached runtime" in line for line in logs)
+    # The proxy reports the version in its working directory's package.json.
+    package = json.loads((data_dir / "package.json").read_text(encoding="utf-8"))
+    assert package["version"] == "0.7.16"
+
+
+def test_pinned_proxy_tag_may_select_an_older_release():
+    assert antigravity_proxy._release_is_older({"version": "0.7.11"}, "0.7.16") is True
+    assert antigravity_proxy._release_is_older(
+        {"version": "0.7.11", "pinned": True}, "0.7.16"
+    ) is False
 
 
 def test_failed_download_with_patched_cache_retries_only_on_next_gui_run(
@@ -2463,7 +2654,7 @@ def test_ensure_proxy_running_restarts_healthy_stale_runtime(tmp_path, monkeypat
     monkeypatch.setattr(
         antigravity_proxy,
         "_cached_runtime_needs_update",
-        lambda _data, _running_version=None: True,
+        lambda _data, _running_version=None, **_kwargs: True,
     )
     monkeypatch.setattr(
         antigravity_proxy,

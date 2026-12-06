@@ -2882,7 +2882,7 @@ def test_gui_auto_poll_respects_unified_client_optional_key_models(
     due_calls = []
     poll_calls = []
 
-    def fake_due_provider(active_model, active_api_key, custom_routes):
+    def fake_due_provider(active_model, active_api_key, custom_routes, **_kwargs):
         due_calls.append((active_model, active_api_key, custom_routes))
         return "selected-provider"
 
@@ -3104,7 +3104,7 @@ def test_multi_key_model_field_polls_its_own_provider(monkeypatch):
     due_calls, poll_calls = [], []
     monkeypatch.setattr(
         translator_gui, "due_provider_catalog_for_model",
-        lambda active_model, active_api_key, _routes: due_calls.append((active_model, active_api_key)) or "authnan",
+        lambda active_model, active_api_key, _routes, **_kwargs: due_calls.append((active_model, active_api_key)) or "authnan",
     )
     gui = SimpleNamespace(
         model_combo=SimpleNamespace(currentText=lambda: "or/main-model"),
@@ -3818,3 +3818,183 @@ def test_authgpt_catalog_upgrade_invalidates_old_manifest_cache(monkeypatch):
         'providers': {'authgpt': {'fetched_at': now, 'models': ['authgpt/gpt-old']}},
     })
     assert model_options.provider_model_catalog_refresh_due('authgpt')
+
+
+ARGON_IDS = [
+    "antigravity/gemini-4-argon",
+    "antigravity/gemini-4-argon-low",
+    "antigravity/gemini-4-argon-medium",
+    "antigravity/gemini-4-argon-high",
+]
+
+
+def test_desktop_antigravity_auto_poll_stays_due_until_a_successful_poll(tmp_path, monkeypatch):
+    """Selecting antigravity/ on the desktop is due; a poll made while the proxy is offline
+    must not spend the 24-hour interval."""
+    _isolated_cache(tmp_path, monkeypatch)
+
+    def offline(url, headers, timeout):
+        raise OSError("proxy offline")
+
+    assert model_options.due_provider_catalog_for_model(
+        "antigravity/", starts_antigravity_proxy=True,
+    ) == "antigravity"
+
+    monkeypatch.setattr(model_options, "_http_get_json", offline)
+    model_options.refresh_provider_model_catalogs(
+        active_model="antigravity/", only_provider="antigravity", timeout=0.1,
+    )
+    assert model_options.due_provider_catalog_for_model(
+        "antigravity/", starts_antigravity_proxy=True,
+    ) == "antigravity"
+
+    monkeypatch.setattr(
+        model_options,
+        "_http_get_json",
+        lambda url, headers, timeout: {"data": [{"id": "gemini-4-argon"}]},
+    )
+    model_options.refresh_provider_model_catalogs(
+        active_model="antigravity/", only_provider="antigravity", timeout=0.1,
+    )
+    assert model_options.due_provider_catalog_for_model(
+        "antigravity/", starts_antigravity_proxy=True,
+    ) is None
+
+
+def test_antigravity_poll_lists_each_argon_tier_once_without_disabled(tmp_path, monkeypatch):
+    _isolated_cache(tmp_path, monkeypatch)
+    live = ["gemini-4-argon", "gemini-4-argon-low", "gemini-4-argon-medium",
+            "gemini-4-argon-high", "gemini-4-argon-disabled", "gemini-4-argon"]
+
+    def fake_get(url, headers, timeout):
+        assert url == "http://localhost:3000/v1/models"
+        return {"data": [{"id": model_id} for model_id in live]}
+
+    monkeypatch.setattr(model_options, "_http_get_json", fake_get)
+    result = model_options.refresh_provider_model_catalogs(
+        active_model="antigravity/", only_provider="antigravity", timeout=0.1,
+    )
+
+    assert result.provider_models["antigravity"] == ARGON_IDS
+    options = model_options.get_model_options()
+    for model in ARGON_IDS:
+        assert options.count(model) == 1
+    assert not any(model.endswith("-disabled") for model in options)
+
+
+def test_static_catalog_lists_the_argon_tiers():
+    options = model_options._get_static_model_options()
+    for model in ARGON_IDS:
+        assert options.count(model) == 1
+
+
+def test_gui_auto_poll_starts_the_antigravity_proxy_before_polling(monkeypatch):
+    import translator_gui
+
+    due_calls = []
+    started = []
+
+    def fake_due_provider(active_model, active_api_key, custom_routes, **kwargs):
+        due_calls.append(kwargs)
+        return "antigravity"
+
+    monkeypatch.setattr(translator_gui, "due_provider_catalog_for_model", fake_due_provider)
+    gui = SimpleNamespace(
+        model_combo=SimpleNamespace(currentText=lambda: "antigravity/"),
+        api_key_entry=SimpleNamespace(text=lambda: ""),
+        config={},
+        custom_prefix_routes=[],
+        _normalize_custom_prefix_routes=lambda _routes: [],
+        _start_provider_model_catalog_refresh=lambda **kwargs: pytest.fail(
+            "antigravity must not be polled before its proxy is checked"
+        ),
+        _start_antigravity_proxy_then_poll=lambda: started.append(True),
+    )
+
+    translator_gui.TranslatorGUI._auto_poll_current_provider_catalog(gui)
+
+    assert due_calls == [{"starts_antigravity_proxy": True}]
+    assert started == [True]
+
+
+def test_gui_antigravity_auto_start_polls_once_ready_and_backs_off_when_offline(monkeypatch):
+    import antigravity_proxy
+    import translator_gui
+
+    class ImmediateThread:
+        def __init__(self, target, daemon=None):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    statuses = iter([
+        {"running": False, "error": "bun missing"},
+        {"running": True, "auto_launched": True, "version": "0.7.17"},
+    ])
+    ensure_calls = []
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "ensure_proxy_running",
+        lambda **kwargs: ensure_calls.append(kwargs) or next(statuses),
+    )
+    monkeypatch.setattr(translator_gui.threading, "Thread", ImmediateThread)
+    logs = []
+    polls = []
+    gui = SimpleNamespace(append_log=logs.append, _antigravity_proxy_started=lambda: polls.append(True))
+    gui._finish_antigravity_proxy_auto_start = (
+        lambda: translator_gui.TranslatorGUI._finish_antigravity_proxy_auto_start(gui)
+    )
+    monkeypatch.setattr(
+        translator_gui.QMetaObject,
+        "invokeMethod",
+        lambda obj, name, *_args: getattr(obj, name)(),
+    )
+
+    translator_gui.TranslatorGUI._start_antigravity_proxy_then_poll(gui)
+    assert polls == []
+    assert any("bun missing" in line for line in logs)
+    # A failed start is not retried on every model-field edit...
+    translator_gui.TranslatorGUI._start_antigravity_proxy_then_poll(gui)
+    assert len(ensure_calls) == 1
+    # ...but is once the back-off has passed, and a healthy proxy polls once.
+    gui._antigravity_auto_start_failed_at -= 301
+    translator_gui.TranslatorGUI._start_antigravity_proxy_then_poll(gui)
+    assert polls == [True]
+    assert ensure_calls[-1]["notify_started"] is False
+
+
+def test_gui_manual_refresh_forces_the_proxy_update_check(monkeypatch):
+    import antigravity_proxy
+    import translator_gui
+
+    class ImmediateThread:
+        def __init__(self, target, daemon=None):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    ensure_calls = []
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "ensure_proxy_running",
+        lambda **kwargs: ensure_calls.append(kwargs) or {
+            "running": True, "auto_launched": False, "version": "0.7.17",
+        },
+    )
+    monkeypatch.setattr(
+        antigravity_proxy,
+        "last_update_check",
+        lambda: {"tag": "main-d58dbcd9ff9a", "version": "0.7.17", "resolved": True},
+    )
+    monkeypatch.setattr(translator_gui.threading, "Thread", ImmediateThread)
+    monkeypatch.setattr(translator_gui.QMetaObject, "invokeMethod", lambda *_args: None)
+    gui = SimpleNamespace(append_log=lambda _message: None, _model_manager_dialog=None)
+
+    translator_gui.TranslatorGUI._start_provider_catalog_refresh_with_antigravity(gui)
+
+    assert ensure_calls[0]["force_update_check"] is True
+    assert ensure_calls[0]["notify_started"] is False
+    assert gui._manual_catalog_proxy_status["version"] == "0.7.17"
+    assert gui._manual_catalog_proxy_status["update_check"]["resolved"] is True

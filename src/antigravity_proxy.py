@@ -142,6 +142,8 @@ _proxy_launch_lock = threading.Lock()
 _proxy_update_check_lock = threading.Lock()
 _proxy_last_update_check_at = 0.0
 _proxy_update_retry_blocked = False
+# The release the last update check resolved (reported by an explicit refresh).
+_proxy_last_release_check: Dict[str, Any] = {}
 _proxy_started_callback: Optional[Callable[[], None]] = None
 _proxy_started_callback_lock = threading.Lock()
 
@@ -268,6 +270,32 @@ def _latest_fork_release() -> Dict[str, Any]:
     }
 
 
+def _github_main_revision_from_api() -> str:
+    resp = requests.get(PROXY_GITHUB_API_MAIN, headers=_github_headers(), timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
+    return str(payload.get("sha") or "").strip() if isinstance(payload, dict) else ""
+
+
+def _github_main_revision_from_git() -> str:
+    """Read main's commit from GitHub's git ref advertisement (what ``git ls-remote`` reads).
+
+    The REST API can answer 429 ("temporarily being throttled"); without this the
+    update check fell through to the GitLab fork, whose main is an older snapshot.
+    """
+    resp = requests.get(
+        f"{PROXY_REPO_URL}.git/info/refs",
+        params={"service": "git-upload-pack"},
+        headers={"User-Agent": _github_headers()["User-Agent"]},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    match = re.search(rb"([0-9a-f]{40}) refs/heads/main[\x00\n]", resp.content)
+    if not match:
+        raise ValueError("GitHub did not advertise refs/heads/main")
+    return match.group(1).decode("ascii")
+
+
 def _latest_proxy_release() -> Dict[str, Any]:
     """Return the current Shirochi-stack fork revision via GitHub HTTPS APIs."""
     override = os.environ.get("ANTIGRAVITY_PROXY_TAG", "").strip()
@@ -283,13 +311,16 @@ def _latest_proxy_release() -> Dict[str, Any]:
             "version": _version_to_str(_parse_semver(tag)),
             "archive_url": PROXY_GITHUB_TAG_ARCHIVE_URL.format(tag=tag),
             "resolved": True,
+            # A user pin may deliberately go back to an older proxy.
+            "pinned": True,
         }
 
-    try:
-        resp = requests.get(PROXY_GITHUB_API_MAIN, headers=_github_headers(), timeout=15)
-        resp.raise_for_status()
-        payload = resp.json()
-        revision = str(payload.get("sha") or "").strip() if isinstance(payload, dict) else ""
+    for resolve_revision in (_github_main_revision_from_api, _github_main_revision_from_git):
+        try:
+            revision = resolve_revision()
+        except Exception as exc:
+            logger.debug("Could not resolve the latest Antigravity proxy fork revision: %s", exc)
+            continue
         if re.fullmatch(r"[0-9a-fA-F]{40}", revision):
             version = PROXY_DEFAULT_VERSION
             try:
@@ -308,8 +339,6 @@ def _latest_proxy_release() -> Dict[str, Any]:
                 "archive_url": PROXY_GITHUB_REVISION_ARCHIVE_URL.format(revision=revision),
                 "resolved": True,
             }
-    except Exception as exc:
-        logger.debug("Could not resolve the latest Antigravity proxy fork revision: %s", exc)
 
     try:
         return _latest_fork_release()
@@ -1546,7 +1575,31 @@ def _download_proxy_runtime(
         _copy_runtime_tree(archive_root, runtime_dir)
 
 
+# Until 2026-08-16 the fork kept upstream's package version 1.7.1, then renumbered
+# to 0.7.2. Runtimes cached from that period carry a label that is not comparable.
+_LEGACY_UPSTREAM_PROXY_VERSION = (1, 7, 1)
+
+
+def _runtime_version(runtime_dir: str) -> tuple:
+    """Return a cached runtime's proxy version, or (0, 0, 0) when unknown."""
+    version = (0, 0, 0)
+    try:
+        version = _parse_semver(str(_read_runtime_metadata(runtime_dir).get("version") or ""))
+    except Exception:
+        try:
+            with open(os.path.join(runtime_dir, "package.json"), "r", encoding="utf-8") as f:
+                version = _parse_semver(str(json.load(f).get("version") or ""))
+        except Exception:
+            pass
+    return (0, 0, 0) if version == _LEGACY_UPSTREAM_PROXY_VERSION else version
+
+
 def _latest_existing_runtime(runtime_root: str) -> Optional[str]:
+    """Return the newest usable cached runtime: fork runtimes first, then version, then mtime.
+
+    Ranking by mtime alone let a runtime downloaded from an older source (the
+    GitLab fork snapshot) shadow a newer one that was already cached.
+    """
     if not os.path.isdir(runtime_root):
         return None
 
@@ -1554,11 +1607,16 @@ def _latest_existing_runtime(runtime_root: str) -> Optional[str]:
     for name in os.listdir(runtime_root):
         path = os.path.join(runtime_root, name)
         if _runtime_has_entrypoint(path):
-            candidates.append((os.path.getmtime(path), path))
+            candidates.append((
+                _runtime_has_fork_features(path),
+                _runtime_version(path),
+                os.path.getmtime(path),
+                path,
+            ))
 
     if not candidates:
         return None
-    return max(candidates, key=lambda item: item[0])[1]
+    return max(candidates, key=lambda item: item[:3])[3]
 
 
 def _cached_runtime_needs_patch(data_dir: str) -> bool:
@@ -1575,15 +1633,31 @@ def _cached_runtime_needs_patch(data_dir: str) -> bool:
     )
 
 
+def _release_is_older(release: Dict[str, Any], version: Any) -> bool:
+    """Whether *release* would replace *version* with an older proxy (never done unless pinned)."""
+    if release.get("pinned"):
+        return False
+    current = _parse_semver(str(version or ""))
+    if current == _LEGACY_UPSTREAM_PROXY_VERSION:
+        return False
+    return _parse_semver(str(release.get("version") or "")) < current
+
+
 def _cached_runtime_needs_update(
     data_dir: str,
     running_version: Optional[str] = None,
+    force_update_check: bool = False,
 ) -> bool:
-    """Check periodically whether a healthy cached runtime trails the fork's main branch."""
-    global _proxy_last_update_check_at
+    """Check periodically whether a healthy cached runtime trails the fork's main branch.
+
+    ``force_update_check`` (an explicit model refresh) skips the check interval
+    and the failed-download block of this run, but still only reports an update
+    when the resolved revision is newer than what runs.
+    """
+    global _proxy_last_update_check_at, _proxy_last_release_check
 
     with _proxy_update_check_lock:
-        if _proxy_update_retry_blocked:
+        if _proxy_update_retry_blocked and not force_update_check:
             return False
 
     if _cached_runtime_needs_patch(data_dir):
@@ -1592,20 +1666,28 @@ def _cached_runtime_needs_update(
     now = time.monotonic()
     with _proxy_update_check_lock:
         if (
-            _proxy_last_update_check_at
+            not force_update_check
+            and _proxy_last_update_check_at
             and now - _proxy_last_update_check_at < PROXY_UPDATE_CHECK_INTERVAL_SECONDS
         ):
             return False
         _proxy_last_update_check_at = now
 
     release = _latest_proxy_release()
+    with _proxy_update_check_lock:
+        _proxy_last_release_check = dict(release)
     # A network failure returns the embedded fallback. Never downgrade a healthy
     # runtime merely because GitHub could not be reached for an update check.
     if not release.get("resolved"):
         return False
 
-    if running_version and str(running_version).strip() != str(release.get("version") or ""):
-        return True
+    if running_version:
+        # The GitLab fallback can resolve to an older snapshot than the running
+        # proxy: that is not an update.
+        if _release_is_older(release, running_version):
+            return False
+        if str(running_version).strip() != str(release.get("version") or ""):
+            return True
 
     runtime_dir = _latest_existing_runtime(_get_proxy_runtime_root(data_dir))
     if not runtime_dir:
@@ -1614,11 +1696,19 @@ def _cached_runtime_needs_update(
         metadata = _read_runtime_metadata(runtime_dir)
     except Exception:
         return True
+    if _release_is_older(release, metadata.get("version")):
+        return False
 
     return (
         metadata.get("tag") != release.get("tag")
         or metadata.get("version") != release.get("version")
     )
+
+
+def last_update_check() -> Dict[str, Any]:
+    """The release the last proxy update check resolved: tag, version, resolved, pinned."""
+    with _proxy_update_check_lock:
+        return dict(_proxy_last_release_check)
 
 
 def allow_proxy_update_retry_for_new_run() -> None:
@@ -1683,6 +1773,18 @@ def _patch_cached_runtime(
         return False
 
 
+def _report_runtime_version(data_dir: str, runtime_dir: str) -> None:
+    """Make /api/status report a cached runtime's own version.
+
+    The proxy runs with the data directory as its working directory and reports
+    the version in its package.json, which _ensure_proxy_runtime first sets to
+    the resolved release; a kept cached runtime must not be reported as that.
+    """
+    version = _runtime_version(runtime_dir)
+    if version != (0, 0, 0):
+        _write_proxy_runtime_package_json(data_dir, _version_to_str(version))
+
+
 def _ensure_proxy_runtime(data_dir: str, log_fn=None, force_update: bool = False) -> str:
     release = _latest_proxy_release()
     client_version = _latest_antigravity_client_version()
@@ -1693,6 +1795,33 @@ def _ensure_proxy_runtime(data_dir: str, log_fn=None, force_update: bool = False
         f"{_safe_runtime_segment(release['tag'])}-ag-{_safe_runtime_segment(client_version)}"
     )
     runtime_dir = os.path.join(runtime_root, runtime_name)
+
+    # When GitHub cannot be resolved, the GitLab fork (or the embedded default)
+    # may name an older proxy than one already cached. Keep the newer runtime
+    # instead of downgrading to a catalog without the newest models.
+    newest = _latest_existing_runtime(runtime_root)
+    if (
+        newest
+        and os.path.normcase(newest) != os.path.normcase(runtime_dir)
+        and _runtime_has_fork_features(newest)
+        and _release_is_older(release, _version_to_str(_runtime_version(newest)))
+    ):
+        (log_fn or _log_noop)(
+            f"⚠️ Antigravity: the resolved proxy {release['tag']} (v{release['version']}) is older "
+            f"than the cached v{_version_to_str(_runtime_version(newest))}; keeping the cached "
+            "runtime."
+        )
+        try:
+            metadata = _read_runtime_metadata(newest)
+        except Exception:
+            metadata = {}
+        if (
+            metadata.get("patch_version") != RUNTIME_PATCH_VERSION
+            or metadata.get("client_version") != client_version
+        ):
+            _patch_cached_runtime(newest, release, client_version, log_fn=log_fn)
+        _report_runtime_version(data_dir, newest)
+        return newest
 
     if not force_update and _runtime_metadata_matches(runtime_dir, release["tag"], client_version):
         return runtime_dir
@@ -1711,10 +1840,12 @@ def _ensure_proxy_runtime(data_dir: str, log_fn=None, force_update: bool = False
                     "runtime. The download will retry on the next Run Translation "
                     f"or Extract Glossary start. Download error: {str(exc)[:500]}"
                 )
+                _report_runtime_version(data_dir, existing)
                 return existing
             (log_fn or _log_noop)(
                 f"Antigravity: using cached proxy runtime because update failed: {exc}"
             )
+            _report_runtime_version(data_dir, existing)
             return existing
         raise
 
@@ -2867,12 +2998,30 @@ def _proxy_launch_error(install_error: Optional[str] = None) -> str:
     )
 
 
-def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, Any]:
+def _running_status(auto_launched: bool, health: Dict[str, Any]) -> Dict[str, Any]:
+    """ensure_proxy_running's result for a healthy proxy, with its version when known."""
+    status: Dict[str, Any] = {"running": True, "auto_launched": auto_launched}
+    version = (health.get("details") or {}).get("version")
+    if version:
+        status["version"] = str(version)
+    return status
+
+
+def ensure_proxy_running(
+    log_fn=None,
+    notify_started: bool = True,
+    force_update_check: bool = False,
+) -> Dict[str, Any]:
     """Ensure the Antigravity proxy is running, auto-launching if needed.
 
     ``notify_started`` is disabled by callers that already own the follow-up
     action, such as a manual full catalog refresh, to avoid scheduling a second
     Antigravity-only poll for the same launch.
+
+    ``force_update_check`` (an explicit model refresh) checks GitHub main now,
+    skipping the update-check interval and an earlier failed download of this
+    run; the proxy is still only replaced when that revision is newer.
+    The result carries the running proxy ``version`` when it is known.
     """
     global _proxy_process
 
@@ -2891,13 +3040,15 @@ def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, 
         health = check_proxy_health()
         if health.get("healthy"):
             running_version = (health.get("details") or {}).get("version")
-            if _cached_runtime_needs_update(data_dir, running_version):
+            if _cached_runtime_needs_update(
+                data_dir, running_version, force_update_check=force_update_check,
+            ):
                 _log("🔄 Antigravity proxy update detected; restarting with the latest fork runtime...")
                 _kill_proxy_by_port(_get_proxy_port())
                 force_update = True
                 time.sleep(2)
             else:
-                return {"running": True, "auto_launched": False}
+                return _running_status(False, health)
 
         if "no longer supported" in str(health.get("error", "")).lower():
             _log("Antigravity proxy reports an unsupported version; updating the local proxy runtime...")
@@ -2914,7 +3065,7 @@ def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, 
                     if health.get("healthy"):
                         if notify_started:
                             _notify_proxy_started()
-                        return {"running": True, "auto_launched": True}
+                        return _running_status(True, health)
                 return {
                     "running": False,
                     "auto_launched": True,
@@ -3010,7 +3161,7 @@ def ensure_proxy_running(log_fn=None, notify_started: bool = True) -> Dict[str, 
                 _log("✅ Antigravity proxy is now running.")
                 if notify_started:
                     _notify_proxy_started()
-                return {"running": True, "auto_launched": True}
+                return _running_status(True, health)
 
         return {
             "running": False,

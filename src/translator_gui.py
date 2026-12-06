@@ -15266,6 +15266,48 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._antigravity_post_start_poll_pending = True
         QTimer.singleShot(0, self._poll_antigravity_catalog_after_proxy_start)
 
+    def _start_antigravity_proxy_then_poll(self):
+        """Start or check the Antigravity proxy in the background, then poll its catalog once."""
+        if getattr(self, '_antigravity_auto_start_pending', False):
+            return
+        failed_at = float(getattr(self, '_antigravity_auto_start_failed_at', 0.0) or 0.0)
+        if failed_at and time.monotonic() - failed_at < 300:
+            # Model-field edits re-run this check; do not relaunch a proxy that
+            # just failed on every keystroke. A manual refresh still tries now.
+            return
+        self._antigravity_auto_start_pending = True
+
+        def _worker():
+            try:
+                from antigravity_proxy import ensure_proxy_running
+                status = ensure_proxy_running(log_fn=self.append_log, notify_started=False)
+            except Exception as exc:
+                status = {"running": False, "error": str(exc)}
+            self._antigravity_auto_start_status = dict(status or {})
+            try:
+                QMetaObject.invokeMethod(
+                    self,
+                    "_finish_antigravity_proxy_auto_start",
+                    Qt.QueuedConnection,
+                )
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot()
+    def _finish_antigravity_proxy_auto_start(self):
+        """Poll once the proxy is healthy; an offline proxy leaves the catalog due."""
+        self._antigravity_auto_start_pending = False
+        status = getattr(self, '_antigravity_auto_start_status', {}) or {}
+        if status.get("running"):
+            self._antigravity_auto_start_failed_at = 0.0
+            self._antigravity_proxy_started()
+            return
+        self._antigravity_auto_start_failed_at = time.monotonic()
+        error = str(status.get("error") or "proxy could not be started")
+        self.append_log(f"⚠️ Antigravity proxy unavailable for the automatic model poll: {error}")
+
     def _poll_antigravity_catalog_after_proxy_start(self):
         """Reuse the catalog TTL while ignoring an offline pre-start attempt."""
         if not provider_model_catalog_refresh_due(
@@ -15352,10 +15394,18 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         def _worker():
             try:
-                from antigravity_proxy import ensure_proxy_running
-                self._manual_catalog_proxy_status = ensure_proxy_running(
+                from antigravity_proxy import ensure_proxy_running, last_update_check
+                # An explicit refresh checks GitHub main now (no 5-minute
+                # interval, no earlier failed download blocking it) and
+                # restarts the proxy only when a newer revision exists.
+                status = ensure_proxy_running(
+                    log_fn=self.append_log,
                     notify_started=False,
+                    force_update_check=True,
                 )
+                status = dict(status or {})
+                status["update_check"] = last_update_check()
+                self._manual_catalog_proxy_status = status
             except Exception as exc:
                 self._manual_catalog_proxy_status = {
                     "running": False,
@@ -15386,6 +15436,17 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         if poll_button is not None:
             poll_button.setText("⏳ Polling…")
         if status.get("running"):
+            version = str(status.get("version") or "").strip()
+            update_check = status.get("update_check") or {}
+            if version:
+                self.append_log(f"🛸 Antigravity proxy v{version} is running.")
+            # A proxy that was already healthy ran this refresh's update check.
+            if (update_check and not update_check.get("resolved")
+                    and not status.get("auto_launched")):
+                self.append_log(
+                    "⚠️ Antigravity: could not reach GitHub to check for a proxy update; "
+                    "polling the running proxy."
+                )
             if poll_status is not None:
                 poll_status.setText("Antigravity proxy ready. Contacting provider catalogs…")
         else:
@@ -15447,8 +15508,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             active_model,
             active_api_key,
             custom_routes,
+            starts_antigravity_proxy=True,
         )
         if not provider:
+            return
+        if provider == "antigravity":
+            # Its catalog lives behind the local proxy: start or check it off
+            # the Qt thread, then poll once through the proxy-start hook.
+            self._start_antigravity_proxy_then_poll()
             return
         # another model field than the main one polls with its own model, key and border
         field = {} if not callable(source) else {
