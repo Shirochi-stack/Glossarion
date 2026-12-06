@@ -1,5 +1,5 @@
-"""Interactive Images "Enable TTS" in the PySide6 settings dialog: the checkbox, the shared voice field, the TTS key
-pool redirect, the Audio / TTS key editor fields, and where the toggle must NOT appear."""
+"""Interactive Images "Enable TTS" in the PySide6 settings dialog: the checkbox, the TTS key pool redirect (no voice /
+model / format fields: the pool's keys carry them), the Audio / TTS key editor fields, and where the toggle must NOT appear."""
 import os
 import re
 import sys
@@ -50,7 +50,7 @@ def _owner(config=None):
     return owner
 
 
-def test_the_dialog_has_the_toggle_the_voice_and_the_tts_key_pool_redirect(tmp_path, monkeypatch):
+def test_the_dialog_has_the_toggle_and_the_tts_key_pool_redirect(tmp_path, monkeypatch):
     import interactive_images_gui as ixg
     import multi_api_key_manager as manager
 
@@ -68,22 +68,8 @@ def test_the_dialog_has_the_toggle_the_voice_and_the_tts_key_pool_redirect(tmp_p
     dialog.tts_cb.setChecked(False)
     dialog.apply_settings()
     assert owner.config['interactive_images_tts'] is False
-    again = ixg.InteractiveImagesDialog(_owner({'interactive_images_tts': True, 'tts_voice': 'community-x'}), None,
-                                        output_dir=str(tmp_path))
-    assert again.tts_cb.isChecked() and again.tts_voice_edit.text() == 'community-x'
-
-
-def test_the_voice_is_the_shared_tts_voice_setting(tmp_path):
-    import interactive_images_gui as ixg
-    from PySide6.QtWidgets import QLineEdit
-
-    owner = _owner()
-    owner.tts_voice_entry = QLineEdit()            # Other Settings' own field, when that window is open
-    dialog = ixg.InteractiveImagesDialog(owner, None, output_dir=str(tmp_path))
-    dialog.tts_voice_edit.setText('community-5fwhmdpiq45g')
-    assert owner.config['tts_voice'] == 'community-5fwhmdpiq45g'
-    assert os.environ['TTS_VOICE'] == 'community-5fwhmdpiq45g' and owner.tts_voice_var == 'community-5fwhmdpiq45g'
-    assert owner.tts_voice_entry.text() == 'community-5fwhmdpiq45g'                      # one setting, two screens
+    again = ixg.InteractiveImagesDialog(_owner({'interactive_images_tts': True}), None, output_dir=str(tmp_path))
+    assert again.tts_cb.isChecked()
 
 
 def test_the_toggle_is_not_in_the_quick_controls_or_the_progress_manager_settings():
@@ -184,24 +170,25 @@ def test_the_progress_manager_has_a_separate_tts_tab_with_reset_and_redo(tmp_pat
     panel.deleteLater()
 
 
-def test_the_enable_tts_row_has_model_and_format_bound_to_the_shared_tts_settings(tmp_path, monkeypatch):
-    """Review finding: model / format next to the toggle, in the Audio mode's own settings (env TTS_MODEL /
-    TTS_AUDIO_FORMAT), saved with the dialog."""
+def test_the_tts_row_has_no_voice_model_or_format_fields_and_keeps_old_values(tmp_path, monkeypatch):
+    """Owner, 2026-12-06 (like the Flet TTS card): the TTS key carries the model and voice, so the row is the switch
+    and the TTS Keys button. An older config's tts_voice / tts_model / tts_audio_format stay in the config (the
+    narration still reads them as fallbacks); Save neither rewrites nor deletes them."""
     import interactive_images_gui as ixg
+    from PySide6.QtWidgets import QComboBox, QLabel, QLineEdit
 
     monkeypatch.delenv('TTS_MODEL', raising=False)
     monkeypatch.delenv('TTS_AUDIO_FORMAT', raising=False)
-    owner = _owner({'tts_model': 'inworld-tts-2', 'tts_audio_format': 'wav'})
+    old = {'tts_voice': 'community-x', 'tts_model': 'inworld-tts-2', 'tts_audio_format': 'wav'}
+    owner = _owner(dict(old, interactive_images_tts=True))
     dialog = ixg.InteractiveImagesDialog(owner, None, output_dir=str(tmp_path))
-    assert dialog.tts_model.text() == 'inworld-tts-2' and dialog.tts_format.currentText() == 'wav'
-    dialog.tts_model.setText('inworld-tts-2-flash')
-    dialog.tts_format.setCurrentText('mp3')
-    assert owner.config['tts_model'] == 'inworld-tts-2-flash' and owner.config['tts_audio_format'] == 'mp3'
-    assert os.environ['TTS_MODEL'] == 'inworld-tts-2-flash' and os.environ['TTS_AUDIO_FORMAT'] == 'mp3'
-    dialog.tts_model.setText('')
-    assert 'TTS_MODEL' not in os.environ
-    dialog.tts_model.setText('kokoro')
+    for name in ('tts_voice', 'tts_voice_edit', 'tts_model', 'tts_model_edit', 'tts_format', 'tts_format_combo'):
+        assert not hasattr(dialog, name), name
+    labels = {label.text() for label in dialog.findChildren(QLabel)}
+    assert not labels & {'TTS voice:', 'TTS model:', 'TTS format:'}
+    for edit in dialog.findChildren(QLineEdit):
+        assert 'community-' not in edit.placeholderText()
+    assert not any(box.currentText() == 'wav' for box in dialog.findChildren(QComboBox))
     dialog.apply_settings()
-    assert owner.config['tts_model'] == 'kokoro' and owner.config['tts_audio_format'] == 'mp3'
-    os.environ.pop('TTS_MODEL', None)
-    os.environ.pop('TTS_AUDIO_FORMAT', None)
+    assert {key: owner.config[key] for key in old} == old
+    assert 'TTS_MODEL' not in os.environ and 'TTS_AUDIO_FORMAT' not in os.environ
