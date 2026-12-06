@@ -735,7 +735,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
 
     lock = threading.Lock()
     # the Art style reference setting's picture (None, or a missing own image: nothing is attached)
-    style_reference = core.style_reference_file(settings) if any(art for _n, _p, art in plan) else None
+    style_reference = core.style_reference_file(settings, output_dir, refs) if any(art for _n, _p, art in plan) else None
     if style_reference and not refs.get('style'):
         log(f"🎨 Interactive Images: art style reference {core.style_reference_label(settings.style_reference)} "
             f"is attached to the reference images")

@@ -308,7 +308,12 @@ def test_replace_art_removes_the_drawn_pictures_adds_yours_and_offers_to_rewrite
     asked = []
     monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: asked.append(text) or False)
     fleet.sent.clear()
-    editor._cards['Mira'].replace_btn.click()
+    replace = editor._cards['Mira'].replace_btn
+    popup = replace.open_menu()                       # Replace art is a dropdown: own image / the book's images
+    assert popup.isVisible() and [b.text() for b in popup.buttons.values()] == [
+        "Your own image…", "From the book's images…"]
+    assert not popup.buttons['book'].isEnabled() and popup.note.text() == "This book has no pictures of its own"
+    popup.buttons['own'].click()
     refs = core.load_references(str(book))
     mine, drawn = core.character_images(refs, 'Mira')
     assert len(mine) == 1 and drawn == [] and refs['generated'] == []
@@ -326,6 +331,45 @@ def test_replace_art_removes_the_drawn_pictures_adds_yours_and_offers_to_rewrite
     monkeypatch.setattr(editor, '_pick_images', lambda: [])
     before = core.load_references(str(book))
     assert editor.replace_art('Mira') is False and core.load_references(str(book)) == before
+
+
+def test_replace_art_from_the_books_own_pictures(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    (book / 'images').mkdir()
+    (book / 'images' / 'p1_img.png').write_bytes(_png((0, 200, 0)))
+    (book / 'images' / 'cover_img_1.png').write_bytes(_png((200, 0, 0)))
+    owner, editor = _editor(book)
+    assert [os.path.basename(p) for p in editor.book_images()] == ['cover_img_1.png', 'p1_img.png']   # cover first
+    monkeypatch.setattr(ixg, '_ask', lambda parent, title, text: False)
+    shown = []
+
+    def pick(parent, paths, **kwargs):
+        shown.append([os.path.basename(p) for p in paths])
+        return [paths[1]]
+    monkeypatch.setattr(ixg, 'pick_book_images', pick)
+    popup = editor._cards['Mira'].replace_btn.open_menu()
+    assert popup.buttons['book'].isEnabled() and popup.note.isHidden()
+    popup.buttons['book'].click()
+    assert shown == [['cover_img_1.png', 'p1_img.png']]
+    mine, _drawn = core.character_images(core.load_references(str(book)), 'Mira')
+    assert len(mine) == 1 and (book / core.INTERACTIVE_FOLDER / mine[0]).read_bytes() == _png((0, 200, 0))
+    assert (book / 'images' / 'p1_img.png').exists()                  # copied, the book's file stays
+
+
+def test_the_book_picker_lists_the_pictures_and_returns_the_selected_ones(book):
+    import interactive_images_gui as ixg
+
+    _app()
+    paths = []
+    for i, name in enumerate(('a.png', 'b.png')):
+        path = book / name
+        path.write_bytes(_png((i * 100, 0, 0)))
+        paths.append(str(path))
+    dialog = ixg.BookImagePicker(paths, multiple=False, current=paths[1])
+    assert dialog.list.count() == 2 and dialog.selected() == [paths[1]] and dialog.use_btn.isEnabled()
+    dialog.list.clearSelection()
+    assert not dialog.use_btn.isEnabled()
 
 
 def test_replace_art_then_yes_sends_the_picture_to_the_text_model(book, monkeypatch):

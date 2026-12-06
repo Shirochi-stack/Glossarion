@@ -1047,7 +1047,7 @@ def load_references(output_dir):
             'source': source if source in PROFILE_SOURCES else 'auto',
             'updated': str(value.get('updated') or ''),
         }
-    return {
+    refs = {
         'version': 1,
         'characters': {str(k): [str(p) for p in v if isinstance(p, str)]
                        for k, v in chars.items() if isinstance(v, list)},
@@ -1055,6 +1055,100 @@ def load_references(output_dir):
         'profiles': clean_profiles,
         'generated': [str(p) for p in generated if isinstance(p, str)],
     }
+    if isinstance(data.get(STYLE_BOOK_KEY), str) and data[STYLE_BOOK_KEY]:
+        refs[STYLE_BOOK_KEY] = data[STYLE_BOOK_KEY]   # the "Book's own image" picture (absent = the book's first)
+    return refs
+
+
+# ---------------------------------------------------------------------------------------------
+# The book's own pictures (the source file's images): Replace art and the "Book's own image" art style
+# ---------------------------------------------------------------------------------------------
+
+#: the output folder's subfolder where extraction saves the source book's pictures
+BOOK_IMAGES_SUBFOLDER = 'images'
+#: where the source EPUB's pictures are copied when the output folder has none of its own (inside Interactive_Images)
+BOOK_IMAGES_CACHE = 'book_images'
+#: references.json: the picture the "Book's own image" art style uses (relative to the output folder)
+STYLE_BOOK_KEY = 'style_book'
+
+
+def _book_image_sort(path):
+    name = os.path.basename(path).lower()
+    return (0 if 'cover' in name else 1, name)
+
+
+def book_images(output_dir):
+    """The pictures of the book's own source file (PNG / JPEG / WebP, the cover first), as absolute paths: the ones
+    extraction saved in the output folder's ``images`` folder, else the source EPUB's pictures copied into
+    ``Interactive_Images/book_images``. Glossarion's own Interactive Images are never listed. [] when there are none."""
+    if not output_dir:
+        return []
+
+    def listed(folder):
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return []
+        paths = [os.path.join(folder, name) for name in names
+                 if os.path.splitext(name)[1].lower() in IMAGE_EXTENSIONS and not GENERATED_IMAGE_RE.match(name)
+                 and os.path.isfile(os.path.join(folder, name))]
+        return sorted(paths, key=_book_image_sort)
+
+    found = listed(os.path.join(output_dir, BOOK_IMAGES_SUBFOLDER))
+    if found:
+        return found
+    cache = os.path.join(interactive_dir(output_dir), BOOK_IMAGES_CACHE)
+    found = listed(cache)
+    if found:
+        return found
+    try:
+        import zipfile
+        from interactive_images_progress_core import book_source_epub
+        from library_covers import epub_image_members
+
+        source = book_source_epub(output_dir)
+        if not source:
+            return []
+        with zipfile.ZipFile(source, 'r') as zf:
+            members = [name for name in epub_image_members(zf) if not is_interactive_image_src(name)
+                       and os.path.splitext(name)[1].lower() in IMAGE_EXTENSIONS]
+            if not members:
+                return []
+            os.makedirs(cache, exist_ok=True)
+            used = set()
+            for member in members:
+                base = os.path.basename(member) or 'image'
+                stem, ext = os.path.splitext(base)
+                name, k = base, 1
+                while name.lower() in used:
+                    k += 1
+                    name = f"{stem}_{k}{ext}"
+                used.add(name.lower())
+                with zf.open(member) as src, open(os.path.join(cache, name), 'wb') as dst:
+                    shutil.copyfileobj(src, dst)
+    except Exception:
+        return []
+    return listed(cache)
+
+
+def book_style_image(output_dir, refs=None):
+    """The picture the "Book's own image" art style uses for this book: the one picked (``references.json``
+    ``style_book``) while it exists, else the book's first picture (its cover when it has one); None when the book
+    has no pictures of its own."""
+    if not output_dir:
+        return None
+    rel = (refs if refs is not None else load_references(output_dir)).get(STYLE_BOOK_KEY)
+    if rel:
+        path = os.path.normpath(os.path.join(output_dir, rel))
+        if os.path.isfile(path):
+            return path
+    images = book_images(output_dir)
+    return images[0] if images else None
+
+
+def set_book_style_image(output_dir, refs, path):
+    """Remember ``path`` (one of :func:`book_images`) as this book's "Book's own image" art style (``refs`` mutated)."""
+    refs[STYLE_BOOK_KEY] = os.path.relpath(path, output_dir).replace('\\', '/')
 
 
 #: Who wrote a profile: ``auto`` (the profile prompt's reply) or ``edited`` (the user; auto generation never
@@ -1299,6 +1393,8 @@ STYLE_REFERENCE_KEY = 'interactive_images_style_reference'
 STYLE_REFERENCE_PATH_KEY = 'interactive_images_style_reference_path'
 STYLE_REFERENCE_NONE = 'none'
 STYLE_REFERENCE_CUSTOM = 'custom'
+#: each book's own picture (its cover unless one was picked: :func:`book_style_image`)
+STYLE_REFERENCE_BOOK = 'book'
 STYLE_REFERENCE_DEFAULT = 'halgakos_human'
 #: the folder beside this module that holds the built-in pictures (the PyInstaller specs and the Flet bundle's
 #: ``[data].files`` ship it)
@@ -1311,7 +1407,8 @@ STYLE_REFERENCE_BUILTINS = (
 )
 #: The dropdown of both apps: ``(stored value, label)``
 STYLE_REFERENCE_OPTIONS = ((STYLE_REFERENCE_NONE, 'None'),) + tuple(
-    (value, label) for value, label, _file in STYLE_REFERENCE_BUILTINS) + ((STYLE_REFERENCE_CUSTOM, 'Your own image'),)
+    (value, label) for value, label, _file in STYLE_REFERENCE_BUILTINS) + (
+    (STYLE_REFERENCE_BOOK, "Book's own image"), (STYLE_REFERENCE_CUSTOM, 'Your own image'))
 #: The hint both apps show under the dropdown
 STYLE_REFERENCE_HINT = ("Attached as the art style to every character reference-sheet request, so the drawn characters "
                         "follow its look. A book's own art-style images (below) take its place; it counts against the "
@@ -1342,25 +1439,28 @@ def builtin_style_reference_path(value):
     return None
 
 
-def style_reference_choice_path(value, own_path=''):
-    """The picture a choice stands for (may not exist): the built-in file, ``own_path`` for Your own image, None
-    for None."""
+def style_reference_choice_path(value, own_path='', output_dir=None, refs=None):
+    """The picture a choice stands for (may not exist): the built-in file, ``own_path`` for Your own image, the
+    book's picture for Book's own image (``output_dir``; None without a book), None for None."""
     value = coerce_style_reference(value)
     if value == STYLE_REFERENCE_CUSTOM:
         return str(own_path or '').strip() or None
+    if value == STYLE_REFERENCE_BOOK:
+        return book_style_image(output_dir, refs)
     return builtin_style_reference_path(value)
 
 
-def style_reference_file(source):
+def style_reference_file(source, output_dir=None, refs=None):
     """The Art style reference picture to attach (``source``: an owner config or :class:`InteractiveImagesSettings`),
-    or None: None chosen, or the file is missing / not an image (a moved own image is skipped, never an error)."""
+    or None: None chosen, or the file is missing / not an image (a moved own image is skipped, never an error).
+    Book's own image needs the book's ``output_dir`` (and its ``refs``, read from disk when not given)."""
     if isinstance(source, dict) or source is None:
         value = _cfg(source, STYLE_REFERENCE_KEY)
         own = _cfg(source, STYLE_REFERENCE_PATH_KEY)
     else:
         value = getattr(source, 'style_reference', STYLE_REFERENCE_DEFAULT)
         own = getattr(source, 'style_reference_path', '')
-    path = style_reference_choice_path(value, own)
+    path = style_reference_choice_path(value, own, output_dir, refs)
     return path if path and os.path.isfile(path) and is_reference_image(path) else None
 
 

@@ -84,6 +84,34 @@ def test_your_own_image_asks_for_a_file_and_remembers_its_path(book, tmp_path, m
     assert editor._pick_style_reference() is None and warnings and editor.style_ref_path == str(own)
 
 
+def test_books_own_image_shows_the_cover_and_picks_another_of_the_books_pictures(book, monkeypatch):
+    import interactive_images_gui as ixg
+
+    (book / 'images').mkdir()
+    (book / 'images' / 'cover.png').write_bytes(_png((200, 0, 0)))
+    (book / 'images' / 'scene.png').write_bytes(_png((0, 200, 0)))
+    _owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'none'})
+    _choose(editor, 'book')
+    assert editor.style_ref_thumb.toolTip().endswith('cover.png') and not editor.style_ref_thumb.pixmap().isNull()
+    assert not editor.style_ref_pick.isHidden() and editor.style_ref_pick.text() == "🖼 Choose picture…"
+    shown = []
+
+    def pick(parent, paths, **kwargs):
+        shown.append(kwargs)
+        return [paths[1]]
+    monkeypatch.setattr(ixg, 'pick_book_images', pick)
+    editor.style_ref_pick.click()
+    assert shown[0]['multiple'] is False and shown[0]['current'].endswith('cover.png')
+    assert editor.style_ref_thumb.toolTip().endswith('scene.png')
+    assert core.load_references(str(book))[core.STYLE_BOOK_KEY] == 'images/scene.png'   # kept with the book
+    assert editor.scope_config()[core.STYLE_REFERENCE_KEY] == 'book'
+
+
+def test_books_own_image_with_a_book_that_has_no_pictures(book):
+    _owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'book'})
+    assert editor.style_ref_thumb.text() == "This book has no pictures" and editor.style_ref_pick.isHidden()
+
+
 def test_the_settings_dialog_saves_the_choice(book, monkeypatch):
     import interactive_images_gui as ixg
 

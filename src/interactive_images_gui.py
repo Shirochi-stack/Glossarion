@@ -934,19 +934,28 @@ REFERENCE_CHOICES = (
 )
 
 
+#: ``(choice, label, tooltip)``: the menu of a character card's Replace art button
+REPLACE_ART_CHOICES = (
+    ('own', "Your own image…", "Pick a picture file of your own"),
+    ('book', "From the book's images…", "Pick one of the pictures inside the book's own source file"),
+)
+
+
 class ReferenceChoicePopup(QFrame):
-    """The menu of a Generate button: its three choices as a popup list (the button toggles it)."""
+    """The menu of a Generate button: its three choices as a popup list (the button toggles it). ``choices``
+    (``(choice, label, tooltip)``) gives another button its own list."""
 
     chosen = Signal(str)
     TOGGLE_SECONDS = RatioPopup.TOGGLE_SECONDS
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, choices=REFERENCE_CHOICES):
         super().__init__(parent, Qt.Popup)
         self.setFrameShape(QFrame.StyledPanel)
         self.setStyleSheet("QFrame { background-color: #252525; border: 1px solid #5a9fd4; } "
                            "QPushButton { background-color: transparent; color: white; border: none; "
                            "padding: 6px 12px; text-align: left; } "
-                           "QPushButton:hover { background-color: #3a5a7a; }")
+                           "QPushButton:hover { background-color: #3a5a7a; } "
+                           "QPushButton:disabled { color: #6b7280; }")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
         layout.setSpacing(0)
@@ -955,7 +964,7 @@ class ReferenceChoicePopup(QFrame):
         self.note.hide()
         layout.addWidget(self.note)
         self.buttons = {}
-        for choice, label, tooltip in REFERENCE_CHOICES:
+        for choice, label, tooltip in choices:
             button = QPushButton(label)
             button.setAutoDefault(False)
             button.setCursor(Qt.PointingHandCursor)
@@ -994,17 +1003,19 @@ class ReferenceSplitButton(QWidget):
 
     _MAIN_EXTRA = " QPushButton { border-top-right-radius: 0; border-bottom-right-radius: 0; }"
 
-    def __init__(self, text, kind, tooltip='', default='both', parent=None, up=False, menu=True):
+    def __init__(self, text, kind, tooltip='', default='both', parent=None, up=False, menu=True,
+                 choices=REFERENCE_CHOICES, arrow_tip="Choose what to generate: profiles only, art from profiles, or both"):
         super().__init__(parent)
         self.menu = menu   # False: a plain button that always runs ``default`` (no ▾)
         self.default_choice = default
         self.note_provider = None   # () -> the menu's note line, read each time the menu opens
+        self.enabled_provider = None   # (choice) -> whether its row can be clicked, read each time the menu opens
         self.up = up   # the menu opens over the button (a toolbar at the bottom of a window)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.main = _button(text, kind, tooltip)
-        self.arrow = _button("▾", kind, "Choose what to generate: profiles only, art from profiles, or both")
+        self.arrow = _button("▾", kind, arrow_tip)
         if menu:
             self.main.setStyleSheet(self.main.styleSheet() + self._MAIN_EXTRA)
         else:
@@ -1014,7 +1025,7 @@ class ReferenceSplitButton(QWidget):
                                  "border-left: 1px solid #1e1e1e; padding: 4px 7px; }")
         layout.addWidget(self.main)
         layout.addWidget(self.arrow)
-        self.popup = ReferenceChoicePopup(self)
+        self.popup = ReferenceChoicePopup(self, choices)
         self.popup.chosen.connect(self.triggered)
         self.run_stop = RunStopButton(self.main, kind, "⏹ Stop generating")
         self.main.clicked.connect(self._main_clicked)
@@ -1023,6 +1034,8 @@ class ReferenceSplitButton(QWidget):
     def _main_clicked(self, _checked=False):
         if self.run_stop.running:
             self.stop_clicked.emit()
+        elif self.default_choice is None:   # a plain dropdown: the label opens the menu too
+            self.open_menu()
         else:
             self.triggered.emit(self.default_choice)
 
@@ -1060,6 +1073,9 @@ class ReferenceSplitButton(QWidget):
         elif time.monotonic() - popup.closed_at >= popup.TOGGLE_SECONDS:
             if callable(self.note_provider):   # read when the menu opens, not on every button refresh
                 self.set_note(self.note_provider())
+            if callable(self.enabled_provider):
+                for choice, button in popup.buttons.items():
+                    button.setEnabled(bool(self.enabled_provider(choice)))
             popup.popup_below(self, self.up)
         return popup
 
@@ -1843,8 +1859,12 @@ class CharacterCard(QFrame):
         self.profile_btn = _button("Generate profile", 'accent')
         self.art_btn = _button("Generate art", 'accent')
         self.add_btn = _button("Add own image…", 'default', "Add a picture of your own as a reference of this character")
-        self.replace_btn = _button("🖼 Replace art…", 'default', "Use your own picture instead of the one Glossarion "
-                                   "drew: the drawn pictures of this character are removed, yours are added")
+        self.replace_btn = ReferenceSplitButton(
+            "🖼 Replace art", 'default', "Use your own picture or one of the book's own pictures instead of the one "
+            "Glossarion drew: the drawn pictures of this character are removed, the picked ones are added",
+            default=None, choices=REPLACE_ART_CHOICES, arrow_tip="Choose where the picture comes from")
+        self.replace_btn.enabled_provider = lambda choice: choice != 'book' or bool(editor.book_images())
+        self.replace_btn.note_provider = lambda: "" if editor.book_images() else "This book has no pictures of its own"
         self.remove_btn = _button("Remove", 'danger', "Remove this character's images and profile from the list")
         for button in (self.profile_btn, self.art_btn, self.replace_btn, self.add_btn):
             buttons.addWidget(button)
@@ -1860,7 +1880,7 @@ class CharacterCard(QFrame):
         self.profile_btn.clicked.connect(lambda: editor.generate(self.name, 'profile'))
         self.art_btn.clicked.connect(lambda: editor.generate(self.name, 'art'))
         self.add_btn.clicked.connect(lambda: editor.add_images(self.name))
-        self.replace_btn.clicked.connect(lambda: editor.replace_art(self.name))
+        self.replace_btn.triggered.connect(lambda choice: editor.replace_art(self.name, choice))
         self.remove_btn.clicked.connect(lambda: editor.remove_character(self.name))
 
     def set_busy(self, busy):
@@ -2202,11 +2222,20 @@ class ReferencesEditor(QWidget):
         return core.coerce_style_reference(self.style_ref_combo.currentData())
 
     def _sync_style_reference(self):
-        """The thumbnail of the chosen picture and the Choose image button (Your own image only)."""
+        """The thumbnail of the chosen picture and the Choose button (Your own image: a file; Book's own image:
+        one of the book's pictures)."""
+        if not hasattr(self, 'style_ref_combo'):
+            return
         value = self.style_reference_value()
         custom = value == core.STYLE_REFERENCE_CUSTOM
-        self.style_ref_pick.setVisible(custom)
-        path = core.style_reference_choice_path(value, self.style_ref_path)
+        book = value == core.STYLE_REFERENCE_BOOK
+        self.style_ref_pick.setText("🖼 Choose picture…" if book else "📁 Choose image…")
+        self.style_ref_pick.setToolTip("Pick which of the book's own pictures is the art style (the first one, "
+                                       "usually the cover, until you pick)" if book
+                                       else "Pick your own art style picture (PNG, JPEG or WebP)")
+        self.style_ref_pick.setVisible(custom or (book and len(self.book_images()) > 1))
+        path = core.style_reference_choice_path(value, self.style_ref_path, getattr(self, 'output_dir', None),
+                                                getattr(self, 'refs', None))
         pixmap = _portrait(path, STYLE_REFERENCE_THUMB) if path and os.path.isfile(path) else None
         self.style_ref_thumb.setVisible(value != core.STYLE_REFERENCE_NONE)
         if pixmap is not None:
@@ -2214,7 +2243,8 @@ class ReferencesEditor(QWidget):
             self.style_ref_thumb.setToolTip(path)
         else:
             self.style_ref_thumb.setPixmap(QPixmap())
-            self.style_ref_thumb.setText("No image chosen" if custom and not path else "Image not found")
+            self.style_ref_thumb.setText("No image chosen" if custom and not path else
+                                         "This book has no pictures" if book else "Image not found")
             self.style_ref_thumb.setToolTip(path or "")
 
     def _style_reference_activated(self):
@@ -2222,7 +2252,20 @@ class ReferencesEditor(QWidget):
             self._pick_style_reference()
 
     def _pick_style_reference(self):
-        """📁 Choose image…: the file is remembered by its path (saved with the settings)."""
+        """📁 Choose image…: the file is remembered by its path (saved with the settings). Book's own image: one of
+        the book's pictures, remembered in the book's references.json."""
+        if self.style_reference_value() == core.STYLE_REFERENCE_BOOK:
+            if not self._need_book():
+                return None
+            current = core.book_style_image(self.output_dir, self.refs)
+            picked = pick_book_images(self, self.book_images(), title="Art style: the book's images", multiple=False,
+                                      current=current)
+            if not picked:
+                return None
+            core.set_book_style_image(self.output_dir, self.refs, picked[0])
+            self.save()
+            self._sync_style_reference()
+            return picked[0]
         path, _f = QFileDialog.getOpenFileName(self, "Select an art style picture", "",
                                                "Images (*.png *.jpg *.jpeg *.webp)")
         if not path:
@@ -2271,6 +2314,8 @@ class ReferencesEditor(QWidget):
         self._drafts.clear()
         self._card_names = None
         self._render()
+        if self.style_reference_value() == core.STYLE_REFERENCE_BOOK:
+            self._sync_style_reference()   # Book's own image: this book's picture
 
     def glossary_path(self):
         """The glossary translation uses for this book now (the main window's Load Glossary / auto-load / Glossary
@@ -2424,12 +2469,26 @@ class ReferencesEditor(QWidget):
         self.save()
         self._render()
 
-    def replace_art(self, name):
-        """Replace the pictures Glossarion drew for ``name`` with images of your own (they are never redrawn
-        automatically), then ask whether the profile should be rewritten from them."""
+    def book_images(self):
+        """The pictures of this book's own source file (:func:`core.book_images`, read once per book)."""
+        if not getattr(self, 'output_dir', None):
+            return []
+        cached = getattr(self, '_book_images', None)
+        if cached is None or cached[0] != self.output_dir:
+            cached = (self.output_dir, core.book_images(self.output_dir))
+            self._book_images = cached
+        return cached[1]
+
+    def replace_art(self, name, choice='own'):
+        """Replace the pictures Glossarion drew for ``name`` with images of your own (``choice`` 'own') or pictures
+        from the book's source file ('book'); they are never redrawn automatically. Then ask whether the profile
+        should be rewritten from them."""
         if not self._need_book() or self._running:
             return False
-        paths = self._pick_images()
+        if choice == 'book':
+            paths = pick_book_images(self, self.book_images(), title=f"Replace {name}'s art: the book's images")
+        else:
+            paths = self._pick_images()
         if not paths:
             return False
         key = core.lookup_name(self.refs.get('characters', {}), name) or name
@@ -3041,6 +3100,76 @@ def _thumbnail(path, size=THUMB_SIZE):
     return QIcon(card)
 
 
+def _image_grid(selection=QAbstractItemView.ExtendedSelection, text_height=62):
+    """A wrapping grid of image thumbnails (the Gallery's look); ``selection`` ExtendedSelection = ctrl / shift click."""
+    grid = QListWidget()
+    grid.setViewMode(QListView.IconMode)
+    grid.setResizeMode(QListView.Adjust)
+    grid.setMovement(QListView.Static)
+    grid.setWrapping(True)
+    grid.setWordWrap(True)
+    grid.setUniformItemSizes(True)
+    grid.setSpacing(8)
+    grid.setIconSize(QSize(THUMB_SIZE, THUMB_SIZE))
+    grid.setGridSize(QSize(THUMB_SIZE + 28, THUMB_SIZE + text_height))
+    grid.setSelectionMode(selection)
+    grid.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+    grid.setStyleSheet("QListWidget::item { color: #e2e8f0; border-radius: 4px; } "
+                       "QListWidget::item:hover { background-color: #333c4a; } "
+                       "QListWidget::item:selected { background-color: #2f5f8f; color: white; }")
+    return grid
+
+
+class BookImagePicker(QDialog):
+    """Pick pictures from the book's own source file (:func:`core.book_images`): Replace art (several) and the
+    Book's own image art style (one). Double-click picks one at once."""
+
+    def __init__(self, paths, parent=None, *, title="The book's images", multiple=True, current=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setStyleSheet(DIALOG_STYLE)
+        self.resize(760, 540)
+        layout = QVBoxLayout(self)
+        hint = QLabel("Ctrl / Shift click picks several" if multiple else "Pick one picture")
+        hint.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
+        layout.addWidget(hint)
+        self.list = _image_grid(QAbstractItemView.ExtendedSelection if multiple
+                                else QAbstractItemView.SingleSelection, text_height=40)
+        for path in paths:
+            item = QListWidgetItem(_thumbnail(path), os.path.basename(path))
+            item.setData(Qt.UserRole, path)
+            item.setToolTip(path)
+            self.list.addItem(item)
+            if current and os.path.normcase(path) == os.path.normcase(current):
+                item.setSelected(True)
+                self.list.setCurrentItem(item)
+        self.list.itemDoubleClicked.connect(lambda item: (self.list.setCurrentItem(item), self.accept()))
+        layout.addWidget(self.list, 1)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.use_btn = _button("Use selected", 'primary')
+        cancel = _button("Cancel")
+        buttons.addWidget(self.use_btn)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+        self.use_btn.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+        self.list.itemSelectionChanged.connect(lambda: self.use_btn.setEnabled(bool(self.selected())))
+        self.use_btn.setEnabled(bool(self.selected()))
+
+    def selected(self):
+        return [item.data(Qt.UserRole) for item in self.list.selectedItems()]
+
+
+def pick_book_images(parent, paths, **kwargs):
+    """Show :class:`BookImagePicker`; the picked paths ([] when cancelled)."""
+    dialog = BookImagePicker(paths, parent, **kwargs)
+    try:
+        return dialog.selected() if dialog.exec() == QDialog.Accepted else []
+    finally:
+        dialog.deleteLater()
+
+
 class _CardDelegate(QStyledItemDelegate):
     """The gallery cards: the default item look with Other Settings' checkbox (a 16 px rounded square, #5a9fd4
     border and fill when ticked, a white tick) drawn at the top-left corner of the card. Qt's own indicator is
@@ -3359,22 +3488,8 @@ class InteractiveImagesGalleryDialog(QDialog):
         filters.addWidget(self.count_label)
         layout.addLayout(filters)
 
-        self.list = QListWidget()
-        self.list.setViewMode(QListView.IconMode)
-        self.list.setResizeMode(QListView.Adjust)
-        self.list.setMovement(QListView.Static)
-        self.list.setWrapping(True)
-        self.list.setWordWrap(True)
-        self.list.setUniformItemSizes(True)
-        self.list.setSpacing(8)
-        self.list.setIconSize(QSize(THUMB_SIZE, THUMB_SIZE))
-        self.list.setGridSize(QSize(THUMB_SIZE + 28, THUMB_SIZE + 62))
-        self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)   # ctrl / shift click
-        self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.list = _image_grid()
         self.list.setItemDelegate(_CardDelegate(self.list))
-        self.list.setStyleSheet("QListWidget::item { color: #e2e8f0; border-radius: 4px; } "
-                                "QListWidget::item:hover { background-color: #333c4a; } "
-                                "QListWidget::item:selected { background-color: #2f5f8f; color: white; }")
         layout.addWidget(self.list, 1)
 
         self.note = QLabel("")

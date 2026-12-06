@@ -63,7 +63,7 @@ def _build(book, fleet, **config):
 def test_the_choices_their_labels_and_the_default():
     assert core.STYLE_REFERENCE_OPTIONS == (
         ('none', 'None'), ('halgakos_human', 'Halgakos (human)'), ('halgakos_features', 'Halgakos (full features)'),
-        ('lilith', 'Lilith'), ('custom', 'Your own image'))
+        ('lilith', 'Lilith'), ('book', "Book's own image"), ('custom', 'Your own image'))
     # the owner's choice: Halgakos (human) unless changed
     assert core.DEFAULTS[core.STYLE_REFERENCE_KEY] == core.STYLE_REFERENCE_DEFAULT == 'halgakos_human'
     assert core.DEFAULTS[core.STYLE_REFERENCE_PATH_KEY] == ''
@@ -105,6 +105,63 @@ def test_the_file_to_attach_none_built_in_own_and_a_missing_own_file(tmp_path):
     bad = tmp_path / 'bad.png'
     bad.write_text('not a picture', encoding='utf-8')
     assert core.style_reference_file(dict(config, **{core.STYLE_REFERENCE_PATH_KEY: str(bad)})) is None
+
+
+def test_books_own_image_is_the_books_cover_unless_another_picture_was_picked(tmp_path):
+    folder = tmp_path / 'book'
+    (folder / 'images').mkdir(parents=True)
+    (folder / 'images' / 'ch1_img_1.webp').write_bytes(b'x')
+    (folder / 'images' / 'cover_img_1.png').write_bytes(_png((5, 5, 5)))
+    (folder / 'images' / 'ch2_img.png').write_bytes(_png((6, 6, 6)))
+    (folder / 'images' / 'Glossarion_ch001_1.png').write_bytes(_png((7, 7, 7)))   # never one of the book's own
+    (folder / 'images' / 'notes.txt').write_text('x', encoding='utf-8')
+    images = core.book_images(str(folder))
+    assert [os.path.basename(p) for p in images] == ['cover_img_1.png', 'ch1_img_1.webp', 'ch2_img.png']
+    config = {core.STYLE_REFERENCE_KEY: 'book'}
+    assert core.style_reference_file(config) is None                     # no book: nothing
+    assert core.style_reference_file(config, str(folder)) == images[0]    # the cover by default
+    refs = core.load_references(str(folder))
+    core.set_book_style_image(str(folder), refs, images[2])
+    core.save_references(str(folder), refs)
+    assert core.load_references(str(folder))[core.STYLE_BOOK_KEY] == 'images/ch2_img.png'
+    assert core.style_reference_file(config, str(folder)) == images[2]
+    assert core.style_reference_file(core.settings_from_config(config), str(folder), refs) == images[2]
+    (folder / 'images' / 'ch2_img.png').unlink()                          # the picked one is gone: the cover again
+    assert core.style_reference_file(config, str(folder)) == images[0]
+    assert core.book_images(str(tmp_path / 'empty')) == [] and core.book_style_image(None) is None
+
+
+def test_book_images_come_from_the_source_epub_when_the_folder_has_none(tmp_path, monkeypatch):
+    import zipfile
+
+    import interactive_images_progress_core as ipc
+
+    folder = tmp_path / 'book'
+    folder.mkdir()
+    epub = tmp_path / 'book.epub'
+    with zipfile.ZipFile(epub, 'w') as zf:
+        zf.writestr('OEBPS/Images/cover.jpg', _png((1, 1, 1)))
+        zf.writestr('OEBPS/Images/art.png', _png((2, 2, 2)))
+        zf.writestr('OEBPS/Text/art.png', _png((3, 3, 3)))                 # same name: kept apart
+        zf.writestr('OEBPS/Images/Interactive_Images/Glossarion_ch001_1.png', b'x')
+        zf.writestr('OEBPS/Text/ch1.xhtml', '<html/>')
+    monkeypatch.setattr(ipc, 'book_source_epub', lambda output_dir: str(epub))
+    names = [os.path.basename(p) for p in core.book_images(str(folder))]
+    assert names == ['cover.jpg', 'art.png', 'art_2.png']
+    cache = folder / core.INTERACTIVE_FOLDER / core.BOOK_IMAGES_CACHE
+    assert sorted(os.listdir(cache)) == sorted(names)
+    monkeypatch.setattr(ipc, 'book_source_epub', lambda output_dir: '')   # copied once: read from the copies
+    assert [os.path.basename(p) for p in core.book_images(str(folder))] == names
+
+
+def test_books_own_image_is_attached_to_the_art_request(book):
+    (book / 'images').mkdir()
+    cover = book / 'images' / 'cover.png'
+    cover.write_bytes(_png((40, 50, 60)))
+    fleet = Fleet()
+    _build(book, fleet, **{core.STYLE_REFERENCE_KEY: 'book'})
+    (content,) = _art_parts(fleet)
+    assert _url(str(cover)) in _sent_images(content)
 
 
 def test_storing_the_own_image_copies_it_and_replaces_the_previous_copy(tmp_path):

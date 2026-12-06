@@ -1930,7 +1930,8 @@ class InteractiveImagesScreen(Screen):
     def _style_reference_path(self) -> Optional[str]:
         core = _core()
         values = core.settings_values(self.ctx.config_snapshot())
-        return core.style_reference_choice_path(values[core.STYLE_REFERENCE_KEY], values[core.STYLE_REFERENCE_PATH_KEY])
+        return core.style_reference_choice_path(values[core.STYLE_REFERENCE_KEY], values[core.STYLE_REFERENCE_PATH_KEY],
+                                                self.folder or None, self.refs)   # Book's own image: this book's cover
 
     def _render_style_reference(self) -> None:
         """The dropdown, Choose image (Your own image only) and the thumbnail from the cache (``load_style_thumb``
