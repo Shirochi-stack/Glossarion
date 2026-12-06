@@ -79,39 +79,6 @@ VIDEO_SETTINGS = {
 }
 
 
-def set_tts_voice(owner, text):
-    """The shared TTS voice (``tts_voice`` in the config, the env the TTS request reads, and Other Settings' own
-    field when that window is open): one setting, whichever screen changes it."""
-    text = str(text or '')
-    try:
-        _config(owner)['tts_voice'] = text
-        os.environ['TTS_VOICE'] = text
-        owner.tts_voice_var = text
-        entry = getattr(owner, 'tts_voice_entry', None)
-        if entry is not None and entry.text() != text:
-            entry.blockSignals(True)
-            entry.setText(text)
-            entry.blockSignals(False)
-    except Exception:
-        pass
-
-
-def set_tts_setting(owner, key, env, text):
-    """The shared TTS model (``tts_model`` / env TTS_MODEL) or format (``tts_audio_format`` / TTS_AUDIO_FORMAT): the
-    Audio output mode's own settings, one value whichever screen changes it."""
-    text = str(text or '').strip()
-    try:
-        config = _config(owner)
-        old = str(config.get(key) or '').strip()
-        config[key] = text
-        if text:
-            os.environ[env] = text
-        elif old and os.environ.get(env) == old:
-            os.environ.pop(env, None)   # only the value this setting put there: a user's own env var stays
-    except Exception:
-        pass
-
-
 def video_setting(owner, key):
     """What GIF mode uses for a shared video setting (what its dialog shows): the owner's variable (Other Settings'
     own state, which holds the Video mode's 60 s / 720p until someone picks a value) counts only when it was chosen
@@ -1346,57 +1313,28 @@ class InteractiveImagesDialog(QDialog):
         self.video_resolution_combo.currentTextChanged.connect(
             lambda text: set_video_setting(owner, core.VIDEO_RESOLUTION_KEY, text))
         # Enable TTS (optional, off): each chapter also gets a narration file made through the Audio / TTS key
-        # pool (the Audio output mode's text-to-speech); the voice is the shared TTS voice setting, the model /
-        # endpoint / provider live on the pool's keys. The readers read a chapter without a file live.
+        # pool (the Audio output mode's text-to-speech). The model, voice and provider come from the pool's keys
+        # (owner, 2026-12-06: no voice / model / format fields here, like the Flet TTS card); an older config's
+        # tts_voice / tts_model / tts_audio_format are still read as fallbacks. The readers read a chapter without
+        # a file live.
         tts_row = QHBoxLayout()
         self.tts_cb = _create_styled_checkbox(owner, "Enable TTS")
         self.tts_cb.setChecked(bool(config.get('interactive_images_tts', False)))
-        self.tts_cb.setToolTip("Also make a narration audio file (MP3) for each chapter through the Audio / TTS key "
-                               "pool and embed it in the EPUB. A chapter without a file is read aloud live by the "
-                               "reader.")
+        self.tts_cb.setToolTip("Also make a narration audio file for each chapter through the Audio / TTS key pool "
+                               "and embed it in the EPUB, read with the voice of your TTS key. A chapter without a "
+                               "file is read aloud live by the reader.")
         tts_row.addWidget(self.tts_cb)
-        tts_row.addWidget(QLabel("TTS voice:"))
-        self.tts_voice_edit = QLineEdit(str(_config(owner).get('tts_voice') or ''))   # (the shared setting: Other Settings' own row)
-        self.tts_voice_edit.setPlaceholderText("e.g. community-5fwhmdpiq45g (Inworld), alloy, a local speaker name")
-        self.tts_voice_edit.setToolTip("The voice id or name: the shared TTS voice setting (Other Settings > TTS "
-                                       "Voice/File). A key in the Audio / TTS pool can carry its own voice.")
-        self.tts_voice = self.tts_voice_edit
-        self.tts_voice_edit.textChanged.connect(lambda text: set_tts_voice(owner, text))
-        tts_row.addWidget(self.tts_voice_edit, 1)
-        tts_settings_row = QHBoxLayout()
-        tts_settings_row.addWidget(QLabel("TTS model:"))
-        self.tts_model_edit = QLineEdit()
-        self.tts_model_edit.setText(str(config.get('tts_model', '') or ''))
-        self.tts_model_edit.setPlaceholderText("e.g. inworld-tts-2, gpt-4o-mini-tts, a local model name")
-        self.tts_model_edit.setToolTip("The speech model (the Audio output mode's TTS model, env TTS_MODEL). Blank = "
-                                       "the model of the first Audio / TTS key. A pool key's own model wins.")
-        self.tts_model = self.tts_model_edit
-        self.tts_model_edit.textChanged.connect(
-            lambda text: set_tts_setting(owner, core.TTS_MODEL_KEY, 'TTS_MODEL', text))
-        tts_settings_row.addWidget(self.tts_model_edit, 1)
-        tts_settings_row.addWidget(QLabel("TTS format:"))
-        self.tts_format_combo = QComboBox()
-        self.tts_format = _house_combo(self.tts_format_combo)
-        self.tts_format_combo.addItems(list(core.TTS_FORMATS))
-        self.tts_format_combo.setCurrentText(
-            str(config.get('tts_audio_format', 'mp3') or 'mp3').lower())
-        self.tts_format_combo.setToolTip("The audio file format (the Audio output mode's TTS audio format, env "
-                                         "TTS_AUDIO_FORMAT). MP3 is the one that joins long chapters; Inworld and "
-                                         "most local servers make MP3.")
-        self.tts_format_combo.currentTextChanged.connect(
-            lambda text: set_tts_setting(owner, core.TTS_FORMAT_KEY, 'TTS_AUDIO_FORMAT', text))
-        tts_settings_row.addWidget(self.tts_format_combo)
+        tts_row.addStretch(1)   # the button under Image Keys
         try:
             from multi_api_key_manager import create_preview_pool_button
             self.tts_keys_btn = create_preview_pool_button(
                 self, owner, 'tts', "🔑 TTS Keys",
-                "Open the Multi API Key Manager focused on the Audio/TTS key pool: Inworld, OpenAI-compatible or "
-                "local servers, Gemini, Google Cloud.")
+                "Open the Multi API Key Manager focused on the Audio/TTS key pool: each key carries its own "
+                "provider, model and voice (Inworld, OpenAI-compatible or local servers, Gemini, Google Cloud).")
             tts_row.addWidget(self.tts_keys_btn)
         except Exception:
             self.tts_keys_btn = None
         grid.addLayout(tts_row)
-        grid.addLayout(tts_settings_row)
         self.ref_warning = QLabel("")
         self.ref_warning.setStyleSheet("color: #f6ad55; font-size: 9pt;")
         self.ref_warning.setWordWrap(True)
@@ -1727,8 +1665,6 @@ class InteractiveImagesDialog(QDialog):
             config[core.GIF_SKIP_RANGE_MAX_KEY] = gif_range[core.GIF_SKIP_RANGE_MAX_KEY]
         config['interactive_images_media'] = core.normalize_media(self.media.currentText())
         config['interactive_images_tts'] = bool(self.tts_cb.isChecked())
-        config['tts_model'] = self.tts_model.text().strip()
-        config['tts_audio_format'] = self.tts_format.currentText().strip().lower()
         config['interactive_images_video_model'] = self.video_model.currentText().strip()
         # the clip length / resolution are written by their combos' own change handlers (set_video_setting): saving
         # in Images mode must not touch the Video output mode's values

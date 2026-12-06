@@ -6523,9 +6523,9 @@ SETTINGS = {
      'default_source': 'dialog',
      'dialog_default': False,
      'origins': ('dialog',),
-     'tooltip': 'Also make a narration audio file (MP3) for each chapter through the Audio / TTS '
-                'key pool and embed it in the EPUB. A chapter without a file is read aloud live by '
-                'the reader.',
+     'tooltip': 'Also make a narration audio file for each chapter through the Audio / TTS key '
+                'pool and embed it in the EPUB, read with the voice of your TTS key. A chapter '
+                'without a file is read aloud live by the reader.',
      'type': 'bool',
      'ui_group': 'Models',
      'ui_sites': ('other.meta_data',)},
@@ -11993,28 +11993,7 @@ SETTINGS = {
      'save_default': [],
      'type': 'list',
      'var_names': ('truncation_retry_keys_var',)},
-    'tts_audio_format': {'default': 'mp3',
-     'default_source': 'dialog',
-     'dialog_default': 'mp3',
-     'label': 'TTS format:',
-     'origins': ('dialog',),
-     'tooltip': "The audio file format (the Audio output mode's TTS audio format, env "
-                'TTS_AUDIO_FORMAT). MP3 is the one that joins long chapters; Inworld and most '
-                'local servers make MP3.',
-     'type': 'str',
-     'ui_group': 'Models',
-     'ui_sites': ('other.meta_data',)},
     'tts_keys': {'default': [], 'default_source': 'read', 'origins': ('read',), 'type': 'list'},
-    'tts_model': {'default': '',
-     'default_source': 'dialog',
-     'dialog_default': '',
-     'label': 'TTS model:',
-     'origins': ('dialog',),
-     'tooltip': "The speech model (the Audio output mode's TTS model, env TTS_MODEL). Blank = the "
-                "model of the first Audio / TTS key. A pool key's own model wins.",
-     'type': 'str',
-     'ui_group': 'Models',
-     'ui_sites': ('other.meta_data',)},
     'tts_voice': {'converter': ('str',),
      'default': '',
      'default_source': 'init',
