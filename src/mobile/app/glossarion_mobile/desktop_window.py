@@ -86,6 +86,14 @@ def is_desktop_build(page: Any) -> bool:
     return os.environ.get("FLET_PLATFORM", "").strip().lower() == platform
 
 
+def is_source_run(page: Any) -> bool:
+    """Flet Mini run from source (launch_Flet_Mini.bat / .sh): the window is Flet's stock desktop client, which
+    holds no Dart side of the in-repo extension, so the built app's OS notifications cannot be posted."""
+    platform = desktop_platform(page)
+    return bool(platform and os.environ.get("GLOSSARION_FLET_MINI")
+                and os.environ.get("FLET_PLATFORM", "").strip().lower() != platform)
+
+
 def window_title(page: Any) -> str:
     """The window title: "Glossarion" everywhere, the desktop builds included (the owner wants no "Mobile"
     wording on the desktop; [tool.flet] product is "Glossarion" too)."""

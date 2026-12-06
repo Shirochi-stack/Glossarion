@@ -95,8 +95,17 @@ OTHER_SIGN_INS = SIGN_INS[1:]
 KEYLESS = (("authchatgpt", "ChatGPT web chat"), ("authnd", "NVIDIA free models"))
 #: the Halgakos logo beside the step-1 title (was 96 dp above it)
 WELCOME_LOGO = 56
-#: the desktop card (``WelcomeScreen.content_width``): 880 dp, growing to 70 % of the window up to 1240 dp
-WELCOME_CARD_MIN, WELCOME_CARD_SHARE, WELCOME_CARD_MAX = 880, 0.7, 1240
+#: the desktop card (``WelcomeScreen.content_width``): 880 dp, growing to 92 % of the window up to 1680 dp
+#: (owner, Flet Mini: 70 % up to 1240 dp still left the card "restricted to a narrow area")
+WELCOME_CARD_MIN, WELCOME_CARD_SHARE, WELCOME_CARD_MAX = 880, 0.92, 1680
+#: a desktop page's room on the right for its scrollbar, which stays visible there (``theme``: thumb 8 dp)
+#: and was drawn over the text and the buttons of the last column
+SCROLLBAR_GUTTER = 16
+#: Step 4: shown under a button whose request left the permission off without saying why
+PERMISSION_STILL_OFF = {
+    "notifications": "Notifications are still off. Turn them on for Glossarion in the system settings.",
+    "battery": "Battery optimisation is still on for Glossarion. Turn it off in the system settings.",
+}
 #: output-token slider range (the mobile default is 16,384; the field takes any value)
 TOKEN_SLIDER = (1024, 131072)
 #: batch-size slider range; the field takes any larger value
@@ -208,6 +217,10 @@ class WelcomeScreen(Screen):
         #: a button for a permission that is already given (the launch dialog, or an earlier visit)
         self.on_permission_status: Optional[Callable[[], Any]] = None
         self.permission_state: dict = {}
+        #: permission key -> opens the system settings page for it (shown with a "still off" / error note)
+        self.on_open_settings: dict = {}
+        #: permissions asked for on step 4 (a still-off one shows ``PERMISSION_STILL_OFF``)
+        self._permissions_requested: set = set()
         self._permission_check: Any = None
         self._permissions_asked = False  # the Permissions page asked its dialogs (once per Welcome)
         self.on_try = on_try
@@ -261,12 +274,24 @@ class WelcomeScreen(Screen):
     def _note(text: str, **kw: Any) -> ft.Control:
         return ft.Text(text, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT, **kw)
 
+    @staticmethod
+    def _scroll_page(controls: list, spacing: float) -> ft.Column:
+        """A page that scrolls. On a desktop the scrollbar stays visible over the page's right edge, so the
+        controls keep ``SCROLLBAR_GUTTER`` free there (inside the scrolling view: the bar sits in that gutter)."""
+        if not platform_caps.is_desktop():
+            return ft.Column(controls, spacing=spacing, scroll=ft.ScrollMode.AUTO)
+        inner = ft.Column(controls, spacing=spacing)
+        return ft.Column([ft.Container(content=inner, padding=ft.Padding.only(right=SCROLLBAR_GUTTER),
+                                       key="welcome-scroll-gutter")],
+                         spacing=0, scroll=ft.ScrollMode.AUTO,
+                         horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+
     def _page_sign_in(self) -> ft.Control:
         """Step 1, one page (owner 2026-10-16: the former step 2 "Other providers" merged in): a compact
         header, the sign-ins two per row, the keyless routes, then your own API key / another model /
         a local host. Small type so it fits a 360-412 dp phone at 100 % text; it scrolls at large text."""
         self._ensure_oauth()
-        return ft.Column(
+        return self._scroll_page(
             [
                 ft.Row([ft.Image(src=HALGAKOS_ASSET, width=WELCOME_LOGO, height=WELCOME_LOGO),
                         ft.Column([ft.Text(STEP_TITLES["sign_in"], theme_style=ft.TextThemeStyle.TITLE_LARGE),
@@ -292,7 +317,6 @@ class WelcomeScreen(Screen):
                        spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER, key="welcome-api-key"),
             ],
             spacing=6,
-            scroll=ft.ScrollMode.AUTO,
         )
 
     # ---- "Run on this phone": the on-device presets (OnDeviceFlow of the Model manager) ------------------
@@ -1047,7 +1071,7 @@ class WelcomeScreen(Screen):
             on_select=lambda e: self.set_target_language(e.control.value),
             on_text_change=lambda e: self.set_target_language(e.control.text),
         )
-        return ft.Column(
+        return self._scroll_page(
             [
                 ft.Text(STEP_TITLES["language_glossary"], theme_style=ft.TextThemeStyle.HEADLINE_SMALL),
                 ft.Text("Select how glossary extraction runs when you translate", theme_style=ft.TextThemeStyle.BODY_SMALL),
@@ -1058,7 +1082,6 @@ class WelcomeScreen(Screen):
                 ft.Text(NOTE, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT),
             ],
             spacing=10,
-            scroll=ft.ScrollMode.AUTO,
         )
 
     def set_target_language(self, value: Any) -> str:
@@ -1097,7 +1120,7 @@ class WelcomeScreen(Screen):
             self._permission_check = call_handler(self._ask_missing_permissions)
         elif self.on_permission_status is not None and self._permission_check is None:
             self._permission_check = call_handler(self.refresh_permissions)
-        return ft.Column(rows, spacing=10, scroll=ft.ScrollMode.AUTO)
+        return self._scroll_page(rows, spacing=10)
 
     async def _ask_missing_permissions(self) -> None:
         """The Permissions page's first visit asks the dialogs itself, notifications then (Android) the battery
@@ -1109,7 +1132,7 @@ class WelcomeScreen(Screen):
                              ("battery", self.on_request_battery if self.is_android else None)):
             if handler is None or self.permission_state.get(key) or self.flow.step_id != "permissions":
                 continue  # nothing to ask, already granted, or the user moved on
-            await self._ask_permission(handler)
+            await self._ask_permission(handler, key)
 
     def _permission_control(self, key: str, granted_label: str, button_label: str,
                             handler: Optional[Callable[[], Any]]) -> ft.Control:
@@ -1117,15 +1140,21 @@ class WelcomeScreen(Screen):
             return ft.Row([ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.PRIMARY), ft.Text(granted_label)],
                           key=f"welcome-granted-{key}")
         button = ft.FilledTonalButton(content=button_label, key=f"welcome-ask-{key}",
-                                      on_click=lambda e: call_handler(self._ask_permission, handler))
+                                      on_click=lambda e: call_handler(self._ask_permission, handler, key))
         error = self.permission_state.get(f"{key}_error")
         if not error:
             return button
-        # the request could not be made (Windows: the notification service did not answer): say so, never silence
-        return ft.Column([button, ft.Text(str(error), theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ERROR,
-                                          key=f"welcome-error-{key}")], spacing=4, tight=True)
+        # the request could not be made (Windows: the notification service did not answer) or it left the permission
+        # off: say so, never silence; the system settings are one tap away where the app can open them
+        lines: list[ft.Control] = [button, ft.Text(str(error), theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                                   color=ft.Colors.ERROR, key=f"welcome-error-{key}")]
+        opener = self.on_open_settings.get(key)
+        if opener is not None:
+            lines.append(ft.TextButton(content="Open system settings", key=f"welcome-settings-{key}",
+                                       on_click=lambda e: call_handler(opener)))
+        return ft.Column(lines, spacing=4, tight=True)
 
-    async def _ask_permission(self, handler: Optional[Callable[[], Any]]) -> None:
+    async def _ask_permission(self, handler: Optional[Callable[[], Any]], key: Optional[str] = None) -> None:
         if handler is not None:
             try:
                 result = handler()
@@ -1133,12 +1162,26 @@ class WelcomeScreen(Screen):
                     await result
             except Exception:
                 log.exception("permission request failed")
+        if key in PERMISSION_STILL_OFF and handler is not None:
+            self._permissions_requested.add(key)
         await self.refresh_permissions()
+
+    def _with_still_off_notes(self, state: dict) -> dict:
+        """A permission asked for here that is still off, with no reason from the system, gets the "still off"
+        note (Flet Mini: the button looked dead because nothing on the page changed)."""
+        if not state:
+            return state
+        out = dict(state)
+        for key in self._permissions_requested:
+            if not out.get(key) and not out.get(f"{key}_error"):
+                out[f"{key}_error"] = PERMISSION_STILL_OFF[key]
+        return out
 
     async def refresh_permissions(self) -> None:
         """Read the real grants; re-render step 4 only when they changed."""
         try:
             state = dict(await self.on_permission_status() or {}) if self.on_permission_status else {}
+            state = self._with_still_off_notes(state)
         except Exception:
             log.exception("permission status failed")
             state = {}
