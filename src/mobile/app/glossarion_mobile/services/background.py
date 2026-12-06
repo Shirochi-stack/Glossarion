@@ -510,7 +510,10 @@ class BackgroundExecution:
         self._notification_asked_now = True
         if self.is_ios or self.is_desktop:
             if self.notifications is not None:
-                await self.notifications.ensure_init()
+                try:
+                    await self.notifications.ensure_init(retry=True)  # a request asks again after a failed set-up
+                except TypeError:  # a stand-in without ``retry``
+                    await self.notifications.ensure_init()
             status = str((await self.notification_status()).get("status") or "")
         elif self.is_android:
             status = await self._request_permission("NOTIFICATION")

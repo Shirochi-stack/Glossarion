@@ -385,6 +385,8 @@ class AccountsProfilesFeature:
         background = getattr(getattr(app, "jobs", None), "background", None)
         if background is not None:
             screen.on_request_notifications = lambda: self.request_notifications(background)
+            if callable(getattr(background, "open_notification_settings", None)):
+                screen.on_open_settings["notifications"] = background.open_notification_settings
             if getattr(background, "is_android", False):
                 screen.on_request_battery = lambda: self.request_battery(background)
             screen.on_permission_status = lambda: self.permission_status(background)

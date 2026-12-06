@@ -52,10 +52,11 @@ def test_output_row_style_is_sized_from_the_chat_column():
     assert responsive.output_row_style(860) == "full"
     assert responsive.output_row_style(860, text_scale=1.3) == "icons"  # labels need ~880 dp at 130%
     assert responsive.output_row_style(860, text_scale=1.6) == "chip"
-    # window -> chat column: the tablet sidebar (300 / 320 dp) and the 760 / 860 dp caps count
+    # window -> chat column: the tablet sidebar (300 / 320 dp) and the 760 / 860 dp caps count; a desktop window's
+    # chat fills the main area (1300 - 320 dp sidebar, owner 2026-12-06)
     cases = {320: (320, "chip"), 412: (412, "chip"), 599: (599, "chip"), 600: (600, "icons"),
              899: (760, "icons"), 900: (600, "icons"), 1000: (700, "icons"), 1150: (850, "full"),
-             1300: (860, "full")}
+             1300: (980, "full")}
     for window, (column, style) in cases.items():
         layout = responsive.layout_for(window)
         assert (layout.chat_width, layout.output_row) == (column, style), window

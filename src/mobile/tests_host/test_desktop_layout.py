@@ -85,17 +85,19 @@ def test_phone_and_foldable_layouts_are_unchanged():
     assert tablet.sidebar_width == 300 and tablet.side_panel_width == 380 and not tablet.wide
     assert phone.content_max_width is None and large.content_max_width is None and tablet.content_max_width is None
     wide = responsive.layout_for(1300)
-    assert wide.sidebar_width == 320 and wide.chat_width == 860 and wide.output_row == "full"
+    # desktop windows: the chat fills the main area (owner 2026-12-06: it "doesn't fully expand on desktop")
+    assert wide.sidebar_width == 320 and wide.chat_max_width is None and wide.output_row == "full"
 
 
 def test_extra_wide_layout_uses_more_room():
     xl = responsive.layout_for(1800)
     assert xl.size_class is SizeClass.EXTRA_WIDE and xl.wide and xl.persistent_sidebar
     assert xl.sidebar_width == tokens.SIZES["sidebar_extra_wide"] == 340
-    assert xl.chat_width == tokens.SIZES["chat_max_extra_wide"] > responsive.layout_for(1300).chat_width
+    assert xl.chat_max_width is None and xl.chat_width > responsive.layout_for(1300).chat_width
     assert xl.gutter == 32 and xl.output_row == "full"
-    assert responsive.content_max_width(SizeClass.WIDE) == tokens.SIZES["content_max_wide"]
-    assert responsive.content_max_width("extra_wide") == tokens.SIZES["content_max_extra_wide"]
+    # screen bodies fill the main area on every class (owner 2026-12-06: Tools "doesn't fully expand")
+    assert responsive.content_max_width(SizeClass.WIDE) is None
+    assert responsive.content_max_width("extra_wide") is None
     assert responsive.content_max_width(SizeClass.TABLET) is None
     assert responsive.master_width(SizeClass.WIDE) < responsive.master_width(SizeClass.EXTRA_WIDE)
 
@@ -392,9 +394,14 @@ def test_shell_and_chat_at_each_width(app_env, name):
             assert responsive.current_size_class() is shell.size_class
             await _UF._wait(lambda: app.chat_view.bound)
             chat = shell.chat_layout()
-            expected = {"phone": (False, 412.0), "foldable": (True, 700.0), "large": (True, 860.0),
-                        "extra_large": (True, 960.0)}[name]
-            assert (shell.tablet, chat.chat_width) == expected
+            # desktop windows: the chat fills the main area (no 860 / 960 dp column)
+            expected = {"phone": (False, 412.0), "foldable": (True, 700.0), "large": (True, None),
+                        "extra_large": (True, None)}[name]
+            assert shell.tablet == expected[0]
+            if expected[1] is None:
+                assert chat.chat_max_width is None and chat.chat_width > 860
+            else:
+                assert chat.chat_width == expected[1]
             if shell.tablet:
                 assert shell.sidebar.width == {"foldable": 300, "large": 320, "extra_large": 340}[name]
                 assert shell.side_panel.pin_button.visible == (name in ("large", "extra_large"))
@@ -455,19 +462,19 @@ def test_library_and_welcome_at_each_width(app_env, name):
             await app.navigate("/library")
             library = app.shell.top_screen
             assert type(library).__name__ == "LibraryScreen"
-            # desktop windows: the Library stops at the content max, centred (main area = window - sidebar)
-            assert _width_box(library) == (name == "extra_large" or (name == "large" and 1300 - 320 > 1040))
+            # the Library fills the main area on every width (no content max any more)
+            assert not _width_box(library)
             await app.navigate("/welcome")
             welcome = app.shell.top_screen
             if type(welcome).__name__ != "WelcomeScreen":
                 pytest.skip("welcome flow not installed")
-            # a centred bordered card on desktop windows; the phone column elsewhere
+            # a centred column on desktop windows, on the page background (no card); the phone column elsewhere
             assert _width_box(welcome) == (name in ("foldable", "large", "extra_large"))
-            if _width_box(welcome):  # 880 dp, growing with the window (Flet Mini: fill a large display)
+            if _width_box(welcome):  # 70 % of the window, never below 880 dp, no upper cap
                 from glossarion_mobile.ui.screens import welcome as W
 
-                assert welcome.width_box.card
-                expected = max(W.WELCOME_CARD_MIN, min(W.WELCOME_CARD_MAX, (WIDTHS[name] - 48) * W.WELCOME_CARD_SHARE))
+                assert not welcome.width_box.card
+                expected = max(W.WELCOME_CARD_MIN, min(W.WELCOME_CARD_MAX, WIDTHS[name] * W.WELCOME_CARD_SHARE))
                 assert welcome.width_box.max_width == pytest.approx(expected)
         finally:
             await _UF._stop(app)
@@ -492,9 +499,9 @@ def test_resizing_switches_layouts_live(app_env):
             assert app.shell.sidebar.width == 340
             await app.navigate("/library")
             library = app.shell.top_screen
-            assert _width_box(library)
+            assert not _width_box(library)  # screen bodies fill the main area on desktop windows
             await session.dispatch_event(page._i, "resize", {"width": 1250, "height": 800})  # inside the wide class
-            assert not library.width_box.capped  # 1250 - 320 dp is narrower than the cap: it fills again
+            assert not _width_box(library)
         finally:
             await _UF._stop(app)
 

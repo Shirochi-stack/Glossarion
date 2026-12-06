@@ -86,6 +86,14 @@ def is_desktop_build(page: Any) -> bool:
     return os.environ.get("FLET_PLATFORM", "").strip().lower() == platform
 
 
+def is_source_run(page: Any) -> bool:
+    """Flet Mini run from source (launch_Flet_Mini.bat / .sh): the window is Flet's stock desktop client, which
+    holds no Dart side of the in-repo extension, so the built app's OS notifications cannot be posted."""
+    platform = desktop_platform(page)
+    return bool(platform and os.environ.get("GLOSSARION_FLET_MINI")
+                and os.environ.get("FLET_PLATFORM", "").strip().lower() != platform)
+
+
 def window_title(page: Any) -> str:
     """The window title: "Glossarion" everywhere, the desktop builds included (the owner wants no "Mobile"
     wording on the desktop; [tool.flet] product is "Glossarion" too)."""
@@ -318,8 +326,58 @@ def _user32() -> Any:
         return None
 
 
+def window_pids() -> set:
+    """The processes whose runner window is ours: this one (the built app runs Python inside the runner) and its
+    children (Flet Mini from source: ``flet_desktop`` starts Flet's own client as a child process, whose window
+    the app never found, so it was never placed or centred: "window placed: None")."""
+    pids = {os.getpid()}
+    parents = _process_parents()
+    grew = True
+    while grew:  # every descendant (``flet.exe`` is a child; its own helpers would be grandchildren)
+        children = {pid for pid, parent in parents.items() if parent in pids} - pids
+        pids |= children
+        grew = bool(children)
+    return pids
+
+
+def _process_parents() -> dict:
+    """Windows: ``{pid: parent pid}`` of every process (a Toolhelp snapshot, ctypes only: the app's venv has no
+    psutil); {} elsewhere or when it cannot be read."""
+    if os.name != "nt":
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                        ("szExeFile", ctypes.c_wchar * 260)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+            return {}
+        out: dict = {}
+        try:
+            entry = Entry()
+            entry.dwSize = ctypes.sizeof(Entry)
+            ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while ok:
+                out[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snapshot)
+        return out
+    except Exception:
+        return {}
+
+
 def own_window(user32: Any = None) -> Optional[int]:
-    """This process's Flutter runner window (the app runs Python inside the runner process), else None."""
+    """This app's Flutter runner window (in this process, or a child process for a source run), else None."""
     user32 = user32 or _user32()
     if user32 is None:
         return None
@@ -331,13 +389,13 @@ def own_window(user32: Any = None) -> Optional[int]:
         from ctypes import wintypes
 
         found: list = []
-        pid = os.getpid()
+        pids = window_pids()
         proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def visit(hwnd: Any, _param: Any) -> bool:
             owner = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-            if owner.value == pid:
+            if owner.value in pids:
                 name = ctypes.create_unicode_buffer(64)
                 user32.GetClassNameW(hwnd, name, 64)
                 if name.value == RUNNER_WINDOW_CLASS:

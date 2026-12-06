@@ -126,7 +126,8 @@ def test_text_scale_probe_math_and_effective_scale():
 
 def test_layout_follows_the_side_panel_and_the_wide_class():
     wide = responsive.layout_for(1300)
-    assert wide.wide and wide.chat_width == 860 and wide.output_row == "full" and not wide.side_panel
+    # desktop windows: the chat fills the main area (1300 - 320 dp sidebar; no 860 dp column, owner 2026-12-06)
+    assert wide.wide and wide.chat_width == 1300 - 320 and wide.output_row == "full" and not wide.side_panel
     panel = responsive.layout_for(1300, side_panel=True)
     assert panel.chat_width == 1300 - 320 - 380 and panel.side_panel and panel.size_class is wide.size_class
     assert panel.output_row == "icons"  # 600 dp column: the labelled toggles no longer fit

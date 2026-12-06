@@ -39,8 +39,12 @@ class MasterDetail:
         master_width: float = MASTER_WIDTH,
         key: str = "md",
         fluid: bool = False,
+        collapse_empty: bool = False,
     ) -> None:
         self.master = master
+        #: two panes, nothing shown yet: the list takes the whole width and the detail pane (its placeholder) is
+        #: left out until ``show_detail`` (owner 2026-12-06, Flet Mini Settings: no empty right pane)
+        self.collapse_empty = bool(collapse_empty)
         self.placeholder = placeholder or ft.Container()
         self.master_width = float(master_width)
         #: the list pane follows the main area on every resize (``responsive.master_width(room=...)``), so the
@@ -88,6 +92,11 @@ class MasterDetail:
 
     # ---- layout --------------------------------------------------------------------------------
 
+    @property
+    def collapsed(self) -> bool:
+        """Two panes with nothing in the detail and ``collapse_empty``: the list alone, full width."""
+        return self.two_pane and self.collapse_empty and self.detail is None
+
     def _layout(self) -> None:
         if self.two_pane:
             self.master_pane.content = self.master
@@ -96,6 +105,15 @@ class MasterDetail:
         else:
             self.master_pane.content = None
             self.control.content = self.master
+        self._apply_collapse()
+
+    def _apply_collapse(self) -> None:
+        collapsed = self.collapsed
+        self.detail_pane.visible = not collapsed
+        self.master_pane.width = None if collapsed else self.master_width
+        self.master_pane.expand = True if collapsed else None
+        # the full-width list sits on the page background; beside a detail it keeps its pane colour
+        self.master_pane.bgcolor = None if collapsed else ft.Colors.SURFACE_CONTAINER_LOW
 
     def set_master_width(self, width: float) -> bool:
         """The list pane's width (``responsive.master_width`` follows the size class); True when it changed."""
@@ -103,7 +121,8 @@ class MasterDetail:
         if width == self.master_width:
             return False
         self.master_width = width
-        self.master_pane.width = width
+        if not self.collapsed:
+            self.master_pane.width = width
         self._push()
         return True
 
@@ -156,6 +175,7 @@ class MasterDetail:
         self.actions_row.controls = list(actions)
         self.header.visible = True
         self.switcher.content = ft.Container(content=content, expand=True, key=f"{self.key}-detail-{self.shown}")
+        self._apply_collapse()
         self._push()
         return True
 
@@ -170,6 +190,7 @@ class MasterDetail:
         self.header.visible = False
         self.actions_row.controls = []
         self.switcher.content = self.placeholder
+        self._apply_collapse()
         self._push()
 
     def dispose(self) -> None:

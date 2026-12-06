@@ -60,6 +60,9 @@ WEB_METHODS = ("web_open", "web_load", "web_eval", "web_title", "web_close", "we
 #: ``NativeBridge.notification_error`` when Windows' notification service did not answer (``toast_probe``)
 NOTIFICATION_SERVICE_SILENT = ("Windows' notification service is not answering, so notifications were not turned "
                                "on (asking would freeze the window). Try again later.")
+#: ``NativeBridge.notification_error`` in Flet Mini run from source (``desktop_window.is_source_run``)
+NOTIFICATIONS_NEED_BUILD = ("Notifications work in the installed Flet Mini app. launch_Flet_Mini runs Flet's own "
+                            "window, which cannot show system notifications.")
 
 
 def to_plain(value: Any, _depth: int = 0) -> Any:
@@ -611,6 +614,13 @@ class NativeBridge:
         # (jobs.progress / jobs.done / jobs.action); iOS and macOS ask for permission here.
         kwargs: dict = {"request_permission": True}
         self.notification_error = ""
+        if self.desktop:
+            from glossarion_mobile import desktop_window
+
+            if desktop_window.is_source_run(self.page):
+                # the stock client answers nothing useful (the button looked dead): say why instead
+                self.notification_error = NOTIFICATIONS_NEED_BUILD
+                return False
         if self.desktop and self.desktop_platform == "windows":
             from glossarion_mobile.services import toast_probe
 

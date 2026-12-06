@@ -178,9 +178,13 @@ class JobNotifications:
         #: The last post: {"id", "channel", "title", "ok"} (Settings › Notifications and Diagnostics show it).
         self.last_result: Optional[dict] = None
 
-    async def ensure_init(self) -> bool:
+    async def ensure_init(self, *, retry: bool = False) -> bool:
         """Create the channels once (iOS also asks for permission here). Not started because the system did not
-        answer (``NativeBridge.notification_error``, Windows): asked again by the next call."""
+        answer (``NativeBridge.notification_error``, Windows): asked again by the next call. ``retry`` (the user
+        pressed "Allow notifications"): a set-up that failed before is asked again instead of answering its
+        cached False (Flet Mini: the button did nothing after the first try failed)."""
+        if retry and self._initialised is False:
+            self._initialised = None
         if self._initialised is None:
             try:
                 self._initialised = bool(await self.native.init_notifications())
