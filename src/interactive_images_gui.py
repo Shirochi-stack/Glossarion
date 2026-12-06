@@ -300,7 +300,7 @@ def _stay_above(window, owner_widget):
         pass
 
 
-OPENING_LABEL = "⏳ Opening…"
+OPENING_LABEL = "Opening…"   # no emoji: a colour emoji is wider than Qt measures it and was clipped
 
 
 def _open_with_feedback(button, owner, attr, open_window):
@@ -318,7 +318,10 @@ def _open_with_feedback(button, owner, attr, open_window):
         open_window()
         return
     label = button.text()
+    min_width = button.minimumWidth()
+    button.setMinimumWidth(max(min_width, button.width()))   # keep the button's size: the label never clips
     button.setText(OPENING_LABEL)
+    button.setMinimumWidth(max(min_width, button.width(), button.sizeHint().width()))
     button.repaint()   # paint now: the window is built before the event loop paints again
 
     def run():
@@ -327,6 +330,7 @@ def _open_with_feedback(button, owner, attr, open_window):
         finally:
             try:
                 button.setText(label)
+                button.setMinimumWidth(min_width)
             except RuntimeError:   # the panel closed meanwhile
                 pass
     QTimer.singleShot(0, run)
