@@ -120,7 +120,8 @@ class ToolsHubScreen(Screen):
             opacity=0.55 if reason else 1.0,
             on_click=None if reason else (lambda e, t=tile: self.open(t)),
             ink=reason is None,
-            col={"xs": 12, "sm": 6, "md": 4, "lg": 3},
+            # the hub fills the main area on desktop (no content max): six to a row from 1200 dp of room
+            col={"xs": 12, "sm": 6, "md": 4, "lg": 3, "xl": 2},
             key=f"tile-{tile.key}",
         )
         self.tiles[tile.key] = container

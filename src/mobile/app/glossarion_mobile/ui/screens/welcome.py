@@ -95,9 +95,10 @@ OTHER_SIGN_INS = SIGN_INS[1:]
 KEYLESS = (("authchatgpt", "ChatGPT web chat"), ("authnd", "NVIDIA free models"))
 #: the Halgakos logo beside the step-1 title (was 96 dp above it)
 WELCOME_LOGO = 56
-#: the desktop card (``WelcomeScreen.content_width``): 880 dp, growing to 92 % of the window up to 1680 dp
-#: (owner, Flet Mini: 70 % up to 1240 dp still left the card "restricted to a narrow area")
-WELCOME_CARD_MIN, WELCOME_CARD_SHARE, WELCOME_CARD_MAX = 880, 0.92, 1680
+#: the desktop Welcome column (``WelcomeScreen.content_width``): 70 % of the window, never below 880 dp, with no
+#: upper cap (owner, Flet Mini: the old 1240 dp cap kept it under 70 % on a large display, "restricted to a
+#: narrow area"); it sits on the page background, no card (owner: "blend with the background on desktop")
+WELCOME_CARD_MIN, WELCOME_CARD_SHARE, WELCOME_CARD_MAX = 880, 0.7, float("inf")
 #: a desktop page's room on the right for its scrollbar, which stays visible there (``theme``: thumb 8 dp)
 #: and was drawn over the text and the buttons of the last column
 SCROLLBAR_GUTTER = 16
@@ -165,11 +166,11 @@ __all__ = [
 
 
 class WelcomeScreen(Screen):
-    #: a centred card on desktop windows instead of a phone column stretched across the window; it grows with the
-    #: window (most of a large display, never edge to edge; owner, Flet Mini: the first page "didn't auto fill
-    #: for my display") from 880 dp up to the extra-wide content max
+    #: a centred column on desktop windows instead of a phone column stretched across the window; it grows with
+    #: the window (owner, Flet Mini: the first page "didn't auto fill for my display"): 70 %, from 880 dp up.
+    #: No card: it blends with the page background (owner 2026-12-06)
     content_width = FluidCap(WELCOME_CARD_MIN, WELCOME_CARD_SHARE, WELCOME_CARD_MAX)
-    content_card = True
+    content_card = False
     title = "Welcome"
 
     def __init__(

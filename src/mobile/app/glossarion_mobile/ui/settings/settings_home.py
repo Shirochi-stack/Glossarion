@@ -253,6 +253,7 @@ class SettingsHome(HubScreen):
             master_width=master_width(surface.size_class(self.ctx.page), surface.main_width(self.ctx.page)),
             key="settings-md",
             fluid=True,
+            collapse_empty=True,  # until a section opens, the categories take the whole width (no empty pane)
         )
         self._shortcut_hint()
         self._nav_style(two_pane)

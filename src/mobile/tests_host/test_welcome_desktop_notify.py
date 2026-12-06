@@ -1,8 +1,12 @@
 """Owner 2026-12-06 (Flet Mini on Windows): "flet mini on desktop welcome screen is still restricted to a narrow area
 and a scroll bar overlapping its text area. the allow notifications button also still doesn't do anything".
 
-1. The Welcome card grows to 92 % of the window (up to 1680 dp), and a desktop page keeps a gutter on the right
-   for its always-visible scrollbar (inside the scrolling view). Phones keep the plain scrolling column.
+1. The Welcome column takes 70 % of the window with no upper cap (the old 1240 dp cap kept it narrower on a
+   large display) and sits on the page background, no card ("blend with the background on desktop"); a desktop
+   page keeps a gutter on the right for its always-visible scrollbar (inside the scrolling view). Phones keep the
+   plain scrolling column.
+3. The window is centred (or put back) from source too: Flet's own client is a child process whose window the
+   placement never found ("window placed: None").
 2. "Allow notifications": a request asks the set-up again after a failed try (it answered the cached False);
    Flet Mini run from source (launch_Flet_Mini: Flet's stock window, no Dart side of the extension) says it
    cannot show notifications; a request that leaves notifications off without a reason says so, with
@@ -57,11 +61,35 @@ def keys(root) -> set:
 # ---- 1. layout ----------------------------------------------------------------------------------------------
 
 
-def test_the_card_takes_most_of_a_large_window():
+def test_the_column_takes_70_percent_of_any_window_and_blends_in():
     cap = WelcomeScreen.content_width
     assert cap(800) == W.WELCOME_CARD_MIN  # a small window: the phone column
-    assert cap(1500) == pytest.approx(1500 * 0.92)
-    assert cap(3000) == W.WELCOME_CARD_MAX == 1680
+    assert cap(1500) == pytest.approx(1500 * 0.7)
+    assert cap(3800) == pytest.approx(3800 * 0.7)  # a large display: still 70 % (was capped at 1240 dp)
+    assert WelcomeScreen.content_card is False
+
+
+def test_the_window_lookup_takes_child_processes(monkeypatch):
+    """Flet Mini from source: the window belongs to Flet's client, a child of the Python process."""
+    import os
+
+    from glossarion_mobile import desktop_window
+
+    me = os.getpid()
+    tree = {me: 1, 4242: me, 4343: 4242, 999: 1}  # flet.exe is a child; its helper a grandchild; 999 is not ours
+    monkeypatch.setattr(desktop_window, "_process_parents", lambda: tree)
+    assert desktop_window.window_pids() == {me, 4242, 4343}
+
+
+def test_the_process_snapshot_reads_this_process():
+    import os
+
+    from glossarion_mobile import desktop_window
+
+    if os.name != "nt":
+        pytest.skip("Windows only")
+    parents = desktop_window._process_parents()
+    assert parents.get(os.getpid()) == os.getppid()
 
 
 def test_desktop_pages_keep_a_gutter_for_the_scrollbar(desktop):
@@ -84,6 +112,36 @@ def test_every_scrolling_welcome_page_has_the_gutter_on_a_desktop(desktop):
     for step in ("sign_in", "language_glossary", "permissions"):
         screen.go(step)
         assert "welcome-scroll-gutter" in keys(screen.page_area.content), step
+
+
+def test_settings_list_takes_the_whole_width_until_a_section_opens():
+    """Owner 2026-12-06: Settings kept an empty "Choose a section" pane beside the categories."""
+    from glossarion_mobile.ui.components.master_detail import MasterDetail
+
+    md = MasterDetail(ft.Text("categories"), two_pane=True, master_width=420, collapse_empty=True)
+    assert md.collapsed and not md.detail_pane.visible
+    assert md.master_pane.width is None and md.master_pane.expand
+    md.show_detail("Appearance", ft.Text("page"))
+    assert not md.collapsed and md.detail_pane.visible and md.master_pane.width == 420
+    md.set_master_width(440)
+    assert md.master_pane.width == 440
+    md.clear_detail()
+    assert md.collapsed and md.master_pane.width is None
+    plain = MasterDetail(ft.Text("list"), two_pane=True, master_width=420)  # other screens keep the placeholder
+    assert not plain.collapsed and plain.detail_pane.visible and plain.master_pane.width == 420
+
+
+def test_desktop_bodies_and_chat_fill_the_main_area():
+    """Owner 2026-12-06: Tools and the chat "don't fully expand on desktop"."""
+    from glossarion_mobile.ui import responsive
+    from glossarion_mobile.ui.responsive import SizeClass
+
+    for width in (1300, 1800, 3000):
+        layout = responsive.layout_for(width)
+        assert layout.content_max_width is None and layout.chat_max_width is None
+        assert layout.chat_width == width - layout.sidebar_width
+    assert responsive.layout_for(1000).chat_max_width == 860  # a tablet keeps its column
+    assert responsive.content_max_width(SizeClass.EXTRA_WIDE) is None
 
 
 # ---- 2. Allow notifications ---------------------------------------------------------------------------------

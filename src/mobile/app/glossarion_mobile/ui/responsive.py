@@ -164,23 +164,20 @@ def _sidebar_width(size_class: SizeClass) -> int:
 
 
 def _chat_max(size_class: SizeClass) -> Optional[int]:
-    if size_class is SizeClass.PHONE:
+    """The chat column's cap: a phone fills the screen, a large phone / foldable / tablet keeps a centred column,
+    and a desktop window (the wide classes) fills the main area too (owner 2026-12-06, Flet Mini: the chat
+    "doesn't fully expand on desktop")."""
+    if size_class in (SizeClass.PHONE, SizeClass.WIDE, SizeClass.EXTRA_WIDE):
         return None
     if size_class is SizeClass.LARGE_PHONE:
         return SIZES["large_phone_chat_max"]
-    if size_class is SizeClass.EXTRA_WIDE:
-        return SIZES["chat_max_extra_wide"]
     return SIZES["chat_max"]
 
 
 def content_max_width(size_class: Any) -> Optional[int]:
-    """The widest a screen body grows in the main area (centred beyond it); None below 1200 dp, where
-    bodies fill the main area as before."""
-    value = str(getattr(size_class, "value", size_class) or "")
-    if value == SizeClass.EXTRA_WIDE.value:
-        return SIZES["content_max_extra_wide"]
-    if value == SizeClass.WIDE.value:
-        return SIZES["content_max_wide"]
+    """The widest a screen body grows in the main area: no cap on any class (owner 2026-12-06, Flet Mini: Tools
+    and the other screens "don't fully expand on desktop"; they were centred at 1040 / 1240 dp). Screens with
+    their own cap (Welcome: 70 % of the window; a Settings section page) keep it."""
     return None
 
 
