@@ -1104,6 +1104,13 @@ class RunEnvMixin:
         engine's own ``find_glossary_file``. Nothing is loaded or changed. ``source_path``: the book's source
         file (default: the one recorded in the output folder)."""
         from TransateKRtoEN import find_glossary_file
+        source_path, settings = self._book_glossary_inputs(output_dir, source_path)
+        return find_glossary_file(output_dir, source_path=source_path or None, settings=settings)
+
+    def _book_glossary_inputs(self, output_dir, source_path=None):
+        """``(source_path, settings)`` for ``find_glossary_file``: the cheap part of ``_resolve_book_glossary``
+        (reads this window's settings, so it runs on the GUI thread); the folder scan can then run on a worker
+        thread (``interactive_images_core.book_glossary_lookup``)."""
         if not source_path:
             try:
                 from library_core import _read_source_epub_pointer
@@ -1120,7 +1127,7 @@ class RunEnvMixin:
             'GLOSSARY_SOURCE_PATH': str(source_path or ''),
             'MANUAL_GLOSSARY': self._resolve_glossary_for_env(str(source_path or '')),
         }
-        return find_glossary_file(output_dir, source_path=source_path or None, settings=settings)
+        return source_path, settings
 
     def _get_environment_variables(self, epub_path, api_key):
         """Get all environment variables for translation/glossary"""

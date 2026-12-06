@@ -132,11 +132,11 @@ def test_cancelled_all_mode_chunk_preserves_completed_types(run_refinement, canc
     progress = run_refinement.progress()
     assert_completed(progress, TYPES[:2])
     for entry_type in TYPES[2:]:
-        assert progress[f"type::{entry_type}"]["status"] == "in_progress"
+        assert progress[f"type::{entry_type}"]["status"] == "not_refined"
         assert progress[f"type::{entry_type}"]["completed_chunks"] == 0
         assert progress[f"type::{entry_type}"]["total_chunks"] == 1
     aggregate = progress[f"all::{','.join(TYPES)}"]
-    assert aggregate["status"] == "in_progress"
+    assert aggregate["status"] == "not_refined"
     assert aggregate["completed_chunks"] == 1
     assert aggregate["total_chunks"] == 2
 
@@ -175,7 +175,7 @@ def test_provider_user_stop_is_cancellation_without_local_stop_flag(run_refineme
     progress = run_refinement.progress()
     assert_completed(progress, TYPES[:2])
     for entry_type in TYPES[2:]:
-        assert progress[f"type::{entry_type}"]["status"] == "in_progress"
+        assert progress[f"type::{entry_type}"]["status"] == "not_refined"
 
 
 def test_stop_without_completed_types_preserves_original_glossary(run_refinement):
@@ -236,7 +236,7 @@ def test_type_spanning_cancelled_chunk_keeps_its_original_entries(run_refinement
     assert next(e for e in result if e["type"] == "item") == entry("item", refined=True)
     progress = run_refinement.progress()
     assert_completed(progress, ["item"])
-    assert progress["type::terms"]["status"] == "in_progress"
+    assert progress["type::terms"]["status"] == "not_refined"
     assert progress["type::terms"]["completed_chunks"] == 1
     assert progress["type::terms"]["total_chunks"] == 2
     for entry_type in TYPES[2:]:
@@ -283,7 +283,7 @@ def test_parallel_success_is_collected_after_another_request_stops(
     assert by_type["character"] == entry("character")
     progress = run_refinement.progress()
     assert_completed(progress, ["terms"])
-    assert progress["type::character"]["status"] == "in_progress"
+    assert progress["type::character"]["status"] == "not_refined"
 
 
 def test_cancellation_leaves_previously_completed_types_unchanged(run_refinement):
@@ -312,4 +312,4 @@ def test_cancellation_leaves_previously_completed_types_unchanged(run_refinement
     for entry_type, saved in previously_completed.items():
         assert progress[f"type::{entry_type}"] == saved
     for entry_type in TYPES[2:]:
-        assert progress[f"type::{entry_type}"]["status"] == "in_progress"
+        assert progress[f"type::{entry_type}"]["status"] == "not_refined"

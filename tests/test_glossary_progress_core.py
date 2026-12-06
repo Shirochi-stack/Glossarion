@@ -358,6 +358,22 @@ def _gp_snapshot(gp_dialog, work):
     return rows, labels
 
 
+GP_HEADER = ("<span style='color:#52b788; font-size:11pt; font-weight:bold;'>Glossary Extraction Progress</span>"
+             "<span style='color:#7a8a9e; font-size:8pt; font-style:italic;'> &nbsp;·&nbsp; Balanced / Full auto "
+             "modes</span>")
+
+
+def _approved_header(snapshot):
+    """Owner 2026-12-06: "our glossary progress manager has 3 lines, make it more concise and merge into one. book
+    title line is not needed there": the frozen title, mode note and 📖 book-title labels become one header label."""
+    rows, labels = snapshot
+    kept = [label for label in labels if label != "Glossary Extraction Progress"
+            and not label.startswith("ℹ️ Tracks Balanced") and not label.startswith("📖 ")]
+    if len(kept) != len(labels):
+        kept = sorted(kept + [GP_HEADER])
+    return rows, kept
+
+
 @pytest.mark.parametrize("remove_progress", (False, True))
 def test_glossary_progress_dialog_matches_frozen_desktop(remove_progress, gp_fixture, tmp_path):
     snapshots = []
@@ -366,7 +382,7 @@ def test_glossary_progress_dialog_matches_frozen_desktop(remove_progress, gp_fix
         snapshots.append(_gp_snapshot(gp_dialog, work))
         gp_dialog.hide()
         data["dialog"].hide()
-    assert snapshots[0] == snapshots[1]
+    assert _approved_header(snapshots[0]) == snapshots[1]
     assert snapshots[0][0][0], "no rows"
 
 
@@ -430,7 +446,7 @@ def test_glossary_progress_actions_match_frozen_desktop(action, gp_fixture, tmp_
     assert current == results[0][1]
     # owner fix 2026-10-17: the removed Minimal pass row now disappears at once; the frozen
     # desktop left it on screen until a restart.
-    legacy_rows, legacy_labels = results[0][2]
+    legacy_rows, legacy_labels = _approved_header(results[0][2])
     if action == "remove":
         legacy_rows = [[row for row in rows if not row[0].startswith("Minimal")] for rows in legacy_rows]
         assert not any(row[0].startswith("Minimal") for rows in results[1][2][0] for row in rows)

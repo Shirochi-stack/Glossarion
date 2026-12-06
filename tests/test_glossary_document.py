@@ -1323,7 +1323,9 @@ def test_moved_blocks_are_verbatim():
 
 
 def test_glossary_manager_changed_only_in_rewired_spans():
-    legacy = _git_text("src/GlossaryManager_GUI.py").split("\n")
+    from parity.approved_changes import apply_to_source  # owner-approved changes since the freeze
+
+    legacy = apply_to_source("src/GlossaryManager_GUI.py", _git_text("src/GlossaryManager_GUI.py")).split("\n")
     current = _current_text("GlossaryManager_GUI.py").split("\n")
     li = ci = 0
     for start, end, n_new in REWIRE_SPANS:

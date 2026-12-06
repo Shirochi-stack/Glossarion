@@ -8942,6 +8942,33 @@ APPROVED = (
         "source": _OPENAI_ENDPOINT_TYPE_SETTING,
         "values": {},
     },
+    {
+        "date": "2026-12-06",
+        "what": "Dynamic request splitting (glossary_enable_chapter_split / GLOSSARY_ENABLE_CHAPTER_SPLIT) is on by "
+                "default on desktop and mobile; no migration",
+        "source": {
+            path: [
+                ("config.get('glossary_enable_chapter_split', False)", "config.get('glossary_enable_chapter_split', True)"),
+                ("glossary_enable_chapter_split_checkbox.setChecked(False)",
+                 "glossary_enable_chapter_split_checkbox.setChecked(True)"),
+                ("'glossary_enable_chapter_split',\n            False,", "'glossary_enable_chapter_split',\n            True,"),
+                ('os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "0")', 'os.getenv("GLOSSARY_ENABLE_CHAPTER_SPLIT", "1")'),
+                ("'glossary_enable_chapter_split': {'default': False,\n     'default_source': 'dialog',\n     "
+                 "'dialog_default': False,",
+                 "'glossary_enable_chapter_split': {'default': True,\n     'default_source': 'dialog',\n     "
+                 "'dialog_default': True,"),
+            ]
+            for path in ("src/GlossaryManager_GUI.py", "src/translator_gui.py", "src/run_env.py",
+                         "src/async_batch_core.py", "src/async_api_processor.py",   # async_batch_core's frozen source
+                         "src/GlossaryManager.py", "src/extract_glossary_from_epub.py",
+                         "src/extract_glossary_from_txt.py", "src/settings_schema_data.py")
+        },
+        "values": {
+            "glossary_enable_chapter_split": (False, True),
+            "glossary_enable_chapter_split_var": (False, True),
+            "GLOSSARY_ENABLE_CHAPTER_SPLIT": ("0", "1"),
+        },
+    },
 )
 
 

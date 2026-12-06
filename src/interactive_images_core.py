@@ -2988,6 +2988,27 @@ def find_book_glossary(output_dir, owner=None):
     return None
 
 
+def book_glossary_lookup(output_dir, owner=None):
+    """A zero-argument callable that returns :func:`find_book_glossary`'s answer. The owner's settings are read now
+    (GUI thread); the folder scan runs when it is called, so a worker thread can do it (a click no longer waits for
+    the glossary folder walk)."""
+    inputs = getattr(owner, '_book_glossary_inputs', None) if owner is not None else None
+    if callable(inputs) and callable(getattr(owner, '_resolve_book_glossary', None)):
+        try:
+            source_path, settings = inputs(output_dir)
+        except Exception:
+            return lambda: None
+
+        def lookup():
+            try:
+                from TransateKRtoEN import find_glossary_file
+                return find_glossary_file(output_dir, source_path=source_path or None, settings=settings)
+            except Exception:
+                return None
+        return lookup
+    return lambda: find_book_glossary(output_dir, owner)
+
+
 def glossary_resolver(config):
     """A side-effect-free owner for :func:`find_book_glossary` from a config snapshot (screens that have no
     owner of their own: the mobile app); None when ``run_env`` is not importable."""

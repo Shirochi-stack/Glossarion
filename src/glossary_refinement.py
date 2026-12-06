@@ -962,6 +962,8 @@ def update_refinement_progress(
             existing = refinement.get(key, {}) if isinstance(refinement.get(key), dict) else {}
             merged = dict(existing)
             merged.update(entry or {})
+            if merged.get("reason") == "stopped" and "reason" not in (entry or {}):
+                merged.pop("reason")   # a later run's record: the earlier Stop no longer applies
             merged["last_updated"] = time.time()
             refinement[key] = merged
 
@@ -1889,13 +1891,17 @@ def refine_glossary_entries(
                 )
 
         def _mark_all_pending_stopped():
+            # A stopped type is not running any more: it reads "Not Refined" (reason "stopped", with the chunks it
+            # got through), not "In Progress" (owner 2026-12-06: "why are my refinement glossary entries still
+            # marked as in progress after a stop flag has been raised"). A rerun redoes every type not completed.
             if send_all_types:
                 update_refinement_progress(
                     progress_file,
                     broad_type_key,
                     {
                         "entry_type": "all selected entry types",
-                        "status": "in_progress",
+                        "status": "not_refined",
+                        "reason": "stopped",
                         "error": None,
                         "completed_chunks": len(successful_results),
                         "total_chunks": len(chunks),
@@ -1910,7 +1916,8 @@ def refine_glossary_entries(
                     type_keys[selected_type],
                     {
                         "entry_type": selected_type,
-                        "status": "in_progress",
+                        "status": "not_refined",
+                        "reason": "stopped",
                         "error": None,
                         "completed_chunks": completed_by_type.get(selected_type, 0),
                         "total_chunks": per_type_total_chunks.get(selected_type, 0),

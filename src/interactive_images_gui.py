@@ -958,16 +958,21 @@ class ReferenceSplitButton(QWidget):
 
     _MAIN_EXTRA = " QPushButton { border-top-right-radius: 0; border-bottom-right-radius: 0; }"
 
-    def __init__(self, text, kind, tooltip='', default='both', parent=None, up=False):
+    def __init__(self, text, kind, tooltip='', default='both', parent=None, up=False, menu=True):
         super().__init__(parent)
+        self.menu = menu   # False: a plain button that always runs ``default`` (no ▾)
         self.default_choice = default
+        self.note_provider = None   # () -> the menu's note line, read each time the menu opens
         self.up = up   # the menu opens over the button (a toolbar at the bottom of a window)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.main = _button(text, kind, tooltip)
         self.arrow = _button("▾", kind, "Choose what to generate: profiles only, art from profiles, or both")
-        self.main.setStyleSheet(self.main.styleSheet() + self._MAIN_EXTRA)
+        if menu:
+            self.main.setStyleSheet(self.main.styleSheet() + self._MAIN_EXTRA)
+        else:
+            self.arrow.hide()
         self.arrow.setStyleSheet(self.arrow.styleSheet() +
                                  " QPushButton { border-top-left-radius: 0; border-bottom-left-radius: 0; "
                                  "border-left: 1px solid #1e1e1e; padding: 4px 7px; }")
@@ -992,8 +997,8 @@ class ReferenceSplitButton(QWidget):
             self.popup.hide()
             self.setEnabled(True)
         self.run_stop.set_running(running, stopping)
-        self.arrow.setVisible(not running)
-        extra = '' if running else self._MAIN_EXTRA   # alone, the label gets its round right corners back
+        self.arrow.setVisible(self.menu and not running)
+        extra = '' if running or not self.menu else self._MAIN_EXTRA   # alone, the label gets its round corners back
         self.main.setStyleSheet(self.main.styleSheet().replace(self._MAIN_EXTRA, '') + extra)
 
     def setFixedHeight(self, height):
@@ -1017,6 +1022,8 @@ class ReferenceSplitButton(QWidget):
         if popup.isVisible():
             popup.hide()
         elif time.monotonic() - popup.closed_at >= popup.TOGGLE_SECONDS:
+            if callable(self.note_provider):   # read when the menu opens, not on every button refresh
+                self.set_note(self.note_provider())
             popup.popup_below(self, self.up)
         return popup
 
@@ -1421,7 +1428,8 @@ class InteractiveImagesDialog(QDialog):
         self.image_model.currentTextChanged.connect(self._update_reference_warning)
 
         # ---- characters: profiles and reference art of the book ------------------------------
-        self.references = ReferencesEditor(owner, output_dir=output_dir, parent=self, config_source=self.run_config)
+        self.references = ReferencesEditor(owner, output_dir=output_dir, parent=self, config_source=self.run_config,
+                                           defer_load=True)
         # (the titles are constants: this dialog's keys carry no tab in the settings schema)
         self.main_tabs.addTab(settings_page, TAB_TITLES[0])
         self.main_tabs.addTab(self.references, TAB_TITLES[1])
@@ -1623,6 +1631,8 @@ class InteractiveImagesDialog(QDialog):
         references = self.references
         if references._running:
             return
+        just_loaded = references._load_pending
+        references.ensure_loaded()
         if output_dir:
             wanted = os.path.normcase(os.path.abspath(str(output_dir)))
             for index in range(references.book_combo.count()):
@@ -1636,7 +1646,7 @@ class InteractiveImagesDialog(QDialog):
                 references.book_combo.addItem(os.path.basename(str(output_dir)), str(output_dir))
                 references.book_combo.setCurrentIndex(references.book_combo.count() - 1)
                 return
-        if references.output_dir:   # same book: re-read the file, keep the drafts being typed
+        if references.output_dir and not just_loaded:   # same book: re-read the file, keep the drafts being typed
             references.refs = core.load_references(references.output_dir)
             references._card_names = None
             references._render()
@@ -1899,7 +1909,7 @@ class ReferencesEditor(QWidget):
     Generate / Regenerate run ``interactive_images_runner.build_character_references`` on a worker thread (Stop
     ends it after the current request); "Generate all missing" is the same step a run starts with."""
 
-    def __init__(self, owner, *, output_dir=None, parent=None, config_source=None):
+    def __init__(self, owner, *, output_dir=None, parent=None, config_source=None, defer_load=False):
         super().__init__(parent)
         from types import SimpleNamespace
 
@@ -2122,7 +2132,15 @@ class ReferencesEditor(QWidget):
             self.book_combo.setItemData(self.book_combo.count() - 1, folder, Qt.ToolTipRole)
         self.book_combo.currentIndexChanged.connect(lambda _i: self._load(self.book_combo.currentData()))
         self._glossary_signature = None
-        self._load(self.book_combo.currentData())
+        self._load_pending = False
+        if defer_load:
+            # the Settings window opens at once; the cards (glossary lookup, profiles, art) load right after it shows
+            # (owner 2026-12-06: "when clicking settings ... there is a slight input delay")
+            self.output_dir = self.book_combo.currentData() or None
+            self._load_pending = True
+            QTimer.singleShot(0, self.ensure_loaded)
+        else:
+            self._load(self.book_combo.currentData())
         # the characters follow the glossary translation uses (it changes with Load Glossary / the mode / a new run)
         self._glossary_timer = QTimer(self)
         self._glossary_timer.setInterval(2000)
@@ -2200,7 +2218,17 @@ class ReferencesEditor(QWidget):
         self.book_combo.addItem(os.path.basename(folder), folder)
         self.book_combo.setCurrentIndex(self.book_combo.count() - 1)
 
+    def ensure_loaded(self):
+        """Load the book's cards now if a deferred load is still waiting (``defer_load``)."""
+        if not self._load_pending:
+            return
+        try:
+            self._load(self.book_combo.currentData())
+        except RuntimeError:   # the window closed before the load ran
+            pass
+
     def _load(self, folder):
+        self._load_pending = False
         self.output_dir = folder or None
         self.refs = core.load_references(folder) if folder else core.empty_references()
         self._glossary_signature = None
@@ -2219,7 +2247,7 @@ class ReferencesEditor(QWidget):
         return path, (path, signature)
 
     def _poll_glossary(self):
-        if not self.isVisible() or not self.output_dir or self._running:
+        if not self.isVisible() or not self.output_dir or self._running or self._load_pending:
             return
         _path, signature = self._glossary_state()
         if signature != self._glossary_signature:
@@ -3762,11 +3790,12 @@ def start_references(owner, output_dir, steps):
     stop = job_stop(owner)
     config = dict(_config(owner))
     batch = batch_settings_from_owner(owner)
-    glossary_path = core.find_book_glossary(output_dir, owner) or ''    # read on this thread
+    find_glossary = core.book_glossary_lookup(output_dir, owner)   # settings read here, the folder scan in work()
     skip_rules = ipc.glossary_skip_rules(config, owner)
 
     def work():
         try:
+            glossary_path = find_glossary() or ''
             result = build_character_references(
                 config, output_dir, None, steps=steps, stop_event=stop, log=lambda message: _log(owner, message),
                 on_progress=lambda who, status: bridge.progress.emit(output_dir, who, status)
@@ -3962,7 +3991,9 @@ class ImagesFilePanel(QWidget):
         self.build_btn = _button("▶ Build pending", 'success', "Plan, draw and insert images for chapters that need it")
         # Generate references: profiles / reference art on their own, no translation or chapter run needed (to
         # review them first); the label runs the default choice (set_reference_default), the ▾ the other two
-        self.references_split = ReferenceSplitButton("👤 Generate references", 'accent', default='profile', up=True)
+        # owner 2026-12-06: no menu; a click writes the missing profiles and draws the missing reference art
+        self.references_split = ReferenceSplitButton("👤 Generate references", 'accent', default='both', up=True,
+                                                     menu=False)
         # while a run of this book goes, the button that started it is its Stop
         self.build_stop = RunStopButton(self.build_btn, 'success', "⏹ Stop building")
         settings_btn = _button("⚙ Settings", 'default', "Interactive Images settings and this book's references")
@@ -4138,24 +4169,14 @@ class ImagesFilePanel(QWidget):
             self._build(None)
 
     def set_reference_default(self):
-        """The default click of Generate references: profiles only while the book has no profile yet (so they can be
-        read and edited before any picture is drawn), else art from the profiles for the characters missing it."""
-        note = ''
-        try:
-            refs = core.load_references(self.output_dir)
-            has_profiles = bool(refs.get('profiles'))
-            glossary = core.find_book_glossary(self.output_dir, self.owner)
-            entries = core.load_glossary_entries(self.output_dir, glossary) if glossary else []
-            note = core.own_art_note(refs, core.selected_reference_characters(entries, _config(self.owner), refs))
-        except Exception:
-            has_profiles = False
-        self.references_split.set_note(note)
-        choice = 'art' if has_profiles else 'profile'
-        label = dict((c, text) for c, text, _t in REFERENCE_CHOICES)[choice]
+        """Generate references runs Profiles + art (owner 2026-12-06: a click "just generated the profiles, it did
+        not send the requests to generate the reference of each character"; "we don't need the dropdown"). Only the
+        missing ones are made: written profiles and existing art are kept. No disk work: this runs on every button
+        refresh."""
+        choice = 'both'
         self.references_split.set_default(
-            choice, f"Generate this book's character references now, without a translation run. A click runs "
-                    f"\"{label}\" ({'some profiles exist' if has_profiles else 'no profiles yet'}); the ▾ offers "
-                    f"profiles only (review first), art from profiles, or both.")
+            choice, "Generate this book's character references now, without a translation run: writes the missing "
+                    "profiles and draws the missing reference pictures (your own art and written profiles are kept).")
         return choice
 
     def _generate_references(self, choice):
