@@ -491,8 +491,23 @@ def _read_font_scale():
     return DEFAULT_FONT_SCALE
 
 
+#: Below a 1.0 GUI scale text is never made smaller than this (8 px Segoe UI was hard to read: "fonts not sharp").
+_MIN_SHRUNK_FONT_PX = 9
+
+
+def _shrunk_font_px(pixels, original_pixels):
+    """Whole pixels (a fractional size such as 8.4 px set glyphs unevenly), and no smaller than 9 px unless the
+    original size was already smaller."""
+    return max(int(round(pixels)), min(_MIN_SHRUNK_FONT_PX, int(round(original_pixels))), 1)
+
+
 def _format_scaled_font_size(value, unit, factor):
     scaled = max(1.0, float(value) * factor)
+    if _layout_scale < 1.0:
+        if unit.lower() == "px":
+            return str(_shrunk_font_px(scaled, float(value)))
+        pixels = _shrunk_font_px(scaled * 4 / 3, float(value) * 4 / 3)  # 96 dpi: 1 pt = 4/3 px at ratio 1.0
+        return f"{pixels * 0.75:.2f}".rstrip("0").rstrip(".")
     if unit.lower() == "px":
         scaled = round(scaled)
         return str(int(scaled))
@@ -611,7 +626,10 @@ def _rescale_existing_widget_styles(app, factor):
 _PIXEL_METHODS = ("setFixedWidth", "setFixedHeight", "setFixedSize", "setMinimumWidth", "setMinimumHeight",
                   "setMinimumSize", "setMaximumWidth", "setMaximumHeight", "setMaximumSize", "setContentsMargins",
                   "setSpacing", "setHorizontalSpacing", "setVerticalSpacing", "addSpacing", "setIconSize",
-                  "setGeometry")  # setGeometry(2, 1, 14, 14): the ✓ overlays on styled checkboxes
+                  "setGeometry",  # setGeometry(2, 1, 14, 14): the ✓ overlays on styled checkboxes
+                  "setRowMinimumHeight", "setColumnMinimumWidth", "insertSpacing")
+#: Their first argument is a row, column or position, not a length: it is neither checked nor scaled.
+_INDEX_FIRST_METHODS = {"setRowMinimumHeight", "setColumnMinimumWidth", "insertSpacing"}
 _PIXEL_CLASSES = ("QWidget", "QLayout", "QBoxLayout", "QHBoxLayout", "QVBoxLayout", "QGridLayout", "QFormLayout",
                   "QStackedLayout", "QAbstractButton", "QPushButton", "QToolButton", "QCheckBox", "QRadioButton")
 _NEUTRAL_OPS = {"PUSH_NULL", "CACHE", "PRECALL", "NOP", "EXTENDED_ARG", "BINARY_OP", "UNARY_NEGATIVE"}
@@ -665,6 +683,14 @@ def _call_args_are_constants(code, lasti, method, globals_):
     else:
         return False
     span.reverse()
+    if method in _INDEX_FIRST_METHODS:
+        # the index (a loop variable, a number, an attribute) is one simple load: skip it
+        if not span or not span[0].opname.startswith(("LOAD_FAST", "LOAD_CONST", "LOAD_SMALL_INT", "LOAD_GLOBAL",
+                                                      "LOAD_DEREF", "LOAD_NAME")):
+            return False
+        if span[0].opname in ("LOAD_FAST_LOAD_FAST",):
+            return False  # index and length fused into one load: the length is a variable
+        span = span[1:]
     values = 0
     sized = False  # an inner call is only allowed for QSize(...) / QMargins(...)
     for k, ins in enumerate(span):
@@ -720,10 +746,10 @@ def _caller_passes_constants(frame, method):
 def _keep_contents_visible(widget, method, original, scaled):
     """A button or label never shrinks below its text or picture (or below the size it was given)."""
     from PySide6.QtCore import QSize
-    from PySide6.QtWidgets import QAbstractButton, QLabel
+    from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QLabel
 
-    if not isinstance(widget, (QAbstractButton, QLabel)):
-        return scaled
+    if not isinstance(widget, (QAbstractButton, QLabel, QAbstractSpinBox)):
+        return scaled  # (a spin box's native arrows keep their size: its number must still fit beside them)
     if isinstance(widget, QLabel) and (widget.wordWrap() or not widget.pixmap().isNull()):
         return scaled  # a picture shrinks with its label (_scale_label_pixmap)
     hint = widget.minimumSizeHint()
@@ -748,6 +774,8 @@ def _keep_contents_visible(widget, method, original, scaled):
 def _scaled_args(widget, method, args, factor):
     from PySide6.QtCore import QMargins, QSize
 
+    if method in _INDEX_FIRST_METHODS:
+        return (args[0],) + tuple(_scale_length(value, factor) for value in args[1:])
     scaled = []
     for value in args:
         if isinstance(value, QSize):
@@ -833,11 +861,87 @@ def _make_pixel_wrapper(original, method):
     return scaled_call
 
 
+def px(value):
+    """A design length in pixels at the current GUI scale, for code that computes positions itself (closures and
+    arithmetic the automatic scaling does not see). Sizes made with it are not scaled a second time."""
+    return _scale_length(value, _pixel_scale)
+
+
+def _snapped_point_size(points, original_points):
+    """Below 1.0 the ratio is 1.0: a font is drawn in whole screen pixels, so give it a whole-pixel size."""
+    return _shrunk_font_px(points * 4 / 3, original_points * 4 / 3) * 0.75
+
+
+def _make_point_size_wrapper(original_set_point_size_f, method):
+    def scaled_point_size(self, size, *args, **kwargs):
+        if _layout_scale < 1.0 and not args and not kwargs and _is_number(size) and size > 0:
+            try:
+                original = float(size)
+                if _caller_passes_constants(sys._getframe(1), method):
+                    size = original * _stylesheet_scale_factor  # a fixed size follows the GUI scale like the rest
+                from PySide6.QtGui import QFont
+                self.setHintingPreference(QFont.PreferFullHinting)
+                return original_set_point_size_f(self, _snapped_point_size(float(size), original))
+            except Exception:
+                pass
+        return _point_size_originals[method](self, size, *args, **kwargs)
+
+    scaled_point_size.__name__ = method
+    scaled_point_size._glossarion_original = _point_size_originals[method]
+    return scaled_point_size
+
+
+_point_size_originals = {}
+
+
+def _make_set_font_wrapper(original):
+    def sharp_set_font(self, font, *args, **kwargs):
+        if _layout_scale < 1.0 and not args and not kwargs:
+            try:
+                from PySide6.QtGui import QFont
+                points = font.pointSizeF()
+                font = QFont(font)
+                font.setHintingPreference(QFont.PreferFullHinting)
+                if points > 0:
+                    QFont.setPointSizeF._glossarion_original(font, _snapped_point_size(points, points))
+            except Exception:
+                pass
+        return original(self, font, *args, **kwargs)
+
+    sharp_set_font.__name__ = "setFont"
+    sharp_set_font._glossarion_original = original
+    return sharp_set_font
+
+
+def _install_font_patch():
+    """Fonts that code sets itself (QFont.setPointSize, widget.setFont) skipped the GUI scale, the whole-pixel snap
+    and full hinting below 1.0 ("the font is almost as sharp ... but still not as sharp")."""
+    try:
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QWidget
+
+        for method in ("setPointSizeF", "setPointSize"):
+            original = QFont.__dict__.get(method)
+            if original is None or getattr(original, "_glossarion_original", None) is not None:
+                continue
+            _point_size_originals[method] = original
+        original_f = _point_size_originals.get("setPointSizeF")
+        if original_f is not None:
+            for method in tuple(_point_size_originals):
+                setattr(QFont, method, _make_point_size_wrapper(original_f, method))
+        original = QWidget.__dict__.get("setFont")
+        if original is not None and getattr(original, "_glossarion_original", None) is None:
+            QWidget.setFont = _make_set_font_wrapper(original)
+    except Exception:
+        pass
+
+
 def _install_pixel_scale_patch(factor):
     global _pixel_scale, _pixel_patch_installed
     _pixel_scale = factor
     if _pixel_patch_installed or factor == 1.0:
         return
+    _install_font_patch()
     try:
         from PySide6 import QtWidgets
 
@@ -852,6 +956,42 @@ def _install_pixel_scale_patch(factor):
         if original is not None and getattr(original, "_glossarion_original", None) is None:
             QtWidgets.QLabel.setPixmap = _make_set_pixmap_wrapper(original)
         _pixel_patch_installed = True
+    except Exception:
+        pass
+
+
+_scaled_style = None
+
+
+def _install_scaled_style(app, factor):
+    """Layouts that never set their spacing or margins take them from the Qt style (as do check-box indicators and
+    small icons): a proxy style scales those metrics too ("vertical and horizontal spacing is not affected by DPI")."""
+    global _scaled_style
+    if factor == 1.0 or _scaled_style is not None:
+        return
+    try:
+        from PySide6.QtWidgets import QProxyStyle, QStyle, QStyleFactory
+
+        names = ("PM_LayoutLeftMargin", "PM_LayoutTopMargin", "PM_LayoutRightMargin", "PM_LayoutBottomMargin",
+                 "PM_LayoutHorizontalSpacing", "PM_LayoutVerticalSpacing", "PM_IndicatorWidth", "PM_IndicatorHeight",
+                 "PM_ExclusiveIndicatorWidth", "PM_ExclusiveIndicatorHeight", "PM_SmallIconSize",
+                 "PM_ButtonIconSize", "PM_ToolBarIconSize", "PM_ListViewIconSize", "PM_TabBarIconSize",
+                 "PM_ScrollBarExtent", "PM_CheckBoxLabelSpacing", "PM_RadioButtonLabelSpacing")
+        scaled_metrics = {getattr(QStyle, name) for name in names if hasattr(QStyle, name)}
+
+        class _ScaledStyle(QProxyStyle):
+            def pixelMetric(self, metric, option=None, widget=None):
+                value = super().pixelMetric(metric, option, widget)
+                if metric in scaled_metrics and _pixel_scale != 1.0:
+                    return _scale_length(value, _pixel_scale)
+                return value
+
+        base = QStyleFactory.create(app.style().name())
+        if base is None:
+            return
+        style = _ScaledStyle(base)
+        app.setStyle(style)
+        _scaled_style = style  # the application does not own a Python-made style: keep it alive
     except Exception:
         pass
 
@@ -877,6 +1017,7 @@ def apply_font_scale(app=None):
     """Apply the configured GUI font scale (and the pixel part of a GUI scale) after QApplication exists."""
     global _layout_scale
     try:
+        from PySide6.QtGui import QFont
         from PySide6.QtWidgets import QApplication
 
         if app is None:
@@ -895,8 +1036,16 @@ def apply_font_scale(app=None):
                 base_size = float(font.pointSize() or 9)
             setattr(app, "_glossarion_base_font_point_size", base_size)
 
-        font.setPointSizeF(max(6.0, base_size * factor))
+        size = max(6.0, base_size * factor)
+        if _layout_scale < 1.0:
+            # the ratio stays at 1.0 here, so text is drawn in whole screen pixels: snap to them and hint fully
+            size = _shrunk_font_px(size * 4 / 3, base_size * _read_font_scale() * 4 / 3) * 0.75
+            font.setHintingPreference(QFont.PreferFullHinting)
+        else:
+            font.setHintingPreference(QFont.PreferDefaultHinting)
+        font.setPointSizeF(size)
         app.setFont(font)
+        _install_scaled_style(app, _layout_scale)
         _install_stylesheet_font_scale_patch(factor)
         _rescale_existing_widget_styles(app, factor)
         return factor

@@ -794,7 +794,7 @@ def _update_model_field_poll_marker(combo):
         # The marker occupies a 14 px transparent canvas. An 11 px margin lets
         # the text use that transparent edge and gives the visible glyph a
         # moderate gap without placing text underneath painted pixels.
-        desired_left = 11 if has_check else 0
+        desired_left = _dpi_px(11) if has_check else 0
         if margins.left() != desired_left:
             line_edit.setTextMargins(
                 desired_left,
@@ -809,6 +809,15 @@ def _update_model_field_poll_marker(combo):
             marker.raise_()
     except RuntimeError:
         pass
+
+
+def _dpi_px(value):
+    """A design length at the current GUI scale, for overlays placed by hand (dpi_setup.px)."""
+    try:
+        import dpi_setup
+        return dpi_setup.px(value)
+    except Exception:
+        return value
 
 
 def _install_model_field_poll_marker(combo, checked_icon):
@@ -10852,7 +10861,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         """Add a unicode arrow overlay to a combobox"""
         from PySide6.QtCore import QTimer
         
-        icon_size = 18
+        # sizes at the current GUI scale (the drop-down area in the stylesheet shrinks with it)
+        try:
+            from dpi_setup import px as _px
+        except Exception:
+            def _px(value):
+                return value
+        icon_size = _px(18)
+        arrow_width = _px(28)
         arrow_label = QLabel("▼", combobox)
         arrow_label.setStyleSheet("""
             QLabel {
@@ -10891,13 +10907,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 if arrow_label and combobox:
                     width = combobox.width()
                     height = combobox.height()
-                    arrow_width = 28
                     if has_icon:
                         x = width - arrow_width + (arrow_width - icon_size) // 2
                         y = max(0, (height - icon_size) // 2)
                         arrow_label.setGeometry(x, y, icon_size, icon_size)
                     else:
-                        arrow_label.setGeometry(width - 29, 0, arrow_width, height)
+                        arrow_label.setGeometry(width - arrow_width - 1, 0, arrow_width, height)
                     arrow_label.raise_()
             except RuntimeError:
                 pass
@@ -16523,12 +16538,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 h = self.model_combo.height()
                 btn_h = self.model_manage_btn.height()
                 y = max(0, (h - btn_h) // 2)
-                self.model_manage_btn.move(6, y)
+                self.model_manage_btn.move(_dpi_px(6), y)
 
-                sep_h = h - 8
+                sep_h = h - _dpi_px(8)
                 sep_y = max(0, (h - sep_h) // 2)
                 self.model_cog_separator.setFixedHeight(max(12, sep_h))
-                self.model_cog_separator.move(30, sep_y)
+                self.model_cog_separator.move(_dpi_px(30), sep_y)
                 self.model_cog_separator.raise_()
                 self.model_manage_btn.raise_()
             except Exception:
@@ -17039,12 +17054,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 h = self.profile_menu.height()
                 btn_h = self.profile_manage_btn.height()
                 y = max(0, (h - btn_h) // 2)
-                self.profile_manage_btn.move(6, y)
+                self.profile_manage_btn.move(_dpi_px(6), y)
 
-                sep_h = h - 8
+                sep_h = h - _dpi_px(8)
                 sep_y = max(0, (h - sep_h) // 2)
                 self.profile_cog_separator.setFixedHeight(max(12, sep_h))
-                self.profile_cog_separator.move(30, sep_y)
+                self.profile_cog_separator.move(_dpi_px(30), sep_y)
                 self.profile_cog_separator.raise_()
                 self.profile_manage_btn.raise_()
             except Exception:
@@ -22364,7 +22379,13 @@ If you see multiple p-b cookies, use the one with the longest value."""
             def sizeHint(self):
                 hint = super().sizeHint()
                 if self._full_text:
-                    hint.setWidth(max(hint.width(), self.fontMetrics().horizontalAdvance(self._full_text) + 28))
+                    # Measure with the base font, not the shrunk one: a wrap must not change the hint, or the layout
+                    # widens the button, the label unwraps, and it flickers between the two on narrow screens.
+                    from PySide6.QtGui import QFontMetrics
+                    font = self.font()
+                    font.setPointSizeF(self._base_point_size)
+                    metrics = QFontMetrics(font)
+                    hint.setWidth(max(hint.width(), metrics.horizontalAdvance(self._full_text) + 28))
                 return hint
 
             def _wrap_for_width(self, metrics, available):
@@ -22388,7 +22409,9 @@ If you see multiple p-b cookies, use the one with the longest value."""
 
             def _sync_fitted_text(self):
                 available = max(1, self.width() - 16)
-                min_point_size = 7.0
+                # never above the base size: at a 0.7 GUI scale the base is 6.3 pt, and a fixed 7 pt floor made a
+                # squeezed label grow instead of shrink
+                min_point_size = min(7.0, self._base_point_size * 0.8)
                 chosen_font = self.font()
                 chosen_font.setPointSizeF(self._base_point_size)
                 rendered = self._full_text
