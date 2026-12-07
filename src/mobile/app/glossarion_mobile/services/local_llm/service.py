@@ -1219,8 +1219,10 @@ class LocalEngineService:
 
     def auto_mode(self) -> str:
         """What Auto runs here: "npu" where the NPU is offered, else "cpu" (a model the NPU cannot take runs on the CPU
-        whatever this says)."""
-        return "npu" if self.npu_offered() else "cpu"
+        whatever this says). The Apple Neural Engine is opt-in (owner 2026-12-07: iPhones offer it and use it when
+        chosen): its first load of each model takes about a minute and leaves a copy iOS keeps, so Auto stays on the
+        CPU there and "NPU only" (or a model's "npu" preset row) picks it."""
+        return "npu" if self.npu_offered() and not self.npu_is_ane() else "cpu"
 
     def run_mode_label(self, mode: str) -> str:
         """The dropdown text of ``mode``: "Auto (NPU only)" / "Auto (CPU only)" for Auto."""
@@ -1686,7 +1688,8 @@ class LocalEngineService:
         if not stem or not self.npu_download_error or not self.npu_offered():
             return None
         mode, forced = self._model_mode(stem, timing=False)
-        if mode not in NPU_RUN_MODES + ("auto",) or not self._npu_rule(stem, forced):
+        auto_npu = mode == "auto" and not self.npu_is_ane()
+        if not (mode in NPU_RUN_MODES or auto_npu) or not self._npu_rule(stem, forced):
             return None
         return NPU_FILES_ERROR_TEXT.format(reason=self.npu_download_error)
 
@@ -2276,8 +2279,8 @@ class LocalEngineService:
         GPU (or -1: GPU only), ("cpu", 0, None). A step whose device cannot take the model now (the NPU not offered,
         a fallback, the quant, a failed files download, no GPU backend, GPU layers 0) gives way to the next one."""
         mode, forced = self._model_mode(stem)
-        if mode == "auto":
-            mode = "npu" if self._npu_wanted(stem, forced) else "cpu"
+        if mode == "auto":  # the Apple Neural Engine is opt-in (``auto_mode``): Auto runs on the CPU there
+            mode = "npu" if not self.npu_is_ane() and self._npu_wanted(stem, forced) else "cpu"
         if mode in NPU_RUN_MODES:
             if self._npu_wanted(stem, forced):
                 split = RUN_MODE_SPLITS.get(mode) if not self.npu_is_ane() else None  # no split on the ANE

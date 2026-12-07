@@ -56,8 +56,9 @@ def ane_failing(step: str, detail: str) -> dict:
 
 def ane_service(tmp_path, *, stems=(STEM,), probe=None, precheck=None, engine=None, prefs=None, gpu=True,
                 free=100 * GB, **kwargs):
-    """A service on an iPhone (platform "ios", Metal as its GPU) with fakes of the ANE loader's two stages."""
-    prefs = prefs if prefs is not None else fakes.FakePrefs({svc.GPU_KEY: gpu})
+    """A service on an iPhone (platform "ios", Metal as its GPU) with fakes of the ANE loader's two stages. Run on is
+    "NPU only": the Apple Neural Engine is opt-in (owner 2026-12-07), Auto stays on the CPU there."""
+    prefs = prefs if prefs is not None else fakes.FakePrefs({svc.GPU_KEY: gpu, svc.RUN_MODE_KEY: "npu"})
     probe = probe if probe is not None else Probe(ane_state())
     precheck = precheck if precheck is not None else Pre(probe.state)
     http = FakeHTTP()
@@ -414,7 +415,20 @@ def test_a_failed_test_compile_keeps_the_npu_off_and_loads_on_the_cpu(tmp_path):
     assert len(probe.calls) == 1
 
 
-def test_auto_on_the_ane_takes_every_quant_but_only_small_files(tmp_path):
+def test_the_ane_is_offered_but_opt_in(tmp_path):
+    # owner 2026-12-07: iPhones offer the NPU and use it when chosen; Auto stays on the CPU (each model's first
+    # NPU load compiles for about a minute and leaves a copy iOS keeps)
+    service, engine, _p = ane(tmp_path, prefs=fakes.FakePrefs({svc.GPU_KEY: True}))
+    service.run_npu_check()
+    assert service.npu_offered() and service.run_mode() == "auto" and "npu" in service.run_mode_options()
+    assert service.auto_mode() == "cpu" and service.run_mode_label("auto") == "Auto (CPU only)"
+    assert service.run_mode_note("auto") == "Uses the CPU on this phone."
+    assert service._placement(STEM)[0] == "cpu"
+    assert talk(service) == "Echo: hi" and engine.backends == ["cpu"]
+    assert service.save_run_mode("npu") == "npu" and service._placement(STEM)[0] == "npu"
+
+
+def test_npu_only_on_the_ane_takes_every_quant_but_only_small_files(tmp_path):
     service, _engine, _p = ane(tmp_path, stems=(STEM, IQ))
     service.run_npu_check()
     assert service._placement(IQ)[0] == "npu"                                # IQ4_XS: requantised, not "cpu"
@@ -709,7 +723,7 @@ def test_the_diagnostics_block_on_the_ane(tmp_path, monkeypatch):
 
     assert re.fullmatch(r"Apple Neural Engine \(h15\) · check \d+\.\d s · start \d+\.\d s "
                         r"\(test program from the iOS cache\)", lines[1])
-    assert "✓ framework: Apple Neural Engine h15" in lines and "Run on: Auto (NPU only)" in lines
+    assert "✓ framework: Apple Neural Engine h15" in lines and "Run on: NPU only (Auto: CPU only)" in lines
     assert not any(line.startswith(("Arch:", "NPU files")) or "power mode" in line for line in lines)
     assert "ggml-ane log:" in lines and "  ggml-ane: ANE h15" in lines
     assert svc.NPU_COPIES_KEY in selfcheck.SHARED_PREF_KEYS
