@@ -45,7 +45,7 @@ from glossarion_mobile.ui.components.info_sheet import InfoSheet
 from glossarion_mobile.ui.components.content_width import FluidCap, MaxWidthBox
 from glossarion_mobile.ui.components.master_detail import MasterDetail
 from glossarion_mobile.ui.components.reason_chip import ReasonChip, reason_subtitle
-from glossarion_mobile.ui.components.section_card import SectionCard
+from glossarion_mobile.ui.components.section_card import SEPARATOR, SectionCard, divided
 from glossarion_mobile.ui.router import ROUTES_BY_NAME, RouteError, RouteMatch, RouteSpec, build_route, parse_route
 from glossarion_mobile.ui.screens.base import HubScreen, unavailable_reason
 from glossarion_mobile.ui.settings.banners import notice
@@ -524,7 +524,8 @@ class SettingsHome(HubScreen):
         titles = [title for title, rows in panels.items() if rows]
         if self.translation_tab not in titles:
             self.translation_tab = titles[0]
-        body = ft.Column(panels[self.translation_tab], spacing=0, tight=True)
+        # the same inset separators as the other group cards' rows (owner 2026-12-07: the tabs had no borders)
+        body = ft.Column(divided(panels[self.translation_tab]), spacing=0, tight=True)
 
         def select(event: Any) -> None:
             # The tap carries its index even before Flutter syncs the Tabs selection.
@@ -535,11 +536,11 @@ class SettingsHome(HubScreen):
                 return
             self.translation_tab = titles[index]
             tabs.selected_index = index
-            body.controls = panels[self.translation_tab]
+            body.controls = divided(panels[self.translation_tab])
             self.ctx.push(tabs)
 
         bar = ft.TabBar(tabs=[ft.Tab(label=title) for title in titles], scrollable=True, on_click=select,
-                        divider_color=ft.Colors.TRANSPARENT)
+                        divider_color=SEPARATOR, tab_alignment=ft.TabAlignment.START)
         tabs = ft.Tabs(length=len(titles), selected_index=titles.index(self.translation_tab),
                        content=ft.Column([bar, body], spacing=0, tight=True), key="settings-translation-tabs")
         return tabs

@@ -709,7 +709,8 @@ def test_panes_resize_by_dragging_and_the_widths_are_remembered(app_env):
             shell = app.shell
             await _UF._wait(lambda: app.chat_view.bound)
             side_handle = shell.side_panel.resize_handle
-            sidebar_handle = shell.sidebar.content.controls[-1]
+            sidebar_handle = shell.sidebar_handle
+            assert shell.sidebar.content.controls == [shell.sidebar_body, sidebar_handle]
             for handle in (side_handle, sidebar_handle):
                 assert isinstance(handle, ft.GestureDetector)
                 assert handle.mouse_cursor == ft.MouseCursor.RESIZE_LEFT_RIGHT

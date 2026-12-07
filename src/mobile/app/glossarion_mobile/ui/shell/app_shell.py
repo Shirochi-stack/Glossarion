@@ -147,6 +147,8 @@ class AppShell:
         self._kept = False  # the root View holds back for a running job (what _sync_root_back last applied)
         self.drawer_box: Optional[ft.Container] = None
         self.sidebar: Optional[ft.Container] = None
+        self.sidebar_body: Optional[ft.SafeArea] = None
+        self.sidebar_handle: Optional[ft.GestureDetector] = None
         self.sidebar_strip_slot: Optional[ft.Container] = None
         self.main_area: Optional[ft.SafeArea] = None
         self.tablet_back_button = ft.IconButton(
@@ -342,12 +344,13 @@ class AppShell:
             expand=True,
         )
         # the right edge drags the sidebar wider or narrower (desktop windows and tablets)
-        handle = pane_resize_handle(lambda dx, x: self._drag_pane("sidebar", dx, x), self._save_pane_widths,
-                                    lambda: self._reset_pane("sidebar"))
+        self.sidebar_body = sidebar_body  # the drawer content + JobStrip slot (left of the drag handle)
+        self.sidebar_handle = pane_resize_handle(lambda dx, x: self._drag_pane("sidebar", dx, x),
+                                                 self._save_pane_widths, lambda: self._reset_pane("sidebar"))
         self.sidebar = ft.Container(
             width=layout.sidebar_width,
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-            content=ft.Row([sidebar_body, handle], spacing=0, expand=True,
+            content=ft.Row([sidebar_body, self.sidebar_handle], spacing=0, expand=True,
                            vertical_alignment=ft.CrossAxisAlignment.STRETCH),
         )
         self.side_panel.set_width(layout.side_panel_width)

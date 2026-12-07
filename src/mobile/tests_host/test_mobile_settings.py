@@ -1257,6 +1257,12 @@ def test_translation_tab_click_switches_rows_and_opens_the_selected_section(tmp_
         original_tile = home.section_tiles["translation_defaults"]
         initial_subtitle = original_tile.subtitle.value
         assert [tab.label for tab in bar.tabs] == ["Run", "Quality", "Files", "Tools"]
+        # the group cards' look: a faint line under the tabs, inset separators between the rows (owner 2026-12-07)
+        from glossarion_mobile.ui.components.section_card import SEPARATOR
+
+        assert bar.divider_color == SEPARATOR
+        kinds = [type(c).__name__ for c in panel.controls]
+        assert kinds[1::2] == ["Divider"] * (len(kinds) // 2) and "Divider" not in kinds[0::2]
         for index, section in ((2, "epub_output"), (1, "other.response"), (3, "tools.review"),
                                (0, "translation_defaults"), (2, "epub_output")):
             # Settings refreshes after edits/imports and when returning from a section.

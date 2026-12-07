@@ -356,7 +356,7 @@ def test_tablet_sidebar_footer_is_pinned_and_keys_open_in_the_main_area(app_env)
             assert await uf._wait(lambda: len(drawer.chat_rows) > 40)
             _assert_pinned_footer(drawer, shell.sidebar)
             # the JobStrip slot docks below the footer, outside the drawer content (UI_SPEC §1.7)
-            column = shell.sidebar.content.content
+            column = shell.sidebar_body.content
             assert column.controls[-1] is shell.sidebar_strip_slot and not _scrolls(column)
 
             await session.dispatch_event(drawer.keys_button._i, "click", None)

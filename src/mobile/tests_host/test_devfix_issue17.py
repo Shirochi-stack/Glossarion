@@ -478,7 +478,7 @@ def test_tablet_sidebar_with_200_chats_footer_pinned_and_keys_open_in_the_main_a
             assert _has_control(uf._walk(page.views[0]), shell.sidebar)
             # the sidebar fills the screen height (Row STRETCH, SafeArea, expanding Column) and the
             # fixed rows plus the docked JobStrip slot leave the chat list room above the footer
-            column = shell.sidebar.content.content
+            column = shell.sidebar_body.content
             assert not _scrolls(column) and column.expand and column.controls[0].expand
             room = height - STATUS_BAR - 48.0 - 60.0 - _fixed_rows(drawer)
             assert room >= MIN_VISIBLE_ROWS * 48, f"only {room} dp left for the chat list above the footer"

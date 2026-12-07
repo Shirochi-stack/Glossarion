@@ -29,12 +29,14 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.responsive import current_density
 from glossarion_mobile.ui.theme import icon_data
 
-__all__ = ["SectionCard", "card_border", "card_section", "divided", "section_heading", "section_title"]
+__all__ = ["SEPARATOR", "SectionCard", "card_border", "card_section", "divided", "section_heading", "section_title"]
 
 
 #: the card's hairline edge and the row separators: the outline colour, faded, so cards read as soft tonal panels
 _EDGE = ft.Colors.with_opacity(0.45, ft.Colors.OUTLINE_VARIANT)
 _SEPARATOR = ft.Colors.with_opacity(0.35, ft.Colors.OUTLINE_VARIANT)
+#: the row separators' colour, for lines a card's own rows draw (the Settings Translation tab bar)
+SEPARATOR = _SEPARATOR
 
 
 def card_border() -> ft.Border:
