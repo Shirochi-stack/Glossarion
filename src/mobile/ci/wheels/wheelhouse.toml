@@ -163,7 +163,7 @@ v85 = { name = "libggml-htp-v85.so", member = "llama-b12387/lib/libggml-htp-v85.
 # src/mobile/README.md "NPU (Apple Neural Engine)".
 # targets: exactly the three iOS slices; pr / commit: where ane-backend.patch comes from (informational).
 [ane]
-enabled = true
+enabled = false  # owner 2026-12-07: off in main's iOS builds (private framework, draft upstream, no generation speed-up)
 targets = ["iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64"]
 pr = 31969
 commit = "a45d7d2e"

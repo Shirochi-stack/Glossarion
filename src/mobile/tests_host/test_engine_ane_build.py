@@ -44,18 +44,20 @@ def _manifest(tmp_path: Path, enabled: bool = True, table: str | None = None) ->
     recipes = (MOBILE / "ci" / "wheels" / "recipes").as_posix()
     text = text.replace('recipe = "recipes/', f'recipe = "{recipes}/')
     old = re.search(r"^\[ane\]\n(?:[^\[\n].*\n)*", text, re.M).group(0)
-    assert old.startswith("[ane]\nenabled = true\n")
-    text = text.replace(old, table if table is not None else old.replace("enabled = true", f"enabled = {str(enabled).lower()}"))
+    assert re.match(r"\[ane\]\nenabled = (true|false)\b", old)
+    switched = re.sub(r"^enabled = (true|false)[^\n]*", f"enabled = {str(enabled).lower()}", old, count=1, flags=re.M)
+    text = text.replace(old, table if table is not None else switched)
     path = tmp_path / "manifest" / "wheelhouse.toml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
 
 
-def test_manifest_switches_the_backend_on_for_the_three_ios_slices():
-    ios = wh.Ctx(wh.DEFAULT_MANIFEST, "ios")
-    assert wh.ane_spec(ios.data) == {"targets": wh.ANE_TARGETS, "pr": PR, "commit": PR_COMMIT}, \
-        "[ane] stays enabled on this branch"
+def test_manifest_switches_the_backend_on_for_the_three_ios_slices(tmp_path):
+    # owner 2026-12-07: main's iOS builds ship without it; switched on, it covers the three iOS slices
+    assert wh.ane_spec(wh.Ctx(wh.DEFAULT_MANIFEST, "ios").data) is None, "[ane] stays switched off on main"
+    ios = wh.Ctx(_manifest(tmp_path, enabled=True), "ios")
+    assert wh.ane_spec(ios.data) == {"targets": wh.ANE_TARGETS, "pr": PR, "commit": PR_COMMIT}
     assert wh.ANE_TARGETS == ("iphoneos.arm64", "iphonesimulator.arm64", "iphonesimulator.x86_64")
     assert wh.ane_targets(ios) == wh.ANE_TARGETS
     assert wh.builds_ane_recipe(ios, ["llama-cpp-python"]) and not wh.builds_ane_recipe(ios, ["cryptography"])
@@ -94,10 +96,10 @@ def test_bad_ane_tables_are_refused(table, message):
 
 def test_env_exports_the_switch_on_ios_only(tmp_path, capsys):
     args = types.SimpleNamespace(format="github", constraints_out=None)
-    wh.cmd_env(wh.Ctx(wh.DEFAULT_MANIFEST, "ios"), args)
-    assert "ane_enabled=true" in capsys.readouterr().out.splitlines()
-    wh.cmd_env(wh.Ctx(_manifest(tmp_path, enabled=False), "ios", wh.DEFAULT_PYPROJECT), args)
+    wh.cmd_env(wh.Ctx(wh.DEFAULT_MANIFEST, "ios"), args)  # main: switched off (owner 2026-12-07)
     assert "ane_enabled=false" in capsys.readouterr().out.splitlines()
+    wh.cmd_env(wh.Ctx(_manifest(tmp_path, enabled=True), "ios", wh.DEFAULT_PYPROJECT), args)
+    assert "ane_enabled=true" in capsys.readouterr().out.splitlines()
     wh.cmd_env(wh.Ctx(wh.DEFAULT_MANIFEST, "android"), args)
     assert "ane_enabled" not in capsys.readouterr().out
 
@@ -507,7 +509,8 @@ def _verify_ipa():
 
 def test_verify_ipa_checks_the_ane_backend(tmp_path):
     vi = _verify_ipa()
-    assert vi.ane_enabled(vi.DEFAULT_WHEELHOUSE) is True and vi.DEFAULT_WHEELHOUSE == wh.DEFAULT_MANIFEST
+    assert vi.ane_enabled(vi.DEFAULT_WHEELHOUSE) is False and vi.DEFAULT_WHEELHOUSE == wh.DEFAULT_MANIFEST
+    assert vi.ane_enabled(_manifest(tmp_path, enabled=True)) is True
     assert vi.ane_enabled(_manifest(tmp_path, enabled=False)) is False and vi.ane_enabled(None) is False
     shipped = ["Frameworks/llama_cpp.lib.libggml-ane.framework/llama_cpp.lib.libggml-ane",
                "app/site-packages/llama_cpp/lib/libggml-ane.fwork", "app/site-packages/llama_cpp/npu-backend.txt",
@@ -560,11 +563,12 @@ def test_verify_ipa_fails_a_store_build_that_carries_the_ane(tmp_path, capsys, m
         return path
 
     store_msg = "an App Store / TestFlight build"
+    on = str(_manifest(tmp_path / "on", enabled=True))  # main ships with [ane] off: check the switched-on rules
     for name, profile, method, fails in (("adhoc", _profile(ProvisionedDevices=["x"]), "release-testing", False),
                                          ("method", _profile(ProvisionedDevices=["x"]), "app-store-connect", True),
                                          ("store", _profile(), "release-testing", True),
                                          ("old", _profile(), "app-store", True)):
-        vi.main([str(ipa(name, profile)), "--expect-signed", "--export-method", method])
+        vi.main([str(ipa(name, profile)), "--expect-signed", "--export-method", method, "--wheelhouse", on])
         out = capsys.readouterr().out
         assert (store_msg in out and "ERROR" in out.split(store_msg)[0].rsplit("\n", 1)[-1]) is fails, (name, out)
         if not fails:
