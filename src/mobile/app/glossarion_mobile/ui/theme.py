@@ -134,6 +134,9 @@ def build_theme(
     scheme_overrides: dict[str, Any] = {}
     if not dark and seed == tokens.SEED_COLOR:
         scheme_overrides["tertiary"] = tokens.TERTIARY_LIGHT  # Horn Plum; tertiaryContainer is generated
+    gold_dark = dark and seed == tokens.GOLD_ACCENT
+    if gold_dark:
+        scheme_overrides.update(tokens.GOLD_DARK)  # the Gold palette as given (AMOLED still blacks the surfaces)
     if dark and amoled:
         for key in ("surface", "surface_container_lowest", "surface_container_low", "surface_container"):
             scheme_overrides[key] = tokens.AMOLED[key]
@@ -143,7 +146,8 @@ def build_theme(
         use_material3=True,
         visual_density=ft.VisualDensity.COMPACT,
         text_theme=build_text_theme(text_scale),
-        scaffold_bgcolor=tokens.AMOLED["scaffold"] if (dark and amoled) else None,
+        scaffold_bgcolor=(tokens.AMOLED["scaffold"] if (dark and amoled) else
+                          tokens.GOLD_DARK["surface"] if gold_dark else None),
         scrollbar_theme=ft.ScrollbarTheme(thumb_visibility=True, thickness=8, radius=4) if desktop else None,
         page_transitions=ft.PageTransitionsTheme(
             android=ft.PageTransitionTheme.FADE_FORWARDS,  # fade-through (§6.3 motion)
@@ -153,6 +157,16 @@ def build_theme(
             linux=ft.PageTransitionTheme.FADE_FORWARDS,
         ),
     )
+
+
+#: the colour role of the persistent panes (sidebar, drawer, side panel); ``apply_theme`` sets it
+_PANE_ROLE: list = [ft.Colors.SURFACE_CONTAINER_LOW]
+
+
+def pane_bgcolor() -> Any:
+    """The sidebar / drawer / side panel background: the cards' role for every accent, except Gold, whose palette
+    gives the sidebar its own darker colour (``tokens.GOLD_DARK["surface_container_lowest"]``)."""
+    return _PANE_ROLE[0]
 
 
 def apply_theme(
@@ -166,6 +180,8 @@ def apply_theme(
     from glossarion_mobile import desktop_window
 
     appearance = Appearance(appearance)
+    _PANE_ROLE[0] = (ft.Colors.SURFACE_CONTAINER_LOWEST if seed == tokens.GOLD_ACCENT
+                     else ft.Colors.SURFACE_CONTAINER_LOW)
     desktop = bool(desktop_window.desktop_platform(page))
     page.theme = build_theme(dark=False, seed=seed, text_scale=text_scale, desktop=desktop)
     page.dark_theme = build_theme(dark=True, amoled=appearance is Appearance.AMOLED, seed=seed, text_scale=text_scale,

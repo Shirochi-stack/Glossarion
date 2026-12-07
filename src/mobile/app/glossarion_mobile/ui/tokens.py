@@ -54,10 +54,38 @@ SEED_COLOR = "#E18F98"  # "Halgakos Rose": measured from assets/Halgakos.png
 TERTIARY_LIGHT = "#5B3D57"  # "Horn Plum": tertiary override in the light theme; brand ink
 SECONDARY_HINT = "#404765"  # "Skirt Navy": secondary hint
 
+GOLD_ACCENT = "#D7BC6D"
+
 ACCENTS = {
     "halgakos_rose": SEED_COLOR,
     "desktop_blue": "#5A9FD4",  # Direct Text accent
     "library_violet": "#6C63FF",
+    "gold": GOLD_ACCENT,
+}
+
+#: The Gold accent's dark palette (owner 2026-12-07): the dark theme takes these colours as they are instead of
+#: tones generated from the seed; the light theme is seeded with the gold. Material roles:
+GOLD_DARK = {
+    "surface": "#1B1D21",                    # main background
+    "surface_container_lowest": "#0E0F12",   # sidebar, drawer and side panel (theme.pane_bgcolor)
+    "surface_container_low": "#232528",      # panels and cards
+    "surface_container": "#232528",
+    "surface_container_high": "#3E4046",     # selected and hover backgrounds
+    "surface_container_highest": "#3E4046",
+    "secondary_container": "#3E4046",
+    "on_secondary_container": "#FCFCFC",
+    "on_surface": "#FCFCFC",                 # main text
+    "on_surface_variant": "#C3C6CB",         # secondary text
+    "primary": GOLD_ACCENT,                  # gold accent and primary buttons
+    "on_primary": "#1B1D21",
+    "primary_container": "#5C4E22",
+    "on_primary_container": "#F5E3AE",
+    "secondary": "#75DBFF",                  # blue links and secondary accents
+    "on_secondary": "#0E0F12",
+    "tertiary": "#A0D5AB",                   # green success indicators
+    "on_tertiary": "#0E0F12",
+    "outline_variant": "#5F646D",            # borders
+    "outline": "#9EA2A9",                    # input borders
 }
 
 # AMOLED dark: surfaces forced to pure black / near black.

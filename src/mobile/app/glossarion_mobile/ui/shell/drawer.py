@@ -58,7 +58,7 @@ from glossarion_mobile.ui import tokens
 from glossarion_mobile.ui.components.context_menu import context_menu
 from glossarion_mobile.ui.components.empty_state import HALGAKOS_AVATAR
 from glossarion_mobile.ui.components.status import count_badge
-from glossarion_mobile.ui.theme import HIT_TARGET, icon_data, semantic
+from glossarion_mobile.ui.theme import HIT_TARGET, icon_data, pane_bgcolor, semantic
 
 __all__ = ["DESTINATIONS", "ChatDrawer", "KEYS_ROUTE", "SEARCH_DEBOUNCE", "SEARCH_GROUPS", "SEARCH_LIMIT",
            "SearchHit", "drawer_status"]
@@ -211,7 +211,7 @@ class ChatDrawer:
         self.help_button = ft.IconButton(icon=ft.Icons.HELP_OUTLINE, tooltip="Help", on_click=on_help,
                                          size_constraints=HIT_TARGET, key="drawer-help")
         self.footer = ft.Container(
-            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            bgcolor=pane_bgcolor(),
             padding=ft.Padding.only(left=8, right=4),
             content=ft.Row(
                 [ft.Container(content=self.status_chip, expand=True), self.settings_button, self.keys_button,

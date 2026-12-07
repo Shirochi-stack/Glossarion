@@ -1,7 +1,7 @@
 """Appearance (``/settings/appearance``; UI_SPEC §4.15 General › Appearance, §6).
 
 Theme System / Light / Dark / AMOLED, accent (Halgakos Rose · Desktop Blue ·
-Library Violet), text scale 50–130 % (default 85 %), reduce motion and haptics. These are
+Library Violet · Gold, whose dark theme is a whole palette), text scale 50–130 % (default 85 %), reduce motion and haptics. These are
 mobile-only, so they live in ``mobile_state.json`` (``Prefs`` key ``appearance``),
 never in the shared config.json. The desktop "Auto DPI / GUI scale" settings have
 no row (the OS scales the UI); their config values round-trip untouched.
@@ -38,7 +38,8 @@ APPEARANCE_PREF = "appearance"
 TEXT_SCALE_RANGE = (0.50, 1.30)
 TEXT_SCALE_STEP = 0.05
 DEFAULT_TEXT_SCALE = 0.85
-ACCENT_LABELS = {"halgakos_rose": "Halgakos Rose", "desktop_blue": "Desktop Blue", "library_violet": "Library Violet"}
+ACCENT_LABELS = {"halgakos_rose": "Halgakos Rose", "desktop_blue": "Desktop Blue", "library_violet": "Library Violet",
+                 "gold": "Gold"}  # Gold: its own dark palette (tokens.GOLD_DARK), owner 2026-12-07
 THEME_LABELS = {"system": "System", "light": "Light", "dark": "Dark", "amoled": "AMOLED"}
 DEFAULT_APPEARANCE = {"theme": "system", "accent": "halgakos_rose", "text_scale": DEFAULT_TEXT_SCALE, "reduce_motion": False,
                       "haptics": True}
@@ -75,6 +76,11 @@ def apply_appearance(page: Any, value: Any, *, state: Any = None, haptics: Any =
     motion.set_reduce_motion(prefs["reduce_motion"])
     if page is not None:
         apply_theme(page, Appearance(prefs["theme"]), seed=tokens.ACCENTS[prefs["accent"]], text_scale=prefs["text_scale"])
+        from glossarion_mobile.ui.components import surface
+
+        refresh = getattr(surface.host_for(page), "refresh_pane_colors", None)
+        if callable(refresh):
+            refresh()  # the Gold palette gives the sidebar / side panel their own colour
         if prefs["reduce_motion"]:
             for theme in (getattr(page, "theme", None), getattr(page, "dark_theme", None)):
                 if theme is not None:

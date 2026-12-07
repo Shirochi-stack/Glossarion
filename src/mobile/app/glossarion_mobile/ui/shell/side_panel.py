@@ -19,7 +19,7 @@ from typing import Any, Callable, Optional
 import flet as ft
 
 from glossarion_mobile.ui import motion, tokens
-from glossarion_mobile.ui.theme import HIT_TARGET
+from glossarion_mobile.ui.theme import HIT_TARGET, pane_bgcolor
 
 __all__ = ["PANE_HANDLE_WIDTH", "SidePanel", "pane_resize_handle"]
 
@@ -110,7 +110,7 @@ class SidePanel:
         self.control = ft.Container(
             width=width,
             visible=False,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            bgcolor=pane_bgcolor(),
             content=(ft.Row([self.resize_handle, padded], spacing=0, expand=True,
                             vertical_alignment=ft.CrossAxisAlignment.STRETCH)
                      if self.resize_handle is not None else padded),

@@ -66,7 +66,7 @@ from glossarion_mobile.ui.screens.base import SHIPPED_MILESTONES, Screen, build_
 from glossarion_mobile.ui.shell.drawer import ChatDrawer
 from glossarion_mobile.ui.shell.job_strip import JobStrip
 from glossarion_mobile.ui.shell.side_panel import SidePanel, pane_resize_handle
-from glossarion_mobile.ui.theme import HIT_TARGET
+from glossarion_mobile.ui.theme import HIT_TARGET, pane_bgcolor
 
 __all__ = ["AppShell", "StackEntry"]
 
@@ -319,7 +319,7 @@ class AppShell:
             self.nav_drawer = (native_drawer or ft.NavigationDrawer)(
                 controls=[self.drawer_box],
                 width=layout.drawer_width,
-                bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                bgcolor=pane_bgcolor(),
                 on_dismiss=self._on_drawer_dismiss,
             )
             self.drawer_open = False
@@ -349,7 +349,7 @@ class AppShell:
                                                  self._save_pane_widths, lambda: self._reset_pane("sidebar"))
         self.sidebar = ft.Container(
             width=layout.sidebar_width,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            bgcolor=pane_bgcolor(),
             content=ft.Row([sidebar_body, self.sidebar_handle], spacing=0, expand=True,
                            vertical_alignment=ft.CrossAxisAlignment.STRETCH),
         )
@@ -927,6 +927,15 @@ class AppShell:
             value = saved.get(name)
             set_pane_width(name, value if isinstance(value, (int, float)) and value > 0 else None)
         self._apply_layout(layout_for(self.layout.width, self._effective_scale()))
+
+    def refresh_pane_colors(self) -> None:
+        """The accent changed (``appearance.apply_appearance``): the panes take ``theme.pane_bgcolor`` again (the
+        Gold palette's sidebar colour, or the cards' colour for the other accents)."""
+        color = pane_bgcolor()
+        footer = getattr(self.drawer, "footer", None)
+        for control in (self.sidebar, self.nav_drawer, self.side_panel.control, footer):
+            if control is not None and getattr(control, "bgcolor", None) != color:
+                control.bgcolor = color
 
     def _sync_pane_widths(self) -> None:
         """Size the sidebar and the SidePanel from the current layout."""

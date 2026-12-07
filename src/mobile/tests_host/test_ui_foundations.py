@@ -856,6 +856,41 @@ def test_secure_keys_install_reaches_the_backend(monkeypatch):
 # ==========================================================================
 
 
+def test_gold_accent_brings_its_own_dark_palette():
+    # owner 2026-12-07: a Gold accent with the owner's colour table; the default accent stays Halgakos Rose
+    import types
+
+    import flet as ft
+
+    from glossarion_mobile.ui import theme as th
+    from glossarion_mobile.ui.screens.appearance import ACCENT_LABELS, DEFAULT_APPEARANCE, normalize_appearance
+
+    assert DEFAULT_APPEARANCE["accent"] == "halgakos_rose" and ACCENT_LABELS["gold"] == "Gold"
+    assert tokens.ACCENTS["gold"] == tokens.GOLD_ACCENT == "#D7BC6D"
+    assert normalize_appearance({"accent": "gold"})["accent"] == "gold"
+    dark = th.build_theme(dark=True, seed=tokens.GOLD_ACCENT)
+    scheme = dark.color_scheme
+    assert (scheme.surface, scheme.surface_container_lowest, scheme.surface_container_low) == (
+        "#1B1D21", "#0E0F12", "#232528")
+    assert (scheme.surface_container_high, scheme.on_surface, scheme.on_surface_variant) == (
+        "#3E4046", "#FCFCFC", "#C3C6CB")
+    assert (scheme.primary, scheme.secondary, scheme.tertiary) == ("#D7BC6D", "#75DBFF", "#A0D5AB")
+    assert (scheme.outline_variant, scheme.outline) == ("#5F646D", "#9EA2A9")
+    assert dark.scaffold_bgcolor == "#1B1D21"
+    light = th.build_theme(dark=False, seed=tokens.GOLD_ACCENT)  # light: seeded with the gold only
+    assert light.color_scheme_seed == "#D7BC6D" and light.color_scheme is None
+    amoled = th.build_theme(dark=True, amoled=True, seed=tokens.GOLD_ACCENT)
+    assert amoled.color_scheme.surface == "#000000" and amoled.color_scheme.primary == "#D7BC6D"
+    # the other accents keep their generated dark schemes
+    assert th.build_theme(dark=True, seed=tokens.SEED_COLOR).color_scheme is None
+    # the sidebar / side panel take the palette's sidebar colour only with Gold
+    page = types.SimpleNamespace(theme=None, dark_theme=None, theme_mode=None, platform=None, web=False)
+    th.apply_theme(page, th.Appearance.DARK, seed=tokens.GOLD_ACCENT)
+    assert th.pane_bgcolor() == ft.Colors.SURFACE_CONTAINER_LOWEST
+    th.apply_theme(page, th.Appearance.DARK, seed=tokens.SEED_COLOR)
+    assert th.pane_bgcolor() == ft.Colors.SURFACE_CONTAINER_LOW
+
+
 def test_design_tokens():
     assert tokens.SEED_COLOR == "#E18F98" and tokens.TERTIARY_LIGHT == "#5B3D57"
     assert tokens.ACCENTS["desktop_blue"] == "#5A9FD4" and tokens.ACCENTS["library_violet"] == "#6C63FF"
