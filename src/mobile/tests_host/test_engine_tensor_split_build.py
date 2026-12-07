@@ -237,7 +237,7 @@ def test_item_13_is_in_the_header_and_the_recipe():
     header = PATCH.read_text(encoding="utf-8").split("diff --git", 1)[0]
     assert ("\n13. Tensor split's AllReduce on a backend that keeps per-tensor state in tensor->extra (OpenCL):\n"
             in header)
-    assert "split's AllReduce on OpenCL:\n" in header
+    assert "split's AllReduce on OpenCL and a fourteenth one for the optional NPU backend on iOS" in header
     assert header.index("\n12. Tensor split") < header.index("\n13. Tensor split") < \
         header.index("Upstream's description:")
     assert "#   - patches/mobile.patch 13.: tensor split's AllReduce" in RECIPE.read_text(encoding="utf-8")

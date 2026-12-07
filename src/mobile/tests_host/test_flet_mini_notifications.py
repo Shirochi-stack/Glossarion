@@ -613,11 +613,13 @@ def test_the_windows_handoff_gets_a_hidden_console_of_its_own(monkeypatch, tmp_p
 def test_one_capability_table_decides_the_npu():
     from glossarion_mobile.services.local_llm import engine as eng
 
-    assert set(eng.NPU_BACKENDS) == {"android"}
+    assert set(eng.NPU_BACKENDS) == {"android", "ios"}
     assert eng.npu_backend("android", "aarch64")["backend"] == eng.NPU_BACKEND
-    for platform in ("windows", "macos", "linux", "desktop", "ios"):
+    assert eng.npu_backend("ios", "arm64")["backend"] == eng.ANE_BACKEND     # the Apple Neural Engine
+    assert eng.npu_backend("ios") is None                                    # not this host's interpreter
+    for platform in ("windows", "macos", "linux", "desktop"):
         assert eng.npu_backend(platform, "arm64") is None and not eng.npu_platform(platform, "arm64")
-    assert eng.npu_unavailable_reason() == "this build has no NPU (Android arm64 only)"
+    assert eng.npu_unavailable_reason() == "this build has no NPU (Android arm64 / iOS only)"
 
 
 def test_a_future_desktop_npu_is_one_table_entry(monkeypatch):
@@ -625,7 +627,7 @@ def test_a_future_desktop_npu_is_one_table_entry(monkeypatch):
 
     monkeypatch.setitem(eng.NPU_BACKENDS, "windows", {"machines": ("amd64",), "backend": "NPU0", "label": "Windows x64"})
     assert eng.npu_platform("windows", "AMD64") and not eng.npu_platform("windows", "arm64")
-    assert eng.npu_unavailable_reason() == "this build has no NPU (Android arm64 / Windows x64 only)"
+    assert eng.npu_unavailable_reason() == "this build has no NPU (Android arm64 / iOS / Windows x64 only)"
 
 
 def test_saved_npu_choices_fall_back_on_the_desktop(tmp_path, monkeypatch):
@@ -646,7 +648,7 @@ def test_saved_npu_choices_fall_back_on_the_desktop(tmp_path, monkeypatch):
                         lambda name, *a: imported.append(name) or real_import(name, *a))
     service, _engine = make_service(tmp_path, prefs=prefs, app_version="9.15.0")
     assert service.npu_possible() is False and service.npu_offered() is False
-    assert service.npu_failure() == ("shipped", "this build has no NPU (Android arm64 only)")
+    assert service.npu_failure() == ("shipped", "this build has no NPU (Android arm64 / iOS only)")
     assert service.npu_fallback(stem) is None and service.split_fallback(stem) is None
     assert service.npu_note(stem) is None and service.npu_files_note(stem) is None
     assert "npu" not in service.run_mode_options() and "npu_gpu" not in service.run_mode_options()
