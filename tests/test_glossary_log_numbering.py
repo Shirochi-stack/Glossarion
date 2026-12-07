@@ -179,8 +179,8 @@ def test_split_worker_preserves_display_number_for_every_chunk(monkeypatch, caps
         assert "chunk 2/2 of Chapter 26" in output
 
 
-@pytest.mark.parametrize("batch", [False, True], ids=["sequential", "batch"])
-def test_main_reports_html_file_totals_and_actual_chapter_labels(monkeypatch, tmp_path, capsys, batch):
+def _run_main(monkeypatch, tmp_path, batch, extra_env=None, splitter=None, texts=None):
+    """Run the extractor's main() on a 5-file book (2 already done); the sent requests' kwargs."""
     monkeypatch.setattr(sys, "argv", ["extract_glossary_from_epub.py"])
     for name in (
         "PROGRESS_FILE", "_GLOSSARY_OUTPUT_FILE", "BOOK_TITLE_RAW", "BOOK_TITLE_TRANSLATED",
@@ -203,6 +203,8 @@ def test_main_reports_html_file_totals_and_actual_chapter_labels(monkeypatch, tm
         "GLOSSARY_ENABLE_CHAPTER_SPLIT": "0", "GLOSSARY_REFINEMENT_ENABLED": "0",
     }.items():
         monkeypatch.setenv(name, value)
+    for name, value in (extra_env or {}).items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setattr(extractor, "_glossary_is_graceful_stop_active", lambda: False)
     monkeypatch.setattr(extractor, "is_stop_requested", lambda: False)
     monkeypatch.setattr(extractor, "load_config", lambda _: {"model": "test-model"})
@@ -212,9 +214,11 @@ def test_main_reports_html_file_totals_and_actual_chapter_labels(monkeypatch, tm
     monkeypatch.setattr(extractor, "_extract_translated_title_from_metadata", lambda *a: None)
     monkeypatch.setattr(extractor, "create_client_with_multi_key_support", lambda *a: SimpleNamespace())
     monkeypatch.setattr(extractor, "_effective_glossary_output_limit", lambda *a: 128000)
-    monkeypatch.setattr(extractor, "ChapterSplitter", lambda **kw: SimpleNamespace(count_tokens=lambda _: 50))
+    monkeypatch.setattr(extractor, "ChapterSplitter",
+                        lambda **kw: splitter or SimpleNamespace(count_tokens=lambda _: 50))
     names = ["cover.xhtml", "info.xhtml", "chapter0026.xhtml", "chapter0027.xhtml", "chapter0028.xhtml"]
-    documents = [{"filename": name, "text": "Alice entered the tower.", "structural_kind": ""} for name in names]
+    texts = texts or ["Alice entered the tower."] * len(names)
+    documents = [{"filename": name, "text": text, "structural_kind": ""} for name, text in zip(names, texts)]
     monkeypatch.setattr(extractor, "extract_chapters_from_epub", lambda *a, **kw: documents)
     monkeypatch.setattr(extractor, "load_progress", lambda **kw: {
         "completed": [0, 1], "failed": [], "in_progress": [], "chapters": {},
@@ -231,6 +235,32 @@ def test_main_reports_html_file_totals_and_actual_chapter_labels(monkeypatch, tm
 
     monkeypatch.setattr(extractor, "send_with_interrupt", send)
     extractor.main()
+    return requests
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["sequential", "batch"])
+def test_a_chapter_too_large_to_merge_is_split_by_the_chunk_budget(monkeypatch, tmp_path, capsys, batch):
+    """Request merging on: a chapter over the chunk budget stands alone and is split like an unmerged one
+    (batch mode used to send it whole: "Request might be too long", then an empty truncated reply)."""
+    splitter = SimpleNamespace(
+        count_tokens=lambda text: 200_000 if "HUGE" in text else 50,
+        split_chapter=lambda *_: [("<p>first half</p>", 1, 2), ("<p>second half</p>", 2, 2)],
+    )
+    texts = ["Alice entered the tower."] * 3 + ["HUGE chapter. " * 10, "Alice left the tower."]
+    requests = _run_main(monkeypatch, tmp_path, batch, splitter=splitter, texts=texts, extra_env={
+        "GLOSSARY_REQUEST_MERGING_ENABLED": "1", "GLOSSARY_REQUEST_MERGE_COUNT": "3",
+        "GLOSSARY_ENABLE_CHAPTER_SPLIT": "1",
+    })
+
+    huge = [r for r in requests if r["chapter_num"] == 27]
+    assert [(r.get("chunk_idx"), r.get("total_chunks")) for r in huge] == [(1, 2), (2, 2)]
+    assert all("HUGE" not in str(r["messages"]) for r in huge)        # never sent whole
+    assert "Chapter 27 exceeds chunk budget" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["sequential", "batch"])
+def test_main_reports_html_file_totals_and_actual_chapter_labels(monkeypatch, tmp_path, capsys, batch):
+    requests = _run_main(monkeypatch, tmp_path, batch)
 
     output = capsys.readouterr().out
     assert "Processing 3 out of 5 HTML files" in output
