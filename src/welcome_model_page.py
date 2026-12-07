@@ -50,6 +50,12 @@ class CurrentPageStack(QStackedWidget):
             return super().minimumSizeHint()
         return current.minimumSizeHint().expandedTo(current.minimumSize())
 
+    # QStackedLayout's height-for-width is the largest over EVERY page, and the parent layout asks the stack's layout
+    # directly (QWidgetItem skips an overridden heightForWidth), so a word-wrapped tall page kept the window tall on a
+    # short page even with the size hints above. Without height-for-width the parent sizes from the hints instead.
+    def hasHeightForWidth(self) -> bool:
+        return False
+
 #: (key, label, model route prefix, main-window button attribute, its click handler; None: click the button)
 SIGN_INS = (
     ("authgpt", "ChatGPT", "authgpt/", "authgpt_login_btn", "_authgpt_login_clicked"),

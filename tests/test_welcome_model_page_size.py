@@ -73,6 +73,30 @@ def test_a_short_page_lets_its_window_shrink():
         dialog.deleteLater()
 
 
+def test_a_tall_word_wrapped_page_does_not_set_the_layout_height_for_width():
+    # QStackedLayout's height-for-width is the largest over every page, and the parent layout asks it directly: the
+    # Sign in page sat in a window sized for the tallest page's wrapped text and Windows refused to shrink it
+    from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout
+
+    from welcome_model_page import CurrentPageStack
+
+    _app()
+    dialog = QDialog()
+    try:
+        layout = QVBoxLayout(dialog)
+        stack = CurrentPageStack()
+        tall = QLabel("long wrapped text " * 400)
+        tall.setWordWrap(True)
+        stack.addWidget(tall)
+        stack.addWidget(QLabel("short page"))
+        layout.addWidget(stack, 1)
+        stack.setCurrentIndex(1)
+        assert not layout.hasHeightForWidth()
+        assert dialog.minimumSizeHint().height() < 200
+    finally:
+        dialog.deleteLater()
+
+
 def test_the_welcome_dialog_uses_the_work_area_and_refits_on_a_tab_switch():
     source = (SRC / "translator_gui.py").read_text(encoding="utf-8")
     body = source[source.index('dialog.setWindowTitle("Welcome to Glossarion")') - 600:
