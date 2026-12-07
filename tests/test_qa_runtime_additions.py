@@ -119,7 +119,7 @@ def _mask_u7_run_qa_scan(method):
 
     # owner 2026-12-07: every mode card shows Halgakos art (an "image" per card) instead of a stock emoji
     text = ast.unparse(method)
-    text = re.sub(r"'image': (?:'Halgakos\.ico'|os\.path\.join\('ui_icons', '\w+\.png'\)), ", "", text)
+    text = re.sub(r"'image': (?:'Halgakos\.ico'|os\.path\.join\('ui_icons', '\w+\.png'\)|'ui_icons/\w+\.png'), ", "", text)
     text = text.replace("if mi.get('image'):", "if mi['value'] == 'ai-hunter':").replace("mi['image']", "'Halgakos.ico'")
     method = ast.parse(text).body[0]
     for node in ast.walk(method):
