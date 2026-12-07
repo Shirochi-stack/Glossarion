@@ -104,6 +104,12 @@ class HfSearchDialog(QDialog):
     picked ("Use with Ollama" accepts the dialog; Close leaves it None)."""
 
     RESULT_COLUMNS = ("Repository", "Downloads", "Likes", "Updated", "Sizes")
+    SEARCH_TEXT = "🔍 Search"
+    #: the Search button's frames while a search runs (the magnifier swings, the dots count up)
+    SEARCHING_FRAMES = tuple(f"{glass} Searching{'.' * dots}{chr(0x2008) * (3 - dots)}"  # U+2008: a dot-wide space
+                             for dots, glass in enumerate("🔍🔎🔍🔎"))
+    #: a pause in typing this long (ms) searches by itself
+    TYPING_PAUSE_MS = 600
     #: the results column each ``hf.SORTS`` key orders by (Trending: none, the API's order)
     SORT_COLUMNS = {"downloads": 1, "likes": 2, "updated": 3}
     FILE_COLUMNS = ("Quant", "Size", "Fit on this PC", "File")
@@ -128,6 +134,7 @@ class HfSearchDialog(QDialog):
         self._prefetching = False
         self._listing_running: set = set()  # repos with a listing job in flight (detail or prefetch)
         self._hardware: dict = {}
+        self._searched: Optional[tuple] = None  # (query, sort) of the last search started
         self._build(query)
         self.resize(1280, 620)
         self._start(_job("hardware", self._hardware_task))
@@ -149,6 +156,12 @@ class HfSearchDialog(QDialog):
         self.query_edit.setPlaceholderText("Search GGUF models (qwen3.5, gemma 4 12b, translate …) or leave empty")
         self.query_edit.setClearButtonEnabled(True)
         self.query_edit.returnPressed.connect(self.search)
+        # typing searches by itself once it pauses (Enter or Search still search at once)
+        self._typing_timer = QTimer(self)
+        self._typing_timer.setSingleShot(True)
+        self._typing_timer.setInterval(self.TYPING_PAUSE_MS)
+        self._typing_timer.timeout.connect(self._typing_paused)
+        self.query_edit.textEdited.connect(lambda _text: self._typing_timer.start())
         row.addWidget(self.query_edit, 1)
         self.sort_combo = QComboBox()
         for key, label, _field in hf.SORTS:
@@ -157,9 +170,13 @@ class HfSearchDialog(QDialog):
         self.sort_combo.setMinimumWidth(150)
         self.sort_combo.currentIndexChanged.connect(lambda _i: self.search())
         row.addWidget(self.sort_combo)
-        self.search_button = dialog_button("🔍 Search", "save")
+        self.search_button = dialog_button(self.SEARCH_TEXT, "save")
         self.search_button.clicked.connect(self.search)
         row.addWidget(self.search_button)
+        self._search_frame = 0
+        self._search_anim = QTimer(self)
+        self._search_anim.setInterval(260)
+        self._search_anim.timeout.connect(self._tick_search_animation)
         layout.addLayout(row)
 
         self.status_label = QLabel("")
@@ -283,6 +300,7 @@ class HfSearchDialog(QDialog):
         if kind in ("search", "more"):
             if generation != self._generation:
                 return  # an older search
+            self._stop_search_animation()
             self.search_button.setEnabled(True)
             if error:
                 if not isinstance(error, str) or error != "Cancelled":
@@ -318,11 +336,14 @@ class HfSearchDialog(QDialog):
         self._search_cancel = threading.Event()
         self._prefetch_cancel = threading.Event()
         self._prefetch = []
+        self._typing_timer.stop()
         self._generation += 1
         self._next_url = None
         self.more_button.setEnabled(False)
         query = self.query_edit.text().strip()
         sort = self.sort_combo.currentData() or "downloads"
+        self._searched = (query, sort)
+        self._start_search_animation()
         self._match_sort(sort)
         self.status_label.setText(f"Searching Hugging Face for “{query}”…" if query
                                   else "Loading the most popular GGUF models…")
@@ -332,6 +353,29 @@ class HfSearchDialog(QDialog):
             return hf.search_models(query, sort=sort, cancel=cancel)
 
         self._start(_job(("search", self._generation, (query, sort)), task))
+
+    def _typing_paused(self) -> None:
+        """Typing stopped: search for the new text (nothing when it is what was searched last)."""
+        if (self.query_edit.text().strip(), self.sort_combo.currentData() or "downloads") != self._searched:
+            self.search()
+
+    def _tick_search_animation(self) -> None:
+        self._search_frame = (self._search_frame + 1) % len(self.SEARCHING_FRAMES)
+        self.search_button.setText(self.SEARCHING_FRAMES[self._search_frame])
+
+    def _start_search_animation(self) -> None:
+        if not self._search_anim.isActive():  # wide enough for every frame, so the row does not jiggle
+            metrics = self.search_button.fontMetrics()
+            extra = self.search_button.sizeHint().width() - metrics.horizontalAdvance(self.search_button.text())
+            self.search_button.setMinimumWidth(extra + max(metrics.horizontalAdvance(t) for t in self.SEARCHING_FRAMES))
+        self._search_frame = -1
+        self._tick_search_animation()
+        self._search_anim.start()
+
+    def _stop_search_animation(self) -> None:
+        self._search_anim.stop()
+        self.search_button.setMinimumWidth(0)
+        self.search_button.setText(self.SEARCH_TEXT)
 
     def _match_sort(self, sort: str) -> None:
         """Order the results like the chosen Hugging Face sort: its column, descending; Trending has no

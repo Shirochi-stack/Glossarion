@@ -109,6 +109,26 @@ def test_search_lists_results_and_uses_the_chosen_quant_with_ollama(qapp, hub):
     assert used == [model] and dialog.chosen_model == model and dialog.result() == QDialog.Accepted
 
 
+def test_search_button_animates_and_a_typing_pause_searches(qapp, hub):
+    # owner 2026-12-07: "i want this search button animated. also auto search when the user stops typing"
+    dialog = hsd.HfSearchDialog(None, query="", auto_search=False)
+    dialog.TYPING_PAUSE_MS = 0
+    dialog._typing_timer.setInterval(0)
+    dialog.search()
+    assert dialog.search_button.text() in dialog.SEARCHING_FRAMES and dialog._search_anim.isActive()
+    assert wait_for(lambda: dialog.results.topLevelItemCount() == 3)
+    assert wait_for(lambda: dialog.search_button.text() == dialog.SEARCH_TEXT)
+    assert not dialog._search_anim.isActive()
+    generation = dialog._generation
+    dialog.query_edit.textEdited.emit(dialog.query_edit.text())  # same text: no new search
+    assert wait_for(lambda: not dialog._typing_timer.isActive())
+    assert dialog._generation == generation
+    dialog.query_edit.setText("qwen")
+    dialog.query_edit.textEdited.emit("qwen")  # what typing emits (setText alone does not)
+    assert wait_for(lambda: dialog._generation == generation + 1)
+    assert dialog._searched[0] == "qwen"
+
+
 def test_gated_repository_cannot_be_used(qapp, hub):
     dialog = hsd.HfSearchDialog(None, query="qwen", auto_search=False)
     dialog.search()
