@@ -205,6 +205,43 @@ def test_the_generate_buttons_write_the_profile_then_draw_the_picture_and_never_
     assert 'Done: 0 profile(s), 1 picture(s)' in editor.status.text()
 
 
+def test_the_card_buttons_look_up_the_glossary_on_the_worker_thread(book, monkeypatch):
+    # owner 2026-12-07: "there is input delay when clicking regenerate profile or regenerate art": the glossary lookup
+    # (its first call imports the translator module) ran on the GUI thread before the job started
+    import threading
+
+    import interactive_images_core
+
+    owner, editor = _editor(book)
+    fleet = Fleet()
+    editor.client_factory = fleet.factory
+    lookups, scanned_on_gui = [], []
+    real_find = interactive_images_core.find_book_glossary
+
+    in_click = [False]
+
+    def find(*args, **kwargs):
+        if in_click[0] and threading.current_thread() is threading.main_thread():
+            scanned_on_gui.append(args)
+        return real_find(*args, **kwargs)
+
+    monkeypatch.setattr(interactive_images_core, 'find_book_glossary', find)
+    real = interactive_images_core.book_glossary_lookup
+
+    def lookup(output_dir, owner=None):
+        find = real(output_dir, owner)
+        return lambda: lookups.append(threading.current_thread()) or find()
+
+    monkeypatch.setattr(interactive_images_core, 'book_glossary_lookup', lookup)
+    in_click[0] = True
+    editor._cards['Mira'].profile_btn.click()
+    in_click[0] = False
+    assert editor._running is not None
+    _wait(editor)
+    assert lookups and all(t is not threading.main_thread() for t in lookups) and not scanned_on_gui
+    assert editor._cards['Mira'].profile.toPlainText() == PROFILE_REPLY
+
+
 def test_regenerating_your_own_profile_asks_first(book, monkeypatch):
     import interactive_images_gui as ixg
 

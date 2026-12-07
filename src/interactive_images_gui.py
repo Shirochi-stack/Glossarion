@@ -2145,6 +2145,9 @@ class ReferencesEditor(QWidget):
         self.style_ref_thumb.setAlignment(Qt.AlignCenter)
         self.style_ref_thumb.setStyleSheet("background-color: #2a2d33; border: 1px solid #3a4555; border-radius: 3px; "
                                            "color: #6b7280; font-size: 9pt;")
+        # a click opens the picture at full size, like a character card's pictures
+        self._style_ref_shown = None
+        self.style_ref_thumb.mouseReleaseEvent = self._open_style_reference
         preset_row.addWidget(self.style_ref_thumb)
         preset_hint = QLabel(core.STYLE_REFERENCE_HINT)
         preset_hint.setWordWrap(True)
@@ -2238,14 +2241,24 @@ class ReferencesEditor(QWidget):
                                                 getattr(self, 'refs', None))
         pixmap = _portrait(path, STYLE_REFERENCE_THUMB) if path and os.path.isfile(path) else None
         self.style_ref_thumb.setVisible(value != core.STYLE_REFERENCE_NONE)
+        self._style_ref_shown = path if pixmap is not None else None
+        self.style_ref_thumb.setCursor(Qt.PointingHandCursor if pixmap is not None else Qt.ArrowCursor)
         if pixmap is not None:
             self.style_ref_thumb.setPixmap(pixmap)
-            self.style_ref_thumb.setToolTip(path)
+            self.style_ref_thumb.setToolTip(path + "\nClick to open")
         else:
             self.style_ref_thumb.setPixmap(QPixmap())
             self.style_ref_thumb.setText("No image chosen" if custom and not path else
                                          "This book has no pictures" if book else "Image not found")
             self.style_ref_thumb.setToolTip(path or "")
+
+    def _open_style_reference(self, event=None):
+        """Left click on the thumbnail: the picture opens at full size (the system image viewer)."""
+        if event is not None and event.button() != Qt.LeftButton:
+            return
+        path = self._style_ref_shown
+        if path and os.path.isfile(path):
+            open_path(path)
 
     def _style_reference_activated(self):
         if self.style_reference_value() == core.STYLE_REFERENCE_CUSTOM and not self.style_ref_path:
@@ -2584,7 +2597,9 @@ class ReferencesEditor(QWidget):
         config = dict(self.config_source())
         config.update(self.scope_config())
         output_dir = self.output_dir
-        glossary_path = core.find_book_glossary(output_dir, self.owner) or ''   # read on this thread
+        # the settings are read here, the glossary lookup runs in work(): on the GUI thread its first call imported the
+        # translator module and walked the folder, and the Regenerate profile / art click waited for it
+        find_glossary = core.book_glossary_lookup(output_dir, self.owner)
         batch = batch_settings_from_owner(self.owner)
         skip_rules = ipc.glossary_skip_rules(config, self.owner)
         stop = job_stop(self.owner)
@@ -2598,7 +2613,7 @@ class ReferencesEditor(QWidget):
                     config, output_dir, names, regenerate=regenerate, steps=steps, stop_event=stop,
                     log=lambda message: _log(owner, message),
                     on_progress=lambda who, status: bridge.progress.emit(who, status), client_factory=factory,
-                    glossary_path=glossary_path, batch=batch, skip_rules=skip_rules)
+                    glossary_path=find_glossary() or '', batch=batch, skip_rules=skip_rules)
             except Exception as exc:
                 _log(owner, f"❌ Interactive Images characters failed: {exc}\n{traceback.format_exc()}")
                 result = exc

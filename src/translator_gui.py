@@ -28516,7 +28516,9 @@ If you see multiple p-b cookies, use the one with the longest value."""
             from PySide6.QtGui import QFont, QIcon, QPixmap
             
             # ── Proportional sizing ──
-            screen = QApplication.primaryScreen().geometry()
+            # the work area (availableGeometry): the taskbar is not room the dialog can use
+            _welcome_screen = self.screen() or QApplication.primaryScreen()
+            screen = _welcome_screen.availableGeometry()
             sw, sh = screen.width(), screen.height()
             dialog = QDialog(self)
             dialog.setWindowTitle("Welcome to Glossarion")
@@ -28633,9 +28635,12 @@ If you see multiple p-b cookies, use the one with the longest value."""
             page_indicator.setAlignment(Qt.AlignCenter)
             main_layout.addWidget(page_indicator)
             
-            stack = QStackedWidget()
+            # as tall as the page it shows: a plain QStackedWidget kept the tallest page's minimum height, so the
+            # short model page could not shrink the dialog and sat over a block of empty space
+            from welcome_model_page import CurrentPageStack
+            stack = CurrentPageStack()
             main_layout.addWidget(stack, 1)
-            
+
             # ════════════════════════════════════════════
             # PAGE 1: Glossary Mode Selection
             # ════════════════════════════════════════════
@@ -29338,6 +29343,28 @@ If you see multiple p-b cookies, use the one with the longest value."""
                     resized_geo = dialog.frameGeometry()
                     resized_geo.moveCenter(old_center)
                     dialog.move(resized_geo.topLeft())
+                    _keep_in_work_area()
+
+            def _keep_in_work_area():
+                """Move the dialog (title bar and frame included) fully inside the work area, above the taskbar;
+                a frame taller than the work area is shrunk to it."""
+                if dialog.isMaximized() or dialog.isFullScreen():
+                    return
+                frame = dialog.frameGeometry()
+                extra_h = frame.height() - dialog.height()
+                if frame.height() > screen.height():
+                    dialog.resize(dialog.width(), max(dialog.minimumHeight(), screen.height() - extra_h))
+                    frame = dialog.frameGeometry()
+                x = min(max(frame.left(), screen.left()), screen.right() - frame.width() + 1)
+                y = min(max(frame.top(), screen.top()), screen.bottom() - frame.height() + 1)
+                if (x, y) != (frame.left(), frame.top()):
+                    dialog.move(x, max(screen.top(), y))
+
+            def _fit_model_tab():
+                # Sign in / API key / Local differ in height: refit when the user switches tabs
+                if stack.currentIndex() == 3:
+                    QTimer.singleShot(0, _update_nav)
+            page4.size_changed.connect(_fit_model_tab)
             
             def go_next():
                 if _nav_locked[0]:
@@ -29481,11 +29508,12 @@ If you see multiple p-b cookies, use the one with the longest value."""
             back_btn.clicked.connect(go_back)
             skip_btn.clicked.connect(skip_welcome)
             
-            # Center dialog on screen
+            # Center dialog in the work area
             dialog_geo = dialog.frameGeometry()
             dialog_geo.moveCenter(screen.center())
             dialog.move(dialog_geo.topLeft())
-            
+            QTimer.singleShot(0, _keep_in_work_area)  # once shown, the frame (title bar) has its real size
+
             dialog.exec()
             
         except Exception as e:

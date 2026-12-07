@@ -1,0 +1,82 @@
+"""Welcome dialog, Choose Your AI Model page: the page is as tall as the tab it shows (owner 2026-12-07: "the sign in
+page clearly has a shit ton of bottom empty space"), and it tells the dialog when a tab switch changes its height."""
+import os
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+TESTS_DIR = Path(__file__).resolve().parent
+SRC = TESTS_DIR.parent / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("GLOSSARION_HTTP_LOG", "0")
+pytest.importorskip("PySide6")
+
+
+def _app():
+    from PySide6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
+def test_the_page_is_as_tall_as_the_tab_it_shows():
+    from welcome_model_page import WelcomeModelPage
+
+    _app()
+    owner = types.SimpleNamespace(config={}, model_var="authgpt/gpt-6-luna")
+    page = WelcomeModelPage(owner)
+    try:
+        signals = []
+        page.size_changed.connect(lambda: signals.append(page.stack.currentIndex()))
+        heights = {}
+        for index in range(page.stack.count()):
+            page.show_tab(index)
+            heights[index] = page.stack.sizeHint().height()
+            assert heights[index] == page.stack.currentWidget().sizeHint().height()
+        assert signals == [0, 1, 2]
+        page.show_tab(0)
+        # the stack no longer takes its tallest tab's height for the short Sign in tab
+        assert page.stack.sizeHint().height() == heights[0] < max(heights.values())
+    finally:
+        page._status_timer.stop()
+        page.deleteLater()
+
+
+def test_a_short_page_lets_its_window_shrink():
+    # the welcome dialog's page stack: a plain QStackedWidget kept the tallest page's minimum height
+    from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout, QWidget
+
+    from welcome_model_page import CurrentPageStack
+
+    _app()
+    dialog = QDialog()
+    try:
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("header"))
+        stack = CurrentPageStack()
+        tall = QWidget()
+        tall.setMinimumHeight(900)
+        short = QLabel("short page")
+        stack.addWidget(tall)
+        stack.addWidget(short)
+        layout.addWidget(stack, 1)
+        assert dialog.minimumSizeHint().height() >= 900
+        stack.setCurrentIndex(1)
+        assert dialog.minimumSizeHint().height() < 200
+        dialog.resize(400, 150)
+        assert dialog.height() < 200
+    finally:
+        dialog.deleteLater()
+
+
+def test_the_welcome_dialog_uses_the_work_area_and_refits_on_a_tab_switch():
+    source = (SRC / "translator_gui.py").read_text(encoding="utf-8")
+    body = source[source.index('dialog.setWindowTitle("Welcome to Glossarion")') - 600:
+                  source.index("def _show_direct_text_glossary_approval")]
+    assert ".availableGeometry()" in body and "primaryScreen().geometry()" not in body
+    assert "page4.size_changed.connect(_fit_model_tab)" in body and "stack = CurrentPageStack()" in body
+    assert "_keep_in_work_area()" in body and "QTimer.singleShot(0, _keep_in_work_area)" in body

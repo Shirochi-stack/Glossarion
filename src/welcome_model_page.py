@@ -25,9 +25,30 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QThreadPool, QTimer
+from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
+
+
+class CurrentPageStack(QStackedWidget):
+    """A stack as tall as the page it shows: QStackedWidget sizes to its tallest page (its minimum too), so the short
+    Sign in tab, and the welcome dialog's short model page, were left with a block of empty space under them."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.currentChanged.connect(lambda _i: self.updateGeometry())
+
+    def sizeHint(self) -> QSize:
+        current = self.currentWidget()
+        if current is None:
+            return super().sizeHint()
+        return current.sizeHint().expandedTo(current.minimumSize())
+
+    def minimumSizeHint(self) -> QSize:
+        current = self.currentWidget()
+        if current is None:
+            return super().minimumSizeHint()
+        return current.minimumSizeHint().expandedTo(current.minimumSize())
 
 #: (key, label, model route prefix, main-window button attribute, its click handler; None: click the button)
 SIGN_INS = (
@@ -144,6 +165,8 @@ class WelcomeModelPage(QWidget):
     """Sign in · API key · Local, three compact tabs over one panel (see the module docstring)."""
 
     TABS = (("signin", "🔐 Sign in"), ("apikey", "🔑 API key"), ("local", "🦙 Local"))
+    #: the page's height changed (another tab): the welcome dialog fits itself to it again
+    size_changed = Signal()
 
     def __init__(self, owner: Any, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -165,7 +188,7 @@ class WelcomeModelPage(QWidget):
         tabs.setSpacing(6)
         self.tab_group = QButtonGroup(self)
         self.tab_group.setExclusive(True)
-        self.stack = QStackedWidget()
+        self.stack = CurrentPageStack()
         self.stack.setObjectName("welcomeModelStack")
         for index, (key, text) in enumerate(self.TABS):
             button = QPushButton(text)
@@ -229,6 +252,9 @@ class WelcomeModelPage(QWidget):
         button = self.tab_group.button(index)
         if button is not None and not button.isChecked():
             button.setChecked(True)
+        self.stack.updateGeometry()
+        self.updateGeometry()
+        self.size_changed.emit()
         if index == 2 and not self._jobs and self._ollama_status is None:
             self.refresh_local()
 

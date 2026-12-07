@@ -33,14 +33,41 @@ def test_the_box_lists_the_choices_in_the_house_dropdown_and_shows_the_default_p
     assert "Halgakos.ico" in combo.styleSheet() and "width: 22px" in combo.styleSheet()
     assert combo.currentData() == 'halgakos_human'
     assert not editor.style_ref_thumb.pixmap().isNull() and editor.style_ref_pick.isHidden()
-    assert editor.style_ref_thumb.toolTip().endswith('halgakos_human.jpg')
+    assert editor.style_ref_thumb.toolTip().splitlines()[0].endswith('halgakos_human.jpg')
     assert core.STYLE_REFERENCE_HINT == combo.toolTip()
     assert editor.scope_config()[core.STYLE_REFERENCE_KEY] == 'halgakos_human'
     _choose(editor, 'lilith')
-    assert editor.style_ref_thumb.toolTip().endswith('lilith.jpg') and not editor.style_ref_thumb.pixmap().isNull()
+    assert (editor.style_ref_thumb.toolTip().splitlines()[0].endswith('lilith.jpg')
+            and not editor.style_ref_thumb.pixmap().isNull())
     assert editor._settings().style_reference == 'lilith'          # a Generate here uses the shown choice
     _choose(editor, 'none')
     assert editor.style_ref_thumb.isHidden() and editor.scope_config()[core.STYLE_REFERENCE_KEY] == 'none'
+
+
+def test_clicking_the_thumbnail_opens_the_picture_at_full_size(book, monkeypatch):
+    # owner 2026-12-07: a closer look at the reference image by clicking on it, like the profile images
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    import interactive_images_gui as ixg
+
+    opened = []
+    monkeypatch.setattr(ixg, 'open_path', opened.append)
+    _owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'halgakos_human'})
+    thumb = editor.style_ref_thumb
+    assert thumb.cursor().shape() == Qt.PointingHandCursor and "Click to open" in thumb.toolTip()
+
+    def click(button):
+        thumb.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, QPointF(5, 5), QPointF(5, 5), button, button,
+                                            Qt.NoModifier))
+
+    click(Qt.RightButton)
+    assert opened == []
+    click(Qt.LeftButton)
+    assert len(opened) == 1 and opened[0].endswith('halgakos_human.jpg') and os.path.isfile(opened[0])
+    _choose(editor, 'none')
+    editor._open_style_reference()
+    assert len(opened) == 1   # nothing shown, nothing opened
 
 
 def test_an_unset_config_shows_the_default_halgakos_human(book):
@@ -92,7 +119,7 @@ def test_books_own_image_shows_the_cover_and_picks_another_of_the_books_pictures
     (book / 'images' / 'scene.png').write_bytes(_png((0, 200, 0)))
     _owner, editor = _editor(book, **{core.STYLE_REFERENCE_KEY: 'none'})
     _choose(editor, 'book')
-    assert editor.style_ref_thumb.toolTip().endswith('cover.png') and not editor.style_ref_thumb.pixmap().isNull()
+    assert editor.style_ref_thumb.toolTip().splitlines()[0].endswith('cover.png') and not editor.style_ref_thumb.pixmap().isNull()
     assert not editor.style_ref_pick.isHidden() and editor.style_ref_pick.text() == "🖼 Choose picture…"
     shown = []
 
@@ -102,7 +129,7 @@ def test_books_own_image_shows_the_cover_and_picks_another_of_the_books_pictures
     monkeypatch.setattr(ixg, 'pick_book_images', pick)
     editor.style_ref_pick.click()
     assert shown[0]['multiple'] is False and shown[0]['current'].endswith('cover.png')
-    assert editor.style_ref_thumb.toolTip().endswith('scene.png')
+    assert editor.style_ref_thumb.toolTip().splitlines()[0].endswith('scene.png')
     assert core.load_references(str(book))[core.STYLE_BOOK_KEY] == 'images/scene.png'   # kept with the book
     assert editor.scope_config()[core.STYLE_REFERENCE_KEY] == 'book'
 

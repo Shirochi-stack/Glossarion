@@ -12863,7 +12863,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         # Statistics - always show for both OPF and non-OPF files
         stats_frame = QWidget()
         stats_layout = QHBoxLayout(stats_frame)
-        stats_layout.setContentsMargins(0, 5, 0, 5)
+        # no bottom margin: with the list's top margin and the layout spacing it read as an empty third header row
+        stats_layout.setContentsMargins(0, 2, 0, 0)
         container_layout.addWidget(stats_frame)
         
         # Calculate stats from the appropriate source. Skipped special
@@ -12977,7 +12978,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         # Main frame for listbox
         main_frame = QWidget()
         main_layout = QVBoxLayout(main_frame)
-        main_layout.setContentsMargins(10 if not tab_frame else 5, 5, 10 if not tab_frame else 5, 5)
+        main_layout.setContentsMargins(10 if not tab_frame else 5, 0, 10 if not tab_frame else 5, 5)
         container_layout.addWidget(main_frame)
         
         # Create listbox (QListWidget has built-in scrollbars)
