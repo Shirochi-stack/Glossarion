@@ -7721,9 +7721,14 @@ def process_merged_group_api_call(merge_group: list, msgs_builder_fn,
                                    client, temp: float, mtoks: int,
                                    stop_check_fn, chunk_timeout: int = None,
                                    before_send_callback=None,
-                                   chapter_num_map=None) -> Dict:
+                                   chapter_num_map=None,
+                                   single_chapter_fn=None) -> Dict:
     """
     Process a merged group of chapters in a single API call.
+
+    ``single_chapter_fn(idx, chap, chapter_num)``: how a group of one chapter is sent (batch mode passes
+    :func:`process_single_chapter_with_split`, so a chapter too large to merge is split by the chunk
+    budget like an unmerged one instead of going out whole).
     
     Args:
         merge_group: List of (idx, chap) tuples
@@ -7746,11 +7751,14 @@ def process_merged_group_api_call(merge_group: list, msgs_builder_fn,
     if len(merge_group) == 1:
         # Single chapter, use normal processing
         idx, chap = merge_group[0]
+        chapter_num = (chapter_num_map or {}).get(idx, _glossary_chapter_actual_num(idx))
+        if single_chapter_fn is not None:
+            return {'results': [single_chapter_fn(idx, chap, chapter_num)], 'merged_indices': []}
         system_prompt, user_prompt = msgs_builder_fn(chap)
         msgs = [{"role": "system", "content": system_prompt}] + assistant_prefill_msgs + [{"role": "user", "content": user_prompt}]
         result = process_single_chapter_api_call(
             idx, chap, msgs, client, temp, mtoks, stop_check_fn, chunk_timeout,
-            chapter_num=(chapter_num_map or {}).get(idx, _glossary_chapter_actual_num(idx)),
+            chapter_num=chapter_num,
             before_send_callback=before_send_callback,
         )
         return {'results': [result], 'merged_indices': []}
@@ -9636,6 +9644,16 @@ def main(log_callback=None, stop_callback=None):
                             callback(dispatch_order)
 
                     if is_merged_mode:
+                        def _single_with_split(s_idx, s_chap, s_num,
+                                               on_send=_mark_unit_progress_on_send):
+                            # a chapter too large to merge with its neighbours: the chunk budget split
+                            return process_single_chapter_with_split(
+                                s_idx, s_chap, build_prompt, chapter_splitter, available_tokens,
+                                chapter_split_enabled, contextual_enabled, history, ctx_limit,
+                                rolling_window, client, temp, mtoks, check_stop, chunk_timeout,
+                                on_send, chapter_num=s_num,
+                            )
+
                         future = executor.submit(
                             process_merged_group_api_call,
                             unit, build_prompt, client, temp, mtoks, check_stop, chunk_timeout,
@@ -9644,6 +9662,7 @@ def main(log_callback=None, stop_callback=None):
                                 u_idx: _glossary_chapter_actual_num(u_idx, context=progress_context)
                                 for u_idx, _ in unit
                             },
+                            single_chapter_fn=_single_with_split,
                         )
                     else:
                         idx, chap = unit[0]
