@@ -31,6 +31,8 @@ _stylesheet_patch_installed = False
 _stylesheet_scale_factor = 1.0
 _qt_message_filter_installed = False
 _previous_qt_message_handler = None
+#: The part of a below-1.0 GUI scale that configure() hands to the fonts instead of Qt's device pixel ratio.
+_layout_scale = 1.0
 
 # Default scale factor when config.json has no value
 DEFAULT_SCALE_FACTOR = 1.0
@@ -560,7 +562,7 @@ def apply_font_scale(app=None):
         if app is None:
             return DEFAULT_FONT_SCALE
 
-        factor = _read_font_scale()
+        factor = _read_font_scale() * _layout_scale
         font = app.font()
         base_size = getattr(app, "_glossarion_base_font_point_size", None)
         if not base_size:
@@ -721,6 +723,7 @@ def configure():
     # The user's factor is the desired *total* scale.  Qt will auto-detect
     # the system DPI (e.g. 1.5× on a 150 % Windows display), so we divide
     # out the system scale to keep the total correct.
+    global _layout_scale
     factor = _read_scale_factor()
     system_scale = _get_system_dpi_scale()
     if sys.platform == "darwin":
@@ -731,7 +734,19 @@ def configure():
     else:
         qt_scale = factor / system_scale if system_scale > 0.5 else factor
     qt_scale = max(0.25, min(4.0, qt_scale))
+    # Qt multiplies QT_SCALE_FACTOR by the screen's own scale (Windows/Linux DPI, the macOS backing factor)
+    native = system_scale if system_scale > 0.5 else 1.0
+    # Below a device pixel ratio of 1.0 Qt draws on fewer pixels than the screen has: 1 px lines fall between
+    # pixels, glyphs lose hinting and pixmaps are resampled, so the whole UI turns blurry. Keep the ratio at 1.0
+    # there and make the rest of the shrink with fonts (apply_font_scale, the stylesheet font-size patch).
+    device_ratio = qt_scale * native
+    _layout_scale = 1.0
+    if device_ratio < 1.0:
+        _layout_scale = max(0.5, device_ratio)
+        qt_scale = 1.0 / native
     os.environ["QT_SCALE_FACTOR"] = str(round(qt_scale, 4))
     _configure_qtwebengine_scale(qt_scale)
 
-    print(f"✅ DPI scaling configured (target={factor}, system={system_scale:.2f}, QT_SCALE_FACTOR={qt_scale:.4f})")
+    layout_note = f", font shrink={_layout_scale:.2f}" if _layout_scale != 1.0 else ""
+    print(f"✅ DPI scaling configured (target={factor}, system={system_scale:.2f}, QT_SCALE_FACTOR={qt_scale:.4f}"
+          f"{layout_note})")
