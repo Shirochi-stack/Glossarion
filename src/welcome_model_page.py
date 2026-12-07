@@ -104,6 +104,7 @@ PAGE_STYLE = """
     QPushButton[role="tab"] { padding: 6px 12px; font-size: 10pt; background-color: #1c2334; }
     QPushButton[role="tab"]:checked { background-color: #2f5f8f; border-color: #80b8ff; }
     QPushButton[signed="true"] { background-color: #1f5f3a; border-color: #4caf7a; }
+    QPushButton[picked="true"] { border: 2px solid #80b8ff; }
     QLineEdit { background-color: #1c2334; color: white; border: 1px solid #4a5568; border-radius: 3px;
                 padding: 3px 6px; }
     QLineEdit:focus { border-color: #5b9df6; }
@@ -183,6 +184,8 @@ class WelcomeModelPage(QWidget):
         self._hardware: dict = {}
         self._ollama_status: Optional[dict] = None
         self.sign_in_buttons: dict = {}
+        self.keyless_buttons: dict = {}
+        self._sign_in_route: Optional[str] = None
         self.tab_buttons: dict = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 4, 10, 0)
@@ -315,6 +318,10 @@ class WelcomeModelPage(QWidget):
     def _show_current_model(self, *_args) -> None:
         model = self._model()
         self.current_label.setText(f"Model now: {model}" if model else "No model selected yet")
+        if hasattr(self, "provider_combo"):
+            self._sync_key_model()
+        if hasattr(self, "sign_in_model_combo"):
+            self._sync_sign_in_model()
 
     # ---- Sign in -------------------------------------------------------------------------------
 
@@ -345,25 +352,111 @@ class WelcomeModelPage(QWidget):
             button.setCursor(Qt.PointingHandCursor)
             button.setToolTip(f"Use a {route} model (no sign-in)")
             button.clicked.connect(lambda _c=False, r=route: self.use_keyless(r))
+            self.keyless_buttons[route] = button
             keyless.addWidget(button, 1)
         keyless.addStretch(2)
         lay.addLayout(keyless)
-        lay.addWidget(_label("The browser opens the provider's own sign-in page; Glossarion never sees your password.",
-                             "note", wrap=True))
+        from qt_widget_helpers import style_combo
+        model_row = QHBoxLayout()
+        model_row.setSpacing(6)
+        self.sign_in_model_label = _label("Model:", "note")
+        model_row.addWidget(self.sign_in_model_label)
+        self.sign_in_model_combo = QComboBox()
+        self.sign_in_model_combo.setEditable(True)
+        self.sign_in_model_combo.setInsertPolicy(QComboBox.NoInsert)
+        style_combo(self.sign_in_model_combo)
+        self.sign_in_model_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        model_row.addWidget(self.sign_in_model_combo, 1)
+        self.sign_in_use_button = QPushButton("Use")
+        self.sign_in_use_button.setToolTip("Put this model in the main window's Model field")
+        self.sign_in_use_button.clicked.connect(self.use_sign_in_model)
+        model_row.addWidget(self.sign_in_use_button)
+        lay.addLayout(model_row)
+        lay.addWidget(_label("The browser opens the provider's own sign-in page; Glossarion never sees your password. "
+                             "Signed in already? Pick the provider to choose its model; sign out in Signed-In "
+                             "Sessions.", "note", wrap=True))
         return page
+
+    def route_models(self, route: str) -> list:
+        """The route's models in the user's model list (``model_options``' catalog when the list has none)."""
+        def of(models) -> list:
+            return [m for m in models if m.lower().startswith(route) and not (route.endswith("/") and m.lower() == route)]
+
+        found = of(self._models())
+        if not found:
+            try:
+                from model_options import get_model_options
+
+                found = of(get_model_options())
+            except Exception:
+                found = []
+        return list(dict.fromkeys(found))
+
+    def _routes(self) -> list:
+        return [r for _k, _l, r, _a, _h in SIGN_INS] + [r for _l, r in KEYLESS]
+
+    def select_route(self, route: Optional[str]) -> None:
+        """Show the route's models in the Model box and mark its button."""
+        self._sign_in_route = route
+        models = self.route_models(route) if route else []
+        current = self._model()
+        self.sign_in_model_combo.clear()
+        self.sign_in_model_combo.addItems(models)
+        if route and current.lower().startswith(route):
+            self.sign_in_model_combo.setCurrentText(current)
+        elif models:
+            self.sign_in_model_combo.setCurrentIndex(0)
+        enabled = route is not None
+        for widget in (self.sign_in_model_label, self.sign_in_model_combo, self.sign_in_use_button):
+            widget.setEnabled(enabled)
+        buttons = {r: self.sign_in_buttons[k] for k, _l, r, _a, _h in SIGN_INS}
+        buttons.update(self.keyless_buttons)
+        for button_route, button in buttons.items():
+            picked = "true" if button_route == route else "false"
+            if button.property("picked") != picked:
+                button.setProperty("picked", picked)
+                _repolish(button)
+
+    def _sync_sign_in_model(self) -> None:
+        """Follow the Model field: its route's button is picked and the Model box shows it."""
+        current = self._model().lower()
+        route = next((r for r in sorted(self._routes(), key=len, reverse=True) if current.startswith(r)), None)
+        if route is not None and route != self._sign_in_route:
+            self.select_route(route)
+        elif route is not None and self.sign_in_model_combo.currentText() != self._model():
+            self.sign_in_model_combo.setCurrentText(self._model())
+        elif self._sign_in_route is None:
+            self.select_route(None)
+
+    def use_sign_in_model(self) -> Optional[str]:
+        model = self.sign_in_model_combo.currentText().strip()
+        if not model:
+            return None
+        self._set_model(model)
+        from qt_widget_helpers import flash_saved
+        flash_saved(self.sign_in_use_button, "✅ Set")
+        return model
+
+    def is_signed_in(self, key: str) -> bool:
+        owner_button = self._owner_button(key)
+        return str(owner_button.text() if owner_button is not None else "").startswith("✅")
 
     def _owner_button(self, key: str) -> Optional[QPushButton]:
         attr = next(a for k, _l, _r, a, _h in SIGN_INS if k == key)
         return getattr(self.owner, attr, None)
 
     def sign_in(self, key: str) -> bool:
-        """Use a model of the route, then start the main window's own sign-in for it."""
+        """Use a model of the route and show its models; start the main window's own sign-in for it unless it is
+        signed in already (that button would sign out; Signed-In Sessions does that)."""
         _k, label, route, _attr, handler = next(row for row in SIGN_INS if row[0] == key)
         model = self.first_model(route)
         if model:
             self._set_model(model)
         else:
             self._no_model_note(route)
+        self.select_route(route)
+        if self.is_signed_in(key):
+            return True
         try:
             if handler is not None:
                 getattr(self.owner, handler)()
@@ -384,6 +477,7 @@ class WelcomeModelPage(QWidget):
             self._set_model(model)
         else:
             self._no_model_note(route)
+        self.select_route(route)
         return model
 
     def _refresh_sign_in_status(self) -> None:
@@ -475,31 +569,51 @@ class WelcomeModelPage(QWidget):
                 grouped.setdefault(provider, []).append(model)
         return grouped
 
+    def key_model_match(self) -> tuple:
+        """(provider, model) of the Model field's model in the API-key lists: the model itself, or a routed model's
+        bare name (authgpt/gpt-6-luna -> OpenAI's gpt-6-luna); (None, None) when no API-key provider has it."""
+        current = self._model()
+        candidates = [current] + ([current.split("/", 1)[1]] if "/" in current else [])
+        for candidate in candidates:
+            for provider, models in self._provider_models.items():
+                if candidate and candidate in models:
+                    return provider, candidate
+        return None, None
+
     def _fill_providers(self) -> None:
         self._provider_models = self.provider_models()
-        current = self._model()
-        try:
-            from model_options import catalog_provider_for_model
-            current_provider = catalog_provider_for_model(current)
-        except Exception:
-            current_provider = None
         blocked = self.provider_combo.blockSignals(True)
         self.provider_combo.clear()
         for key, label in API_KEY_PROVIDERS:
             if key in self._provider_models:
                 self.provider_combo.addItem(label, key)
-        index = self.provider_combo.findData(current_provider)
-        self.provider_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.provider_combo.blockSignals(blocked)
+        self._sync_key_model()
+
+    def _sync_key_model(self) -> None:
+        """Point the provider and model boxes at the Model field's model (the provider's first model otherwise)."""
+        provider, _model = self.key_model_match()
+        if provider is None:
+            try:
+                from model_options import catalog_provider_for_model
+                provider = catalog_provider_for_model(self._model())
+            except Exception:
+                provider = None
+        index = self.provider_combo.findData(provider)
+        if index < 0:
+            index = max(0, self.provider_combo.currentIndex())
+        blocked = self.provider_combo.blockSignals(True)
+        self.provider_combo.setCurrentIndex(index)
         self.provider_combo.blockSignals(blocked)
         self._fill_key_models()
 
     def _fill_key_models(self) -> None:
         provider = self.provider_combo.currentData()
         models = self._provider_models.get(provider, [])
-        current = self._model()
+        match_provider, match = self.key_model_match()
         self.key_model_combo.clear()
         self.key_model_combo.addItems(models)
-        self.key_model_combo.setCurrentText(current if current in models else (models[0] if models else ""))
+        self.key_model_combo.setCurrentText(match if match_provider == provider else (models[0] if models else ""))
 
     def save_api_key(self) -> bool:
         """Put the model and key into the main window's fields and save the config (the key is never logged)."""
@@ -525,7 +639,12 @@ class WelcomeModelPage(QWidget):
     def open_multi_keys(self) -> None:
         try:
             from multi_api_key_manager import MultiAPIKeyDialog
-            MultiAPIKeyDialog.show_dialog(self.window(), self.owner)
+            # Windows keeps an owned window above its owner: in Manage Models (a normal window) the main window
+            # owns the key manager, so clicking Manage Models brings it back to the front; only the modal welcome
+            # dialog owns it, since a modal dialog blocks every window it doesn't own
+            launcher = self.window()
+            owner = launcher if launcher.isModal() or not isinstance(self.owner, QWidget) else self.owner
+            MultiAPIKeyDialog.show_dialog(owner, self.owner)
         except Exception as exc:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.critical(self, "Error", f"Failed to open key pool manager: {exc}")
@@ -642,14 +761,15 @@ class WelcomeModelPage(QWidget):
     def use_local(self) -> str:
         model = self.local_model()
         self._set_model(model)
+        from qt_widget_helpers import flash_saved
+        flash_saved(self.use_local_button, "✅ Set")
         return model
 
-    def open_hf_search(self) -> Optional[str]:
+    def open_hf_search(self) -> Any:
+        """The Hugging Face search window; its "Use with Ollama" sets the Model field, which this page follows."""
         from hf_search_dialog import open_hf_search
 
-        model = open_hf_search(self.owner)
-        self._show_current_model()
-        return model
+        return open_hf_search(self.owner)
 
     def refresh_local(self) -> None:
         """The system check: Ollama installed / running, RAM, GPU and its memory (background jobs)."""

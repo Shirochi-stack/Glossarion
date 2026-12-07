@@ -1242,6 +1242,28 @@ def open_ollama_settings(translator_gui, routed_model: str, parent=None):
     """Open the shared dialog for either the translator or key manager."""
     if not is_ollamapull_route(routed_model):
         return None
-    dialog = OllamaSettingsDialog(translator_gui, routed_model, parent)
-    return dialog.exec_()
+    # a normal window, like the Progress Manager: it never blocks the other windows, and a second click brings the
+    # open one to the front; opened from a modal window (the welcome dialog), that window owns it
+    from PySide6.QtWidgets import QApplication
+    existing = getattr(translator_gui, "_ollama_settings_dialog", None)
+    if existing is not None:
+        try:
+            if existing.isVisible() and existing.model_name == ollamapull_model_name(routed_model):
+                existing.setWindowState((existing.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+                existing.raise_()
+                existing.activateWindow()
+                return existing
+        except RuntimeError:  # closed and deleted
+            pass
+    dialog = OllamaSettingsDialog(translator_gui, routed_model, QApplication.activeModalWidget() or parent)
+    dialog.setWindowModality(Qt.NonModal)
+    dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+    try:
+        translator_gui._ollama_settings_dialog = dialog
+    except Exception:
+        pass
+    dialog.show()
+    dialog.raise_()
+    dialog.activateWindow()
+    return dialog
 

@@ -197,8 +197,9 @@ def test_provider_info_is_the_frozen_text():
         current_html = current_html.replace(added, frozen_text)
     assert current_html == ast.literal_eval(assign.value)
     assert model_options.provider_info_html() == model_options.PROVIDER_INFO_HTML
-    rewired = methods(current("translator_gui.py"), "TranslatorGUI")["_show_model_info_dialog"]
-    assert "info_text = provider_info_html()" in rewired and "<h3>" not in rewired
+    # 2026-12-07 (approved_changes): the window became Manage Models > Provider Info, built by _provider_info_widget
+    rewired = methods(current("translator_gui.py"), "TranslatorGUI")["_provider_info_widget"]
+    assert "QLabel(provider_info_html())" in rewired and "<h3>" not in rewired
 
 
 # ---------------------------------------------------------------------------

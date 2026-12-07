@@ -1085,6 +1085,7 @@ class QAScannerMixin:
             mode_data = [
             {
                 "value": "ai-hunter",
+                "image": "Halgakos.ico",
                 "emoji": "🤖",
                 "title": "AI HUNTER",
                 "subtitle": "30% threshold",
@@ -1104,6 +1105,7 @@ class QAScannerMixin:
             },
             {
                 "value": "aggressive",
+                "image": os.path.join("ui_icons", "qa_aggressive.png"),
                 "emoji": "🔥",
                 "title": "AGGRESSIVE",
                 "subtitle": "75% threshold",
@@ -1123,6 +1125,7 @@ class QAScannerMixin:
             },
             {
                 "value": "quick-scan",
+                "image": os.path.join("ui_icons", "qa_quick_scan.png"),
                 "emoji": "⚡",
                 "title": "QUICK SCAN",
                 "subtitle": "85% threshold, Speed optimized",
@@ -1142,6 +1145,7 @@ class QAScannerMixin:
             },
             {
                 "value": "custom",
+                "image": os.path.join("ui_icons", "qa_custom.png"),
                 "emoji": "⚙️",
                 "title": "CUSTOM",
                 "subtitle": "Configurable",
@@ -1211,17 +1215,17 @@ class QAScannerMixin:
                 icon_container_layout.setContentsMargins(0, 0, 0, 0)
                 icon_container_layout.setAlignment(Qt.AlignCenter)
 
-                # Icon/Emoji - use Halgakos.ico for AI Hunter, emoji for others (HiDPI, multi-path, sharp)
-                if mi["value"] == "ai-hunter":
+                # Card image (Halgakos art, HiDPI, multi-path, sharp); the emoji only when the image is missing
+                if mi.get("image"):
                     icon_label = None
                     try:
                         import sys
                         candidates = [
-                            os.path.join(getattr(self, "base_dir", os.getcwd()), "Halgakos.ico"),
-                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "Halgakos.ico"),
-                            os.path.join(os.getcwd(), "Halgakos.ico"),
-                            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Halgakos.ico"),
-                            os.path.join(getattr(sys, "_MEIPASS", os.getcwd()), "Halgakos.ico"),
+                            os.path.join(getattr(self, "base_dir", os.getcwd()), mi["image"]),
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), mi["image"]),
+                            os.path.join(os.getcwd(), mi["image"]),
+                            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), mi["image"]),
+                            os.path.join(getattr(sys, "_MEIPASS", os.getcwd()), mi["image"]),
                         ]
                         ico_path = next((p for p in candidates if os.path.isfile(p)), None)
                         if ico_path:
@@ -1275,7 +1279,6 @@ class QAScannerMixin:
                         emoji_label.setStyleSheet("background-color: transparent; color: white; border: none;")
                         icon_container_layout.addWidget(emoji_label)
                 else:
-                    # Use emoji for other cards
                     emoji_label = QLabel(mi["emoji"])
                     emoji_label.setFont(QFont("Arial", emoji_px))
                     emoji_label.setAlignment(Qt.AlignCenter)

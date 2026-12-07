@@ -7115,6 +7115,89 @@ _OPENAI_ENDPOINT_TYPE_SETTING = {
 }
 
 
+# 2026-12-07: the model row info button opens Manage Models on its new Connect tab; the provider shortcuts
+# text is its Provider Info tab (TranslatorGUI._provider_info_widget)
+_PROVIDER_INFO_TAB_OLD = (
+    '    def _show_model_info_dialog(self):\n'
+    '        """Show information dialog about API provider shortcuts"""\n'
+    '        from model_options import provider_info_html  # the text moved to the shared module (U9)\n'
+    '\n'
+    '        info_text = provider_info_html()\n'
+    '        \n'
+    '        dialog = QDialog(self)\n'
+    '        dialog.setWindowTitle("Model Provider Information")\n'
+    '        dialog.setModal(False)\n'
+    '\n'
+    '        # Size: moderate width, shorter height\n'
+    '        from PySide6.QtWidgets import QApplication, QScrollArea\n'
+    '        screen = QApplication.primaryScreen().availableGeometry()\n'
+    '        dialog_width = int(screen.width() * 0.28)\n'
+    '        dialog_height = int(screen.height() * 0.5)\n'
+    '        dialog.resize(dialog_width, dialog_height)\n'
+    '        dialog.setMinimumSize(int(screen.width() * 0.18), int(screen.height() * 0.20))\n'
+    '\n'
+    '        layout = QVBoxLayout(dialog)\n'
+    '        layout.setContentsMargins(0, 0, 0, 8)\n'
+    '\n'
+    '        # Scrollable content\n'
+    '        scroll = QScrollArea()\n'
+    '        scroll.setWidgetResizable(True)\n'
+    '        from PySide6.QtWidgets import QFrame\n'
+    '        scroll.setFrameShape(QFrame.NoFrame)\n'
+    '\n'
+    '        content = QLabel(info_text)\n'
+    '        content.setTextFormat(Qt.RichText)\n'
+    '        content.setWordWrap(True)\n'
+    '        content.setContentsMargins(16, 8, 16, 8)\n'
+    '        scroll.setWidget(content)\n'
+    '\n'
+    '        layout.addWidget(scroll)\n'
+    '\n'
+    '        # OK button\n'
+    '        ok_btn = QPushButton("OK")\n'
+    '        ok_btn.setFixedWidth(80)\n'
+    '        ok_btn.clicked.connect(dialog.accept)\n'
+    '        btn_layout = QHBoxLayout()\n'
+    '        btn_layout.addStretch()\n'
+    '        btn_layout.addWidget(ok_btn)\n'
+    '        btn_layout.addStretch()\n'
+    '        layout.addLayout(btn_layout)\n'
+    '\n'
+    "        # Keep reference so it isn't garbage-collected\n"
+    '        self._model_info_dialog = dialog\n'
+    "        dialog.finished.connect(lambda: setattr(self, '_model_info_dialog', None))\n"
+    '        dialog.show()\n'
+    '    \n'
+)
+_PROVIDER_INFO_TAB_NEW = (
+    '    def _provider_info_widget(self):\n'
+    '        """Manage Models > Provider Info: the API provider shortcuts text (model_options.provider_info_html), which\n'
+    '        was the Model Provider Information window, in a frameless scroll area."""\n'
+    '        from model_options import provider_info_html\n'
+    '        from PySide6.QtWidgets import QScrollArea, QFrame\n'
+    '\n'
+    '        scroll = QScrollArea()\n'
+    '        scroll.setWidgetResizable(True)\n'
+    '        scroll.setFrameShape(QFrame.NoFrame)\n'
+    '        content = QLabel(provider_info_html())\n'
+    '        content.setTextFormat(Qt.RichText)\n'
+    '        content.setWordWrap(True)\n'
+    '        content.setContentsMargins(16, 8, 16, 8)\n'
+    '        scroll.setWidget(content)\n'
+    '        return scroll\n'
+    '\n'
+    '    def _show_model_info_dialog(self):\n'
+    '        """The model row\'s info button: Manage Models opened on its Connect tab (the welcome screen\'s model page);\n'
+    '        the provider shortcuts text is the Provider Info tab next to it."""\n'
+    '        dialog = self._open_model_manager()\n'
+    "        tabs = getattr(dialog, '_tabs', None)\n"
+    "        index = getattr(dialog, '_sign_in_tab_index', None)\n"
+    '        if tabs is not None and index is not None:\n'
+    '            tabs.setCurrentIndex(index)\n'
+    '\n'
+)
+
+
 APPROVED = (
     {
         "date": "2026-10-13",
@@ -8968,6 +9051,16 @@ APPROVED = (
             "glossary_enable_chapter_split_var": (False, True),
             "GLOSSARY_ENABLE_CHAPTER_SPLIT": ("0", "1"),
         },
+    },
+    {
+        "date": "2026-12-07",
+        "what": "The model row's info button opens Manage Models on a new Connect tab (the welcome screen's model "
+                "page); the Model Provider Information window became Manage Models > Provider Info "
+                "(TranslatorGUI._provider_info_widget, the same provider_info_html text)",
+        "source": {
+            "src/translator_gui.py": [("".join(_PROVIDER_INFO_TAB_OLD), "".join(_PROVIDER_INFO_TAB_NEW))],
+        },
+        "values": {},
     },
 )
 

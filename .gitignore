@@ -60,6 +60,9 @@ src/**
 # Interactive Images' built-in art style reference pictures (every desktop spec and the Flet bundle ship them)
 !src/art_style_refs/
 !src/art_style_refs/*.jpg
+# Halgakos button and QA mode card art (every desktop spec ships it)
+!src/ui_icons/
+!src/ui_icons/*.png
 
 # Mobile app (Flet, Android + iOS). Generated build inputs stay ignored.
 !src/mobile/

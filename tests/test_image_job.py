@@ -251,8 +251,15 @@ TG_U7_SPANS = (
     (12326, 12326, 1),   #   google_credentials_load_error(e)
     (13636, 13646, 8),   # _authgem_projects_loaded: authgem_auth.authgem_project_items(...)
     (13648, 13658, 1),   #   ... authgem_auth.choose_authgem_project_index(...)
-    (14671, 14680, 1),   # U9: _show_model_info_dialog imports model_options.provider_info_html
-    (14682, 14874, 1),   #   ... info_text = provider_info_html() (the HTML moved verbatim)
+    # U9 moved the provider HTML to model_options; 2026-12-07 (approved_changes) the info window became Manage
+    # Models > Provider Info (_provider_info_widget) and the info button opens Manage Models on its Sign In tab
+    (14669, 14680, 5),
+    (14682, 14891, 0),
+    (14894, 14894, 0),
+    (14896, 14897, 1),
+    (14902, 14901, 1),
+    (14903, 14903, 8),
+    (14905, 14919, 0),
     (19844, 19868, 0),   # U9: _rename_input_for_existing_workspace_collision moved into run_env.RunEnvMixin
     (23434, 23491, 0),   # U9: _get_pdf_range_entries_for_preview moved into the GlossaryPipelineMixin
     (23600, 25357, 0),   # _run_generative_prompt_mode, _process_image_file, _process_rpgmaker_game moved

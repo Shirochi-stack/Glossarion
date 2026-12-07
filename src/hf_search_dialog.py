@@ -18,7 +18,7 @@ from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, QThreadPool, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog,QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QPushButton, QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import hf_search_core as hf
@@ -579,27 +579,48 @@ class HfSearchDialog(QDialog):
         super().done(result)
 
 
-def open_hf_search(owner: Any, parent=None, query: str = "") -> Optional[str]:
-    """Open the search (modal) and, on "Use with Ollama", put the model in the main window's model field
-    (``owner.model_combo``). Returns the model, or None when the window was closed without one."""
-    dialog = HfSearchDialog(parent if parent is not None else owner, query=query)
-    try:
-        icon = getattr(owner, "windowIcon", None)
-        if callable(icon):
-            dialog.setWindowIcon(icon())
-    except Exception:
-        pass
-    dialog.setAttribute(Qt.WA_DeleteOnClose, True)
-    dialog.exec()
-    model = dialog.chosen_model
-    if model:
+def open_hf_search(owner: Any, parent=None, query: str = "") -> "HfSearchDialog":
+    """Open the search as a normal window, like the Progress Manager (it never blocks the other windows; a second
+    call brings the open one to the front). "Use with Ollama" puts the model in the main window's model field
+    (``owner.model_combo``). Opened from a modal window (the welcome dialog), that window owns it, so it is not
+    blocked. Returns the dialog."""
+    existing = getattr(owner, "_hf_search_dialog", None)
+    if existing is not None:
+        try:
+            if existing.isVisible():
+                existing.setWindowState((existing.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+                existing.raise_()
+                existing.activateWindow()
+                return existing
+        except RuntimeError:  # closed and deleted
+            pass
+
+    def use(model: str) -> None:
         combo = getattr(owner, "model_combo", None)
         if combo is not None:
             combo.setCurrentText(model)
         log = getattr(owner, "append_log", None)
         if callable(log):
             log(f"🤗 Model set to {model} (Ollama downloads it on first use)")
-    return model
+
+    host = parent if parent is not None else (QApplication.activeModalWidget() or owner)
+    dialog = HfSearchDialog(host if isinstance(host, QWidget) else None, on_use=use, query=query)
+    try:
+        icon = getattr(owner, "windowIcon", None)
+        if callable(icon):
+            dialog.setWindowIcon(icon())
+    except Exception:
+        pass
+    dialog.setWindowModality(Qt.NonModal)
+    dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+    try:
+        owner._hf_search_dialog = dialog
+    except Exception:
+        pass
+    dialog.show()
+    dialog.raise_()
+    dialog.activateWindow()
+    return dialog
 
 
 class HfSearchComboItem(QObject):

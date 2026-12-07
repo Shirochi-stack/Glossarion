@@ -137,18 +137,25 @@ def test_load_more_appends_the_next_page_and_errors_show(qapp, hub):
 def test_open_hf_search_puts_the_model_in_the_main_window(qapp, monkeypatch):
     owner = FakeOwner()
 
-    def fake_exec(self):
-        self.chosen_model = "ollamapull/hf.co/a/b-GGUF:Q4_K_M"
-        return QDialog.Accepted
-
-    monkeypatch.setattr(hsd.HfSearchDialog, "exec", fake_exec)
     monkeypatch.setattr(hsd.HfSearchDialog, "search", lambda self: None)
-    assert hsd.open_hf_search(owner) == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"
-    assert owner.model_combo.currentText() == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"
-    assert any("ollamapull/hf.co/a/b-GGUF:Q4_K_M" in line for line in owner.logs)
-
-    monkeypatch.setattr(hsd.HfSearchDialog, "exec", lambda self: QDialog.Rejected)
-    assert hsd.open_hf_search(owner) is None
+    # a normal window like the Progress Manager (owner 2026-12-07): it does not block, a second call raises it
+    dialog = hsd.open_hf_search(owner)
+    try:
+        assert dialog.isVisible() and not dialog.isModal()
+        assert hsd.open_hf_search(owner) is dialog
+        dialog.on_use("ollamapull/hf.co/a/b-GGUF:Q4_K_M")
+        assert owner.model_combo.currentText() == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"
+        assert any("ollamapull/hf.co/a/b-GGUF:Q4_K_M" in line for line in owner.logs)
+    finally:
+        dialog.setAttribute(Qt.WA_DeleteOnClose, False)
+        dialog.close()
+        dialog.deleteLater()
+    # closed without "Use with Ollama": the field keeps its model
+    second = hsd.open_hf_search(owner)
+    assert second is not dialog
+    second.setAttribute(Qt.WA_DeleteOnClose, False)
+    second.close()
+    second.deleteLater()
     assert owner.model_combo.currentText() == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"  # unchanged
 
 

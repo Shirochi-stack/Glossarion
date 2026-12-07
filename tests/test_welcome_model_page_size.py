@@ -38,9 +38,10 @@ def test_the_page_is_as_tall_as_the_tab_it_shows():
             heights[index] = page.stack.sizeHint().height()
             assert heights[index] == page.stack.currentWidget().sizeHint().height()
         assert signals == [0, 1, 2]
-        page.show_tab(0)
-        # the stack no longer takes its tallest tab's height for the short Sign in tab
-        assert page.stack.sizeHint().height() == heights[0] < max(heights.values())
+        shortest = min(heights, key=heights.get)
+        page.show_tab(shortest)
+        # the stack no longer takes its tallest tab's height for a short tab
+        assert page.stack.sizeHint().height() == heights[shortest] < max(heights.values())
     finally:
         page._status_timer.stop()
         page.deleteLater()

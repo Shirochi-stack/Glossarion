@@ -14877,56 +14877,31 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self.append_log(f"❌ Antigravity dashboard failed: {err}")
 
 
-    def _show_model_info_dialog(self):
-        """Show information dialog about API provider shortcuts"""
-        from model_options import provider_info_html  # the text moved to the shared module (U9)
+    def _provider_info_widget(self):
+        """Manage Models > Provider Info: the API provider shortcuts text (model_options.provider_info_html), which
+        was the Model Provider Information window, in a frameless scroll area."""
+        from model_options import provider_info_html
+        from PySide6.QtWidgets import QScrollArea, QFrame
 
-        info_text = provider_info_html()
-        
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Model Provider Information")
-        dialog.setModal(False)
-
-        # Size: moderate width, shorter height
-        from PySide6.QtWidgets import QApplication, QScrollArea
-        screen = QApplication.primaryScreen().availableGeometry()
-        dialog_width = int(screen.width() * 0.28)
-        dialog_height = int(screen.height() * 0.5)
-        dialog.resize(dialog_width, dialog_height)
-        dialog.setMinimumSize(int(screen.width() * 0.18), int(screen.height() * 0.20))
-
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(0, 0, 0, 8)
-
-        # Scrollable content
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        from PySide6.QtWidgets import QFrame
         scroll.setFrameShape(QFrame.NoFrame)
-
-        content = QLabel(info_text)
+        content = QLabel(provider_info_html())
         content.setTextFormat(Qt.RichText)
         content.setWordWrap(True)
         content.setContentsMargins(16, 8, 16, 8)
         scroll.setWidget(content)
+        return scroll
 
-        layout.addWidget(scroll)
+    def _show_model_info_dialog(self):
+        """The model row's info button: Manage Models opened on its Connect tab (the welcome screen's model page);
+        the provider shortcuts text is the Provider Info tab next to it."""
+        dialog = self._open_model_manager()
+        tabs = getattr(dialog, '_tabs', None)
+        index = getattr(dialog, '_sign_in_tab_index', None)
+        if tabs is not None and index is not None:
+            tabs.setCurrentIndex(index)
 
-        # OK button
-        ok_btn = QPushButton("OK")
-        ok_btn.setFixedWidth(80)
-        ok_btn.clicked.connect(dialog.accept)
-        btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
-        btn_layout.addWidget(ok_btn)
-        btn_layout.addStretch()
-        layout.addLayout(btn_layout)
-
-        # Keep reference so it isn't garbage-collected
-        self._model_info_dialog = dialog
-        dialog.finished.connect(lambda: setattr(self, '_model_info_dialog', None))
-        dialog.show()
-    
     def _update_ollama_settings_button(self, model=None):
         """Show the shared settings entry point as soon as a local route is typed."""
         controller = getattr(self, '_ollama_route_button', None)
@@ -16586,6 +16561,11 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         
         # Add info button next to model field with spacing
         model_info_btn = QPushButton("ℹ️")
+        model_info_icon = os.path.join(self.base_dir, "ui_icons", "model_info.png")
+        if os.path.isfile(model_info_icon):
+            model_info_btn.setText("")
+            model_info_btn.setIcon(QIcon(model_info_icon))
+            model_info_btn.setIconSize(QSize(26, 26))
         model_info_btn.setFixedSize(28, 28)
         model_info_btn.clicked.connect(self._show_model_info_dialog)
         model_info_btn.setStyleSheet(
@@ -16596,7 +16576,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             "padding: 0px; "
             "}"
         )
-        model_info_btn.setToolTip("<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>Show API provider information and shortcuts.</p></qt>")
+        model_info_btn.setToolTip("<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>Connect to a model: sign in, use an API key or run a local model (Manage Models &gt; Connect). Provider information and shortcuts are on the Provider Info tab.</p></qt>")
         model_btn_layout.addWidget(model_info_btn)
         
         self.authds_login_btn = QPushButton("🔐 DeepSeek Login")
@@ -17778,11 +17758,13 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     return existing
                 existing._model_manager_draft_active = True
                 existing.setAttribute(Qt.WA_DontShowOnScreen, False)
-                _center_dialog(existing)
+                if not existing.isVisible():
+                    _center_dialog(existing)
                 try:
                     existing.setWindowOpacity(1.0)
                 except Exception:
                     pass
+                existing.setWindowState((existing.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
                 existing.show()
                 existing.raise_()
                 existing.activateWindow()
@@ -17792,8 +17774,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         dialog = QDialog(self)
         dialog.setWindowTitle("Manage Models")
-        dialog.setModal(False)
-        dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowStaysOnTopHint)
+        dialog.setWindowModality(Qt.NonModal)
         dialog.setAttribute(Qt.WA_DeleteOnClose, True)
         self._model_manager_dialog = dialog
         dialog._model_manager_saved = False
@@ -18539,6 +18520,27 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             tabs.addTab(dialog._sessions_tab, "Signed-In Sessions")
         except Exception as exc:
             self.append_log(f"⚠️ Signed-In Sessions tab unavailable: {exc}")
+        # Sign In: the welcome screen's model page (Sign in · API key · Local), built the first time the tab opens,
+        # since Manage Models is pre-built off screen at startup and the page's Local tab starts system checks.
+        from PySide6.QtWidgets import QScrollArea, QFrame
+        sign_in_scroll = QScrollArea()
+        sign_in_scroll.setWidgetResizable(True)
+        sign_in_scroll.setFrameShape(QFrame.NoFrame)
+        dialog._sign_in_page = None
+        dialog._sign_in_tab_index = tabs.addTab(sign_in_scroll, "Connect")
+        dialog._provider_info_tab_index = tabs.addTab(self._provider_info_widget(), "Provider Info")
+        dialog._tabs = tabs
+
+        def _build_sign_in_page(index):
+            if index != dialog._sign_in_tab_index or dialog._sign_in_page is not None:
+                return
+            try:
+                from welcome_model_page import WelcomeModelPage
+                dialog._sign_in_page = WelcomeModelPage(self)
+                sign_in_scroll.setWidget(dialog._sign_in_page)
+            except Exception as exc:
+                self.append_log(f"⚠️ Connect tab unavailable: {exc}")
+        tabs.currentChanged.connect(_build_sign_in_page)
         layout.addWidget(tabs)
 
         # Bottom button row

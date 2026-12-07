@@ -115,8 +115,13 @@ def _mask_u7_run_qa_scan(method):
     """``run_qa_scan`` with the three U7-edited spots blanked: the cancel-flag reset (try block before,
     import + call after), the ``_load_current_qa_settings`` body and the ``run_scan`` worker body."""
     import copy
+    import re
 
-    method = copy.deepcopy(method)
+    # owner 2026-12-07: every mode card shows Halgakos art (an "image" per card) instead of a stock emoji
+    text = ast.unparse(method)
+    text = re.sub(r"'image': (?:'Halgakos\.ico'|os\.path\.join\('ui_icons', '\w+\.png'\)), ", "", text)
+    text = text.replace("if mi.get('image'):", "if mi['value'] == 'ai-hunter':").replace("mi['image']", "'Halgakos.ico'")
+    method = ast.parse(text).body[0]
     for node in ast.walk(method):
         if isinstance(node, ast.FunctionDef) and node.name in ("_load_current_qa_settings", "run_scan"):
             node.body = [ast.Pass()]
