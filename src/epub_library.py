@@ -291,7 +291,8 @@ def _configure_epub_reader_web_settings(view) -> bool:
 
 
 class _FlowLayout(QLayout):
-    """Compact wrapping layout used by metadata tag chips."""
+    """Compact wrapping layout used by metadata tag chips and the Book Details action / chapter header rows
+    (hidden widgets take no room)."""
 
     def __init__(self, parent=None, horizontal_spacing=8, vertical_spacing=8):
         super().__init__(parent)
@@ -332,7 +333,8 @@ class _FlowLayout(QLayout):
     def minimumSize(self):
         size = QSize()
         for item in self._items:
-            size = size.expandedTo(item.minimumSize())
+            if not item.isEmpty():
+                size = size.expandedTo(item.minimumSize())
         left, top, right, bottom = self.getContentsMargins()
         return size + QSize(left + right, top + bottom)
 
@@ -342,23 +344,63 @@ class _FlowLayout(QLayout):
         x = available.x()
         y = available.y()
         line_height = 0
+        line = []   # (item, x, hint) of the current line: placed centred on the line's height
+
+        def place_line():
+            if not test_only:
+                for line_item, line_x, line_hint in line:
+                    offset = (line_height - line_hint.height()) // 2
+                    line_item.setGeometry(QRect(QPoint(line_x, y + offset), line_hint))
+            line.clear()
 
         for item in self._items:
+            if item.isEmpty():
+                continue
             hint = item.sizeHint().expandedTo(item.minimumSize())
             next_x = x + hint.width()
             if (line_height > 0
                     and next_x > available.right() + 1):
+                place_line()
                 x = available.x()
                 y += line_height + self._vertical_spacing
                 next_x = x + hint.width()
                 line_height = 0
 
-            if not test_only:
-                item.setGeometry(QRect(QPoint(x, y), hint))
+            line.append((item, x, hint))
             x = next_x + self._horizontal_spacing
             line_height = max(line_height, hint.height())
+        place_line()
 
         return max(0, y + line_height - rect.y() + bottom)
+
+
+class _FlowRow(QWidget):
+    """A row of buttons in a :class:`_FlowLayout` that asks for the height of its lines at its current width.
+    (A box layout inside a box layout uses the size hint, which Qt computes for the narrowest wrap: empty
+    space under the row.)"""
+
+    def __init__(self, horizontal_spacing=8, vertical_spacing=8, parent=None):
+        super().__init__(parent)
+        self.flow = _FlowLayout(self, horizontal_spacing=horizontal_spacing, vertical_spacing=vertical_spacing)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)   # exactly the lines' height, no spare room
+        self._last_height = -1
+
+    def _height(self):
+        width = self.width()
+        return self.flow.heightForWidth(width) if width > 0 else self.flow.minimumSize().height()
+
+    def sizeHint(self):
+        return QSize(self.flow.minimumSize().width(), self._height())
+
+    def minimumSizeHint(self):
+        return QSize(self.flow.minimumSize().width(), self._height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        height = self._height()
+        if height != self._last_height:
+            self._last_height = height
+            self.updateGeometry()
 
 
 def _disconnect_thread_signals(thread, signal_names=()) -> None:
@@ -658,6 +700,31 @@ class _NoWheelComboBox(QComboBox):
 
 
 # _find_halgakos_icon moved verbatim to library_covers (imported above).
+
+
+def reader_combo_style():
+    """The reader toolbar's dropdown sheet (dark field, Halgakos icon as the arrow): line spacing, TTS speed."""
+    icon_path = (_find_halgakos_icon() or "").replace("\\", "/")
+    return f"""
+            QComboBox {{
+                background: #2a2a3e; border: 1px solid #3a3a5e; border-radius: 4px;
+                color: #e0e0e0; font-size: 8.5pt; padding: 2px 4px; padding-right: 18px;
+            }}
+            QComboBox:hover {{ border-color: #6c63ff; }}
+            QComboBox::drop-down {{
+                border: none; width: 18px;
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+            }}
+            QComboBox::down-arrow {{
+                image: url("{icon_path}");
+                width: 12px; height: 12px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: #1e1e2e; color: #e0e0e0; selection-background-color: #3a3a5e;
+                border: 1px solid #3a3a5e;
+            }}
+        """
 
 
 def _find_translator_gui(widget):
@@ -8462,12 +8529,12 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         body = QWidget()
         self._scroll.setWidget(body)
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(32, 14, 48, 32)
-        body_layout.setSpacing(18)
+        body_layout.setContentsMargins(24, 12, 24, 24)
+        body_layout.setSpacing(16)
 
         # ── Hero row: cover + title + actions + metadata ──
         hero = QHBoxLayout()
-        hero.setSpacing(28)
+        hero.setSpacing(20)
 
         # Cover
         self._cover_lbl = QLabel()
@@ -8507,9 +8574,9 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         self._progress_strip.hide()
         center.addWidget(self._progress_strip)
 
-        # Action row
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
+        # Action row: wraps onto a second line instead of widening the page past the window
+        actions_row = _FlowRow(horizontal_spacing=8, vertical_spacing=8)
+        actions = actions_row.flow
         self._start_btn = QPushButton("\U0001f4d6  Start reading")
         self._start_btn.setObjectName("start")
         self._start_btn.setCursor(Qt.PointingHandCursor)
@@ -8602,9 +8669,7 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         self._share_btn.setStyleSheet(self._translate_metadata_btn.styleSheet())
         self._share_btn.clicked.connect(self._on_share_clicked)
         actions.addWidget(self._share_btn)
-
-        actions.addStretch()
-        center.addLayout(actions)
+        center.addWidget(actions_row)
 
         # Synopsis block
         synopsis_heading = QLabel("SYNOPSIS")
@@ -8694,7 +8759,7 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         # Wider column so long titles / author names don't wrap aggressively
         # and collide with the next metadata row. Bumped further so the
         # common CJK novel title fits on one line in the Title row.
-        meta_wrapper.setMinimumWidth(400)
+        meta_wrapper.setMinimumWidth(300)
         meta_wrapper.setMaximumWidth(700)
         meta_wrapper.setSizePolicy(
             QSizePolicy.Expanding, QSizePolicy.Preferred
@@ -8704,8 +8769,9 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         body_layout.addLayout(hero)
 
         # ── Chapters section ──
-        chap_header = QHBoxLayout()
-        chap_header.setSpacing(10)
+        # wraps like the action row, so a narrow window never needs a horizontal scroll bar
+        chap_header_row = _FlowRow(horizontal_spacing=10, vertical_spacing=8)
+        chap_header = chap_header_row.flow
         self._toc_title = QPushButton("Chapters")
         self._toc_title.setObjectName("toc-title")
         self._toc_title.setCursor(Qt.PointingHandCursor)
@@ -8754,8 +8820,6 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         except Exception:
             pass
         chap_header.addWidget(self._compile_epub_btn)
-
-        chap_header.addStretch()
 
         self._toc_first_btn = QPushButton("\u00ab")
         self._toc_first_btn.setObjectName("toc-page-first")
@@ -8856,7 +8920,7 @@ class BookDetailsDialog(BookDetailsMixin, QDialog):
         self._toc_search.setFixedWidth(260)
         self._toc_search.textChanged.connect(self._apply_chapter_filter)
         chap_header.addWidget(self._toc_search)
-        body_layout.addLayout(chap_header)
+        body_layout.addWidget(chap_header_row)
 
         self._chap_container = QWidget()
         self._chap_layout = QVBoxLayout(self._chap_container)
@@ -11900,27 +11964,7 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         self._spacing_combo.addItems(["1.0", "1.2", "1.4", "1.6", "1.8", "2.0", "2.2", "2.4", "2.6", "2.8", "3.0"])
         self._spacing_combo.setFixedWidth(66)
         self._spacing_combo.setCursor(Qt.PointingHandCursor)
-        _spacing_icon_path = (_find_halgakos_icon() or "").replace("\\", "/")
-        self._spacing_combo.setStyleSheet(f"""
-            QComboBox {{
-                background: #2a2a3e; border: 1px solid #3a3a5e; border-radius: 4px;
-                color: #e0e0e0; font-size: 8.5pt; padding: 2px 4px; padding-right: 18px;
-            }}
-            QComboBox:hover {{ border-color: #6c63ff; }}
-            QComboBox::drop-down {{
-                border: none; width: 18px;
-                subcontrol-origin: padding;
-                subcontrol-position: top right;
-            }}
-            QComboBox::down-arrow {{
-                image: url("{_spacing_icon_path}");
-                width: 12px; height: 12px;
-            }}
-            QComboBox QAbstractItemView {{
-                background: #1e1e2e; color: #e0e0e0; selection-background-color: #3a3a5e;
-                border: 1px solid #3a3a5e;
-            }}
-        """)
+        self._spacing_combo.setStyleSheet(reader_combo_style())
         self._spacing_combo.activated.connect(lambda idx: self._on_spacing_changed(self._spacing_combo.itemText(idx)))
         self._spacing_combo.lineEdit().editingFinished.connect(lambda: self._on_spacing_changed(self._spacing_combo.currentText()))
         self._spacing_combo.setFocusPolicy(Qt.StrongFocus)

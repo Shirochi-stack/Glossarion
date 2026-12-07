@@ -3705,7 +3705,7 @@ def _create_response_handling_section(self, parent):
     # Long Decode (Gemini 4): answers longer than one 65,536-token hop continue with a
     # continuation token (google-genai automatic continuation). Not tied to thinking.
     if not hasattr(self, 'gemini_long_decode_var'):
-        self.gemini_long_decode_var = str(self.config.get('gemini_long_decode', 'off') or 'off').lower()
+        self.gemini_long_decode_var = str(self.config.get('gemini_long_decode', 'auto') or 'auto').lower()
     long_decode_row = QWidget()
     long_decode_h = QHBoxLayout(long_decode_row)
     long_decode_h.setContentsMargins(20, 2, 0, 0)
@@ -3731,7 +3731,7 @@ def _create_response_handling_section(self, parent):
     self.gemini_long_decode_combo.setCurrentIndex(
         max(0, self.gemini_long_decode_combo.findData(self.gemini_long_decode_var)))
     def _on_long_decode_changed(_index):
-        value = self.gemini_long_decode_combo.currentData() or 'off'
+        value = self.gemini_long_decode_combo.currentData() or 'auto'
         self.gemini_long_decode_var = value
         self.config['gemini_long_decode'] = value
         os.environ['GEMINI_LONG_DECODE'] = value

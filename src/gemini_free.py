@@ -2146,6 +2146,11 @@ def _browser_binary() -> str:
     )
 
 
+#: Seconds a headless request waits for the Google Login profile held by another Glossarion process
+#: (Chrome allows one browser per profile; the other closes when its requests end).
+GOOGLE_PROFILE_HANDOFF_WAIT = 120
+
+
 @contextmanager
 def _launch_google_browser(*, visible: bool = False, cancel_check=None):
     # Keep the process-spawn gate in the same function for the mobile collector.
@@ -2161,6 +2166,9 @@ def _launch_google_browser(*, visible: bool = False, cancel_check=None):
             connect_message="Gemini Free could not connect to its browser.", visible=visible,
             # Remote debugging sets navigator.webdriver; Google treats such a browser as automated.
             extra_args=("--disable-blink-features=AutomationControlled", f"--window-size={width},{height}"),
+            # requests wait for another Glossarion process's browser on this profile to close; a login
+            # window says at once that the profile is busy
+            handoff_wait=0 if visible else GOOGLE_PROFILE_HANDOFF_WAIT,
             cancel_check=cancel_check) as page:
         yield page
 

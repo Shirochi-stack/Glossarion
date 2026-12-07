@@ -528,10 +528,13 @@ def test_the_local_choice_is_disabled_with_the_reason_when_no_engine(tmp_path, q
         assert not popup.local_btn.isEnabled() and 'pip install x' in popup.local_label.text()
         popup.reject()
         _app().processEvents()
-        assert dialog._tts_setup_dismissed
         assert 'No text-to-speech provider' in dialog._tts_status.text()
-        dialog._tts_play_pause()                                          # "Not now" is remembered
-        assert dialog._tts_setup_dialog is popup
+        dialog._tts_play_pause()                         # still no voice: Play offers the popup again
+        _app().processEvents()
+        again = dialog._tts_setup_dialog
+        assert again is not popup and again.isVisible()
+        again.reject()
+        _app().processEvents()
     finally:
         dialog._tts_shutdown()
         dialog.deleteLater()

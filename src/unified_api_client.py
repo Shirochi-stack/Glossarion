@@ -30020,6 +30020,10 @@ class UnifiedClient:
             try:
                 if _authgem_reset_cancel is not None:
                     _authgem_reset_cancel()
+                # authgem/'s web pages are gemini_free tabs and check its flag too: an earlier (graceful)
+                # Stop must not cancel this attempt (a hard stop keeps both set)
+                if _search_gemini_reset_cancel is not None:
+                    _search_gemini_reset_cancel()
 
                 result = send_fn(attempt)
 

@@ -417,14 +417,14 @@ def uses_gemini_long_decode(model) -> bool:
 def gemini_long_decode(model, max_output_tokens, mode=None):
     """``(enabled, reason)``: whether to let google-genai continue a Gemini 4 answer past
     GEMINI_LONG_DECODE_HOP_TOKENS (automatic continuation). ``mode`` defaults to
-    GEMINI_LONG_DECODE ('off' when unset or unknown). Auto turns on when the output token
+    GEMINI_LONG_DECODE ('auto' when unset or unknown). Auto turns on when the output token
     limit is above one hop. ``reason`` is None when off."""
     import os
     if mode is None:
-        mode = os.getenv('GEMINI_LONG_DECODE', 'off')
-    mode = str(mode or 'off').strip().lower()
+        mode = os.getenv('GEMINI_LONG_DECODE', 'auto')
+    mode = str(mode or 'auto').strip().lower()
     if mode not in GEMINI_LONG_DECODE_MODES:
-        mode = 'off'
+        mode = 'auto'
     if mode == 'off' or not uses_gemini_long_decode(model):
         return False, None
     if mode == 'on':

@@ -684,6 +684,9 @@ LIBRARY_CLASSES_CHANGED = {
         "_update_progress_strip", "_on_edit_metadata_clicked", "_update_toc_toggle_label",
         "_chapter_page_bounds", "_update_chapter_pagination_controls", "_open_reader",
     },
+    # 2026-12-08: Book Details action / chapter header rows wrap in it; hidden widgets take no room and
+    # items are centred on their line
+    "_FlowLayout": {"_do_layout", "minimumSize"},
 }
 #: Library cloud (Library settings ⚙ button, Share…, Sync to Drive now; library_cloud_ui),
 #: 2026-11: methods added to / changed in the Qt classes on purpose.

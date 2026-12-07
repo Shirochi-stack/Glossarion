@@ -111,13 +111,16 @@ def serialized(gate, check, cancel_check=None):
 
 @contextmanager
 def launch(*, binary, profile, start_url, ready, page_factory, check, error, closed_message,
-           connect_message, visible=False, extra_args=(), cancel_check=None, spare_profiles=()):
+           connect_message, visible=False, extra_args=(), cancel_check=None, spare_profiles=(),
+           handoff_wait=0):
     """Start ``binary`` on ``profile`` and yield its first tab once ``ready(page)`` is true.
 
     ``start_url`` is the address the first tab opens; the tab whose URL starts with it is used.
     Chrome hands a second launch on a profile to the browser already running on it and exits
-    (another Glossarion window): ``spare_profiles`` are tried in turn then, for routes whose
-    profile holds no login.
+    (another Glossarion window or process): ``spare_profiles`` are tried in turn then, for routes
+    whose profile holds no login. A route whose profile holds its login waits up to ``handoff_wait``
+    seconds instead, starting again until the other browser has closed (it closes when its own
+    requests end). When the profile stays held, the error carries ``profile_in_use = True``.
     """
     # The mobile backend collector needs the process-spawn gate in this function.
     if not mobile_runtime.subprocesses_available():
@@ -127,11 +130,22 @@ def launch(*, binary, profile, start_url, ready, page_factory, check, error, clo
     page = None
     try:
         deadline = time.monotonic() + 40
+        handoff_until = time.monotonic() + max(0, handoff_wait)
         while time.monotonic() < deadline:
             check(cancel_check)
             if proc is None or proc.poll() is not None:
+                if not profiles and proc is not None and time.monotonic() < handoff_until:
+                    # the profile's browser belongs to another process: try again once it has closed
+                    wait_end = time.monotonic() + 2
+                    while time.monotonic() < wait_end:
+                        check(cancel_check)
+                        time.sleep(.2)
+                    profiles = [profile, *spare_profiles]
+                    deadline = max(deadline, time.monotonic() + 40)
                 if not profiles:
-                    raise error(closed_message, "browser_error")
+                    exc = error(closed_message, "browser_error")
+                    exc.profile_in_use = True
+                    raise exc
                 directory = Path(profiles.pop(0))
                 directory.mkdir(parents=True, exist_ok=True, mode=0o700)
                 port_file = directory / "DevToolsActivePort"

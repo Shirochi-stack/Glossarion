@@ -1484,8 +1484,9 @@ SESSION_ENDED = (
     "The saved Google session ended. Click Google Login next to the model to sign in again."
 )
 BROWSER_IN_USE = (
-    "authgem/ could not open its Google Login browser: another Glossarion window or process is using "
-    "it. Close the other Google Login window (or the other Glossarion) and try again."
+    "authgem/ could not open its Google Login browser: another Glossarion window or process kept using "
+    "it for 2 minutes. Chrome lets one browser use the profile at a time; let the other Glossarion finish "
+    "(or close its Google Login window) and try again."
 )
 
 _web_session_probe = None
@@ -1745,9 +1746,14 @@ def _open_web_page(cancel_check=None):
         if exc.kind == gemini_free.KIND_CANCELLED:
             raise RuntimeError("AuthGem: stream cancelled by user") from exc
         if exc.kind == gemini_free.KIND_BROWSER:
-            # Chrome hands a second start on the Google Login profile to the browser already on it
-            # (another Glossarion window or process) and exits; a retry meets the same browser.
-            raise GeminiWebError(BROWSER_IN_USE, "browser_error") from exc
+            if getattr(exc, "profile_in_use", False):
+                # Chrome hands a second start on the Google Login profile to the browser already on it
+                # (another Glossarion window or process); the launch waited for it to close
+                # (gemini_free.GOOGLE_PROFILE_HANDOFF_WAIT) and it is still open.
+                raise GeminiWebError(BROWSER_IN_USE, "browser_error") from exc
+            # a dropped DevTools connection, a script error or a slow app load during the request:
+            # the next attempt opens a new tab
+            raise GeminiWebError(str(exc), "api_error") from exc
         kind = "auth_error" if exc.kind == gemini_free.KIND_SIGN_IN else exc.kind
         raise GeminiWebError(str(exc), kind) from exc
 
@@ -1805,13 +1811,39 @@ def _parse_web_models(payload: Any) -> Dict[str, Tuple[str, str]]:
     return found
 
 
+def _web_mode_names(payload: Any) -> set:
+    """Picker entries that are a Gemini app mode, not a plain model: a mode string in slot 8 ("Neon4p0" for
+    4 Neon; "" for Auto, Hydrogen and Carbon). The app sends extra mode fields for them that authgem/'s
+    request does not carry; with the model id alone the app answers with its canned error text."""
+    return {name for name, entry in _web_model_entries(payload)
+            if len(entry) > 8 and isinstance(entry[8], str) and entry[8].strip()}
+
+
+#: Modes when the picker cannot be read (see ``_web_mode_names``).
+GEMINI_WEB_KNOWN_MODES = frozenset({"gemini-4-neon"})
+
+
 def _cache_web_models(payload: Any) -> Dict[str, Tuple[str, str]]:
     models = _parse_web_models(payload)
     if models:
         with _web_models_lock:
             _web_models_cache["models"] = models
+            _web_models_cache["modes"] = _web_mode_names(payload)
             _web_models_cache["at"] = time.monotonic()
     return models
+
+
+def _is_web_mode(name: str) -> bool:
+    with _web_models_lock:
+        modes = _web_models_cache.get("modes")
+    return name in (GEMINI_WEB_KNOWN_MODES if modes is None else modes)
+
+
+def _web_mode_unavailable(name: str, label: str) -> "GeminiWebError":
+    return GeminiWebError(
+        f"authgem/{name} ({label}) is a Gemini app mode that authgem/ cannot run yet: the app answers it with "
+        f"an error message instead of a translation. Use authgem/auto, authgem/gemini-4-hydrogen or "
+        f"authgem/gemini-4-carbon.", "model_unavailable")
 
 
 def _web_models(page: _WebPage) -> Dict[str, Tuple[str, str]]:
@@ -1836,7 +1868,7 @@ def fetch_web_models(timeout: float = 30.0, cancel_check=None) -> List[str]:
         models = _cache_web_models(_web_rpc(page, _RPC_LIST_MODELS, [], timeout=timeout))
     if not models:
         raise GeminiWebError("The Gemini app sent no model list.", "api_error")
-    return list(models)
+    return [name for name in models if not _is_web_mode(name)]
 
 
 def _resolve_web_model(models: Dict[str, Tuple[str, str]], model: str) -> Tuple[str, str, str]:
@@ -1846,7 +1878,7 @@ def _resolve_web_model(models: Dict[str, Tuple[str, str]], model: str) -> Tuple[
         return (name,) + tuple(models[name])
     if name in GEMINI_WEB_KNOWN_MODELS:
         return (name,) + GEMINI_WEB_KNOWN_MODELS[name]
-    available = ", ".join(f"authgem/{key}" for key in models)
+    available = ", ".join(f"authgem/{key}" for key in models if not _is_web_mode(key))
     raise GeminiWebError(f"The Gemini app has no model '{model}'. Available: {available}.", "config_error")
 
 
@@ -2134,6 +2166,8 @@ def send_chat_completion_web(
     started = time.time()
     with _open_web_page(cancel_check=is_cancelled) as page:
         name, model_id, label = _resolve_web_model(_web_models(page), model)
+        if _is_web_mode(name):
+            raise _web_mode_unavailable(name, label)
         thinking = web_thinking_level()
         if name == DEFAULT_WEB_MODEL:
             _log(f"🧠 AuthGem: {label} · thinking level {thinking.capitalize()} (when Auto picks a thinking model)")

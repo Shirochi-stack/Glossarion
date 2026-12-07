@@ -221,21 +221,34 @@ def test_a_signed_out_page_is_a_sign_in_error():
         web_page(redirected)
 
 
-def test_a_browser_held_by_another_glossarion_is_an_authgem_error_that_is_not_retried(monkeypatch):
+def _closed_browser(monkeypatch, in_use):
     import contextlib
     import gemini_free
 
     @contextlib.contextmanager
     def closed(*_a, **_kw):
-        raise gemini_free.AIModeError("The Gemini Free browser closed.", gemini_free.KIND_BROWSER)
+        exc = gemini_free.AIModeError("The Gemini Free browser closed.", gemini_free.KIND_BROWSER)
+        if in_use:
+            exc.profile_in_use = True
+        raise exc
         yield
 
     monkeypatch.setattr(gemini_free, "signed_in_tab", closed)
     with pytest.raises(auth.GeminiWebError) as caught:
         with auth._open_web_page():
             pass
-    assert caught.value.kind == "browser_error"
-    assert "authgem/" in str(caught.value) and "Gemini Free" not in str(caught.value)
+    return caught.value
+
+
+def test_a_browser_held_by_another_glossarion_is_an_authgem_error_that_is_not_retried(monkeypatch):
+    error = _closed_browser(monkeypatch, in_use=True)
+    assert error.kind == "browser_error"
+    assert "authgem/" in str(error) and "Gemini Free" not in str(error)
+
+
+def test_any_other_browser_failure_is_retried(monkeypatch):
+    error = _closed_browser(monkeypatch, in_use=False)
+    assert error.kind == "api_error" and "another Glossarion" not in str(error)
 
 
 def test_image_upload_sends_the_file_from_the_page():
@@ -276,12 +289,12 @@ def fake_app(monkeypatch):
 
 
 def test_send_flattens_messages_picks_the_model_and_deletes_the_chat(fake_app):
-    fake_app["frames"] = [answer_frame("The weather is nice today.", model_id="e6fa609c3fa255c0", label="4 Neon")]
+    fake_app["frames"] = [answer_frame("The weather is nice today.", model_id="95a4c0abcba24364", label="4 Carbon")]
     reply = auth.send_chat_completion_web(
         [{"role": "system", "content": "You are a translator."}, {"role": "user", "content": "오늘은 날씨가 좋네요."}],
-        model="gemini-4-neon")
-    assert reply["content"] == "The weather is nice today." and reply["model"] == "4 Neon"
-    assert fake_app["sent"][0]["model_id"] == "e6fa609c3fa255c0"
+        model="gemini-4-carbon")
+    assert reply["content"] == "The weather is nice today." and reply["model"] == "4 Carbon"
+    assert fake_app["sent"][0]["model_id"] == "95a4c0abcba24364"
     assert fake_app["sent"][0]["prompt"] == "[system]\nYou are a translator.\n\n[user]\n오늘은 날씨가 좋네요."
     assert fake_app["deleted"] == ["c_f25d9ecb07f4bcdd"]
 
@@ -300,13 +313,20 @@ def test_the_gemini_thinking_settings_pick_the_app_thinking_level(monkeypatch, f
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    fake_app["frames"] = [answer_frame("ok", model_id="e6fa609c3fa255c0", label="4 Neon")]
-    auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-4-neon")
+    fake_app["frames"] = [answer_frame("ok", model_id="95a4c0abcba24364", label="4 Carbon")]
+    auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-4-carbon")
     assert fake_app["sent"][-1]["thinking"] == expected
 
 
+def test_a_mode_like_4_neon_is_refused_before_anything_is_sent(fake_app):
+    with pytest.raises(auth.GeminiWebError) as caught:
+        auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-4-neon")
+    assert caught.value.kind == "model_unavailable" and "authgem/auto" in str(caught.value)
+    assert fake_app["sent"] == []
+
+
 @pytest.mark.parametrize("model, served, line", [
-    ("gemini-4-neon", "4 Neon", "🧠 AuthGem: 4 Neon · thinking level High"),
+    ("gemini-4-carbon", "4 Carbon", "🧠 AuthGem: 4 Carbon · thinking level High"),
     ("gemini-4-hydrogen", "4 Hydrogen", "🧠 AuthGem: 4 Hydrogen · thinking level High"),
     ("auto", "4 Hydrogen", "🧠 AuthGem: Auto · thinking level High (when Auto picks a thinking model)"),
 ])
@@ -435,13 +455,14 @@ def test_a_card_answer_reads_its_text_from_slot_22():
 def test_usage_limit_reads_as_a_rate_limit(fake_app):
     fake_app["frames"] = [json.dumps([["wrb.fr", None, None, None, None, [8, None, None, [[1, [1037]]]]]])]
     with pytest.raises(RuntimeError, match="429"):
-        auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-4-neon")
+        auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-4-carbon")
 
 
 def test_unknown_model_lists_the_available_ones(fake_app):
     with pytest.raises(auth.GeminiWebError) as caught:
         auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-9-xenon")
-    assert caught.value.kind == "config_error" and "authgem/gemini-4-neon" in str(caught.value)
+    assert caught.value.kind == "config_error" and "authgem/gemini-4-carbon" in str(caught.value)
+    assert "gemini-4-neon" not in str(caught.value)  # a mode authgem/ cannot run
 
 
 def test_registered_probe_answers_has_session():

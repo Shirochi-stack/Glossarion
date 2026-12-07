@@ -408,6 +408,12 @@ class ReaderTtsMixin:
         index = max(0, self._tts_speed.findData(speed))
         self._tts_speed.setCurrentIndex(index)
         self._tts_speed.setToolTip("Reading speed")
+        self._tts_speed.wheelEvent = lambda event: event.ignore()
+        try:
+            from epub_library import reader_combo_style
+            self._tts_speed.setStyleSheet(reader_combo_style())   # the line-spacing dropdown's Halgakos arrow
+        except Exception:
+            pass
         self._tts_speed.currentIndexChanged.connect(self._tts_speed_changed)
         row.addWidget(self._tts_speed)
         self._tts_auto = QCheckBox("Auto-continue")
@@ -765,10 +771,10 @@ class ReaderTtsMixin:
     # ---- the "choose a voice" popup ----------------------------------------------------------------------
 
     def _tts_offer_setup_if_needed(self):
-        """Open the voice setup popup when no TTS model is set (once per reader unless a voice is added).
+        """Open the voice setup popup whenever Play starts reading and no TTS model is set.
         True: the popup is open, reading starts from its choice."""
         config = getattr(self, '_config', None) or {}
-        if getattr(self, '_tts_setup_dismissed', False) or not tts_voice_setup.tts_setup_needed(config):
+        if not tts_voice_setup.tts_setup_needed(config):
             return False
         self._tts_offer_setup()
         return True
@@ -786,7 +792,6 @@ class ReaderTtsMixin:
     @Slot()
     def _tts_setup_rejected(self):
         """"Not now": reading goes on as before (the main key, or the "no provider" message)."""
-        self._tts_setup_dismissed = True
         if self._tts_read.synth is not None:
             self._tts_start()
         else:
@@ -815,7 +820,6 @@ class ReaderTtsMixin:
             pass
 
     def _tts_read_with_new_voice(self, label):
-        self._tts_setup_dismissed = False
         self._tts_set_status(f"{label} added to the TTS key pool.")
         mode = self._tts_prepare_chapter()
         if mode == tts_core.MODE_LIVE and self._tts_read.synth is not None:

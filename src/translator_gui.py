@@ -28940,7 +28940,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 fmt_lay.addWidget(card, 0, idx)
                 
                 cl = QVBoxLayout(card)
-                cl.setContentsMargins(12, 12, 12, 8)
+                cl.setContentsMargins(12, 10, 12, 10)
+                cl.setSpacing(4)
                 
                 el = QLabel(fi["emoji"])
                 el.setFont(QFont("Arial", emoji_px))
@@ -28962,8 +28963,8 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 sl.setAlignment(Qt.AlignCenter)
                 sl.setStyleSheet(f"background:transparent; color:{fi['accent']}; border:none;")
                 cl.addWidget(sl)
-                cl.addSpacing(8)
-                
+                cl.addSpacing(4)
+
                 for feat in fi["features"]:
                     fl = QLabel(feat)
                     fl.setFont(QFont("Arial", feat_pt))
@@ -28976,19 +28977,17 @@ If you see multiple p-b cookies, use the one with the longest value."""
                     rl = QLabel(fi["rec"])
                     rl.setFont(QFont("Segoe UI Semibold", feat_pt, QFont.Bold))
                     rl.setWordWrap(True)
-                    rl.setStyleSheet(f"background-color: rgba(255,255,255,0.08); color:white; border: 2px solid {fi['accent']}; padding:4px 8px; border-radius:3px;")
+                    rl.setStyleSheet(f"background-color: rgba(255,255,255,0.08); color:white; border: 2px solid {fi['accent']}; padding:3px 8px; border-radius:3px;")
                     rl.setAlignment(Qt.AlignCenter)
                     cl.addWidget(rl)
-                
-                cl.addStretch()
-                
+
                 def _ext_click(v=fi["value"]):
                     def h(event=None):
                         update_ext_selection(v)
                     return h
                 card.mousePressEvent = _ext_click()
             
-            p2_lay.addWidget(fmt_w, 1)
+            p2_lay.addWidget(fmt_w)
 
             
             # Profile suffix info section
@@ -29125,7 +29124,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             toggles_w = QWidget()
             toggles_w.setStyleSheet("background: transparent;")
             toggles_lay = QGridLayout(toggles_w)
-            toggles_lay.setSpacing(8)
+            toggles_lay.setSpacing(6)
             for c in range(2):
                 toggles_lay.setColumnStretch(c, 1)
             
@@ -29138,18 +29137,18 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 card.setStyleSheet(f"QFrame {{ background-color: {td['bg']}; border: 1px solid {td['accent']}; border-radius: 5px; }}")
                 
                 cl = QHBoxLayout(card)
-                cl.setContentsMargins(10, 8, 10, 8)
+                cl.setContentsMargins(10, 6, 10, 6)
                 cl.setSpacing(10)
                 
                 # Text column with inline emoji
                 text_col = QVBoxLayout()
                 text_col.setSpacing(1)
                 tl = QLabel(f"{td['emoji']} {td['title']}")
-                tl.setFont(QFont("Arial", 15, QFont.Bold))
+                tl.setFont(QFont("Arial", 12, QFont.Bold))
                 tl.setStyleSheet("background:transparent; color:white; border:none;")
                 text_col.addWidget(tl)
                 dl = QLabel(td["desc"])
-                dl.setFont(QFont("Arial", 11))
+                dl.setFont(QFont("Arial", 9))
                 dl.setWordWrap(True)
                 dl.setStyleSheet("background:transparent; color:#e8eef8; border:none;")
                 text_col.addWidget(dl)
@@ -29234,7 +29233,7 @@ If you see multiple p-b cookies, use the one with the longest value."""
             page5.setStyleSheet("background: transparent;")
             p5_lay = QVBoxLayout(page5)
             p5_lay.setContentsMargins(20, 10, 20, 0)
-            p5_lay.setSpacing(12)
+            p5_lay.setSpacing(10)
             
             # Mascot
             m5_row = QHBoxLayout()
@@ -29372,11 +29371,22 @@ If you see multiple p-b cookies, use the one with the longest value."""
                 # roomier size for the remaining information-heavy pages.
                 if not dialog.isMaximized() and not dialog.isFullScreen():
                     target_size = compact_page_size if ci == 0 else regular_page_size
-                    if ci == 3:
-                        # The model page is short: the dialog shrinks to fit it.
-                        fit_h = dialog.height() - stack.height() + page4.sizeHint().height() + 12
+                    fit_pages = {1: page2, 2: page3, 3: page4, 4: page5}
+                    if ci in fit_pages:
+                        # Short pages: the dialog shrinks to fit the page (the model page, the extraction modes,
+                        # the toggles and the quick guide) instead of leaving empty space under it.
+                        base_size = compact_page_size if ci == 3 else regular_page_size
+                        fit_w = base_size.width()
+                        page = fit_pages[ci]
+                        page_w = max(1, fit_w - (dialog.width() - stack.width()))
+                        page_h = page.sizeHint().height()
+                        if ci != 3 and page.hasHeightForWidth() and page.heightForWidth(page_w) > 0:
+                            # wrapped text at the page's real width (the size hint guesses a narrower one);
+                            # the model page keeps its size hint (its lists scroll)
+                            page_h = page.heightForWidth(page_w)
+                        fit_h = dialog.height() - stack.height() + page_h + 12
                         dialog.setMinimumHeight(min(int(sh * 0.52), fit_h))
-                        target_size = QSize(compact_page_size.width(), min(compact_page_size.height(), fit_h))
+                        target_size = QSize(fit_w, min(base_size.height(), fit_h))
                     else:
                         dialog.setMinimumHeight(int(sh * 0.52))
                     old_center = dialog.frameGeometry().center()

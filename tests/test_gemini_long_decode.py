@@ -1,7 +1,7 @@
 """Gemini Long Decode setting and the google-genai 3 client rules (AI SDK upgrade).
 
-* gemini_policy.gemini_long_decode: Off (default) / On / Auto (output limit above one 65,536-token
-  hop), Gemini 4 only.
+* gemini_policy.gemini_long_decode: Auto (default; output limit above one 65,536-token
+  hop) / Off / On, Gemini 4 only.
 * UnifiedClient._apply_gemini_long_decode writes ``automatic_continuation`` explicitly, because
   google-genai 3 continues by default: Off must send False.
 * Gemini Developer API clients stay on v1beta (google-genai 3 defaults to v1, which lacks the
@@ -29,7 +29,7 @@ import gemini_policy as gp
     ("auto", "gemini-4-hydrogen", 65536, False),     # one hop is enough
     ("auto", "gemini-4-hydrogen", 65537, True),
     ("auto", "vertex/gemini-4-neon", 131072, True),
-    ("bogus", "gemini-4-carbon", 200000, False),     # unknown value -> off
+    ("bogus", "gemini-4-carbon", 200000, True),      # unknown value -> auto
 ])
 def test_long_decode_modes(mode, model, limit, expected):
     enabled, reason = gp.gemini_long_decode(model, limit, mode)
@@ -37,9 +37,10 @@ def test_long_decode_modes(mode, model, limit, expected):
     assert (reason is not None) is expected
 
 
-def test_long_decode_reads_the_env_and_defaults_to_off(monkeypatch):
+def test_long_decode_reads_the_env_and_defaults_to_auto(monkeypatch):
     monkeypatch.delenv("GEMINI_LONG_DECODE", raising=False)
-    assert gp.gemini_long_decode("gemini-4-argon", 10 ** 6) == (False, None)
+    assert gp.gemini_long_decode("gemini-4-argon", 10 ** 6)[0] is True
+    assert gp.gemini_long_decode("gemini-4-argon", 65536) == (False, None)
     monkeypatch.setenv("GEMINI_LONG_DECODE", "on")
     assert gp.gemini_long_decode("gemini-4-argon", 10)[0] is True
 
