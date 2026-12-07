@@ -67,8 +67,8 @@ SIGN_INS = (
     ("authds", "DeepSeek", "authds/", "authds_login_btn", "_authds_login_clicked"),
     ("autharena", "Arena", "autharena/", "autharena_login_btn", None),
 )
-#: routes that need no account at all: (label, model route prefix)
-KEYLESS = (("ChatGPT web chat", "authchatgpt/"), ("Google AI Mode", "search/gemini"))
+#: routes that work without an account: (label, model route prefix, the SIGN_INS login they reuse when signed in)
+KEYLESS = (("ChatGPT web chat", "authchatgpt/", "authgpt"), ("Google AI Mode", "search/gemini", "google"))
 #: the main window's login-status refreshers run when the page opens (cheap token-store reads)
 STATUS_REFRESHERS = ("_update_authgpt_login_status", "_update_authcd_login_status", "_update_authgrok_login_status",
                      "_update_authnan_login_status", "_update_authds_login_status",
@@ -114,6 +114,16 @@ PAGE_STYLE = """
     QFrame[role="panel"] { background-color: rgba(17, 21, 32, 170); border: 1px solid rgba(255, 255, 255, 30);
                            border-radius: 6px; }
 """
+
+
+def wrap_tip(text: str) -> str:
+    """A tooltip that wraps at a readable width (Qt shows plain-text tooltips on one line)."""
+    import html
+
+    text = str(text or "")
+    if not text or text.lstrip().startswith("<qt>"):
+        return text
+    return f"<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>{html.escape(text)}</p></qt>"
 
 
 def _label(text: str, role: Optional[str] = None, wrap: bool = False) -> QLabel:
@@ -178,6 +188,20 @@ class WelcomeModelPage(QWidget):
     def __init__(self, owner: Any, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.owner = owner
+        # the Multi API Key Manager's model-field helpers (poll checks, auto-poll, 🌐 refresh) read the main
+        # window as ``translator_gui``; the main window refreshes ``_model_field_pages`` after every catalog poll
+        self.translator_gui = owner
+        self._model_search_combos: list = []
+        try:
+            import weakref
+
+            pages = getattr(owner, "_model_field_pages", None)
+            if pages is None:
+                pages = weakref.WeakSet()
+                owner._model_field_pages = pages
+            pages.add(self)
+        except Exception:
+            pass
         self.setObjectName("welcomeModelPage")
         self.setStyleSheet(PAGE_STYLE)
         self._jobs: dict = {}
@@ -337,21 +361,25 @@ class WelcomeModelPage(QWidget):
         for index, (key, label, route, _attr, _handler) in enumerate(SIGN_INS):
             button = QPushButton(label)
             button.setCursor(Qt.PointingHandCursor)
-            button.setToolTip(f"Use a {route} model and sign in through your browser")
+            button.setToolTip(wrap_tip(f"Use a {route} model and sign in through your browser"))
             button.clicked.connect(lambda _c=False, k=key: self.sign_in(k))
+            button.setContextMenuPolicy(Qt.CustomContextMenu)
+            button.customContextMenuRequested.connect(lambda pos, k=key: self._sign_in_menu(k, pos))
             self.sign_in_buttons[key] = button
             grid.addWidget(button, index // 4, index % 4)
         for column in range(4):
             grid.setColumnStretch(column, 1)
         lay.addLayout(grid)
-        lay.addWidget(_label("No account needed", "section"))
+        lay.addWidget(_label("No account needed · sign-in optional", "section"))
         keyless = QHBoxLayout()
         keyless.setSpacing(6)
-        for label, route in KEYLESS:
+        for label, route, login in KEYLESS:
             button = QPushButton(label)
             button.setCursor(Qt.PointingHandCursor)
-            button.setToolTip(f"Use a {route} model (no sign-in)")
+            button.setToolTip(wrap_tip(self._keyless_tip(route, login, False)))
             button.clicked.connect(lambda _c=False, r=route: self.use_keyless(r))
+            button.setContextMenuPolicy(Qt.CustomContextMenu)
+            button.customContextMenuRequested.connect(lambda pos, r=route, k=login: self._keyless_menu(r, k, pos))
             self.keyless_buttons[route] = button
             keyless.addWidget(button, 1)
         keyless.addStretch(2)
@@ -368,13 +396,18 @@ class WelcomeModelPage(QWidget):
         self.sign_in_model_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         model_row.addWidget(self.sign_in_model_combo, 1)
         self.sign_in_use_button = QPushButton("Use")
-        self.sign_in_use_button.setToolTip("Put this model in the main window's Model field")
+        self.sign_in_use_button.setToolTip(wrap_tip("Put this model in the main window's Model field"))
         self.sign_in_use_button.clicked.connect(self.use_sign_in_model)
         model_row.addWidget(self.sign_in_use_button)
+        self.sign_in_poll_button = QPushButton("🌐 Poll")
+        self.sign_in_poll_button.setToolTip(wrap_tip("Refresh this provider's online model list now (✓ marks "
+                                                     "models a poll confirmed within 7 days)"))
+        self.sign_in_poll_button.clicked.connect(self.poll_sign_in_provider)
+        model_row.addWidget(self.sign_in_poll_button)
         lay.addLayout(model_row)
+        self._attach_model_field(self.sign_in_model_combo)
         lay.addWidget(_label("The browser opens the provider's own sign-in page; Glossarion never sees your password. "
-                             "Signed in already? Pick the provider to choose its model; sign out in Signed-In "
-                             "Sessions.", "note", wrap=True))
+                             "Signed in already? Pick the provider to choose its model; right-click it to log out.", "note", wrap=True))
         return page
 
     def route_models(self, route: str) -> list:
@@ -393,7 +426,7 @@ class WelcomeModelPage(QWidget):
         return list(dict.fromkeys(found))
 
     def _routes(self) -> list:
-        return [r for _k, _l, r, _a, _h in SIGN_INS] + [r for _l, r in KEYLESS]
+        return [r for _k, _l, r, _a, _h in SIGN_INS] + [r for _l, r, _k in KEYLESS]
 
     def select_route(self, route: Optional[str]) -> None:
         """Show the route's models in the Model box and mark its button."""
@@ -406,8 +439,10 @@ class WelcomeModelPage(QWidget):
             self.sign_in_model_combo.setCurrentText(current)
         elif models:
             self.sign_in_model_combo.setCurrentIndex(0)
+        self._mark_polled(self.sign_in_model_combo)
         enabled = route is not None
-        for widget in (self.sign_in_model_label, self.sign_in_model_combo, self.sign_in_use_button):
+        for widget in (self.sign_in_model_label, self.sign_in_model_combo, self.sign_in_use_button,
+                       self.sign_in_poll_button):
             widget.setEnabled(enabled)
         buttons = {r: self.sign_in_buttons[k] for k, _l, r, _a, _h in SIGN_INS}
         buttons.update(self.keyless_buttons)
@@ -456,7 +491,13 @@ class WelcomeModelPage(QWidget):
             self._no_model_note(route)
         self.select_route(route)
         if self.is_signed_in(key):
+            self._auto_poll(self.sign_in_model_combo)
             return True
+        return self._run_owner_login(key)
+
+    def _run_owner_login(self, key: str) -> bool:
+        """The main window's own login button for ``key``: it signs in, or (signed in) logs out after asking."""
+        _k, label, _route, _attr, handler = next(row for row in SIGN_INS if row[0] == key)
         try:
             if handler is not None:
                 getattr(self.owner, handler)()
@@ -466,10 +507,43 @@ class WelcomeModelPage(QWidget):
                     return False
                 button.click()
         except Exception as exc:  # the route's module is missing in this build
-            self.sign_in_buttons[key].setToolTip(f"{label} sign-in is unavailable: {exc}")
+            self.sign_in_buttons[key].setToolTip(wrap_tip(f"{label} sign-in is unavailable: {exc}"))
             return False
         self._mirror_sign_ins()
         return True
+
+    def log_out(self, key: str) -> bool:
+        """Right-click > Log out on a signed-in provider (the main window's handler asks first)."""
+        if not self.is_signed_in(key):
+            return False
+        return self._run_owner_login(key)
+
+    def _sign_in_menu(self, key: str, pos, button: Optional[QPushButton] = None, on_sign_in=None) -> None:
+        from PySide6.QtWidgets import QMenu
+
+        button = button or self.sign_in_buttons[key]
+        menu = QMenu(button)
+        signed = self.is_signed_in(key)
+        log_out = menu.addAction("🚪 Log out")
+        log_out.setEnabled(signed)
+        sign_in = menu.addAction("🔐 Sign in")
+        sign_in.setEnabled(not signed)
+        chosen = menu.exec(button.mapToGlobal(pos))
+        if chosen is log_out:
+            self.log_out(key)
+        elif chosen is sign_in:
+            (on_sign_in or self.sign_in)(key)
+
+    def _keyless_tip(self, route: str, login: str, signed: bool) -> str:
+        reused = next(f"{lab} ({r})" for k, lab, r, _a, _h in SIGN_INS if k == login)
+        if signed:
+            return (f"Use a {route} model. Signed in: it uses your {reused} login. Right-click to log out.")
+        return (f"Use a {route} model. Works without signing in; sign in to {reused} and it uses that login. "
+                "Right-click to sign in.")
+
+    def _keyless_menu(self, route: str, login: str, pos) -> None:
+        """Right-click on a keyless route: log out of / sign in to the login it reuses (the model stays)."""
+        self._sign_in_menu(login, pos, self.keyless_buttons[route], on_sign_in=self._run_owner_login)
 
     def use_keyless(self, route: str) -> Optional[str]:
         model = self.first_model(route)
@@ -478,6 +552,7 @@ class WelcomeModelPage(QWidget):
         else:
             self._no_model_note(route)
         self.select_route(route)
+        self._auto_poll(self.sign_in_model_combo)
         return model
 
     def _refresh_sign_in_status(self) -> None:
@@ -500,7 +575,22 @@ class WelcomeModelPage(QWidget):
             waiting = text.startswith("⏳")
             button.setText(("✓ " if signed else "⏳ " if waiting else "") + label)
             if owner_button is not None and owner_button.toolTip():
-                button.setToolTip(owner_button.toolTip())
+                tip = owner_button.toolTip()
+                if signed and not tip.lstrip().startswith("<"):
+                    tip += " Right-click to log out."
+                tip = wrap_tip(tip)
+                if button.toolTip() != tip:
+                    button.setToolTip(tip)
+            if (button.property("signed") == "true") != signed:
+                button.setProperty("signed", "true" if signed else "false")
+                _repolish(button)
+        for label, route, login in KEYLESS:  # their routes reuse a sign-in: shown signed in when it is
+            button = self.keyless_buttons[route]
+            signed = self.is_signed_in(login)
+            button.setText(("✓ " if signed else "") + label)
+            tip = wrap_tip(self._keyless_tip(route, login, signed))
+            if button.toolTip() != tip:
+                button.setToolTip(tip)
             if (button.property("signed") == "true") != signed:
                 button.setProperty("signed", "true" if signed else "false")
                 _repolish(button)
@@ -543,14 +633,69 @@ class WelcomeModelPage(QWidget):
         self.save_key_button.clicked.connect(self.save_api_key)
         key_row.addWidget(self.save_key_button)
         self.multi_keys_button = QPushButton("🔑 Multiple keys…")
-        self.multi_keys_button.setToolTip("Open the Multi API Key Manager (key pools and rotation)")
+        self.multi_keys_button.setToolTip(wrap_tip("Open the Multi API Key Manager (key pools and rotation)"))
         self.multi_keys_button.clicked.connect(self.open_multi_keys)
         key_row.addWidget(self.multi_keys_button)
         lay.addLayout(key_row)
         lay.addWidget(_label("Saved into the main window's Model and API Key fields.", "note", wrap=True))
         self._fill_providers()
         self.provider_combo.currentIndexChanged.connect(lambda _i: self._fill_key_models())
+        self.key_model_combo._catalog_key_entry = self.key_edit  # its auto-poll uses the key typed here
+        self._attach_model_field(self.key_model_combo)
         return page
+
+    # ---- model fields: the main Model field's checks and polls ---------------------------------
+
+    def _attach_model_field(self, combo: QComboBox) -> None:
+        """The main Model field's search, ✓ poll checks and catalog auto-poll on ``combo``."""
+        try:
+            from multi_api_key_manager import MultiAPIKeyDialog
+
+            MultiAPIKeyDialog._attach_model_autofill(self, combo, model_values=self._models())
+        except Exception:
+            pass
+
+    def _mark_polled(self, combo: QComboBox) -> None:
+        if combo not in self._model_search_combos:
+            return
+        try:
+            from multi_api_key_manager import MultiAPIKeyDialog
+
+            MultiAPIKeyDialog._apply_model_combo_poll_rows(combo, *MultiAPIKeyDialog._current_model_poll_state(self))
+        except Exception:
+            pass
+
+    def _refresh_model_poll_markers(self) -> None:
+        """Called by the main window after a catalog poll."""
+        from multi_api_key_manager import MultiAPIKeyDialog
+
+        MultiAPIKeyDialog._refresh_model_poll_markers(self)
+
+    def _set_all_model_poll_borders_active(self, active: bool) -> None:
+        """Called by the main window when a catalog poll ends."""
+        from multi_api_key_manager import MultiAPIKeyDialog
+
+        MultiAPIKeyDialog._set_all_model_poll_borders_active(self, active)
+
+    def _auto_poll(self, combo: QComboBox) -> None:
+        """The main Model field's 24-hour per-provider auto-poll, for this field's provider."""
+        if combo not in self._model_search_combos:
+            return
+        try:
+            from multi_api_key_manager import MultiAPIKeyDialog
+
+            MultiAPIKeyDialog._schedule_model_field_catalog_poll(self, combo, 250)
+        except Exception:
+            pass
+
+    def poll_sign_in_provider(self) -> bool:
+        """🌐 Poll: refresh the picked provider's online models now (that provider only, then the full sweep)."""
+        try:
+            from multi_api_key_manager import MultiAPIKeyDialog
+
+            return bool(MultiAPIKeyDialog._refresh_model_field_catalog(self, self.sign_in_model_combo))
+        except Exception:
+            return False
 
     def provider_models(self) -> dict:
         """API-key provider -> its models in the user's model list (``catalog_provider_for_model``)."""
@@ -614,6 +759,7 @@ class WelcomeModelPage(QWidget):
         self.key_model_combo.clear()
         self.key_model_combo.addItems(models)
         self.key_model_combo.setCurrentText(match if match_provider == provider else (models[0] if models else ""))
+        self._mark_polled(self.key_model_combo)
 
     def save_api_key(self) -> bool:
         """Put the model and key into the main window's fields and save the config (the key is never logged)."""
@@ -662,7 +808,7 @@ class WelcomeModelPage(QWidget):
         head.addWidget(_label("Run a model on this PC with Ollama · free, private, no account", "section"), 1)
         self.recheck_button = QPushButton("🔄")
         self.recheck_button.setFixedWidth(34)
-        self.recheck_button.setToolTip("Check Ollama, RAM and GPU memory again")
+        self.recheck_button.setToolTip(wrap_tip("Check Ollama, RAM and GPU memory again"))
         self.recheck_button.clicked.connect(self.refresh_local)
         head.addWidget(self.recheck_button)
         lay.addLayout(head)
@@ -690,11 +836,11 @@ class WelcomeModelPage(QWidget):
         self.local_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         row.addWidget(self.local_combo, 1)
         self.use_local_button = QPushButton("Use")
-        self.use_local_button.setToolTip("Set this ollamapull/ model; Ollama downloads it the first time it runs")
+        self.use_local_button.setToolTip(wrap_tip("Set this ollamapull/ model; Ollama downloads it the first time it runs"))
         self.use_local_button.clicked.connect(self.use_local)
         row.addWidget(self.use_local_button)
         self.ollama_button = QPushButton("🦙 Load Ollama")
-        self.ollama_button.setToolTip("Install Ollama or configure its local settings")
+        self.ollama_button.setToolTip(wrap_tip("Install Ollama or configure its local settings"))
         row.addWidget(self.ollama_button)
         lay.addLayout(row)
         self._ollama_controller = None
@@ -710,7 +856,7 @@ class WelcomeModelPage(QWidget):
         hf_row = QHBoxLayout()
         hf_row.setSpacing(6)
         self.hf_button = QPushButton("🔍 Search Hugging Face…")
-        self.hf_button.setToolTip("Find any GGUF model on Hugging Face and run it with Ollama")
+        self.hf_button.setToolTip(wrap_tip("Find any GGUF model on Hugging Face and run it with Ollama"))
         self.hf_button.clicked.connect(self.open_hf_search)
         hf_row.addWidget(self.hf_button)
         hf_row.addWidget(_label("Any GGUF model, with a size and fit check for this PC.", "note"), 1)
@@ -825,7 +971,7 @@ class WelcomeModelPage(QWidget):
         self.check_labels["ram"].setText(hf.size_text(ram) if ram else str(hardware.get("ram") or "Unknown"))
         gpu = str(hardware.get("gpu") or "Unavailable")
         self.check_labels["gpu"].setText(gpu)
-        self.check_labels["gpu"].setToolTip(str(hardware.get("cpu") or ""))
+        self.check_labels["gpu"].setToolTip(wrap_tip(str(hardware.get("cpu") or "")))
         self.check_labels["vram"].setText(hf.size_text(vram) if vram else "Unknown (CPU / shared memory)")
 
     def showEvent(self, event) -> None:

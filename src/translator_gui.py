@@ -15922,6 +15922,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 ]
             except (AttributeError, TypeError):
                 dialogs = []
+            # Manage Models > Connect and the welcome screen's model page have model fields too
+            dialogs += list(getattr(self, '_model_field_pages', []) or [])
             for dialog in dialogs:
                 refresh_catalog = getattr(
                     dialog, '_refresh_model_catalog_choices', None
@@ -15975,6 +15977,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 ]
             except (AttributeError, TypeError):
                 key_dialogs = []
+            key_dialogs += list(getattr(self, '_model_field_pages', []) or [])
             for key_dialog in key_dialogs:
                 stop_poll_borders = getattr(
                     key_dialog, '_set_all_model_poll_borders_active', None,
@@ -16557,9 +16560,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             lambda: self.model_combo.currentText(), self,
         )
         self.ollama_settings_btn.hide()
-        model_btn_layout.addWidget(self.ollama_settings_btn)
-        
-        # Add info button next to model field with spacing
+
+        # Add info button next to model field with spacing (left of the Ollama button)
         model_info_btn = QPushButton("ℹ️")
         model_info_icon = os.path.join(self.base_dir, "ui_icons", "model_info.png")
         if os.path.isfile(model_info_icon):
@@ -16578,7 +16580,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         )
         model_info_btn.setToolTip("<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>Connect to a model: sign in, use an API key or run a local model (Manage Models &gt; Connect). Provider information and shortcuts are on the Provider Info tab.</p></qt>")
         model_btn_layout.addWidget(model_info_btn)
-        
+        model_btn_layout.addWidget(self.ollama_settings_btn)
+
         self.authds_login_btn = QPushButton("🔐 DeepSeek Login")
         self.authds_login_btn.setToolTip(
             "Sign in on DeepSeek's website in a dedicated Chrome/Edge profile. "

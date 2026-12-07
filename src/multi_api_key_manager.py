@@ -8680,34 +8680,7 @@ class MultiAPIKeyDialog(QDialog):
         action = menu.exec(global_position)
 
         if action == refresh_action:
-            MultiAPIKeyDialog._set_combo_model_poll_border_active(combo, True)
-            translator = getattr(self, 'translator_gui', None)
-            active_model = combo.currentText().strip().lower()
-            started = False
-            if active_model.startswith('antigravity'):
-                refresh = getattr(
-                    translator, '_start_provider_catalog_refresh_with_antigravity', None,
-                )
-            else:
-                # this field's provider first (not the main model field's), then the full sweep
-                field_refresh = getattr(translator, '_start_model_field_catalog_refresh', None)
-                refresh = None if not callable(field_refresh) else (
-                    lambda show_feedback, field=combo: field_refresh(
-                        *MultiAPIKeyDialog._model_field_catalog_source(field)()
-                    )
-                )
-            if callable(refresh):
-                try:
-                    result = refresh(show_feedback=True)
-                    # Antigravity preflight is asynchronous and intentionally
-                    # returns no result before it starts the catalog worker.
-                    started = result is not False
-                except RuntimeError:
-                    started = False
-            if not started:
-                thread = getattr(translator, '_provider_model_catalog_thread', None)
-                if thread is None or not thread.is_alive():
-                    MultiAPIKeyDialog._set_combo_model_poll_border_active(combo, False)
+            MultiAPIKeyDialog._refresh_model_field_catalog(self, combo)
         elif action == manage_action:
             open_manager = getattr(getattr(self, 'translator_gui', None), '_open_model_manager', None)
             if callable(open_manager):
@@ -8721,6 +8694,38 @@ class MultiAPIKeyDialog(QDialog):
                 clipboard.setText(combo.currentText())
         elif action == paste_action and line_edit is not None:
             line_edit.paste()
+
+    def _refresh_model_field_catalog(self, combo):
+        """"🌐 Refresh Online Models" for one model field: its provider first (not the main model
+        field's), then the full sweep, with the field's poll border animating meanwhile."""
+        MultiAPIKeyDialog._set_combo_model_poll_border_active(combo, True)
+        translator = getattr(self, 'translator_gui', None)
+        active_model = combo.currentText().strip().lower()
+        started = False
+        if active_model.startswith('antigravity'):
+            refresh = getattr(
+                translator, '_start_provider_catalog_refresh_with_antigravity', None,
+            )
+        else:
+            field_refresh = getattr(translator, '_start_model_field_catalog_refresh', None)
+            refresh = None if not callable(field_refresh) else (
+                lambda show_feedback, field=combo: field_refresh(
+                    *MultiAPIKeyDialog._model_field_catalog_source(field)()
+                )
+            )
+        if callable(refresh):
+            try:
+                result = refresh(show_feedback=True)
+                # Antigravity preflight is asynchronous and intentionally
+                # returns no result before it starts the catalog worker.
+                started = result is not False
+            except RuntimeError:
+                started = False
+        if not started:
+            thread = getattr(translator, '_provider_model_catalog_thread', None)
+            if thread is None or not thread.is_alive():
+                MultiAPIKeyDialog._set_combo_model_poll_border_active(combo, False)
+        return started
 
     def _install_model_context_menu(self, combo):
         """Install the shared model menu on both the combo and its editor."""

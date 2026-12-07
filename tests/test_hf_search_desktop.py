@@ -17,7 +17,7 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QLabel, QLineEdit, QPushButton, QWidget  # noqa: E402
+from PySide6.QtWidgets import QAbstractItemView, QApplication, QComboBox, QDialog, QLabel, QLineEdit, QPushButton, QWidget  # noqa: E402
 
 import hf_search_core as hf  # noqa: E402
 import hf_search_dialog as hsd  # noqa: E402
@@ -41,6 +41,8 @@ def delete_widgets_after_test(qapp):
     for widget in qapp.topLevelWidgets():
         if any(widget is known for known in before):
             continue
+        if isinstance(widget, QAbstractItemView) and widget.windowType() == Qt.Popup:
+            continue  # a QCompleter's popup: its completer deletes it (deleting it here too corrupts the heap)
         widget.close()
         widget.deleteLater()
     for _ in range(3):

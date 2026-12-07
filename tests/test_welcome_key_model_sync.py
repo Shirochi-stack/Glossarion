@@ -108,3 +108,71 @@ def test_a_signed_in_provider_shows_its_models_instead_of_signing_out():
         page.deleteLater()
         combo.deleteLater()
         signed.deleteLater()
+
+
+def test_web_chat_and_ai_mode_show_the_login_they_reuse():
+    # owner 2026-12-07: "web chat and google ai mode both support login, why are they not green ... they reuse the
+    # login of authgpt/ and authgem/ respectively"
+    from PySide6.QtWidgets import QApplication, QComboBox, QPushButton
+
+    from welcome_model_page import WelcomeModelPage
+
+    QApplication.instance() or QApplication([])
+    combo = QComboBox()
+    combo.setEditable(True)
+    clicks = []
+    gpt = QPushButton("✅ ChatGPT")
+    gem = QPushButton("🔐 Gemini")
+    owner = types.SimpleNamespace(config={}, model_combo=combo, _model_all_values=[], authgpt_login_btn=gpt,
+                                  search_gemini_login_btn=gem,
+                                  _authgpt_login_clicked=lambda: clicks.append("authgpt"),
+                                  _search_gemini_login_clicked=lambda: clicks.append("google"))
+    page = WelcomeModelPage(owner)
+    try:
+        page._mirror_sign_ins()
+        web, ai_mode = page.keyless_buttons["authchatgpt/"], page.keyless_buttons["search/gemini"]
+        assert web.property("signed") == "true" and web.text().startswith("✓")
+        assert ai_mode.property("signed") != "true" and not ai_mode.text().startswith("✓")
+        assert "log out" in web.toolTip() and "sign in" in ai_mode.toolTip()
+        gem.setText("✅ Gemini")
+        page._mirror_sign_ins()
+        assert ai_mode.property("signed") == "true"
+        # log out runs the main window's own handler (it asks first); a signed-out login is left alone
+        gpt.setText("🔐 ChatGPT")
+        assert not page.log_out("authgpt")
+        assert page.log_out("google") and clicks == ["google"]
+    finally:
+        page._status_timer.stop()
+        page.deleteLater()
+        combo.deleteLater()
+        gpt.deleteLater()
+        gem.deleteLater()
+
+
+def test_tooltips_wrap_and_poll_polls_the_picked_provider(monkeypatch):
+    import multi_api_key_manager
+    from PySide6.QtWidgets import QApplication, QComboBox
+
+    from welcome_model_page import WelcomeModelPage, wrap_tip
+
+    QApplication.instance() or QApplication([])
+    assert wrap_tip("a <b>").startswith("<qt>") and "&lt;b&gt;" in wrap_tip("a <b>")
+    assert wrap_tip("<qt>x</qt>") == "<qt>x</qt>"
+    polled = []
+    monkeypatch.setattr(multi_api_key_manager.MultiAPIKeyDialog, "_refresh_model_field_catalog",
+                        staticmethod(lambda owner, target: polled.append(target) or True))
+    combo = QComboBox()
+    combo.setEditable(True)
+    owner = types.SimpleNamespace(config={}, model_combo=combo, _model_all_values=["authgrok/grok-5"])
+    page = WelcomeModelPage(owner)
+    try:
+        assert page.sign_in_buttons["authgrok"].toolTip().startswith("<qt>")
+        assert not page.sign_in_poll_button.isEnabled()  # nothing picked yet
+        page.select_route("authgrok/")
+        assert page.sign_in_poll_button.isEnabled()
+        page.sign_in_poll_button.click()
+        assert polled == [page.sign_in_model_combo]
+    finally:
+        page._status_timer.stop()
+        page.deleteLater()
+        combo.deleteLater()
