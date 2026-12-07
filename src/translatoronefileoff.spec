@@ -401,7 +401,7 @@ datas.extend(app_files)
 datas.append((os.path.join('art_style_refs', 'halgakos_human.jpg'), 'art_style_refs'))
 datas.append((os.path.join('art_style_refs', 'halgakos_features.jpg'), 'art_style_refs'))
 datas.append((os.path.join('art_style_refs', 'lilith.jpg'), 'art_style_refs'))
-for _ui_icon in ('model_info.png', 'qa_aggressive.png', 'qa_quick_scan.png', 'qa_custom.png'):
+for _ui_icon in ('model_info.png', 'qa_aggressive.png', 'qa_quick_scan.png', 'qa_custom.png', 'use_button.png'):
     datas.append((os.path.join('ui_icons', _ui_icon), 'ui_icons'))
 datas.append(('memory_usage_reporter.py', '.'))
 datas.append(('tqdm_safety.py', '.'))

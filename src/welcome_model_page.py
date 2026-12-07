@@ -22,6 +22,7 @@ prefix and that Model Manager lists them.
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Optional
 
@@ -55,6 +56,23 @@ class CurrentPageStack(QStackedWidget):
     # short page even with the size hints above. Without height-for-width the parent sizes from the hints instead.
     def hasHeightForWidth(self) -> bool:
         return False
+
+def _use_button() -> QPushButton:
+    """A Use button: "Use" with the green-haired Halgakos (ui_icons/use_button.png) as its icon."""
+    button = QPushButton("Use")
+    try:
+        from PySide6.QtGui import QIcon
+
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_icons", "use_button.png")
+        if not os.path.isfile(path):
+            from multi_api_key_manager import _halgakos_icon_path
+
+            path = _halgakos_icon_path()
+        button.setIcon(QIcon(path))
+    except Exception:
+        pass
+    return button
+
 
 #: (key, label, model route prefix, main-window button attribute, its click handler; None: click the button)
 SIGN_INS = (
@@ -395,7 +413,7 @@ class WelcomeModelPage(QWidget):
         style_combo(self.sign_in_model_combo)
         self.sign_in_model_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         model_row.addWidget(self.sign_in_model_combo, 1)
-        self.sign_in_use_button = QPushButton("Use")
+        self.sign_in_use_button = _use_button()
         self.sign_in_use_button.setToolTip(wrap_tip("Put this model in the main window's Model field"))
         self.sign_in_use_button.clicked.connect(self.use_sign_in_model)
         model_row.addWidget(self.sign_in_use_button)
@@ -835,7 +853,7 @@ class WelcomeModelPage(QWidget):
         style_combo(self.local_combo)
         self.local_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         row.addWidget(self.local_combo, 1)
-        self.use_local_button = QPushButton("Use")
+        self.use_local_button = _use_button()
         self.use_local_button.setToolTip(wrap_tip("Set this ollamapull/ model; Ollama downloads it the first time it runs"))
         self.use_local_button.clicked.connect(self.use_local)
         row.addWidget(self.use_local_button)
