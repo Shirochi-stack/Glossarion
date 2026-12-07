@@ -128,16 +128,18 @@ def build_theme(
     seed: str = tokens.SEED_COLOR,
     text_scale: float = 1.0,
     desktop: bool = False,
+    palette: Optional[dict] = None,
 ) -> ft.Theme:
     """Theme for one brightness. ``amoled`` only applies to the dark theme. ``desktop`` (a desktop window:
-    a mouse, no touch scrolling): scrollbars stay visible on every scrolling list."""
+    a mouse, no touch scrolling): scrollbars stay visible on every scrolling list. ``palette``: Material role
+    overrides for the whole theme (the Custom colours, ``tokens.custom_roles``); the seed fills the rest."""
     scheme_overrides: dict[str, Any] = {}
-    if not dark and seed == tokens.SEED_COLOR:
+    if not dark and seed == tokens.SEED_COLOR and not palette:
         scheme_overrides["tertiary"] = tokens.TERTIARY_LIGHT  # Horn Plum; tertiaryContainer is generated
-    gold_dark = dark and seed == tokens.GOLD_ACCENT
-    if gold_dark:
-        scheme_overrides.update(tokens.GOLD_DARK)  # the Gold palette as given (AMOLED still blacks the surfaces)
-    if dark and amoled:
+    full_palette = dict(palette) if palette else (dict(tokens.GOLD_DARK) if dark and seed == tokens.GOLD_ACCENT else None)
+    if full_palette:
+        scheme_overrides.update(full_palette)  # Gold's dark palette as given, or the Custom colours
+    if dark and amoled and not palette:
         for key in ("surface", "surface_container_lowest", "surface_container_low", "surface_container"):
             scheme_overrides[key] = tokens.AMOLED[key]
     return ft.Theme(
@@ -146,8 +148,8 @@ def build_theme(
         use_material3=True,
         visual_density=ft.VisualDensity.COMPACT,
         text_theme=build_text_theme(text_scale),
-        scaffold_bgcolor=(tokens.AMOLED["scaffold"] if (dark and amoled) else
-                          tokens.GOLD_DARK["surface"] if gold_dark else None),
+        scaffold_bgcolor=(tokens.AMOLED["scaffold"] if (dark and amoled and not palette) else
+                          full_palette["surface"] if full_palette else None),
         scrollbar_theme=ft.ScrollbarTheme(thumb_visibility=True, thickness=8, radius=4) if desktop else None,
         page_transitions=ft.PageTransitionsTheme(
             android=ft.PageTransitionTheme.FADE_FORWARDS,  # fade-through (§6.3 motion)
@@ -164,8 +166,8 @@ _PANE_ROLE: list = [ft.Colors.SURFACE_CONTAINER_LOW]
 
 
 def pane_bgcolor() -> Any:
-    """The sidebar / drawer / side panel background: the cards' role for every accent, except Gold, whose palette
-    gives the sidebar its own darker colour (``tokens.GOLD_DARK["surface_container_lowest"]``)."""
+    """The sidebar / drawer / side panel background: the cards' role for every accent, except Gold and Custom,
+    whose palettes give the sidebar its own colour (``surface_container_lowest``)."""
     return _PANE_ROLE[0]
 
 
@@ -175,17 +177,24 @@ def apply_theme(
     *,
     seed: str = tokens.SEED_COLOR,
     text_scale: float = 1.0,
+    palette: Optional[dict] = None,
 ) -> None:
-    """Set ``page.theme``/``dark_theme``/``theme_mode`` (no ``update()``)."""
+    """Set ``page.theme``/``dark_theme``/``theme_mode`` (no ``update()``).
+
+    ``palette`` (the Custom colours' Material roles): both themes take it, and the theme mode follows its
+    background (a dark background is the dark theme), so the System / Light / Dark choice does not apply."""
     from glossarion_mobile import desktop_window
 
     appearance = Appearance(appearance)
-    _PANE_ROLE[0] = (ft.Colors.SURFACE_CONTAINER_LOWEST if seed == tokens.GOLD_ACCENT
+    _PANE_ROLE[0] = (ft.Colors.SURFACE_CONTAINER_LOWEST if (palette or seed == tokens.GOLD_ACCENT)
                      else ft.Colors.SURFACE_CONTAINER_LOW)
     desktop = bool(desktop_window.desktop_platform(page))
-    page.theme = build_theme(dark=False, seed=seed, text_scale=text_scale, desktop=desktop)
+    page.theme = build_theme(dark=False, seed=seed, text_scale=text_scale, desktop=desktop, palette=palette)
     page.dark_theme = build_theme(dark=True, amoled=appearance is Appearance.AMOLED, seed=seed, text_scale=text_scale,
-                                  desktop=desktop)
+                                  desktop=desktop, palette=palette)
+    if palette:
+        page.theme_mode = ft.ThemeMode.DARK if tokens.is_dark_color(palette["surface"]) else ft.ThemeMode.LIGHT
+        return
     page.theme_mode = {
         Appearance.SYSTEM: ft.ThemeMode.SYSTEM,
         Appearance.LIGHT: ft.ThemeMode.LIGHT,

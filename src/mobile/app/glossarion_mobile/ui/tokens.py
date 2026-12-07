@@ -88,6 +88,99 @@ GOLD_DARK = {
     "outline": "#9EA2A9",                    # input borders
 }
 
+#: The Custom accent's colour fields (Appearance › Custom colours): (key, label, Material roles it sets). The
+#: rows follow the Gold table, and the starting values are the Gold palette's.
+CUSTOM_FIELDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("background", "Main background", ("surface",)),
+    ("sidebar", "Sidebar", ("surface_container_lowest",)),
+    ("card", "Panels and cards", ("surface_container_low", "surface_container")),
+    ("selected", "Selected and hover", ("surface_container_high", "surface_container_highest", "secondary_container")),
+    ("text", "Main text", ("on_surface", "on_secondary_container")),
+    ("text_secondary", "Secondary text", ("on_surface_variant",)),
+    ("accent", "Accent and primary buttons", ("primary",)),
+    ("link", "Links and secondary accents", ("secondary",)),
+    ("success", "Success indicators", ("tertiary",)),
+    ("border", "Borders", ("outline_variant",)),
+    ("input_border", "Input borders", ("outline",)),
+)
+CUSTOM_DEFAULTS: dict[str, str] = {key: GOLD_DARK[roles[0]] for key, _label, roles in CUSTOM_FIELDS}
+#: a light starting point for the Custom colours (a light background needs dark text, so one field alone won't do)
+CUSTOM_LIGHT: dict[str, str] = {
+    "background": "#F7F7F5", "sidebar": "#ECEBE7", "card": "#FFFFFF", "selected": "#E2E0DA", "text": "#1B1D21",
+    "text_secondary": "#5F646D", "accent": "#9A7A26", "link": "#0B6E99", "success": "#2E7D4F", "border": "#D3D1CB",
+    "input_border": "#8E9299",
+}
+
+
+def normalize_hex(value: Any) -> Optional[str]:
+    """``"#RRGGBB"`` (upper case) for ``"#rgb"`` / ``"rrggbb"`` / ``"#RRGGBB"``; ``None`` for anything else."""
+    text = str(value or "").strip().lstrip("#")
+    if len(text) == 3:
+        text = "".join(ch * 2 for ch in text)
+    if len(text) != 6 or any(ch not in "0123456789abcdefABCDEF" for ch in text):
+        return None
+    return "#" + text.upper()
+
+
+def _rgb(value: str) -> tuple[int, int, int]:
+    text = value.lstrip("#")
+    return int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16)
+
+
+def mix(a: str, b: str, amount: float) -> str:
+    """``a`` moved ``amount`` (0..1) of the way to ``b``."""
+    ra, rb = _rgb(a), _rgb(b)
+    return "#" + "".join(f"{round(x + (y - x) * amount):02X}" for x, y in zip(ra, rb))
+
+
+def luminance(value: str) -> float:
+    """WCAG relative luminance of a hex colour."""
+    def channel(c: int) -> float:
+        c = c / 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (channel(c) for c in _rgb(value))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a: str, b: str) -> float:
+    la, lb = sorted((luminance(a), luminance(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+def is_dark_color(value: str) -> bool:
+    return luminance(value) < 0.18
+
+
+def custom_palette(colors: Any) -> dict[str, str]:
+    """The Custom colours (``CUSTOM_FIELDS`` keys; missing or bad values take ``CUSTOM_DEFAULTS``), each one
+    checked as ``#RRGGBB``."""
+    data = dict(CUSTOM_DEFAULTS)
+    if isinstance(colors, dict):
+        for key in data:
+            value = normalize_hex(colors.get(key))
+            if value is not None:
+                data[key] = value
+    return data
+
+
+def custom_roles(colors: Any) -> dict[str, str]:
+    """Material colour roles for the Custom colours: each field's roles, plus the ones that follow from them
+    (text on the accent / link / success colour is the background or the main text, whichever reads better;
+    the accent's container is the accent mixed into the background)."""
+    palette = custom_palette(colors)
+    roles: dict[str, str] = {}
+    for key, _label, names in CUSTOM_FIELDS:
+        for name in names:
+            roles[name] = palette[key]
+    bg, text = palette["background"], palette["text"]
+    for fill, on in (("accent", "on_primary"), ("link", "on_secondary"), ("success", "on_tertiary")):
+        roles[on] = max((bg, text), key=lambda ink: contrast(ink, palette[fill]))
+    roles["primary_container"] = mix(palette["accent"], bg, 0.6)
+    roles["on_primary_container"] = mix(palette["accent"], text, 0.55)
+    return roles
+
+
 # AMOLED dark: surfaces forced to pure black / near black.
 AMOLED = {
     "surface": "#000000",

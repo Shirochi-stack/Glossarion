@@ -1628,6 +1628,68 @@ def test_appearance_prefs_apply_theme_scale_and_haptics():
     assert apply_appearance(None, {"theme": "light"})["theme"] == "light"
 
 
+def test_custom_colours_theme_the_whole_app():
+    # user request 2026-12-07: a fully custom theme, colour pickers or hex codes per colour, and a preview
+    import flet as ft
+
+    from glossarion_mobile.ui import theme as th
+    from glossarion_mobile.ui import tokens
+    from glossarion_mobile.ui.components.color_picker import ColorPickerDialog, hex_to_hsl, hsl_to_hex
+    from glossarion_mobile.ui.router import parse_route
+    from glossarion_mobile.ui.screens.appearance import AppearanceScreen, normalize_appearance
+
+    assert tokens.normalize_hex("#abc") == "#AABBCC" and tokens.normalize_hex("12ab9F") == "#12AB9F"
+    assert tokens.normalize_hex("#12345") is None and tokens.normalize_hex("zzzzzz") is None
+    # the Custom colours start from the Gold palette, and a bad value falls back to it
+    assert tokens.CUSTOM_DEFAULTS["background"] == "#1B1D21" and tokens.CUSTOM_DEFAULTS["accent"] == "#D7BC6D"
+    data = normalize_appearance({"accent": "custom", "custom": {"accent": "#ff0000", "card": "nope"}})
+    assert data["accent"] == "custom" and data["custom"]["accent"] == "#FF0000" and data["custom"]["card"] == "#232528"
+    assert "custom" not in normalize_appearance({"accent": "gold"})
+    roles = tokens.custom_roles({"background": "#FFFFFF", "text": "#111111", "accent": "#FFEE00"})
+    assert roles["surface"] == "#FFFFFF" and roles["on_primary"] == "#111111"  # dark ink on a yellow accent
+    assert hsl_to_hex(*hex_to_hsl("#3E4046")) == "#3E4046"
+
+    page = types.SimpleNamespace(theme=None, dark_theme=None, theme_mode=None, update=lambda: None, platform=None, web=False,
+                                 show_dialog=lambda d: setattr(d, "open", True))
+    prefs = FakePrefs()
+    ctx = Ctx(prefs=prefs)
+    ctx.page = page
+    screen = AppearanceScreen(parse_route("/settings/appearance"), ctx)
+    screen.get_body()
+    assert screen.custom_card.visible is False and screen.theme_buttons.disabled is False
+    screen.set_value("accent", "custom")
+    assert screen.custom_card.visible and screen.theme_buttons.disabled and screen.theme_note.visible
+    assert page.theme.color_scheme.surface == "#1B1D21" and page.theme_mode == ft.ThemeMode.DARK
+    assert th.pane_bgcolor() == ft.Colors.SURFACE_CONTAINER_LOWEST
+    # a hex code typed in a field
+    screen.color_fields["background"].value = "#fafafa"
+    screen.commit_hex("background")
+    assert prefs["appearance"]["custom"]["background"] == "#FAFAFA"
+    assert page.theme.color_scheme.surface == "#FAFAFA" and page.theme_mode == ft.ThemeMode.LIGHT
+    assert page.theme.scaffold_bgcolor == "#FAFAFA" and screen.color_swatches["background"].bgcolor == "#FAFAFA"
+    screen.color_fields["card"].value = "nope"
+    screen.commit_hex("card")
+    assert screen.color_fields["card"].error and prefs["appearance"]["custom"]["card"] == "#232528"
+    # the picker: nothing changes until Apply
+    picker = screen.open_picker("accent")
+    assert isinstance(picker, ColorPickerDialog) and picker.dialog.open
+    picker.set_color("#00ff88")
+    assert prefs["appearance"]["custom"]["accent"] == "#D7BC6D"
+    picker._apply()
+    assert prefs["appearance"]["custom"]["accent"] == "#00FF88" and page.theme.color_scheme.primary == "#00FF88"
+    assert screen.accent_chips["custom"].leading.bgcolor == "#00FF88"
+    # the preview is drawn in the colours themselves
+    assert screen.preview.content.content.controls[1].bgcolor == "#FAFAFA"
+    screen.reset_custom(light=True)
+    assert prefs["appearance"]["custom"] == tokens.CUSTOM_LIGHT and page.theme_mode == ft.ThemeMode.LIGHT
+    screen.reset_custom()
+    assert prefs["appearance"]["custom"] == tokens.CUSTOM_DEFAULTS and page.theme_mode == ft.ThemeMode.DARK
+    # another accent keeps the colours for later and gives the Theme choice back
+    screen.set_value("accent", "halgakos_rose")
+    assert prefs["appearance"]["custom"] == tokens.CUSTOM_DEFAULTS and not screen.theme_buttons.disabled
+    assert page.theme.color_scheme is None or page.theme.color_scheme.surface is None
+
+
 def test_storage_usage_clear_and_mirror(tmp_path):
     from glossarion_mobile.ui.screens.storage import clear_folder, folder_usage, mirror_output, storage_folders
 
