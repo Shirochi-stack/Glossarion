@@ -1057,6 +1057,17 @@ def _runtime_env(account_id: Optional[int] = None) -> Dict[str, str]:
     return values
 
 
+def saved_account_ids() -> list:
+    """Account ids with a saved Z.AI credential (``accounts/default`` is account 0)."""
+    try:
+        names = os.listdir(os.path.join(_get_proxy_data_dir(), "accounts"))
+    except OSError:
+        names = []
+    ids = {0 if name == "default" else int(name) for name in names
+           if name == "default" or (name.isdigit() and 0 < int(name) <= 9999)}
+    return sorted(account for account in ids if has_credentials(account))
+
+
 def has_credentials(account_id: Optional[int] = None) -> bool:
     if _external_proxy_url(account_id):
         return bool(_proxy_api_key(account_id))

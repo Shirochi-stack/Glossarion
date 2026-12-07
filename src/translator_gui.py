@@ -12754,6 +12754,66 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         self._authgrok_account_model_snapshot = model
 
+    def _auth_prompt_parent(self):
+        """Parent for sign-in prompts: the stay-on-top Manage Models dialog while it is open (a box
+        parented to the main window would open behind it), else the main window."""
+        dialog = getattr(self, '_model_manager_dialog', None)
+        try:
+            # Not while it is pre-built off screen (shown at opacity 0 for a moment).
+            if (dialog is not None and dialog.isVisible() and dialog.windowOpacity() > 0
+                    and getattr(dialog, '_model_manager_draft_active', False)):
+                return dialog
+        except RuntimeError:
+            pass
+        return self
+
+    def _reserve_auth_account_slot(self, provider, known_ids=()):
+        """Allocate the next free account slot of *provider* ("+ N" and Add account) and remember it
+        as pending; returns its id, or None when every NanoGPT slot is taken."""
+        pending_name = f'_{provider}_pending_account_ids'
+        pending = getattr(self, pending_name, None) or set()
+        if not hasattr(self, '_auth_account_ids'):
+            self._auth_account_ids = {}
+        if not hasattr(self, '_auth_account_idx'):
+            self._auth_account_idx = {}
+        ids = set(self._auth_account_ids.get(provider, [0])) | pending
+        taken = ids | {int(i) for i in known_ids}
+        if provider == 'authgrok':
+            from authgrok_auth import get_next_account_id
+            account_id = get_next_account_id(sorted(taken))
+        elif provider == 'authnan':
+            account_id = next((aid for aid in range(1, 10000) if aid not in taken), None)
+            if account_id is None:
+                return None
+        else:
+            account_id = max(taken, default=0) + 1
+        pending.add(account_id)
+        setattr(self, pending_name, pending)
+        self._auth_account_ids[provider] = sorted(ids | pending)
+        self._auth_account_idx[provider] = self._auth_account_ids[provider].index(account_id)
+        if provider == 'authnan':
+            from types import SimpleNamespace
+            fresh_ids = getattr(self, '_authnan_fresh_account_ids', set())
+            fresh_ids.add(account_id)
+            self._authnan_fresh_account_ids = fresh_ids
+            # This newly allocated slot has no saved file. Make + N start
+            # login immediately even before the background status poll runs.
+            if not hasattr(self, '_auth_status_cache'):
+                self._auth_status_cache = {}
+                self._auth_status_pending = set()
+            self._auth_status_cache[('authnan', account_id)] = SimpleNamespace(has_tokens=False, account_info={})
+        return account_id
+
+    def _sign_in_session_slot(self, provider, account_id):
+        """Run *provider*'s own login button handler for *account_id* (Manage Models > Signed-In
+        Sessions): it signs that slot in, or offers to log it out when it is signed in."""
+        overrides = self.__dict__.setdefault('_auth_account_override', {})
+        overrides[provider] = int(account_id or 0)
+        try:
+            getattr(self, f'_{provider}_login_clicked')()
+        finally:
+            overrides.pop(provider, None)
+
     def _on_auth_acct_combo_changed(self, provider, index):
         """Handle account-slot dropdown selection change for *provider*.
 
@@ -12764,27 +12824,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         combo = getattr(self, f'{provider}_acct_combo', None)
         selected_data = combo.itemData(index) if combo is not None else None
         if provider in ('authgpt', 'authgem', 'authnan') and selected_data == f'__{provider}_add_account__':
-            pending_name = f'_{provider}_pending_account_ids'
-            pending = getattr(self, pending_name, set())
-            ids = set(self._auth_account_ids.get(provider, [0])) | pending
-            account_id = max(ids, default=0) + 1
-            if provider == 'authnan':
-                account_id = next((aid for aid in range(1, 10000) if aid not in ids), None)
-                if account_id is None:
-                    QMessageBox.warning(self, 'NanoGPT Accounts', 'All NanoGPT account slots are in use.')
-                    return
-            pending.add(account_id)
-            setattr(self, pending_name, pending)
-            self._auth_account_ids[provider] = sorted(ids | pending)
-            self._auth_account_idx[provider] = self._auth_account_ids[provider].index(account_id)
-            if provider == 'authnan':
-                from types import SimpleNamespace
-                fresh_ids = getattr(self, '_authnan_fresh_account_ids', set())
-                fresh_ids.add(account_id)
-                self._authnan_fresh_account_ids = fresh_ids
-                # This newly allocated slot has no saved file. Make + N start
-                # login immediately even before the background status poll runs.
-                self._auth_status_cache[('authnan', account_id)] = SimpleNamespace(has_tokens=False, account_info={})
+            if self._reserve_auth_account_slot(provider) is None:
+                QMessageBox.warning(self._auth_prompt_parent(), 'NanoGPT Accounts', 'All NanoGPT account slots are in use.')
+                return
             self._refresh_auth_account_arrows()
             QTimer.singleShot(0, getattr(self, f'_{provider}_login_clicked'))
             return
@@ -12812,30 +12854,15 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
     def _add_authgrok_account_slot(self):
         """Create/select the next free numbered slot and start its login."""
         try:
-            from authgrok_auth import get_next_account_id
-
-            reserved = getattr(self, '_auth_account_ids', {}).get('authgrok', [])
-            account_id = get_next_account_id(reserved)
+            account_id = self._reserve_auth_account_slot('authgrok')
         except Exception as exc:
             QMessageBox.warning(
-                self,
+                self._auth_prompt_parent(),
                 "Grok Account Slots",
                 f"Could not allocate another Grok account slot:\n{exc}",
             )
             self._refresh_auth_account_arrows()
             return
-
-        pending = getattr(self, '_authgrok_pending_account_ids', None)
-        if pending is None:
-            pending = set()
-            self._authgrok_pending_account_ids = pending
-        pending.add(account_id)
-
-        ids_list = sorted(set(
-            getattr(self, '_auth_account_ids', {}).get('authgrok', [])
-        ) | pending)
-        self._auth_account_ids['authgrok'] = ids_list
-        self._auth_account_idx['authgrok'] = ids_list.index(account_id)
         self._refresh_auth_account_arrows()
 
         combo = getattr(self, 'authgrok_acct_combo', None)
@@ -12861,6 +12888,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         the currently-selected slot.  Otherwise falls back to parsing the
         model prefix string.
         """
+        override = getattr(self, '_auth_account_override', {}).get('authcd')
+        if override is not None:
+            return override
         # Arrow switcher override
         ids_list = getattr(self, '_auth_account_ids', {}).get('authcd', [])
         idx = getattr(self, '_auth_account_idx', {}).get('authcd', 0)
@@ -12924,7 +12954,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             store = self._get_authcd_store_for_current_model()
         except ImportError:
             QMessageBox.critical(
-                self, "AuthCD Unavailable",
+                self._auth_prompt_parent(), "AuthCD Unavailable",
                 "The authcd module is not installed. Please check your installation."
             )
             return
@@ -12934,7 +12964,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         if store.has_tokens:
             reply = QMessageBox.question(
-                self, "Claude Account",
+                self._auth_prompt_parent(), "Claude Account",
                 f"Currently logged in{acct_suffix}.\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No
             )
@@ -13052,7 +13082,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._refresh_auth_account_arrows()
         err = getattr(self, '_authcd_login_error', 'Unknown error')
         self.append_log(f"\u274c Claude login failed: {err}")
-        QMessageBox.warning(self, "Login Failed", f"Claude login failed:\n{err}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Login Failed", f"Claude login failed:\n{err}")
 
     def _autharena_control_model(self):
         from autharena_proxy import ROUTE_RE
@@ -13092,6 +13122,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._autharena_catalog_after_login()
 
     def _get_authnan_account_id(self):
+        override = getattr(self, '_auth_account_override', {}).get('authnan')
+        if override is not None:
+            return override
         import re
         model = str(getattr(self, 'model_var', '') or self.config.get('model', '')).strip()
         if not re.match(r'^authnan\d{0,4}/', model, re.I):
@@ -13133,7 +13166,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             self._update_authnan_login_status()
             return
         logout = status.has_tokens
-        if logout and QMessageBox.question(self, 'NanoGPT Account',
+        if logout and QMessageBox.question(self._auth_prompt_parent(), 'NanoGPT Account',
                 f'Log out of NanoGPT account slot #{account_id}? This removes the saved key from Glossarion. '
                 'You can revoke it separately in NanoGPT API settings.', QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
@@ -13178,7 +13211,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         account_id = self._authnan_login_account_id
         if error:
             self.append_log(f'❌ NanoGPT #{account_id}: {error}')
-            QMessageBox.warning(self, 'NanoGPT Login Failed', error)
+            QMessageBox.warning(self._auth_prompt_parent(), 'NanoGPT Login Failed', error)
         else:
             self.append_log(f'✅ NanoGPT #{account_id}: {self._authnan_login_result}')
             self._schedule_current_provider_catalog_refresh()
@@ -13190,6 +13223,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         the currently-selected slot.  Otherwise falls back to parsing the
         model prefix string (``authgpt/`` → 0, ``authgpt2/`` → 2).
         """
+        override = getattr(self, '_auth_account_override', {}).get('authgpt')
+        if override is not None:
+            return override
         # Arrow switcher override
         ids_list = getattr(self, '_auth_account_ids', {}).get('authgpt', [])
         idx = getattr(self, '_auth_account_idx', {}).get('authgpt', 0)
@@ -13316,7 +13352,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         if has_session():
             self._update_authds_login_status()
             reply = QMessageBox.question(
-                self, "DeepSeek Account",
+                self._auth_prompt_parent(), "DeepSeek Account",
                 "Currently signed in to DeepSeek.\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No
             )
@@ -13395,7 +13431,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         if has_session():
             self._update_search_gemini_login_status()
             reply = QMessageBox.question(
-                self, "Google Account (search/gemini, authgem/)",
+                self._auth_prompt_parent(), "Google Account (search/gemini, authgem/)",
                 "Currently signed in to Google for AI Mode and the Gemini app.\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No
             )
@@ -13493,7 +13529,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             store = self._get_authgpt_store_for_current_model()
         except ImportError:
             QMessageBox.critical(
-                self, "AuthGPT Unavailable",
+                self._auth_prompt_parent(), "AuthGPT Unavailable",
                 "The authgpt module is not installed. Please check your installation."
             )
             return
@@ -13506,7 +13542,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             info = store.account_info
             email = info.get('email', 'unknown')
             reply = QMessageBox.question(
-                self, "ChatGPT Account",
+                self._auth_prompt_parent(), "ChatGPT Account",
                 f"Currently logged in as: {email}{acct_suffix}\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No
             )
@@ -13570,13 +13606,16 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._refresh_auth_account_arrows()
         err = getattr(self, '_authgpt_login_error', 'Unknown error')
         self.append_log(f"\u274c ChatGPT login failed: {err}")
-        QMessageBox.warning(self, "Login Failed", f"ChatGPT login failed:\n{err}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Login Failed", f"ChatGPT login failed:\n{err}")
 
     # ==================================================================
     # AuthGrok (xAI Login) – OAuth browser flow with Google sign-in support
     # ==================================================================
 
     def _get_authgrok_account_id(self):
+        override = getattr(self, '_auth_account_override', {}).get('authgrok')
+        if override is not None:
+            return override
         ids_list = getattr(self, '_auth_account_ids', {}).get('authgrok', [])
         idx = getattr(self, '_auth_account_idx', {}).get('authgrok', 0)
         if len(ids_list) > 1 and 0 <= idx < len(ids_list):
@@ -13636,7 +13675,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             store = self._get_authgrok_store_for_current_model()
         except ImportError:
             QMessageBox.critical(
-                self,
+                self._auth_prompt_parent(),
                 "AuthGrok Unavailable",
                 "The authgrok_auth module is not installed. Please check your installation.",
             )
@@ -13648,7 +13687,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             info = store.account_info
             account = info.get('email') or info.get('name') or 'xAI account'
             reply = QMessageBox.question(
-                self,
+                self._auth_prompt_parent(),
                 "Grok Account",
                 f"Currently logged in as: {account}{suffix}\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No,
@@ -13716,7 +13755,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._update_authgrok_login_status()
         error = getattr(self, '_authgrok_login_error', 'Unknown error')
         self.append_log(f"❌ Grok login failed: {error}")
-        QMessageBox.warning(self, "Login Failed", f"Grok login failed:\n{error}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Login Failed", f"Grok login failed:\n{error}")
 
     # ==================================================================
     # AuthGem (Gemini Login) – mirrors the AuthGPT pattern
@@ -13738,6 +13777,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         the currently-selected slot.  Otherwise falls back to parsing the
         model prefix string.
         """
+        override = getattr(self, '_auth_account_override', {}).get('authgem')
+        if override is not None:
+            return override
         import re
         vertex_model = self._authgem_vertex_control_model()
         if vertex_model and not re.match(r'^authgem-vertex0(?:/|$)', vertex_model):
@@ -13986,7 +14028,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             store = self._get_authgem_store_for_current_model()
         except ImportError:
             QMessageBox.critical(
-                self, "AuthGem Unavailable",
+                self._auth_prompt_parent(), "AuthGem Unavailable",
                 "The authgem module is not installed. Please check your installation."
             )
             return
@@ -13999,7 +14041,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             info = store.account_info
             email = info.get('email', 'unknown')
             reply = QMessageBox.question(
-                self, f"Gemini Account{acct_suffix}",
+                self._auth_prompt_parent(), f"Gemini Account{acct_suffix}",
                 f"Account{acct_suffix} logged in as: {email}\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No
             )
@@ -14069,7 +14111,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._refresh_auth_account_arrows()
         err = getattr(self, '_authgem_login_error', 'Unknown error')
         self.append_log(f"❌ Gemini login failed: {err}")
-        QMessageBox.warning(self, "Login Failed", f"Gemini login failed:\n{err}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Login Failed", f"Gemini login failed:\n{err}")
 
     # ==================================================================
     # OpenCode Antigravity account controls
@@ -14236,7 +14278,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         if "opencode cli was not found" in err.lower():
             self._show_ocagy_install_dialog()
             return
-        QMessageBox.warning(self, "OpenCode Antigravity", err)
+        QMessageBox.warning(self._auth_prompt_parent(), "OpenCode Antigravity", err)
 
     def _show_ocagy_install_dialog(self):
         """Show copyable Windows setup commands instead of executable search paths."""
@@ -14401,6 +14443,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
     def _selected_authza_account_id(self):
         """Return the AuthZA account selected in the main field or key pools."""
+        override = getattr(self, '_auth_account_override', {}).get('authza')
+        if override is not None:
+            return override
         from glm_proxy import account_id_from_model
 
         try:
@@ -14480,7 +14525,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         if logged_in:
             account_label = "default account" if account_id == 0 else f"account #{account_id}"
             reply = QMessageBox.question(
-                self, "Z.AI Account",
+                self._auth_prompt_parent(), "Z.AI Account",
                 f"Currently logged in to Z.AI ({account_label}).\n\nDo you want to log out?",
                 QMessageBox.Yes | QMessageBox.No,
             )
@@ -14491,7 +14536,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     logout(account_id=account_id, log_fn=self.append_log)
                     self.append_log(f"🔓 Z.AI ({account_label}): Logged out")
                 except Exception as exc:
-                    QMessageBox.warning(self, "Z.AI Logout Failed", f"Z.AI logout failed:\n{exc}")
+                    QMessageBox.warning(self._auth_prompt_parent(), "Z.AI Logout Failed", f"Z.AI logout failed:\n{exc}")
                 self._update_authza_login_status()
             return
         self.authza_login_btn.setEnabled(False)
@@ -14542,7 +14587,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._update_authza_login_status()
         err = getattr(self, '_authza_login_error', 'Unknown error')
         self.append_log(f"❌ AuthZA login failed: {err}")
-        QMessageBox.warning(self, "Z.AI Login Failed", f"Z.AI login failed:\n{err}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Z.AI Login Failed", f"Z.AI login failed:\n{err}")
 
     def _update_antigravity_login_status(self):
         """Update Antigravity button text from cached status only.
@@ -14694,7 +14739,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._update_antigravity_login_status()
         err = getattr(self, '_antigravity_login_error', 'Unknown error')
         self.append_log(f"❌ Antigravity login failed: {err}")
-        QMessageBox.warning(self, "Antigravity Login Failed", f"Antigravity login failed:\n{err}")
+        QMessageBox.warning(self._auth_prompt_parent(), "Antigravity Login Failed", f"Antigravity login failed:\n{err}")
 
     def _antigravity_status_clicked(self):
         """Log sanitized proxy account, quota, and ranking status."""
@@ -18488,6 +18533,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
 
         tabs.addTab(models_tab, "Models")
         tabs.addTab(prefix_tab, "Custom Prefixes")
+        try:
+            from auth_sessions_tab import SignedInSessionsTab
+            dialog._sessions_tab = SignedInSessionsTab(self, dialog)
+            tabs.addTab(dialog._sessions_tab, "Signed-In Sessions")
+        except Exception as exc:
+            self.append_log(f"⚠️ Signed-In Sessions tab unavailable: {exc}")
         layout.addWidget(tabs)
 
         # Bottom button row

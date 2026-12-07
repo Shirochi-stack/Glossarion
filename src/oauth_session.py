@@ -99,6 +99,18 @@ def default_token_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".glossarion")
 
 
+def saved_account_ids(provider: str, token_dir: Optional[str] = None) -> List[int]:
+    """Numbered account slots of *provider* with a token file (``<provider>_tokens_N.json``)."""
+    import re
+
+    pattern = re.compile(rf"{re.escape(provider)}_tokens_(\d{{1,4}})\.json")
+    try:
+        names = os.listdir(token_dir or default_token_dir())
+    except OSError:
+        return []
+    return sorted({int(m.group(1)) for m in map(pattern.fullmatch, names) if m and int(m.group(1))})
+
+
 # ===========================================================================
 # Success-page seam (GLOSSARION_OAUTH_RETURN_URL)
 # ===========================================================================

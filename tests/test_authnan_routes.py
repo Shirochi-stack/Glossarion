@@ -315,7 +315,7 @@ def test_enabled_pools_reveal_login_controls(pool):
 def gui_methods():
     tree = ast.parse((Path(__file__).parents[1] / 'src/translator_gui.py').read_text(encoding='utf-8-sig'))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'TranslatorGUI')
-    names = {'_get_authnan_account_id', '_update_authnan_login_status', '_authnan_login_clicked', '_refresh_auth_account_arrows', '_on_auth_acct_combo_changed'}
+    names = {'_get_authnan_account_id', '_update_authnan_login_status', '_authnan_login_clicked', '_refresh_auth_account_arrows', '_on_auth_acct_combo_changed', '_reserve_auth_account_slot'}
     ns = {'threading': threading, 'Qt': SimpleNamespace(QueuedConnection=1), 'QMetaObject': SimpleNamespace(invokeMethod=lambda *a: None)}
     exec(compile(ast.Module(body=[n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names], type_ignores=[]), '<gui>', 'exec'), ns)
     return ns
@@ -491,6 +491,7 @@ def test_desktop_account_selector_and_add_account(qapp, gui_methods, monkeypatch
         _authgem_vertex_control_model=lambda: '')
     gui._refresh_auth_account_arrows = lambda: gui_methods['_refresh_auth_account_arrows'](gui)
     gui._get_authnan_account_id = lambda: gui_methods['_get_authnan_account_id'](gui)
+    gui._reserve_auth_account_slot = lambda *args: gui_methods['_reserve_auth_account_slot'](gui, *args)
     gui._refresh_auth_account_arrows()
     assert combo.isVisible() == visible and gui._get_authnan_account_id() == slot
     if visible:
@@ -509,6 +510,7 @@ def test_desktop_logout_removes_only_captured_slot(gui_methods, monkeypatch):
     auth.get_store(2).save_tokens({'key': 'keep'})
     gui = SimpleNamespace(_get_authnan_account_id=lambda: 1,
         _auth_status_cache={('authnan', 1): SimpleNamespace(has_tokens=True)}, _update_authnan_login_status=lambda: None)
+    gui._auth_prompt_parent = lambda: gui
     monkeypatch.setitem(gui_methods, 'QMessageBox', SimpleNamespace(Yes=1, No=2, question=lambda *a: 1))
     work = []
     monkeypatch.setitem(gui_methods, 'threading', SimpleNamespace(Thread=lambda target, **_: SimpleNamespace(start=lambda: work.append(target))))

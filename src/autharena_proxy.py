@@ -1980,12 +1980,17 @@ def create_login_controls(parent, get_model, set_model, log_fn=print, on_login=N
             slot, _ = parse_route(get_model())
             if slot is None:
                 slot = self.login_slot
+            self.toggle(slot)
+
+        def toggle(self, slot, prompt_parent=None):
+            """Sign *slot* in, or offer to log it out when it is signed in (also used by
+            Manage Models > Signed-In Sessions, which passes itself as *prompt_parent*)."""
             account = next((a for a in self.saved_accounts if a["slot"] == slot), None)
             if account is not None:
                 # Like the ChatGPT / Gemini / Claude logins: a signed-in slot offers to log out.
                 suffix = f" #{slot}" if slot else ""
                 reply = QMessageBox.question(
-                    self, "Arena Account",
+                    prompt_parent or self, "Arena Account",
                     f"Currently logged in as: {account.get('email') or 'saved account'}{suffix}\n\n"
                     "Do you want to log out?",
                     QMessageBox.Yes | QMessageBox.No)

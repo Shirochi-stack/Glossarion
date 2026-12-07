@@ -421,6 +421,7 @@ app_files = [
     ('prompt_profiles.py', '.'),
     ('key_pool_service.py', '.'),
     ('oauth_session.py', '.'),
+    ('auth_sessions_tab.py', '.'),
     # Mobile rewrite U5: Library covers, the reader document + live stream and the Progress Manager /
     # Glossary Progress cores (epub_library, Retranslation_GUI and TransateKRtoEN import them)
     ('library_covers.py', '.'),
@@ -859,6 +860,7 @@ app_modules = [
     'prompt_profiles',
     'key_pool_service',
     'oauth_session',
+    'auth_sessions_tab',
     # Mobile rewrite U5: Library covers, the reader document + live stream and the Progress Manager /
     # Glossary Progress cores (epub_library, Retranslation_GUI and TransateKRtoEN import them)
     'library_covers',
