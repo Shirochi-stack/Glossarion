@@ -33,6 +33,11 @@ _qt_message_filter_installed = False
 _previous_qt_message_handler = None
 #: The part of a below-1.0 GUI scale that configure() hands to the fonts instead of Qt's device pixel ratio.
 _layout_scale = 1.0
+#: The total GUI scale configure() aimed for; on Linux apply_font_scale compares it with the ratio Qt really chose.
+_target_scale = None
+#: The pixel part of that shrink: stylesheet paddings and sizes, constant widget sizes, layout spacing (1.0 = off).
+_pixel_scale = 1.0
+_pixel_patch_installed = False
 
 # Default scale factor when config.json has no value
 DEFAULT_SCALE_FACTOR = 1.0
@@ -256,6 +261,15 @@ def _win_get_current_display_mode_resolution():
     return (0, 0)
 
 
+def _linux_wayland_session():
+    platform = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    if platform.startswith("xcb"):
+        return False
+    if platform.startswith("wayland"):
+        return True
+    return bool(os.environ.get("WAYLAND_DISPLAY")) or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+
+
 def _get_system_dpi_scale():
     """Return the OS-level DPI scale factor (e.g. 1.0, 1.25, 1.5, 2.0).
 
@@ -312,17 +326,14 @@ def _get_system_dpi_scale():
 
     # ── Linux / X11 / Wayland ──────────────────────────────────────────────
     else:
-        # 1. GDK_SCALE (integer scale set by GNOME/GTK)
-        try:
-            gdk = os.environ.get("GDK_SCALE", "")
-            if gdk:
-                val = int(gdk)
-                if val >= 1:
-                    return float(val)
-        except (ValueError, TypeError):
-            pass
+        # Qt never reads GDK_SCALE, and on Wayland it takes the scale from the compositor, not from Xft.dpi: guessing
+        # from those made the ratio too small (blurry, too large or too small UI). Report 1.0 there, so configure()
+        # never pushes the ratio below the screen's own; apply_font_scale then measures the ratio Qt chose and moves
+        # the difference into the fonts and pixel sizes.
+        if _linux_wayland_session():
+            return 1.0
 
-        # 2. Xft.dpi from xrdb (set by most desktop environments)
+        # Xft.dpi from xrdb: what Qt's X11 backend scales by
         try:
             import subprocess, re as _re
             out = subprocess.check_output(
@@ -504,8 +515,47 @@ def _scale_stylesheet_font_sizes(style, factor):
         return style
 
 
+_PIXEL_PROPERTIES = (r"(?:padding|margin)(?:-(?:top|right|bottom|left))?|(?:min-|max-)?(?:width|height)|spacing"
+                     r"|border(?:-(?:top|bottom)-(?:left|right))?-radius")
+
+
+def _scale_length(value, factor):
+    """A pixel length times *factor*: 0, negatives and Qt's "no limit" sizes stay, a positive length stays >= 1."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0 or value >= 10000:
+        return value
+    return max(1, int(round(value * factor)))
+
+
+def _scale_stylesheet_pixels(style, factor):
+    """Scale the px lengths of paddings, margins, sizes, spacing and corner radii (never border widths)."""
+    if not style or factor == 1.0:
+        return style
+    try:
+        import re
+
+        def px(match):
+            return f"{_scale_length(float(match.group(1)), factor)}px"
+
+        def declaration(match):
+            return match.group(1) + re.sub(r"(?<![\w.#-])(\d+(?:\.\d+)?)px\b", px, match.group(2), flags=re.IGNORECASE)
+
+        return re.sub(r"((?<![\w-])(?:" + _PIXEL_PROPERTIES + r")\s*:)([^;{}]*)", declaration, style, flags=re.IGNORECASE)
+    except Exception:
+        return style
+
+
+def _scale_stylesheet(style, font_factor, pixel_factor):
+    return _scale_stylesheet_pixels(_scale_stylesheet_font_sizes(style, font_factor), pixel_factor)
+
+
+def font_scale_factor():
+    """The factor fonts are scaled by now (GUI font scale times the font part of the GUI scale), for code that sets
+    point sizes itself."""
+    return _stylesheet_scale_factor
+
+
 def _install_stylesheet_font_scale_patch(factor):
-    """Scale future QWidget stylesheets that hardcode font-size values."""
+    """Scale future QWidget stylesheets that hardcode font-size values (and pixel lengths, see _pixel_scale)."""
     global _stylesheet_patch_installed, _stylesheet_scale_factor
     _stylesheet_scale_factor = factor
     if _stylesheet_patch_installed:
@@ -519,7 +569,7 @@ def _install_stylesheet_font_scale_patch(factor):
             try:
                 base_style = style or ""
                 widget.setProperty("_glossarion_base_stylesheet", base_style)
-                style = _scale_stylesheet_font_sizes(base_style, _stylesheet_scale_factor)
+                style = _scale_stylesheet(base_style, _stylesheet_scale_factor, _pixel_scale)
             except Exception:
                 pass
             return original_set_stylesheet(widget, style)
@@ -545,15 +595,287 @@ def _rescale_existing_widget_styles(app, factor):
                     if base_style:
                         widget.setProperty("_glossarion_base_stylesheet", base_style)
                 if base_style:
-                    original_set_stylesheet(widget, _scale_stylesheet_font_sizes(base_style, factor))
+                    original_set_stylesheet(widget, _scale_stylesheet(base_style, factor, _pixel_scale))
             except Exception:
                 pass
     except Exception:
         pass
 
 
+# ── Pixel sizes ────────────────────────────────────────────────────────────
+# With the ratio held at 1.0, sizes written in pixels (button heights, fixed widths, paddings, layout spacing) would
+# keep their full size while the fonts shrink. These calls get the same shrink, but only when the caller passes a
+# design constant (a number, a local set to a number, an UPPER_CASE constant): sizes measured from a widget, a font
+# or the screen already carry the shrink and are left alone. Buttons and labels never get smaller than their text.
+
+_PIXEL_METHODS = ("setFixedWidth", "setFixedHeight", "setFixedSize", "setMinimumWidth", "setMinimumHeight",
+                  "setMinimumSize", "setMaximumWidth", "setMaximumHeight", "setMaximumSize", "setContentsMargins",
+                  "setSpacing", "setHorizontalSpacing", "setVerticalSpacing", "addSpacing", "setIconSize",
+                  "setGeometry")  # setGeometry(2, 1, 14, 14): the ✓ overlays on styled checkboxes
+_PIXEL_CLASSES = ("QWidget", "QLayout", "QBoxLayout", "QHBoxLayout", "QVBoxLayout", "QGridLayout", "QFormLayout",
+                  "QStackedLayout", "QAbstractButton", "QPushButton", "QToolButton", "QCheckBox", "QRadioButton")
+_NEUTRAL_OPS = {"PUSH_NULL", "CACHE", "PRECALL", "NOP", "EXTENDED_ARG", "BINARY_OP", "UNARY_NEGATIVE"}
+_code_facts = {}
+_constant_calls = {}
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _code_facts_for(code):
+    facts = _code_facts.get(code)
+    if facts is None:
+        import dis
+
+        instructions = list(dis.get_instructions(code))
+        params = code.co_argcount + code.co_kwonlyargcount + bool(code.co_flags & 4) + bool(code.co_flags & 8)
+        stores = {}
+        for index, ins in enumerate(instructions):
+            if not ins.opname.startswith("STORE_FAST"):
+                continue
+            names = ins.argval if isinstance(ins.argval, tuple) else (ins.argval,)
+            before = instructions[index - 1] if index else None
+            constant = (ins.opname == "STORE_FAST" and before is not None
+                        and before.opname in ("LOAD_CONST", "LOAD_SMALL_INT") and _is_number(before.argval))
+            for name in names:
+                stores[name] = stores.get(name, True) and constant
+        const_locals = {name for name, ok in stores.items() if ok} - set(code.co_varnames[:params])
+        facts = (instructions, [ins.offset for ins in instructions], const_locals)
+        _code_facts[code] = facts
+    return facts
+
+
+def _call_args_are_constants(code, lasti, method, globals_):
+    import bisect
+
+    instructions, offsets, const_locals = _code_facts_for(code)
+    # f_lasti can point at the call's inline cache entries, which dis does not list: take the instruction they follow
+    index = bisect.bisect_right(offsets, lasti) - 1
+    if index < 0 or instructions[index].opname not in ("CALL", "CALL_METHOD"):
+        return False
+    span = []
+    j = index - 1
+    while j >= 0 and index - j <= 40:
+        ins = instructions[j]
+        if ins.opname in ("LOAD_ATTR", "LOAD_METHOD", "LOAD_SUPER_ATTR") and ins.argval == method:
+            break
+        span.append(ins)
+        j -= 1
+    else:
+        return False
+    span.reverse()
+    values = 0
+    sized = False  # an inner call is only allowed for QSize(...) / QMargins(...)
+    for k, ins in enumerate(span):
+        op, arg = ins.opname, ins.argval
+        following = span[k + 1] if k + 1 < len(span) else None
+        if op in ("LOAD_CONST", "LOAD_SMALL_INT"):
+            if not _is_number(arg):
+                return False
+            values += 1
+        elif op.startswith("LOAD_FAST"):
+            names = arg if isinstance(arg, tuple) else (arg,)
+            if all(name in const_locals for name in names):
+                values += 1
+            elif names in (("QSize",), ("QMargins",)):
+                sized = True
+            elif (len(names) == 1 and following is not None and following.opname == "LOAD_ATTR"
+                    and str(following.argval).isupper()):
+                continue  # self.ROW_HEIGHT and the like: the UPPER_CASE attribute is the value
+            else:
+                return False
+        elif op in ("LOAD_GLOBAL", "LOAD_NAME"):
+            if arg in ("QSize", "QMargins"):
+                sized = True
+            elif str(arg).isupper() and _is_number(globals_.get(arg)):
+                values += 1
+            else:
+                return False
+        elif op == "LOAD_ATTR":
+            if not str(arg).isupper():
+                return False
+            values += 1
+        elif op == "CALL":
+            if not sized:
+                return False
+        elif op not in _NEUTRAL_OPS:
+            return False
+    return values > 0
+
+
+def _caller_passes_constants(frame, method):
+    code = frame.f_code
+    key = (code, frame.f_lasti, method)
+    known = _constant_calls.get(key)
+    if known is None:
+        try:
+            known = _call_args_are_constants(code, frame.f_lasti, method, frame.f_globals)
+        except Exception:
+            known = False
+        _constant_calls[key] = known
+    return known
+
+
+def _keep_contents_visible(widget, method, original, scaled):
+    """A button or label never shrinks below its text or picture (or below the size it was given)."""
+    from PySide6.QtCore import QSize
+    from PySide6.QtWidgets import QAbstractButton, QLabel
+
+    if not isinstance(widget, (QAbstractButton, QLabel)):
+        return scaled
+    if isinstance(widget, QLabel) and (widget.wordWrap() or not widget.pixmap().isNull()):
+        return scaled  # a picture shrinks with its label (_scale_label_pixmap)
+    hint = widget.minimumSizeHint()
+
+    def floor(given, small, needed):
+        if not (_is_number(given) and _is_number(small)) or small == given:
+            return small
+        return max(small, min(given, needed))
+
+    if method.endswith("Width"):
+        return (floor(original[0], scaled[0], hint.width()),)
+    if method.endswith("Height"):
+        return (floor(original[0], scaled[0], hint.height()),)
+    if len(scaled) == 2:
+        return (floor(original[0], scaled[0], hint.width()), floor(original[1], scaled[1], hint.height()))
+    if isinstance(scaled[0], QSize):
+        return (QSize(floor(original[0].width(), scaled[0].width(), hint.width()),
+                      floor(original[0].height(), scaled[0].height(), hint.height())),)
+    return scaled
+
+
+def _scaled_args(widget, method, args, factor):
+    from PySide6.QtCore import QMargins, QSize
+
+    scaled = []
+    for value in args:
+        if isinstance(value, QSize):
+            scaled.append(QSize(_scale_length(value.width(), factor), _scale_length(value.height(), factor)))
+        elif isinstance(value, QMargins):
+            scaled.append(QMargins(*(_scale_length(v, factor) for v in
+                                     (value.left(), value.top(), value.right(), value.bottom()))))
+        else:
+            scaled.append(_scale_length(value, factor))
+    scaled = tuple(scaled)
+    if factor < 1.0 and method.startswith(("setFixed", "setMinimum")):
+        scaled = _keep_contents_visible(widget, method, args, scaled)
+    return scaled
+
+
+def _scaled_pixmap(pixmap, factor):
+    from PySide6.QtCore import Qt
+
+    ratio = pixmap.devicePixelRatio()
+    scaled = pixmap.scaled(max(1, int(round(pixmap.width() * factor))), max(1, int(round(pixmap.height() * factor))),
+                           Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    scaled.setDevicePixelRatio(ratio)
+    return scaled
+
+
+def _set_scaled_label_pixmap(label, pixmap, original_set_pixmap):
+    scaled = _scaled_pixmap(pixmap, _pixel_scale)
+    result = original_set_pixmap(label, scaled)
+    label.setProperty("_glossarion_scaled_pixmap", scaled.cacheKey())
+    return result
+
+
+def _scale_label_pixmap(widget):
+    """A label whose box was shrunk from a design constant shrinks its picture the same way (icons were cropped)."""
+    from PySide6.QtWidgets import QLabel
+
+    if not isinstance(widget, QLabel):
+        return
+    widget.setProperty("_glossarion_scaled_box", True)
+    pixmap = widget.pixmap()
+    if pixmap.isNull() or pixmap.cacheKey() == widget.property("_glossarion_scaled_pixmap"):
+        return
+    original = getattr(QLabel.setPixmap, "_glossarion_original", QLabel.setPixmap)
+    _set_scaled_label_pixmap(widget, pixmap, original)
+
+
+def _make_set_pixmap_wrapper(original):
+    def scaled_set_pixmap(self, pixmap, *args, **kwargs):
+        try:
+            if (_pixel_scale != 1.0 and not args and not kwargs and self.property("_glossarion_scaled_box")
+                    and pixmap is not None and not pixmap.isNull()):
+                return _set_scaled_label_pixmap(self, pixmap, original)
+        except Exception:
+            pass
+        return original(self, pixmap, *args, **kwargs)
+
+    scaled_set_pixmap.__name__ = "setPixmap"
+    scaled_set_pixmap._glossarion_original = original
+    return scaled_set_pixmap
+
+
+def _make_pixel_wrapper(original, method):
+    resizes = method.startswith(("setFixed", "setMinimum", "setMaximum", "setGeometry"))
+
+    def scaled_call(self, *args, **kwargs):
+        scaled = None
+        if _pixel_scale != 1.0 and args and not kwargs:
+            try:
+                if _caller_passes_constants(sys._getframe(1), method):
+                    scaled = _scaled_args(self, method, args, _pixel_scale)
+            except Exception:
+                scaled = None
+        result = original(self, *(args if scaled is None else scaled), **kwargs)
+        if scaled is not None and resizes:
+            try:
+                _scale_label_pixmap(self)
+            except Exception:
+                pass
+        return result
+
+    scaled_call.__name__ = method
+    scaled_call._glossarion_original = original
+    return scaled_call
+
+
+def _install_pixel_scale_patch(factor):
+    global _pixel_scale, _pixel_patch_installed
+    _pixel_scale = factor
+    if _pixel_patch_installed or factor == 1.0:
+        return
+    try:
+        from PySide6 import QtWidgets
+
+        for class_name in _PIXEL_CLASSES:
+            cls = getattr(QtWidgets, class_name, None)
+            for method in _PIXEL_METHODS:
+                original = cls.__dict__.get(method) if cls is not None else None
+                if original is None or getattr(original, "_glossarion_original", None) is not None:
+                    continue
+                setattr(cls, method, _make_pixel_wrapper(original, method))
+        original = QtWidgets.QLabel.__dict__.get("setPixmap")
+        if original is not None and getattr(original, "_glossarion_original", None) is None:
+            QtWidgets.QLabel.setPixmap = _make_set_pixmap_wrapper(original)
+        _pixel_patch_installed = True
+    except Exception:
+        pass
+
+
+def _runtime_layout_scale(app):
+    """On Linux, compare the ratio Qt really chose with the scale configure() aimed for (Wayland, GDK_SCALE and KDE's
+    per-screen factors are not visible before Qt starts) and give the difference to fonts and pixel sizes."""
+    if not sys.platform.startswith("linux") or not _target_scale:
+        return _layout_scale
+    try:
+        ratio = float(app.primaryScreen().devicePixelRatio())
+    except Exception:
+        return _layout_scale
+    if ratio <= 0:
+        return _layout_scale
+    scale = _target_scale / ratio
+    if abs(scale - 1.0) < 0.03:
+        return 1.0
+    return max(0.4, min(2.0, scale))
+
+
 def apply_font_scale(app=None):
-    """Apply the configured GUI font scale after QApplication exists."""
+    """Apply the configured GUI font scale (and the pixel part of a GUI scale) after QApplication exists."""
+    global _layout_scale
     try:
         from PySide6.QtWidgets import QApplication
 
@@ -562,6 +884,8 @@ def apply_font_scale(app=None):
         if app is None:
             return DEFAULT_FONT_SCALE
 
+        _layout_scale = _runtime_layout_scale(app)
+        _install_pixel_scale_patch(_layout_scale)
         factor = _read_font_scale() * _layout_scale
         font = app.font()
         base_size = getattr(app, "_glossarion_base_font_point_size", None)
@@ -723,9 +1047,10 @@ def configure():
     # The user's factor is the desired *total* scale.  Qt will auto-detect
     # the system DPI (e.g. 1.5× on a 150 % Windows display), so we divide
     # out the system scale to keep the total correct.
-    global _layout_scale
+    global _layout_scale, _target_scale
     factor = _read_scale_factor()
     system_scale = _get_system_dpi_scale()
+    _target_scale = None if sys.platform == "darwin" else factor
     if sys.platform == "darwin":
         # Qt 6 handles Retina 2.0x scaling natively via
         # QT_ENABLE_HIGHDPI_SCALING; dividing by the backing factor
@@ -738,7 +1063,8 @@ def configure():
     native = system_scale if system_scale > 0.5 else 1.0
     # Below a device pixel ratio of 1.0 Qt draws on fewer pixels than the screen has: 1 px lines fall between
     # pixels, glyphs lose hinting and pixmaps are resampled, so the whole UI turns blurry. Keep the ratio at 1.0
-    # there and make the rest of the shrink with fonts (apply_font_scale, the stylesheet font-size patch).
+    # there and make the rest of the shrink with fonts and pixel sizes (apply_font_scale, the stylesheet patch and the
+    # pixel-size patch).
     device_ratio = qt_scale * native
     _layout_scale = 1.0
     if device_ratio < 1.0:
@@ -747,6 +1073,6 @@ def configure():
     os.environ["QT_SCALE_FACTOR"] = str(round(qt_scale, 4))
     _configure_qtwebengine_scale(qt_scale)
 
-    layout_note = f", font shrink={_layout_scale:.2f}" if _layout_scale != 1.0 else ""
+    layout_note = f", font and pixel shrink={_layout_scale:.2f}" if _layout_scale != 1.0 else ""
     print(f"✅ DPI scaling configured (target={factor}, system={system_scale:.2f}, QT_SCALE_FACTOR={qt_scale:.4f}"
           f"{layout_note})")

@@ -55,6 +55,7 @@ def test_the_font_scale_carries_the_shrink(monkeypatch):
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(dpi_setup, "_target_scale", None)
     monkeypatch.setattr(dpi_setup, "_read_font_scale", lambda: 1.0)
     monkeypatch.setattr(dpi_setup, "_layout_scale", 0.7)
     had = getattr(app, "_glossarion_base_font_point_size", None)
@@ -65,3 +66,188 @@ def test_the_font_scale_carries_the_shrink(monkeypatch):
     finally:
         monkeypatch.setattr(dpi_setup, "_layout_scale", 1.0)
         dpi_setup.apply_font_scale(app)
+
+
+# Owner 2026-12-07, 768p at a 0.7 GUI scale: "can we make our dpi scale factor affect button size as well? it seems
+# pyside6 buttons all bypass it". Pixel sizes now take the same shrink as the fonts.
+
+def test_stylesheet_paddings_and_sizes_shrink_but_borders_stay():
+    style = ("QPushButton { border:1px solid #566171; border-radius:5px; padding:5px 9px; min-height: 28px; "
+             "font-size: 10pt; margin: -2px; border-width: 2px; } QScrollBar:vertical { width: 12px; }")
+    scaled = dpi_setup._scale_stylesheet(style, 0.7, 0.7)
+    assert "border:1px solid" in scaled and "border-width: 2px" in scaled and "margin: -2px" in scaled
+    assert "border-radius:4px" in scaled and "padding:4px 6px" in scaled and "min-height: 20px" in scaled
+    assert "font-size: 7pt" in scaled and "width: 8px" in scaled
+    assert dpi_setup._scale_stylesheet(style, 1.0, 1.0) == style
+
+
+class _Probe:
+    ROW_H = 30
+
+    def __init__(self):
+        self.calls = []
+
+    def setFixedHeight(self, *args):
+        frame = sys._getframe(1)
+        self.calls.append(dpi_setup._call_args_are_constants(frame.f_code, frame.f_lasti, "setFixedHeight",
+                                                             frame.f_globals))
+
+    def setIconSize(self, *args):
+        frame = sys._getframe(1)
+        self.calls.append(dpi_setup._call_args_are_constants(frame.f_code, frame.f_lasti, "setIconSize",
+                                                             frame.f_globals))
+
+
+BUTTON_HEIGHT = 32
+
+
+def _calls(probe, measured, given):
+    from PySide6.QtCore import QSize
+
+    height = 40
+    probe.setFixedHeight(28)
+    probe.setFixedHeight(height)
+    probe.setFixedHeight(probe.ROW_H)
+    probe.setFixedHeight(BUTTON_HEIGHT)
+    probe.setFixedHeight(height + 4)
+    probe.setIconSize(QSize(20, 20))
+    probe.setFixedHeight(measured.height())  # measured: already carries the shrink
+    probe.setFixedHeight(given)  # a parameter: could be anything
+    probe.setFixedHeight(int(28 * 0.5))
+    probe.setFixedHeight(max(36, measured.height()))
+
+
+def test_only_design_constants_are_scaled():
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QSize
+
+    probe = _Probe()
+    _calls(probe, QSize(10, 10), 12)
+    assert probe.calls == [True, True, True, True, True, True, False, False, False, False]
+
+
+def test_buttons_and_layouts_shrink_with_the_gui_scale(monkeypatch):
+    pytest.importorskip("PySide6")
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget
+
+    app = QApplication.instance() or QApplication([])
+    host = QWidget()
+    try:
+        dpi_setup._install_pixel_scale_patch(0.7)
+        button = QPushButton("Go")
+        button.setFixedHeight(40)
+        assert button.height() == 28
+        other = QPushButton("Other")
+        other.setFixedHeight(button.height())  # a measured size is not shrunk twice
+        assert other.height() == 28
+        label = QLabel("A long label that needs its width")
+        label.setFixedWidth(400)
+        need = label.minimumSizeHint().width()
+        label.setFixedWidth(50)  # a size the text never fitted in stays as given
+        assert label.width() == 50
+        label.setFixedWidth(1000)  # shrunk, but never below the text
+        assert label.width() == 700
+        label.setFont(app.font())
+        label.setText("W" * 80)
+        need = label.minimumSizeHint().width()
+        assert need > 700
+        label.setFixedWidth(1000)
+        assert label.width() == need
+        layout = QVBoxLayout(host)
+        layout.setSpacing(10)
+        layout.setContentsMargins(10, 20, 10, 0)
+        assert layout.spacing() == 7
+        margins = layout.contentsMargins()
+        assert (margins.left(), margins.top(), margins.right(), margins.bottom()) == (7, 14, 7, 0)
+        checkmark = QLabel("✓", host)  # the ✓ overlay on styled checkboxes ("did not scale with the dpi")
+        checkmark.setGeometry(2, 1, 14, 14)
+        assert (checkmark.x(), checkmark.y(), checkmark.width(), checkmark.height()) == (1, 1, 10, 10)
+        dpi_setup._install_pixel_scale_patch(1.0)
+        button.setFixedHeight(40)
+        assert button.height() == 40  # back at 1.0 nothing is touched
+        for widget in (button, other, label):
+            widget.deleteLater()
+    finally:
+        dpi_setup._install_pixel_scale_patch(1.0)
+        host.deleteLater()
+        app.processEvents()
+
+
+def test_icon_pictures_shrink_with_their_label():
+    # owner: "i can see halgakos.png getting cropped as the button resizes"
+    pytest.importorskip("PySide6")
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    app = QApplication.instance() or QApplication([])
+    try:
+        dpi_setup._install_pixel_scale_patch(0.7)
+        before = QLabel()
+        before.setPixmap(QPixmap(26, 26))  # picture first, then the box
+        before.setFixedSize(32, 32)
+        assert (before.width(), before.height()) == (22, 22)
+        assert before.pixmap().width() == 18
+        before.setPixmap(QPixmap(26, 26))  # a new frame (the spinner) shrinks too
+        assert before.pixmap().width() == 18
+        after = QLabel()
+        after.setFixedSize(90, 90)  # box first, then the picture
+        after.setPixmap(QPixmap(90, 90))
+        assert after.width() == 63 and after.pixmap().width() == 63
+        plain = QLabel()
+        plain.setPixmap(QPixmap(40, 40))  # no shrunk box: the picture is left alone
+        assert plain.pixmap().width() == 40
+        for widget in (before, after, plain):
+            widget.deleteLater()
+    finally:
+        dpi_setup._install_pixel_scale_patch(1.0)
+        app.processEvents()
+
+
+class _Screen:
+    def __init__(self, ratio):
+        self.ratio = ratio
+
+    def devicePixelRatio(self):
+        return self.ratio
+
+
+class _App:
+    def __init__(self, ratio):
+        self.screen = _Screen(ratio)
+
+    def primaryScreen(self):
+        return self.screen
+
+
+@pytest.mark.parametrize("target,ratio,expected", [(0.7, 1.0, 0.7), (1.7, 2.0, 0.85), (1.7, 1.7, 1.0), (1.0, 2.0, 0.5),
+                                                   (1.5, 1.0, 1.5)])
+def test_linux_checks_the_ratio_qt_really_chose(monkeypatch, target, ratio, expected):
+    # Wayland, GDK_SCALE and KDE's screen factors are invisible before Qt starts: the difference goes to fonts and pixels
+    monkeypatch.setattr(dpi_setup.sys, "platform", "linux")
+    monkeypatch.setattr(dpi_setup, "_target_scale", target)
+    assert dpi_setup._runtime_layout_scale(_App(ratio)) == pytest.approx(expected)
+    monkeypatch.setattr(dpi_setup.sys, "platform", "win32")
+    monkeypatch.setattr(dpi_setup, "_layout_scale", 1.0)
+    assert dpi_setup._runtime_layout_scale(_App(ratio)) == 1.0  # Windows already knows its scale
+
+
+def test_linux_wayland_and_gdk_scale_never_lower_the_ratio(monkeypatch):
+    monkeypatch.setattr(dpi_setup.sys, "platform", "linux")
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    monkeypatch.setenv("GDK_SCALE", "2")  # Qt never reads it
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    assert dpi_setup._get_system_dpi_scale() == 1.0
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+    monkeypatch.delenv("WAYLAND_DISPLAY")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    import subprocess
+
+    def fake_xrdb(*args, **kwargs):
+        raise FileNotFoundError("xrdb")
+
+    monkeypatch.setattr(subprocess, "check_output", fake_xrdb)
+    assert dpi_setup._get_system_dpi_scale() == 1.0  # GDK_SCALE=2 no longer halves the UI

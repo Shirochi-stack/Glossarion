@@ -22436,10 +22436,23 @@ If you see multiple p-b cookies, use the one with the longest value."""
             def __init__(self, text="", parent=None, base_point_size=None):
                 super().__init__("", parent)
                 self._full_text = ""
-                self._base_point_size = float(base_point_size) if base_point_size is not None else self.font().pointSizeF()
+                # A given point size follows the GUI scale like every other font (it bypassed it: "QA Scan" wrapped)
+                try:
+                    import dpi_setup
+                    font_scale = float(dpi_setup.font_scale_factor() or 1.0)
+                except Exception:
+                    font_scale = 1.0
+                if base_point_size is not None:
+                    # ...but never below the app font, so it stays as readable as the buttons beside it
+                    from PySide6.QtWidgets import QApplication as _QApplication
+                    app_point_size = _QApplication.font().pointSizeF()
+                    self._base_point_size = max(float(base_point_size) * font_scale,
+                                                min(float(base_point_size), app_point_size))
+                else:
+                    self._base_point_size = self.font().pointSizeF()
                 if self._base_point_size <= 0:
                     self._base_point_size = 10.0
-                self._min_point_size = 6.5
+                self._min_point_size = min(6.5 * font_scale, self._base_point_size)
                 self._rendered_text = ""
                 self._rendered_point_size = self._base_point_size
                 self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
