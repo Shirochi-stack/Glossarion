@@ -3138,6 +3138,10 @@ def _core_defs(module: str) -> dict:
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     out[""].setdefault(target.id, None)
+        elif isinstance(node, ast.ImportFrom):
+            # names a core re-exports from a shared module (manga_models -> verified_download)
+            for alias in node.names:
+                out[""].setdefault(alias.asname or alias.name, None)
     return out
 
 
@@ -3207,7 +3211,7 @@ def test_bindings_match_the_shared_core_contracts():
     assert _takes(models[""]["download"], "progress", "cancel", strict=True)
     assert _takes(models[""]["apply_mobile_run_defaults"], "config", "force", strict=True)
     assert {"path", "installed", "partial_bytes", "downloading"} <= set(models["ModelStatus"])
-    assert {"fraction", "phase"} <= set(models["DownloadProgress"])
+    assert {"fraction", "phase"} <= set(_core_defs("verified_download")["DownloadProgress"])
     assert {"key", "kind", "title", "size"} <= set(models["ModelSpec"])
 
     defaults = _core_defs("manga_settings_defaults")

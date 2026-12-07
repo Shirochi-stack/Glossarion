@@ -1105,7 +1105,7 @@ class QAScannerMixin:
             },
             {
                 "value": "aggressive",
-                "image": os.path.join("ui_icons", "qa_aggressive.png"),
+                "image": "ui_icons/qa_aggressive.png",
                 "emoji": "🔥",
                 "title": "AGGRESSIVE",
                 "subtitle": "75% threshold",
@@ -1125,7 +1125,7 @@ class QAScannerMixin:
             },
             {
                 "value": "quick-scan",
-                "image": os.path.join("ui_icons", "qa_quick_scan.png"),
+                "image": "ui_icons/qa_quick_scan.png",
                 "emoji": "⚡",
                 "title": "QUICK SCAN",
                 "subtitle": "85% threshold, Speed optimized",
@@ -1145,7 +1145,7 @@ class QAScannerMixin:
             },
             {
                 "value": "custom",
-                "image": os.path.join("ui_icons", "qa_custom.png"),
+                "image": "ui_icons/qa_custom.png",
                 "emoji": "⚙️",
                 "title": "CUSTOM",
                 "subtitle": "Configurable",
