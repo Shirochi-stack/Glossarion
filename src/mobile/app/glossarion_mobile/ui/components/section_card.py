@@ -179,21 +179,15 @@ class SectionCard(ft.Container):
         self.content = ft.Column([self.header, self.header_divider, self.body], spacing=0, tight=True)
 
     def set_flat(self, flat: bool) -> bool:
-        """A navigation list instead of a card (the Settings categories sidebar on desktop windows): no
-        border, no surface, no dividers and a small grey caption for the title. True when it changed."""
+        """The Settings categories list on desktop windows: the same soft card (tonal surface, faint edge, inset
+        row separators: owner 2026-12-07, the borderless list "had absolutely no borders"), with a tighter header
+        so the categories stay compact. True when it changed."""
         flat = bool(flat)
         if flat == self.flat or self.collapsible:
             return False
         self.flat = flat
-        self.border = None if flat else card_border()
-        self.bgcolor = None if flat else ft.Colors.SURFACE_CONTAINER_LOW
-        self.title_text.color = ft.Colors.ON_SURFACE_VARIANT if flat else ft.Colors.PRIMARY
-        self.title_text.size = 12 if flat else current_density().title_size
-        self.header.padding = (ft.Padding.only(left=12, right=12, top=10, bottom=2) if flat else
-                               ft.Padding.symmetric(horizontal=current_density().row_h, vertical=current_density().header_v))
+        dens = current_density()
+        self.header.padding = (ft.Padding.only(left=dens.row_h, right=dens.row_h, top=10, bottom=4) if flat else
+                               ft.Padding.symmetric(horizontal=dens.row_h, vertical=dens.header_v))
         self.header_divider.visible = False
-        rows = self.body.controls if isinstance(self.body, ft.Column) else []
-        for control in rows:
-            if isinstance(control, ft.Divider):
-                control.visible = not flat
         return True
