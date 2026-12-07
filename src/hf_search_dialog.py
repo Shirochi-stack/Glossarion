@@ -532,8 +532,8 @@ class HfSearchDialog(QDialog):
             item.setData(0, Qt.UserRole, file)
             item.setToolTip(3, file.path)
             self.files.addTopLevelItem(item)
-            # the usual pick, Unsloth's "UD-Q4_K_M" too; never a split file Ollama cannot pull
-            if best is None and not file.split and quant.removeprefix("UD-") in hf.QUANT_ORDER[:1]:
+            # the usual pick, Unsloth's "UD-Q4_K_M" too (a split one as well: Glossarion pulls its parts)
+            if best is None and quant.removeprefix("UD-") in hf.QUANT_ORDER[:1]:
                 best = item
         self._refresh_fit()
         if best is not None:
@@ -580,8 +580,8 @@ class HfSearchDialog(QDialog):
         model = self._models.get(repo)
         if model is not None and (model.gated or model.private):
             return "Gated repository: Ollama cannot download it without a Hugging Face sign-in"
-        if file.split:
-            return "Split GGUF files cannot be pulled by Ollama"
+        if file.split and not file.shards:
+            return "Hugging Face does not list every part of this split file"
         quant = hf.quant_label(file.name)
         if not quant:
             return "This file names no quant Ollama can pick"
@@ -598,7 +598,13 @@ class HfSearchDialog(QDialog):
             self.use_button.setToolTip(f"Set the model to {ollama_model_for(repo, hf.quant_label(file.name))}")
         else:
             self.use_button.setToolTip(problem)
-        self.use_note.setText(problem if problem and self.selected_file() is not None else "")
+        file = self.selected_file()
+        note = problem if problem and file is not None else ""
+        if not note and file is not None and file.split:  # not a problem: say who downloads it
+            note = (f"Split into {len(file.shards)} files: Glossarion downloads them and adds the model to "
+                    "Ollama the first time it runs")
+        self.use_note.setStyleSheet(f"color: {'#f0a050' if problem else '#9aa0a6'}; font-size: 9pt;")
+        self.use_note.setText(note)
 
     def use_selected(self) -> Optional[str]:
         """Use the selected file: the ``ollamapull/hf.co/...`` model goes to ``on_use`` and the dialog closes."""

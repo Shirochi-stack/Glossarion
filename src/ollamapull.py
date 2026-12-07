@@ -1012,10 +1012,198 @@ def _pull_eta(seconds: float) -> str:
     return f"{remaining}s"
 
 
+def _hf_split_file(name: str):
+    """``(commit, HfFile)`` when ``name`` (``hf.co/<user>/<repo>:<quant>``) is a split GGUF on Hugging Face,
+    which Hugging Face's Ollama registry refuses ("sharded GGUF"); None for anything else, and when Hugging
+    Face cannot be asked (Ollama's own pull then decides)."""
+    match = _HF_RE.match(name)
+    if not match or not match.group(3):
+        return None
+    try:
+        import hf_search_core as hf
+
+        listing = hf.list_repo(hf.HfRef(f"{match.group(1)}/{match.group(2)}"))
+    except Exception:
+        return None
+    quant = match.group(3).lower()
+    hits = [f for f in listing.files if hf.quant_label(f.name).lower() == quant]
+    if len(hits) == 1 and hits[0].split and hits[0].shards:
+        return listing.commit, hits[0]
+    return None
+
+
+def _split_folder(repo: str, quant: str) -> Path:
+    """Where a split GGUF's parts wait until Ollama has them: beside Ollama's own models (``OLLAMA_MODELS``,
+    the disk the user keeps models on), else ``~/.ollama/models``."""
+    root = os.environ.get("OLLAMA_MODELS", "").strip() or str(Path.home() / ".ollama" / "models")
+    return Path(root) / "glossarion-split" / repo.replace("/", "__") / quant
+
+
+class _UploadReader:
+    """A file for ``requests`` to stream into Ollama, reporting progress and ending on Stop."""
+
+    def __init__(self, path: Path, report: Callable[[int], None], should_stop: Optional[Callable[[], bool]]):
+        self._fh = open(path, "rb")
+        self._size = path.stat().st_size
+        self._done = 0
+        self._report = report
+        self._should_stop = should_stop
+
+    def __len__(self) -> int:
+        return self._size
+
+    def read(self, size: int = -1) -> bytes:
+        _check_stop(self._should_stop)
+        chunk = self._fh.read(max(size, 1024 * 1024) if size and size > 0 else -1)
+        self._done += len(chunk)
+        self._report(self._done)
+        return chunk
+
+    def close(self) -> None:
+        self._fh.close()
+
+
+def _upload_blob(path: Path, sha256: str, label: str, progress: Optional[Callable[[str], None]],
+                 should_stop: Optional[Callable[[], bool]]) -> None:
+    """Give Ollama the file as blob ``sha256:<sha256>`` (nothing to do when it has it)."""
+    url = f"{base_url()}/api/blobs/sha256:{sha256}"
+    try:
+        if requests.head(url, timeout=10).status_code == 200:
+            return
+    except requests.RequestException as exc:
+        raise OllamaPullError(f"Could not reach Ollama to add {path.name}: {exc}") from exc
+    shown = [-1]
+
+    def report(done: int) -> None:
+        percent = int(done * 100 / max(1, path.stat().st_size))
+        if percent != shown[0] and percent % 5 == 0:
+            shown[0] = percent
+            _progress(progress, f"{label} {percent}%")
+
+    reader = _UploadReader(path, report, should_stop)
+    try:
+        response = requests.post(url, data=reader, timeout=(5, None))
+    except OllamaPullCancelled:
+        raise
+    except requests.RequestException as exc:
+        _check_stop(should_stop)
+        raise OllamaPullError(f"Could not copy {path.name} into Ollama: {exc}") from exc
+    finally:
+        reader.close()
+    if response.status_code not in (200, 201):
+        raise _http_error(response, "blob upload")
+
+
+def _create_model(name: str, files: dict, progress: Optional[Callable[[str], None]],
+                  should_stop: Optional[Callable[[], bool]]) -> None:
+    """``/api/create`` the model ``name`` from blobs (``{file name: "sha256:..."}``)."""
+    _progress(progress, f"{name}: adding the model to Ollama...")
+    try:
+        with requests.post(f"{base_url()}/api/create", json={"model": name, "files": files, "stream": True},
+                           stream=True, timeout=(5, None)) as response:
+            finished = _watch_stop(response.close, should_stop)
+            try:
+                if not response.ok:
+                    raise _http_error(response, "model create")
+                completed = False
+                for item in _iter_json_lines(response, should_stop):
+                    if item.get("status") == "success":
+                        completed = True
+                if not completed:
+                    raise OllamaPullError(f"Ollama stopped before {name} was created.")
+            finally:
+                finished.set()
+    except requests.RequestException as exc:
+        _check_stop(should_stop)
+        raise OllamaPullError(f"Could not add {name} to Ollama: {exc}") from exc
+
+
+def _pull_split(name: str, commit: str, file: Any, progress: Optional[Callable[[str], None]],
+                should_stop: Optional[Callable[[], bool]]) -> None:
+    """A split GGUF: download its parts from Hugging Face (resumable, sha256-checked), give them to Ollama
+    and create ``name`` from them. An Ollama that refuses split files gets them joined into one first."""
+    shards = tuple(file.shards)
+    if mobile_runtime.is_mobile():
+        raise OllamaPullError(f"{name} is split into {len(shards)} files: pull it once from Glossarion on "
+                              "your PC, then the phone can use it")
+    if any(not shard.sha256 for shard in shards):
+        raise OllamaPullError(f"Hugging Face lists no checksum for a part of {name}, so it cannot be checked")
+    import hf_search_core as hf
+    import verified_download as vd
+
+    repo, _, quant = name[len("hf.co/"):].partition(":")
+    folder = _split_folder(repo, quant)
+    total = sum(shard.size for shard in shards)
+    _progress(progress, f"{name}: split into {len(shards)} files ({vd.format_size(total)}); "
+                        "Glossarion downloads them for Ollama")
+    paths: list = []
+    before = 0
+    for index, shard in enumerate(shards, 1):
+        target = folder / shard.name
+        if not (target.is_file() and target.stat().st_size == shard.size):
+            shown = [""]
+
+            def report(r, index=index, before=before) -> None:
+                if r.phase == "verify":
+                    text = f"{name}: checking part {index}/{len(shards)}"
+                elif r.phase == "download":
+                    done = before + r.downloaded
+                    text = f"{name}: downloading part {index}/{len(shards)} {done / total:.0%}"
+                    if r.bytes_per_sec > 0:
+                        text += (f" · {r.bytes_per_sec / 1_000_000:.1f} MB/s"
+                                 f" · ETA {_pull_eta((total - done) / r.bytes_per_sec)}")
+                else:
+                    return
+                if text.split(" · ")[0] != shown[0].split(" · ")[0]:  # a new percent or step
+                    shown[0] = text
+                    _progress(progress, text)
+
+            try:
+                vd.download_file(shard.name, shard.path, shard.size, shard.sha256, str(target),
+                                 hf.resolve_url(repo, commit, shard.path), report=report, cancel=should_stop,
+                                 throttle=0.5)
+            except vd.DownloadCancelled as exc:
+                raise OllamaPullCancelled(str(exc)) from exc
+            except vd.ModelDownloadError as exc:
+                raise OllamaPullError(f"Could not download {shard.name}: {exc}") from exc
+        paths.append(target)
+        before += shard.size
+    for index, (shard, path) in enumerate(zip(shards, paths), 1):
+        _upload_blob(path, shard.sha256, f"{name}: copying part {index}/{len(shards)} into Ollama", progress,
+                     should_stop)
+    try:
+        _create_model(name, {shard.name: f"sha256:{shard.sha256}" for shard in shards}, progress, should_stop)
+    except OllamaPullCancelled:
+        raise
+    except OllamaPullError as exc:
+        import gguf_shards
+
+        _progress(progress, f"{name}: this Ollama does not take split files ({exc}); joining them into one...")
+        merged = folder / _SPLIT_PART_RE.sub(".gguf", shards[0].name)
+        try:
+            gguf_shards.merge([str(p) for p in paths], str(merged), cancel=should_stop)
+        except gguf_shards.GgufCancelled as stopped:
+            raise OllamaPullCancelled(str(stopped)) from stopped
+        except (gguf_shards.GgufError, OSError) as failed:
+            raise OllamaPullError(f"Could not join the parts of {name}: {failed}") from failed
+        digest = vd.sha256_file(str(merged), should_stop)
+        _upload_blob(merged, digest, f"{name}: copying the joined file into Ollama", progress, should_stop)
+        _create_model(name, {merged.name: f"sha256:{digest}"}, progress, should_stop)
+    shutil.rmtree(folder, ignore_errors=True)  # Ollama keeps its own copy
+
+
+_SPLIT_PART_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
+
+
 def pull_model(model_name: str, *, progress: Optional[Callable[[str], None]] = None,
                should_stop: Optional[Callable[[], bool]] = None) -> None:
     name = native_model_name(model_name)
     _check_stop(should_stop)
+    split = _hf_split_file(name)
+    if split is not None:
+        _pull_split(name, *split, progress, should_stop)
+        _refresh_catalog()
+        return
     _progress(progress, f"Pulling Ollama model {name}...")
     try:
         with requests.post(f"{base_url()}/api/pull", json={"model": name, "stream": True},
@@ -1061,6 +1249,10 @@ def pull_model(model_name: str, *, progress: Optional[Callable[[str], None]] = N
     except requests.RequestException as exc:
         _check_stop(should_stop)
         raise OllamaPullError(f"Could not pull Ollama model {name}: {exc}") from exc
+    _refresh_catalog()
+
+
+def _refresh_catalog() -> None:
     try:
         from model_options import refresh_ollamapull_model_catalog
         refresh_ollamapull_model_catalog(timeout=3)

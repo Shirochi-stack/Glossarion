@@ -146,6 +146,8 @@ app_files = [
     ('refinement_prompts.py', '.'),
     ('unified_api_client.py', '.'),
     ('ollamapull.py', '.'),
+    ('verified_download.py', '.'),
+    ('gguf_shards.py', '.'),
     ('google_free_translate.py', '.'),
     
     # File processors
@@ -478,6 +480,8 @@ app_modules = [
     'scan_html_folder',
     'unified_api_client',
     'ollamapull',
+    'verified_download',
+    'gguf_shards',
     'google_free_translate',
     'chapter_splitter',
     'history_manager',

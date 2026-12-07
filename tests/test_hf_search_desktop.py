@@ -127,6 +127,8 @@ def test_search_button_animates_and_a_typing_pause_searches(qapp, hub):
     dialog.query_edit.textEdited.emit("qwen")  # what typing emits (setText alone does not)
     assert wait_for(lambda: dialog._generation == generation + 1)
     assert dialog._searched[0] == "qwen"
+    assert wait_for(lambda: dialog.search_button.text() == dialog.SEARCH_TEXT)  # done before the dialog is deleted
+    assert wait_for(lambda: not dialog._jobs)
 
 
 def test_gated_repository_cannot_be_used(qapp, hub):
@@ -559,7 +561,7 @@ def test_ollama_install_progress_goes_over_an_open_modal_window(qapp, monkeypatc
 # ---- screenshot review fixes -----------------------------------------------------------------------------
 
 
-def test_split_files_show_their_whole_size_and_why_they_cannot_be_used(qapp, hub):
+def test_split_files_show_their_whole_size_and_can_be_used(qapp, hub):
     hub.tree = [
         {"type": "file", "path": "Q8/M-Q8_0-00001-of-00002.gguf", "size": 1, "lfs": {"oid": "a" * 64, "size": 10_000_000}},
         {"type": "file", "path": "Q8/M-Q8_0-00002-of-00002.gguf", "size": 1, "lfs": {"oid": "b" * 64, "size": 10 * GIB}},
@@ -569,7 +571,7 @@ def test_split_files_show_their_whole_size_and_why_they_cannot_be_used(qapp, hub
     dialog = hsd.HfSearchDialog(None, query="m", auto_search=False)
     dialog.search()
     assert wait_for(lambda: dialog.selected_file() is not None)
-    # Unsloth's "UD-Q4_K_M" is the usual pick too, and never the split copy
+    # Unsloth's "UD-Q4_K_M" is the usual pick too
     assert dialog.selected_file().name == "M-UD-Q4_K_M.gguf"
     assert dialog.use_button.isEnabled() and dialog.use_note.text() == ""
     split = next(dialog.files.topLevelItem(i) for i in range(dialog.files.topLevelItemCount())
@@ -577,8 +579,10 @@ def test_split_files_show_their_whole_size_and_why_they_cannot_be_used(qapp, hub
     assert split.text(1) == "10.0 GB (split)"  # all shards, not the 10 MB first one
     assert split.text(2) == "Fits in RAM (partly on the GPU)"  # past the test PC's 8 GB GPU
     dialog.files.setCurrentItem(split)
-    assert not dialog.use_button.isEnabled()
-    assert dialog.use_note.text() == "Split GGUF files cannot be pulled by Ollama"
+    # Glossarion pulls the parts itself (ollamapull._pull_split): usable, with a grey note saying so
+    assert dialog.use_button.isEnabled()
+    assert dialog.use_note.text().startswith("Split into 2 files: Glossarion downloads them")
+    assert "#9aa0a6" in dialog.use_note.styleSheet()
     # the off buttons look off (dialog_button alone keeps its colours when disabled)
     for button in (dialog.use_button, dialog.more_button, dialog.open_button):
         assert "QPushButton:disabled" in button.styleSheet()

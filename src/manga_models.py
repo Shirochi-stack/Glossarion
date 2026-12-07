@@ -44,14 +44,8 @@ status cheaply.
 from __future__ import annotations
 
 import copy
-import errno
-import hashlib
-import http.client
 import os
-import shutil
-import socket
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -59,6 +53,18 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 import mobile_runtime
+import verified_download as _vd
+from verified_download import (  # moved there so every build can download verified files; names kept here
+    ChecksumMismatch, DownloadCancelled, DownloadProgress, InsufficientSpace, ModelDownloadError, format_size)
+
+_size = _vd.file_size
+_sha256_file = _vd.sha256_file
+_cancelled = _vd.cancelled
+_wait = _vd.wait
+_parse_content_range = _vd.parse_content_range
+_remove = _vd.remove
+_retryable_http = _vd.retryable_http
+_check_space = _vd.check_space
 
 __all__ = [
     "KIND_DETECTOR",
@@ -1042,13 +1048,6 @@ def partial_path(model: ModelRef, dest_dir: Optional[str] = None) -> str:
     return model_path(model, dest_dir) + PARTIAL_SUFFIX
 
 
-def _size(path: str) -> int:
-    try:
-        return os.path.getsize(path)
-    except OSError:
-        return 0
-
-
 def is_installed(model: ModelRef, dest_dir: Optional[str] = None, *, verify_hash: bool = False) -> bool:
     """True when the model file (and its companions) exists with the expected size (and sha256
     when ``verify_hash``)."""
@@ -1061,19 +1060,6 @@ def is_installed(model: ModelRef, dest_dir: Optional[str] = None, *, verify_hash
 def _file_installed(spec: ModelSpec, dest_dir: Optional[str] = None) -> bool:
     path = model_path(spec, dest_dir)
     return os.path.isfile(path) and _size(path) == spec.size
-
-
-def _sha256_file(path: str, cancel: Any = None, chunk_size: int = 1024 * 1024) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            if _cancelled(cancel):
-                raise DownloadCancelled("verification cancelled")
-            chunk = fh.read(chunk_size)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def verify(model: ModelRef, dest_dir: Optional[str] = None) -> bool:
@@ -1089,26 +1075,6 @@ def verify(model: ModelRef, dest_dir: Optional[str] = None) -> bool:
 
 
 # =========================================================================== status
-@dataclass(frozen=True)
-class DownloadProgress:
-    """A progress report. ``phase`` is 'download', 'verify' or 'done'."""
-
-    key: str
-    downloaded: int
-    total: int
-    bytes_per_sec: float = 0.0
-    resumed_from: int = 0
-    phase: str = "download"
-
-    @property
-    def fraction(self) -> float:
-        return min(1.0, self.downloaded / self.total) if self.total > 0 else 0.0
-
-    @property
-    def percent(self) -> int:
-        return int(self.fraction * 100)
-
-
 @dataclass(frozen=True)
 class ModelStatus:
     key: str
@@ -1191,84 +1157,7 @@ def statuses(kind: Optional[str] = None) -> List[ModelStatus]:
     return [status(spec) for spec in specs(kind)]
 
 
-def format_size(num_bytes: int) -> str:
-    """'11 MB', '206 MB', '1.2 GB', '512 KB'."""
-    value = float(max(0, int(num_bytes or 0)))
-    for unit, step in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
-        if value >= step:
-            scaled = value / step
-            return f"{scaled:.1f} {unit}" if scaled < 10 else f"{scaled:.0f} {unit}"
-    return f"{int(value)} B"
-
-
 # =========================================================================== download
-class ModelDownloadError(Exception):
-    """A model could not be downloaded (network, HTTP status, disk)."""
-
-
-class ChecksumMismatch(ModelDownloadError):
-    """The downloaded bytes are not the pinned file (size or sha256); nothing is kept."""
-
-
-class DownloadCancelled(ModelDownloadError):
-    """The download was cancelled; the partial file is kept for resuming."""
-
-
-class InsufficientSpace(ModelDownloadError):
-    """Not enough free storage for the remaining bytes."""
-
-
-class _IncompleteDownload(OSError):
-    """The connection ended before the whole file arrived (retried with Range)."""
-
-
-class _RangeMismatch(Exception):
-    """The server answered a Range request with another range (restart from zero)."""
-
-
-def _cancelled(cancel: Any) -> bool:
-    if cancel is None:
-        return False
-    try:
-        if hasattr(cancel, "is_set"):
-            return bool(cancel.is_set())
-        return bool(cancel())
-    except Exception:
-        return False
-
-
-def _wait(cancel: Any, seconds: float) -> None:
-    deadline = time.monotonic() + max(0.0, seconds)
-    while time.monotonic() < deadline:
-        if _cancelled(cancel):
-            raise DownloadCancelled("download cancelled")
-        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
-
-
-def _parse_content_range(value: Optional[str]):
-    """'bytes 100-199/1000' -> (100, 199, 1000); total None for '*'."""
-    text = str(value or "").strip()
-    if not text.lower().startswith("bytes "):
-        return None
-    try:
-        span, _, total = text[6:].partition("/")
-        start, _, end = span.partition("-")
-        return int(start), int(end), (None if total.strip() == "*" else int(total))
-    except ValueError:
-        return None
-
-
-def _remove(path: str) -> None:
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
-
-
-def _retryable_http(code: int) -> bool:
-    return code in (408, 425, 429) or code >= 500
-
-
 def _report(progress: Optional[Callable[[DownloadProgress], Any]], report: DownloadProgress) -> None:
     _set_active(report.key, report)
     if progress is None:
@@ -1279,81 +1168,11 @@ def _report(progress: Optional[Callable[[DownloadProgress], Any]], report: Downl
         pass
 
 
-def _check_space(directory: str, needed: int, margin: int = 32 * 1024 * 1024) -> None:
-    try:
-        free = shutil.disk_usage(directory).free
-    except OSError:
-        return
-    if free < needed + margin:
-        raise InsufficientSpace(
-            f"Not enough free storage: {format_size(needed)} needed, {format_size(free)} free"
-        )
-
-
 def _fetch(spec: ModelSpec, partial: str, url: str, progress, cancel, timeout: float,
            chunk_size: int, throttle: float) -> None:
     """One HTTP attempt: resume ``partial`` with Range when it has bytes, else start over."""
-    offset = _size(partial) if os.path.isfile(partial) else 0
-    if offset > spec.size:
-        _remove(partial)
-        offset = 0
-    if offset == spec.size:
-        return  # complete on disk; the caller verifies it
-    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
-    request = urllib.request.Request(url, headers=headers)
-    try:
-        response = urllib.request.urlopen(request, timeout=timeout)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 416 and offset:
-            raise _RangeMismatch(f"HTTP 416 for bytes={offset}-") from exc
-        raise
-    with response:
-        status_code = getattr(response, "status", None) or response.getcode()
-        mode = "wb"
-        if offset and status_code == 206:
-            parsed = _parse_content_range(response.headers.get("Content-Range"))
-            if parsed is None or parsed[0] != offset:
-                raise _RangeMismatch(f"Content-Range {response.headers.get('Content-Range')!r} for bytes={offset}-")
-            if parsed[2] is not None and parsed[2] != spec.size:
-                _remove(partial)
-                raise ChecksumMismatch(
-                    f"{spec.filename}: the server has {parsed[2]} bytes, expected {spec.size} (file changed upstream?)"
-                )
-            mode = "ab"
-        else:
-            offset = 0  # 200: the server sent the whole file (Range ignored)
-        length = (response.headers.get("Content-Length") or "").strip()
-        if length.isdigit() and offset + int(length) != spec.size:
-            _remove(partial)
-            raise ChecksumMismatch(
-                f"{spec.filename}: the server has {offset + int(length)} bytes, expected {spec.size}"
-            )
-        downloaded = offset
-        started = time.monotonic()
-        last = 0.0
-        _report(progress, DownloadProgress(spec.key, downloaded, spec.size, 0.0, offset))
-        with open(partial, mode) as fh:
-            while True:
-                if _cancelled(cancel):
-                    raise DownloadCancelled(f"{spec.filename}: download cancelled at {downloaded} bytes")
-                chunk = response.read(chunk_size)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                downloaded += len(chunk)
-                if downloaded > spec.size:
-                    fh.close()
-                    _remove(partial)
-                    raise ChecksumMismatch(f"{spec.filename}: received more than {spec.size} bytes")
-                now = time.monotonic()
-                if now - last >= throttle or downloaded == spec.size:
-                    last = now
-                    speed = (downloaded - offset) / max(now - started, 1e-6)
-                    _report(progress, DownloadProgress(spec.key, downloaded, spec.size, speed, offset))
-        if downloaded < spec.size:
-            raise _IncompleteDownload(f"{spec.filename}: connection closed at {downloaded} of {spec.size} bytes")
+    _vd.fetch(spec.filename, spec.key, spec.size, partial, url, lambda report: _report(progress, report),
+              cancel, timeout, chunk_size, throttle)
 
 
 def download(
@@ -1416,54 +1235,9 @@ def download(
 def _download_locked(spec: ModelSpec, target: str, partial: str, source: str, progress, cancel,
                      timeout: float, retries: int, chunk_size: int, throttle: float, backoff: float) -> str:
     """download() body; the caller holds the path lock."""
-    directory = os.path.dirname(target) or "."
-    os.makedirs(directory, exist_ok=True)
-    if _cancelled(cancel):
-        raise DownloadCancelled(f"{spec.filename}: download cancelled")
-    _check_space(directory, max(0, spec.size - (_size(partial) if os.path.isfile(partial) else 0)))
-    failures = 0
-    restarted = False
-    while True:
-        before = _size(partial) if os.path.isfile(partial) else 0
-        try:
-            _fetch(spec, partial, source, progress, cancel, timeout, chunk_size, throttle)
-            break
-        except (DownloadCancelled, ChecksumMismatch):
-            raise
-        except _RangeMismatch:
-            _remove(partial)  # the partial does not match what the server serves now
-            if restarted:
-                raise ModelDownloadError(f"{spec.filename}: the server does not resume consistently")
-            restarted = True
-        except urllib.error.HTTPError as exc:
-            if not _retryable_http(exc.code):
-                raise ModelDownloadError(f"{spec.filename}: HTTP {exc.code} {exc.reason}") from exc
-            failures += 1
-            if failures > retries:
-                raise ModelDownloadError(f"{spec.filename}: HTTP {exc.code} {exc.reason}") from exc
-            _wait(cancel, backoff * failures)
-        except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError) as exc:
-            if getattr(exc, "errno", None) == errno.ENOSPC:
-                raise InsufficientSpace(f"{spec.filename}: storage is full") from exc
-            if (_size(partial) if os.path.isfile(partial) else 0) > before:
-                failures = 0  # the attempt made progress: only consecutive stalls count
-            failures += 1
-            if failures > retries:
-                reason = getattr(exc, "reason", None) or exc
-                raise ModelDownloadError(f"{spec.filename}: download failed: {reason}") from exc
-            _wait(cancel, backoff * failures)
-    _report(progress, DownloadProgress(spec.key, spec.size, spec.size, 0.0, 0, "verify"))
-    received = _size(partial)
-    if received != spec.size:
-        _remove(partial)
-        raise ChecksumMismatch(f"{spec.filename}: size {received} != {spec.size}")
-    digest = _sha256_file(partial, cancel)
-    if digest != spec.sha256:
-        _remove(partial)
-        raise ChecksumMismatch(f"{spec.filename}: sha256 {digest} != {spec.sha256}")
-    os.replace(partial, target)
-    _report(progress, DownloadProgress(spec.key, spec.size, spec.size, 0.0, 0, "done"))
-    return target
+    return _vd.download_file(spec.filename, spec.key, spec.size, spec.sha256, target, source,
+                             report=lambda report: _report(progress, report), cancel=cancel, timeout=timeout,
+                             retries=retries, chunk_size=chunk_size, throttle=throttle, backoff=backoff)
 
 
 def cancel(model: ModelRef) -> bool:

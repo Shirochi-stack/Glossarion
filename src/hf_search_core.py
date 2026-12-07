@@ -92,6 +92,8 @@ class HfFile:
     #: a split GGUF's first shard: all its shards together (``size`` is the first shard's own, which can be a
     #: few MB of header); 0 otherwise
     split_size: int = 0
+    #: a split GGUF's first shard: every shard (this one first) as an ``HfFile``, in order; () otherwise
+    shards: tuple = ()
 
     @property
     def name(self) -> str:
@@ -266,6 +268,7 @@ def list_repo(ref: HfRef, *, session: Any = None, cancel: Any = None) -> RepoFil
     files: list = []
     projectors: list = []
     shard_sizes: dict = {}  # a split GGUF's name without its shard number -> its shards' sizes together
+    shard_files: dict = {}  # the same name -> {shard number: HfFile}
     pages = 0
     while url and pages < 20:
         pages += 1
@@ -280,26 +283,32 @@ def list_repo(ref: HfRef, *, session: Any = None, cancel: Any = None) -> RepoFil
             split = _SPLIT_RE.search(path)
             lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
             size = int(lfs.get("size") or entry.get("size") or 0)
+            sha = str(lfs.get("oid") or "").lower() or None
+            item = HfFile(path, size, sha if sha and re.fullmatch(r"[0-9a-f]{64}", sha) else None, bool(split))
             if split:
                 group = (path[:split.start()] + split.group(2)).lower()
                 shard_sizes[group] = shard_sizes.get(group, 0) + size
+                shard_files.setdefault(group, {})[int(split.group(1))] = item
                 if split.group(1) != "00001":
                     continue
-            sha = str(lfs.get("oid") or "").lower() or None
-            item = HfFile(path, size, sha if sha and re.fullmatch(r"[0-9a-f]{64}", sha) else None, bool(split))
             (projectors if projector else files).append(item)
         url = _next_link(getattr(response, "headers", {}) or {})
-    files = [_with_split_size(f, shard_sizes) for f in files]
+    files = [_with_split_size(f, shard_sizes, shard_files) for f in files]
     files.sort(key=lambda f: f.path.lower())
     projectors.sort(key=lambda f: f.path.lower())
     return RepoFiles(commit, tuple(files), tuple(projectors))
 
 
-def _with_split_size(file: HfFile, shard_sizes: dict) -> HfFile:
+def _with_split_size(file: HfFile, shard_sizes: dict, shard_files: Optional[dict] = None) -> HfFile:
     split = _SPLIT_RE.search(file.path) if file.split else None
     if split is None:
         return file
-    return dataclasses.replace(file, split_size=shard_sizes.get((file.path[:split.start()] + split.group(2)).lower(), 0))
+    group = (file.path[:split.start()] + split.group(2)).lower()
+    found = (shard_files or {}).get(group, {})
+    count = int(split.group(2))
+    # every shard listed: (first, second, ...); a listing with a gap leaves ``shards`` empty
+    shards = tuple(found[n] for n in range(1, count + 1)) if all(n in found for n in range(1, count + 1)) else ()
+    return dataclasses.replace(file, split_size=shard_sizes.get(group, 0), shards=shards)
 
 
 def list_files(ref: HfRef, *, session: Any = None) -> tuple:

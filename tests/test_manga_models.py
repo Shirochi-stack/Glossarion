@@ -587,7 +587,7 @@ def test_http_errors(env, server, monkeypatch):
 def test_insufficient_space(env, server, monkeypatch):
     spec, _payload = _fake(server, monkeypatch)
     usage = types.SimpleNamespace(total=10 ** 9, used=10 ** 9, free=1024)
-    monkeypatch.setattr(mm.shutil, "disk_usage", lambda path: usage)
+    monkeypatch.setattr(mm._vd.shutil, "disk_usage", lambda path: usage)  # the download code is in verified_download
     with pytest.raises(mm.InsufficientSpace):
         mm.download(spec)
     assert server.requests == []
