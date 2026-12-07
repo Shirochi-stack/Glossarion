@@ -45,6 +45,9 @@ __all__ = [
     "SizeClass",
     "action_row_width",
     "chat_column_width",
+    "clamp_pane_width",
+    "pane_widths",
+    "set_pane_width",
     "content_max_width",
     "current_density",
     "current_size_class",
@@ -157,10 +160,57 @@ def drawer_width(width: Optional[float]) -> float:
     return float(min(0.8 * w, SIZES["drawer_max"]))
 
 
-def _sidebar_width(size_class: SizeClass) -> int:
+#: the persistent panes a drag handle resizes (``set_pane_width``): name -> (min dp, max dp, max share of window)
+PANE_LIMITS = {"sidebar": (220, 560, 0.4), "side_panel": (320, 960, 0.5)}
+#: the SidePanel's share of a desktop window (wide classes) before the user drags it (owner 2026-12-07: the
+#: Chat settings panel was a fixed 380 dp even on a full-screen window)
+SIDE_PANEL_SHARE = 0.3
+SIDE_PANEL_DEFAULT_MAX = 720
+#: what the user dragged a pane to (dp); one per app, like ``_CURRENT``. The shell persists it in Prefs.
+_PANE_WIDTHS: dict = {}
+
+
+def clamp_pane_width(name: str, value: Any, width: Optional[float] = None) -> int:
+    """``value`` inside the pane's limits; with a window ``width``, also at most its share of the window."""
+    low, high, share = PANE_LIMITS[name]
+    w = _width(width)
+    if w > 0:
+        high = max(low, min(high, int(w * share)))
+    return int(max(low, min(high, _width(value))))
+
+
+def set_pane_width(name: str, value: Optional[Any]) -> None:
+    """The width the user dragged a persistent pane to (``None`` forgets it: back to the class default)."""
+    if name not in PANE_LIMITS:
+        raise KeyError(name)
+    if value is None or _width(value) <= 0:
+        _PANE_WIDTHS.pop(name, None)
+    else:
+        _PANE_WIDTHS[name] = clamp_pane_width(name, value)
+
+
+def pane_widths() -> dict:
+    """The dragged widths (a copy), for saving."""
+    return dict(_PANE_WIDTHS)
+
+
+def _sidebar_width(size_class: SizeClass, width: Optional[float] = None) -> int:
+    if "sidebar" in _PANE_WIDTHS and size_class.persistent_sidebar:
+        return clamp_pane_width("sidebar", _PANE_WIDTHS["sidebar"], width)
     if size_class is SizeClass.EXTRA_WIDE:
         return SIZES["sidebar_extra_wide"]
     return SIZES["sidebar_wide"] if size_class is SizeClass.WIDE else SIZES["sidebar"]
+
+
+def _side_panel_width(size_class: SizeClass, width: Optional[float] = None) -> int:
+    """380 dp on tablets and smaller desktop windows (a 1300 dp window keeps its 600 dp chat column); on an
+    extra-wide window (a full-screen desktop) it grows with the window (``SIDE_PANEL_SHARE``) until dragged."""
+    if "side_panel" in _PANE_WIDTHS and size_class.persistent_sidebar:
+        return clamp_pane_width("side_panel", _PANE_WIDTHS["side_panel"], width)
+    base = SIZES["side_panel"]
+    if size_class is not SizeClass.EXTRA_WIDE:
+        return base
+    return int(max(base, min(_width(width) * SIDE_PANEL_SHARE, SIDE_PANEL_DEFAULT_MAX)))
 
 
 def _chat_max(size_class: SizeClass) -> Optional[int]:
@@ -204,9 +254,10 @@ def chat_column_width(width: Optional[float], *, side_panel: bool = False) -> fl
     w = _width(width)
     size_class = size_class_for(w)
     if size_class.persistent_sidebar:
-        w -= _sidebar_width(size_class)
+        window = w
+        w -= _sidebar_width(size_class, window)
         if side_panel:
-            w -= SIZES["side_panel"]
+            w -= _side_panel_width(size_class, window)
     chat_max = _chat_max(size_class)
     return float(max(0.0, min(w, chat_max) if chat_max is not None else w))
 
@@ -331,9 +382,9 @@ def layout_for(width: Optional[float], text_scale: float = 1.0, *, side_panel: b
         width=w,
         gutter=gutter(size_class.value),
         drawer_width=drawer_width(w),
-        sidebar_width=_sidebar_width(size_class),
+        sidebar_width=_sidebar_width(size_class, w),
         chat_max_width=_chat_max(size_class),
-        side_panel_width=SIZES["side_panel"],
+        side_panel_width=_side_panel_width(size_class, w),
         output_row=output_row_style(column, text_scale),
         compact_text=text_scale >= COMPACT_TEXT_SCALE,
         chat_width=column,

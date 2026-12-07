@@ -21,14 +21,56 @@ import flet as ft
 from glossarion_mobile.ui import motion, tokens
 from glossarion_mobile.ui.theme import HIT_TARGET
 
-__all__ = ["SidePanel"]
+__all__ = ["PANE_HANDLE_WIDTH", "SidePanel", "pane_resize_handle"]
 
 log = logging.getLogger("glossarion.shell")
+
+#: the drag strip on a persistent pane's inner edge (inside the pane's width, so it takes no room of its own)
+PANE_HANDLE_WIDTH = 6
+
+
+def pane_resize_handle(on_drag: Callable[[float, Optional[float]], Any], on_end: Callable[[], Any],
+                       on_reset: Optional[Callable[[], Any]] = None) -> ft.GestureDetector:
+    """A vertical strip that resizes the pane it sits on: ``on_drag(dx, x)`` with the pointer's horizontal move
+    and its window x (``None`` when the event has none; the shell sizes from ``x``, because the throttled
+    updates drop the moves in between), ``on_end()`` when the drag ends (save), ``on_reset()`` on a double
+    click (the class default width). A thin line shows where it is; it turns the primary colour under the mouse."""
+    line = ft.Container(width=1, bgcolor=ft.Colors.OUTLINE_VARIANT)
+
+    def hover(on: bool) -> None:
+        line.width = 3 if on else 1
+        line.bgcolor = ft.Colors.PRIMARY if on else ft.Colors.OUTLINE_VARIANT
+        try:
+            line.update()
+        except Exception:
+            pass
+
+    def drag(e: Any) -> None:
+        dx = getattr(e, "primary_delta", None)
+        if dx is None:
+            dx = getattr(getattr(e, "local_delta", None), "x", 0) or 0
+        x = getattr(getattr(e, "global_position", None), "x", None)
+        if dx or x is not None:
+            on_drag(float(dx or 0), None if x is None else float(x))
+
+    return ft.GestureDetector(
+        content=ft.Container(width=PANE_HANDLE_WIDTH, content=line, alignment=ft.Alignment.CENTER),
+        mouse_cursor=ft.MouseCursor.RESIZE_LEFT_RIGHT,
+        drag_interval=30,
+        on_horizontal_drag_update=drag,
+        on_horizontal_drag_end=lambda e: on_end(),
+        on_double_tap=(lambda e: on_reset()) if on_reset is not None else None,
+        on_enter=lambda e: hover(True),
+        on_exit=lambda e: hover(False),
+    )
 
 
 class SidePanel:
     def __init__(self, width: int = tokens.SIZES["side_panel"], *,
-                 on_change: Optional[Callable[[bool], Any]] = None) -> None:
+                 on_change: Optional[Callable[[bool], Any]] = None,
+                 on_resize: Optional[Callable[[float, Optional[float]], Any]] = None,
+                 on_resize_end: Optional[Callable[[], Any]] = None,
+                 on_resize_reset: Optional[Callable[[], Any]] = None) -> None:
         self.pinned = False
         self.owner: Any = None
         self.on_close: Optional[Callable[[], Any]] = None
@@ -47,22 +89,38 @@ class SidePanel:
             transition=ft.AnimatedSwitcherTransition.FADE,
             expand=True,
         )
+        body = ft.SafeArea(
+            content=ft.Column(
+                [ft.Row([self.title_text, self.pin_button, self.close_button], spacing=0,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER), self.switcher],
+                spacing=4,
+                expand=True,
+            ),
+            avoid_intrusions_left=False,
+            expand=True,
+        )
+        # the left edge drags the panel wider (moving left) or narrower (moving right)
+        self.resize_handle = (
+            pane_resize_handle(on_resize, on_resize_end or (lambda: None), on_resize_reset)
+            if on_resize is not None else None
+        )
+        handle_room = PANE_HANDLE_WIDTH if self.resize_handle is not None else 0
+        padded = ft.Container(content=body, expand=True,
+                              padding=ft.Padding.only(left=12 - handle_room, right=4, top=4, bottom=8))
         self.control = ft.Container(
             width=width,
             visible=False,
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-            padding=ft.Padding.only(left=12, right=4, top=4, bottom=8),
-            content=ft.SafeArea(
-                content=ft.Column(
-                    [ft.Row([self.title_text, self.pin_button, self.close_button], spacing=0,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER), self.switcher],
-                    spacing=4,
-                    expand=True,
-                ),
-                avoid_intrusions_left=False,
-                expand=True,
-            ),
+            content=(ft.Row([self.resize_handle, padded], spacing=0, expand=True,
+                            vertical_alignment=ft.CrossAxisAlignment.STRETCH)
+                     if self.resize_handle is not None else padded),
         )
+
+    def set_width(self, width: float) -> None:
+        """The shell's layout width for the panel (window share or the user's drag)."""
+        if self.control.width != width:
+            self.control.width = width
+            self._push()
 
     @property
     def is_open(self) -> bool:

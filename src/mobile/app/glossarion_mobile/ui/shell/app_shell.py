@@ -51,12 +51,21 @@ from glossarion_mobile.ui.components import surface
 from glossarion_mobile.ui.components.dialogs import change_views
 from glossarion_mobile.ui.components.info_sheet import InfoSheet
 from glossarion_mobile.ui.components import content_width, flow_row
-from glossarion_mobile.ui.responsive import Layout, SizeClass, layout_for, set_current_size_class
+from glossarion_mobile.ui.responsive import (
+    PANE_LIMITS,
+    Layout,
+    SizeClass,
+    clamp_pane_width,
+    layout_for,
+    pane_widths,
+    set_current_size_class,
+    set_pane_width,
+)
 from glossarion_mobile.ui.router import FULLSCREEN, HANDLED, ROOT, ROUTES_BY_NAME, SHEET, RouteMatch, parse_route
 from glossarion_mobile.ui.screens.base import SHIPPED_MILESTONES, Screen, build_screen_view, capped_body
 from glossarion_mobile.ui.shell.drawer import ChatDrawer
 from glossarion_mobile.ui.shell.job_strip import JobStrip
-from glossarion_mobile.ui.shell.side_panel import SidePanel
+from glossarion_mobile.ui.shell.side_panel import SidePanel, pane_resize_handle
 from glossarion_mobile.ui.theme import HIT_TARGET
 
 __all__ = ["AppShell", "StackEntry"]
@@ -115,7 +124,14 @@ class AppShell:
         self.current: RouteMatch = parse_route("/")  # the chat-root route ("/" or "/chat/<cid>")
         self.stack: list[StackEntry] = []
         self.overlays: list[ft.View] = []
-        self.side_panel = SidePanel(on_change=self._on_side_panel_change)
+        self.side_panel = SidePanel(
+            width=self.layout.side_panel_width,
+            on_change=self._on_side_panel_change,
+            on_resize=lambda dx, x: self._drag_pane("side_panel", dx, x),
+            on_resize_end=self._save_pane_widths,
+            on_resize_reset=lambda: self._reset_pane("side_panel"),
+        )
+        self.prefs: Any = None  # the app's Prefs (``use_prefs``): dragged pane widths are kept there
         self.panel_screen: Optional[Screen] = None  # a screen shown in the SidePanel (job detail)
         self.text_probe = ts.TextScaleProbe()
         self.global_strip = JobStrip(on_open=lambda: None)
@@ -317,18 +333,24 @@ class AppShell:
         self.nav_drawer = None
         self.drawer_box = None
         self.sidebar_strip_slot = ft.Container(content=None)
+        sidebar_body = ft.SafeArea(
+            content=ft.Column(
+                [ft.Container(content=self.drawer.content, expand=True), self.sidebar_strip_slot],
+                spacing=0,
+                expand=True,
+            ),
+            expand=True,
+        )
+        # the right edge drags the sidebar wider or narrower (desktop windows and tablets)
+        handle = pane_resize_handle(lambda dx, x: self._drag_pane("sidebar", dx, x), self._save_pane_widths,
+                                    lambda: self._reset_pane("sidebar"))
         self.sidebar = ft.Container(
             width=layout.sidebar_width,
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-            content=ft.SafeArea(
-                content=ft.Column(
-                    [ft.Container(content=self.drawer.content, expand=True), self.sidebar_strip_slot],
-                    spacing=0,
-                    expand=True,
-                ),
-                expand=True,
-            ),
+            content=ft.Row([sidebar_body, handle], spacing=0, expand=True,
+                           vertical_alignment=ft.CrossAxisAlignment.STRETCH),
         )
+        self.side_panel.set_width(layout.side_panel_width)
         self.side_panel.set_pin_available(layout.size_class.wide)
         # Unlike a phone View, the tablet main pane has no Scaffold app bar or
         # screen SafeArea. Keep its header and bottom actions clear of system
@@ -884,6 +906,70 @@ class AppShell:
             except Exception:
                 pass
 
+    # ---- pane widths (drag handles) -------------------------------------------------------
+
+    #: the Prefs key holding the dragged widths ({"sidebar": dp, "side_panel": dp})
+    PANE_WIDTHS_PREF = "pane_widths"
+
+    def use_prefs(self, prefs: Any) -> None:
+        """The app's Prefs are ready: restore the pane widths the user dragged last time."""
+        self.prefs = prefs
+        saved = None
+        try:
+            saved = prefs.get(self.PANE_WIDTHS_PREF) if prefs is not None else None
+        except Exception:
+            log.exception("could not read the saved pane widths")
+        saved = saved if isinstance(saved, dict) else {}
+        for name in PANE_LIMITS:  # the widths are per app: forget another (earlier) app's in this process
+            value = saved.get(name)
+            set_pane_width(name, value if isinstance(value, (int, float)) and value > 0 else None)
+        self._apply_layout(layout_for(self.layout.width, self._effective_scale()))
+
+    def _sync_pane_widths(self) -> None:
+        """Size the sidebar and the SidePanel from the current layout."""
+        if self.sidebar is not None and self.sidebar.width != self.layout.sidebar_width:
+            self.sidebar.width = self.layout.sidebar_width
+            try:
+                self.sidebar.update()
+            except Exception:
+                pass
+        self.side_panel.set_width(self.layout.side_panel_width)
+
+    def _drag_pane(self, name: str, dx: float, x: Optional[float] = None) -> None:
+        """A drag handle moved: resize the pane live, inside its limits. ``x`` (the pointer's window x) puts the
+        pane's edge under the pointer; without it the pane grows by ``dx`` (the pointer's move to the right)."""
+        if not self.tablet:
+            return
+        sidebar = name == "sidebar"
+        current = self.layout.sidebar_width if sidebar else self.layout.side_panel_width
+        if x is not None:  # the sidebar starts at the window's left edge, the SidePanel ends at its right edge
+            wanted = x if sidebar else self.layout.width - x
+        else:
+            wanted = current + (dx if sidebar else -dx)
+        target = clamp_pane_width(name, wanted, self.layout.width)
+        if target == current:
+            return
+        set_pane_width(name, target)
+        self._relayout_panes()
+
+    def _reset_pane(self, name: str) -> None:
+        """Double click on a handle: the pane goes back to its default width."""
+        set_pane_width(name, None)
+        self._relayout_panes()
+        self._save_pane_widths()
+
+    def _relayout_panes(self) -> None:
+        # same size class: panes resize, capped bodies refit, the composer re-styles only if its column crossed a rule
+        self._apply_layout(layout_for(self.layout.width, self._effective_scale()))
+
+    def _save_pane_widths(self) -> None:
+        if self.prefs is None:
+            return
+        try:
+            self.prefs.set(self.PANE_WIDTHS_PREF, pane_widths())
+        except Exception:
+            log.exception("could not save the pane widths")
+
     # ---- resizing ------------------------------------------------------------------------
 
     def apply_width(self, width: Optional[float], height: Optional[float] = None) -> bool:
@@ -914,6 +1000,7 @@ class AppShell:
             self.drawer_box.height = self._drawer_height()
         if new.size_class is old.size_class:
             self.layout = new
+            self._sync_pane_widths()  # a desktop SidePanel follows the window; dragged widths stay in its limits
             if self.nav_drawer is not None:
                 self.nav_drawer.width = new.drawer_width
             chat = self.chat_layout()
@@ -938,7 +1025,7 @@ class AppShell:
         else:
             self.chat_view.apply_layout(self.chat_layout())
             if self.tablet:
-                self.sidebar.width = new.sidebar_width
+                self._sync_pane_widths()
                 self.side_panel.set_pin_available(new.size_class.wide)
                 if not new.size_class.wide and self.side_panel.pinned:
                     self.side_panel.pinned = False

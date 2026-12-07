@@ -395,6 +395,8 @@ class GlossarionApp:
             await SettingsFeature.install(self)  # sets self.settings / config_store / prefs
         except Exception:
             log.exception("settings feature unavailable; /settings shows the hub")
+        if self.prefs is not None and getattr(self, "shell", None) is not None:
+            self.shell.use_prefs(self.prefs)  # the sidebar / SidePanel widths the user dragged last time
 
     async def _install_jobs(self) -> None:
         """JobService, FileBridge, IntentRouter, background execution and the Jobs / Files

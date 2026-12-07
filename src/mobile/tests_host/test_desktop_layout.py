@@ -52,6 +52,8 @@ WIDTHS = {"phone": 412, "foldable": 1000, "large": 1300, "extra_large": 1800}
 def _reset_current_class():
     yield
     responsive.set_current_size_class(SizeClass.PHONE)
+    for name in responsive.PANE_LIMITS:  # dragged pane widths are per process: never leak into the next test
+        responsive.set_pane_width(name, None)
 
 
 # ==========================================================================
@@ -663,3 +665,86 @@ def test_reader_text_column_is_capped_only_on_wide_windows():
     assert page.list_view.padding.left == page.list_view.padding.right == (1400 - TEXT_COLUMN_MAX) / 2
     page.set_size(700, 900)  # narrower than the cap: back to the margins
     assert page.list_view.padding.left == 16
+
+
+# ==========================================================================
+# Resizable panes (owner 2026-12-07, Flet Mini on desktop): drag the sidebar and the SidePanel; the Chat settings
+# panel is wider on a full-screen window. Shared code: phones keep the modal drawer and no SidePanel.
+# ==========================================================================
+
+
+def test_side_panel_grows_with_a_desktop_window_and_stays_380_on_tablets():
+    assert responsive.layout_for(1000).side_panel_width == 380  # tablet / foldable: unchanged
+    assert responsive.layout_for(1300).side_panel_width == 380  # keeps a 600 dp chat column beside it
+    assert responsive.layout_for(1600).side_panel_width == 480  # extra wide: 30 % of the window
+    assert responsive.layout_for(1920).side_panel_width == 576
+    assert responsive.layout_for(3840).side_panel_width == responsive.SIDE_PANEL_DEFAULT_MAX
+    full = responsive.layout_for(1920, side_panel=True)
+    assert full.chat_width == 1920 - full.sidebar_width - full.side_panel_width
+
+
+def test_dragged_pane_widths_are_clamped_and_used_by_the_layout():
+    responsive.set_pane_width("sidebar", 9999)
+    responsive.set_pane_width("side_panel", 10)
+    assert responsive.pane_widths() == {"sidebar": 560, "side_panel": 320}
+    xl = responsive.layout_for(1920, side_panel=True)
+    assert (xl.sidebar_width, xl.side_panel_width) == (560, 320)
+    assert xl.chat_width == 1920 - 560 - 320
+    # a small window caps a pane at its share of the window, so the main area keeps its room
+    tablet = responsive.layout_for(1000)
+    assert tablet.sidebar_width == 400
+    assert responsive.layout_for(412).size_class is SizeClass.PHONE  # phones: no persistent panes at all
+    responsive.set_pane_width("sidebar", None)
+    assert responsive.layout_for(1920).sidebar_width == 340
+
+
+@needs_flet
+def test_panes_resize_by_dragging_and_the_widths_are_remembered(app_env):
+    import flet as ft
+
+    async def scenario():
+        _m, conn, session, page, app = await _UF._start("android", width=1920)
+        try:
+            shell = app.shell
+            await _UF._wait(lambda: app.chat_view.bound)
+            side_handle = shell.side_panel.resize_handle
+            sidebar_handle = shell.sidebar.content.controls[-1]
+            for handle in (side_handle, sidebar_handle):
+                assert isinstance(handle, ft.GestureDetector)
+                assert handle.mouse_cursor == ft.MouseCursor.RESIZE_LEFT_RIGHT
+            shell.side_panel.open("Chat settings", ft.Text("x"))
+            assert shell.side_panel.control.width == 576  # the wider default on a full-screen window
+            # drag the sidebar's right edge 60 dp right, the panel's left edge 100 dp left
+            sidebar_handle.on_horizontal_drag_update(types.SimpleNamespace(primary_delta=60.0))
+            side_handle.on_horizontal_drag_update(types.SimpleNamespace(primary_delta=-100.0))
+            assert shell.sidebar.width == 400 and shell.layout.sidebar_width == 400
+            assert shell.side_panel.control.width == 676
+            # with the pointer's window x the edge lands under the pointer (throttled updates drop moves)
+            at = lambda x: types.SimpleNamespace(primary_delta=1.0, global_position=types.SimpleNamespace(x=x))
+            side_handle.on_horizontal_drag_update(at(1920 - 700))
+            assert shell.side_panel.control.width == 700
+            side_handle.on_horizontal_drag_update(at(1920 - 676))
+            sidebar_handle.on_horizontal_drag_update(at(1900))  # past the sidebar's limit: clamped
+            assert shell.sidebar.width == 560
+            sidebar_handle.on_horizontal_drag_update(at(400))
+            assert shell.side_panel.control.width == 676 and shell.sidebar.width == 400
+            assert shell._main_available_width() == 1920 - 400 - 676
+            assert shell.chat_layout().chat_width == 1920 - 400 - 676
+            side_handle.on_horizontal_drag_end(None)
+            assert app.prefs.get("pane_widths") == {"sidebar": 400, "side_panel": 676}
+            # a resize inside the class keeps the dragged widths (clamped to the window)
+            await session.dispatch_event(page._i, "resize", {"width": 1700, "height": 1000})
+            assert shell.sidebar.width == 400 and shell.side_panel.control.width == 676
+            # the next start restores them from Prefs
+            for name in responsive.PANE_LIMITS:
+                responsive.set_pane_width(name, None)
+            shell.use_prefs(app.prefs)
+            assert shell.sidebar.width == 400 and shell.side_panel.control.width == 676
+            # a double click on a handle puts that pane back to its default
+            sidebar_handle.on_double_tap(None)
+            assert shell.sidebar.width == 340
+            assert app.prefs.get("pane_widths") == {"side_panel": 676}
+        finally:
+            await _UF._stop(app)
+
+    asyncio.run(scenario())
