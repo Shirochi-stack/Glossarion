@@ -45,6 +45,29 @@ LOCAL_PROVIDER = "halgakos_local"
 LOCAL_PROVIDERS = ("halgakos_local", "halgakos-local")
 LOCAL_VOICE = "halgakos"
 LOCAL_ENGINE_PACKAGE = "faster-qwen3-tts==0.5.4"
+#: "Install and read" downloads Qwen's own Qwen3-TTS package (the CPU engine) and the packages its modules import
+#: into an external folder (:func:`engine_dir`), only those the app cannot import already: (distribution, version,
+#: import name). qwen-tts's exact pins (transformers==4.57.3, accelerate==1.12.0, gradio for its demo page) are not
+#: followed: the app's transformers runs it. scikit-learn, a librosa requirement, is never imported on this path.
+LOCAL_ENGINE_WHEELS = (
+    ("qwen-tts", "0.1.1", "qwen_tts"),
+    ("librosa", "1.0.1", "librosa"),
+    ("numba", "0.68.1", "numba"),
+    ("llvmlite", "0.50.0", "llvmlite"),
+    ("soxr", "1.2.0", "soxr"),
+    ("sox", "1.5.0", "sox"),
+    ("pooch", "1.9.0", "pooch"),
+    ("platformdirs", "4.3.8", "platformdirs"),
+    ("lazy_loader", "0.4", "lazy_loader"),
+    ("decorator", "5.2.1", "decorator"),
+    ("joblib", "1.5.3", "joblib"),
+    ("msgpack", "1.1.1", "msgpack"),
+    ("einops", "0.8.1", "einops"),
+    ("soundfile", "0.13.1", "soundfile"),
+    ("scipy", "1.17.1", "scipy"),
+    ("onnxruntime", "1.24.4", "onnxruntime"),
+)
+LOCAL_ENGINE_DIRNAME = "voice_engine"
 LOCAL_ENGINE_MODULE = "halgakos_local_voice"
 #: (Hugging Face model id, label, download size in GB). The 1.7B model is the Halgakos AI default.
 LOCAL_MODELS = (
@@ -204,13 +227,46 @@ def _has_module(name) -> bool:
         return False
 
 
+def engine_dir() -> str:
+    """The external speech-engine folder, beside the manga models (RT-DETR's ``models`` folder; on phones
+    ``<data>/models``): ``<models>/voice_engine/<python tag>-<platform>``. Nothing in it ships with a build."""
+    try:
+        import manga_models
+        root = manga_models.cache_dir("BUBBLE_CACHE_DIR")
+    except Exception:
+        root = "models"
+    tag = f"cp{sys.version_info[0]}{sys.version_info[1]}-{sys.platform}-{_machine()}"
+    return os.path.join(os.path.abspath(os.path.expanduser(root)), LOCAL_ENGINE_DIRNAME, tag)
+
+
+def _machine() -> str:
+    import platform
+    return (platform.machine() or "unknown").lower()
+
+
+def use_engine_dir() -> str:
+    """Put the external engine folder on ``sys.path`` (after the app's own packages, which keep priority)."""
+    folder = engine_dir()
+    if os.path.isdir(folder) and folder not in sys.path:
+        sys.path.append(folder)
+        importlib.invalidate_caches()
+    return folder
+
+
+def engine_installable() -> bool:
+    """"Install and read" can fetch the speech engine here: ``packaging`` picks the wheels (every desktop build and
+    source run has it through transformers)."""
+    return _has_module("packaging")
+
+
 def local_voice_status() -> dict:
-    """``{'offered', 'ready', 'engine', 'reason'}``.
+    """``{'offered', 'ready', 'installable', 'engine', 'reason'}``.
 
     ``offered``: the popup shows the choice (not a phone, the build ships the voice clip, torch is importable).
-    ``ready``: a speech engine is importable too (faster-qwen3-tts, or the qwen-tts package it is built on);
-    otherwise ``reason`` says what is missing. Nothing heavy is imported here (``find_spec`` only)."""
-    status = {"offered": False, "ready": False, "engine": "", "reason": ""}
+    ``ready``: a speech engine is importable too (faster-qwen3-tts, or the qwen-tts package it is built on).
+    ``installable``: no engine yet, but "Install and read" installs it first (:func:`install_local_engine`).
+    ``reason`` says what happens or what is missing. Nothing heavy is imported here (``find_spec`` only)."""
+    status = {"offered": False, "ready": False, "installable": False, "engine": "", "reason": ""}
     if str(os.environ.get(LOCAL_DISABLE_ENV, "1")).strip().lower() in ("0", "false", "no", "off"):
         status["reason"] = "turned off"
         return status
@@ -224,16 +280,180 @@ def local_voice_status() -> dict:
         status["reason"] = "this build does not include PyTorch"
         return status
     status["offered"] = True
+    use_engine_dir()
     if _has_module("faster_qwen3_tts"):
         status.update(ready=True, engine="faster_qwen3_tts")
     elif _has_module("qwen_tts"):
         status.update(ready=True, engine="qwen_tts")
+    elif engine_installable():
+        status.update(installable=True, reason=(
+            "Install and read downloads the speech engine first (Qwen's qwen-tts and its audio packages, about "
+            "150 MB, into a separate folder beside the manga models; nothing else changes)."))
     else:
-        status["reason"] = (f"The speech engine is not installed in this Python: run  pip install "
-                            f"{LOCAL_ENGINE_PACKAGE}  and start Glossarion again.")
+        status["reason"] = "The speech engine (qwen-tts) cannot be downloaded here: this build lacks 'packaging'."
     return status
 
 
 def local_voice_module():
     """The local engine (``halgakos_local_voice``); imported by name so the phone bundle never collects torch."""
     return importlib.import_module(LOCAL_ENGINE_MODULE)
+
+
+def _torch_version() -> str:
+    try:
+        import importlib.metadata as metadata
+        return metadata.version("torch")
+    except Exception:
+        import torch   # a compiled build may carry no metadata for it
+        return str(torch.__version__)
+
+
+def _http_get(url, timeout=60, method="GET"):
+    import urllib.request
+    request = urllib.request.Request(url, headers={"User-Agent": "Glossarion"}, method=method)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def _pypi_files(name, version):
+    """``[(filename, url, sha256)]`` of one PyPI release (wheels and the sdist)."""
+    import json
+    with _http_get(f"https://pypi.org/pypi/{name}/{version}/json") as response:
+        data = json.load(response)
+    return [(f["filename"], f["url"], (f.get("digests") or {}).get("sha256", "")) for f in data.get("urls", [])]
+
+
+def _pytorch_cpu_files(name, version):
+    """``[(filename, url, '')]`` from PyTorch's CPU index (Linux CPU torch needs the CPU torchaudio build)."""
+    import re
+    base = "https://download.pytorch.org"
+    with _http_get(f"{base}/whl/cpu/{name}/") as response:
+        page = response.read().decode("utf-8", "replace")
+    files = []
+    for href in re.findall(r'href="([^"]+)"', page):
+        href = href.replace("&amp;", "&")
+        filename = href.split("/")[-1].split("#")[0]
+        if filename.startswith(f"{name}-{version}+cpu-"):
+            url = href if href.startswith("http") else base + href
+            sha = href.split("#sha256=")[-1] if "#sha256=" in href else ""
+            files.append((filename.replace("%2B", "+"), url.split("#")[0], sha))
+    return files
+
+
+def _pick_wheel(files):
+    """The release file for this interpreter: the best-matching wheel (``packaging.tags.sys_tags`` order), else the
+    sdist (pure-Python packages without a wheel)."""
+    from packaging.tags import sys_tags
+    from packaging.utils import parse_wheel_filename
+    rank = {str(tag): i for i, tag in enumerate(sys_tags())}
+    best = None
+    for filename, url, sha in files:
+        if not filename.endswith(".whl"):
+            continue
+        try:
+            tags = parse_wheel_filename(filename.replace("%2B", "+"))[3]
+        except Exception:
+            continue
+        score = min((rank[str(tag)] for tag in tags if str(tag) in rank), default=None)
+        if score is not None and (best is None or score < best[0]):
+            best = (score, filename, url, sha)
+    if best:
+        return best[1:]
+    sdists = [f for f in files if f[0].endswith((".tar.gz", ".zip"))]
+    return sdists[0] if sdists else None
+
+
+def _engine_wheels():
+    """``[(distribution, version, import name)]`` still missing here (each is fetched only when its module cannot be
+    imported from the app or the engine folder); torchaudio follows the installed torch."""
+    wanted = list(LOCAL_ENGINE_WHEELS) + [("torchaudio", _torch_version().split("+")[0], "torchaudio")]
+    return [item for item in wanted if not _has_module(item[2])]
+
+
+def _download(url, target, sha256, on_bytes):
+    import hashlib
+    digest = hashlib.sha256()
+    with _http_get(url, timeout=120) as response, open(target, "wb") as out:
+        while True:
+            block = response.read(1 << 20)
+            if not block:
+                break
+            out.write(block)
+            digest.update(block)
+            on_bytes(len(block))
+    if sha256 and digest.hexdigest() != sha256.lower():
+        raise RuntimeError(f"{os.path.basename(target)} did not match its published checksum.")
+
+
+def _unpack(archive, folder, import_name):
+    """A wheel unpacks as is; an sdist contributes only its top-level ``import_name`` package."""
+    if archive.endswith(".whl"):
+        import zipfile
+        with zipfile.ZipFile(archive) as wheel:
+            wheel.extractall(folder)
+        return
+    import tarfile
+    with tarfile.open(archive) as sdist:
+        for member in sdist.getmembers():
+            parts = member.name.split("/")
+            if len(parts) > 2 and parts[1] == import_name and member.isfile() and ".." not in parts:
+                member.name = "/".join(parts[1:])
+                if hasattr(tarfile, "data_filter"):
+                    sdist.extract(member, folder, filter="data")
+                else:   # Python 3.10 without the 3.12 extraction filters
+                    sdist.extract(member, folder)
+
+
+def install_local_engine(progress=None, log=None) -> str:
+    """Download qwen-tts and the packages it imports that this app lacks into :func:`engine_dir` (no pip: compiled
+    builds have none, and the app's own packages are never touched). ``progress(done_bytes, total_bytes)``."""
+    import tempfile
+    if not engine_installable():
+        raise RuntimeError("The speech engine cannot be downloaded here: this build lacks 'packaging'.")
+    folder = engine_dir()
+    os.makedirs(folder, exist_ok=True)
+    use_engine_dir()
+    torch_version = _torch_version()
+    plan = []
+    for name, version, import_name in _engine_wheels():
+        if name == "torchaudio" and "+cpu" in torch_version and sys.platform.startswith("linux"):
+            files = _pytorch_cpu_files(name, version)
+        else:
+            files = _pypi_files(name, version)
+        picked = _pick_wheel(files)
+        if picked is None:
+            raise RuntimeError(f"No {name} {version} download fits this computer.")
+        plan.append((name, import_name, picked))
+    sizes = {}
+    for name, _import_name, (filename, url, _sha) in plan:
+        try:
+            with _http_get(url, method="HEAD") as response:
+                sizes[name] = int(response.headers.get("Content-Length") or 0)
+        except Exception:
+            sizes[name] = 0
+    total = max(1, sum(sizes.values()))
+    done = [0]
+
+    def on_bytes(count):
+        done[0] += count
+        if progress is not None:
+            progress(done[0], -total)   # negative total: the engine download (the model download comes next)
+
+    with tempfile.TemporaryDirectory(prefix="glossarion-voice-") as scratch:
+        for name, import_name, (filename, url, sha) in plan:
+            if log:
+                log(f"Downloading {filename}")
+            target = os.path.join(scratch, filename)
+            _download(url, target, sha, on_bytes)
+            _unpack(target, folder, import_name)
+    importlib.invalidate_caches()
+    if not _has_module("qwen_tts"):
+        raise RuntimeError(f"The speech engine was downloaded to {folder} but qwen_tts still cannot be imported.")
+    return "qwen_tts"
+
+
+def install_local_voice(model_id=LOCAL_DEFAULT_MODEL, progress=None, log=None):
+    """Everything "Install and read" needs: the speech engine when it is missing (``progress(done, -total)``: the
+    engine's bytes), then the model download (``halgakos_local_voice.install``, ``progress(done, total)``)."""
+    if not local_voice_status().get("ready"):
+        install_local_engine(progress, log)
+    return local_voice_module().install(model_id, progress=progress)

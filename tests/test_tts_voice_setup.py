@@ -68,10 +68,11 @@ def test_adding_an_entry_enables_the_pool_puts_it_first_and_does_not_duplicate()
 @pytest.fixture
 def gate(monkeypatch, tmp_path):
     """find_spec answers from ``present``; the asset roots point at a temp folder with (or without) the clip."""
-    present = {'torch', 'faster_qwen3_tts'}
+    present = {'torch', 'faster_qwen3_tts', 'packaging'}
     monkeypatch.setattr(setup, '_has_module', lambda name: name in present)
     monkeypatch.setattr(setup, '_is_phone', lambda: False)
     monkeypatch.delenv(setup.LOCAL_DISABLE_ENV, raising=False)
+    monkeypatch.setenv('BUBBLE_CACHE_DIR', str(tmp_path / 'models'))
     root = tmp_path / 'app'
     (root / 'local_voice').mkdir(parents=True)
     (root / 'local_voice' / 'halgakos.wav').write_bytes(b'RIFF')
@@ -91,7 +92,11 @@ def test_the_local_voice_falls_back_to_qwen_tts_and_explains_a_missing_engine(ga
     assert setup.local_voice_status()['engine'] == 'qwen_tts'
     present.discard('qwen_tts')
     status = setup.local_voice_status()
-    assert status['offered'] and not status['ready'] and 'faster-qwen3-tts==0.5.4' in status['reason']
+    assert status['offered'] and not status['ready'] and status['installable']
+    assert 'downloads the speech engine' in status['reason']
+    present.discard('packaging')
+    status = setup.local_voice_status()
+    assert status['offered'] and not status['installable'] and 'packaging' in status['reason']
 
 
 def test_the_local_voice_is_never_offered_without_torch_on_phones_or_lite_builds(gate, monkeypatch):
@@ -107,6 +112,94 @@ def test_the_local_voice_is_never_offered_without_torch_on_phones_or_lite_builds
     monkeypatch.setattr(setup, '_is_phone', lambda: False)
     monkeypatch.setenv(setup.LOCAL_DISABLE_ENV, '0')
     assert not setup.local_voice_status()['offered']
+
+
+# ---- the external speech-engine folder ---------------------------------------------------------------------
+
+def test_the_engine_folder_sits_beside_the_manga_models(monkeypatch, tmp_path):
+    monkeypatch.setenv('BUBBLE_CACHE_DIR', str(tmp_path / 'models'))
+    folder = setup.engine_dir()
+    assert folder.startswith(str(tmp_path / 'models' / 'voice_engine'))
+    assert f"cp{sys.version_info[0]}{sys.version_info[1]}" in os.path.basename(folder)
+
+
+def test_the_wheel_for_this_interpreter_wins_and_an_sdist_is_the_fallback():
+    from packaging.tags import sys_tags
+    best = next(iter(sys_tags()))
+    files = [("pkg-1.0-cp27-cp27m-win32.whl", "u1", ""),
+             (f"pkg-1.0-{best.interpreter}-{best.abi}-{best.platform}.whl", "u2", ""),
+             ("pkg-1.0-py3-none-any.whl", "u3", ""),
+             ("pkg-1.0.tar.gz", "u4", "")]
+    assert setup._pick_wheel(files)[1] == "u2"
+    assert setup._pick_wheel(files[2:])[1] == "u3"
+    assert setup._pick_wheel([files[0], files[3]])[1] == "u4"
+    assert setup._pick_wheel([files[0]]) is None
+
+
+def test_only_modules_the_app_lacks_are_fetched_and_torchaudio_follows_torch(monkeypatch):
+    present = {'numpy', 'scipy', 'librosa'}
+    monkeypatch.setattr(setup, '_has_module', lambda name: name in present)
+    monkeypatch.setattr(setup, '_torch_version', lambda: '2.11.0+cpu')
+    wanted = {name: version for name, version, _module in setup._engine_wheels()}
+    assert 'scipy' not in wanted and 'librosa' not in wanted and wanted['qwen-tts'] == '0.1.1'
+    assert wanted['torchaudio'] == '2.11.0'
+
+
+def test_the_engine_installs_into_its_folder_without_pip(monkeypatch, tmp_path):
+    import io
+    import tarfile
+    import zipfile
+    monkeypatch.setenv('BUBBLE_CACHE_DIR', str(tmp_path / 'models'))
+    monkeypatch.setattr(setup, '_torch_version', lambda: '2.11.0')
+    monkeypatch.setattr(setup, 'LOCAL_ENGINE_WHEELS', (('fake-engine', '1.0', 'fake_engine_mod'),
+                                                         ('fakesdist', '2.0', 'fakesdist_mod')))
+    sources = tmp_path / 'pypi'
+    sources.mkdir()
+    with zipfile.ZipFile(sources / 'fake_engine-1.0-py3-none-any.whl', 'w') as wheel:
+        wheel.writestr('fake_engine_mod/__init__.py', 'VALUE = 1\n')
+    with tarfile.open(sources / 'fakesdist-2.0.tar.gz', 'w:gz') as sdist:
+        data = b'VALUE = 2\n'
+        info = tarfile.TarInfo('fakesdist-2.0/fakesdist_mod/__init__.py')
+        info.size = len(data)
+        sdist.addfile(info, io.BytesIO(data))
+        info = tarfile.TarInfo('fakesdist-2.0/setup.py')
+        info.size = 0
+        sdist.addfile(info, io.BytesIO(b''))
+    files = {'fake-engine': [('fake_engine-1.0-py3-none-any.whl', 'fake-engine', '')],
+             'fakesdist': [('fakesdist-2.0.tar.gz', 'fakesdist', '')],
+             'torchaudio': [('torchaudio-2.11.0-py3-none-any.whl', 'torchaudio', '')]}
+    monkeypatch.setattr(setup, '_pypi_files', lambda name, version: files[name])
+    real_has = setup._has_module
+    monkeypatch.setattr(setup, '_has_module',
+                        lambda name: True if name in ('torchaudio', 'packaging', 'qwen_tts') else real_has(name))
+    picked = {'fake-engine': sources / 'fake_engine-1.0-py3-none-any.whl',
+              'fakesdist': sources / 'fakesdist-2.0.tar.gz'}
+
+    def download(url, target, sha, on_bytes):
+        data = picked[url].read_bytes()
+        Path(target).write_bytes(data)
+        on_bytes(len(data))
+
+    monkeypatch.setattr(setup, '_download', download)
+
+    class NoSize:
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(setup, '_http_get', lambda url, **kw: NoSize())
+    seen = []
+    setup.install_local_engine(lambda done, total: seen.append((done, total)))
+    folder = Path(setup.engine_dir())
+    assert (folder / 'fake_engine_mod' / '__init__.py').read_text() == 'VALUE = 1\n'
+    assert (folder / 'fakesdist_mod' / '__init__.py').read_text() == 'VALUE = 2\n'
+    assert not (folder / 'setup.py').exists()       # an sdist adds only its package
+    assert str(folder) in sys.path and seen and all(total < 0 for _done, total in seen)
+    sys.path.remove(str(folder))
 
 
 def test_the_source_tree_ships_the_reference_clip():
@@ -516,6 +609,34 @@ def test_the_popup_installs_the_local_voice_and_reads_with_it(tmp_path, qt_clean
         entry = dialog._config['tts_keys'][0]
         assert installed == ['Qwen/Qwen3-TTS-12Hz-0.6B-Base'] and entry['model'] == installed[0]
         assert entry['tts_provider'] == 'halgakos_local' and entry['tts_voice'] == 'halgakos' and entry['enabled']
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_a_downloadable_engine_keeps_install_and_read_and_shows_its_download(tmp_path, qt_cleanup, monkeypatch):
+    import reader_tts_ui as rtu
+    labels = []
+    real_init = rtu.TtsSetupDialog.__init__
+
+    def init(self, parent=None, **kw):
+        def installer(model_id, progress):
+            progress(5 * 1024 ** 2, -(40 * 1024 ** 2))   # the speech engine first (a negative total)
+            labels.append(model_id)
+        kw['installer'] = installer
+        real_init(self, parent, **kw)
+
+    monkeypatch.setattr(rtu.TtsSetupDialog, '__init__', init)
+    dialog = _text_reader(tmp_path)
+    try:
+        popup = _open_setup(dialog, monkeypatch, {'offered': True, 'ready': False, 'installable': True,
+                                                  'reason': 'downloads the speech engine'})
+        assert popup.local_btn.isEnabled()
+        seen = []
+        popup._progress.connect(lambda done, total: seen.append(popup.local_label.text()))
+        popup.local_btn.click()
+        assert _wait(lambda: labels and not popup.isVisible())
+        assert seen and 'speech engine' in seen[0] and '5 of 40 MB' in seen[0]
     finally:
         dialog._tts_shutdown()
         dialog.deleteLater()

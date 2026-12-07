@@ -155,7 +155,8 @@ class TtsSetupDialog(QDialog):
     """"Choose a voice": shown when read-aloud starts on a chapter with no audio of its own and no TTS model set.
 
     ``inworld_chosen(key)``, ``local_installed(model_id)`` and ``other_chosen()`` tell the reader what to do;
-    ``installer(model_id, progress)`` downloads the local model (``halgakos_local_voice.install``; tests pass a fake)."""
+    ``installer(model_id, progress)`` installs the speech engine when it is missing and downloads the local model
+    (``tts_voice_setup.install_local_voice``; tests pass a fake)."""
 
     inworld_chosen = Signal(str)
     local_installed = Signal(str)
@@ -233,7 +234,7 @@ class TtsSetupDialog(QDialog):
             self.local_label.setStyleSheet("color: #999; font-size: 9pt;")
             self.local_label.setVisible(bool(self.local_status.get('reason')))
             box.addWidget(self.local_label)
-            if not self.local_status.get('ready'):
+            if not (self.local_status.get('ready') or self.local_status.get('installable')):
                 self.local_btn.setEnabled(False)
 
         # 3. another model
@@ -294,14 +295,14 @@ class TtsSetupDialog(QDialog):
         self.local_progress.show()
         self.local_label.setText(f"Downloading {model_id}…")
         self.local_label.show()
-        installer = self.installer or (lambda mid, progress: tts_voice_setup.local_voice_module().install(
+        installer = self.installer or (lambda mid, progress: tts_voice_setup.install_local_voice(
             mid, progress=progress))
 
         def work():
             try:
                 installer(model_id, lambda done, total: self._progress.emit(float(done), float(total)))
             except Exception as exc:
-                self._install_done.emit(model_id, f"The download failed: {exc}")
+                self._install_done.emit(model_id, f"The install failed: {exc}")
                 return
             self._install_done.emit(model_id, "")
 
@@ -309,9 +310,13 @@ class TtsSetupDialog(QDialog):
 
     @Slot(float, float)
     def _on_progress(self, done, total):
-        if self.local_progress is None or total <= 0:
+        if self.local_progress is None or total == 0:
             return
-        self.local_progress.setValue(int(min(1.0, done / total) * 1000))
+        self.local_progress.setValue(int(min(1.0, done / abs(total)) * 1000))
+        if total < 0:   # the speech engine (a negative total), before the model
+            self.local_label.setText(f"Downloading the speech engine… {done / 1024 ** 2:.0f} of "
+                                     f"{-total / 1024 ** 2:.0f} MB")
+            return
         self.local_label.setText(f"Downloading… {done / 1024 ** 3:.2f} of about {total / 1024 ** 3:.1f} GB")
 
     @Slot(str, str)

@@ -159,6 +159,29 @@ def test_a_missing_engine_disables_the_local_choice_with_the_reason(tmp_path):
     asyncio.run(scenario())
 
 
+def test_a_downloadable_engine_keeps_the_button_and_shows_the_engine_download(tmp_path):
+    seen = []
+
+    def installer(model_id, progress):
+        progress(5 * 1024 ** 2, -(40 * 1024 ** 2))     # the speech engine first (a negative total)
+        seen.append(tts.setup.local_label.value)
+        progress(1, 2)
+
+    async def scenario():
+        nonlocal tts
+        tts, state, store, tasks = _tts(tmp_path, installer=installer, status={
+            "offered": True, "ready": False, "installable": True, "reason": "downloads the speech engine"})
+        await tts.play_pause()
+        assert not tts.setup.local_button.disabled
+        tts.setup.local_button.on_click(None)
+        assert await _until(lambda: tts.setup is None)
+        assert seen and "speech engine" in seen[0] and "5 of 40 MB" in seen[0]
+        tts.dispose()
+
+    tts = None
+    asyncio.run(scenario())
+
+
 def test_not_now_and_the_key_pool_redirect(tmp_path):
     async def scenario():
         tts, state, store, tasks = _tts(tmp_path)

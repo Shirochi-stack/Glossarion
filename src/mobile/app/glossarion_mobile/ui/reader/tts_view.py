@@ -143,8 +143,8 @@ class ReaderAudioPlayer:
 class TtsSetupDialog:
     """"Choose a voice" (``dialog``: an ``ft.AlertDialog``). The reader's choice comes back through ``on_inworld(key)``,
     ``on_local(model_id)`` (after the download), ``on_other()`` and ``on_cancel()``. ``run_io(fn, *args)`` runs the
-    download off the UI loop, ``post`` brings its progress back, ``installer(model_id, progress)`` downloads
-    (``halgakos_local_voice.install``; tests pass a fake)."""
+    download off the UI loop, ``post`` brings its progress back, ``installer(model_id, progress)`` installs the speech
+    engine when it is missing and downloads (``tts_voice_setup.install_local_voice``; tests pass a fake)."""
 
     def __init__(self, *, on_inworld: Callable[[str], Any], on_local: Callable[[str], Any],
                  on_other: Callable[[], Any], on_cancel: Callable[[], Any], spawn: Callable[[Any], Any],
@@ -181,7 +181,8 @@ class TtsSetupDialog:
                          for mid, label, size in tts_voice_setup.LOCAL_MODELS])
             self.local_button = ft.FilledTonalButton(
                 content="Install and read", on_click=lambda e=None: self.install_local(),
-                disabled=not self.local_status.get("ready"), key="reader-tts-setup-local")
+                disabled=not (self.local_status.get("ready") or self.local_status.get("installable")),
+                key="reader-tts-setup-local")
             self.local_progress = ft.ProgressBar(value=0, visible=False, key="reader-tts-setup-progress")
             reason = str(self.local_status.get("reason") or "")
             self.local_label = ft.Text(reason, theme_style=small, color=ft.Colors.ON_SURFACE_VARIANT,
@@ -228,7 +229,7 @@ class TtsSetupDialog:
         self.local_label.value = f"Downloading {model_id}…"
         self.local_label.visible = True
         self.update(self.local_button, self.model_choice, self.cancel_button, self.local_progress, self.local_label)
-        installer = self.installer or (lambda mid, progress: tts_voice_setup.local_voice_module().install(
+        installer = self.installer or (lambda mid, progress: tts_voice_setup.install_local_voice(
             mid, progress=progress))
 
         def progress(done: float, total: float) -> None:
@@ -239,7 +240,7 @@ class TtsSetupDialog:
                 await self.run_io(installer, model_id, progress)
             except Exception as exc:
                 self.installing = False
-                self.local_label.value = f"The download failed: {exc}"
+                self.local_label.value = f"The install failed: {exc}"
                 for control in (self.local_button, self.model_choice, self.cancel_button):
                     control.disabled = False
                 self.local_progress.visible = False
@@ -252,9 +253,14 @@ class TtsSetupDialog:
         self.spawn(run())
 
     def _progress(self, done: float, total: float) -> None:
-        if self.local_progress is None or total <= 0:
+        if self.local_progress is None or total == 0:
             return
-        self.local_progress.value = min(1.0, done / total)
+        self.local_progress.value = min(1.0, done / abs(total))
+        if total < 0:   # the speech engine (a negative total), before the model
+            self.local_label.value = (f"Downloading the speech engine… {done / 1024 ** 2:.0f} of "
+                                      f"{-total / 1024 ** 2:.0f} MB")
+            self.update(self.local_progress, self.local_label)
+            return
         self.local_label.value = f"Downloading… {done / 1024 ** 3:.2f} of about {total / 1024 ** 3:.1f} GB"
         self.update(self.local_progress, self.local_label)
 

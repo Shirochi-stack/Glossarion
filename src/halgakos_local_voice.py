@@ -117,10 +117,41 @@ def _mono(audio):
     return np.ascontiguousarray(np.asarray(audio, dtype=np.float32).reshape(-1))
 
 
+def _import_sox_quietly():
+    """qwen_tts imports ``sox`` (used only by its 25 Hz tokenizer; the 12 Hz models here never call SoX), and ``sox``
+    probes for the SoX program on import with ``os.popen('sox -h')``: a console window flashes in a windowed build
+    and a warning is logged. Import it with that one probe answered "not found"."""
+    import io
+    import sys
+    if "sox" in sys.modules:
+        return
+    real_popen = os.popen
+
+    def popen(command, *args, **kwargs):
+        if str(command).strip().startswith("sox "):
+            return io.StringIO("")
+        return real_popen(command, *args, **kwargs)
+
+    import logging
+    sox_log = logging.getLogger("sox")   # sox sets its own level on import: a filter drops the probe's warning
+    quiet = logging.Filter("sox.never")
+    os.popen = popen
+    sox_log.addFilter(quiet)
+    try:
+        import sox  # noqa: F401
+    except ImportError:
+        pass
+    finally:
+        os.popen = real_popen
+        sox_log.removeFilter(quiet)
+
+
 class _Voice:
     def __init__(self, model_id, reference):
         import torch
 
+        setup.use_engine_dir()   # the downloaded engine (tts_voice_setup.install_local_engine) lives outside the app
+        _import_sox_quietly()
         self.model_id = model_id
         self.fast = False
         if torch.cuda.is_available():
