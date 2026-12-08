@@ -14301,6 +14301,44 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             return
         QMessageBox.warning(self._auth_prompt_parent(), "OpenCode Antigravity", err)
 
+    def _ocagy_logout_clicked(self):
+        """Log out of every OpenCode Antigravity account after asking (Connect's right-click, Signed-In
+        Sessions); the OCAGY button itself only adds accounts."""
+        count = self._ocagy_current_account_count()
+        if not count:
+            return
+        noun = "account" if count == 1 else f"all {count} accounts"
+        reply = QMessageBox.question(
+            self._auth_prompt_parent(), "OpenCode Antigravity",
+            f"Log out of {noun} of OpenCode Antigravity (ocagy/)?\n\n"
+            "This removes them from the opencode-antigravity-auth plugin; OpenCode's other providers stay signed in.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self._stop_ocagy_login_poll()
+        self.ocagy_login_btn.setEnabled(False)
+        self.ocagy_login_btn.setText("⏳ Logging out…")
+
+        def worker():
+            try:
+                from ocagy_cli import logout
+                removed = logout()
+                self._ocagy_logout_result = f"🔓 OpenCode Antigravity: logged out of {removed} account(s)"
+            except Exception as exc:
+                self._ocagy_logout_result = f"❌ OpenCode Antigravity logout failed: {exc}"
+            QMetaObject.invokeMethod(self, "_ocagy_logout_finished", Qt.QueuedConnection)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def _ocagy_logout_finished(self):
+        self._ocagy_status_data = {}
+        getattr(self, '_auth_status_cache', {}).pop(('ocagy', 0), None)
+        self.ocagy_login_btn.setEnabled(True)
+        self._update_ocagy_login_status()
+        self.append_log(getattr(self, '_ocagy_logout_result', '') or "OpenCode Antigravity logout finished.")
+
     def _show_ocagy_install_dialog(self):
         """Show copyable Windows setup commands instead of executable search paths."""
         from ocagy_cli import (

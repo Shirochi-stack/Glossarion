@@ -208,3 +208,87 @@ def test_new_module_is_in_every_spec():
                 lists[node.targets[0].id] = _ast.literal_eval(node.value)
         assert ('auth_sessions_tab.py', '.') in lists['app_files'], spec.name
         assert 'auth_sessions_tab' in lists['app_modules'], spec.name
+
+
+# ---- ocagy/ (owner 2026-12-08: "ocagy/ is missing from the sign in sessions here. add it. same for welcome screen")
+
+def test_owner_button_text_signed_in():
+    from welcome_model_page import owner_text_signed_in
+    assert owner_text_signed_in('✅ ChatGPT #1')
+    assert owner_text_signed_in('➕ OCAGY (2)')
+    assert not owner_text_signed_in('➕ OCAGY (0)')
+    assert not owner_text_signed_in('🔐 OCAGY Login')
+    assert not owner_text_signed_in('⏳ Opening OpenCode…')
+
+
+def test_connect_grid_signs_in_and_out_of_ocagy(qapp):
+    from PySide6.QtWidgets import QComboBox, QPushButton
+    from welcome_model_page import SIGN_INS, WelcomeModelPage
+    assert ('ocagy', 'OCAGY', 'ocagy/', 'ocagy_login_btn', '_ocagy_login_clicked') in SIGN_INS
+    combo = QComboBox()
+    combo.setEditable(True)
+    calls = []
+    owner_button = QPushButton('🔐 OCAGY Login')
+    owner = SimpleNamespace(config={}, model_combo=combo, _model_all_values=['ocagy/gemini-3-flash-high'],
+                            ocagy_login_btn=owner_button,
+                            _ocagy_login_clicked=lambda: calls.append('login'),
+                            _ocagy_logout_clicked=lambda: calls.append('logout'))
+    page = WelcomeModelPage(owner)
+    try:
+        page.sign_in('ocagy')
+        assert calls == ['login'] and combo.currentText() == 'ocagy/gemini-3-flash-high'
+        assert not page.log_out('ocagy')  # not signed in: nothing to log out of
+        owner_button.setText('➕ OCAGY (2)')
+        page._mirror_sign_ins()
+        assert page.sign_in_buttons['ocagy'].text() == '✓ OCAGY'
+        page.sign_in('ocagy')  # signed in: picks the route, does not open another login
+        assert calls == ['login']
+        assert page.log_out('ocagy') and calls == ['login', 'logout']
+    finally:
+        page._status_timer.stop()
+        page.deleteLater()
+        combo.deleteLater()
+        owner_button.deleteLater()
+        qapp.processEvents()
+
+
+def test_sessions_tab_ocagy_card_signs_out(qapp):
+    from auth_sessions_tab import SESSION_PROVIDERS, SignedInSessionsTab
+    calls = []
+    main = SimpleNamespace(model_var='ocagy/gemini-3-flash-high', config={},
+                           _ocagy_login_clicked=lambda: calls.append('login'),
+                           _ocagy_logout_clicked=lambda: calls.append('logout'))
+    tab = SignedInSessionsTab(main, providers=[p for p in SESSION_PROVIDERS if p.key == 'ocagy'])
+    tab.refresh = lambda: None
+    try:
+        card = tab.cards['ocagy']
+        tab._loading = True
+        tab._apply_statuses({'ocagy': []})
+        assert card.sign_out_button.isHidden()
+        tab._apply_statuses({'ocagy': [{'slot': None, 'signed_in': True, 'detail': 'a@example.com'}]})
+        assert not card.sign_out_button.isHidden()
+        assert '● Active' in ' '.join(_labels(card))
+        card.add_button.click()
+        card.sign_out_button.click()
+        assert calls == ['login', 'logout']
+    finally:
+        tab.deleteLater()
+        qapp.processEvents()
+
+
+def test_ocagy_logout_empties_the_plugin_account_store(monkeypatch, tmp_path):
+    import ocagy_cli
+    store = {'version': 3, 'accounts': [{'email': 'a@example.com'}, {'email': 'b@example.com'}],
+             'activeIndex': 1, 'activeIndexByFamily': {'gemini': 1}}
+    written = []
+    monkeypatch.setattr(ocagy_cli, '_load_account_store', lambda: (tmp_path / 'antigravity-accounts.json', store))
+    monkeypatch.setattr(ocagy_cli, '_write_private_json', lambda path, payload: written.append(payload))
+    assert ocagy_cli.logout() == 2
+    assert written == [{'version': 3, 'accounts': [], 'activeIndex': 0, 'activeIndexByFamily': {}}]
+    monkeypatch.setattr(ocagy_cli, '_load_account_store', lambda: (tmp_path / 'x.json', {}))
+    assert ocagy_cli.logout() == 0 and len(written) == 1
+
+
+def test_main_window_has_the_ocagy_logout_handler():
+    source = (SRC / 'translator_gui.py').read_text(encoding='utf-8-sig')
+    assert 'def _ocagy_logout_clicked(self):' in source and 'def _ocagy_logout_finished(self):' in source

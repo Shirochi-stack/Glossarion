@@ -2097,6 +2097,21 @@ def get_account_summary() -> Dict[str, Any]:
     return _account_summary()
 
 
+def logout() -> int:
+    """Sign out of every OpenCode Antigravity account: empty the plugin's encrypted account store (OpenCode's
+    other providers stay signed in). Returns how many accounts were removed."""
+    path, payload = _load_account_store()
+    accounts = payload.get("accounts") if isinstance(payload, dict) else None
+    if not accounts:
+        return 0
+    payload = dict(payload, accounts=[])
+    for key, value in list(payload.items()):
+        if key.startswith("activeIndex"):  # the plugin's pointers into the account list
+            payload[key] = {} if isinstance(value, dict) else 0
+    _write_private_json(path, payload)
+    return len(accounts)
+
+
 def _load_account_store() -> Tuple[Path, Dict[str, Any]]:
     """Read the plugin account store used by the normal OpenCode profile."""
     path = _config_dir() / "antigravity-accounts.json"

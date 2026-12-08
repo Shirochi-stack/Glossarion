@@ -84,13 +84,16 @@ SIGN_INS = (
     ("authnan", "NanoGPT", "authnan/", "authnan_login_btn", "_authnan_login_clicked"),
     ("authds", "DeepSeek", "authds/", "authds_login_btn", "_authds_login_clicked"),
     ("autharena", "Arena", "autharena/", "autharena_login_btn", None),
+    ("ocagy", "OCAGY", "ocagy/", "ocagy_login_btn", "_ocagy_login_clicked"),
 )
 #: routes that work without an account: (label, model route prefix, the SIGN_INS login they reuse when signed in)
 KEYLESS = (("ChatGPT web chat", "authchatgpt/", "authgpt"), ("Google AI Mode", "search/gemini", "google"))
+#: sign-ins whose login button only adds accounts: Log out runs this main-window handler instead
+LOG_OUT_HANDLERS = {"ocagy": "_ocagy_logout_clicked"}
 #: the main window's login-status refreshers run when the page opens (cheap token-store reads)
 STATUS_REFRESHERS = ("_update_authgpt_login_status", "_update_authcd_login_status", "_update_authgrok_login_status",
                      "_update_authnan_login_status", "_update_authds_login_status",
-                     "_update_search_gemini_login_status")
+                     "_update_search_gemini_login_status", "_update_ocagy_login_status")
 #: API-key providers (``model_options`` catalog provider -> label), in the order the picker lists them
 API_KEY_PROVIDERS = (
     ("openai", "OpenAI"), ("anthropic", "Anthropic"), ("gemini", "Google Gemini"), ("deepseek", "DeepSeek"),
@@ -142,6 +145,15 @@ def wrap_tip(text: str) -> str:
     if not text or text.lstrip().startswith("<qt>"):
         return text
     return f"<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>{html.escape(text)}</p></qt>"
+
+
+def owner_text_signed_in(text: Any) -> bool:
+    """A main-window login button's text says signed in: "✅ ChatGPT", or "➕ OCAGY (2)" (accounts it adds to)."""
+    text = str(text or "")
+    if text.startswith("✅"):
+        return True
+    match = re.match(r"➕.*\((\d+)\)\s*$", text)
+    return bool(match and int(match.group(1)))
 
 
 def _label(text: str, role: Optional[str] = None, wrap: bool = False) -> QLabel:
@@ -492,7 +504,7 @@ class WelcomeModelPage(QWidget):
 
     def is_signed_in(self, key: str) -> bool:
         owner_button = self._owner_button(key)
-        return str(owner_button.text() if owner_button is not None else "").startswith("✅")
+        return owner_text_signed_in(owner_button.text() if owner_button is not None else "")
 
     def _owner_button(self, key: str) -> Optional[QPushButton]:
         attr = next(a for k, _l, _r, a, _h in SIGN_INS if k == key)
@@ -534,6 +546,11 @@ class WelcomeModelPage(QWidget):
         """Right-click > Log out on a signed-in provider (the main window's handler asks first)."""
         if not self.is_signed_in(key):
             return False
+        handler = LOG_OUT_HANDLERS.get(key)
+        if handler is not None:
+            getattr(self.owner, handler)()
+            self._mirror_sign_ins()
+            return True
         return self._run_owner_login(key)
 
     def _sign_in_menu(self, key: str, pos, button: Optional[QPushButton] = None, on_sign_in=None) -> None:
@@ -589,7 +606,7 @@ class WelcomeModelPage(QWidget):
             button = self.sign_in_buttons[key]
             owner_button = self._owner_button(key)
             text = str(owner_button.text() if owner_button is not None else "")
-            signed = text.startswith("✅")
+            signed = owner_text_signed_in(text)
             waiting = text.startswith("⏳")
             button.setText(("✓ " if signed else "⏳ " if waiting else "") + label)
             if owner_button is not None and owner_button.toolTip():

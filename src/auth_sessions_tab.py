@@ -261,6 +261,14 @@ class SignedInSessionsTab(QWidget):
             add.clicked.connect(lambda _=False, p=provider: self.add_account(p))
             head.addWidget(add)
             card.add_button = add
+        if provider.kind == 'pool' and hasattr(self.main, f'_{provider.key}_logout_clicked'):
+            out = QPushButton("Sign out")
+            out.setStyleSheet(SIGN_OUT_STYLE)
+            out.setToolTip("Log out of every account of this route (asks first)")
+            out.clicked.connect(lambda _=False, k=provider.key: self.sign_out_all(k))
+            out.hide()
+            head.addWidget(out)
+            card.sign_out_button = out
         box.addLayout(head)
         card.rows_box = QVBoxLayout()
         card.rows_box.setSpacing(4)
@@ -281,6 +289,8 @@ class SignedInSessionsTab(QWidget):
         active = self._active_slot(provider) if matched and isinstance(route, int) else route
         if provider.kind == 'pool' and not rows:
             rows = [{'slot': None, 'signed_in': False, 'detail': ''}]
+        if getattr(card, 'sign_out_button', None) is not None:
+            card.sign_out_button.setVisible(any(r['signed_in'] and not r.get('error') for r in rows))
         for row in rows:
             card.rows_box.addWidget(self._make_row(provider, row, matched, active))
 
@@ -342,6 +352,12 @@ class SignedInSessionsTab(QWidget):
             self.main._sign_in_session_slot(provider.key, row['slot'])
         else:
             getattr(self.main, f'_{provider.key}_login_clicked')()
+        QTimer.singleShot(500, self.refresh)
+
+    def sign_out_all(self, key):
+        """A pool route's own log-out handler (TranslatorGUI._<key>_logout_clicked asks first)."""
+        getattr(self.main, f'_{key}_logout_clicked')()
+        self._shown = None
         QTimer.singleShot(500, self.refresh)
 
     def add_account(self, provider):
