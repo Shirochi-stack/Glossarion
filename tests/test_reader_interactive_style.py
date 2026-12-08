@@ -610,3 +610,30 @@ def test_the_read_aloud_bar_takes_the_interactive_style_colours(tmp_path, monkey
         dialog.close()
         dialog.deleteLater()
         app.processEvents()
+
+
+@pytest.mark.parametrize("style", ["Classic Book", "Dark Fantasy"])
+def test_message_boxes_the_reader_opens_take_its_colours(tmp_path, monkeypatch, style):
+    """Owner report: a box over a cream style was the page colour under the app's white text, unreadable."""
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QLabel, QMessageBox, QWidget
+    app, epub_library, dialog = _reader(tmp_path, monkeypatch, {})
+    main = QWidget()
+    main.setStyleSheet("QWidget { background-color: #1e1e1e; color: white; } QLabel { color: white; }")
+    try:
+        dialog._on_style_preset_changed(style)
+        dialog._apply_reader_style()
+        pal = icp.reader_palette(icp.preset_stylesheet({}, style))
+        assert dialog.objectName() == "epubReaderDialog"
+        box = QMessageBox(QMessageBox.Question, "Read aloud", "Download it now?", QMessageBox.Yes | QMessageBox.No, dialog)
+        box.ensurePolished()
+        label = next(w for w in box.findChildren(QLabel) if w.text() == "Download it now?")
+        label.ensurePolished()
+        assert label.palette().color(label.foregroundRole()) == QColor(pal["fg"])
+        assert box.palette().color(box.backgroundRole()) == QColor(pal["bg"])
+        box.deleteLater()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        main.deleteLater()
+        app.processEvents()

@@ -947,6 +947,31 @@ def _parse_pt(pt_str) -> float:
         return 9.0
 
 
+def reader_dialog_sheet(bg, fg, border, button, hover, accent):
+    """The EPUB reader's own stylesheet: its background, and every ``QMessageBox`` / ``QInputDialog`` it parents in the
+    reader's colours (an interactive style's or the reader theme's), so a box over a light page is never pale text on
+    a pale panel. The reader itself is matched by its object name: a dialog of its own keeps the app's look."""
+    from interactive_css_presets import contrast
+    on_accent = contrast(accent)
+    boxes = ("QMessageBox", "QInputDialog")
+
+    def each(tail):
+        return ", ".join(f"{box} {tail}".strip() for box in boxes)
+
+    return (f"QDialog#epubReaderDialog {{ background: {bg}; }}"
+            f"{each('')} {{ background: {bg}; color: {fg}; }}"
+            f"{each('QLabel')} {{ color: {fg}; background: transparent; }}"
+            f"{each('QPushButton')} {{ background: {button}; color: {fg}; border: 1px solid {border}; "
+            f"border-radius: 4px; padding: 5px 14px; min-width: 72px; }}"
+            f"{each('QPushButton:hover')} {{ background: {hover}; }}"
+            f"{each('QPushButton:default')} {{ border: 1px solid {accent}; }}"
+            f"{each('QPushButton:pressed')} {{ background: {accent}; color: {on_accent}; }}"
+            f"{each('QLineEdit')}, {each('QPlainTextEdit')}, {each('QTextEdit')}, {each('QListView')} "
+            f"{{ background: {button}; color: {fg}; border: 1px solid {border}; border-radius: 3px; "
+            f"selection-background-color: {accent}; selection-color: {on_accent}; }}"
+            f"{each('QCheckBox')} {{ color: {fg}; background: transparent; }}")
+
+
 def _create_styled_checkbox(text: str = "", parent=None):
     """Build a QCheckBox styled identically to Other Settings / main GUI.
 
@@ -11752,6 +11777,7 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
                  initial_show_raw: bool | None = None,
                  toc_output_dir: str | None = None):
         super().__init__(parent)
+        self.setObjectName("epubReaderDialog")  # its own background rule (reader_dialog_sheet)
         self._config = config or {}
         self._workspace_manifest: dict = {}
         self._workspace_mode = False
@@ -13876,8 +13902,10 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
                     css + f"QTextBrowser {{ border-right: 1px solid {border}; }}")
             if self._reader_right is not None:
                 self._reader_right.setStyleSheet(css)
-        # Theme all surrounding containers
-        self.setStyleSheet(f"QDialog {{ background: {bg}; }}")
+        # Theme all surrounding containers, and the message boxes / input dialogs the reader opens (a plain QDialog
+        # rule reached them too: the page colour under the app's own text colour, unreadable on a light page)
+        accent = palette["accent"] if palette else t.get('link', border)
+        self.setStyleSheet(reader_dialog_sheet(bg, fg, border, button_bg, button_hover, accent))
         self._reader_stack.setStyleSheet(f"QStackedWidget {{ background: {bg}; border: none; }}")
         self._double_widget.setStyleSheet(f"background: {bg};")
         # Row styling notes:
