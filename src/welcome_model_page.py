@@ -58,18 +58,23 @@ class CurrentPageStack(QStackedWidget):
     def hasHeightForWidth(self) -> bool:
         return False
 
+def use_icon_path() -> str:
+    """The green-haired Halgakos of the Use buttons (ui_icons/use_button.png; the app icon when it is missing)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_icons", "use_button.png")
+    if not os.path.isfile(path):
+        from multi_api_key_manager import _halgakos_icon_path
+
+        path = _halgakos_icon_path()
+    return path
+
+
 def _use_button() -> QPushButton:
-    """A Use button: "Use" with the green-haired Halgakos (ui_icons/use_button.png) as its icon."""
+    """A Use button: "Use" with the green-haired Halgakos (:func:`use_icon_path`) as its icon."""
     button = QPushButton("Use")
     try:
         from PySide6.QtGui import QIcon
 
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_icons", "use_button.png")
-        if not os.path.isfile(path):
-            from multi_api_key_manager import _halgakos_icon_path
-
-            path = _halgakos_icon_path()
-        button.setIcon(QIcon(path))
+        button.setIcon(QIcon(use_icon_path()))
     except Exception:
         pass
     return button

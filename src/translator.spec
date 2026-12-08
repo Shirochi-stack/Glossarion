@@ -150,6 +150,8 @@ app_files = [
     ('refinement_prompts.py', '.'),
     ('unified_api_client.py', '.'),
     ('ollamapull.py', '.'),
+    ('koboldpull.py', '.'),
+    ('tts_reasoning.py', '.'),
     ('verified_download.py', '.'),
     ('gguf_shards.py', '.'),
     ('google_free_translate.py', '.'),
@@ -407,7 +409,7 @@ datas.extend(app_files)
 datas.append((os.path.join('art_style_refs', 'halgakos_human.jpg'), 'art_style_refs'))
 datas.append((os.path.join('art_style_refs', 'halgakos_features.jpg'), 'art_style_refs'))
 datas.append((os.path.join('art_style_refs', 'lilith.jpg'), 'art_style_refs'))
-for _ui_icon in ('model_info.png', 'qa_aggressive.png', 'qa_quick_scan.png', 'qa_custom.png', 'use_button.png'):
+for _ui_icon in ('model_info.png', 'qa_aggressive.png', 'qa_quick_scan.png', 'qa_custom.png', 'use_button.png', 'tts_reasoning.png'):
     datas.append((os.path.join('ui_icons', _ui_icon), 'ui_icons'))
 datas.append(('memory_usage_reporter.py', '.'))
 datas.append(('tqdm_safety.py', '.'))
@@ -484,6 +486,8 @@ app_modules = [
     'scan_html_folder',
     'unified_api_client',
     'ollamapull',
+    'koboldpull',
+    'tts_reasoning',
     'verified_download',
     'gguf_shards',
     'google_free_translate',

@@ -34,8 +34,8 @@ from glossarion_mobile.ui.screens.base import Screen
 from glossarion_mobile.ui.settings.banners import JobBanner
 from glossarion_mobile.ui.settings.manga_layout import MANGA_SECTION, manga_settings_layout
 from glossarion_mobile.ui.settings.model import (ANTI_DUPLICATE_BIAS_SECTION, ANTI_DUPLICATE_MASTER,
-                                                 ANTI_DUPLICATE_SECTION, WINDOW_SIZE, grouped_specs, lead_keys_first,
-                                                 window_bounds)
+                                                 ANTI_DUPLICATE_SECTION, HIDDEN_WHEN_OFF, WINDOW_SIZE, grouped_specs,
+                                                 lead_keys_first, window_bounds)
 from glossarion_mobile.ui.settings.schema_access import SearchHit
 from glossarion_mobile.ui.settings.search import SettingsSearch, search_sheet
 from glossarion_mobile.ui.settings.tiles import (MOBILE_READONLY_REASONS, EffectiveConfig, SettingTile, listed_setting,
@@ -337,7 +337,11 @@ class SectionPage(Screen):
         # the compact look: each sub-heading's settings are one bordered card (thin dividers between the rows)
         groups: list[tuple[Optional[str], list[ft.Control]]] = []
         heading = None
+        switch = HIDDEN_WHEN_OFF.get(self.section_id)
+        switched_off = bool(switch) and not self.config_view.get(switch)
         for key in self.keys[start:end]:
+            if switched_off and key != switch:
+                continue   # HIDDEN_WHEN_OFF: only the switch shows while it is off
             current = self.headings.get(key) or None
             if not groups or (current and current != heading):
                 groups.append((current, []))
@@ -494,6 +498,9 @@ class SectionPage(Screen):
             self._focus_task.cancel()
 
     def _on_config_change(self, key: str) -> None:
+        if key and key == HIDDEN_WHEN_OFF.get(self.section_id):
+            self.render_window(self.window[0])   # the switch shows or hides the rest of the section
+            return
         # Rules may depend on any key: refresh every rendered tile, then one diffed update.
         for visible in self.visible_keys:
             tile = self.tiles.get(visible)

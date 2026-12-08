@@ -15,6 +15,12 @@ model picker (the On-device tab and the Local group). One sheet over the shared 
 Tapping a quant closes the sheet and hands the file to the existing on-device flow as a preset row
 (``presets.search_row`` -> ``OnDeviceFlow.get_custom``): the usual download question with its size, the
 download with its progress on the preset rows, load and use. Nothing here downloads by itself.
+
+Voice and image generation repositories (``hf.koboldcpp_runs``: the on-device engine and Ollama run neither) list
+their files with "Use with KoboldCpp" instead, like the desktop dialog: the file becomes the ``koboldpull/``
+model ``koboldpull/hf.co/<repo>/<file>``. A voice joins the Audio / TTS key pool (read-aloud uses it); an image
+model becomes the model. KoboldCpp and the file download on first use, after ``koboldpull``'s own question
+(``services.kobold_confirm``); a phone uses the KoboldCpp of the user's PC (Settings › Local AI).
 """
 
 from __future__ import annotations
@@ -32,13 +38,56 @@ from glossarion_mobile.ui.components.sheet import bottom_sheet, scroll_column, s
 from glossarion_mobile.ui.screens.local_models_panel import _push, _small, _vision_line, quant_files, quant_row
 from glossarion_mobile.ui.theme import HIT_TARGET, semantic
 
-__all__ = ["GATED_TEXT", "HfSearchSheet", "SEARCH_TITLE"]
+__all__ = ["GATED_TEXT", "HfSearchSheet", "KOBOLD_GATED_TEXT", "KOBOLD_NOTE", "KOBOLD_USE", "SEARCH_TITLE",
+           "kobold_model_for"]
 
 log = logging.getLogger("glossarion.models")
 
 SEARCH_TITLE = "Search Hugging Face"
 SEARCH_HINT = "qwen 2b, gemma, llama…"
 GATED_TEXT = "Gated: Hugging Face asks for a sign-in to download it"
+KOBOLD_USE = "Use with KoboldCpp"
+KOBOLD_GATED_TEXT = "Gated repository: KoboldCpp cannot download it without a Hugging Face sign-in"
+KOBOLD_NOTE = "KoboldCpp runs it: Glossarion asks before downloading KoboldCpp and the model on first use"
+KOBOLD_PHONE_NOTE = "On a phone, KoboldCpp runs on your PC: set its address in Settings › Local AI"
+#: pipeline tags of voice models (the others ``hf.koboldcpp_runs`` accepts are image generation)
+VOICE_TAGS = ("text-to-speech", "text-to-audio")
+
+
+def kobold_model_for(repo: str, path: str) -> str:
+    """``koboldpull/hf.co/<user>/<repo>/<file>``, checked by the route's own name rules."""
+    import koboldpull
+
+    model = koboldpull.model_name(repo, path)
+    koboldpull.parse_model(model)
+    return model
+
+
+def _add_tts_voice(model: str) -> bool:
+    """Put the ``koboldpull/`` voice first in the Audio / TTS key pool (no API key: it runs on KoboldCpp), like the
+    reader's "choose a voice" does; False when the app's config store is not reachable."""
+    from glossarion_mobile.ui.sheets.model_sheet import sheet_env
+
+    store = sheet_env().store
+    if store is None:
+        return False
+    import tts_voice_setup
+    from key_pool_service import new_key_entry
+
+    config = {"tts_keys": list(store.get("tts_keys", []) or []), "use_tts_keys": bool(store.get("use_tts_keys", False))}
+    keys, _index = tts_voice_setup.add_tts_pool_entry(config, new_key_entry("", model))
+    store.set("tts_keys", keys)
+    store.set("use_tts_keys", True)
+    return True
+
+
+def _phone() -> bool:
+    try:
+        import koboldpull
+
+        return bool(koboldpull._phone())
+    except Exception:
+        return False
 
 
 class HfSearchSheet:
@@ -46,9 +95,11 @@ class HfSearchSheet:
     ``open_repo(model)`` lists one repository, ``pick(file)`` hands a quant to ``flow.get_custom``;
     ``on_used(model)`` runs once the picked model is in use."""
 
-    def __init__(self, flow: Any, *, query: str = "", on_used: Optional[Callable[[str], Any]] = None) -> None:
+    def __init__(self, flow: Any, *, query: str = "", on_used: Optional[Callable[[str], Any]] = None,
+                 add_voice: Optional[Callable[[str], bool]] = None) -> None:
         self.flow = flow
         self.on_used = on_used
+        self.add_voice = add_voice or _add_tts_voice  # a koboldpull/ voice -> the Audio / TTS key pool
         self.results: list = []
         self.next_url: Optional[str] = None
         self.searching = False
@@ -197,6 +248,50 @@ class HfSearchSheet:
         self.close()
         self.flow.spawn(self._use(row))
 
+    def kobold(self) -> bool:
+        """The repository shown is a voice / image model: it runs on KoboldCpp (``koboldpull/``)."""
+        return self.repo is not None and hf.koboldcpp_runs(self.repo.pipeline_tag)
+
+    def kobold_files(self) -> list:
+        """Every model file of the repository shown (a split GGUF once, by its first part)."""
+        listing = self.listing()
+        return [f for f in (listing.files if listing is not None else ()) if not f.split or f.shards]
+
+    def use_kobold(self, file: hf.HfFile) -> Optional[str]:
+        """"Use with KoboldCpp": a voice joins the Audio / TTS key pool, an image model becomes the model. The
+        sheet closes; nothing downloads before ``koboldpull`` asks (on first use)."""
+        model_info = self.repo
+        if model_info is None or model_info.gated or model_info.private:
+            return None
+        try:
+            model = kobold_model_for(model_info.repo, file.path)
+        except Exception as exc:
+            self.flow.say(f"{file.name} cannot run on KoboldCpp: {exc}")
+            return None
+        self.close()
+        voice = str(model_info.pipeline_tag or "").strip().lower() in VOICE_TAGS
+        added = False
+        if voice:
+            try:
+                added = bool(self.add_voice(model))
+            except Exception as exc:
+                log.warning("adding the KoboldCpp voice %s failed: %s", model, exc)
+        if added:
+            self.flow.say(f"Voice {model} added to the Audio / TTS key pool: read-aloud uses it "
+                          "(KoboldCpp downloads it on first use)")
+            return model
+        use = getattr(self.flow, "use_model", None)
+        if use is not None:
+            try:
+                use(model)
+            except Exception as exc:
+                self.flow.say(f"Could not switch the model: {exc}")
+                return None
+        self.flow.say(f"Model set to {model} (KoboldCpp downloads it on first use)")
+        if self.on_used is not None:
+            self.on_used(model)
+        return model
+
     async def _use(self, row: dict) -> Optional[str]:
         rows = self.flow.presets()
         if len(rows) >= presets.MAX_PRESETS and not any(
@@ -260,6 +355,9 @@ class HfSearchSheet:
         ]
         if model.gated:
             lines.append(_small("🔒 Gated", color=semantic("warning"), key=f"hf-result-gated-{index}"))
+        if hf.koboldcpp_runs(model.pipeline_tag):
+            kind = "Voice" if str(model.pipeline_tag or "").strip().lower() in VOICE_TAGS else "Image"
+            lines.append(_small(f"{kind} model · runs on KoboldCpp", key=f"hf-result-kobold-{index}"))
         return ft.Container(
             content=ft.Row([ft.Column(lines, spacing=0, tight=True, expand=True),
                             ft.Icon(ft.Icons.CHEVRON_RIGHT, color=ft.Colors.ON_SURFACE_VARIANT)],
@@ -289,6 +387,8 @@ class HfSearchSheet:
         listing = self.listing()
         if listing is None:
             return controls
+        if self.kobold():
+            return controls + self._kobold_controls(model)
         files = self.files()
         if not files:
             controls.append(_small("Split GGUF files are not supported yet" if listing.files
@@ -302,4 +402,27 @@ class HfSearchSheet:
         controls.extend(quant_row(self.flow, i, file, label, repo=model.repo, name=model.name, on_pick=self.pick,
                                   npu=self.npu, key="hf-quant", blocked=blocked)
                         for i, (file, label) in enumerate(files))
+        return controls
+
+    def _kobold_controls(self, model: hf.HfModel) -> list:
+        """A voice / image repository: its files, each with "Use with KoboldCpp" (the desktop dialog's button)."""
+        files = sorted(self.kobold_files(), key=lambda f: f.model_size)
+        if not files:
+            return [_small("This repository has no GGUF model files", key="hf-repo-empty")]
+        blocked = KOBOLD_GATED_TEXT if (model.gated or model.private) else ""
+        note = blocked or (f"{KOBOLD_NOTE}. {KOBOLD_PHONE_NOTE}" if _phone() else KOBOLD_NOTE)
+        controls: list = [_small(note, key="hf-kobold-note", **({"color": semantic("warning")} if blocked else {}))]
+        for i, file in enumerate(files):
+            controls.append(ft.Container(
+                content=ft.Row([
+                    ft.Column([ft.Text(file.name, weight=ft.FontWeight.W_600, max_lines=2,
+                                       overflow=ft.TextOverflow.ELLIPSIS),
+                               _small(dl.format_bytes(file.model_size), key=f"hf-kobold-size-{i}")],
+                              spacing=0, tight=True, expand=True),
+                    ft.FilledTonalButton(content=KOBOLD_USE, disabled=bool(blocked), key=f"hf-kobold-use-{i}",
+                                         tooltip=blocked or None,
+                                         on_click=lambda e, f=file: self.use_kobold(f)),
+                ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                padding=ft.Padding.symmetric(horizontal=12, vertical=6), border_radius=12,
+                bgcolor=ft.Colors.SURFACE_CONTAINER, key=f"hf-kobold-{i}"))
         return controls

@@ -1,0 +1,560 @@
+"""``koboldpull/``: local voice (text-to-speech) and image generation through a managed KoboldCpp.
+
+KoboldCpp (github.com/LostRuins/koboldcpp) is one self-contained program for Windows, Linux and macOS that runs GGUF
+voice models (Kokoro, Qwen3-TTS, OuteTTS, Parler, Dia) and image models (Stable Diffusion / SDXL GGUF) with an
+OpenAI-compatible server. This module does for it what ``ollamapull`` does for Ollama:
+
+* downloads the right KoboldCpp build for this computer into ``<models>/koboldcpp/bin/<version>/`` (the CUDA build
+  with an NVIDIA card, otherwise the small no-CUDA one; Apple Silicon on macOS);
+* downloads the model named after the prefix from Hugging Face into ``<models>/koboldcpp/models/``, with the
+  companion file a voice model needs (Qwen3-TTS's audio tokenizer, OuteTTS's WavTokenizer);
+* asks before every download, naming each file and its size (:func:`set_confirm`; a "No" stands for this run);
+* starts one KoboldCpp server on 127.0.0.1 for the loaded voice and/or image model and restarts it when another
+  model is needed.
+
+Model names: ``koboldpull/hf.co/<user>/<repo>/<file.gguf>`` (one file) or ``koboldpull/hf.co/<user>/<repo>:<QUANT>``
+(the repository's one GGUF with that quant in its name). ``hf.co/`` may be left out.
+"""
+from __future__ import annotations
+
+import atexit
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import mobile_runtime
+
+PREFIX = "koboldpull/"
+DEFAULT_PORT = 5011            # KoboldCpp's own default 5001 is left to a KoboldCpp the user runs themself
+_RELEASE_URL = "https://api.github.com/repos/LostRuins/koboldcpp/releases/latest"
+_HF = "https://huggingface.co"
+_START_SECONDS = 900           # loading a several-GB model from a slow disk
+_REPORT_SECONDS = 15
+
+#: the file a voice model needs beside it: (pattern on the model file name, repository, file, KoboldCpp flag)
+COMPANIONS = (
+    (re.compile(r"qwen3[-_]?tts(?!.*tokenizer)", re.I), "koboldcpp/tts", "qwen3-tts-tokenizer-q8_0.gguf",
+     "--ttswavtokenizer"),
+    (re.compile(r"outetts", re.I), "koboldcpp/tts", "WavTokenizer-Large-75-Q4_0.gguf", "--ttswavtokenizer"),
+)
+_NOT_MODELS = re.compile(r"(mmproj|tokenizer|wavtokenizer|vae|clip|t5xxl)", re.I)
+_SPLIT_PART = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
+
+_lock = threading.RLock()
+_server: dict[str, Any] = {"proc": None, "config": None, "port": 0, "log": None}
+_declined: set = set()
+_confirm: list = [None]
+
+
+class KoboldPullError(RuntimeError):
+    """A koboldpull/ setup or request failure the user can act on."""
+
+
+class KoboldPullCancelled(KoboldPullError):
+    """The request was stopped, or a download was declined."""
+
+
+# ---------------------------------------------------------------------------------------------
+# Names
+# ---------------------------------------------------------------------------------------------
+
+_PART = r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}"
+_NAME_RE = re.compile(rf"^(?:hf\.co/|huggingface\.co/)?({_PART})/({_PART})(?:/(.+\.(?:gguf|safetensors))|:([A-Za-z0-9][A-Za-z0-9._-]{{0,63}}))$",
+                      re.I)
+
+
+def is_koboldpull(model: Any) -> bool:
+    return str(model or "").strip().lower().startswith(PREFIX)
+
+
+def parse_model(model: Any) -> tuple[str, str, str]:
+    """``(repo, file, quant)`` of a ``koboldpull/`` model; one of ``file`` / ``quant`` is ''."""
+    text = str(model or "").strip()
+    if text.lower().startswith(PREFIX):
+        text = text[len(PREFIX):]
+    match = _NAME_RE.match(text)
+    if not match or ".." in (match.group(3) or ""):
+        raise KoboldPullError(
+            f"'{PREFIX}{text}' is not a KoboldCpp model name. Use {PREFIX}hf.co/<user>/<repo>/<file.gguf> or "
+            f"{PREFIX}hf.co/<user>/<repo>:<QUANT> (Search Hugging Face's \"Use with KoboldCpp\" fills it in).")
+    return f"{match.group(1)}/{match.group(2)}", match.group(3) or "", match.group(4) or ""
+
+
+def model_name(repo: str, file: str) -> str:
+    """The ``koboldpull/`` name of one Hugging Face file."""
+    return f"{PREFIX}hf.co/{repo}/{file}"
+
+
+def companion_for(file: str) -> Optional[tuple[str, str, str]]:
+    """``(repo, file, flag)`` of the file a voice model needs beside it, or None."""
+    name = os.path.basename(file)
+    for pattern, repo, companion, flag in COMPANIONS:
+        if pattern.search(name) and name.lower() != companion.lower():
+            return repo, companion, flag
+    return None
+
+
+# ---------------------------------------------------------------------------------------------
+# Folders, downloads and the question before them
+# ---------------------------------------------------------------------------------------------
+
+def root_dir() -> Path:
+    """``<models>/koboldcpp`` beside the manga models (RT-DETR's ``models`` folder), like the voice engine."""
+    try:
+        import manga_models
+        root = manga_models.cache_dir("BUBBLE_CACHE_DIR")
+    except Exception:
+        root = "models"
+    return Path(os.path.abspath(os.path.expanduser(root))) / "koboldcpp"
+
+
+def set_confirm(callback: Optional[Callable[[str, str], bool]]) -> None:
+    """``callback(title, text) -> bool`` asks the user before a download (the desktop app registers a dialog).
+    Without one (command line), downloads go ahead and their sizes are printed first."""
+    _confirm[0] = callback
+
+
+def _size(n: float) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
+def _ask(items: list[dict[str, Any]], what: str) -> None:
+    """Ask once for everything ``what`` needs to download; a "No" is remembered for this run."""
+    key = tuple(sorted(item["target"] for item in items))
+    if key in _declined:
+        raise KoboldPullCancelled(f"KoboldCpp: the download for {what} was declined (restart to be asked again).")
+    total = sum(item["size"] for item in items)
+    lines = "\n".join(f"  • {item['label']}: {_size(item['size'])} ({item['source']})" for item in items)
+    text = (f"{what} needs a one-time download of {_size(total)}:\n\n{lines}\n\n"
+            f"Into: {root_dir()}\n\nDownload now?")
+    callback = _confirm[0]
+    if callback is None:
+        print(f"⬇️ KoboldCpp: {text.replace(chr(10) + chr(10), chr(10))}")
+        return
+    if not callback("KoboldCpp download", text):
+        _declined.add(key)
+        raise KoboldPullCancelled(f"KoboldCpp: the download for {what} was declined.")
+
+
+def _http(url: str, timeout: float = 60, stream: bool = False):
+    import requests
+    response = requests.get(url, headers={"User-Agent": "Glossarion"}, timeout=timeout, stream=stream)
+    if response.status_code >= 400:
+        raise KoboldPullError(f"KoboldCpp: {url} answered HTTP {response.status_code}.")
+    return response
+
+
+def _eta(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    return f"{seconds // 60}m {seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+def _download(item: dict[str, Any], progress: Callable[[str], None],
+              should_stop: Optional[Callable[[], bool]]) -> None:
+    """Fetch one file to ``<target>.part`` with MB / % / speed / ETA lines, check its SHA-256, then move it in place."""
+    import hashlib
+    target = Path(item["target"])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(target.name + ".part")
+    digest = hashlib.sha256()
+    done, size, started, reported = 0, item["size"], time.time(), 0.0
+    progress(f"Downloading {item['label']} ({_size(size)}) from {item['source']}...")
+    with _http(item["url"], timeout=120, stream=True) as response, open(part, "wb") as out:
+        for block in response.iter_content(1 << 20):
+            if should_stop and should_stop():
+                out.close()
+                part.unlink(missing_ok=True)
+                raise KoboldPullCancelled(f"KoboldCpp: download of {item['label']} stopped.")
+            out.write(block)
+            digest.update(block)
+            done += len(block)
+            now = time.time()
+            if now - reported >= 2 or done >= size:
+                reported = now
+                speed = done / max(now - started, 1e-6)
+                left = (size - done) / speed if speed and size > done else 0
+                percent = f"{done * 100 / size:.0f}%" if size else ""
+                progress(f"  {item['label']}: {done / 1e6:,.0f} / {size / 1e6:,.0f} MB {percent} "
+                         f"({speed / 1e6:.1f} MB/s, {_eta(left)} left)")
+    if item.get("sha256") and digest.hexdigest() != item["sha256"].lower():
+        part.unlink(missing_ok=True)
+        raise KoboldPullError(f"KoboldCpp: {item['label']} did not match its published checksum; try again.")
+    os.replace(part, target)
+
+
+# ---------------------------------------------------------------------------------------------
+# The KoboldCpp program
+# ---------------------------------------------------------------------------------------------
+
+def _nvidia() -> bool:
+    if sys.platform.startswith("win"):
+        try:
+            import tts_voice_setup
+            return bool(tts_voice_setup.nvidia_gpu())
+        except Exception:
+            return False
+    return sys.platform.startswith("linux") and os.path.exists("/proc/driver/nvidia/version")
+
+
+def asset_name() -> str:
+    """The KoboldCpp release file for this computer."""
+    import platform
+    machine = (platform.machine() or "").lower()
+    cuda = _nvidia()
+    if sys.platform.startswith("win") and machine in ("amd64", "x86_64"):
+        return "koboldcpp.exe" if cuda else "koboldcpp-nocuda.exe"
+    if sys.platform.startswith("linux") and machine in ("x86_64", "amd64"):
+        return "koboldcpp-linux-x64" if cuda else "koboldcpp-linux-x64-nocuda"
+    if sys.platform == "darwin" and machine == "arm64":
+        return "koboldcpp-mac-arm64"
+    raise KoboldPullError(f"KoboldCpp has no ready-made build for {sys.platform} {machine or '?'} (it ships Windows "
+                          "x64, Linux x64 and Apple Silicon macOS).")
+
+
+def installed_binary() -> Optional[Path]:
+    """The newest KoboldCpp already downloaded for this computer, or None."""
+    try:
+        name = asset_name()
+    except KoboldPullError:
+        return None
+    found = sorted((root_dir() / "bin").glob(f"*/{name}"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return found[0] if found else None
+
+
+def _binary_item() -> Optional[dict[str, Any]]:
+    """The download for KoboldCpp itself, or None when it is already here (it updates only when missing)."""
+    if installed_binary() is not None:
+        return None
+    name = asset_name()
+    release = _http(_RELEASE_URL, timeout=30).json()
+    tag = str(release.get("tag_name") or "latest")
+    for asset in release.get("assets") or ():
+        if asset.get("name") == name:
+            digest = str(asset.get("digest") or "")
+            return {"label": f"KoboldCpp {tag} ({name})", "url": asset["browser_download_url"],
+                    "size": int(asset.get("size") or 0), "source": "GitHub, LostRuins/koboldcpp",
+                    "target": str(root_dir() / "bin" / re.sub(r"[^A-Za-z0-9._-]", "_", tag) / name),
+                    "sha256": digest.split(":", 1)[1] if digest.startswith("sha256:") else "", "binary": True}
+    raise KoboldPullError(f"KoboldCpp {tag} has no {name} download.")
+
+
+# ---------------------------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------------------------
+
+_tree_cache: dict[str, list] = {}
+
+
+def _tree(repo: str) -> list[dict[str, Any]]:
+    if repo not in _tree_cache:
+        response = _http(f"{_HF}/api/models/{repo}/tree/main?recursive=1", timeout=30)
+        _tree_cache[repo] = [f for f in response.json() if f.get("type") == "file"]
+    return _tree_cache[repo]
+
+
+def _model_path(repo: str, file: str) -> Path:
+    return root_dir() / "models" / repo.replace("/", "__") / file
+
+
+def _file_item(repo: str, entry: dict[str, Any]) -> dict[str, Any]:
+    lfs = entry.get("lfs") or {}
+    path = entry["path"]
+    return {"label": f"{repo}/{path}", "url": f"{_HF}/{repo}/resolve/main/{path}",
+            "size": int(lfs.get("size") or entry.get("size") or 0), "source": "Hugging Face",
+            "target": str(_model_path(repo, path)), "sha256": str(lfs.get("oid") or "")}
+
+
+def _pick(repo: str, file: str, quant: str) -> list[dict[str, Any]]:
+    """The tree entries of the model (every part of a split GGUF)."""
+    files = _tree(repo)
+    if file:
+        chosen = [f for f in files if f["path"] == file]
+        if not chosen:
+            raise KoboldPullError(f"KoboldCpp: {repo} has no file {file}.")
+    else:
+        q = quant.lower()
+        chosen = [f for f in files if f["path"].lower().endswith(".gguf") and q in os.path.basename(f["path"]).lower()
+                  and not _NOT_MODELS.search(os.path.basename(f["path"]))]
+        firsts = [f for f in chosen if not _SPLIT_PART.search(f["path"]) or _SPLIT_PART.search(f["path"]).group(1) == "00001"]
+        if not firsts:
+            raise KoboldPullError(f"KoboldCpp: {repo} has no {quant} GGUF file.")
+        if len(firsts) > 1:
+            raise KoboldPullError(f"KoboldCpp: several {quant} files in {repo} ({', '.join(f['path'] for f in firsts)}); "
+                                  "name the file instead.")
+        chosen = firsts
+    split = _SPLIT_PART.search(chosen[0]["path"])
+    if split:
+        stem = chosen[0]["path"][:split.start()]
+        chosen = sorted((f for f in files if f["path"].startswith(stem) and _SPLIT_PART.search(f["path"])),
+                        key=lambda f: f["path"])
+    return chosen
+
+
+def plan(model: str, kind: str) -> dict[str, Any]:
+    """What ``model`` needs: ``{'model': path, 'companion': (flag, path) | None, 'downloads': [item, ...]}``.
+    Files already downloaded are not asked for again (and need no network)."""
+    repo, file, quant = parse_model(model)
+    local = _model_path(repo, file) if file else None
+    companion = companion_for(file) if (file and kind == "tts") else None
+    if local is not None and local.is_file() and not _SPLIT_PART.search(file) and (
+            companion is None or _model_path(companion[0], companion[1]).is_file()):
+        return {"model": str(local), "downloads": [],
+                "companion": (companion[2], str(_model_path(companion[0], companion[1]))) if companion else None}
+    entries = _pick(repo, file, quant)
+    items = [_file_item(repo, e) for e in entries]
+    companion = companion_for(entries[0]["path"]) if kind == "tts" else None
+    companion_out = None
+    if companion:
+        c_repo, c_file, flag = companion
+        match = [e for e in _tree(c_repo) if e["path"] == c_file]
+        if not match:
+            raise KoboldPullError(f"KoboldCpp: the companion file {c_repo}/{c_file} is missing on Hugging Face.")
+        items.append(_file_item(c_repo, match[0]))
+        companion_out = (flag, str(_model_path(c_repo, c_file)))
+    return {"model": items[0]["target"], "companion": companion_out,
+            "downloads": [i for i in items if not Path(i["target"]).is_file()]}
+
+
+# ---------------------------------------------------------------------------------------------
+# The server
+# ---------------------------------------------------------------------------------------------
+
+def _hidden() -> dict[str, Any]:
+    if sys.platform.startswith("win"):
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {"start_new_session": True}
+
+
+def _free_port(start: int) -> int:
+    for port in range(start, start + 50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    raise KoboldPullError(f"KoboldCpp: no free port from {start}.")
+
+
+def base_url() -> str:
+    return remote_url() or f"http://127.0.0.1:{_server['port']}"
+
+
+#: phones cannot run KoboldCpp: there koboldpull/ uses one on the user's PC (``KOBOLDPULL_BASE_URL``)
+MOBILE_HINT = ("koboldpull/ on a phone uses KoboldCpp on your PC: start it there with the voice or image model "
+               "(koboldcpp --host 0.0.0.0 --ttsmodel ... / --sdmodel ...) and set its address in Settings › Local AI")
+
+
+def remote_url() -> str:
+    """``KOBOLDPULL_BASE_URL``: a KoboldCpp the user runs (no install, no start), or ''."""
+    return os.environ.get("KOBOLDPULL_BASE_URL", "").strip().rstrip("/")
+
+
+def _phone() -> bool:
+    """No programs can be started here (a phone; the Flet app on a desktop runs KoboldCpp like the Qt app does)."""
+    return (not mobile_runtime.subprocesses_available()
+            or os.environ.get("FLET_PLATFORM", "").strip().lower() in ("android", "ios"))
+
+
+def _voice_dir() -> str:
+    """The folder of voices KoboldCpp can clone (``--ttsdir``): the bundled Halgakos clip when this build has it."""
+    try:
+        import tts_voice_setup
+        assets = tts_voice_setup.local_voice_assets()
+        return os.path.dirname(assets[0]) if assets else ""
+    except Exception:
+        return ""
+
+
+def _command(binary: Path, config: dict[str, Any], port: int) -> list[str]:
+    command = [str(binary), "--skiplauncher", "--quiet", "--host", "127.0.0.1", "--port", str(port)]
+    cuda = binary.name in ("koboldcpp.exe", "koboldcpp-linux-x64")
+    if cuda:
+        command += ["--usecuda", "--gpulayers", "99"]
+    tts = config.get("tts")
+    if tts:
+        command += ["--ttsmodel", tts["model"]]
+        if tts.get("companion"):
+            command += [tts["companion"][0], tts["companion"][1]]
+        if cuda or sys.platform == "darwin":
+            command.append("--ttsgpu")
+        voices = _voice_dir()
+        if voices:
+            command += ["--ttsdir", voices]
+    if config.get("image"):
+        command += ["--sdmodel", config["image"]["model"]]
+    return command
+
+
+def _alive() -> bool:
+    proc = _server.get("proc")
+    return proc is not None and proc.poll() is None
+
+
+def _log_tail(lines: int = 12) -> str:
+    path = _server.get("log")
+    try:
+        return "\n".join(Path(path).read_text("utf-8", "replace").splitlines()[-lines:]) if path else ""
+    except OSError:
+        return ""
+
+
+def _start(binary: Path, config: dict[str, Any], progress: Callable[[str], None],
+           should_stop: Optional[Callable[[], bool]]) -> None:
+    import requests
+    if not mobile_runtime.subprocesses_available():   # phones: KoboldCpp runs on the PC (KOBOLDPULL_BASE_URL)
+        raise KoboldPullError(MOBILE_HINT)
+    stop_server()
+    port = _free_port(int(os.environ.get("KOBOLDPULL_PORT") or DEFAULT_PORT))
+    log_path = root_dir() / "koboldcpp.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    loaded = ", ".join(f"{kind} {os.path.basename(c['model'])}" for kind, c in config.items() if c)
+    progress(f"Starting KoboldCpp on port {port} with {loaded} (log: {log_path})...")
+    log = open(log_path, "w", encoding="utf-8", errors="replace")
+    try:
+        proc = subprocess.Popen(_command(binary, config, port), stdout=log, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, cwd=str(binary.parent), **_hidden())
+    finally:
+        log.close()
+    _server.update(proc=proc, config=config, port=port, log=str(log_path))
+    started = reported = time.time()
+    while True:
+        if should_stop and should_stop():
+            stop_server()
+            raise KoboldPullCancelled("KoboldCpp: stopped while the model was loading.")
+        if proc.poll() is not None:
+            _server.update(proc=None, config=None)
+            raise KoboldPullError(f"KoboldCpp exited while loading (code {proc.returncode}). Last lines of its log:\n"
+                                  f"{_log_tail()}")
+        try:
+            if requests.get(f"{base_url()}/api/extra/version", timeout=2).ok:
+                progress(f"KoboldCpp is ready ({time.time() - started:.0f}s).")
+                return
+        except requests.RequestException:
+            pass
+        now = time.time()
+        if now - started > _START_SECONDS:
+            stop_server()
+            raise KoboldPullError(f"KoboldCpp did not finish loading in {_START_SECONDS // 60} minutes.\n{_log_tail()}")
+        if now - reported >= _REPORT_SECONDS:
+            reported = now
+            progress(f"KoboldCpp is still loading the model ({now - started:.0f}s)...")
+        time.sleep(1)
+
+
+def stop_server() -> bool:
+    """Stop the managed KoboldCpp (the app's exit does this too)."""
+    proc = _server.get("proc")
+    _server.update(proc=None, config=None)
+    if proc is None or not mobile_runtime.subprocesses_available():
+        return False
+    # KoboldCpp is a one-file bundle: its launcher starts the real server as a child, which outlives a plain
+    # terminate() of the launcher (found live: each leftover held ~2 GB). End the whole tree.
+    if sys.platform.startswith("win"):
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, **_hidden())
+    else:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)   # started in its own session (_hidden)
+        except OSError:
+            proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    return True
+
+
+atexit.register(stop_server)
+
+
+def ensure_ready(model: str, kind: str, *, progress: Optional[Callable[[str], None]] = None,
+                 should_stop: Optional[Callable[[], bool]] = None) -> str:
+    """Install KoboldCpp and ``model`` when missing (asking first), and serve it as the ``kind`` ('tts' / 'image')
+    model; the other kind stays loaded. Returns the server's base URL."""
+    if kind not in ("tts", "image"):
+        raise KoboldPullError(f"KoboldCpp: unknown model kind {kind!r}.")
+    parse_model(model)
+    remote = remote_url()
+    if remote:  # a KoboldCpp the user runs themself (their PC, for the phone): it serves what it was started with
+        return remote
+    if _phone():
+        raise KoboldPullError(MOBILE_HINT)
+    report = progress or (lambda message: print(f"🐉 KoboldCpp: {message}"))
+    with _lock:
+        need = plan(model, kind)
+        downloads = list(need["downloads"])
+        binary_item = _binary_item()
+        if binary_item:
+            downloads.insert(0, binary_item)
+        if downloads:
+            _ask(downloads, f"{'Voice' if kind == 'tts' else 'Image'} model {model[len(PREFIX):] if is_koboldpull(model) else model}")
+            for item in downloads:
+                _download(item, report, should_stop)
+                if item.get("binary") and not sys.platform.startswith("win"):
+                    os.chmod(item["target"], 0o755)
+        binary = installed_binary()
+        if binary is None:
+            raise KoboldPullError("KoboldCpp is not installed.")
+        wanted = {"model": need["model"], "companion": need["companion"]}
+        config = dict(_server.get("config") or {})
+        if _alive() and config.get(kind) == wanted:
+            return base_url()
+        config[kind] = wanted
+        _start(binary, config, report, should_stop)
+        return base_url()
+
+
+# ---------------------------------------------------------------------------------------------
+# Requests
+# ---------------------------------------------------------------------------------------------
+
+def _language(text: str) -> str:
+    """The language code KoboldCpp passes to the voice model, from the script of ``text``."""
+    if re.search(r"[぀-ヿ]", text):
+        return "ja"
+    if re.search(r"[가-힯ᄀ-ᇿ]", text):
+        return "ko"
+    if re.search(r"[一-鿿]", text):
+        return "zh"
+    return "en"
+
+
+def speech(model: str, text: str, output_path: str, *, voice: str = "", instructions: str = "",
+           progress: Optional[Callable[[str], None]] = None,
+           should_stop: Optional[Callable[[], bool]] = None, timeout: Optional[float] = 600) -> str:
+    """Speak ``text`` with the ``koboldpull/`` voice model into ``output_path`` (WAV). ``voice``: a KoboldCpp voice
+    name (a clip in the voice folder such as ``halgakos``, or a model's own speaker); ``instructions``: the
+    speaking-style text models with style control take (Qwen3-TTS VoiceDesign / CustomVoice)."""
+    import requests
+    url = ensure_ready(model, "tts", progress=progress, should_stop=should_stop)
+    if not voice and _voice_dir() and re.search(r"qwen3[-_]?tts.*base", model, re.I):
+        voice = "halgakos.wav"   # the clip in the --ttsdir folder: a cloning model speaks in the Halgakos voice
+    # other models (Kokoro, OuteTTS ...): '' is KoboldCpp's first built-in voice, not a random hashed one
+    payload = {"input": text, "voice": voice, "response_format": "wav", "language": _language(text)}
+    if instructions:
+        payload["instructions"] = instructions
+    response = requests.post(f"{url}/v1/audio/speech", json=payload, timeout=(10, timeout))
+    if not response.ok:
+        raise KoboldPullError(f"KoboldCpp speech failed: HTTP {response.status_code} {response.text[:300]}")
+    if not response.content:
+        raise KoboldPullError("KoboldCpp returned no audio.")
+    path = output_path if output_path.lower().endswith(".wav") else os.path.splitext(output_path)[0] + ".wav"
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_bytes(response.content)
+    return path
+
+
+def status() -> dict[str, Any]:
+    """``{'installed', 'binary', 'running', 'port', 'config'}`` for settings screens (no network)."""
+    binary = installed_binary()
+    return {"installed": binary is not None, "binary": str(binary or ""), "running": _alive(),
+            "port": _server.get("port") or 0, "config": json.loads(json.dumps(_server.get("config") or {}))}

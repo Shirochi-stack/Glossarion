@@ -256,6 +256,9 @@ SECTION_DEFS = (
     ("other.image", "Image Translation & Vision API", "other_settings", ""),
     ("other.anti_duplicate.core", "Anti-Duplicate Parameters · Core Parameters", "other_settings", ""),
     ("other.anti_duplicate.logit_bias", "Anti-Duplicate Parameters · Logit Bias", "other_settings", ""),
+    ("other.tts_reasoning", "Text to Speech Reasoning", "other_settings",
+     "A text model writes a speaking direction (emotion, tone, pace) for read-aloud voices that take one. "
+     "The reader's toggle is the same switch."),
     ("other.endpoints", "Custom API Endpoints", "other_settings", ""),
     ("other.debug", "Debug Controls", "other_settings", ""),
     ("other.output", "Output Settings", "other_settings", ""),
@@ -294,6 +297,7 @@ SITE_TO_SECTION = {
     "other.image": "other.image",
     "other.anti_duplicate": "other.anti_duplicate.core",
     "other.endpoints": "other.endpoints",
+    "other.tts_reasoning": "other.tts_reasoning",
     "other.debug": "other.debug",
     "other.output": "other.output",
     "other.danger": "other.danger",
@@ -327,6 +331,7 @@ GROUP_SECTIONS = {
 # Key patterns -> section, checked before the generated UI sites (first match wins).
 SECTION_PATTERNS = (
     (r"^(context_window_size)$", None),
+    (r"^tts_reasoning_", "other.tts_reasoning"),
     (r"^qa_scanner_settings\.", "qa.settings"),
     (r"^ai_hunter_config\.", "qa.ai_hunter"),
     (r"^manga_settings\.", "manga.settings"),
@@ -811,6 +816,11 @@ READONLY_REASONS = {
 # help sentence or a template placeholder, or the text of an inverted desktop checkbox
 # (glossary_use_smart_filter is shown non-inverted here). Display only.
 LABEL_FIXES = {
+    # Other Settings › Text to Speech Reasoning (the desktop row labels are "Mode:" / "Model:" and prompt headers)
+    "tts_reasoning_mode": "Reasoning mode",
+    "tts_reasoning_model": "Reasoning model (empty = main model)",
+    "tts_reasoning_paragraph_prompt": "Per paragraph prompt",
+    "tts_reasoning_chapter_prompt": "Per chapter prompt",
     "max_output_tokens": "Max output tokens",  # the desktop row label is "Budget" (a sub-label)
     "translation_chunk_prompt": "Chunk prompt",
     "image_chunk_prompt": "Image chunk prompt",
@@ -875,6 +885,14 @@ LABEL_FIXES = {
 
 # U9: tooltips of desktop controls the generator saw no tooltip for (copied from the control). Display only.
 TOOLTIP_OVERRIDES = {
+    # Other Settings › Text to Speech Reasoning (the prompt editors carry no tooltip; their notes are labels)
+    "tts_reasoning_paragraph_prompt": (
+        "Sent once per clip in Per paragraph mode; {text} becomes the paragraph. The request holds this prompt "
+        "only. Used by voices that take a speaking direction (KoboldCpp koboldpull/ voices, OpenAI-compatible "
+        "speech such as gpt-4o-mini-tts)."),
+    "tts_reasoning_chapter_prompt": (
+        "Sent once per chapter in Per chapter mode; {paragraphs} becomes the chapter's paragraphs, numbered. The "
+        "reply must be JSON mapping each number to its direction. The request holds this prompt only."),
     # the desktop tooltip opens with its bold title, which a one-line help would only repeat
     "glossary_name_check": (
         "After each chapter, finds glossary names the model spelled differently (e.g. Walter Argent for "

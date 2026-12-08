@@ -85,7 +85,7 @@ def preferred_tts_audio_extension(config, client) -> str:
         provider = str(entry.get('tts_provider') or os.getenv("TTS_PROVIDER", "") or '').lower().strip()
         model = str(entry.get('model') or getattr(client, "model", "") or '').lower().strip()
         key = str(entry.get('api_key') or '')
-        if provider in TTS_PROVIDER_HALGAKOS_LOCAL:
+        if provider in TTS_PROVIDER_HALGAKOS_LOCAL or model.startswith("koboldpull/"):
             return "wav"
         if provider in TTS_PROVIDER_INWORLD or model.startswith("inworld-"):
             return "mp3"
@@ -102,6 +102,8 @@ def preferred_tts_audio_extension(config, client) -> str:
         return audio_format or "mp3"
     provider = str(os.getenv("TTS_PROVIDER", "") or "").lower().strip()
     model = str(os.getenv("TTS_MODEL", "") or getattr(client, "model", "") or "").lower().strip()
+    if model.startswith("koboldpull/"):   # KoboldCpp voices (koboldpull.speech) always write WAV
+        return "wav"
     if provider in TTS_PROVIDER_INWORLD or model.startswith("inworld-"):
         return "mp3"
     explicit_openai_endpoint = bool(str(os.getenv("OPENAI_TTS_ENDPOINT", "") or "").strip())
@@ -450,9 +452,86 @@ def sentence_clips(paragraphs, limit=LOCAL_CLIP_CHARS):
     return out
 
 
-def clip_cache_key(text, voice='', model='', provider='', endpoint=''):
-    raw = '\x1f'.join(str(v or '') for v in (text, voice, model, provider, endpoint))
+_LETTER = re.compile(r"[^\W\d_]")
+
+
+def has_letters(text) -> bool:
+    """``text`` has at least one letter of any script (digits, punctuation and symbols are not letters)."""
+    return bool(_LETTER.search(str(text or '')))
+
+
+def join_letterless(items):
+    """Clips with no letters (a chapter header "001", a "* * *" break) spoken together with the clip after them (the
+    one before them at the end): a voice that picks its language from the text then keeps the surrounding text's
+    language instead of guessing one from digits. The joined clip keeps the first clip's ``n``."""
+    out, carry = [], None
+    for item in items or ():
+        if not has_letters(item['text']):
+            carry = dict(item) if carry is None else dict(carry, text=f"{carry['text']}\n{item['text']}")
+            continue
+        if carry is not None:
+            item = dict(item, n=carry['n'], text=f"{carry['text']}\n{item['text']}")
+            carry = None
+        out.append(item)
+    if carry is not None:
+        if out:
+            out[-1] = dict(out[-1], text=f"{out[-1]['text']}\n{carry['text']}")
+        else:
+            out.append(carry)
+    return out
+
+
+def speaks_locally(setup) -> bool:
+    """The voice computes on this computer (the local Halgakos voice, a ``koboldpull/`` KoboldCpp voice): read-aloud
+    gives it whole sentences (:func:`sentence_clips`) so the first words play after one sentence."""
+    setup = setup or {}
+    return (str(setup.get('provider') or '').strip().lower() in TTS_PROVIDER_HALGAKOS_LOCAL
+            or str(setup.get('model') or '').strip().lower().startswith('koboldpull/'))
+
+
+def clip_cache_key(text, voice='', model='', provider='', endpoint='', reasoning=''):
+    """The clip's cache name. ``reasoning``: Text to Speech Reasoning's signature ('' when it is off, which keeps the
+    keys clips had before it), so clips spoken with and without directions never mix."""
+    parts = (text, voice, model, provider, endpoint) + ((reasoning,) if reasoning else ())
+    raw = '\x1f'.join(str(v or '') for v in parts)
     return hashlib.sha1(raw.encode('utf-8')).hexdigest()
+
+
+def voice_takes_directions(config, client=None) -> bool:
+    """The voice read-aloud speaks with takes a speaking direction (Text to Speech Reasoning): a ``koboldpull/``
+    KoboldCpp voice (its ``instructions`` field) or an OpenAI-compatible ``/audio/speech`` route (``instructions``).
+    The local Halgakos voice (Qwen3-TTS Base cloning a clip), Inworld, Gemini and Google Cloud take none.
+    Decided like ``UnifiedClient._dispatch_tts_request_inner`` routes (see :func:`preferred_tts_audio_extension`)."""
+    entry = _first_pool_entry(config)
+    explicit_openai_endpoint = bool(str(os.getenv("OPENAI_TTS_ENDPOINT", "") or "").strip())
+    custom = (os.getenv("USE_CUSTOM_OPENAI_ENDPOINT", "0") == "1"
+              and bool(str(os.getenv("OPENAI_CUSTOM_BASE_URL", "") or "").strip()))
+    if entry is not None:
+        provider = str(entry.get('tts_provider') or os.getenv("TTS_PROVIDER", "") or '').lower().strip()
+        model = str(entry.get('model') or getattr(client, "model", "") or '').lower().strip()
+        key = str(entry.get('api_key') or '')
+    else:
+        provider = str(os.getenv("TTS_PROVIDER", "") or "").lower().strip()
+        model = str(os.getenv("TTS_MODEL", "") or (config or {}).get('tts_model') or getattr(client, "model", "")
+                    or "").lower().strip()
+        key = str(getattr(client, "api_key", "") or (config or {}).get('api_key') or '')
+    if model.startswith("koboldpull/"):
+        return True
+    if provider in TTS_PROVIDER_HALGAKOS_LOCAL:
+        return False
+    if provider in TTS_PROVIDER_INWORLD or model.startswith("inworld-"):
+        return False
+    if provider in _TTS_PROVIDER_GOOGLE_CLOUD or model.startswith(("google-tts", "google/cloud-tts")):
+        return False
+    if provider in TTS_PROVIDER_OPENAI:
+        return True
+    if provider in _TTS_PROVIDER_GEMINI or model.startswith(("gemini-", "models/gemini-")):
+        return False
+    google_key = key.startswith("AIza") or (entry is None and bool(
+        os.getenv("GOOGLE_TTS_API_KEY") or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")))
+    if google_key and not explicit_openai_endpoint and not custom:
+        return False
+    return True
 
 
 def resolve_tts_setup(config):
@@ -494,7 +573,15 @@ class TtsQueue:
         self.paragraphs = list(paragraphs or [])
         self.synth = synth
         self.cache_dir = cache_dir
-        self.key_parts = (voice, model, provider, endpoint)
+        # Text to Speech Reasoning (tts_reasoning.Reasoner, set by make_live_synth when it is on and the voice takes
+        # a direction): each clip's direction is asked for before it is spoken; its signature is in the clip key
+        self.director = getattr(synth, 'director', None)
+        if self.director is not None and not getattr(self.director, 'cache_dir', '') and cache_dir:
+            try:
+                self.director.cache_dir = cache_dir   # chapter directions kept beside the clips
+            except Exception:
+                pass
+        self.key_parts = (voice, model, provider, endpoint, str(getattr(self.director, 'signature', '') or ''))
         self.ext = _safe_ext(ext)
         self.prefetch_count = max(0, int(prefetch))
         self.index = 0
@@ -565,14 +652,25 @@ class TtsQueue:
         # the temp name keeps the audio extension: Gemini renames anything that is not .wav / .pcm
         tmp = f"{os.path.splitext(path)[0]}.{threading.get_ident()}.tmp.{self.ext}"
         got = tmp
+        direction = self.direction(index)
+        if self.cancelled:
+            raise RuntimeError('cancelled')
         with self._lock:
             self.requests += 1
         try:
-            got = _returned_path(self.synth(self.paragraphs[index]['text'], tmp), tmp)
+            text = self.paragraphs[index]['text']
+            spoken = self.synth(text, tmp, instructions=direction) if direction else self.synth(text, tmp)
+            got = _returned_path(spoken, tmp)
             real_ext = os.path.splitext(got)[1].lower().lstrip('.')
             if real_ext in AUDIO_EXTENSIONS and real_ext != self.ext:
                 path = f"{os.path.splitext(path)[0]}.{real_ext}"
             os.replace(got, path)
+            if self.director is not None:   # the direction is kept with the clip (a cached clip is not re-reasoned)
+                try:
+                    with open(f"{os.path.splitext(path)[0]}.direction.txt", 'w', encoding='utf-8') as handle:
+                        handle.write(direction or '')
+                except OSError:
+                    pass
             return path
         finally:
             for leftover in {tmp, got}:
@@ -580,6 +678,16 @@ class TtsQueue:
                     os.remove(leftover)
                 except OSError:
                     pass
+
+    def direction(self, index):
+        """Clip ``index``'s speaking direction from Text to Speech Reasoning ('' without it or on a failure)."""
+        if self.director is None:
+            return ''
+        try:
+            return str(self.director.direction(self.paragraphs, index) or '')
+        except Exception as exc:   # reading never stops for it
+            print(f"⚠️ TTS reasoning failed, speaking without a direction: {exc}")
+            return ''
 
     def _future(self, index):
         with self._lock:
@@ -646,8 +754,9 @@ def make_live_synth(config, output_dir='', formats=None):
     signature = _live_signature(config, output_dir, formats)
     with _LIVE_LOCK:
         cached = _LIVE_SYNTH.get(signature)
-        if cached is not None:
-            return cached
+    if cached is not None:
+        _log_reasoning_skipped(cached[1])   # the readers call this on every chapter load: one line per chapter
+        return cached
     import interactive_images_runner as runner
 
     # only the Audio / TTS pool, and only when its keys changed: a running Interactive Images / Audio-mode job keeps
@@ -660,9 +769,21 @@ def make_live_synth(config, output_dir='', formats=None):
         ext = 'wav'
     info = dict(info, ext=ext)
 
-    def synth(text, out_path):
+    def synth(text, out_path, instructions=None):
         with runner._tts_environment(config):
+            if instructions:   # Text to Speech Reasoning's speaking direction
+                return client.text_to_speech(text, out_path, voice=None, audio_format=ext, instructions=instructions)
             return client.text_to_speech(text, out_path, voice=None, audio_format=ext)
+
+    # Text to Speech Reasoning: only when it is on and this voice takes a direction (no request for the others)
+    import tts_reasoning
+    if tts_reasoning.enabled(config):
+        with runner._tts_environment(config):
+            takes = voice_takes_directions(config, client)
+        synth.director = tts_reasoning.reasoner_for(config, takes_directions=takes, cache_dir=output_dir or '')
+        info = dict(info, reasoning=bool(synth.director),
+                    reasoning_skipped='' if takes else tts_reasoning.skipped_note(_voice_label(info)))
+        _log_reasoning_skipped(info)
 
     if str(info.get('provider') or '').strip().lower() in TTS_PROVIDER_HALGAKOS_LOCAL:
         def cancel():   # the local voice computes in this process: Stop ends the clip it is generating
@@ -677,6 +798,44 @@ def make_live_synth(config, output_dir='', formats=None):
     return synth, info
 
 
+def _voice_label(info):
+    """The read-aloud voice as a short name for the Text to Speech Reasoning notes (its model, else provider)."""
+    return str((info or {}).get('model') or (info or {}).get('provider') or '').strip()
+
+
+def _log_reasoning_skipped(info):
+    note = str((info or {}).get('reasoning_skipped') or '')
+    if note:
+        print(f"🧠 {note}")
+
+
+def reasoning_voice_note(config):
+    """'' when Text to Speech Reasoning would run with the read-aloud voice ``config`` sets up, else the note that
+    this voice takes no speaking direction (the reader's toggle and Other Settings show it). Decided without a
+    request, like :func:`make_live_synth`."""
+    config = dict(config or {})
+    info = resolve_tts_setup(config)
+    if not info.get('ok'):
+        return ''
+    try:
+        import interactive_images_runner as runner
+        with runner._tts_environment(config):
+            takes = voice_takes_directions(config)
+    except Exception:
+        takes = voice_takes_directions(config)
+    if takes:
+        return ''
+    import tts_reasoning
+    return tts_reasoning.skipped_note(_voice_label(info))
+
+
+def _close_quietly(queue):
+    try:
+        queue.close()
+    except Exception:
+        pass
+
+
 _LIVE_LOCK = threading.Lock()
 _LIVE_SYNTH = {}
 _LIVE_CONFIG_KEYS = ('use_tts_keys', 'tts_keys', 'tts_voice', 'tts_model', 'tts_audio_format', 'openai_tts_endpoint',
@@ -686,8 +845,11 @@ _LIVE_CONFIG_KEYS = ('use_tts_keys', 'tts_keys', 'tts_voice', 'tts_model', 'tts_
 def _live_signature(config, output_dir, formats=None):
     import json
 
+    import tts_reasoning
+
     try:
-        return json.dumps([str(output_dir or ''), sorted(formats or ())] + [config.get(k) for k in _LIVE_CONFIG_KEYS],
+        return json.dumps([str(output_dir or ''), sorted(formats or ()), tts_reasoning.signature(config)]
+                          + [config.get(k) for k in _LIVE_CONFIG_KEYS],
                           sort_keys=True,
                           default=str)
     except Exception:
@@ -724,6 +886,8 @@ class ReadAloud:
         self.embedded = ''
         self.queue = None
         self.paragraphs = []
+        self.html = ''
+        self._ahead = None   # (html, queue): the next chapter's first clips, generated while this one ends
         self.generation = 0
         self._held = None   # paused before its clip was ready: _HELD_LOADING, then that clip's path
         self._thread_lock = threading.Lock()
@@ -733,6 +897,7 @@ class ReadAloud:
         """Prepare a chapter; returns ``'embedded'`` / ``'live'`` / ``'empty'`` (nothing to read)."""
         self.stop()
         self._close_queue()
+        self.html = html or ''
         self.embedded = embedded_audio_for(html, resolver) or ''
         self.paragraphs = paragraphs_from_html(html)
         if self.embedded:
@@ -744,6 +909,8 @@ class ReadAloud:
         return self.mode
 
     def configure(self, synth, setup, cache_dir=None):
+        if synth is not self.synth:
+            self.drop_ahead()
         self.synth, self.setup = synth, setup or {}
         if cache_dir is not None:
             self.cache_dir = cache_dir
@@ -767,18 +934,61 @@ class ReadAloud:
                 pass
             self.queue = None
 
+    def clip_items(self, paragraphs):
+        """The clips read for ``paragraphs``: sentences for a voice computed here, letterless clips joined on."""
+        items = list(paragraphs or ())
+        if speaks_locally(self.setup):
+            items = sentence_clips(items)
+        return join_letterless(items)
+
+    def _new_queue(self, items):
+        setup = self.setup or {}
+        queue = self.queue_factory(
+            items, self.synth, self.cache_dir, voice=setup.get('voice', ''),
+            model=setup.get('model', ''), provider=setup.get('provider', ''),
+            endpoint=setup.get('endpoint', ''), ext=setup.get('ext', 'mp3'), prefetch=self.prefetch)
+        queue.set_speed(self.speed)
+        return queue
+
     def _ensure_queue(self):
         if self.queue is None:
-            setup = self.setup or {}
-            items = self.paragraphs
-            if str(setup.get('provider') or '').strip().lower() in TTS_PROVIDER_HALGAKOS_LOCAL:
-                items = sentence_clips(items)
-            self.queue = self.queue_factory(
-                items, self.synth, self.cache_dir, voice=setup.get('voice', ''),
-                model=setup.get('model', ''), provider=setup.get('provider', ''),
-                endpoint=setup.get('endpoint', ''), ext=setup.get('ext', 'mp3'), prefetch=self.prefetch)
-            self.queue.set_speed(self.speed)
+            items = self.clip_items(self.paragraphs)
+            ahead, self._ahead = self._ahead, None
+            if (ahead is not None and ahead[0] == self.html and getattr(ahead[1], 'synth', None) is self.synth
+                    and [i['text'] for i in getattr(ahead[1], 'paragraphs', ())] == [i['text'] for i in items]):
+                self.queue = ahead[1]   # its first clips were generated while the chapter before ended
+                self.queue.set_speed(self.speed)
+            else:
+                if ahead is not None:
+                    _close_quietly(ahead[1])
+                self.queue = self._new_queue(items)
         return self.queue
+
+    def prefetch_chapter(self, html, resolver=None):
+        """Generate the first clips of the chapter after this one (``html``) while this one's last clips play, so
+        auto-continue goes on into it without a pause: that chapter's :meth:`start` takes them over. False when
+        nothing is generated (no voice, embedded audio, no text, or already under way for that chapter)."""
+        if self.synth is None or not html or self.mode != MODE_LIVE:
+            return False
+        ahead = self._ahead
+        if ahead is not None and ahead[0] == html:
+            return False
+        if embedded_audio_for(html, resolver):
+            return False
+        items = self.clip_items(paragraphs_from_html(html))
+        if not items:
+            return False
+        self.drop_ahead()
+        queue = self._new_queue(items)
+        queue.prefetch(-1)   # clips 0 .. prefetch-1
+        self._ahead = (html, queue)
+        return True
+
+    def drop_ahead(self):
+        """Forget (and stop) the next chapter's clips generated ahead."""
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None:
+            _close_quietly(ahead[1])
 
     # --- transport
     def start(self, paragraph=None):
@@ -801,6 +1011,11 @@ class ReadAloud:
             queue.seek(0)
         self._play_current()
         return None
+
+    def current_number(self):
+        """The paragraph number (:func:`paragraphs_from_html`) of the clip being read, or None."""
+        item = getattr(self.queue, 'current', None) if self.queue is not None else None
+        return item.get('n') if isinstance(item, dict) else None
 
     def _seek_number(self, number):
         items = getattr(self.queue, 'paragraphs', None) or self.paragraphs   # the queue's clips (pieces, local voice)
@@ -903,6 +1118,7 @@ class ReadAloud:
     def close(self):
         self.stop()
         self._close_queue()
+        self.drop_ahead()
 
     def next_paragraph(self):
         if self.mode != MODE_LIVE or self.queue is None or self.state == READ_IDLE:

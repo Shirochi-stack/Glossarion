@@ -147,7 +147,13 @@ class SettingsFeature:
             log.exception("registering the custom prefix endpoint listener failed")
         from glossarion_mobile.state import remote_routes
 
-        remote_routes.apply_all(feature.prefs)  # U13: antigravity/ and ollamapull/ use the user's PC
+        remote_routes.apply_all(feature.prefs)  # U13: antigravity/, ollamapull/ and koboldpull/ use the user's PC
+        try:  # koboldpull/ asks here (Yes / No, each file and its size) before downloading KoboldCpp or a model
+            from glossarion_mobile.services import kobold_confirm
+
+            kobold_confirm.install(lambda: feature.page, lambda: getattr(feature.dispatcher, "loop", None))
+        except Exception:
+            log.exception("registering the KoboldCpp download question failed")
         feature.attach(app)
         return feature
 

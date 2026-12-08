@@ -57,6 +57,8 @@ from output_tools_core import (
     validate_epub_outputs,
 )
 from title_tag_translation import DEFAULT_IMAGE_ONLY_TITLE_TAG_SYSTEM_PROMPT
+from tts_reasoning import (DEFAULT_PARAGRAPH_PROMPT as DEFAULT_TTS_REASONING_PARAGRAPH_PROMPT,
+                           DEFAULT_CHAPTER_PROMPT as DEFAULT_TTS_REASONING_CHAPTER_PROMPT)
 
 
 DEEPSEEK_V4_EFFORT_OPTIONS = ("none", "low", "high", "max")
@@ -237,6 +239,7 @@ def setup_other_settings_methods(gui_instance):
         '_create_prompt_management_section', '_create_processing_options_section',
         '_create_image_translation_section', '_create_anti_duplicate_section',
         '_create_payload_cleanup_section', '_create_custom_api_endpoints_section', '_create_debug_controls_section',
+        '_create_tts_reasoning_section',
         '_auto_update_payload_summary',
         '_create_output_settings_section', '_create_danger_zone_section',
         # Helper methods
@@ -1910,6 +1913,7 @@ def open_other_settings(self, *args, show=True):
         ("processing_options", lambda: self._create_processing_options_section(container)),
         ("image_translation", lambda: self._create_image_translation_section(container)),
         ("anti_duplicate", lambda: self._create_anti_duplicate_section(container)),
+        ("tts_reasoning", lambda: self._create_tts_reasoning_section(container)),
         ("payloads", lambda: self._create_payload_cleanup_section(container)),
         ("custom_api_endpoints", lambda: self._create_custom_api_endpoints_section(container)),
         ("debug_controls", lambda: self._create_debug_controls_section(container)),
@@ -13945,36 +13949,40 @@ def _create_anti_duplicate_section(self, parent):
 
 def toggle_anti_duplicate_section(self):
     """Toggle visibility of anti-duplicate content with smooth fade"""
+    if not hasattr(self, 'anti_duplicate_content'):
+        return
+    _fade_section_content(self, self.anti_duplicate_content, bool(self.enable_anti_duplicate_var),
+                          '_anti_duplicate_animation')
+
+
+def _fade_section_content(self, content, enabled, animation_attr):
+    """Show or hide a section's ``content`` widget under its switch with the smooth fade Anti-Duplicate Parameters
+    uses (Text to Speech Reasoning too); ``animation_attr`` names where the running animation is kept."""
     try:
-        if not hasattr(self, 'anti_duplicate_content'):
-            return
-            
-        enabled = bool(self.enable_anti_duplicate_var)
-        
         # Import animation components
         from PySide6.QtCore import QPropertyAnimation, QEasingCurve
         from PySide6.QtWidgets import QGraphicsOpacityEffect
-        
+
         # Stop any existing animation
-        if hasattr(self, '_anti_duplicate_animation') and self._anti_duplicate_animation:
-            self._anti_duplicate_animation.stop()
-        
+        if getattr(self, animation_attr, None):
+            getattr(self, animation_attr).stop()
+
         # Ensure widget is visible for animation
-        self.anti_duplicate_content.setVisible(True)
-        
+        content.setVisible(True)
+
         # Create or get opacity effect
-        if not hasattr(self.anti_duplicate_content, '_opacity_effect'):
+        if not hasattr(content, '_opacity_effect'):
             effect = QGraphicsOpacityEffect()
-            self.anti_duplicate_content.setGraphicsEffect(effect)
-            self.anti_duplicate_content._opacity_effect = effect
+            content.setGraphicsEffect(effect)
+            content._opacity_effect = effect
         else:
-            effect = self.anti_duplicate_content._opacity_effect
-        
+            effect = content._opacity_effect
+
         # Create opacity animation
         animation = QPropertyAnimation(effect, b"opacity")
         animation.setDuration(150)  # Faster for no glitch
         animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        
+
         if enabled:
             # Fade in
             animation.setStartValue(0.0)
@@ -13985,18 +13993,16 @@ def toggle_anti_duplicate_section(self):
             animation.setEndValue(0.0)
             # Hide after fade out
             animation.finished.connect(
-                lambda: self.anti_duplicate_content.setVisible(False) if not enabled else None
+                lambda: content.setVisible(False) if not enabled else None
             )
-        
-        self._anti_duplicate_animation = animation
+
+        setattr(self, animation_attr, animation)
         animation.start()
-        
+
     except Exception:
         # Fallback to simple show/hide if animation fails
         try:
-            if hasattr(self, 'anti_duplicate_content'):
-                enabled = bool(self.enable_anti_duplicate_var)
-                self.anti_duplicate_content.setVisible(enabled)
+            content.setVisible(enabled)
         except Exception:
             pass
 
@@ -14133,6 +14139,190 @@ def _auto_update_payload_summary(self):
     call this once the stopped worker has returned (after a graceful stop)."""
     import payload_summary
     payload_summary.auto_update(self)
+
+
+def _create_tts_reasoning_section(self, parent_frame):
+    """Text to Speech Reasoning: before read-aloud speaks a clip, a text model writes a speaking direction for the
+    voice (tts_reasoning). The switch is the same setting as the EPUB reader's toggle beside its speaker button and
+    the Flet app's (the config key ``tts_reasoning_enabled``)."""
+    from PySide6.QtWidgets import (QGroupBox, QVBoxLayout, QHBoxLayout, QLabel, QWidget, QComboBox, QPlainTextEdit,
+                                   QPushButton, QMessageBox)
+    import tts_reasoning
+
+    section_box = QGroupBox(tts_reasoning.TITLE)
+    section_v = QVBoxLayout(section_box)
+    section_v.setContentsMargins(8, 8, 8, 8)
+    section_v.setSpacing(4)
+
+    # --- switch + mode + model
+    top_row = QWidget()
+    top_h = QHBoxLayout(top_row)
+    top_h.setContentsMargins(0, 5, 0, 0)
+    self.tts_reasoning_enabled_checkbox = self._create_styled_checkbox("Enable Text to Speech Reasoning")
+    self.tts_reasoning_enabled_checkbox.setChecked(bool(self.config.get('tts_reasoning_enabled', False)))
+    self.tts_reasoning_enabled_checkbox.setToolTip(_wrapped_tooltip_html(
+        "Before a clip is spoken, a text model reads the passage and writes a short speaking direction (emotion, "
+        "tone, pace) that goes to the voice as its style instructions. Off by default. The EPUB reader's toggle "
+        "beside its speaker button is the same switch."))
+    top_h.addWidget(self.tts_reasoning_enabled_checkbox)
+    top_h.addStretch()
+    section_v.addWidget(top_row)
+
+    # Everything else sits in one widget that only shows while the switch is on (like Anti-Duplicate Parameters)
+    self.tts_reasoning_content = QWidget()
+    content_v = QVBoxLayout(self.tts_reasoning_content)
+    content_v.setContentsMargins(0, 0, 0, 0)
+    content_v.setSpacing(4)
+    section_v.addWidget(self.tts_reasoning_content)
+    options_row = QWidget()
+    top_h = QHBoxLayout(options_row)
+    top_h.setContentsMargins(0, 5, 0, 0)
+    top_h.addWidget(QLabel("Mode:"))
+    self.tts_reasoning_mode_combo = QComboBox()
+    self.tts_reasoning_mode_combo.addItem("Per chapter (one request, JSON)", "chapter")
+    self.tts_reasoning_mode_combo.addItem("Per paragraph", "paragraph")
+    self.tts_reasoning_mode_combo.setToolTip(_wrapped_tooltip_html(
+        "Per chapter: one request for the whole chapter; its paragraphs are sent numbered and the reply maps each "
+        "number to a direction as JSON. Per paragraph: one request for every clip."))
+    try:
+        from qt_widget_helpers import style_combo
+        style_combo(self.tts_reasoning_mode_combo)   # the Halgakos arrow, no wheel changes
+    except Exception:
+        pass
+    mode_index = self.tts_reasoning_mode_combo.findData(self.config.get('tts_reasoning_mode', 'chapter'))
+    self.tts_reasoning_mode_combo.setCurrentIndex(max(0, mode_index))
+    top_h.addWidget(self.tts_reasoning_mode_combo)
+    top_h.addSpacing(16)
+    top_h.addWidget(QLabel("Model:"))
+    self.tts_reasoning_model_combo = QComboBox()
+    try:
+        from interactive_images_gui import _model_combo   # the editable model list "use another model" fields use
+        _model_combo(self.tts_reasoning_model_combo, "Main translation model")
+    except Exception:
+        self.tts_reasoning_model_combo.setEditable(True)
+    self.tts_reasoning_model_combo.setEditText(str(self.config.get('tts_reasoning_model', '') or ''))
+    self.tts_reasoning_model_combo.setToolTip(_wrapped_tooltip_html(
+        "The text model that writes the directions. Blank uses the main translation model."))
+    top_h.addWidget(self.tts_reasoning_model_combo)
+    top_h.addStretch()
+    content_v.addWidget(options_row)
+
+    def _show_content(on):
+        _fade_section_content(self, self.tts_reasoning_content, bool(on), '_tts_reasoning_animation')
+
+    def _on_enabled(checked):
+        tts_reasoning.set_enabled(self.config, bool(checked), source=_on_reader_switch)
+        _show_content(checked)
+
+    def _on_reader_switch(on):   # the reader's toggle switched it: show it here
+        try:
+            box = self.tts_reasoning_enabled_checkbox
+            if box.isChecked() != bool(on):
+                box.blockSignals(True)
+                box.setChecked(bool(on))
+                box.blockSignals(False)
+                _show_content(on)
+        except RuntimeError:   # this dialog is gone
+            tts_reasoning.remove_listener(_on_reader_switch)
+
+    def _on_mode_changed(_index):
+        self.config['tts_reasoning_mode'] = self.tts_reasoning_mode_combo.currentData() or 'chapter'
+
+    def _on_model_changed(text):
+        self.config['tts_reasoning_model'] = str(text or '').strip()
+
+    self.tts_reasoning_enabled_checkbox.toggled.connect(_on_enabled)
+    tts_reasoning.add_listener(_on_reader_switch)
+    self.tts_reasoning_mode_combo.currentIndexChanged.connect(_on_mode_changed)
+    self.tts_reasoning_model_combo.currentTextChanged.connect(_on_model_changed)
+
+    # --- the two prompts (fully editable; placeholders are filled in, nothing else is added)
+    from prompt_defaults import PROMPT_INPUT_PLACEHOLDERS  # the shared descriptions (mobile shows them too)
+    try:
+        from qt_widget_helpers import link_described_placeholders
+    except Exception:
+        link_described_placeholders = None
+
+    def _prompt_header(title, editor, default, placeholders):
+        header = QWidget()
+        header_h = QHBoxLayout(header)
+        header_h.setContentsMargins(0, 6, 0, 0)
+        title_lbl = QLabel(title)
+        title_lbl.setStyleSheet("font-weight: bold;")
+        header_h.addWidget(title_lbl)
+        header_h.addStretch()
+        reset_btn = QPushButton("↺ Reset to default")
+        reset_btn.setToolTip(_wrapped_tooltip_html("Put the built-in prompt back in this field."))
+
+        def _reset():   # asks first, like the other prompt resets here
+            result = QMessageBox.question(section_box, "Reset Prompt", f"Reset the {title.lower()} to its default?",
+                                          QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if result == QMessageBox.Yes:
+                editor.setPlainText(default)
+
+        reset_btn.clicked.connect(_reset)
+        header_h.addWidget(reset_btn)
+        content_v.addWidget(header)
+        editor.setFixedHeight(96)
+        if link_described_placeholders is not None:
+            try:
+                link_described_placeholders(editor, placeholders)
+            except Exception:
+                pass
+        content_v.addWidget(editor)
+
+    self.tts_reasoning_paragraph_prompt_edit = QPlainTextEdit()
+    self.tts_reasoning_paragraph_prompt_edit.setPlainText(
+        self.config.get('tts_reasoning_paragraph_prompt', DEFAULT_TTS_REASONING_PARAGRAPH_PROMPT)
+        or DEFAULT_TTS_REASONING_PARAGRAPH_PROMPT)
+    _prompt_header("Per paragraph prompt", self.tts_reasoning_paragraph_prompt_edit,
+                   DEFAULT_TTS_REASONING_PARAGRAPH_PROMPT, PROMPT_INPUT_PLACEHOLDERS['tts_reasoning_paragraph_prompt'])
+    self.tts_reasoning_chapter_prompt_edit = QPlainTextEdit()
+    self.tts_reasoning_chapter_prompt_edit.setPlainText(
+        self.config.get('tts_reasoning_chapter_prompt', DEFAULT_TTS_REASONING_CHAPTER_PROMPT)
+        or DEFAULT_TTS_REASONING_CHAPTER_PROMPT)
+    _prompt_header("Per chapter prompt", self.tts_reasoning_chapter_prompt_edit, DEFAULT_TTS_REASONING_CHAPTER_PROMPT,
+                   PROMPT_INPUT_PLACEHOLDERS['tts_reasoning_chapter_prompt'])
+
+    def _on_paragraph_prompt_changed():
+        self.config['tts_reasoning_paragraph_prompt'] = self.tts_reasoning_paragraph_prompt_edit.toPlainText()
+
+    def _on_chapter_prompt_changed():
+        self.config['tts_reasoning_chapter_prompt'] = self.tts_reasoning_chapter_prompt_edit.toPlainText()
+
+    self.tts_reasoning_paragraph_prompt_edit.textChanged.connect(_on_paragraph_prompt_changed)
+    self.tts_reasoning_chapter_prompt_edit.textChanged.connect(_on_chapter_prompt_changed)
+
+    placeholders_desc = QLabel(tts_reasoning.PLACEHOLDER_NOTE + " The request holds this prompt only: no system "
+                               "prompt and nothing added to it.")
+    placeholders_desc.setWordWrap(True)
+    placeholders_desc.setStyleSheet("color: gray; font-size: 9pt;")
+    content_v.addWidget(placeholders_desc)
+    voices_desc = QLabel(tts_reasoning.VOICES_NOTE)
+    voices_desc.setWordWrap(True)
+    voices_desc.setStyleSheet("color: gray; font-size: 9pt;")
+    content_v.addWidget(voices_desc)
+    # the read-aloud voice set up now takes no direction: say so (reasoning is then skipped)
+    try:
+        import tts_core
+        voice_note = tts_core.reasoning_voice_note(self.config)
+    except Exception:
+        voice_note = ''
+    self.tts_reasoning_voice_note_label = QLabel(f"⚠️ {voice_note}." if voice_note else "")
+    self.tts_reasoning_voice_note_label.setWordWrap(True)
+    self.tts_reasoning_voice_note_label.setStyleSheet("color: #e0a040; font-size: 9pt;")
+    self.tts_reasoning_voice_note_label.setVisible(bool(voice_note))
+    content_v.addWidget(self.tts_reasoning_voice_note_label)
+    self.tts_reasoning_content.setVisible(self.tts_reasoning_enabled_checkbox.isChecked())   # no fade when built
+
+    # Row 5, above Anti-Duplicate Parameters (row 6), spanning both columns
+    try:
+        grid = parent_frame.layout()
+        if grid:
+            grid.addWidget(section_box, 5, 0, 1, 2)
+    except Exception:
+        section_box.setParent(parent_frame)
+    return section_box
 
 
 def _create_payload_cleanup_section(self, parent_frame):

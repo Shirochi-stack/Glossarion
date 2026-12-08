@@ -11996,6 +11996,55 @@ SETTINGS = {
      'type': 'list',
      'var_names': ('truncation_retry_keys_var',)},
     'tts_keys': {'default': [], 'default_source': 'read', 'origins': ('read',), 'type': 'list'},
+    'tts_reasoning_chapter_prompt': {'default': {'$ref': 'tts_reasoning:DEFAULT_CHAPTER_PROMPT'},
+     'default_source': 'dialog',
+     'dialog_default': {'$ref': 'tts_reasoning:DEFAULT_CHAPTER_PROMPT'},
+     'origins': ('dialog',),
+     'type': 'str',
+     'ui_sites': ('other.tts_reasoning',)},
+    'tts_reasoning_enabled': {'default': False,
+     'default_source': 'dialog',
+     'dialog_default': False,
+     'label': 'Enable Text to Speech Reasoning',
+     'origins': ('dialog',),
+     'tooltip': 'Before a clip is spoken, a text model reads the passage and writes a short '
+                'speaking direction (emotion, tone, pace) that goes to the voice as its style '
+                "instructions. Off by default. The EPUB reader's toggle beside its speaker button "
+                'is the same switch.',
+     'type': 'bool',
+     'ui_sites': ('other.tts_reasoning',)},
+    'tts_reasoning_mode': {'choices': (('chapter', 'Per chapter (one request, JSON)'), ('paragraph', 'Per paragraph')),
+     'default': 'chapter',
+     'default_source': 'dialog',
+     'dialog_default': 'chapter',
+     'label': 'Mode:',
+     'origins': ('dialog',),
+     'tooltip': 'Per chapter: one request for the whole chapter; its paragraphs are sent numbered '
+                'and the reply maps each number to a direction as JSON. Per paragraph: one request '
+                'for every clip.',
+     'type': 'choice',
+     'ui_sites': ('other.tts_reasoning',)},
+    'tts_reasoning_model': {'default': '',
+     'default_source': 'dialog',
+     'dialog_default': '',
+     'label': 'Model:',
+     'origins': ('dialog',),
+     'tooltip': 'The text model that writes the directions. Blank uses the main translation model.',
+     'type': 'str',
+     'ui_sites': ('other.tts_reasoning',)},
+    'tts_reasoning_paragraph_prompt': {'default': 'Read this passage from a story and say how a narrator should voice it: the '
+                'emotion, tone and pace, in one short sentence. Reply with that sentence only.\n'
+                '\n'
+                '{text}',
+     'default_source': 'dialog',
+     'dialog_default': 'Read this passage from a story and say how a narrator should voice it: the '
+                       'emotion, tone and pace, in one short sentence. Reply with that sentence '
+                       'only.\n'
+                       '\n'
+                       '{text}',
+     'origins': ('dialog',),
+     'type': 'str',
+     'ui_sites': ('other.tts_reasoning',)},
     'tts_voice': {'converter': ('str',),
      'default': '',
      'default_source': 'init',

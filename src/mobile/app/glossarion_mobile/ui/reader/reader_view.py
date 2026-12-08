@@ -1547,7 +1547,8 @@ class ReaderScreen(Screen):
             clear_mark=self._tts_clear_mark, post=self._post, spawn=self._spawn, run_io=self._io,
             config_get=self._config_get, config_set=config_set, config_snapshot=self._config_snapshot,
             open_keys=open_keys, next_chapter=next_chapter, update=self._update, notify=self.notify,
-            cache_dir=self.deps.cache_dir, present_dialog=present_dialog, dismiss_dialog=dismiss_dialog)
+            cache_dir=self.deps.cache_dir, present_dialog=present_dialog, dismiss_dialog=dismiss_dialog,
+            next_chapter_html=self._tts_next_chapter_html)
 
     def toggle_read_aloud(self) -> None:
         """The headphones button: show (or close) the read-aloud strip."""
@@ -1561,6 +1562,13 @@ class ReaderScreen(Screen):
     def _tts_chapter_html(self) -> str:
         session = self.session
         return session.chapter_html(self.index) if session is not None else ""
+
+    def _tts_next_chapter_html(self) -> str:
+        """The chapter auto-continue reads next ('' at the book's end): its first clips are generated ahead."""
+        session = self.session
+        if session is None or self.index + 1 >= session.count:
+            return ""
+        return session.chapter_html(self.index + 1)
 
     def _tts_resolve_audio(self, src: str) -> str:
         import tts_core

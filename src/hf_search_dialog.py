@@ -74,6 +74,52 @@ def ollama_model_for(repo: str, quant: str) -> str:
     return OLLAMAPULL_PREFIX + ollamapull.normalize_pull_name(hf.ollama_ref(repo, quant))
 
 
+def kobold_model_for(repo: str, path: str) -> str:
+    """``koboldpull/hf.co/<user>/<repo>/<file>``, checked by the route's own name rules."""
+    import koboldpull
+
+    model = koboldpull.model_name(repo, path)
+    koboldpull.parse_model(model)
+    return model
+
+
+def install_kobold_confirm(window: Any) -> None:
+    """KoboldCpp asks here before any download (``koboldpull.set_confirm``): a Yes / No box over ``window``, shown
+    on the Qt thread even when a translation or read-aloud worker needs the file (the worker waits for the answer)."""
+    from PySide6.QtCore import QThread, Signal
+    from PySide6.QtWidgets import QMessageBox
+
+    import koboldpull
+
+    class _Ask(QObject):
+        asked = Signal(str, str, object)
+
+        def __init__(self):
+            super().__init__(window)
+            self.asked.connect(self._show, Qt.QueuedConnection)
+
+        def _box(self, title: str, text: str) -> bool:
+            reply = QMessageBox.question(window, title, text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            return reply == QMessageBox.Yes
+
+        def _show(self, title: str, text: str, reply: dict) -> None:
+            try:
+                reply["yes"] = self._box(title, text)
+            finally:
+                reply["done"].set()
+
+        def __call__(self, title: str, text: str) -> bool:
+            if QThread.currentThread() is self.thread():
+                return self._box(title, text)
+            reply = {"yes": False, "done": threading.Event()}
+            self.asked.emit(title, text, reply)
+            reply["done"].wait()
+            return bool(reply["yes"])
+
+    window._kobold_confirm = _Ask()
+    koboldpull.set_confirm(window._kobold_confirm)
+
+
 def _job(operation: str, function: Callable[[Callable[[str], None]], Any]):
     """The Ollama dialog's thread-pool job (``(id, operation, result, error)`` on ``signals.finished``)."""
     from ollama_settings_dialog import _OllamaJob
@@ -266,7 +312,14 @@ class HfSearchDialog(QDialog):
         self.use_note.setWordWrap(True)
         self.use_note.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         actions.addWidget(self.use_note, 1)
-        self.use_button = dialog_button("🦙 Use with Ollama", "save")
+        self.use_button = dialog_button("Use with Ollama", "save")
+        try:  # the green-haired Halgakos of the welcome page's Use buttons
+            from PySide6.QtGui import QIcon
+            from welcome_model_page import use_icon_path
+
+            self.use_button.setIcon(QIcon(use_icon_path()))
+        except Exception:
+            pass
         self.use_button.clicked.connect(self.use_selected)
         actions.addWidget(self.use_button)
         detail_layout.addLayout(actions)
@@ -621,6 +674,12 @@ class HfSearchDialog(QDialog):
         if not repo or file is None:
             return "Choose a GGUF file"
         model = self._models.get(repo)
+        if self._kobold():
+            if model is not None and (model.gated or model.private):
+                return "Gated repository: KoboldCpp cannot download it without a Hugging Face sign-in"
+            if file.split and not file.shards:
+                return "Hugging Face does not list every part of this split file"
+            return None
         if model is not None and (model.gated or model.private):
             return "Gated repository: Ollama cannot download it without a Hugging Face sign-in"
         if model is not None and hf.ollama_cannot_run(model.pipeline_tag):
@@ -635,17 +694,30 @@ class HfSearchDialog(QDialog):
             return f"Several files in this repository are {quant}: Ollama could pull any of them"
         return None
 
+    def _kobold(self) -> bool:
+        """The selected repository is a voice / image model: it runs on KoboldCpp (``koboldpull/``), not Ollama."""
+        model = self._models.get(self.selected_repo() or "")
+        return model is not None and hf.koboldcpp_runs(model.pipeline_tag)
+
+    def _chosen_model(self) -> str:
+        repo, file = self.selected_repo(), self.selected_file()
+        if self._kobold():
+            return kobold_model_for(repo, file.path)
+        return ollama_model_for(repo, hf.quant_label(file.name))
+
     def _update_use_button(self) -> None:
         problem = self._use_problem()
         self.use_button.setEnabled(problem is None)
+        self.use_button.setText("Use with KoboldCpp" if self._kobold() else "Use with Ollama")
         if problem is None:
-            repo, file = self.selected_repo(), self.selected_file()
-            self.use_button.setToolTip(f"Set the model to {ollama_model_for(repo, hf.quant_label(file.name))}")
+            self.use_button.setToolTip(f"Set the model to {self._chosen_model()}")
         else:
             self.use_button.setToolTip(problem)
         file = self.selected_file()
         note = problem if problem and file is not None else ""
-        if not note and file is not None and file.split:  # not a problem: say who downloads it
+        if not note and file is not None and self._kobold():
+            note = "KoboldCpp runs it: Glossarion asks before downloading KoboldCpp and the model on first use"
+        elif not note and file is not None and file.split:  # not a problem: say who downloads it
             note = (f"Split into {len(file.shards)} files: Glossarion downloads them and adds the model to "
                     "Ollama the first time it runs")
         self.use_note.setStyleSheet(f"color: {'#f0a050' if problem else '#9aa0a6'}; font-size: 9pt;")
@@ -655,7 +727,7 @@ class HfSearchDialog(QDialog):
         """Use the selected file: the ``ollamapull/hf.co/...`` model goes to ``on_use`` and the dialog closes."""
         if self._use_problem() is not None:
             return None
-        model = ollama_model_for(self.selected_repo(), hf.quant_label(self.selected_file().name))
+        model = self._chosen_model()
         self.chosen_model = model
         if self.on_use is not None:
             self.on_use(model)
@@ -685,7 +757,8 @@ def _use_target(owner: Any, on_use: Optional[Callable[[str], Any]]) -> Callable[
             combo.setCurrentText(model)
         log = getattr(owner, "append_log", None)
         if callable(log):
-            log(f"🤗 Model set to {model} (Ollama downloads it on first use)")
+            runner = "KoboldCpp" if model.lower().startswith("koboldpull/") else "Ollama"
+            log(f"🤗 Model set to {model} ({runner} downloads it on first use)")
 
     return use
 

@@ -1345,7 +1345,9 @@ def test_real_schema_renders_every_section(tmp_path):
         assert schema.available, schema.error
         sections = schema.sections()
         assert sections, "settings_schema.sections() returned nothing"
-        store = _memory_store(tmp_path, {}, schema)
+        from glossarion_mobile.ui.settings.model import HIDDEN_WHEN_OFF
+        # a section that shows only its switch while off is rendered switched on, so every tile builds
+        store = _memory_store(tmp_path, {switch: True for switch in HIDDEN_WHEN_OFF.values()}, schema)
         ctx = _ctx(store, schema, page)
         built = 0
         for section in sections:
@@ -1362,7 +1364,8 @@ def test_real_schema_renders_every_section(tmp_path):
                     available, reason = schema.availability(key)
                     assert tile.available is available and (available or reason)
                     built += 1
-        assert built > 0 and not store.keys()  # rendering never writes defaults
+        # rendering never writes defaults (the switches set above are the only keys)
+        assert built > 0 and set(store.keys()) == set(HIDDEN_WHEN_OFF.values())
         store._saver.close()
 
     asyncio.run(scenario())

@@ -300,6 +300,7 @@ UI_SITE_ROOTS = (
     ("other_settings.py", "_create_processing_options_section", "other.processing"),
     ("other_settings.py", "_create_image_translation_section", "other.image"),
     ("other_settings.py", "_create_anti_duplicate_section", "other.anti_duplicate"),
+    ("other_settings.py", "_create_tts_reasoning_section", "other.tts_reasoning"),
     ("other_settings.py", "_create_custom_api_endpoints_section", "other.endpoints"),
     ("other_settings.py", "_create_debug_controls_section", "other.debug"),
     ("other_settings.py", "_create_output_settings_section", "other.output"),

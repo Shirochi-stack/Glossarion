@@ -3492,6 +3492,7 @@ class UnifiedClient:
         'or': 'openrouter',
         'openrouter': 'openrouter',
         'ollamapull/': 'ollamapull',
+        'koboldpull/': 'koboldpull',
         'ollama/': 'ollama',
         'lmstudio/': 'lmstudio',
         'local/': 'local',
@@ -3566,7 +3567,7 @@ class UnifiedClient:
     
     # Models/prefixes that authenticate without a traditional API key
     _NO_API_KEY_PREFIXES = (
-        'ollamapull/',
+        'ollamapull/', 'koboldpull/',
         'ollama/', 'lmstudio/', 'local/',
         'autharena/', 'autharena',
         'authgpt/', 'authgpt',
@@ -4161,6 +4162,8 @@ class UnifiedClient:
                 return 'authnan'
             if model_l.startswith('ollamapull/'):
                 return 'ollamapull'
+            if model_l.startswith('koboldpull/'):
+                return 'koboldpull'
             local_route = cls._local_openai_route(model_l)
             if local_route:
                 return local_route[1]
@@ -4281,7 +4284,7 @@ class UnifiedClient:
         """Return False for models that authenticate without an API key."""
         if re.match(r'^authnan\d{0,4}/', str(model or '').strip(), re.I):
             return False
-        if (model or '').lower().startswith('ollamapull/') or cls._local_openai_route(model):
+        if (model or '').lower().startswith(('ollamapull/', 'koboldpull/')) or cls._local_openai_route(model):
             return False
         # Local custom endpoint (Ollama/LM Studio/etc.) → no API key needed
         if cls._is_local_custom_endpoint():
@@ -6696,7 +6699,7 @@ class UnifiedClient:
         """Apply custom endpoint configuration if needed"""
         if re.match(r'^authnan\d{0,4}/', self._get_active_request_model(), re.I):
             return
-        if (str(getattr(self, 'model', '') or '').lower().startswith('ollamapull/')
+        if (str(getattr(self, 'model', '') or '').lower().startswith(('ollamapull/', 'koboldpull/'))
                 or self._local_openai_route(getattr(self, 'model', ''))):
             return
         if getattr(self, 'client_type', None) == 'custom_openai' or self._get_custom_prefix_route_for_model(getattr(self, 'model', '')):
@@ -6743,7 +6746,7 @@ class UnifiedClient:
         """Apply individual key endpoint if configured (multi-key mode) - works independently of global toggle"""
         if re.match(r'^authnan\d{0,4}/', self._get_active_request_model(), re.I):
             return
-        if (str(getattr(self, 'model', '') or '').lower().startswith('ollamapull/')
+        if (str(getattr(self, 'model', '') or '').lower().startswith(('ollamapull/', 'koboldpull/'))
                 or self._local_openai_route(getattr(self, 'model', ''))):
             return
         # Check if this key has an individual endpoint enabled AND configured
@@ -9778,6 +9781,9 @@ class UnifiedClient:
         if str(getattr(self, 'model', '') or '').lower().startswith('ollamapull/'):
             self.client_type = 'ollamapull'
             return
+        if str(getattr(self, 'model', '') or '').lower().startswith('koboldpull/'):
+            self.client_type = 'koboldpull'
+            return
         local_route = self._local_openai_route(getattr(self, 'model', ''))
         if local_route:
             self.client_type = local_route[1]
@@ -10755,13 +10761,18 @@ class UnifiedClient:
         return getattr(self, "last_actual_key_identifier", None) or getattr(self, "key_identifier", None)
 
     @route_key_context
-    def text_to_speech(self, text: str, output_path: str, voice: Optional[str] = None, audio_format: Optional[str] = None) -> str:
+    def text_to_speech(self, text: str, output_path: str, voice: Optional[str] = None, audio_format: Optional[str] = None,
+                       instructions: Optional[str] = None) -> str:
         """Generate speech audio from text and write it to output_path.
 
         Supports OpenAI-compatible /audio/speech endpoints, including local
         FastAPI servers such as http://localhost:8000/v1/audio/speech. Google
         AI Studio/Gemini API keys use Gemini native TTS by default; Google
         Cloud TTS is available only when explicitly requested.
+
+        ``instructions``: a speaking direction (Text to Speech Reasoning) sent as the voice's style
+        instructions where the route takes one (koboldpull/ KoboldCpp voices, OpenAI-compatible
+        /audio/speech); the other routes ignore it.
         """
         text = text or ""
         if not text.strip():
@@ -10823,11 +10834,12 @@ class UnifiedClient:
                     request_id=request_id,
                     send_fn=lambda temp: temp._dispatch_tts_request(
                         text, output_path, voice, audio_format, request_id,
-                        pool_key_active=True,
+                        pool_key_active=True, instructions=instructions,
                     ),
                 )
             else:
-                result = self._dispatch_tts_request(text, output_path, voice, audio_format, request_id)
+                result = self._dispatch_tts_request(text, output_path, voice, audio_format, request_id,
+                                                    instructions=instructions)
 
             self._track_stats("tts", True, None, time.time() - start_time)
             self._mark_key_success()
@@ -10843,17 +10855,19 @@ class UnifiedClient:
                 self._sequential_send_lock.release()
 
     def _dispatch_tts_request(self, text, output_path, voice, audio_format, request_id,
-                              pool_key_active=False):
+                              pool_key_active=False, instructions=None):
         """Pick the TTS backend and synthesize with this client's current key."""
         # With an Audio / TTS pool key active, that key and its model win over
         # the global GOOGLE_*/TTS_MODEL environment defaults.
         self._tts_pool_key_active = bool(pool_key_active)
         try:
-            return self._dispatch_tts_request_inner(text, output_path, voice, audio_format, request_id)
+            return self._dispatch_tts_request_inner(text, output_path, voice, audio_format, request_id,
+                                                    instructions=instructions)
         finally:
             self._tts_pool_key_active = False
 
-    def _dispatch_tts_request_inner(self, text, output_path, voice, audio_format, request_id):
+    def _dispatch_tts_request_inner(self, text, output_path, voice, audio_format, request_id, instructions=None):
+        instructions = str(instructions or '').strip()
         provider = os.getenv("TTS_PROVIDER", "").lower().strip()
         pool_key_active = bool(getattr(self, "_tts_pool_key_active", False))
         if pool_key_active:
@@ -10903,7 +10917,10 @@ class UnifiedClient:
         gemini_requested = provider in ("google", "gemini", "google_ai", "google-ai", "google_tts", "gemini_tts") or model_l.startswith(("gemini-", "models/gemini-"))
         inworld_requested = provider in tts_core.TTS_PROVIDER_INWORLD or model_l.startswith("inworld-")
         openai_forced = provider in tts_core.TTS_PROVIDER_OPENAI
-        if provider in tts_core.TTS_PROVIDER_HALGAKOS_LOCAL:
+        if model_l.startswith('koboldpull/'):
+            print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=koboldpull model={model_name} chars={len(text):,}")
+            result = self._text_to_speech_koboldpull(text, output_path, model_name, voice, instructions=instructions)
+        elif provider in tts_core.TTS_PROVIDER_HALGAKOS_LOCAL:
             print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=halgakos-local model={model_name} chars={len(text):,}")
             import tts_voice_setup
             result = tts_voice_setup.local_voice_module().synthesize(
@@ -10922,10 +10939,12 @@ class UnifiedClient:
             result = self._text_to_speech_gemini(text, output_path, voice=voice, audio_format=audio_format)
         else:
             print(f"🔊 [{threading.current_thread().name}] UnifiedClient TTS route=openai-compatible model={model_name} chars={len(text):,}")
-            result = self._text_to_speech_openai_compatible(text, output_path, voice=voice, audio_format=audio_format)
+            result = self._text_to_speech_openai_compatible(text, output_path, voice=voice, audio_format=audio_format,
+                                                            instructions=instructions)
         return result
 
-    def _text_to_speech_openai_compatible(self, text: str, output_path: str, voice: Optional[str] = None, audio_format: Optional[str] = None) -> str:
+    def _text_to_speech_openai_compatible(self, text: str, output_path: str, voice: Optional[str] = None, audio_format: Optional[str] = None,
+                                          instructions: Optional[str] = None) -> str:
         endpoint = (os.getenv("OPENAI_TTS_ENDPOINT") or "").strip()
         custom_base_url = (os.getenv("OPENAI_CUSTOM_BASE_URL") or "").strip()
         use_custom_endpoint = os.getenv("USE_CUSTOM_OPENAI_ENDPOINT", "0") == "1"
@@ -10976,6 +10995,8 @@ class UnifiedClient:
             payload["voice"] = voice
         else:
             print(f"🔊 [{threading.current_thread().name}] TTS voice omitted for local/custom endpoint")
+        if instructions:   # Text to Speech Reasoning's speaking direction (gpt-4o-mini-tts style instructions)
+            payload["instructions"] = str(instructions)
 
         timeout = self._get_tts_timeout()
         max_retries = self._get_max_retries()
@@ -20875,6 +20896,7 @@ class UnifiedClient:
         handlers = {
             'openai': self._send_openai,
             'ollamapull': self._send_ollamapull,
+            'koboldpull': self._send_koboldpull,
             'ollama': self._send_openai_provider_router,
             'lmstudio': self._send_openai_provider_router,
             'local': self._send_openai_provider_router,
@@ -20982,7 +21004,7 @@ class UnifiedClient:
             # Always use Gemini handler for Gemini models, regardless of transport
             logger.debug(f"Routing to Gemini handler (actual provider: {actual_provider}, client_type: {self.client_type})")
             return self._send_gemini(messages, temperature, max_tokens, response_name)
-        elif actual_provider == 'ollamapull':
+        elif actual_provider in ('ollamapull', 'koboldpull'):
             return handler(messages, temperature, max_tokens, response_name)
         elif handler == self._send_anthropic and os.getenv('FORCE_NATIVE_ANTHROPIC', '0') == '1':
             # Force Native Anthropic: dispatch with Anthropic signature (4 args, no max_completion_tokens)
@@ -21012,6 +21034,8 @@ class UnifiedClient:
             return 'authnan'
         if str(model_snapshot or '').lower().startswith('ollamapull/'):
             return 'ollamapull'
+        if str(model_snapshot or '').lower().startswith('koboldpull/'):
+            return 'koboldpull'
         local_route = self._local_openai_route(model_snapshot)
         if local_route:
             return local_route[1]
@@ -30514,6 +30538,50 @@ class UnifiedClient:
             raise UnifiedClientError(str(exc), error_type='cancelled') from exc
         except OllamaPullError as exc:
             raise UnifiedClientError(str(exc), error_type='api_error') from exc
+
+    def _text_to_speech_koboldpull(self, text, output_path, model_name, voice=None, instructions=None) -> str:
+        """Speak through the managed KoboldCpp (koboldpull/): it installs KoboldCpp and the voice model on first use,
+        after asking (koboldpull.set_confirm), and always writes WAV. ``instructions``: the speaking direction
+        (Text to Speech Reasoning), KoboldCpp's ``instructions`` field."""
+        import koboldpull
+        try:
+            return koboldpull.speech(
+                model_name, text, output_path, voice=str(voice or '').strip(),
+                instructions=str(instructions or '').strip(),
+                should_stop=lambda: self._is_stop_requested() or os.environ.get('TRANSLATION_CANCELLED') == '1',
+                timeout=self._koboldpull_read_timeout())
+        except koboldpull.KoboldPullCancelled as exc:
+            raise UnifiedClientError(str(exc), error_type='cancelled') from exc
+        except koboldpull.KoboldPullError as exc:
+            raise UnifiedClientError(str(exc), error_type='api_error') from exc
+
+    def _koboldpull_read_timeout(self):
+        """The app's read timeout when its timeouts are on, else no limit (a CPU can take minutes per clip)."""
+        try:
+            timeouts = self._get_timeouts()
+            read = timeouts[1] if isinstance(timeouts, (tuple, list)) else timeouts
+            return float(read) if read else None
+        except Exception:
+            return None
+
+    def _send_koboldpull(self, messages, temperature, max_tokens, response_name) -> UnifiedResponse:
+        """Image generation on the managed KoboldCpp (koboldpull/): its OpenAI-compatible /v1/images API."""
+        import koboldpull
+        model = self._get_active_request_model()
+        try:
+            url = koboldpull.ensure_ready(
+                model, 'image',
+                should_stop=lambda: self._is_stop_requested() or os.environ.get('TRANSLATION_CANCELLED') == '1')
+        except koboldpull.KoboldPullCancelled as exc:
+            raise UnifiedClientError(str(exc), error_type='cancelled') from exc
+        except koboldpull.KoboldPullError as exc:
+            raise UnifiedClientError(str(exc), error_type='api_error') from exc
+        _repo, file, quant = koboldpull.parse_model(model)
+        return self._send_openai_images_api(
+            messages=messages, base_url=url + '/v1', response_name=response_name,
+            model_override=os.path.splitext(os.path.basename(file))[0] if file else quant,
+            custom_endpoint=True,
+        )
 
     def _send_opencode_zen(self, messages, temperature, max_tokens, response_name) -> UnifiedResponse:
         """Send one request through the OpenCode CLI for free-tier Zen models (ocz/)."""

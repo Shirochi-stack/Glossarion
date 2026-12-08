@@ -947,10 +947,58 @@ def _parse_pt(pt_str) -> float:
         return 9.0
 
 
+# The reader's top bar and read-aloud bar are dark unless an interactive style colours them: their tooltips match.
+READER_CHROME_TOOLTIP = ("#2a2a3e", "#e0e0e0", "#4a4a5e")
+
+
+def reader_tooltip_rule(bg, fg, border):
+    """A ``QToolTip`` rule in these colours. Qt styles a tooltip from the stylesheets of the widget it belongs to and
+    that widget's parents, nearest first, so the rule goes on the reader sheet and on each bar's own sheet (a bar's
+    bare ``background:`` would otherwise reach its buttons' tooltips)."""
+    return (f"QToolTip {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
+            f"padding: 4px 6px; border-radius: 3px; }}")
+
+
+READER_TOOLTIP_WRAP = 60   # characters: a longer plain tooltip wraps instead of running across the whole bar
+
+
+def wrapped_tooltip(text):
+    """``text`` as the app's wrapping rich-text tooltip (``other_settings._wrapped_tooltip_html``), when it is plain
+    and longer than ``READER_TOOLTIP_WRAP`` (rich text is left as it is)."""
+    from PySide6.QtGui import Qt   # Qt.mightBeRichText lives in QtGui's Qt namespace
+    from other_settings import _wrapped_tooltip_html
+    text = text or ""
+    if len(text) <= READER_TOOLTIP_WRAP or Qt.mightBeRichText(text):
+        return text
+    return _wrapped_tooltip_html(text, width=360)
+
+
+def wrap_reader_tooltips(root):
+    """Every long plain tooltip under ``root`` (the reader and its bars) wraps: one place for the whole reader."""
+    from PySide6.QtWidgets import QWidget
+    for widget in [root] + root.findChildren(QWidget):
+        tip = widget.toolTip()
+        wrapped = wrapped_tooltip(tip)
+        if wrapped != tip:
+            widget.setToolTip(wrapped)
+
+
+def with_tooltip_rule(sheet, bg, fg, border):
+    """``sheet`` plus :func:`reader_tooltip_rule`. A sheet of bare declarations (``background: ...;``) becomes a
+    ``* { }`` rule first: Qt does not parse bare declarations followed by a rule."""
+    sheet = (sheet or "").strip()
+    if sheet and "{" not in sheet:
+        sheet = "* { %s }" % sheet
+    return sheet + reader_tooltip_rule(bg, fg, border)
+
+
 def reader_dialog_sheet(bg, fg, border, button, hover, accent):
     """The EPUB reader's own stylesheet: its background, and every ``QMessageBox`` / ``QInputDialog`` it parents in the
     reader's colours (an interactive style's or the reader theme's), so a box over a light page is never pale text on
-    a pale panel. The reader itself is matched by its object name: a dialog of its own keeps the app's look."""
+    a pale panel. The reader itself is matched by its object name: a dialog of its own keeps the app's look.
+
+    Tooltips too: Qt styles a tooltip from the stylesheets of the widget it belongs to, so this ``QToolTip`` rule
+    reaches the reader's own buttons only (the main window's tooltips keep the app's look, open reader or not)."""
     from interactive_css_presets import contrast
     on_accent = contrast(accent)
     boxes = ("QMessageBox", "QInputDialog")
@@ -958,7 +1006,8 @@ def reader_dialog_sheet(bg, fg, border, button, hover, accent):
     def each(tail):
         return ", ".join(f"{box} {tail}".strip() for box in boxes)
 
-    return (f"QDialog#epubReaderDialog {{ background: {bg}; }}"
+    return (reader_tooltip_rule(button, fg, border) +
+            f"QDialog#epubReaderDialog {{ background: {bg}; }}"
             f"{each('')} {{ background: {bg}; color: {fg}; }}"
             f"{each('QLabel')} {{ color: {fg}; background: transparent; }}"
             f"{each('QPushButton')} {{ background: {button}; color: {fg}; border: 1px solid {border}; "
@@ -12541,7 +12590,7 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         ``_make_toolbar_btn`` button, ``"pill"`` a labelled toggle, ``"combo"`` a dropdown, ``"label"`` a label."""
         out = [(getattr(self, name, None), kind) for name, kind in (
             ("_toc_btn", "icon"), ("_native_toc_btn", "pill"), ("_translate_btn", "pill"),
-            ("_settings_btn", "pill"), ("_raw_btn", "pill"), ("_tts_btn", "icon"),
+            ("_settings_btn", "pill"), ("_raw_btn", "pill"), ("_tts_btn", "icon"), ("_tts_reason_btn", "icon"),
             ("_font_down_btn", "icon"), ("_font_up_btn", "icon"), ("_font_label", "label"),
             ("_layout_combo", "combo"), ("_font_combo", "combo"), ("_spacing_combo", "combo"),
             ("_style_combo", "combo"), ("_title_lbl", "title"),
@@ -12577,6 +12626,7 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         back the look they were built with."""
         import interactive_css_presets as presets
 
+        wrap_reader_tooltips(self)   # chrome built since the last call (the read-aloud bar) included
         key = tuple(sorted(palette.items())) if palette else None
         if key == getattr(self, "_chrome_key", "unset"):
             return
@@ -12586,9 +12636,11 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         for widget, _kind in widgets:
             defaults.setdefault(widget, widget.styleSheet())
         panel = getattr(self, "_settings_panel", None)
+        bars = ("bar", "tts_bar")
         if not palette:
-            for widget, _kind in widgets:
-                widget.setStyleSheet(defaults[widget])
+            for widget, kind in widgets:
+                sheet = defaults[widget]
+                widget.setStyleSheet(with_tooltip_rule(sheet, *READER_CHROME_TOOLTIP) if kind in bars else sheet)
             if panel is not None:
                 panel.set_colours(None)
             self._colour_check_ticks(None)
@@ -12631,7 +12683,7 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         self._colour_check_ticks(on_accent)
         self._recolour_tts_status()
         for widget, kind in widgets:
-            sheet = sheets[kind]
+            sheet = with_tooltip_rule(sheets[kind], button, fg, border) if kind in bars else sheets[kind]
             if widget is getattr(self, "_font_combo", None):
                 sheet += (f"QComboBox QLineEdit {{ background: transparent; color: {fg}; border: none; "
                           "padding: 0px; margin: 0px; font-size: 8.5pt; }")

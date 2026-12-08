@@ -112,6 +112,7 @@ jobs:
           tests/test_ollamapull_batch_readiness.py \
           tests/test_hf_search_core.py \
           tests/test_hf_search_desktop.py \
+          tests/test_koboldpull.py \
           tests/test_subtitle_failed_run.py \
           tests/test_nanogpt_quiet_stream.py \
           tests/test_stream_whitespace.py \
@@ -137,6 +138,7 @@ jobs:
           tests/test_interactive_images_tts.py \
           tests/test_interactive_images_tts_gui.py \
           tests/test_reader_tts.py \
+          tests/test_tts_reasoning.py \
           tests/test_tts_voice_setup.py \
           tests/test_glossary_special_rows.py \
           tests/test_image_glossary_header_only.py \

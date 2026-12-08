@@ -16,6 +16,9 @@ prefix at the computer on your network that runs the server, using the desktop's
   request options of the managed ``ollamapull/`` route. That route is desktop-only, so the editor
   is labelled as such; values round-trip with a desktop config.
 * ``ollamapull/`` (install / pull / update Ollama) is shown disabled with its reason.
+* ``koboldpull/`` (local voices and image generation on KoboldCpp): the address of a KoboldCpp the user runs on
+  their PC (``KOBOLDPULL_BASE_URL``, set like the Ollama address). Flet Mini on a desktop runs KoboldCpp itself
+  when it is empty.
 """
 
 from __future__ import annotations
@@ -53,6 +56,11 @@ OLLAMAPULL_STEPS = ("ollamapull/ models run on the Ollama of your PC and are pul
                     "network, then enter http://<PC address>:11434 here.")
 OLLAMAPULL_REASON = ("Managed Ollama (ollamapull/) installs Ollama and pulls models with the desktop binary, "
                      "which a phone cannot run. Point Ollama on your network here instead.")
+KOBOLDPULL_STEPS = ("koboldpull/ voices and image models run on KoboldCpp on your PC. On the PC: start KoboldCpp with "
+                    "--host 0.0.0.0 and the voice (--ttsmodel) or image (--sdmodel) model, allow port 5001 in its "
+                    "firewall on your private network, then enter http://<PC address>:5001 here.")
+KOBOLDPULL_DESKTOP_NOTE = ("On this computer Glossarion downloads and starts KoboldCpp itself (it asks first, naming each "
+                           "file and its size): leave the address empty unless you run KoboldCpp yourself.")
 OPTIONS_NOTE = ("These per-model options are sent by the ollamapull/ route (your PC's Ollama on mobile). Requests "
                 "through a LAN route use the server's model defaults. Values stay in sync with your desktop config.")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.\-\[\]:]+$")
@@ -369,6 +377,7 @@ class LocalAiScreen(Screen):  # type: ignore[misc,valid-type]
         controls.append(SectionCard(title="🦙 Ollama options", collapsible=True, expanded=False,
                                     children=options_children, key="lan-ollama-options"))
         controls.append(self._ollamapull_card())
+        controls.append(self._koboldpull_card())
         self.list_view = ft.ListView(controls=controls, expand=True, spacing=tokens.SPACING["sm"],
                                      padding=ft.Padding.symmetric(horizontal=tokens.SPACING["md"],
                                                                   vertical=tokens.SPACING["sm"]))
@@ -488,3 +497,61 @@ class LocalAiScreen(Screen):  # type: ignore[misc,valid-type]
         except Exception:
             pass
         return ok
+
+    # ---- KoboldCpp (koboldpull/: local voices and image generation) on the user's PC ---------------------
+
+    def _koboldpull_card(self) -> ft.Control:
+        from glossarion_mobile.state import remote_routes
+
+        current = remote_routes.saved_url(self.prefs, "koboldpull")
+        self.koboldpull_field = ft.TextField(label="KoboldCpp address on your PC", value=current, dense=True,
+                                             expand=True, hint_text="http://192.168.1.10:5001",
+                                             keyboard_type=ft.KeyboardType.URL, key="lan-koboldpull-url")
+        self.koboldpull_status = ft.Text("Not tested" if current else "Not set up", key="lan-koboldpull-status",
+                                         theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT)
+        steps = KOBOLDPULL_STEPS if _real_phone() else f"{KOBOLDPULL_STEPS} {KOBOLDPULL_DESKTOP_NOTE}"
+        return SectionCard(title="🐉 KoboldCpp (koboldpull/) on your PC", key="lan-koboldpull", children=[
+            ft.Text(steps, theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ON_SURFACE_VARIANT,
+                    key="lan-koboldpull-steps"),
+            ft.Row([self.koboldpull_field,
+                    ft.FilledTonalButton(content="Save & test", key="lan-koboldpull-test",
+                                         on_click=lambda e: self.spawn(self.test_koboldpull()))], spacing=8),
+            self.koboldpull_status,
+        ])
+
+    async def test_koboldpull(self) -> bool:
+        """Save the address (``KOBOLDPULL_BASE_URL``, like the Ollama address) and ask KoboldCpp for its version."""
+        from glossarion_mobile.state import remote_routes
+
+        url = remote_routes.apply_url(self.prefs, "koboldpull", self.koboldpull_field.value, save=True)
+        ok, text = False, ("Not set up" if _real_phone() else "Not set: Glossarion runs KoboldCpp on this computer")
+        if url:
+            def probe() -> str:
+                import requests
+
+                response = requests.get(f"{url}/api/extra/version", timeout=5)
+                response.raise_for_status()
+                return str((response.json() or {}).get("version") or "")
+
+            try:
+                version = await asyncio.to_thread(probe)
+                ok, text = True, f"✓ KoboldCpp {version} · koboldpull/ voices and images use it"
+            except Exception as exc:
+                text = f"No answer: {exc}"
+        self.koboldpull_status.value = text
+        self.koboldpull_status.color = ft.Colors.PRIMARY if ok else (ft.Colors.ERROR if url else ft.Colors.ON_SURFACE_VARIANT)
+        try:
+            self.koboldpull_status.update()
+        except Exception:
+            pass
+        return ok
+
+
+def _real_phone() -> bool:
+    """Android / iOS (Flet Mini on a desktop also runs with the mobile env contract, but it can run KoboldCpp)."""
+    try:
+        import koboldpull
+
+        return bool(koboldpull._phone())
+    except Exception:
+        return True

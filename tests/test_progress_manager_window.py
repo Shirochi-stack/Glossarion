@@ -344,14 +344,16 @@ def test_standalone_manager_opens_the_glossary_page_in_a_one_tab_window(tmp_path
 
 
 def _panel_legend(window):
-    """(total, completed) read from the glossary panel's own legend labels."""
+    """(total, completed) read from the glossary panel's own legend labels; the total leaves skipped
+    entries out, as the tab label does."""
     import re
     from PySide6.QtWidgets import QLabel
 
     texts = [label.text() for label in window._pm_glossary_page.findChildren(QLabel)]
     total = next(int(m.group(1)) for t in texts if (m := re.match(r"Total: (\d+)", t)))
     done = next(int(m.group(1)) for t in texts if (m := re.search(r"Completed: (\d+)", t)))
-    return total, done
+    skipped = next((int(m.group(1)) for t in texts if (m := re.search(r"Skipped: (\d+)", t))), 0)
+    return total - skipped, done
 
 
 def _tab_label(window, name):
@@ -405,6 +407,9 @@ def test_glossary_tab_count_is_completed_over_total_of_the_current_file(tmp_path
     # the panel reports every change of its legend
     window._pm_set_glossary_count(sources[0], {"total": total + 5, "completed": done + 1})
     assert _label_counts(_tab_label(window, "glossary")) == (done + 1, total + 5)
+    # skipped entries are not part of the job: 116 done of 117 with 1 skipped reads 116/116
+    window._pm_set_glossary_count(sources[0], {"total": 117, "completed": 116, "skipped": 1})
+    assert _label_counts(_tab_label(window, "glossary")) == (116, 116)
 
 
 def test_glossary_tab_count_never_blocks_the_ui(tmp_path, monkeypatch):

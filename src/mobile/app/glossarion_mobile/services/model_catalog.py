@@ -242,7 +242,7 @@ _CHIP_BY_PROVIDER = {
     "mistral": "mistral",
     "openrouter": "openrouter",
     "nvidia": "nvidia", "authnd": "nvidia", "authchatgpt": "openai",
-    "ollama": "local", "lmstudio": "local", "ollamapull": "local", "local": "local",
+    "ollama": "local", "lmstudio": "local", "ollamapull": "local", "koboldpull": "local", "local": "local",
 }
 _PROVIDER_LABELS = {
     "openai": "OpenAI", "authgpt": "ChatGPT (sign-in)", "gemini": "Google Gemini", "authgem": "Gemini (sign-in)",
@@ -250,7 +250,7 @@ _PROVIDER_LABELS = {
     "anthropic": "Anthropic", "authcd": "Claude (sign-in)", "deepseek": "DeepSeek", "authds": "DeepSeek web (sign-in)", "chutes": "Chutes",
     "xai": "xAI", "authgrok": "Grok (sign-in)", "mistral": "Mistral", "openrouter": "OpenRouter",
     "nvidia": "NVIDIA NIM", "authnd": "NVIDIA Build (browser)", "authchatgpt": "ChatGPT web (browser)", "ollama": "Ollama", "lmstudio": "LM Studio", "local": "On this device",
-    "ollamapull": "Managed Ollama", "groq": "Groq", "literouter": "LiteRouter", "opencode": "OpenCode Go",
+    "ollamapull": "Managed Ollama", "koboldpull": "Managed KoboldCpp", "groq": "Groq", "literouter": "LiteRouter", "opencode": "OpenCode Go",
     "opencode-zen": "OpenCode Zen", "electronhub": "ElectronHub", "nanogpt": "NanoGPT", "sambanova": "SambaNova",
     "together": "Together AI", "zai": "Z.AI", "zhipu": "Zhipu", "fireworks": "Fireworks", "cohere": "Cohere",
     "moonshot": "Moonshot", "autharena": "Arena", "antigravity": "Antigravity", "ocagy": "OCAGY",

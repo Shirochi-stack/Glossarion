@@ -602,7 +602,7 @@ def test_welcome_page_lets_the_welcome_gradient_through(qapp):
     assert "background: transparent" in rule
 
 
-def test_voice_models_are_listed_but_ollama_cannot_use_them(qapp, hub):
+def test_voice_models_are_used_with_koboldcpp(qapp, hub):
     dialog = hsd.HfSearchDialog(None, auto_search=False)
     assert dialog.kinds() == ("text", "vision")                         # what Ollama runs, by default
     dialog.set_kinds(("voice",))                                          # searches by itself
@@ -610,10 +610,37 @@ def test_voice_models_are_listed_but_ollama_cannot_use_them(qapp, hub):
     assert dialog.selected_repo() == "someone/tts-GGUF" and dialog._searched[2] == ("voice",)
     assert [k for k, b in dialog.type_buttons.items() if b.isChecked()] == ["voice"]
     assert wait_for(lambda: dialog.selected_file() is not None)
-    assert not dialog.use_button.isEnabled()
-    assert "text and vision models only" in dialog.use_button.toolTip()
-    assert "text and vision models only" in dialog.use_note.text()
+    assert dialog.use_button.isEnabled()
+    assert dialog.use_button.text() == "Use with KoboldCpp" and not dialog.use_button.icon().isNull()
+    expected = f"koboldpull/hf.co/someone/tts-GGUF/{dialog.selected_file().path}"
+    assert dialog.use_button.toolTip() == f"Set the model to {expected}"
+    assert "asks before downloading" in dialog.use_note.text()
     assert wait_for(lambda: not dialog._jobs)
+    assert dialog.use_selected() == expected
+    dialog.deleteLater()
+
+
+def test_kobold_confirm_asks_on_the_qt_thread_and_waits(qapp, monkeypatch):
+    import threading
+
+    import koboldpull
+    from PySide6.QtWidgets import QMessageBox, QWidget
+
+    window = QWidget()
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: asked.append(threading.current_thread()) or QMessageBox.Yes))
+    hsd.install_kobold_confirm(window)
+    try:
+        answers = []
+        worker = threading.Thread(target=lambda: answers.append(koboldpull._confirm[0]("t", "text")))
+        worker.start()
+        assert wait_for(lambda: answers)
+        worker.join(5)
+        assert answers == [True] and asked == [threading.main_thread()]
+    finally:
+        koboldpull.set_confirm(None)
+        window.deleteLater()
 
 
 def test_every_pool_has_search_hugging_face_beside_its_region_field(qapp, monkeypatch):

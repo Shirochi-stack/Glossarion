@@ -25,9 +25,22 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, 
                                QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 import tts_core
+import tts_reasoning
 import tts_voice_setup
 
 SPEED_KEY = 'epub_reader_tts_speed'
+
+
+def reasoning_icon_path() -> str:
+    """``ui_icons/tts_reasoning.png`` beside the app (source run or a PyInstaller build), '' when it is missing."""
+    import sys
+    bases = [os.path.dirname(os.path.abspath(__file__)), getattr(sys, '_MEIPASS', '') or '',
+             os.path.dirname(os.path.abspath(sys.argv[0] or '.'))]
+    for base in bases:
+        path = os.path.join(base, 'ui_icons', 'tts_reasoning.png') if base else ''
+        if path and os.path.isfile(path):
+            return path
+    return ''
 AUTO_CONTINUE_KEY = 'epub_reader_tts_auto_continue'
 DEFAULT_SPEED = 1.0
 POOL = 'tts'
@@ -381,6 +394,110 @@ class ReaderTtsMixin:
         self._tts_btn = self._make_toolbar_btn("🔊", "Read aloud (text-to-speech)", width=36)
         self._tts_btn.clicked.connect(self._tts_toggle_bar)
         toolbar.addWidget(self._tts_btn)
+        toolbar.addSpacing(4)
+        self._tts_add_reasoning_button(toolbar)
+
+    # ---- Text to Speech Reasoning toggle (the Other Settings switch, synced) -------------------------------
+
+    def _tts_add_reasoning_button(self, toolbar):
+        """The Text to Speech Reasoning toggle right after the speaker button: checked = on. The same setting as
+        Other Settings › Text to Speech Reasoning (``tts_reasoning_enabled``), kept in step both ways."""
+        btn = self._make_toolbar_btn("", tts_reasoning.TOGGLE_TOOLTIP, width=36)
+        btn.setCheckable(True)
+        btn.setObjectName("readerTtsReasoningBtn")
+        # the toolbar button look, with the Raw pill's checked colour (an interactive style recolours it)
+        btn.setStyleSheet(btn.styleSheet() + "QPushButton:checked { background: #6c63ff; color: #fff; }")
+        icon_path = reasoning_icon_path()
+        if icon_path:
+            from PySide6.QtCore import QSize
+            from PySide6.QtGui import QIcon
+            btn.setIcon(QIcon(icon_path))
+            btn.setIconSize(QSize(24, 24))
+        else:
+            btn.setText("🧠")   # the icon file is missing: a text glyph
+        btn.setChecked(tts_reasoning.enabled(getattr(self, '_config', None) or {}))
+        btn.toggled.connect(self._tts_reasoning_toggled)
+        self._tts_reason_btn = btn
+        tts_reasoning.add_listener(self._tts_reasoning_changed_elsewhere)
+        try:
+            self.destroyed.connect(lambda *_a, cb=self._tts_reasoning_changed_elsewhere:
+                                   tts_reasoning.remove_listener(cb))
+        except Exception:
+            pass
+        toolbar.addWidget(btn)
+        self._tts_reasoning_refresh_look()
+
+    def _tts_reasoning_refresh_look(self):
+        """With a read-aloud voice that takes no speaking direction (the local Halgakos voice, Inworld, Gemini,
+        Google Cloud) the toggle looks inactive and its tooltip says so; it stays clickable and in step."""
+        btn = getattr(self, '_tts_reason_btn', None)
+        if btn is None:
+            return
+        try:
+            note = tts_core.reasoning_voice_note(getattr(self, '_config', None) or {})
+        except Exception:
+            note = ''
+        tip = tts_reasoning.TOGGLE_TOOLTIP + (f"\n\n{note}." if note else '')
+        try:
+            from epub_library import wrapped_tooltip
+            tip = wrapped_tooltip(tip)
+        except Exception:
+            pass
+        btn.setToolTip(tip)
+        btn.setProperty('voiceTakesNoDirection', bool(note))
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        if note:
+            effect = btn.graphicsEffect()
+            if not isinstance(effect, QGraphicsOpacityEffect):
+                effect = QGraphicsOpacityEffect(btn)
+                btn.setGraphicsEffect(effect)
+            effect.setOpacity(0.4)
+        elif btn.graphicsEffect() is not None:
+            btn.setGraphicsEffect(None)
+
+    def _tts_reasoning_toggled(self, on):
+        """The reader's toggle: store it (the reader's config and the main window's), tell Other Settings, save,
+        and read on with the new setting from the paragraph being read."""
+        config = getattr(self, '_config', None)
+        if config is None:
+            config = self._config = {}
+        tts_reasoning.set_enabled(config, on, source=self._tts_reasoning_changed_elsewhere)
+        gui = self._tts_gui()
+        gui_config = getattr(gui, 'config', None) if gui is not None else None
+        if isinstance(gui_config, dict) and gui_config is not config:
+            gui_config[tts_reasoning.ENABLED_KEY] = bool(on)
+        try:
+            from epub_library import _persist_config_via_parent
+            _persist_config_via_parent(self)
+        except Exception:
+            pass
+        self._tts_reasoning_apply()
+
+    def _tts_reasoning_changed_elsewhere(self, on):
+        """Other Settings (or another reader) switched it: show it here."""
+        try:
+            config = getattr(self, '_config', None)
+            if isinstance(config, dict):
+                config[tts_reasoning.ENABLED_KEY] = bool(on)
+            btn = getattr(self, '_tts_reason_btn', None)
+            if btn is not None and btn.isChecked() != bool(on):
+                btn.blockSignals(True)
+                btn.setChecked(bool(on))
+                btn.blockSignals(False)
+                self._tts_reasoning_apply()
+        except RuntimeError:   # this reader is gone
+            tts_reasoning.remove_listener(self._tts_reasoning_changed_elsewhere)
+
+    def _tts_reasoning_apply(self):
+        """While reading live, go on from the paragraph being read with the new setting (clips are made again,
+        with or without directions); idle, the next Play picks it up."""
+        read = getattr(self, '_tts_read', None)
+        if read is None or read.state == tts_core.READ_IDLE or read.mode != tts_core.MODE_LIVE:
+            return
+        number = read.current_number()
+        read.stop()
+        if self._tts_prepare_chapter() == tts_core.MODE_LIVE and read.synth is not None:
+            read.start(number)
 
     def _tts_install(self, layout):
         """Reserve the bar's place in the reader column (built on first use)."""
@@ -521,7 +638,12 @@ class ReaderTtsMixin:
         show = not bar.isVisible()
         bar.setVisible(show)
         if show:
-            self._tts_prepare_chapter()
+            # the speaker button starts reading at once, as if Play was pressed (the voice setup / GPU question
+            # come first when they are needed; reading starts once they are answered)
+            if self._tts_read.state == tts_core.READ_IDLE:
+                self._tts_play_pause()
+            else:
+                self._tts_prepare_chapter()
         else:
             self._tts_read.stop()
 
@@ -582,6 +704,7 @@ class ReaderTtsMixin:
             except Exception as exc:
                 info = dict(info, ok=False, error=f"Text-to-speech is not available: {exc}")
         read.configure(synth, info)
+        self._tts_reasoning_refresh_look()   # the voice may have changed since
         if mode == tts_core.MODE_EMBEDDED:
             self._tts_set_status("Playing the chapter's embedded audio")
             self._tts_fix_page_audio(read.embedded)

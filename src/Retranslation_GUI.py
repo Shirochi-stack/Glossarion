@@ -8237,7 +8237,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             try:
                 # The page's own legend numbers ("Total" / "Completed")
                 stats = self._progress_statistics(data)
-                total, done = stats[0], stats[2]
+                # skipped chapters are not part of the job: 116 done of 117 with 1 skipped reads 116/116
+                total, done = max(0, stats[0] - stats[8]), stats[2]
             except Exception:
                 _set_tab_count('translation')
                 return
@@ -8289,6 +8290,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 _set_tab_loading('glossary')
                 return
             total = stats.get('total', 0) if isinstance(stats, dict) else 0
+            total = max(0, total - (stats.get('skipped', 0) if isinstance(stats, dict) else 0))  # skipped: not counted
             done = stats.get('completed', 0) if isinstance(stats, dict) else 0
             _set_tab_count('glossary', f"{done}/{total}" if total else None)
 

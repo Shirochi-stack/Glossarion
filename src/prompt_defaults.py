@@ -393,6 +393,14 @@ PROMPT_INPUT_PLACEHOLDERS = {
         'reference_list': "one line per character reference image sent before the picture (removed when there "
                           "are none).",
     },
+    # Text to Speech Reasoning (tts_reasoning): the passage read aloud next / the chapter's paragraphs
+    'tts_reasoning_paragraph_prompt': {
+        'text': "the paragraph (the clip) about to be spoken.",
+    },
+    'tts_reasoning_chapter_prompt': {
+        'paragraphs': "the chapter's paragraphs, numbered 1, 2, 3 ... with a blank line between them; the reply "
+                      "maps each number to its direction as JSON.",
+    },
 }
 
 

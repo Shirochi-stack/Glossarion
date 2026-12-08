@@ -120,10 +120,16 @@ SECTION_GROUPS = {
     "other.debug": "Data",
     "other.danger": "About",
     "other.stored": "Advanced",
+    # read-aloud's speaking directions: beside the Reader (its strip has the same switch)
+    "other.tts_reasoning": "Reader & Library",
 }
 #: Sections whose one setting the Settings home shows directly in its group, with no page of their own
 #: (owner 2026-11-18: Debug Controls held only "Show debug buttons"). Search opens the home on that switch.
 INLINE_SECTIONS = frozenset({"other.debug"})
+
+#: Sections that show only their switch while it is off, like the desktop group box (owner 2026-12-08: Text to
+#: Speech Reasoning hides its mode, model and prompts, as Anti-Duplicate Parameters hides its controls on desktop)
+HIDDEN_WHEN_OFF = {"other.tts_reasoning": "tts_reasoning_enabled"}
 
 ANTI_DUPLICATE_SECTION = "other.anti_duplicate.core"
 ANTI_DUPLICATE_BIAS_SECTION = "other.anti_duplicate.logit_bias"

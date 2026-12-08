@@ -165,7 +165,7 @@ def test_the_strip_has_the_transport_speed_auto_continue_and_keys_controls(tmp_p
     tts, state, store, tasks = _tts(tmp_path)
     keys = [c.key for c in tts.row.controls]
     assert keys == ["reader-tts-prev", "reader-tts-play", "reader-tts-stop", "reader-tts-next", "reader-tts-speed",
-                    "reader-tts-auto", "reader-tts-keys", "reader-tts-close"]
+                    "reader-tts-auto", "reader-tts-reasoning", "reader-tts-keys", "reader-tts-close"]
     tts.keys_button.on_click(None)
     assert state["keys"] == 1
 
@@ -290,8 +290,10 @@ def test_auto_continue_moves_to_the_next_chapter_and_starts_it(tmp_path, monkeyp
 
 
 def test_without_auto_continue_the_chapter_end_just_stops(tmp_path):
+    from glossarion_mobile.ui.reader.tts_view import AUTO_CONTINUE_KEY
+
     async def scenario():
-        tts, state, store, tasks = _tts(tmp_path)
+        tts, state, store, tasks = _tts(tmp_path, config={AUTO_CONTINUE_KEY: False})
         state["html"] = "<p>Only paragraph.</p>"
         await tts.play_pause()
         assert await _until(lambda: len(tts.player.played) == 1)
@@ -306,6 +308,7 @@ def test_a_chapter_turn_stops_the_clip_of_the_old_one(tmp_path):
         tts, state, store, tasks = _tts(tmp_path)
         await tts.play_pause()
         assert await _until(lambda: len(tts.player.played) == 1)
+        state["html"] = "<p>Another chapter.</p>"   # a chapter turn draws another chapter's text
         tts.chapter_changed()
         assert tts.read.state == tts_core.READ_IDLE and ("stop",) in tts.player.events
         tts.dispose()

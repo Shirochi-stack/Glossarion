@@ -9669,6 +9669,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 ollamapull.shutdown_ollama()
             except Exception as exc:
                 print(f"[CLOSE] Could not shut down Ollama: {exc}")
+            _koboldpull = sys.modules.get('koboldpull')
+            if _koboldpull is not None:  # only when koboldpull/ ran this session
+                try:
+                    _koboldpull.stop_server()
+                except Exception as exc:
+                    print(f"[CLOSE] Could not stop KoboldCpp: {exc}")
 
             # Aggressively free PyInstaller temp dir to avoid warning message box
             try:
@@ -17008,9 +17014,10 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self.model_combo.currentIndexChanged.connect(self._on_model_index_changed)
         self.model_combo.editTextChanged.connect(self._on_model_text_changed)
         # "🔍 Search Hugging Face…" in the dropdown (only while it is open; it opens the search)
-        from hf_search_dialog import HfSearchComboItem
+        from hf_search_dialog import HfSearchComboItem, install_kobold_confirm
         self._hf_search_item = HfSearchComboItem(
             self.model_combo, self._open_hf_search, lambda: getattr(self, 'model_var', ''))
+        install_kobold_confirm(self)  # koboldpull/ asks here before downloading KoboldCpp or a model
         self._update_ollama_settings_button(default_model)
         
         # Setup autocomplete bindings

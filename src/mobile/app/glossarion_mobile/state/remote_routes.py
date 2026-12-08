@@ -1,7 +1,7 @@
 """Routes a phone cannot run itself but can use on the user's PC (U13).
 
-``antigravity/`` needs the Antigravity proxy and ``ollamapull/`` an Ollama server; both install and start
-programs on the desktop. On mobile the user points the route at the one running on their PC. The address
+``antigravity/`` needs the Antigravity proxy, ``ollamapull/`` an Ollama server and ``koboldpull/`` (local voices and
+image generation) a KoboldCpp server; each installs and starts programs on the desktop. On mobile the user points the route at the one running on their PC. The address
 lives in Prefs (``mobile_state.json``, never config.json) and reaches the shared route module as an
 environment variable at start-up and whenever it is saved.
 """
@@ -18,6 +18,7 @@ __all__ = ["REMOTE_ROUTES", "REMOTE_SECRETS", "apply_all", "apply_secret", "appl
 REMOTE_ROUTES = {
     "antigravity": ("antigravity_proxy_url", "ANTIGRAVITY_PROXY_URL"),
     "ollamapull": ("ollamapull_base_url", "OLLAMAPULL_BASE_URL"),
+    "koboldpull": ("koboldpull_base_url", "KOBOLDPULL_BASE_URL"),
     "authza": ("authza_proxy_url", "GLM_PROXY_URL"),
 }
 #: route id -> (Prefs key of the encrypted value, environment variable): the PC proxy's own API key

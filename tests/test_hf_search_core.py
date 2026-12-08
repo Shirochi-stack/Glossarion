@@ -284,7 +284,7 @@ def test_the_type_filter_asks_for_the_task_tag_and_says_what_ollama_cannot_run(h
     assert [m.repo for m in hf.search_models("", kind="voice").results] == ["someone/tts-GGUF"]
     assert parse_qs(urlsplit(hub.requests[-1]).query)["filter"] == ["gguf"]
     assert hf.ollama_cannot_run("text-generation") == "" and hf.ollama_cannot_run("image-text-to-text") == ""
-    assert "text-to-speech" in hf.ollama_cannot_run("text-to-speech")
+    assert "voice models" in hf.ollama_cannot_run("text-to-speech")
     assert "image generation" in hf.ollama_cannot_run("text-to-image")
 
 def test_several_types_are_one_request_each_merged_in_the_chosen_order(hub):

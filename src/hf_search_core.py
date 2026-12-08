@@ -414,11 +414,15 @@ MODEL_TYPES = (
     ("voice", "Voice", "text-to-speech"),
     ("image", "Image", "text-to-image"),
 )
-#: pipeline tags Ollama has no runtime for (speech and image generation): a GGUF of one cannot be pulled and run
+#: pipeline tags whose Hugging Face GGUFs Ollama cannot pull and run (as of Ollama 0.40, December 2026): its
+#: text-to-speech is its own Phonon voice on Apple Silicon only, and its experimental image generation was removed
+_OLLAMA_VOICE = ("Ollama cannot run Hugging Face voice models: its text-to-speech is only its own Phonon voice, "
+                 "on Apple Silicon Macs")
+_OLLAMA_IMAGE = "Ollama cannot run image generation models now: its experimental image support was removed"
 _NOT_FOR_OLLAMA = {
-    "text-to-speech": "a text-to-speech model", "text-to-audio": "an audio model",
-    "automatic-speech-recognition": "a speech recognition model", "audio-to-audio": "an audio model",
-    "text-to-image": "an image generation model", "image-to-image": "an image generation model",
+    "text-to-speech": _OLLAMA_VOICE, "text-to-audio": _OLLAMA_VOICE,
+    "automatic-speech-recognition": _OLLAMA_VOICE, "audio-to-audio": _OLLAMA_VOICE,
+    "text-to-image": _OLLAMA_IMAGE, "image-to-image": _OLLAMA_IMAGE,
 }
 
 
@@ -440,8 +444,16 @@ def model_type_tag(kind: str) -> str:
 
 def ollama_cannot_run(pipeline_tag: str) -> str:
     """Why Ollama cannot run a model of this ``pipeline_tag`` ("" when it can: text and vision models)."""
-    what = _NOT_FOR_OLLAMA.get(str(pipeline_tag or "").strip().lower())
-    return f"Ollama runs text and vision models only; this is {what}" if what else ""
+    return _NOT_FOR_OLLAMA.get(str(pipeline_tag or "").strip().lower(), "")
+
+
+#: pipeline tags whose GGUFs run on KoboldCpp instead (the ``koboldpull/`` route): voice and image generation
+KOBOLDCPP_TAGS = ("text-to-speech", "text-to-audio", "text-to-image", "image-to-image")
+
+
+def koboldcpp_runs(pipeline_tag: str) -> bool:
+    """True for the voice / image models "Use with KoboldCpp" sets up (``koboldpull/hf.co/<repo>/<file>``)."""
+    return str(pipeline_tag or "").strip().lower() in KOBOLDCPP_TAGS
 
 
 #: what one result row asks Hugging Face for (``expand[]``; anything else is left out of the answer)
