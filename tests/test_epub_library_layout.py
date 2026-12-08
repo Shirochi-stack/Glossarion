@@ -204,12 +204,10 @@ def test_reader_accepts_translated_pdf_html_workspace(qapp, tmp_path, monkeypatc
     assert dialog._workspace_manifest["entries"][0]["title"] == "Opening"
     assert dialog._workspace_manifest["entries"][0]["filename"] == \
         "response_pdf_section_1.html"
-    # the mobile reader's top bar order: Translate, Original / Translated, Aa settings, Chapters, More;
-    # the page layout lives in the Aa settings panel
+    # Translate, then the reader settings (Aa, where the layout selector was; the layout lives in its panel), then Raw
     toolbar = dialog._toolbar_widget.layout()
-    order = [toolbar.indexOf(w) for w in (dialog._translate_btn, dialog._raw_btn, dialog._settings_btn,
-                                         dialog._toc_btn, dialog._more_btn)]
-    assert -1 not in order and order == sorted(order)
+    assert toolbar.indexOf(dialog._translate_btn) < toolbar.indexOf(dialog._settings_btn) < toolbar.indexOf(
+        dialog._raw_btn)
     assert toolbar.indexOf(dialog._layout_combo) == -1
     assert dialog._layout_combo.window() is dialog._settings_panel
     assert dialog._reader_startup_pending is True

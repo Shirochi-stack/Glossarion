@@ -134,6 +134,14 @@ METHOD_EDITS = {
          "            if own:\n"
          "                epub_css = epub_css.replace(own, '')\n"
          "        if epub_css:\n"),
+        # Default Font ("Embedded CSS"): the interactive style's own font first
+        ("        body_html = BOOK_WRAPPER_OPEN + body_html + BOOK_WRAPPER_CLOSE\n",
+         "        body_html = BOOK_WRAPPER_OPEN + body_html + BOOK_WRAPPER_CLOSE\n"
+         "    if _use_embedded and _interactive_css_block:\n"
+         "        from interactive_css_presets import page_font\n"
+         "        _style_font = page_font(_interactive_css_block.replace('\\\\3C ', '<'))\n"
+         "        if _style_font:\n"
+         "            _font_stack = _style_font\n"),
         ("</style></head><body>{body_html}", "{_interactive_css_block}</style></head><body>{body_html}"),
     ],
     # Reader load speed (2026-10-20, DISCREPANCIES "Reader load speed and page turns"): a plain
@@ -157,11 +165,15 @@ READER_DIALOG_CHANGED = {"_finalize_post_load", "_render_current", "_open_google
                          # hook and the shutdown call
                          "_setup_ui", "_on_reader_load_finished", "closeEvent",
                          # the mobile-style top bar (Aa settings panel, ⋮ menu) and the Interactive style choice
-                         "__init__", "_on_theme_changed"}
+                         "__init__", "_on_theme_changed",
+                         # the font dropdown's "Default Font" entry (stored as "Embedded CSS")
+                         "_on_font_family_changed",
+                         # an interactive style colours the reader's chrome (TOC, bars, Aa panel)
+                         "_apply_reader_style"}
 #: Members the Qt reader added after the move: the Qt file URL, the Aa settings panel and the Interactive style choice.
 READER_DIALOG_ADDED = {"_reader_file_url", "_build_settings_panel", "_fill_style_combo", "_sync_style_controls",
                        "_on_theme_picked", "_on_style_preset_changed", "_set_style_preset",
-                       "_toggle_settings_panel", "_toggle_more_menu"}
+                       "_toggle_settings_panel", "_chrome_palette", "_chrome_widgets", "_apply_chrome_style"}
 
 
 # =============================================================================================

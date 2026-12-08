@@ -284,8 +284,9 @@ def test_the_desktop_reader_picks_an_interactive_style_from_its_settings_panel(t
         app.processEvents()
 
 
-def test_the_desktop_reader_top_bar_follows_the_mobile_layout(tmp_path, monkeypatch):
-    """Title, then Translate, Original / Translated, Aa, Chapters, ⋮; ⋮ holds the book TOC and Read aloud."""
+def test_the_desktop_reader_toolbar_keeps_its_buttons_and_gains_the_aa_panel(tmp_path, monkeypatch):
+    """The toolbar keeps its own buttons (📑, 📑 TOC on the left; Translate, Raw, 🔊 on the right); the layout, font,
+    size, spacing and theme controls moved into the Aa panel, which sits where the layout selector was."""
     from PySide6.QtWidgets import QApplication
 
     import epub_library
@@ -297,14 +298,15 @@ def test_the_desktop_reader_top_bar_follows_the_mobile_layout(tmp_path, monkeypa
     dialog = epub_library.EpubReaderDialog(str(epub), config={})
     try:
         bar = dialog._toolbar_widget.layout()
-        order = [bar.indexOf(w) for w in (dialog._translate_btn, dialog._raw_btn, dialog._settings_btn,
-                                         dialog._toc_btn, dialog._more_btn)]
+        order = [bar.indexOf(w) for w in (dialog._toc_btn, dialog._native_toc_btn, dialog._translate_btn,
+                                         dialog._settings_btn, dialog._raw_btn, dialog._tts_btn)]
         assert -1 not in order and order == sorted(order)
+        assert dialog._toc_btn.text() == "📑" and dialog._native_toc_btn.text() == "📑 TOC"
+        assert dialog._raw_btn.text() == "\U0001f524  Raw" and dialog._raw_btn.isCheckable()
+        assert not hasattr(dialog, "_more_btn") and not hasattr(dialog, "_more_menu")
+        assert "background: #2a2a3e" in dialog._settings_btn.styleSheet()  # solid like the other buttons
         for name in ("_layout_combo", "_font_combo", "_spacing_combo", "_font_label", "_style_combo"):
             assert getattr(dialog, name).window() is dialog._settings_panel, name
-        assert [a.text() for a in dialog._more_menu.actions()] == [
-            "\U0001f4d1  Use the book's table of contents", "\U0001f50a  Read aloud"]
-        assert dialog._native_toc_btn.isCheckable()
 
         dialog._toggle_settings_panel()
         assert dialog._settings_panel.isVisible()
@@ -314,6 +316,108 @@ def test_the_desktop_reader_top_bar_follows_the_mobile_layout(tmp_path, monkeypa
         assert not dialog._settings_panel.isVisible()
     finally:
         dialog._settings_panel.hide()
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()
+
+
+# ---- Default Font: the interactive style's font first, else the book's embedded CSS ---------------------------
+
+def test_page_font_is_the_book_rule_font():
+    assert icp.page_font(icp.preset_stylesheet({}, "Wuxia Ink")) == "'Palatino Linotype', Georgia, serif"
+    assert icp.page_font(".glx-book { color: red; }") == ""
+    assert icp.page_font(".glx-book { font-family: x; } .glx-reveal { font-family: y; }") == "x"
+
+
+@pytest.mark.parametrize("paginated", [False, True])
+def test_default_font_takes_the_interactive_styles_font(tmp_path, paginated):
+    out = _translating(tmp_path)
+    doc = _doc(translated_css_dirs=[str(out / "css")], config={})
+    doc._font_family = "Embedded CSS"
+    doc._style_preset = "Wuxia Ink"
+    page = doc.wrap("<p>x</p>", paginated=paginated)
+    assert "font-family: 'Palatino Linotype', Georgia, serif; font-size" in page  # the reader's own font rule
+    doc._style_preset = ""
+    assert "font-family: 'Palatino Linotype', Georgia, serif; font-size" not in doc.wrap("<p>x</p>", paginated=paginated)
+    doc._font_family = "Verdana"
+    doc._style_preset = "Wuxia Ink"
+    assert "font-family: 'Verdana'" in doc.wrap("<p>x</p>", paginated=paginated)
+
+
+def test_the_font_dropdown_calls_embedded_css_default_font(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+
+    import epub_library
+
+    app = QApplication.instance() or QApplication([])
+    epub = _epub_with_style(tmp_path, "")
+    monkeypatch.setattr(epub_library, "_HAS_WEBENGINE", False)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_start_loading", lambda self, preserve_shell=False: None)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_render_current", lambda self, *a, **k: None)
+    monkeypatch.setattr(epub_library, "_persist_config_via_parent", lambda widget: None)
+    config = {"epub_reader_font_family": "Embedded CSS"}
+    dialog = epub_library.EpubReaderDialog(str(epub), config=config)
+    try:
+        combo = dialog._font_combo
+        assert combo.itemText(0) == "Default Font" and combo.currentText() == "Default Font"
+        dialog._on_font_family_changed("Georgia")
+        assert config["epub_reader_font_family"] == "Georgia"
+        dialog._on_font_family_changed("Default Font")
+        assert config["epub_reader_font_family"] == "Embedded CSS" and dialog._font_family == "Embedded CSS"
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()
+
+
+# ---- the interactive style colours the reader's own chrome (TOC, bars, Aa panel), like the mobile reader's bars ----
+
+def test_reader_palette_comes_from_the_style_itself():
+    pal = icp.reader_palette(icp.preset_stylesheet({}, "Wuxia Ink"))
+    page, text = _colours("Wuxia Ink")
+    assert pal["bg"] == icp.hex_colour(page) and pal["fg"] == icp.hex_colour(text) and pal["dark"] is False
+    assert pal["accent"] == "#b3261e"  # its list-marker colour (no link colour)
+    assert pal["bar"] == icp.bar_colour(pal["bg"]) == icp.mix(pal["bg"], 0, icp.BAR_SHIFT_LIGHT)
+    assert pal["font"] == icp.page_font(icp.preset_stylesheet({}, "Wuxia Ink"))
+    dark = icp.reader_palette(icp.preset_stylesheet({}, "Halgakos Rose"))
+    assert dark["dark"] is True and dark["bar"] == icp.mix(dark["bg"], 255, icp.BAR_SHIFT_DARK)
+    assert icp.reader_palette(".glx-book { color: #123456; }") is None  # no page colour: the reader theme stays
+    assert icp.hex_colour("#ABC") == "#aabbcc" and icp.hex_colour("#11223344") == "#112233" and icp.hex_colour("red") == ""
+    model = (Path(_SRC) / "mobile" / "app" / "glossarion_mobile" / "ui" / "reader" / "model.py").read_text(encoding="utf-8")
+    assert "_presets().bar_colour(bg)" in model  # the mobile bars use the same shift
+
+
+def test_the_desktop_reader_chrome_follows_the_interactive_style(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+
+    import epub_library
+
+    app = QApplication.instance() or QApplication([])
+    epub = _epub_with_style(tmp_path, "")
+    monkeypatch.setattr(epub_library, "_HAS_WEBENGINE", False)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_start_loading", lambda self, preserve_shell=False: None)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_render_current", lambda self, *a, **k: None)
+    monkeypatch.setattr(epub_library, "_persist_config_via_parent", lambda widget: None)
+    dialog = epub_library.EpubReaderDialog(str(epub), config={})
+    try:
+        dialog._apply_reader_style()
+        plain = {name: getattr(dialog, name).styleSheet() for name in ("_toolbar_widget", "_raw_btn", "_prev_btn")}
+        plain_toc = dialog._toc_list.styleSheet()
+        dialog._on_style_preset_changed("Wuxia Ink")
+        dialog._apply_reader_style()
+        pal = icp.reader_palette(icp.preset_stylesheet({}, "Wuxia Ink"))
+        assert pal["bar"] in dialog._toolbar_widget.styleSheet()
+        assert pal["bg"] in dialog._toc_list.styleSheet() and pal["accent"] in dialog._toc_list.styleSheet()
+        assert pal["font"] in dialog._toc_list.styleSheet()
+        assert pal["bar"] in dialog._nav_bar.styleSheet()
+        for name in ("_raw_btn", "_prev_btn", "_next_btn", "_settings_btn", "_style_combo"):
+            assert pal["fg"] in getattr(dialog, name).styleSheet(), name
+        assert dialog._settings_panel._card == pal["bar"]
+        dialog._show_raw = True  # Raw view: no style, the reader's own look again
+        dialog._apply_reader_style()
+        assert {name: getattr(dialog, name).styleSheet() for name in plain} == plain
+        assert dialog._toc_list.styleSheet() == plain_toc and dialog._settings_panel._card == "#252536"
+    finally:
         dialog.close()
         dialog.deleteLater()
         app.processEvents()

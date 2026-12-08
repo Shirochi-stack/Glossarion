@@ -472,8 +472,7 @@ def _hex_colour(value: Any) -> Optional[str]:
 
 
 def _contrast(colour: str) -> str:
-    red, green, blue = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
-    return "#000000" if (red * 299 + green * 587 + blue * 114) / 1000 > 140 else "#ffffff"
+    return _presets().contrast(colour)
 
 
 def colour_is_dark(colour: Any) -> bool:
@@ -483,13 +482,7 @@ def colour_is_dark(colour: Any) -> bool:
 
 
 def _mix(colour: str, target: int, amount: float) -> str:
-    channels = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
-    return "#" + "".join(f"{round(c + (target - c) * amount):02x}" for c in channels)
-
-
-#: How far the bars move from the page colour: towards white on a dark page, towards black on a light one.
-BAR_SHIFT_DARK = 0.07
-BAR_SHIFT_LIGHT = 0.05
+    return _presets().mix(colour, target, amount)
 
 
 #: The bars of a theme whose "Use dark interface" flag goes against its page colour (Themes page).
@@ -508,7 +501,7 @@ def bar_colours(page: Any, text: Any = None, *, dark: Optional[bool] = None) -> 
     page_dark = colour_is_dark(bg)
     if dark is not None and bool(dark) != page_dark:
         return DARK_INTERFACE_BARS if dark else LIGHT_INTERFACE_BARS
-    return _mix(bg, 255 if page_dark else 0, BAR_SHIFT_DARK if page_dark else BAR_SHIFT_LIGHT), fg
+    return _presets().bar_colour(bg), fg  # shared with the desktop reader's chrome (interactive_css_presets)
 
 
 def theme_dark(theme: Mapping[str, Any]) -> bool:

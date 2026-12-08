@@ -342,11 +342,11 @@ class ReaderTtsMixin:
 
     # ---- setup ------------------------------------------------------------------------------------------
 
-    def _tts_add_menu_action(self, menu):
-        """🔊 Read aloud in the reader's ⋮ menu, like the mobile reader's (shows / hides the read-aloud bar)."""
-        self._tts_action = menu.addAction("🔊  Read aloud")
-        self._tts_action.setToolTip("Read aloud (text-to-speech)")
-        self._tts_action.triggered.connect(lambda _checked=False: self._tts_toggle_bar())
+    def _tts_add_toolbar_button(self, toolbar):
+        """The 🔊 Read button at the end of the reader toolbar (shows / hides the read-aloud bar)."""
+        self._tts_btn = self._make_toolbar_btn("🔊", "Read aloud (text-to-speech)", width=36)
+        self._tts_btn.clicked.connect(self._tts_toggle_bar)
+        toolbar.addWidget(self._tts_btn)
 
     def _tts_install(self, layout):
         """Reserve the bar's place in the reader column (built on first use)."""

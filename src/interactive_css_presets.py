@@ -1070,6 +1070,107 @@ def page_colours(css):
     return background, color
 
 
+def page_font(css):
+    """The ``font-family`` of the ``.glx-book`` rule (the last one that sets it), or ''. The readers' Default Font
+    uses it first while the style applies. ``css`` is a scoped stylesheet (``scope_css``)."""
+    font = ''
+    for prelude, body in _parse_blocks(_COMMENT_RE.sub('', str(css or ''))):
+        if body is None or prelude.startswith('@'):
+            continue
+        if '.glx-book' not in [' '.join(part.split()) for part in _split_top(prelude, ',')]:
+            continue
+        for decl in _split_top(body, ';'):
+            prop, sep, value = decl.partition(':')
+            value = value.replace('!important', '').strip()
+            if sep and prop.strip().lower() == 'font-family' and value and not any(c in value for c in '<>{};\\'):
+                font = value
+    return font
+
+
+def _rule_colours(css, selectors):
+    """``{selector: color}`` of the plain (non-``@``) rules whose selector list holds one of ``selectors`` (the last
+    rule that sets each wins)."""
+    wanted = {' '.join(s.split()) for s in selectors}
+    found = {}
+    for prelude, body in _parse_blocks(_COMMENT_RE.sub('', str(css or ''))):
+        if body is None or prelude.startswith('@'):
+            continue
+        parts = {' '.join(part.split()) for part in _split_top(prelude, ',')} & wanted
+        if not parts:
+            continue
+        for decl in _split_top(body, ';'):
+            prop, sep, value = decl.partition(':')
+            value = value.replace('!important', '').strip()
+            if sep and prop.strip().lower() == 'color' and value:
+                for part in parts:
+                    found[part] = value
+    return found
+
+
+#: How far a reader's bars move from the page colour: towards white on a dark page, towards black on a light one
+#: (the mobile reader's bars, ``model.bar_colours``; the desktop reader's toolbar and panels too).
+BAR_SHIFT_DARK = 0.07
+BAR_SHIFT_LIGHT = 0.05
+#: How far borders, list dividers and hovered rows move from the page colour (same directions).
+BORDER_SHIFT = 0.18
+_HEX_COLOUR_RE = re.compile(r'^#(?:[0-9A-Fa-f]{3,4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$')
+
+
+def hex_colour(value):
+    """``#rrggbb`` for a CSS hex colour (``#rgb`` / ``#rgba`` / ``#rrggbbaa`` too, the alpha dropped), else ''
+    (names, ``rgb()`` and gradients are not read)."""
+    text = str(value or '').replace('!important', '').strip()
+    if not _HEX_COLOUR_RE.match(text):
+        return ''
+    if len(text) in (4, 5):
+        text = '#' + ''.join(c * 2 for c in text[1:4])
+    return text[:7].lower()
+
+
+def contrast(colour):
+    """Black or white, whichever reads on ``colour`` (``#rrggbb``)."""
+    red, green, blue = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return '#000000' if (red * 299 + green * 587 + blue * 114) / 1000 > 140 else '#ffffff'
+
+
+def mix(colour, target, amount):
+    """``colour`` (``#rrggbb``) moved ``amount`` of the way to grey level ``target`` (0 black, 255 white)."""
+    channels = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return '#' + ''.join(f'{round(c + (target - c) * amount):02x}' for c in channels)
+
+
+def bar_colour(page):
+    """A reader bar over a page in ``page`` (``#rrggbb``): the page colour shifted a little, so the bar still reads
+    as a bar (``BAR_SHIFT_DARK`` / ``BAR_SHIFT_LIGHT``)."""
+    dark = contrast(page) == '#ffffff'
+    return mix(page, 255 if dark else 0, BAR_SHIFT_DARK if dark else BAR_SHIFT_LIGHT)
+
+
+def reader_palette(css):
+    """The colours (and font) a reader paints its own chrome in while this interactive style is on the page:
+    toolbar, lists, panels, the navigation bar. A dict shaped like a reader colour theme (``bg``, ``fg``,
+    ``heading``, ``link``, ``code_bg``, ``border``) plus ``bar`` (bars and buttons), ``accent`` (selection, checked
+    buttons), ``dark`` and ``font`` ('' for none); ``None`` when the style sets no page colour. Every colour comes
+    from the style itself: its ``.glx-book`` page and text colours, its link / list-marker / heading colours."""
+    page, text = page_colours(css)
+    page = hex_colour(page)
+    if not page:
+        return None
+    fg = hex_colour(text) or contrast(page)
+    dark = contrast(page) == '#ffffff'
+    toward = 255 if dark else 0
+    rules = _rule_colours(css, ('.glx-book a', '.glx-book li::marker', '.glx-book h1', '.glx-book h2'))
+    heading = hex_colour(rules.get('.glx-book h1') or rules.get('.glx-book h2')) or fg
+    accent = (hex_colour(rules.get('.glx-book a')) or hex_colour(rules.get('.glx-book li::marker')) or heading)
+    if accent == page:
+        accent = fg
+    return {
+        'bg': page, 'fg': fg, 'heading': heading, 'link': accent, 'accent': accent,
+        'bar': bar_colour(page), 'code_bg': mix(page, toward, BAR_SHIFT_DARK if dark else BAR_SHIFT_LIGHT),
+        'border': mix(page, toward, BORDER_SHIFT), 'dark': dark, 'font': page_font(css),
+    }
+
+
 def page_rule(css):
     """The page around the chapters: ``html, body`` get the background color and text color of the ``.glx-book``
     rule (the last one that sets them). Paged e-book readers (Calibre, Apple Books...) paint their page margins with

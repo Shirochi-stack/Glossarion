@@ -2338,6 +2338,13 @@ class ReaderDocMixin:
             from interactive_images_core import BOOK_WRAPPER_CLOSE, BOOK_WRAPPER_OPEN
 
             body_html = BOOK_WRAPPER_OPEN + body_html + BOOK_WRAPPER_CLOSE
+        if _use_embedded and _interactive_css_block:
+            # Default Font ("Embedded CSS"): the interactive style's own font first, else the embedded CSS's
+            from interactive_css_presets import page_font
+
+            _style_font = page_font(_interactive_css_block.replace("\\3C ", "<"))
+            if _style_font:
+                _font_stack = _style_font
         # Older PDF extraction output used <h3> for every body text block.
         # Browser defaults make those paragraphs bold even though the source
         # PDF is regular weight. Scope the compatibility rule to translated

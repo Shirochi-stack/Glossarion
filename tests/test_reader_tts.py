@@ -279,7 +279,7 @@ def _harness(tmp_path, html=HTML, config=None):
 def test_the_pyside_reader_has_the_read_aloud_hooks():
     text = (SRC / 'epub_library.py').read_text(encoding='utf-8')
     assert 'class EpubReaderDialog(ReaderTtsMixin, ' in text
-    for needle in ('self._tts_add_menu_action(self._more_menu)', 'self._tts_install(reader_layout)',
+    for needle in ('self._tts_add_toolbar_button(toolbar)', 'self._tts_install(reader_layout)',
                    'self._tts_on_page_loaded()', 'self._tts_shutdown()'):
         assert needle in text
     ui = (SRC / 'reader_tts_ui.py').read_text(encoding='utf-8')
