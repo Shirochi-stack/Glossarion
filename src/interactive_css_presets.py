@@ -16,7 +16,7 @@ The EPUB builder links it after every other stylesheet of a chapter.
 import base64
 import os
 import re
-from collections.abc import Mapping
+from typing import Mapping  # the readers' theme dicts (typing: the mobile own-GIL import check allows it)
 import tempfile
 
 INTERACTIVE_FOLDER = 'Interactive_Images'
