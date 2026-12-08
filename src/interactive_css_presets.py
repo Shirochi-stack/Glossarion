@@ -1047,11 +1047,14 @@ def book_stylesheet_path(output_dir):
 _PAGE_COLOR_TOKEN_RE = re.compile(r'^(?:#[0-9A-Fa-f]{3,8}|(?:rgb|rgba|hsl|hsla)\([^()]*\)|[A-Za-z]+)$')
 
 
-def page_colours(css):
-    """``(background color, text color)`` of the ``.glx-book`` rule (the last one that sets each), ``None`` for one the
-    style does not set. A background that is an image or a gradient does not count. ``css`` is a scoped stylesheet
-    (``scope_css``)."""
-    background = color = None
+_VAR_RE = re.compile(r'var\(\s*(--[\w-]+)\s*(?:,\s*([^()]*(?:\([^()]*\)[^()]*)*))?\)')
+
+
+def css_variables(css):
+    """``{--name: value}`` of the custom properties the ``.glx-book`` rules declare (the last one wins). A style written
+    with variables (``color: var(--glx-stone)``) declares them there; rules outside the wrapper (the page rule, a
+    chapter with no ``glx-book`` div) cannot see them, so their values are read here (``resolve_variables``)."""
+    found = {}
     for prelude, body in _parse_blocks(_COMMENT_RE.sub('', str(css or ''))):
         if body is None or prelude.startswith('@'):
             continue
@@ -1059,7 +1062,39 @@ def page_colours(css):
             continue
         for decl in _split_top(body, ';'):
             prop, sep, value = decl.partition(':')
-            prop, value = prop.strip().lower(), value.replace('!important', '').strip()
+            prop, value = prop.strip(), value.replace('!important', '').strip()
+            if sep and prop.startswith('--') and value:
+                found[prop] = value
+    return found
+
+
+def resolve_variables(value, variables):
+    """``value`` with each ``var(--name[, fallback])`` replaced by the variable's value (nested ones too), the fallback
+    for an unknown one; unchanged when it holds none."""
+    text = str(value or '')
+    for _ in range(8):
+        replaced = _VAR_RE.sub(lambda m: variables.get(m.group(1)) or (m.group(2) or '').strip() or m.group(0), text)
+        if replaced == text:
+            break
+        text = replaced
+    return text
+
+
+def page_colours(css):
+    """``(background color, text color)`` of the ``.glx-book`` rule (the last one that sets each), ``None`` for one the
+    style does not set. A background that is an image or a gradient does not count. Variables are resolved
+    (``css_variables``). ``css`` is a scoped stylesheet (``scope_css``)."""
+    background = color = None
+    variables = css_variables(css)
+    for prelude, body in _parse_blocks(_COMMENT_RE.sub('', str(css or ''))):
+        if body is None or prelude.startswith('@'):
+            continue
+        if '.glx-book' not in [' '.join(part.split()) for part in _split_top(prelude, ',')]:
+            continue
+        for decl in _split_top(body, ';'):
+            prop, sep, value = decl.partition(':')
+            prop = prop.strip().lower()
+            value = resolve_variables(value.replace('!important', '').strip(), variables)
             if not sep or not value:
                 continue
             if prop == 'background-color':
@@ -1075,6 +1110,7 @@ def page_font(css):
     """The ``font-family`` of the ``.glx-book`` rule (the last one that sets it), or ''. The readers' Default Font
     uses it first while the style applies. ``css`` is a scoped stylesheet (``scope_css``)."""
     font = ''
+    variables = css_variables(css)
     for prelude, body in _parse_blocks(_COMMENT_RE.sub('', str(css or ''))):
         if body is None or prelude.startswith('@'):
             continue
@@ -1082,7 +1118,7 @@ def page_font(css):
             continue
         for decl in _split_top(body, ';'):
             prop, sep, value = decl.partition(':')
-            value = value.replace('!important', '').strip()
+            value = resolve_variables(value.replace('!important', '').strip(), variables)
             if sep and prop.strip().lower() == 'font-family' and value and not any(c in value for c in '<>{};\\'):
                 font = value
     return font
@@ -1093,6 +1129,7 @@ def _rule_colours(css, selectors):
     rule that sets each wins)."""
     wanted = {' '.join(s.split()) for s in selectors}
     found = {}
+    variables = css_variables(css)
     for prelude, body in _parse_blocks(_COMMENT_RE.sub('', str(css or ''))):
         if body is None or prelude.startswith('@'):
             continue
@@ -1101,7 +1138,7 @@ def _rule_colours(css, selectors):
             continue
         for decl in _split_top(body, ';'):
             prop, sep, value = decl.partition(':')
-            value = value.replace('!important', '').strip()
+            value = resolve_variables(value.replace('!important', '').strip(), variables)
             if sep and prop.strip().lower() == 'color' and value:
                 for part in parts:
                     found[part] = value
@@ -1280,6 +1317,7 @@ def dark_reader_rules(css):
     the same everywhere; nothing else (layout, motion) is copied. '' when no rule sets a color. ``css`` is a scoped
     stylesheet (``scope_css``)."""
     text = _COMMENT_RE.sub('', str(css or ''))
+    variables = css_variables(css)
     page_bg = page_fg = None
     rules = []
     for prelude, body in _parse_blocks(text):
@@ -1292,7 +1330,8 @@ def dark_reader_rules(css):
         own_layout = False
         for decl in _split_top(body, ';'):
             prop, sep, value = decl.partition(':')
-            prop, value = prop.strip().lower(), value.replace('!important', '').strip()
+            prop = prop.strip().lower()
+            value = resolve_variables(value.replace('!important', '').strip(), variables)
             if not sep or not value:
                 continue
             if prop == 'color':
@@ -1539,6 +1578,7 @@ __all__ = [
     'AUTO_AFTER_TRANSLATION_KEY', 'BUILTIN_PRESETS', 'BUILTIN_PRESET_NAMES', 'CLASS_VOCABULARY', 'DEFAULT_PRESET', 'ENABLED_KEY',
     'INTERACTIVE_FOLDER', 'PLACEHOLDER_IMAGE_URI', 'PRESET_KEY', 'SAMPLE_CHAPTER_HTML', 'STRUCTURAL_CLASSES',
     'ATTACH_CSS_KEY', 'STYLESHEET_FILENAME', 'USER_PRESETS_KEY', 'active_preset_name', 'chosen_style',
+    'css_variables', 'resolve_variables',
     'exclude_attach_css', 'import_css_file', 'styles_on', 'sync_book_stylesheet', 'assignable_classes', 'book_stylesheet_path',
     'css_problems', 'defined_classes', 'delete_user_preset', 'duplicate_name', 'extract_css_block',
     'is_builtin_preset', 'page_colours', 'page_rule', 'pending_book_stylesheet', 'preset_css', 'preset_name_for_request',

@@ -11491,7 +11491,8 @@ def _theme_circle_style(bg, fg):
     """A theme circle (reader settings panel): the theme's page colour with an "A" in its text colour; the theme
     in use gets an accent ring."""
     bg_c, fg_c = _qcolor(bg, "#1e1e1e").name(), _qcolor(fg, "#ffffff").name()
-    return (f"QPushButton {{ background: {bg_c}; color: {fg_c}; border: 1px solid #55556a; "
+    # no padding: the default button padding cut the "A" off at the top and bottom of a 28 px circle
+    return (f"QPushButton {{ background: {bg_c}; color: {fg_c}; border: 1px solid #55556a; padding: 0px; "
             f"border-radius: {_THEME_CIRCLE // 2}px; font-size: 9pt; font-weight: bold; }}"
             "QPushButton:hover { border: 2px solid #8a84ff; }"
             "QPushButton:checked { border: 3px solid #6c63ff; }")
@@ -12691,8 +12692,10 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         self._themes_row = QWidget()
         self._themes_row.setProperty("role", "rs-row")
         self._themes_row.setAttribute(Qt.WA_TranslucentBackground, True)
-        self._themes_row_layout = _FlowLayout(self._themes_row, horizontal_spacing=_THEME_CIRCLE_GAP,
-                                              vertical_spacing=_THEME_CIRCLE_GAP)
+        # one row that never wraps: every circle, the style's circle and ⋯ (the popup widens to fit them)
+        self._themes_row_layout = QHBoxLayout(self._themes_row)
+        self._themes_row_layout.setContentsMargins(0, 0, 0, 0)
+        self._themes_row_layout.setSpacing(_THEME_CIRCLE_GAP)
         self._theme_buttons = []
         add_row("Theme", self._themes_row)
         # ⋯ opens a theme of your own right here, under the Theme row (and closes it again)
@@ -12763,13 +12766,11 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
                                           "click again to close")
         self._custom_theme_btn.setStyleSheet(
             f"QPushButton {{ background: #2a2a3e; color: #e0e0e0; border: 1px solid #55556a; "
-            f"border-radius: {_THEME_CIRCLE // 2}px; font-size: 11pt; font-weight: bold; }}"
+            f"border-radius: {_THEME_CIRCLE // 2}px; font-size: 11pt; font-weight: bold; padding: 0px; }}"
             "QPushButton:hover { border: 2px solid #8a84ff; } QPushButton:checked { border: 3px solid #6c63ff; }")
         self._custom_theme_btn.clicked.connect(lambda _checked=False: self._toggle_theme_editor())
         layout.addWidget(self._custom_theme_btn)
-        # every circle, the style's circle and ⋯ fit on one row (up to ten of them; more of your own wrap)
-        count = min(len(self._theme_list) + 2, 10)
-        self._themes_row.setMinimumWidth(count * _THEME_CIRCLE + (count - 1) * _THEME_CIRCLE_GAP)
+        layout.addStretch(1)
         self._sync_style_controls()
 
     def _toggle_theme_editor(self):
@@ -12912,6 +12913,10 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         """Size the Aa panel to its rows (the theme editor open or not) and anchor it under the Aa button, right
         edges aligned."""
         panel = self._settings_panel
+        # a circle shown or hidden just now (the style's own) must count before the panel takes its size
+        for layout in (self._themes_row_layout, panel.layout()):
+            layout.invalidate()
+            layout.activate()
         panel.adjustSize()
         anchor = self._settings_btn.mapToGlobal(QPoint(self._settings_btn.width(), self._settings_btn.height() + 4))
         panel.move(anchor.x() - panel.width(), anchor.y())

@@ -264,3 +264,90 @@ def test_the_real_attach_css_row_dims_load_css_and_clear_while_styles_are_on(qt_
     for button in (load, clear):
         assert "QPushButton:disabled { background-color: #555; color: #999; }" in button.styleSheet()
     host.deleteLater()
+
+
+# ---- a style written with CSS variables (New from prompt writes them) ----------------------------
+
+VARIABLE_STYLE = """
+.glx-book {
+  --glx-bg: #f6efe0;
+  --glx-stone: #3a2b1c;
+  --glx-bronze: #8a5624;
+  --glx-font: "Palatino Linotype", serif;
+  background-color: var(--glx-bg);
+  color: var(--glx-stone);
+  font-family: var(--glx-font);
+}
+.glx-book h1 { color: var(--glx-bronze); }
+.glx-book a { color: var(--glx-missing, #224466); }
+"""
+
+
+def test_variables_are_resolved_for_the_page_and_the_palette():
+    """Owner report: a style made by New from prompt left the reader theme's dark page under dark text, and its circle
+    was grey. Its colours were var(--glx-...) declared on .glx-book, which the page rule and the palette never read."""
+    css = icp.scope_css(VARIABLE_STYLE)[0]
+    assert icp.css_variables(css)["--glx-bg"] == "#f6efe0"
+    assert icp.page_colours(css) == ("#f6efe0", "#3a2b1c")
+    assert icp.page_font(css) == '"Palatino Linotype", serif'
+    palette = icp.reader_palette(css)
+    assert palette["bg"] == "#f6efe0" and palette["fg"] == "#3a2b1c" and palette["heading"] == "#8a5624"
+    assert palette["link"] == "#224466"  # an unknown variable takes its fallback
+    rule = icp.page_rule(css)
+    assert "background-color: #f6efe0" in rule and "color: #3a2b1c" in rule and "var(" not in rule
+    dark = icp.dark_reader_rules(css)
+    assert "background-color: #f6efe0 !important" in dark and "var(--glx-bg)" not in dark
+
+
+def test_resolve_variables_follows_nested_ones_and_leaves_others():
+    variables = {"--a": "var(--b)", "--b": "#123456"}
+    assert icp.resolve_variables("var(--a)", variables) == "#123456"
+    assert icp.resolve_variables("1px solid var(--b)", variables) == "1px solid #123456"
+    assert icp.resolve_variables("#abcdef", variables) == "#abcdef"
+    assert icp.resolve_variables("var(--nope)", variables) == "var(--nope)"
+
+
+def test_a_compile_wraps_unmarked_chapters_while_the_book_has_the_style(tmp_path):
+    from ebooklib import epub
+    import interactive_images_core as core
+
+    compiler = _compiler(tmp_path, attach=False)
+    page = "<html><body><h1>One</h1><p>x</p></body></html>"
+    style = epub.EpubItem(uid="css_glossarion_interactive", file_name="css/glossarion_interactive.css")
+    wrapped = compiler._with_book_wrapper(page, [style])
+    assert core.BOOK_WRAPPER_OPEN + "<h1>One</h1><p>x</p>" + core.BOOK_WRAPPER_CLOSE in wrapped
+    assert compiler._with_book_wrapper(wrapped, [style]) == wrapped  # once
+    assert compiler._with_book_wrapper(page, []) == page  # no interactive stylesheet: untouched
+    assert compiler._with_book_wrapper(page.encode("utf-8"), [style]).decode("utf-8") == wrapped
+
+
+def test_the_desktop_reader_theme_row_never_wraps_and_its_circles_have_no_padding(qt_cleanup, tmp_path, monkeypatch):
+    """Owner report: with the style's own circle, it and ⋯ dropped to a second row; the "A" was cut off."""
+    import zipfile
+    from PySide6.QtWidgets import QHBoxLayout
+    import epub_library
+
+    book = tmp_path / "b.epub"
+    with zipfile.ZipFile(book, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+    monkeypatch.setattr(epub_library, "_HAS_WEBENGINE", False)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_start_loading", lambda self, preserve_shell=False: None)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_render_current", lambda self, *a, **k: None)
+    monkeypatch.setattr(epub_library, "_persist_config_via_parent", lambda widget: None)
+    config = {icp.USER_PRESETS_KEY: {"Temple": VARIABLE_STYLE}, "epub_reader_style_preset": "Temple",
+              "epub_reader_custom_themes": [{"name": "Mine", "bg": "#222222", "fg": "#eeeeee"}]}
+    dialog = epub_library.EpubReaderDialog(str(book), config=config)
+    try:
+        assert isinstance(dialog._themes_row_layout, QHBoxLayout)
+        dialog.show()
+        dialog._toggle_settings_panel()
+        qt_cleanup.processEvents()
+        circles = dialog._theme_buttons + [dialog._style_swatch, dialog._custom_theme_btn]
+        assert not dialog._style_swatch.isHidden()
+        assert len({b.y() for b in circles}) == 1
+        assert "#f6efe0" in dialog._style_swatch.styleSheet()  # the user style's own page colour
+        assert all("padding: 0px" in b.styleSheet() for b in circles)
+    finally:
+        dialog._settings_panel.hide()
+        dialog.close()
+        dialog.deleteLater()

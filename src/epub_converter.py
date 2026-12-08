@@ -4134,7 +4134,8 @@ class EPUBCompiler:
                         file_name=chapter_file_name,
                         lang=metadata.get("language", "en")
                     )
-                    chapter.content = FileUtils.ensure_bytes(chapter_data['content'])
+                    chapter.content = FileUtils.ensure_bytes(
+                        self._with_book_wrapper(chapter_data['content'], css_items))
                     
                     if self.attach_css_to_chapters:
                         self._attach_css_items_to_document(chapter, css_items)
@@ -5750,6 +5751,19 @@ img {
             self.log(f"✅ Added interactive styles: {STYLESHEET_FILENAME}")
         except Exception as e:
             self.log(f"[WARNING] Failed to add the interactive stylesheet: {e}")
+
+    def _with_book_wrapper(self, content, css_items):
+        """A chapter the Interactive Images step left unmarked gets the ``glx-book`` wrapper while the book carries
+        the interactive stylesheet, so the style reaches every chapter, not only the page colours."""
+        if not self._interactive_css_items(css_items) or not isinstance(content, (str, bytes)):
+            return content
+        try:
+            from interactive_images_core import wrap_book_body
+            if isinstance(content, bytes):
+                return wrap_book_body(content.decode('utf-8')).encode('utf-8')
+            return wrap_book_body(content)
+        except Exception:
+            return content
 
     @staticmethod
     def _interactive_css_items(css_items: List[epub.EpubItem]) -> List[epub.EpubItem]:

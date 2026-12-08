@@ -880,12 +880,22 @@ def apply_plan(html, blocks, images, classes, *, book_class=False):
         else:
             out = out[:start] + _add_classes_to_start_tag(out[start:end], payload) + out[end:]
     if book_class:
-        body = re.search(r'<body\b[^>]*>', out, re.I)
-        closes = list(_BODY_CLOSE_RE.finditer(out))
-        if body and closes and closes[-1].start() >= body.end():
-            end = closes[-1].start()
-            out = out[:body.end()] + BOOK_WRAPPER_OPEN + out[body.end():end] + BOOK_WRAPPER_CLOSE + out[end:]
+        out = wrap_book_body(out)
     return out
+
+
+def wrap_book_body(html):
+    """``html`` with its body content inside the ``glx-book`` wrapper (unchanged when it has one or has no
+    ``<body>``). The Interactive Images step marks chapters with it; the EPUB compile marks a chapter the step left
+    unmarked, so the book's interactive style reaches every chapter."""
+    if BOOK_WRAPPER_OPEN in html:
+        return html
+    body = re.search(r'<body\b[^>]*>', html, re.I)
+    closes = list(_BODY_CLOSE_RE.finditer(html))
+    if body and closes and closes[-1].start() >= body.end():
+        end = closes[-1].start()
+        html = html[:body.end()] + BOOK_WRAPPER_OPEN + html[body.end():end] + BOOK_WRAPPER_CLOSE + html[end:]
+    return html
 
 
 def replace_image_src(html, old_src, new_src):
