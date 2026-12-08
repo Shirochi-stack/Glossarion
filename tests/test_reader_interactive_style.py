@@ -576,3 +576,34 @@ def test_the_aa_panel_labels_are_full_contrast_and_its_rows_never_paint_black(tm
         dialog.close()
         dialog.deleteLater()
         app.processEvents()
+
+
+def test_the_read_aloud_bar_takes_the_interactive_style_colours(tmp_path, monkeypatch):
+    app, epub_library, dialog = _reader(tmp_path, monkeypatch, {})
+    try:
+        dialog._apply_reader_style()
+        dialog._on_style_preset_changed("Classic Book")
+        dialog._apply_reader_style()
+        bar = dialog._tts_ensure()  # built after the style: coloured on creation
+        pal = icp.reader_palette(icp.preset_stylesheet({}, "Classic Book"))
+        assert pal["bar"] in bar.styleSheet()
+        for name in ("_tts_prev", "_tts_play", "_tts_stop", "_tts_next", "_tts_speed", "_tts_auto", "_tts_keys_btn"):
+            assert pal["fg"] in getattr(dialog, name).styleSheet(), name
+        dialog._tts_set_status("Reading")
+        assert dialog._tts_status_colour in dialog._tts_status.styleSheet()
+        dialog._on_style_preset_changed("Dark Fantasy")  # a new style recolours the bar already built
+        dialog._apply_reader_style()
+        wuxia = icp.reader_palette(icp.preset_stylesheet({}, "Dark Fantasy"))
+        assert wuxia["bar"] in bar.styleSheet() and wuxia["fg"] in dialog._tts_play.styleSheet()
+        assert dialog._tts_status_colour in dialog._tts_status.styleSheet()
+        dialog._show_raw = True  # no style: the bar's own dark look again
+        dialog._apply_reader_style()
+        assert wuxia["bar"] not in bar.styleSheet() and "#999" in dialog._tts_status.styleSheet()
+    finally:
+        try:
+            dialog._tts_shutdown()
+        except Exception:
+            pass
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()

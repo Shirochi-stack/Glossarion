@@ -12516,8 +12516,23 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
             ("_font_down_btn", "icon"), ("_font_up_btn", "icon"), ("_font_label", "label"),
             ("_layout_combo", "combo"), ("_font_combo", "combo"), ("_spacing_combo", "combo"),
             ("_style_combo", "combo"), ("_title_lbl", "title"),
-            ("_prev_btn", "nav"), ("_next_btn", "nav"), ("_page_label", "page"))]
+            ("_prev_btn", "nav"), ("_next_btn", "nav"), ("_page_label", "page"),
+            # the read-aloud bar (reader_tts_ui; built on first use, then _refresh_chrome)
+            ("_tts_bar", "tts_bar"), ("_tts_prev", "icon"), ("_tts_play", "icon"), ("_tts_stop", "icon"),
+            ("_tts_next", "icon"), ("_tts_speed", "combo"), ("_tts_auto", "check"), ("_tts_keys_btn", "pill"))]
         return [(w, kind) for w, kind in out if w is not None]
+
+    def _recolour_tts_status(self):
+        """The read-aloud status line already showing takes the new text colour (an error keeps its red)."""
+        status = getattr(self, "_tts_status", None)
+        if status is not None and "#e07070" not in status.styleSheet():
+            status.setStyleSheet("color: %s; font-size: 9pt; background: transparent;"
+                                 % (getattr(self, "_tts_status_colour", None) or "#999"))
+
+    def _refresh_chrome(self):
+        """Colour chrome built after the last restyle (the read-aloud bar) like the rest."""
+        self._chrome_key = "unset"
+        self._apply_chrome_style(self._chrome_palette())
 
     def _apply_chrome_style(self, palette):
         """Toolbar, its buttons and the Aa panel in the interactive style's ``palette``; without one they get
@@ -12538,6 +12553,8 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
                 widget.setStyleSheet(defaults[widget])
             if panel is not None:
                 panel.set_colours(None)
+            self._tts_status_colour = None
+            self._recolour_tts_status()
             return
         bg, fg, bar, border = palette["bg"], palette["fg"], palette["bar"], palette["border"]
         accent, button = palette["accent"], palette["code_bg"]
@@ -12564,7 +12581,14 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
             "label": f"color: {fg}; font-size: 9pt; background: transparent;",
             "title": f"font-size: 11pt; font-weight: bold; color: {fg}; background: transparent; {font}",
             "bar": f"background: {bar}; border-bottom: 1px solid {border};",
+            "tts_bar": f"QWidget#readerTtsBar {{ background: {bar}; border-top: 1px solid {border}; }}",
+            "check": (f"QCheckBox {{ color: {fg}; background: transparent; font-size: 9pt; spacing: 6px; }}"
+                      f"QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {border}; "
+                      f"border-radius: 3px; background: {button}; }}"
+                      f"QCheckBox::indicator:checked {{ background: {accent}; border-color: {accent}; }}"),
         }
+        self._tts_status_colour = muted  # the read-aloud bar's status line (reader_tts_ui._tts_set_status)
+        self._recolour_tts_status()
         for widget, kind in widgets:
             sheet = sheets[kind]
             if widget is getattr(self, "_font_combo", None):

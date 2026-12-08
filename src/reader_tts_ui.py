@@ -394,6 +394,7 @@ class ReaderTtsMixin:
 
         bar = QWidget()
         bar.setObjectName("readerTtsBar")
+        bar.setAttribute(Qt.WA_StyledBackground, True)  # an interactive style's bar colour (epub_library chrome)
         row = QHBoxLayout(bar)
         row.setContentsMargins(10, 4, 10, 4)
         row.setSpacing(6)
@@ -445,6 +446,12 @@ class ReaderTtsMixin:
             self._tts_layout.insertWidget(max(0, index), bar)
         except Exception:
             self._tts_layout.addWidget(bar)
+        refresh = getattr(self, '_refresh_chrome', None)  # the interactive style's colours, like the other bars
+        if refresh is not None:
+            try:
+                refresh()
+            except Exception:
+                pass
         return bar
 
     def _tts_gui(self):
@@ -891,7 +898,9 @@ class ReaderTtsMixin:
             self._tts_poll.stop()
 
     def _tts_set_status(self, text, error=False):
-        self._tts_status.setStyleSheet("color: %s; font-size: 9pt;" % ("#e07070" if error else "#999"))
+        normal = getattr(self, '_tts_status_colour', None) or "#999"  # the interactive style's muted text
+        self._tts_status.setStyleSheet("color: %s; font-size: 9pt; background: transparent;"
+                                       % ("#e07070" if error else normal))
         self._tts_status.setText(text)
         self._tts_status.setToolTip(text)
 
