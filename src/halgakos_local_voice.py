@@ -191,6 +191,45 @@ class _Voice:
         return _mono(audio), int(rate)
 
 
+def _speech_threads() -> int:
+    """CPU threads for generating speech: the physical cores (PyTorch's own default)."""
+    try:
+        import psutil
+        cores = psutil.cpu_count(logical=False)
+        if cores:
+            return int(cores)
+    except Exception:
+        pass
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
+class _AllCores:
+    """PyTorch uses every physical core while speech is generated, then gets back the thread count it had. The manga
+    tab single-threads torch at start-up (``manga_env.apply_manga_startup_thread_limits``, parallel processing off),
+    and on one thread Qwen3-TTS takes minutes per paragraph."""
+
+    def __enter__(self):
+        self.before = None
+        try:
+            import torch
+            self.before = torch.get_num_threads()
+            wanted = _speech_threads()
+            if self.before < wanted:
+                torch.set_num_threads(wanted)
+        except Exception:
+            self.before = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.before is not None:
+            try:
+                import torch
+                torch.set_num_threads(self.before)
+            except Exception:
+                pass
+        return False
+
+
 def _voice(model_id, factory=None):
     voice = _VOICES.get(model_id)
     if voice is None:
@@ -227,7 +266,7 @@ def synthesize(text, output_path, model_id=setup.LOCAL_DEFAULT_MODEL, voice=setu
     if not model_installed(model_id) and factory is None:
         raise RuntimeError(f"The local voice model {model_id} is not downloaded: start read-aloud in the reader and "
                            "choose \"Install the local Halgakos voice\".")
-    with _LOCK:
+    with _LOCK, _AllCores():
         started = time.time()
         samples, rate = _voice(model_id, factory).speak(text)
     path = write_wav(output_path, samples, rate)

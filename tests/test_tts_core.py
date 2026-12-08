@@ -306,6 +306,100 @@ def test_stop_then_start_builds_a_fresh_queue_and_reads_a_prefetched_paragraph(t
     read.close()
 
 
+def _wait(predicate, seconds=5):
+    deadline = time.time() + seconds
+    while not predicate() and time.time() < deadline:
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_local_voice_reads_a_long_paragraph_in_sentence_clips_under_its_paragraph(tmp_path):
+    texts = []
+
+    def synth(text, out):
+        texts.append(text)
+        with open(out, 'wb') as handle:
+            handle.write(b'x')
+
+    long_para = ' '.join(f'Sentence number {i} is in this rather long paragraph of the chapter.' for i in range(1, 7))
+    html = f'<html><body><h1>Title</h1><p>{long_para}</p></body></html>'
+    lit, played = [], []
+
+    class Player:
+        def play(self, path, rate):
+            played.append(path)
+            threading.Timer(0.01, read.clip_finished).start()
+
+        def pause(self):
+            pass
+
+        def resume(self):
+            pass
+
+        def stop(self):
+            pass
+
+    read = tts_core.ReadAloud(Player(), cache_dir=str(tmp_path / 'cache'), on_highlight=lit.append)
+    read.configure(synth, {'ok': True, 'provider': 'halgakos_local', 'voice': 'halgakos', 'model': 'm', 'ext': 'wav'})
+    ended = threading.Event()
+    read.on_end = ended.set
+    read.load(html)
+    read.start()
+    read_pieces = list(read.queue.paragraphs)
+    assert ended.wait(10)
+    pieces = [p['text'] for p in read_pieces]
+    assert pieces[0] == 'Title' and len(pieces) > 2                     # the paragraph came in several clips
+    assert sorted(texts) == sorted(pieces)                              # each clip generated once (two workers)
+    assert all(len(t) <= tts_core.LOCAL_CLIP_CHARS for t in pieces)
+    assert ' '.join(pieces[1:]).split() == long_para.split()            # whole sentences, nothing lost
+    assert set(lit) == {1, 2}                                           # every clip lights its own paragraph
+    read.close()
+
+
+def test_sentence_clips_split_on_sentences_and_never_cut_one():
+    paragraphs = [{'n': 1, 'text': 'One. ' * 80}]
+    assert len(tts_core.sentence_clips(paragraphs)) > 1
+    assert tts_core.split_tts_text('A' * 400, 150, whole_sentences=True) == ['A' * 400]   # never cut mid-sentence
+
+
+def test_pause_while_a_clip_is_generated_holds_it_until_resume(tmp_path):
+    gate = threading.Event()
+
+    def slow(text, out):
+        gate.wait(5)
+        with open(out, 'wb') as handle:
+            handle.write(b'x')
+
+    played, states = [], []
+
+    class Player:
+        def play(self, path, rate):
+            played.append(path)
+
+        def pause(self):
+            pass
+
+        def resume(self):
+            raise AssertionError('nothing was playing to resume')
+
+        def stop(self):
+            pass
+
+    read = tts_core.ReadAloud(Player(), cache_dir=str(tmp_path / 'cache'), on_state=states.append)
+    read.configure(slow, {'ok': True, 'voice': 'v', 'model': 'm'})
+    read.load('<html><body><p>Only paragraph.</p></body></html>')
+    read.start()
+    assert read.state == tts_core.READ_LOADING
+    read.toggle()                                                       # Pause while it is generated
+    assert read.state == tts_core.READ_PAUSED
+    gate.set()
+    assert _wait(lambda: read._held not in (None, tts_core._HELD_LOADING))
+    assert not played                                                   # held, not played
+    read.toggle()                                                       # Play
+    assert played and read.state == tts_core.READ_PLAYING
+    read.close()
+
+
 # ---- review fixes ------------------------------------------------------------------------------------------------
 
 def _wav(frames=b'\x00\x01' * 50, rate=24000):

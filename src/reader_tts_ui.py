@@ -882,7 +882,7 @@ class ReaderTtsMixin:
 
     @Slot(str)
     def _tts_on_state(self, state):
-        self._tts_play.setText("⏸" if state == tts_core.READ_PLAYING else "▶")
+        self._tts_play.setText("⏸" if state in (tts_core.READ_PLAYING, tts_core.READ_LOADING) else "▶")
         if state == tts_core.READ_LOADING:
             self._tts_set_status("Generating speech…")
         elif state == tts_core.READ_PLAYING and self._tts_read.mode == tts_core.MODE_LIVE:

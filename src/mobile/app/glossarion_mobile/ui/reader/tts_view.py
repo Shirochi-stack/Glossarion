@@ -554,7 +554,8 @@ class ReaderTts:
 
     def _on_state(self, state: str) -> None:
         playing = state == tts_core.READ_PLAYING
-        self.play_button.icon = ft.Icons.PAUSE if playing else ft.Icons.PLAY_ARROW
+        reading = playing or state == tts_core.READ_LOADING   # Pause also holds a clip still being generated
+        self.play_button.icon = ft.Icons.PAUSE if reading else ft.Icons.PLAY_ARROW
         if state == tts_core.READ_LOADING:
             self.show_status("Generating speech…")
         elif playing and self.read.mode == tts_core.MODE_LIVE:

@@ -43,6 +43,9 @@ TTS_PROVIDER_HALGAKOS_LOCAL = ('halgakos_local', 'halgakos-local')
 #: the provider choices a TTS key-pool entry offers ('' = decided by the model / key)
 PROVIDER_CHOICES = ('', 'inworld', 'openai', 'gemini', 'google_cloud', 'halgakos_local')
 INWORLD_MODELS = ('inworld-tts-2', 'inworld-tts-2-flash')
+#: the local voice is slower than real time on a CPU: read-aloud gives it a long paragraph in clips of about this
+#: many characters (whole sentences), so the first words play after one sentence instead of the whole paragraph
+LOCAL_CLIP_CHARS = 150
 
 
 # ---------------------------------------------------------------------------------------------
@@ -144,9 +147,10 @@ def _hard_split(text, limit):
     return out
 
 
-def split_tts_text(text, limit=INWORLD_CHUNK_UNITS):
+def split_tts_text(text, limit=INWORLD_CHUNK_UNITS, whole_sentences=False):
     """Split ``text`` into pieces of at most ``limit`` UTF-16 units: on paragraph breaks first, then sentence
-    ends, then (last resort) anywhere. Pieces are packed greedily so a short text stays one piece."""
+    ends, then (last resort) anywhere. Pieces are packed greedily so a short text stays one piece.
+    ``whole_sentences``: a sentence longer than ``limit`` stays one piece instead of being cut anywhere."""
     text = str(text or '').strip()
     limit = max(int(limit or 0), 2)
     if not text:
@@ -165,7 +169,7 @@ def split_tts_text(text, limit=INWORLD_CHUNK_UNITS):
             sent = (sent or '').strip()
             if not sent:
                 continue
-            if utf16_len(sent) <= limit:
+            if utf16_len(sent) <= limit or whole_sentences:
                 units.append(sent)
             else:
                 units.extend(piece.strip() for piece in _hard_split(sent, limit) if piece.strip())
@@ -436,6 +440,16 @@ def resolve_embedded_audio(src, extra_dirs=(), epub_path='', cache_dir=''):
     return ''
 
 
+def sentence_clips(paragraphs, limit=LOCAL_CLIP_CHARS):
+    """``paragraphs`` with each long one in whole-sentence pieces of about ``limit`` characters; every piece keeps its
+    paragraph's ``n`` (the highlight stays on the paragraph while its pieces play)."""
+    out = []
+    for item in paragraphs or ():
+        pieces = split_tts_text(item['text'], limit, whole_sentences=True) or [item['text']]
+        out.extend(dict(item, text=piece) for piece in pieces)
+    return out
+
+
 def clip_cache_key(text, voice='', model='', provider='', endpoint=''):
     raw = '\x1f'.join(str(v or '') for v in (text, voice, model, provider, endpoint))
     return hashlib.sha1(raw.encode('utf-8')).hexdigest()
@@ -609,6 +623,8 @@ READ_LOADING = 'loading'
 READ_PLAYING = 'playing'
 READ_PAUSED = 'paused'
 
+_HELD_LOADING = object()
+
 MODE_EMBEDDED = 'embedded'
 MODE_LIVE = 'live'
 MODE_EMPTY = 'empty'
@@ -702,6 +718,7 @@ class ReadAloud:
         self.queue = None
         self.paragraphs = []
         self.generation = 0
+        self._held = None   # paused before its clip was ready: _HELD_LOADING, then that clip's path
         self._thread_lock = threading.Lock()
 
     # --- loading
@@ -746,8 +763,11 @@ class ReadAloud:
     def _ensure_queue(self):
         if self.queue is None:
             setup = self.setup or {}
+            items = self.paragraphs
+            if str(setup.get('provider') or '').strip().lower() in TTS_PROVIDER_HALGAKOS_LOCAL:
+                items = sentence_clips(items)
             self.queue = self.queue_factory(
-                self.paragraphs, self.synth, self.cache_dir, voice=setup.get('voice', ''),
+                items, self.synth, self.cache_dir, voice=setup.get('voice', ''),
                 model=setup.get('model', ''), provider=setup.get('provider', ''),
                 endpoint=setup.get('endpoint', ''), ext=setup.get('ext', 'mp3'), prefetch=self.prefetch)
             self.queue.set_speed(self.speed)
@@ -776,16 +796,18 @@ class ReadAloud:
         return None
 
     def _seek_number(self, number):
-        for i, item in enumerate(self.paragraphs):
+        items = getattr(self.queue, 'paragraphs', None) or self.paragraphs   # the queue's clips (pieces, local voice)
+        for i, item in enumerate(items):
             if item['n'] >= number:
                 self.queue.seek(i)
                 return
-        self.queue.seek(len(self.paragraphs) - 1)
+        self.queue.seek(len(items) - 1)
 
     def _play_current(self):
         queue = self.queue
         index = queue.index
         gen = self.generation = self.generation + 1
+        self._held = None
         self._set_state(READ_LOADING)
         item = queue.current
         if item is not None and self.on_highlight:
@@ -798,25 +820,52 @@ class ReadAloud:
                 if gen == self.generation:
                     self._fail(f"Text-to-speech failed: {exc}")
                 return
-            if gen != self.generation or queue is not self.queue:
-                return
+            with self._thread_lock:
+                if gen != self.generation or queue is not self.queue:
+                    return
+                if self.state == READ_PAUSED:   # paused while it was generated: it plays on resume
+                    self._held = path
+                    return
+                self.state = READ_PLAYING
             self._set_state(READ_PLAYING)
             self.player.play(path, self.speed)
 
         threading.Thread(target=work, name='tts-read', daemon=True).start()
 
     def pause(self):
+        """Pause the clip, or (while the next clip is generated) hold it: it plays when reading resumes."""
+        with self._thread_lock:
+            holding = self.state == READ_LOADING
+            if holding:
+                self._held = _HELD_LOADING
+                self.state = READ_PAUSED
+        if holding:
+            self._set_state(READ_PAUSED)
+            return
         if self.state == READ_PLAYING:
+            self._held = None
             self.player.pause()
             self._set_state(READ_PAUSED)
 
     def resume(self):
-        if self.state == READ_PAUSED:
-            self.player.resume()
+        with self._thread_lock:
+            if self.state != READ_PAUSED:
+                return
+            held, self._held = self._held, None
+            if held is _HELD_LOADING:   # still being generated: it plays when it is ready
+                self.state = READ_LOADING
+        if held is _HELD_LOADING:
+            self._set_state(READ_LOADING)
+            return
+        if held:
             self._set_state(READ_PLAYING)
+            self.player.play(held, self.speed)
+            return
+        self.player.resume()
+        self._set_state(READ_PLAYING)
 
     def toggle(self):
-        if self.state == READ_PLAYING:
+        if self.state in (READ_PLAYING, READ_LOADING):
             self.pause()
         elif self.state == READ_PAUSED:
             self.resume()
@@ -825,6 +874,7 @@ class ReadAloud:
 
     def stop(self):
         self.generation += 1
+        self._held = None
         if self.queue is not None:
             self.queue.cancelled = True
             self._close_queue()   # start() builds a fresh queue: no cancelled prefetch carries over
