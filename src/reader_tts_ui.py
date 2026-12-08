@@ -388,7 +388,7 @@ class ReaderTtsMixin:
         signals.end.connect(self._tts_on_end)
         signals.gpu_progress.connect(self._tts_on_gpu_progress)
         signals.gpu_done.connect(self._tts_on_gpu_done)
-        speed = float(self._tts_cfg_get(SPEED_KEY, DEFAULT_SPEED) or DEFAULT_SPEED)
+        speed =float(self._tts_cfg_get(SPEED_KEY, DEFAULT_SPEED) or DEFAULT_SPEED)
         self._tts_read = tts_core.ReadAloud(
             _WebPlayer(signals), cache_dir=self._tts_cache_dir(), speed=speed,
             on_highlight=lambda n: signals.highlight.emit(int(n)),
@@ -498,6 +498,8 @@ class ReaderTtsMixin:
 
     def _tts_play_pause(self):
         read = self._tts_read
+        if read.state != tts_core.READ_IDLE and not self._tts_same_text():
+            read.stop()   # the page shows other text than the one loaded: read what is shown
         if read.state == tts_core.READ_IDLE:
             mode = self._tts_prepare_chapter()
             if mode == tts_core.MODE_LIVE and self._tts_offer_setup_if_needed():
@@ -537,7 +539,8 @@ class ReaderTtsMixin:
         """Load the current chapter into the core and (re)configure the provider."""
         read = self._tts_read
         self._tts_row = getattr(self, '_current_row', None)   # the chapter read (a re-render of it keeps reading)
-        mode = read.load(self._tts_chapter_html(), self._tts_resolver)
+        self._tts_html = self._tts_chapter_html()              # its text as read (raw and translated differ)
+        mode = read.load(self._tts_html, self._tts_resolver)
         config = getattr(self, '_config', None) or {}
         synth, info = (None, tts_core.resolve_tts_setup(config))
         if mode == tts_core.MODE_LIVE:
@@ -581,21 +584,28 @@ class ReaderTtsMixin:
             return
         pending = self._tts_continue_pending
         state = self._tts_read.state
-        if (not pending and state != tts_core.READ_IDLE
-                and getattr(self, '_current_row', None) == getattr(self, '_tts_row', object())):
+        if not pending and state != tts_core.READ_IDLE and self._tts_same_text():
             # a re-render of the same chapter (font, theme, layout): the page's player went with the old page, so
             # the clip goes on where it was instead of reading stopping
             self._tts_restore_after_reload(state)
             return
+        # another chapter, or the same one in the other language (raw / translated): read what the page shows,
+        # from its start, and keep reading if it was
+        pending = pending or state in (tts_core.READ_PLAYING, tts_core.READ_LOADING)
         self._tts_poll.stop()
         self._tts_ended_seen = 0
         self._tts_continue_pending = False
         if state != tts_core.READ_IDLE:
             self._tts_read.stop()
-        if pending or self._tts_bar.isVisible():
+        if pending or not self._tts_bar.isHidden():   # the bar is open (the reader may be off-screen)
             mode = self._tts_prepare_chapter()
             if pending and mode != tts_core.MODE_EMPTY:
                 self._tts_start()
+
+    def _tts_same_text(self):
+        """The chapter on the page is the one loaded into the core, in the same language."""
+        return (getattr(self, '_current_row', None) == getattr(self, '_tts_row', object())
+                and self._tts_chapter_html() == getattr(self, '_tts_html', None))
 
     # ---- page I/O (GUI thread) ----------------------------------------------------------------------------
 

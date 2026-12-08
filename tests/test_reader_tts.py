@@ -393,9 +393,43 @@ def test_a_re_render_of_the_same_chapter_keeps_reading(tmp_path, qt_cleanup):
         assert dialog._tts_read.state == tts_core.READ_PLAYING
         assert any('new Audio' in s and '3.25, false)' in s for s in scripts)
         dialog._chapters.append(('c2', HTML))
-        dialog._current_row = 1                            # a real chapter change still stops
+        dialog._current_row = 1                            # a real chapter change loads that chapter
         dialog._tts_on_page_loaded()
-        assert dialog._tts_read.state != tts_core.READ_PLAYING
+        assert dialog._tts_row == 1
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_the_other_language_or_chapter_on_the_page_is_what_gets_read(tmp_path, qt_cleanup, monkeypatch):
+    """Owner report: read-aloud kept reading the raw prologue after the reader switched to the translation."""
+    calls = []
+    monkeypatch.setattr(tts_core, 'make_live_synth', lambda config, out, formats=None: (_synth_factory(calls), {'ok': True}))
+    raw = '<html><body><p>Raw prologue line.</p><p>Second raw line.</p></body></html>'
+    translated = '<html><body><p>Translated prologue line.</p><p>Second translated line.</p></body></html>'
+    dialog, scripts = _harness(tmp_path, html=raw)
+    try:
+        dialog._tts_ensure()
+        dialog._tts_bar.show()
+        dialog._tts_prepare_chapter()
+        dialog._tts_start()
+        assert _wait(lambda: (_app().processEvents() or False) or dialog._tts_read.state == tts_core.READ_PLAYING, 5)
+        dialog._chapters = [('c1', translated)]            # the raw / translated toggle: same chapter row
+        dialog._tts_on_page_loaded()
+        assert dialog._tts_read.paragraphs[0]['text'] == 'Translated prologue line.'
+        assert _wait(lambda: (_app().processEvents() or False) or dialog._tts_read.state == tts_core.READ_PLAYING, 5)
+        assert _wait(lambda: (_app().processEvents() or False) or 'Translated prologue line.' in calls, 5)
+        dialog._chapters.append(('c2', '<html><body><p>Chapter two.</p></body></html>'))
+        dialog._current_row = 1                            # the next chapter while reading: read on in it
+        dialog._tts_on_page_loaded()
+        assert dialog._tts_read.paragraphs[0]['text'] == 'Chapter two.'
+        assert dialog._tts_read.state != tts_core.READ_IDLE
+        dialog._tts_read.toggle()                          # paused, then the page changes: loaded, not started
+        assert _wait(lambda: (_app().processEvents() or False) or dialog._tts_read.state == tts_core.READ_PAUSED, 5)
+        dialog._chapters[1] = ('c2', '<html><body><p>Chapter two, raw.</p></body></html>')
+        dialog._tts_on_page_loaded()
+        assert dialog._tts_read.paragraphs[0]['text'] == 'Chapter two, raw.'
+        assert dialog._tts_read.state == tts_core.READ_IDLE
     finally:
         dialog._tts_shutdown()
         dialog.deleteLater()
