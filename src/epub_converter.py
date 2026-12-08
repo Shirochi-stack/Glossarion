@@ -5630,6 +5630,11 @@ img {
         image_passthrough = self._is_image_passthrough()
         if image_passthrough:
             override_path = ''  # Force skip CSS override in passthrough mode
+        if override_path and not self.attach_css_to_chapters:
+            # the loaded stylesheet belongs to "Attach CSS to Chapters": off (also while interactive styles are
+            # on), it is not applied at all
+            self.log("[INFO] Attach CSS to Chapters is off: the loaded CSS is not used")
+            override_path = ''
         if override_path:
             try:
                 if os.path.isfile(override_path):

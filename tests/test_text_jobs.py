@@ -291,6 +291,14 @@ def test_compile_runners_are_moved_verbatim(legacy_tg):
     edits = _Edits(
         replace=[
             ("compiled_path = fallback_compile_epub(folder, log_callback=self.append_log)",
+             # interactive styles replace Attach CSS, and the book carries the style chosen now
+             "try:\n"
+             "    import interactive_css_presets as _styles\n"
+             "    if _styles.exclude_attach_css(self):\n"
+             "        _style_name, _ = _styles.sync_book_stylesheet(self.config, folder)\n"
+             "        self.append_log(f'🎨 Interactive styles: {_style_name}')\n"
+             "except Exception as e:\n"
+             "    self.append_log(f'⚠️ Interactive styles not updated: {e}')\n"
              "from epub_image_html import RAW_HTML_DIR\n"
              "from output_workspace import workspace_source_format\n"
              "has_raw_html = os.path.isdir(os.path.join(folder, RAW_HTML_DIR))\n"

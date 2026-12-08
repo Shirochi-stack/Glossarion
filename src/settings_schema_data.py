@@ -6311,8 +6311,10 @@ SETTINGS = {
      'default_source': 'dialog',
      'dialog_default': False,
      'origins': ('dialog',),
-     'tooltip': "Link the book's glossarion_interactive.css (after your Attach CSS file) and mark "
-                'the chapter bodies with glx-book when Interactive Images runs.\n'
+     'tooltip': 'Give the book the chosen style (glossarion_interactive.css, written when the EPUB '
+                'is compiled) and mark the chapter bodies with glx-book when Interactive Images '
+                'runs.\n'
+                'It replaces Attach CSS to Chapters, which is off while this is on.\n'
                 'CSS only: every rule is scoped under a .glx- class.',
      'type': 'bool',
      'ui_sites': ('other.meta_data',)},

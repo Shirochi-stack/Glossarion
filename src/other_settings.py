@@ -8738,7 +8738,9 @@ def _create_prompt_management_section(self, parent):
     css_row_h.addStretch()
     section_v.addWidget(css_row)
 
-    # Interactive styles + Interactive Images (their own stylesheet: Clear here never touches the Attach CSS file)
+    # Interactive styles + Interactive Images (their own stylesheet: Clear here never touches the Attach CSS file).
+    # The two exclude each other: Interactive styles on unticks and disables this row (sync_attach_css_lock).
+    self._attach_css_widgets = (css_cb, load_css_btn, clear_css_btn)
     try:
         from interactive_images_gui import add_interactive_styles_rows
         add_interactive_styles_rows(self, section_v, parent)

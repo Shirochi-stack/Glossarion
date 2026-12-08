@@ -934,8 +934,7 @@ def prepare_stylesheet(config, output_dir, log):
     if not settings.css_enabled:
         presets.remove_book_stylesheet(output_dir)
         return [], None
-    name = presets.active_preset_name(config)
-    css = presets.preset_css(config, name) or presets.BUILTIN_PRESETS[presets.DEFAULT_PRESET]
+    name, css = presets.chosen_style(config)
     _path, warnings = presets.write_book_stylesheet(output_dir, css)
     for warning in warnings:
         log(f"⚠️ Interactive styles '{name}': {warning}")

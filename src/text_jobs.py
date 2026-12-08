@@ -903,6 +903,14 @@ class TextJobsMixin(JobHooksMixin):
             self.append_log("📦 Starting EPUB Converter...")
             
             self._build_epub_compile_env(folder)
+            # Interactive styles: they replace Attach CSS, and the book carries the style chosen now
+            try:
+                import interactive_css_presets as _styles
+                if _styles.exclude_attach_css(self):
+                    _style_name, _ = _styles.sync_book_stylesheet(self.config, folder)
+                    self.append_log(f"🎨 Interactive styles: {_style_name}")
+            except Exception as e:
+                self.append_log(f"⚠️ Interactive styles not updated: {e}")
 
             from epub_image_html import RAW_HTML_DIR
             from output_workspace import workspace_source_format

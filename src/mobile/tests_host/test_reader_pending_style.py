@@ -80,14 +80,21 @@ def test_no_style_when_interactive_images_is_off_or_no_style_is_chosen(novel):
         assert not builder.has_book_style()
 
 
-def test_the_stylesheet_the_step_wrote_wins_over_the_choice(novel):
+def test_the_chosen_style_wins_over_the_stylesheet_the_step_wrote_while_styles_are_on(novel):
+    """Owner report: Halgakos Rose chosen after the step wrote the default, the compiled book and the Reader's Book
+    style still showed the default. A compile now writes the chosen style over the file
+    (``interactive_css_presets.sync_book_stylesheet``), so the Reader shows it already; with interactive styles off
+    the file the step wrote stays."""
     import interactive_css_presets as icp
 
     icp.write_book_stylesheet(str(novel.workspace), icp.BUILTIN_PRESETS["Classic Book"])
     _builder_, page = _builder(novel, ROSE)
     html = page()
-    assert "#fbf8f1" in html and "#f4b6bf" not in html
+    assert "#f4b6bf" in html and "#fbf8f1" not in html
     assert '<div class="glx-book" data-glx="book">' not in html  # the step marks the chapters itself
+    _builder_, page = _builder(novel, {**ROSE, "interactive_css_enabled": False})
+    html = page()
+    assert "#fbf8f1" in html and "#f4b6bf" not in html
 
 
 def test_the_raw_view_has_no_style(novel):

@@ -338,3 +338,31 @@ def test_main_window_refreshes_the_quick_controls_when_it_is_activated():
     source = (SRC / 'translator_gui.py').read_text(encoding='utf-8')
     body = source.split('def changeEvent(self, event):', 1)[1].split('def closeEvent', 1)[0]
     assert 'ActivationChange' in body and 'notify_quick_controls(self)' in body
+
+
+def test_new_style_from_prompt_runs_for_real_against_a_stub_client(monkeypatch):
+    """The real function, the real progress window and generate_stylesheet: only the prompt box and the client are
+    stubbed (run_with_progress calls work(state, cancelled); a zero-argument lambda broke it before any request)."""
+    import interactive_images_gui as ixg
+    import interactive_images_runner as runner
+
+    _app()
+    sent = []
+
+    class StubClient:
+        def send(self, messages, **kwargs):
+            sent.append(messages)
+            return "```css\n.glx-callout { color: #ff0000; }\n```"
+
+    monkeypatch.setattr(runner, '_default_client_factory', lambda *a, **k: StubClient())
+    monkeypatch.setattr(ixg.QInputDialog, 'getMultiLineText', staticmethod(lambda *a, **k: ("red callouts", True)))
+    warnings_shown = []
+    monkeypatch.setattr(ixg.QMessageBox, 'warning', staticmethod(lambda *a, **k: warnings_shown.append(a)))
+    owner = _owner({'model': 'stub-model'})
+    result = ixg.new_style_from_prompt(owner, None)
+    assert not warnings_shown, warnings_shown
+    assert sent, "no request reached the client"
+    assert result is not None
+    name, _warnings = result
+    assert owner.config['interactive_css_preset'] == name
+    assert '#ff0000' in owner.config['interactive_css_user_presets'][name]

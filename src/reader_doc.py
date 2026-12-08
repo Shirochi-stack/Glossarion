@@ -2207,6 +2207,14 @@ class ReaderDocMixin:
             if os.path.isfile(candidate):
                 disk = candidate
                 break
+        if disk:
+            # Interactive styles on: the output folder is given the chosen style when it is compiled
+            # (interactive_css_presets.sync_book_stylesheet), so the reader shows that style already
+            import interactive_css_presets as presets
+
+            config = getattr(self, "_config", None) or {}
+            if presets.styles_on(config):
+                return presets.stylesheet_text(presets.chosen_style(config)[1])[0].replace("<", "\\3C ")
         epub = str(getattr(self, "_epub_path", "") or "")
         try:
             stamp = (os.stat(disk).st_mtime_ns, os.stat(disk).st_size) if disk else (

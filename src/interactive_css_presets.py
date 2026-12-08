@@ -1413,6 +1413,64 @@ def pending_book_stylesheet(config, output_dir):
     return stylesheet_text(css)[0]
 
 
+#: the EPUB option interactive styles replace: Other Settings' "Attach CSS to Chapters" (with its Load CSS / Clear)
+ATTACH_CSS_KEY = 'attach_css_to_chapters'
+
+
+def styles_on(config):
+    """Interactive styles are switched on (``ENABLED_KEY``)."""
+    return _switch_on((config or {}).get(ENABLED_KEY))
+
+
+def chosen_style(config):
+    """``(name, css)`` of the style in force while interactive styles are on: the active preset (an unknown name
+    falls back to the default, like ``active_preset_name``)."""
+    name = active_preset_name(config)
+    return name, preset_css(config, name) or BUILTIN_PRESETS[DEFAULT_PRESET]
+
+
+def sync_book_stylesheet(config, output_dir):
+    """Write the chosen style as the book's stylesheet while interactive styles are on, so a compile carries the
+    style picked now and not the one of the last Interactive Images run. Returns ``(name, warnings)``; ``(None,
+    [])`` when they are off (the book keeps what it has). An unchanged file is not rewritten."""
+    if not output_dir or not styles_on(config):
+        return None, []
+    name, css = chosen_style(config)
+    text, warnings = stylesheet_text(css)
+    if read_book_stylesheet(output_dir) != text:
+        write_book_stylesheet(output_dir, css)
+    return name, warnings
+
+
+def exclude_attach_css(owner):
+    """Interactive styles and "Attach CSS to Chapters" exclude each other: while the styles are on, Attach CSS is
+    off in the owner's config, its variable and the compile environment (``ATTACH_CSS_TO_CHAPTERS``), so the
+    loaded stylesheet is not applied under the style. Returns whether the styles are on."""
+    config = getattr(owner, 'config', None)
+    if not isinstance(config, dict) or not styles_on(config):
+        return False
+    config[ATTACH_CSS_KEY] = False
+    if hasattr(owner, 'attach_css_to_chapters_var'):
+        try:
+            owner.attach_css_to_chapters_var = False
+        except Exception:
+            pass
+    os.environ['ATTACH_CSS_TO_CHAPTERS'] = '0'
+    return True
+
+
+def import_css_file(config, path):
+    """Store the ``.css`` file at ``path`` as a new user preset named after the file (made unique). Returns
+    ``(name, warnings)``; raises ``ValueError`` for a file that holds no CSS, ``OSError`` for one that cannot be
+    read."""
+    with open(path, 'r', encoding='utf-8-sig', errors='replace') as handle:
+        css = handle.read()
+    if not css.strip():
+        raise ValueError(f"{os.path.basename(path)} is empty")
+    stem = os.path.splitext(os.path.basename(path))[0].replace('_', ' ').strip() or 'My style'
+    return save_user_preset(config, unique_preset_name(config, stem), css)
+
+
 # ---------------------------------------------------------------------------------------------
 # Preview: a sample chapter that uses every class
 # ---------------------------------------------------------------------------------------------
@@ -1480,7 +1538,8 @@ def preview_document(css):
 __all__ = [
     'AUTO_AFTER_TRANSLATION_KEY', 'BUILTIN_PRESETS', 'BUILTIN_PRESET_NAMES', 'CLASS_VOCABULARY', 'DEFAULT_PRESET', 'ENABLED_KEY',
     'INTERACTIVE_FOLDER', 'PLACEHOLDER_IMAGE_URI', 'PRESET_KEY', 'SAMPLE_CHAPTER_HTML', 'STRUCTURAL_CLASSES',
-    'STYLESHEET_FILENAME', 'USER_PRESETS_KEY', 'active_preset_name', 'assignable_classes', 'book_stylesheet_path',
+    'ATTACH_CSS_KEY', 'STYLESHEET_FILENAME', 'USER_PRESETS_KEY', 'active_preset_name', 'chosen_style',
+    'exclude_attach_css', 'import_css_file', 'styles_on', 'sync_book_stylesheet', 'assignable_classes', 'book_stylesheet_path',
     'css_problems', 'defined_classes', 'delete_user_preset', 'duplicate_name', 'extract_css_block',
     'is_builtin_preset', 'page_colours', 'page_rule', 'pending_book_stylesheet', 'preset_css', 'preset_name_for_request',
     'preset_names', 'preview_document', 'read_book_stylesheet', 'remove_book_stylesheet', 'save_user_preset',

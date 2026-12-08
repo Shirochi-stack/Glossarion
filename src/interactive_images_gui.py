@@ -528,6 +528,77 @@ def store_style(owner, name, css):
     return name, warnings
 
 
+def css_drop_paths(mime):
+    """The local ``.css`` files a drag carries ([] for anything else)."""
+    if mime is None or not mime.hasUrls():
+        return []
+    return [url.toLocalFile() for url in mime.urls()
+            if url.isLocalFile() and url.toLocalFile().lower().endswith('.css')]
+
+
+def import_css_styles(owner, paths, parent=None):
+    """Store each ``.css`` file as a user style named after it (``interactive_css_presets.import_css_file``); the
+    last one becomes the active style and every styles dropdown re-reads the list. Returns ``(name, warnings)``, or
+    None when no file could be used (the user has been told)."""
+    config = _config(owner)
+    last, warnings = None, []
+    for path in paths or []:
+        try:
+            name, adjusted = presets.import_css_file(config, path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(parent, "Upload CSS", f"{os.path.basename(path)}: {exc}")
+            continue
+        last = name
+        warnings.extend(adjusted)
+    if last is None:
+        return None
+    config[presets.PRESET_KEY] = last
+    _persist(owner)
+    notify_quick_controls(owner)
+    return last, warnings
+
+
+def upload_css_styles(owner, parent=None):
+    """"📂 Upload CSS…": pick ``.css`` files and store them as user styles (``import_css_styles``)."""
+    paths, _ = QFileDialog.getOpenFileNames(parent, "Upload CSS styles", "", "CSS Files (*.css)")
+    return import_css_styles(owner, paths, parent) if paths else None
+
+
+class CssDropFilter(QObject):
+    """A ``.css`` file dropped on the watched widget becomes a user style (``import_css_styles``);
+    ``on_imported(name, warnings)`` runs after."""
+
+    def __init__(self, owner, on_imported=None, parent=None):
+        super().__init__(parent)
+        self.owner = owner
+        self.on_imported = on_imported
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind in (QEvent.DragEnter, QEvent.DragMove):
+            if css_drop_paths(event.mimeData()):
+                event.acceptProposedAction()
+                return True
+        elif kind == QEvent.Drop:
+            paths = css_drop_paths(event.mimeData())
+            if paths:
+                event.acceptProposedAction()
+                result = import_css_styles(self.owner, paths, watched.window() if hasattr(watched, 'window') else None)
+                if result is not None and self.on_imported is not None:
+                    self.on_imported(*result)
+                return True
+        return False
+
+
+def accept_css_drops(owner, widget, on_imported=None):
+    """Let ``widget`` take ``.css`` files dropped on it as new user styles (``CssDropFilter``)."""
+    widget.setAcceptDrops(True)
+    drop_filter = CssDropFilter(owner, on_imported, widget)
+    widget.installEventFilter(drop_filter)
+    widget._css_drop_filter = drop_filter
+    return drop_filter
+
+
 def new_style_from_prompt(owner, parent=None):
     """Ask for a description, let the text model write the CSS and store it as a new user preset. Returns
     ``(name, warnings)``, or None when cancelled / nothing came back (the user has been told). Shared by the
@@ -539,11 +610,15 @@ def new_style_from_prompt(owner, parent=None):
     from interactive_images_runner import generate_stylesheet
     try:
         from qt_widget_helpers import run_with_progress
-        css, warnings = run_with_progress(parent, "Writing the style", lambda: generate_stylesheet(
+        # run_with_progress calls work(state, cancelled)
+        outcome = run_with_progress(parent, "Writing the style", lambda _state, _cancelled: generate_stylesheet(
             _config(owner), request), text="Asking the text model for a stylesheet…")
     except Exception as exc:
         QMessageBox.warning(parent, "New Style", f"The text model did not return a stylesheet:\n{exc}")
         return None
+    if outcome is None:  # cancelled
+        return None
+    css, warnings = outcome
     if not str(css or '').strip():
         QMessageBox.warning(parent, "New Style", "The text model returned no CSS.")
         return None
@@ -569,7 +644,8 @@ class InteractiveStylesDialog(QDialog):
 
         intro = QLabel("CSS-only styles for the translated chapters (EPUB readers strip scripts). Every rule is scoped "
                        "under a .glx- class, so a style only touches what Interactive Images marked. The book's "
-                       "stylesheet is glossarion_interactive.css, linked after your Attach CSS file.")
+                       "stylesheet is glossarion_interactive.css; while Interactive styles is on it replaces Attach CSS. "
+                       "Drop .css files here to add them as styles.")
         intro.setWordWrap(True)
         intro.setStyleSheet("color: #a0aec0;")
         layout.addWidget(intro)
@@ -581,12 +657,14 @@ class InteractiveStylesDialog(QDialog):
         row.addWidget(self.combo)
         self.duplicate_btn = _button("⧉ Duplicate", 'default', "Make an editable copy of this style")
         self.prompt_btn = _button("✨ New from prompt…", 'accent', "Describe a style; the text model writes the CSS")
+        self.upload_btn = _button("📂 Upload CSS…", 'default',
+                                  "Add .css files as styles of your own (or drop them on this window)")
         self.edit_btn = _button("✏ Edit CSS", 'default', "Show or hide the CSS editor")
         self.save_btn = _button("💾 Save", 'primary', "Save this style's CSS")
         self.delete_btn = _button("🗑 Delete", 'danger', "Delete this user style")
         self.apply_btn = _button("📌 Apply to book…", 'success', "Write this style as a book's glossarion_interactive.css")
-        for button in (self.duplicate_btn, self.prompt_btn, self.edit_btn, self.save_btn, self.delete_btn,
-                       self.apply_btn):
+        for button in (self.duplicate_btn, self.prompt_btn, self.upload_btn, self.edit_btn, self.save_btn,
+                       self.delete_btn, self.apply_btn):
             row.addWidget(button)
         row.addStretch(1)
         layout.addLayout(row)
@@ -617,6 +695,10 @@ class InteractiveStylesDialog(QDialog):
         self.combo.currentTextChanged.connect(self._on_select)
         self.duplicate_btn.clicked.connect(self._duplicate)
         self.prompt_btn.clicked.connect(self._new_from_prompt)
+        self.upload_btn.clicked.connect(self._upload_css)
+        # a .css file dropped on the window (or the CSS editor) becomes a style of your own
+        accept_css_drops(owner, self, on_imported=self._show_imported)
+        accept_css_drops(owner, self.editor.viewport(), on_imported=self._show_imported)
         self.edit_btn.clicked.connect(lambda: self.editor.setVisible(not self.editor.isVisible()))
         self.save_btn.clicked.connect(self._save)
         self.delete_btn.clicked.connect(self._delete)
@@ -712,6 +794,15 @@ class InteractiveStylesDialog(QDialog):
         self._fill(name)
         self._show_warnings(warnings)
         self.editor.show()
+
+    def _upload_css(self):
+        result = upload_css_styles(self.owner, self)
+        if result is not None:
+            self._show_imported(*result)
+
+    def _show_imported(self, name, warnings):
+        self._fill(name)
+        self._show_warnings(warnings)
 
     def _apply_to_book(self):
         folder = self.output_dir
@@ -2782,15 +2873,17 @@ def add_interactive_styles_rows(owner, section_layout, parent=None):
     h.setSpacing(8)
     enabled_cb = _create_styled_checkbox(owner, "Interactive styles")
     enabled_cb.setChecked(bool(config.get('interactive_css_enabled', False)))
-    enabled_cb.setToolTip("Link the book's glossarion_interactive.css (after your Attach CSS file) and mark the "
-                          "chapter bodies with glx-book when Interactive Images runs.\nCSS only: every rule is "
+    enabled_cb.setToolTip("Give the book the chosen style (glossarion_interactive.css, written when the EPUB is "
+                          "compiled) and mark the chapter bodies with glx-book when Interactive Images runs.\nIt "
+                          "replaces Attach CSS to Chapters, which is off while this is on.\nCSS only: every rule is "
                           "scoped under a .glx- class.")
     h.addWidget(enabled_cb)
     combo = _house_combo(QComboBox())
     combo.addItems(presets.preset_names(config))
     combo.setCurrentText(presets.active_preset_name(config))
     combo.setMinimumWidth(200)
-    combo.setToolTip("The style the next Interactive Images run writes as the book's stylesheet")
+    combo.setToolTip("The style the book is given when the EPUB is compiled (drop a .css file here to add it)")
+    accept_css_drops(owner, combo)
     h.addWidget(combo)
     styles_btn = _button("🎨 Styles && Preview…", 'info', "Preview, duplicate, edit or write styles")
     h.addWidget(styles_btn)
@@ -2842,7 +2935,32 @@ def add_interactive_styles_rows(owner, section_layout, parent=None):
     images_btn.clicked.connect(lambda: open_settings_dialog(owner, parent or row))
     owner.interactive_css_enabled_checkbox = enabled_cb
     owner.interactive_css_preset_combo = combo
+    presets.exclude_attach_css(owner)
+    sync_attach_css_lock(owner)
     return row, row2
+
+
+ATTACH_CSS_LOCKED_TIP = "Off while Interactive styles is on: the interactive style replaces the attached CSS"
+
+
+def sync_attach_css_lock(owner):
+    """Other Settings' Attach CSS row (``owner._attach_css_widgets``: the checkbox, Load CSS…, Clear) is unticked
+    and disabled while interactive styles are on, and usable again when they are off."""
+    widgets = getattr(owner, '_attach_css_widgets', None)
+    if not widgets:
+        return
+    on = presets.styles_on(_config(owner))
+    try:
+        checkbox = widgets[0]
+        if on and checkbox.isChecked():
+            checkbox.setChecked(False)  # its own handler writes the variable, the config and the environment
+        for widget in widgets:
+            if not hasattr(widget, '_glx_tooltip'):
+                widget._glx_tooltip = widget.toolTip()
+            widget.setEnabled(not on)
+            widget.setToolTip(ATTACH_CSS_LOCKED_TIP if on else widget._glx_tooltip)
+    except RuntimeError:  # the Other Settings dialog was closed
+        owner._attach_css_widgets = None
 
 
 # =============================================================================================
@@ -2973,7 +3091,9 @@ def _sync_related_widgets(owner):
 
 
 def notify_quick_controls(owner):
-    """Refresh every quick-controls widget built for ``owner`` (and the related widgets); dead ones are dropped."""
+    """Refresh every quick-controls widget built for ``owner`` (and the related widgets); dead ones are dropped.
+    Interactive styles on turns Attach CSS off (``interactive_css_presets.exclude_attach_css``)."""
+    presets.exclude_attach_css(owner)
     alive = []
     for widget in list(getattr(owner, '_interactive_quick_controls', None) or []):
         try:
@@ -2986,6 +3106,7 @@ def notify_quick_controls(owner):
     except Exception:
         pass
     _sync_related_widgets(owner)
+    sync_attach_css_lock(owner)
 
 
 class InteractiveQuickControls(QWidget):
@@ -3020,6 +3141,7 @@ class InteractiveQuickControls(QWidget):
         self.combo.setToolTip("The interactive CSS style the book is given. None: no interactive CSS. "
                               "\"New style from prompt\" writes one with the text model.")
         self.combo.activated.connect(lambda index: self.choose(self.combo.itemText(index)))
+        accept_css_drops(owner, self.combo)
         layout.addWidget(self.combo)
         layout.addStretch(1)
         try:
