@@ -204,13 +204,14 @@ def test_reader_accepts_translated_pdf_html_workspace(qapp, tmp_path, monkeypatc
     assert dialog._workspace_manifest["entries"][0]["title"] == "Opening"
     assert dialog._workspace_manifest["entries"][0]["filename"] == \
         "response_pdf_section_1.html"
+    # the mobile reader's top bar order: Translate, Original / Translated, Aa settings, Chapters, More;
+    # the page layout lives in the Aa settings panel
     toolbar = dialog._toolbar_widget.layout()
-    assert toolbar.indexOf(dialog._translate_btn) < toolbar.indexOf(
-        dialog._layout_combo
-    )
-    assert toolbar.indexOf(dialog._layout_combo) < toolbar.indexOf(
-        dialog._raw_btn
-    )
+    order = [toolbar.indexOf(w) for w in (dialog._translate_btn, dialog._raw_btn, dialog._settings_btn,
+                                         dialog._toc_btn, dialog._more_btn)]
+    assert -1 not in order and order == sorted(order)
+    assert toolbar.indexOf(dialog._layout_combo) == -1
+    assert dialog._layout_combo.window() is dialog._settings_panel
     assert dialog._reader_startup_pending is True
     assert dialog._loading_widget.isHidden() is False
     assert dialog._toolbar_widget.isHidden() is True
@@ -812,6 +813,10 @@ def test_translated_pdf_workspace_normalizes_legacy_h3_body_weight():
 
         @staticmethod
         def _get_interactive_css():  # no Interactive Images style for this book
+            return ""
+
+        @staticmethod
+        def _forced_interactive_css():  # no Interactive style preset forced over the book's own
             return ""
 
     expected = (

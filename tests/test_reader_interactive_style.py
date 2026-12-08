@@ -190,3 +190,130 @@ def test_the_desktop_reader_shows_the_chosen_style_on_a_translating_book(tmp_pat
         dialog.close()
         dialog.deleteLater()
         app.processEvents()
+
+
+# ---- a preset forced over the book's own style (the readers' Interactive style choice) ------------------------
+
+def _colours(name):
+    return icp.page_colours(icp.preset_stylesheet({}, name))
+
+
+def test_preset_stylesheet_is_what_a_book_would_hold_and_mobile_uses_it():
+    assert icp.preset_stylesheet({}, "Halgakos Rose") == icp.stylesheet_text(icp.BUILTIN_PRESETS["Halgakos Rose"])[0]
+    assert icp.preset_stylesheet({}, "") == "" and icp.preset_stylesheet({}, "No such style") == ""
+    mine = {icp.USER_PRESETS_KEY: {"Mine": ".glx-book { background-color: #010203; color: #fefefe; }"}}
+    assert "#010203" in icp.preset_stylesheet(mine, "Mine")
+    model = (Path(_SRC) / "mobile" / "app" / "glossarion_mobile" / "ui" / "reader" / "model.py").read_text(encoding="utf-8")
+    assert "_presets().preset_stylesheet(config, name)" in model
+
+
+@pytest.mark.parametrize("paginated", [False, True])
+def test_a_forced_preset_replaces_a_compiled_books_own_style(tmp_path, paginated):
+    own = icp.preset_stylesheet({}, "Halgakos Rose")
+    epub = _epub_with_style(tmp_path, own)
+    with zipfile.ZipFile(epub, "a") as zf:
+        zf.writestr("OEBPS/css/style.css", "p { text-indent: 1em; }")
+    doc = _doc(str(epub))
+    doc._font_family = "Embedded CSS"
+    assert "#f4b6bf" in _page(doc, paginated)
+    doc._style_preset = "Classic Book"
+    page = _page(doc, paginated)
+    bg, _fg = _colours("Classic Book")
+    assert bg in page and "#f4b6bf" not in page  # the book's own style is out, embedded CSS and all
+    assert "text-indent: 1em" in page  # the book's other CSS stays
+    doc._style_preset = ""
+    assert "#f4b6bf" in _page(doc, paginated)
+
+
+def test_a_forced_preset_shows_on_a_book_still_translating(tmp_path):
+    out = _translating(tmp_path)
+    doc = _doc(translated_css_dirs=[str(out / "css")], config=ROSE)
+    doc._style_preset = "Classic Book"
+    page = doc.wrap("<div class='glx-book'><p>x</p></div>")
+    assert _colours("Classic Book")[0] in page and "#f4b6bf" not in page
+    _write_style(out)  # the step wrote the book's own: the forced preset still wins
+    assert "#f4b6bf" not in doc.wrap("<div class='glx-book'><p>x</p></div>")
+
+
+def test_a_forced_preset_is_never_in_the_raw_view_and_an_unknown_one_keeps_the_books(tmp_path):
+    epub = _epub_with_style(tmp_path, ".glx-book { color: #123456; }")
+    doc = _doc(str(epub), show_raw=True)
+    doc._style_preset = "Classic Book"
+    assert doc._get_interactive_css() == ""
+    doc = _doc(str(epub))
+    doc._style_preset = "Deleted preset"
+    assert ".glx-book { color: #123456; }" in doc._get_interactive_css()
+
+
+def test_the_desktop_reader_picks_an_interactive_style_from_its_settings_panel(tmp_path, monkeypatch):
+    """PySide6 reader: the Aa panel's Interactive style row forces a preset, remembers it, and a colour theme pick
+    goes back to the book's own (the mobile reader's theme pick)."""
+    from PySide6.QtWidgets import QApplication
+
+    import epub_library
+
+    app = QApplication.instance() or QApplication([])
+    epub = _epub_with_style(tmp_path, icp.preset_stylesheet({}, "Halgakos Rose"))
+    monkeypatch.setattr(epub_library, "_HAS_WEBENGINE", False)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_start_loading", lambda self, preserve_shell=False: None)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_render_current", lambda self, *a, **k: None)
+    monkeypatch.setattr(epub_library, "_persist_config_via_parent", lambda widget: None)
+    config = {"epub_reader_style_preset": "Wuxia Ink"}
+    dialog = epub_library.EpubReaderDialog(str(epub), config=config)
+    try:
+        combo = dialog._style_combo
+        assert combo.window() is dialog._settings_panel
+        assert combo.itemText(0) == "Book's own" and combo.currentData() == "Wuxia Ink"
+        assert combo.count() == 1 + len(icp.preset_names(config))
+        assert _colours("Wuxia Ink")[0] in dialog._get_interactive_css()
+
+        index = combo.findData("Classic Book")
+        combo.setCurrentIndex(index)
+        combo.activated.emit(index)
+        assert dialog._style_preset == "Classic Book" and config["epub_reader_style_preset"] == "Classic Book"
+        assert _colours("Classic Book")[0] in dialog._get_interactive_css()
+
+        dialog._theme_buttons[2].click()
+        assert dialog._theme_index == 2 and dialog._theme_buttons[2].isChecked()
+        assert not any(b.isChecked() for i, b in enumerate(dialog._theme_buttons) if i != 2)
+        assert dialog._style_preset == "" and combo.currentData() == ""
+        assert "#f4b6bf" in dialog._get_interactive_css()  # the book's own style again
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()
+
+
+def test_the_desktop_reader_top_bar_follows_the_mobile_layout(tmp_path, monkeypatch):
+    """Title, then Translate, Original / Translated, Aa, Chapters, ⋮; ⋮ holds the book TOC and Read aloud."""
+    from PySide6.QtWidgets import QApplication
+
+    import epub_library
+
+    app = QApplication.instance() or QApplication([])
+    epub = _epub_with_style(tmp_path, "")
+    monkeypatch.setattr(epub_library, "_HAS_WEBENGINE", False)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_start_loading", lambda self, preserve_shell=False: None)
+    dialog = epub_library.EpubReaderDialog(str(epub), config={})
+    try:
+        bar = dialog._toolbar_widget.layout()
+        order = [bar.indexOf(w) for w in (dialog._translate_btn, dialog._raw_btn, dialog._settings_btn,
+                                         dialog._toc_btn, dialog._more_btn)]
+        assert -1 not in order and order == sorted(order)
+        for name in ("_layout_combo", "_font_combo", "_spacing_combo", "_font_label", "_style_combo"):
+            assert getattr(dialog, name).window() is dialog._settings_panel, name
+        assert [a.text() for a in dialog._more_menu.actions()] == [
+            "\U0001f4d1  Use the book's table of contents", "\U0001f50a  Read aloud"]
+        assert dialog._native_toc_btn.isCheckable()
+
+        dialog._toggle_settings_panel()
+        assert dialog._settings_panel.isVisible()
+        dialog._toggle_settings_panel()  # the second click closes it
+        assert not dialog._settings_panel.isVisible()
+        dialog._toggle_settings_panel()  # a click right after the popup closed itself does not reopen it
+        assert not dialog._settings_panel.isVisible()
+    finally:
+        dialog._settings_panel.hide()
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()

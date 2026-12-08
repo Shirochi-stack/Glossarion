@@ -954,6 +954,14 @@ def preset_css(config, name):
     return user_presets(config).get(name)
 
 
+def preset_stylesheet(config, name):
+    """The text a reader page carries when preset ``name`` is forced over a book's own interactive style (what a
+    book's ``glossarion_interactive.css`` would hold for it); '' for no name or an unknown one. The style choice of
+    the desktop and mobile readers."""
+    css = preset_css(config, name) if name else None
+    return stylesheet_text(css)[0] if css else ''
+
+
 def active_preset_name(config):
     name = str((config or {}).get(PRESET_KEY) or DEFAULT_PRESET)
     return name if preset_css(config, name) is not None else DEFAULT_PRESET

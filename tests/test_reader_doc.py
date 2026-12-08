@@ -126,6 +126,14 @@ METHOD_EDITS = {
          "        from interactive_images_core import BOOK_WRAPPER_CLOSE, BOOK_WRAPPER_OPEN\n"
          "        body_html = BOOK_WRAPPER_OPEN + body_html + BOOK_WRAPPER_CLOSE\n"),
         ("</style><script>", "{_interactive_css_block}</style><script>"),
+        # the reader's Interactive style choice: a forced preset replaces the book's own style in the embedded CSS
+        ("epub_css = self._get_embedded_css()\n        if epub_css:\n",
+         "epub_css = self._get_embedded_css()\n"
+         "        if epub_css and self._forced_interactive_css():\n"
+         "            own = self._book_interactive_css().replace('\\\\3C ', '<')\n"
+         "            if own:\n"
+         "                epub_css = epub_css.replace(own, '')\n"
+         "        if epub_css:\n"),
         ("</style></head><body>{body_html}", "{_interactive_css_block}</style></head><body>{body_html}"),
     ],
     # Reader load speed (2026-10-20, DISCREPANCIES "Reader load speed and page turns"): a plain
@@ -147,7 +155,13 @@ READER_DIALOG_CHANGED = {"_finalize_post_load", "_render_current", "_open_google
                          "_open_web_define", "_drain_live_queue", "_finish_live_translation",
                          # read-aloud (reader_tts_ui.ReaderTtsMixin): the toolbar button, the bar's place, the page-load
                          # hook and the shutdown call
-                         "_setup_ui", "_on_reader_load_finished", "closeEvent"}
+                         "_setup_ui", "_on_reader_load_finished", "closeEvent",
+                         # the mobile-style top bar (Aa settings panel, ⋮ menu) and the Interactive style choice
+                         "__init__", "_on_theme_changed"}
+#: Members the Qt reader added after the move: the Qt file URL, the Aa settings panel and the Interactive style choice.
+READER_DIALOG_ADDED = {"_reader_file_url", "_build_settings_panel", "_fill_style_combo", "_sync_style_controls",
+                       "_on_theme_picked", "_on_style_preset_changed", "_set_style_preset",
+                       "_toggle_settings_panel", "_toggle_more_menu"}
 
 
 # =============================================================================================
@@ -258,7 +272,7 @@ def test_qt_reader_classes_changed_only_the_documented_methods(legacy_tree, el):
         changed = {name for name, text in new.items() if name in old and old[name] != text}
         assert removed == moved_by_class[cls], cls
         if cls == "EpubReaderDialog":
-            assert added == {"_reader_file_url"}
+            assert added == READER_DIALOG_ADDED
             assert changed == READER_DIALOG_CHANGED
         else:
             assert not added and not changed, cls
@@ -612,6 +626,7 @@ def test_reader_threads_match_the_plain_api(legacy, tmp_path, monkeypatch):
 
 _STUB_METHODS = READER_DOC_METHODS + ("_reader_file_url", "_all_chapters_html",
                                       "_get_interactive_css", "_interactive_css_dirs",
+                                      "_forced_interactive_css", "_book_interactive_css",
                                       "_interactive_output_dir", "_pending_interactive_css")
 
 

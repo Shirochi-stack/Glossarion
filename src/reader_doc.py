@@ -2161,13 +2161,40 @@ class ReaderDocMixin:
                     dirs.append(candidate)
         return dirs
 
+    def _forced_interactive_css(self) -> str:
+        """The interactive style preset forced over the book's own (``_style_preset``: the desktop reader's
+        Interactive style choice, '' = the book's own), as a book's ``glossarion_interactive.css`` would hold it
+        (``interactive_css_presets.preset_stylesheet``); '' for none, an unknown preset and the Raw view."""
+        name = str(getattr(self, "_style_preset", "") or "").strip()
+        if not name or getattr(self, "_show_raw", False):
+            return ""
+        import interactive_css_presets as presets
+
+        config = getattr(self, "_config", None) or {}
+        key = (name, presets.preset_css(config, name))
+        cached = getattr(self, "_forced_css_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
+            return cached[1]
+        css = presets.preset_stylesheet(config, name)
+        self._forced_css_cache = (key, css)
+        return css
+
     def _get_interactive_css(self) -> str:
+        """The interactive stylesheet the page carries: a preset forced over the book's own
+        (``_forced_interactive_css``), else the book's own (``_book_interactive_css``); '' for none. "<" is
+        escaped so the text never closes the page's <style>. ``_wrap_html`` puts it after the reader's own rules,
+        so the style's page colors and animations win over the theme."""
+        forced = self._forced_interactive_css()
+        if forced:
+            return forced.replace("<", "\\3C ")
+        return self._book_interactive_css()
+
+    def _book_interactive_css(self) -> str:
         """The book's interactive stylesheet (``Interactive_Images/glossarion_interactive.css``), or ''.
 
         Read from the output folder when the reader knows it (translated view over the workspace: the file the
         Interactive Images step wrote last), else from the EPUB itself (a compiled book carries it as
-        ``css/glossarion_interactive.css``). Never in the Raw view (the source book has none). ``_wrap_html`` puts
-        it after the reader's own rules, so the style's page colors and animations win over the theme."""
+        ``css/glossarion_interactive.css``). Never in the Raw view (the source book has none)."""
         if getattr(self, "_show_raw", False):
             return ""
         from interactive_css_presets import STYLESHEET_FILENAME
@@ -2290,6 +2317,12 @@ class ReaderDocMixin:
         _embedded_css_block = ''
         if _use_embedded:
             epub_css = self._get_embedded_css()
+            if epub_css and self._forced_interactive_css():
+                # an EPUB's embedded CSS holds every .css in it, the book's own interactive style too: a forced
+                # preset replaces that style instead of adding to it
+                own = self._book_interactive_css().replace("\\3C ", "<")
+                if own:
+                    epub_css = epub_css.replace(own, "")
             if epub_css:
                 _embedded_css_block = epub_css
                 # Don't override font-family — let the embedded CSS dictate it

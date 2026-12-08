@@ -707,9 +707,7 @@ def style_preset_choices(config: Optional[Mapping[str, Any]] = None) -> list:
 def preset_stylesheet(config: Optional[Mapping[str, Any]], name: str) -> str:
     """The text a page carries when preset ``name`` is forced over the book's own style (what a book's
     ``glossarion_interactive.css`` would hold); '' for no name or an unknown one."""
-    presets = _presets()
-    css = presets.preset_css(config, name) if name else None
-    return presets.stylesheet_text(css)[0] if css else ""
+    return _presets().preset_stylesheet(config, name)
 
 
 def highlight_css() -> list:
