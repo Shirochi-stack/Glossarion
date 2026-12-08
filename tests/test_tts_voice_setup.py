@@ -388,12 +388,17 @@ def test_a_gpu_download_cut_off_half_way_is_not_taken_as_ready(monkeypatch, tmp_
 
 
 def test_the_gpu_engine_is_offered_only_with_the_card_and_without_the_engine(monkeypatch):
+    import halgakos_local_voice as engine
+    monkeypatch.setattr(engine, 'model_installed', lambda model_id: True)
+    monkeypatch.setattr(setup, '_engine_wheels', lambda: [])
     monkeypatch.setattr(setup, 'nvidia_gpu', lambda: 'NVIDIA GeForce RTX 4090')
     monkeypatch.setattr(setup, 'gpu_ready', lambda: False)
     text = setup.gpu_offer()
-    assert 'RTX 4090' in text and f'{setup.GPU_DOWNLOAD_GB:g} GB' in text
+    assert 'RTX 4090' in text and f'about {setup.GPU_DOWNLOAD_GB:g} GB' in text and setup.gpu_dir() in text
     monkeypatch.setattr(setup, 'gpu_ready', lambda: True)
     assert setup.gpu_offer() == ''
+    monkeypatch.setattr(setup, '_engine_wheels', lambda: [('sox', '1.5.0', 'sox')])   # a piece of the engine missing
+    assert 'sox' in setup.gpu_offer()
     monkeypatch.setattr(setup, 'gpu_ready', lambda: False)
     monkeypatch.setattr(setup, 'nvidia_gpu', lambda: '')
     assert setup.gpu_offer() == ''
@@ -429,7 +434,43 @@ def test_the_local_engine_settings_mirror_halgakos_ai():
     text = (SRC / 'halgakos_local_voice.py').read_text(encoding='utf-8')
     assert 'x_vector_only_mode=True' in text and 'chunk_size=setup.LOCAL_CHUNK_STEPS' in text
     assert engine.speech_language('こんにちは') == 'Japanese' and engine.speech_language('Hello') == 'English'
-    assert engine.speech_language('안녕') == 'Korean' and engine.speech_language('x', ['auto', 'english']) == 'Auto'
+    assert engine.speech_language('안녕') == 'Korean' and engine.speech_language('x', ['auto', 'english']) == 'English'
+
+
+def test_the_spoken_language_follows_the_script_most_of_the_text_is_in():
+    import halgakos_local_voice as engine
+    langs = ['auto', 'chinese', 'english', 'japanese', 'korean', 'russian', 'french']
+    assert engine.speech_language('Kim Dokja-ssi (김독자) looked up at the sky.', langs) == 'English'
+    assert engine.speech_language('김독자는 하늘을 올려다보았다. (Kim Dokja)', langs) == 'Korean'
+    assert engine.speech_language('彼は空を見上げた。', langs) == 'Japanese'
+    assert engine.speech_language('他抬头看着天空。', langs) == 'Chinese'
+    assert engine.speech_language('Он посмотрел на небо.', langs) == 'Russian'
+    assert engine.speech_language('Il a levé les yeux vers le ciel, déçu.', langs) == 'Auto'   # the model decides
+    assert engine.speech_language('彼は空を見上げた。', ['english']) == 'English'                 # not offered
+
+
+def test_downloads_are_logged_with_size_speed_and_time_left():
+    lines = []
+    report = setup.progress_log('GPU speech engine', lines.append)
+    for done in range(0, 101, 5):
+        report(done * 1048576, 100 * 1048576)
+    assert len(lines) == 11 and 'of 100 MB (50%' in lines[5] and 'MB/s' in lines[5] and 'left' in lines[5]
+    assert lines[-1].endswith('MB/s)') and '(100%' in lines[-1]
+
+
+def test_install_and_read_lists_every_download_with_size_and_folder(monkeypatch):
+    monkeypatch.setattr(setup, '_engine_wheels', lambda: [])
+    monkeypatch.setattr(setup, 'nvidia_gpu', lambda: 'NVIDIA GeForce RTX 4090')
+    monkeypatch.setattr(setup, 'gpu_ready', lambda: False)
+    import halgakos_local_voice as engine
+    monkeypatch.setattr(engine, 'model_installed', lambda model_id: False)
+    plan = setup.download_plan('Qwen/Qwen3-TTS-12Hz-1.7B-Base')
+    assert [round(size, 2) for _w, size, _f in plan] == [setup.GPU_DOWNLOAD_GB, 4.3]
+    text = setup.download_question(plan)
+    assert 'about 7.1 GB' in text and setup.gpu_dir() in text and 'RTX 4090' in text and 'Download now?' in text
+    monkeypatch.setattr(engine, 'model_installed', lambda model_id: True)
+    monkeypatch.setattr(setup, 'gpu_ready', lambda: True)
+    assert setup.download_plan() == []
 
 
 def test_install_downloads_and_reports_progress(monkeypatch):
@@ -835,6 +876,27 @@ def test_play_with_the_local_voice_offers_the_gpu_engine_once_and_shows_its_down
     finally:
         dialog._tts_shutdown()
         dialog.deleteLater()
+
+
+def test_install_and_read_asks_before_downloading_and_no_downloads_nothing(qt_cleanup, monkeypatch):
+    import reader_tts_ui as rtu
+    from PySide6.QtWidgets import QMessageBox
+    installed = []
+    monkeypatch.setattr(setup, 'download_plan', lambda model_id: [(f'the voice model {model_id}', 4.3, 'C:/hf')])
+    monkeypatch.setattr(setup, 'install_local_voice', lambda model_id, progress=None, log=None: installed.append(model_id))
+    popup = rtu.TtsSetupDialog(local_status={'offered': True, 'ready': True, 'engine': 'qwen_tts'})
+    try:
+        popup.local_btn.click()
+        box = popup._download_box
+        assert box.isVisible() and '4.3 GB' in box.text() and 'C:/hf' in box.text()
+        box.button(QMessageBox.No).click()
+        assert _wait(lambda: not box.isVisible()) and not popup._installing and installed == []
+        popup.local_btn.click()
+        popup._download_box.button(QMessageBox.Yes).click()
+        assert _wait(lambda: installed == [setup.LOCAL_DEFAULT_MODEL])
+    finally:
+        popup.hide()
+        popup.deleteLater()
 
 
 def test_a_downloadable_engine_keeps_install_and_read_and_shows_its_download(tmp_path, qt_cleanup, monkeypatch):

@@ -95,14 +95,19 @@ def install(model_id=setup.LOCAL_DEFAULT_MODEL, progress=None, download=None):
     second from a watcher thread while the files arrive. Returns the local snapshot folder."""
     total = int(setup.local_model_size_gb(model_id) * 1024 ** 3)
     done = threading.Event()
+    logged = setup.progress_log(f"model {model_id}")
 
     def watch():
+        start = _cache_bytes(model_id)
         while not done.wait(0.5):
-            if progress is not None:
-                try:
-                    progress(_cache_bytes(model_id), total)
-                except Exception:
-                    pass
+            try:
+                have = _cache_bytes(model_id)
+                if have > start:
+                    logged(have, total)
+                if progress is not None:
+                    progress(have, total)
+            except Exception:
+                pass
 
     watcher = threading.Thread(target=watch, name="local-voice-download", daemon=True)
     watcher.start()
@@ -121,24 +126,40 @@ def install(model_id=setup.LOCAL_DEFAULT_MODEL, progress=None, download=None):
 _KANA = re.compile(r"[぀-ヿ]")
 _HANGUL = re.compile(r"[가-힯ᄀ-ᇿ]")
 _HAN = re.compile(r"[一-鿿]")
+_ASCII_LETTER = re.compile(r"[A-Za-z]")
+_ACCENTED = re.compile(r"[À-ÖØ-öø-ɏ]")
+_CYRILLIC = re.compile(r"[Ѐ-ӿ]")
 
 
 def speech_language(text, supported=None) -> str:
-    """The language the model is told: from the script of ``text``, or Auto when the model knows it."""
+    """The language the model is told, from the script most of ``text`` is written in (a Korean name inside an
+    English translation keeps it English): Korean, Japanese, Chinese, Russian, or English for plain Latin letters.
+    Accented Latin (French, German...) is left to the model (Auto) when it offers that."""
+    text = str(text or "")
     supported = {str(s).lower() for s in (supported or ())}
-    if "auto" in supported:
-        return "Auto"
-    if _KANA.search(text or ""):
-        name = "Japanese"
-    elif _HANGUL.search(text or ""):
+    kana, hangul, han = len(_KANA.findall(text)), len(_HANGUL.findall(text)), len(_HAN.findall(text))
+    latin, accented, cyrillic = len(_ASCII_LETTER.findall(text)), len(_ACCENTED.findall(text)), len(
+        _CYRILLIC.findall(text))
+    letters = latin + accented
+    if hangul and hangul >= max(kana + han, letters, cyrillic):
         name = "Korean"
-    elif _HAN.search(text or ""):
+    elif kana and kana + han >= max(letters, cyrillic):
+        name = "Japanese"
+    elif han and han >= max(letters, cyrillic):
         name = "Chinese"
+    elif cyrillic and cyrillic >= letters:
+        name = "Russian"
+    elif accented and "auto" in supported:
+        name = "Auto"
     else:
         name = "English"
     if supported and name.lower() not in supported:
-        return "English"
+        return "Auto" if "auto" in supported else "English"
     return name
+
+
+def _rate(seconds_audio, seconds_taken) -> str:
+    return f"{seconds_audio / seconds_taken:.1f}x real time" if seconds_taken > 0 else "instant"
 
 
 def _mono(audio):
@@ -183,8 +204,10 @@ class _Voice:
 
         setup.use_engine_dir()   # the downloaded engine (tts_voice_setup.install_local_engine) lives outside the app
         _import_sox_quietly()
+        loading = time.time()
         self.model_id = model_id
         self.fast = False
+        self.last_language = ""
         if torch.cuda.is_available():
             try:
                 from faster_qwen3_tts import FasterQwen3TTS
@@ -209,12 +232,14 @@ class _Voice:
         talker = getattr(getattr(self.base, "model", None), "talker", None)
         if talker is not None and hasattr(talker, "register_forward_pre_hook"):
             talker.register_forward_pre_hook(lambda _module, _args: _check_cancelled(_SPEAKING[0]))
+        self.device = "the graphics card" if torch.cuda.is_available() else "the processor"
+        print(f"🔊 Local Halgakos voice: {model_id} loaded on {self.device} in {time.time() - loading:.1f} s")
 
     def speak(self, text):
         """``(float32 mono samples, sample rate)``."""
         import numpy as np
 
-        language = speech_language(text, self.languages)
+        language = self.last_language = speech_language(text, self.languages)
         if self.fast:
             pieces, rate = [], 24000
             for audio, rate, _timing in self.model.generate_voice_clone_streaming(
@@ -288,6 +313,8 @@ class _WorkerVoice:
                                                     "halgakos_voice_worker.py")]
         command += [setup.gpu_dir(), setup.engine_dir()]
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        self.last_language, started = "", time.time()
+        print("🔊 Local Halgakos voice: starting the GPU voice process (CUDA PyTorch from the GPU engine folder)")
         self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -299,6 +326,8 @@ class _WorkerVoice:
             self.close()
             raise RuntimeError(first.get("fatal") or "the GPU voice process did not start")
         self.device = first.get("device", "")
+        print(f"🔊 Local Halgakos voice: GPU voice process ready on {self.device} in {time.time() - started:.1f} s "
+              f"(PyTorch {first.get('torch', '?')})")
 
     def _read_replies(self):
         import json
@@ -335,6 +364,9 @@ class _WorkerVoice:
             if reply is None:
                 tail = " | ".join(line for line in self.tail if line.strip())[-600:]
                 raise RuntimeError(f"the GPU voice process ended (exit {self.process.poll()}): {tail}")
+            if "log" in reply:   # the process says what it is doing (loading the model, capturing CUDA graphs)
+                print(f"🔊 Local Halgakos voice: {reply['log']}")
+                continue
             if rid is None or reply.get("id") == rid:
                 return reply
 
@@ -349,6 +381,7 @@ class _WorkerVoice:
             raise Cancelled(_CANCELS[1])
         if not reply.get("ok"):
             raise RuntimeError(f"GPU voice: {reply.get('error') or 'failed'}")
+        self.last_language = str(reply.get("language") or "")
         return float(reply.get("seconds") or 0.0)
 
     def close(self):
@@ -451,8 +484,11 @@ def synthesize(text, output_path, model_id=setup.LOCAL_DEFAULT_MODEL, voice=setu
     if path is None:
         path = write_wav(output_path, samples, rate)
     try:
-        print(f"🔊 Local Halgakos voice: {len(text):,} chars -> {seconds:.1f} s of audio "
-              f"in {time.time() - started:.1f} s")
+        taken = time.time() - started
+        language = getattr(speaker, "last_language", "") or "?"
+        where = getattr(speaker, "device", "") or "?"
+        print(f"🔊 Local Halgakos voice: {len(text):,} chars in {language} on {where} -> {seconds:.1f} s of audio "
+              f"in {taken:.1f} s ({_rate(seconds, taken)})")
     except Exception:   # a console that cannot print the emoji must not cost the clip
         pass
     return path

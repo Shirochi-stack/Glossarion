@@ -20,6 +20,7 @@ import os
 import queue
 import sys
 import threading
+import time
 
 WORKER_FLAG = "--halgakos-voice-worker"
 
@@ -111,6 +112,8 @@ def main(argv=None) -> int:
             entry = models.get(model_id)
             if entry is None:
                 models.clear()
+                loading = time.time()
+                _send(proto, {"log": f"loading {model_id} on {device} (once per run)"})
                 model = FasterQwen3TTS.from_pretrained(model_id)
                 try:
                     languages = list(model.model.get_supported_languages() or [])
@@ -119,11 +122,14 @@ def main(argv=None) -> int:
                 prompt = model.model.create_voice_clone_prompt(ref_audio=message["ref"], ref_text="",
                                                                x_vector_only_mode=True)
                 entry = models[model_id] = (model, prompt, languages)
+                _send(proto, {"log": f"{model_id} loaded on {device} in {time.time() - loading:.1f} s; the first "
+                                     "clip captures CUDA graphs (a few seconds more)"})
             model, prompt, languages = entry
             text = message["text"]
+            language = voice.speech_language(text, languages)
             pieces, rate = [], 24000
             for audio, rate, _timing in model.generate_voice_clone_streaming(
-                    text=text, language=voice.speech_language(text, languages), chunk_size=12,
+                    text=text, language=language, chunk_size=12,
                     voice_clone_prompt=prompt, max_new_tokens=int(message.get("max_new_tokens") or 2048)):
                 if rid in cancelled:
                     raise voice.Cancelled("cancelled")
@@ -131,8 +137,11 @@ def main(argv=None) -> int:
             import numpy as np
             samples = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
             voice.write_wav(message["out"], samples, rate)
-            _send(proto, {"id": rid, "ok": True, "seconds": len(samples) / max(1, int(rate))})
+            _send(proto, {"id": rid, "ok": True, "seconds": len(samples) / max(1, int(rate)), "language": language})
         except Exception as exc:
+            if type(exc).__name__ != "Cancelled":
+                import traceback
+                traceback.print_exc()   # stderr: the parent keeps its tail for the error it shows
             _send(proto, {"id": rid, "error": f"{exc}", "cancelled": type(exc).__name__ == "Cancelled"})
         finally:
             cancelled.discard(rid)

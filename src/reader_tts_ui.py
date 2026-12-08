@@ -294,6 +294,26 @@ class TtsSetupDialog(QDialog):
         if self._installing or self.local_combo is None:
             return
         model_id = self.local_combo.currentData()
+        plan = []
+        if self.installer is None:   # a real install: say what it downloads, how big and where, and ask first
+            try:
+                plan = tts_voice_setup.download_plan(model_id)
+            except Exception:
+                plan = []
+        if not plan:
+            self._begin_install(model_id)
+            return
+        box = QMessageBox(QMessageBox.Question, "Install the local Halgakos voice",
+                          tts_voice_setup.download_question(plan), QMessageBox.Yes | QMessageBox.No, self)
+        box.setDefaultButton(QMessageBox.Yes)
+        box.finished.connect(lambda _r: self._begin_install(model_id)
+                             if box.clickedButton() is box.button(QMessageBox.Yes) else None)
+        self._download_box = box
+        box.open()
+
+    def _begin_install(self, model_id):
+        if self._installing:
+            return
         self._installing = True
         self.local_btn.setEnabled(False)
         self.local_combo.setEnabled(False)
@@ -845,7 +865,7 @@ class ReaderTtsMixin:
             return False
         _GPU_ASKED.append(True)
         box = QMessageBox(QMessageBox.Question, "Read aloud: GPU speech engine", text, QMessageBox.NoButton, self)
-        download = box.addButton(f"Download ({tts_voice_setup.GPU_DOWNLOAD_GB:g} GB)", QMessageBox.AcceptRole)
+        download = box.addButton("Download", QMessageBox.AcceptRole)
         box.addButton("Use the processor", QMessageBox.RejectRole)
         box.setDefaultButton(download)
 

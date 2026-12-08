@@ -427,6 +427,69 @@ def _engine_wheels():
     return [item for item in wanted if not _has_module(item[2])]
 
 
+def progress_log(label, log=None, step=10):
+    """``report(done_bytes, total_bytes)`` that logs ``label`` every ``step`` percent: MB of total, percent, speed and
+    time left (the console / log shows the whole local-voice download, not only the dialog's bar)."""
+    import time
+    log = log or print
+    state = {"next": 0, "start": None}
+
+    def report(done, total):
+        total = abs(total)
+        if not total:
+            return
+        now = time.time()
+        if state["start"] is None:
+            state["start"] = (now, done)
+        percent = min(100, int(done * 100 / total))
+        if percent < state["next"] and done < total:
+            return
+        state["next"] = percent - percent % step + step
+        began, at_start = state["start"]
+        speed = (done - at_start) / max(0.001, now - began)
+        left = f", about {max(0, total - done) / speed:,.0f} s left" if speed > 0 and done < total else ""
+        digits = 0 if total >= 100 * 1048576 else 1
+        try:
+            log(f"🔊 Local Halgakos voice: {label}: {done / 1048576:,.{digits}f} of {total / 1048576:,.{digits}f} MB "
+                f"({percent}%, {speed / 1048576:.1f} MB/s{left})")
+        except Exception:
+            pass
+
+    return report
+
+
+def download_plan(model_id=LOCAL_DEFAULT_MODEL):
+    """``[(what, size in GB, folder)]`` "Install and read" would download for ``model_id`` (only what is missing)."""
+    plan = []
+    use_engine_dir()
+    missing = [name for name, _version, _import in _engine_wheels()]
+    if missing:
+        plan.append((f"the speech engine ({', '.join(missing[:6])}{'...' if len(missing) > 6 else ''})",
+                     0.15 if "qwen-tts" in missing else 0.05, engine_dir()))
+    if gpu_wanted() and not gpu_ready():
+        plan.append((f"the GPU speech engine for your {nvidia_gpu()} (CUDA PyTorch, faster-qwen3-tts)",
+                     GPU_DOWNLOAD_GB, gpu_dir()))
+    try:
+        voice = local_voice_module()
+        if not voice.model_installed(model_id):
+            try:
+                from huggingface_hub.constants import HF_HUB_CACHE as cache
+            except Exception:
+                cache = "the Hugging Face cache"
+            plan.append((f"the voice model {model_id}", local_model_size_gb(model_id), cache))
+    except Exception:
+        pass
+    return plan
+
+
+def download_question(plan) -> str:
+    """The reader's question before a download: every part with its size and folder, and the total."""
+    lines = [f"• {what}: about {size:g} GB, into {folder}" for what, size, folder in plan]
+    total = sum(size for _what, size, _folder in plan)
+    return (f"This downloads about {total:.1f} GB:\n\n" + "\n".join(lines)
+            + "\n\nIt is downloaded once; the voice then runs offline. Download now?")
+
+
 def _download(url, target, sha256, on_bytes):
     import hashlib
     digest = hashlib.sha256()
@@ -490,9 +553,11 @@ def install_local_engine(progress=None, log=None) -> str:
             sizes[name] = 0
     total = max(1, sum(sizes.values()))
     done = [0]
+    logged = progress_log("speech engine", log)
 
     def on_bytes(count):
         done[0] += count
+        logged(done[0], total)
         if progress is not None:
             progress(done[0], -total)   # negative total: the engine download (the model download comes next)
 
@@ -513,7 +578,8 @@ def install_local_voice(model_id=LOCAL_DEFAULT_MODEL, progress=None, log=None):
     """Everything "Install and read" needs: the speech engine when it is missing (``progress(done, -total)``: the
     engine's bytes), the GPU engine when an NVIDIA card is here (the same), then the model download
     (``halgakos_local_voice.install``, ``progress(done, total)``)."""
-    if not local_voice_status().get("ready"):
+    use_engine_dir()
+    if _engine_wheels():   # missing, or a piece missing (the GPU voice imports sox, librosa... from that folder too)
         install_local_engine(progress, log)
     if gpu_wanted() and not gpu_ready():
         install_gpu_engine(progress, log)
@@ -578,11 +644,15 @@ def gpu_downloading() -> bool:
 def gpu_offer() -> str:
     """What the reader asks before reading with the local voice when the card is here and the GPU engine is not
     (and no download is running); '' otherwise."""
-    if gpu_ready() or gpu_downloading() or not gpu_wanted():
+    if gpu_downloading() or not gpu_wanted():
         return ""
-    return (f"Your {nvidia_gpu()} can speak the local Halgakos voice faster than real time. Download the GPU speech "
-            f"engine (CUDA PyTorch and faster-qwen3-tts, about {GPU_DOWNLOAD_GB:g} GB) into {gpu_dir()}? Until it "
-            "is done the processor reads, and each paragraph takes a while.")
+    plan = [part for part in download_plan() if not part[0].startswith("the voice model")]
+    if not plan:
+        return ""
+    return (f"Your {nvidia_gpu()} can speak the local Halgakos voice faster than real time. "
+            + download_question(plan).replace(
+                "Download now?", "Until it is done the processor reads, and each paragraph takes a while. "
+                                 "Download now?"))
 
 
 def _pytorch_cuda_files(name, version):
@@ -653,9 +723,13 @@ def install_gpu_engine(progress=None, log=None) -> str:
             sizes.append(0)
     total = max(1, sum(sizes))
     done = [0]
+    logged = progress_log("GPU speech engine", log)
+    if log:
+        log(f"🔊 Local Halgakos voice: GPU speech engine: {len(plan)} packages, {total / 1048576:,.0f} MB, into {folder}")
 
     def on_bytes(count):
         done[0] += count
+        logged(done[0], total)
         if progress is not None:
             progress(done[0], -total)
 
@@ -688,23 +762,24 @@ def install_gpu_engine_in_background(log=print, on_progress=None, on_done=None) 
     """Start :func:`install_gpu_engine` on a thread (the reader's "Download" answer to :func:`gpu_offer`). Reading
     goes on with the processor meanwhile. ``on_progress(done_bytes, total_bytes)`` / ``on_done(error or '')`` are
     called on that thread. True when a download started."""
-    if gpu_downloading() or gpu_ready() or not gpu_wanted():
+    if gpu_downloading() or not gpu_wanted():
+        return False
+    use_engine_dir()
+    if gpu_ready() and not _engine_wheels():
         return False
     import threading
-    state = {"next": 0}
 
     def report(done, total):
-        total = abs(total)
         if on_progress is not None:
-            on_progress(done, total)
-        if total and done * 100 // total >= state["next"]:
-            state["next"] += 10
-            log(f"🔊 Local Halgakos voice: GPU speech engine {done / 1048576:,.0f} of {total / 1048576:,.0f} MB")
+            on_progress(done, abs(total))
 
     def run():
         error = ""
         try:
-            install_gpu_engine(report)
+            use_engine_dir()
+            if engine_installable() and _engine_wheels():   # the GPU voice takes sox, librosa... from that folder
+                install_local_engine(report, log)
+            install_gpu_engine(report, log)
             log("🔊 Local Halgakos voice: the GPU speech engine is ready; the next clips are spoken on the graphics card.")
         except Exception as exc:
             error = str(exc) or type(exc).__name__
