@@ -8,8 +8,8 @@ compiled build, whose bundled modules would otherwise win (a meta-path finder go
 Started by ``halgakos_local_voice`` as ``python halgakos_voice_worker.py <gpu dir> <engine dir>`` (source runs) or
 ``<exe> --halgakos-voice-worker <gpu dir> <engine dir>`` (compiled builds; translator_gui dispatches it before any GUI
 import). Protocol, one JSON object per line: in ``{"op": "speak", "id", "text", "out", "model", "ref",
-"max_new_tokens"}`` / ``{"op": "cancel", "id"}``; out ``{"ready": true, "device"}`` once, then ``{"id", "ok": true,
-"seconds"}`` / ``{"id", "error", "cancelled"}``. Everything else the libraries print goes to stderr.
+"max_new_tokens", "fallback_language"}`` / ``{"op": "cancel", "id"}``; out ``{"ready": true, "device"}`` once, then
+``{"log"}`` lines and ``{"id", "ok": true, "seconds", "language"}`` / ``{"id", "error", "cancelled"}``. Everything else the libraries print goes to stderr.
 """
 from __future__ import annotations
 
@@ -126,7 +126,7 @@ def main(argv=None) -> int:
                                      "clip captures CUDA graphs (a few seconds more)"})
             model, prompt, languages = entry
             text = message["text"]
-            language = voice.speech_language(text, languages)
+            language = voice.speech_language(text, languages, message.get("fallback_language"))
             pieces, rate = [], 24000
             for audio, rate, _timing in model.generate_voice_clone_streaming(
                     text=text, language=language, chunk_size=12,

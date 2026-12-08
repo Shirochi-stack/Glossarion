@@ -1013,3 +1013,117 @@ def test_provider_labels_hide_the_local_voice_where_it_is_not_offered(monkeypatc
     assert 'halgakos_local' in [v for _l, v in kps.tts_provider_labels('halgakos_local')]
     monkeypatch.setattr(setup, "local_voice_status", lambda: {"offered": True})
     assert 'halgakos_local' in [v for _l, v in kps.tts_provider_labels('')]
+
+
+def _dead_worker(code_and_error):
+    import collections
+    import subprocess
+    import sys
+    import threading
+    import halgakos_local_voice as engine
+    voice = engine._WorkerVoice.__new__(engine._WorkerVoice)
+    voice.process = subprocess.Popen(
+        [sys.executable, '-c', f'import sys; sys.stderr.write({code_and_error[1]!r} + "\\n"); sys.exit({code_and_error[0]})'],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    voice.tail = collections.deque(maxlen=30)
+    voice.err_thread = threading.Thread(target=voice._read_errors, daemon=True)
+    voice.err_thread.start()
+    voice.process.wait(timeout=30)
+    return voice
+
+
+def test_a_dead_gpu_voice_process_reports_its_exit_code_and_stderr_instead_of_errno_22():
+    import halgakos_local_voice as engine
+    voice = _dead_worker((3, 'torch.OutOfMemoryError: CUDA out of memory'))
+    assert not voice.alive()
+    with pytest.raises(engine._WorkerDied) as died:
+        voice._send({'op': 'speak', 'id': 1})
+    assert 'exit 3' in str(died.value) and 'CUDA out of memory' in str(died.value)
+    voice.close()
+    if engine.os.name == 'nt':
+        assert engine._exit_text(3221225477).endswith('0xC0000005')    # access violation
+
+
+class DyingGpuVoice(FakeGpuVoice):
+    deaths = [0]
+    last_language = 'English'
+
+    def alive(self):
+        return True
+
+    def speak_to(self, text, path):
+        import halgakos_local_voice as engine
+        if DyingGpuVoice.deaths[0] > 0:
+            DyingGpuVoice.deaths[0] -= 1
+            raise engine._WorkerDied('the GPU voice process ended (exit 3): CUDA error')
+        return super().speak_to(text, path)
+
+
+def _gpu_setup(monkeypatch, voice_class):
+    import halgakos_local_voice as engine
+    engine.unload()
+    monkeypatch.setattr(engine, '_GPU_FAILED', [])
+    monkeypatch.setattr(engine, '_LAST_LANGUAGE', [''])
+    monkeypatch.setattr(setup, 'gpu_ready', lambda: True)
+    monkeypatch.setattr(setup, 'nvidia_gpu', lambda: 'NVIDIA GeForce RTX 4090')
+    monkeypatch.setattr(setup, 'local_voice_assets', lambda: ('ref.wav', 'ref.txt'))
+    monkeypatch.setattr(engine, 'model_installed', lambda model_id: True)
+    monkeypatch.setattr(engine, '_Voice', FakeVoice)
+    monkeypatch.setattr(engine, '_WorkerVoice', voice_class)
+    FakeGpuVoice.made.clear(), FakeGpuVoice.closed.clear()
+    return engine
+
+
+def test_a_gpu_voice_process_that_died_is_started_again_once(monkeypatch, tmp_path):
+    engine = _gpu_setup(monkeypatch, DyingGpuVoice)
+    DyingGpuVoice.deaths[0] = 1
+    engine.synthesize('One.', str(tmp_path / 'a.wav'))
+    assert FakeGpuVoice.made == [setup.LOCAL_DEFAULT_MODEL] * 2 and (tmp_path / 'a.wav').read_bytes() == b'RIFF'
+    assert FakeGpuVoice.closed == [True] and not engine._GPU_FAILED
+    DyingGpuVoice.deaths[0] = 2                                           # dies again after the restart
+    with pytest.raises(RuntimeError, match='ended twice.*CUDA error'):
+        engine.synthesize('Two.', str(tmp_path / 'b.wav'))
+    assert engine._GPU_FAILED and setup.LOCAL_DEFAULT_MODEL not in engine._VOICES
+    engine.synthesize('Three.', str(tmp_path / 'c.wav'))                  # the processor reads on
+    assert isinstance(engine._VOICES[setup.LOCAL_DEFAULT_MODEL], FakeVoice)
+    engine.unload()
+
+
+class DeadGpuVoice(DyingGpuVoice):
+    def alive(self):
+        return len(FakeGpuVoice.made) > 1
+
+    def _died(self):
+        import halgakos_local_voice as engine
+        return engine._WorkerDied('the GPU voice process ended (exit 3)')
+
+
+def test_a_dead_gpu_voice_process_is_not_kept_for_the_next_clip(monkeypatch, tmp_path):
+    engine = _gpu_setup(monkeypatch, DeadGpuVoice)
+    DyingGpuVoice.deaths[0] = 0
+    engine._voice(setup.LOCAL_DEFAULT_MODEL)                              # the cached process, which then died
+    engine.synthesize('One.', str(tmp_path / 'a.wav'))
+    assert FakeGpuVoice.made == [setup.LOCAL_DEFAULT_MODEL] * 2 and (tmp_path / 'a.wav').read_bytes() == b'RIFF'
+    engine.unload()
+
+
+def test_a_clip_without_letters_speaks_the_language_of_the_clips_around_it(monkeypatch, tmp_path):
+    langs = ['auto', 'english', 'korean', 'japanese']
+    import halgakos_local_voice as engine
+    assert engine.speech_language('001', langs, 'Korean') == 'Korean'
+    assert engine.speech_language('001', langs, 'Auto') == 'English'      # never Auto
+    assert engine.speech_language('001', langs) == 'English'
+    assert engine.speech_language('— 3 —', langs, 'Japanese') == 'Japanese'
+    engine = _gpu_setup(monkeypatch, DyingGpuVoice)
+    DyingGpuVoice.deaths[0] = 0
+    DyingGpuVoice.last_language = 'Korean'
+    engine.synthesize('김독자는 하늘을 보았다.', str(tmp_path / 'a.wav'))
+    assert engine._LAST_LANGUAGE == ['Korean']
+    DyingGpuVoice.last_language = 'English'
+    engine.synthesize('001', str(tmp_path / 'b.wav'))                     # a letterless clip does not change it
+    assert engine._LAST_LANGUAGE == ['Korean']
+    DyingGpuVoice.last_language = 'Auto'
+    engine.synthesize('Déjà vu.', str(tmp_path / 'c.wav'))
+    assert engine._LAST_LANGUAGE == ['Korean']
+    DyingGpuVoice.last_language = 'English'
+    engine.unload()

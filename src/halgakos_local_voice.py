@@ -131,16 +131,26 @@ _ACCENTED = re.compile(r"[À-ÖØ-öø-ɏ]")
 _CYRILLIC = re.compile(r"[Ѐ-ӿ]")
 
 
-def speech_language(text, supported=None) -> str:
+#: the language of the last clip that had letters: a clip with none ("001", "* * *") is spoken in it, not guessed
+_LAST_LANGUAGE = [""]
+
+
+def speech_language(text, supported=None, fallback=None) -> str:
     """The language the model is told, from the script most of ``text`` is written in (a Korean name inside an
     English translation keeps it English): Korean, Japanese, Chinese, Russian, or English for plain Latin letters.
-    Accented Latin (French, German...) is left to the model (Auto) when it offers that."""
+    Accented Latin (French, German...) is left to the model (Auto) when it offers that. A clip without letters gets
+    ``fallback`` (the surrounding text's language), else English: never Auto."""
     text = str(text or "")
     supported = {str(s).lower() for s in (supported or ())}
     kana, hangul, han = len(_KANA.findall(text)), len(_HANGUL.findall(text)), len(_HAN.findall(text))
     latin, accented, cyrillic = len(_ASCII_LETTER.findall(text)), len(_ACCENTED.findall(text)), len(
         _CYRILLIC.findall(text))
     letters = latin + accented
+    if not (kana or hangul or han or letters or cyrillic):
+        name = fallback if fallback and fallback != "Auto" else "English"
+        if supported and name.lower() not in supported:
+            return "English"
+        return name
     if hangul and hangul >= max(kana + han, letters, cyrillic):
         name = "Korean"
     elif kana and kana + han >= max(letters, cyrillic):
@@ -239,7 +249,7 @@ class _Voice:
         """``(float32 mono samples, sample rate)``."""
         import numpy as np
 
-        language = self.last_language = speech_language(text, self.languages)
+        language = self.last_language = speech_language(text, self.languages, _LAST_LANGUAGE[0])
         if self.fast:
             pieces, rate = [], 24000
             for audio, rate, _timing in self.model.generate_voice_clone_streaming(
@@ -293,6 +303,19 @@ class _AllCores:
         return False
 
 
+class _WorkerDied(RuntimeError):
+    """The GPU voice process ended (crashed or was killed); ``synthesize`` starts a new one once."""
+
+
+def _exit_text(code) -> str:
+    if code is None:
+        return "still running"
+    code = int(code)
+    if code < 0 or code >= 0x80000000:   # a Windows NTSTATUS (0xC0000005: access violation) or a POSIX signal
+        return f"{code} = 0x{code & 0xFFFFFFFF:08X}" if os.name == "nt" else f"{code} (signal {-code})"
+    return str(code)
+
+
 class _WorkerVoice:
     """The voice on the NVIDIA card: faster-qwen3-tts in its own process (``halgakos_voice_worker``), with the GPU
     folder's CUDA PyTorch and transformers 5 (``tts_voice_setup.install_gpu_engine``)."""
@@ -320,7 +343,8 @@ class _WorkerVoice:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.replies, self.tail, self.next_id = queue.Queue(), collections.deque(maxlen=30), 0
         threading.Thread(target=self._read_replies, name="local-voice-worker-out", daemon=True).start()
-        threading.Thread(target=self._read_errors, name="local-voice-worker-err", daemon=True).start()
+        self.err_thread = threading.Thread(target=self._read_errors, name="local-voice-worker-err", daemon=True)
+        self.err_thread.start()
         first = self._reply(None)
         if not first.get("ready"):
             self.close()
@@ -342,10 +366,29 @@ class _WorkerVoice:
         for line in self.process.stderr:
             self.tail.append(line.decode("utf-8", "replace").rstrip())
 
+    def alive(self) -> bool:
+        return self.process.poll() is None
+
+    def _died(self) -> _WorkerDied:
+        """Why the process ended: its exit code and the last lines it wrote to stderr (a traceback, a CUDA error)."""
+        try:
+            self.process.wait(timeout=2)
+        except Exception:
+            pass
+        self.err_thread.join(timeout=2)   # the rest of stderr, once the process is gone
+        tail = " | ".join(line for line in self.tail if line.strip() and "it/s]" not in line)[-900:]
+        return _WorkerDied(f"the GPU voice process ended (exit {_exit_text(self.process.poll())})"
+                           + (f": {tail}" if tail else ""))
+
     def _send(self, message):
         import json
-        self.process.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
-        self.process.stdin.flush()
+        if not self.alive():
+            raise self._died()
+        try:
+            self.process.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+            self.process.stdin.flush()
+        except (OSError, ValueError):   # [Errno 22] / broken pipe: it died between the check and the write
+            raise self._died() from None
 
     def _reply(self, rid, started=None):
         import queue
@@ -357,13 +400,12 @@ class _WorkerVoice:
                 if rid is not None and not cancel_sent and started is not None and _CANCELS[0] != started:
                     try:
                         self._send({"op": "cancel", "id": rid})
-                    except OSError:
-                        pass
+                    except (OSError, _WorkerDied):
+                        pass   # the reply loop sees the end of the process next
                     cancel_sent = True
                 continue
             if reply is None:
-                tail = " | ".join(line for line in self.tail if line.strip())[-600:]
-                raise RuntimeError(f"the GPU voice process ended (exit {self.process.poll()}): {tail}")
+                raise self._died()
             if "log" in reply:   # the process says what it is doing (loading the model, capturing CUDA graphs)
                 print(f"🔊 Local Halgakos voice: {reply['log']}")
                 continue
@@ -375,7 +417,7 @@ class _WorkerVoice:
         self.next_id += 1
         rid = self.next_id
         self._send({"op": "speak", "id": rid, "text": text, "out": os.path.abspath(path), "model": self.model_id,
-                    "ref": self.reference, "max_new_tokens": frame_cap(text)})
+                    "ref": self.reference, "max_new_tokens": frame_cap(text), "fallback_language": _LAST_LANGUAGE[0]})
         reply = self._reply(rid, _SPEAKING[0])
         if reply.get("cancelled"):
             raise Cancelled(_CANCELS[1])
@@ -429,6 +471,10 @@ def _close(voice):
 
 def _voice(model_id, factory=None):
     voice = _VOICES.get(model_id)
+    if voice is not None and hasattr(voice, "alive") and not voice.alive():
+        print(f"🔊 Local Halgakos voice: {voice._died()}; starting it again")
+        _VOICES.pop(model_id, None)   # a dead GPU process must not stay cached (every clip failed with Errno 22)
+        voice = None
     if voice is not None and factory is None and not getattr(voice, "fast", False) and _gpu_voice_usable():
         voice = None             # the GPU engine finished downloading while the processor read: switch to it
     if voice is None:
@@ -458,6 +504,26 @@ def write_wav(path, samples, rate):
     return path
 
 
+def _has_letters(text) -> bool:
+    return any(ch.isalpha() for ch in str(text or ""))
+
+
+def _speak(speaker, text, output_path):
+    if hasattr(speaker, "speak_to"):
+        return speaker.speak_to(text, output_path), output_path, None, None
+    samples, rate = speaker.speak(text)
+    return len(samples) / max(1, rate), None, samples, rate
+
+
+def _drop(model_id, speaker):
+    if _VOICES.get(model_id) is speaker:
+        _VOICES.pop(model_id, None)
+    try:
+        _close(speaker)
+    except Exception:
+        pass
+
+
 def synthesize(text, output_path, model_id=setup.LOCAL_DEFAULT_MODEL, voice=setup.LOCAL_VOICE, audio_format="wav",
                factory=None):
     """Speak ``text`` with the local Halgakos voice into ``output_path`` (always WAV: ``audio_format`` is
@@ -474,13 +540,27 @@ def synthesize(text, output_path, model_id=setup.LOCAL_DEFAULT_MODEL, voice=setu
         _SPEAKING[0] = token
         try:
             speaker = _voice(model_id, factory)
-            if hasattr(speaker, "speak_to"):
-                seconds, path = speaker.speak_to(text, output_path), output_path
-            else:
-                samples, rate = speaker.speak(text)
-                seconds, path = len(samples) / max(1, rate), None
+            try:
+                seconds, path, samples, rate = _speak(speaker, text, output_path)
+            except _WorkerDied as exc:
+                _check_cancelled(token)
+                print(f"🔊 Local Halgakos voice: {exc}; starting it again")
+                _drop(model_id, speaker)
+                speaker = _voice(model_id, factory)
+                try:
+                    seconds, path, samples, rate = _speak(speaker, text, output_path)
+                except _WorkerDied as again:
+                    _drop(model_id, speaker)
+                    _GPU_FAILED.append(str(again))   # the next clips read on the processor
+                    print(f"🔊 Local Halgakos voice: the GPU voice process ended again; the processor reads the "
+                          f"next clips. {again}")
+                    raise RuntimeError(f"The GPU voice process ended twice: {again}") from None
         finally:
             _SPEAKING[0] = None
+    if _has_letters(text):   # a letterless clip ("001") speaks the language of the clips around it
+        spoken = getattr(speaker, "last_language", "") or ""
+        if spoken and spoken != "Auto":
+            _LAST_LANGUAGE[0] = spoken
     if path is None:
         path = write_wav(output_path, samples, rate)
     try:
