@@ -9092,8 +9092,11 @@ class MultiAPIKeyDialog(QDialog):
 
     def _open_pool_hf_search(self, combo, pool=None):
         """Open the Hugging Face search (one window, shared with the main window) for this pool's model field."""
-        import hf_search_core
-        from hf_search_dialog import open_hf_search
+        try:  # desktop-only windows (the phone bundle never collects them)
+            import hf_search_core
+            from hf_search_dialog import open_hf_search
+        except ImportError:
+            return None
 
         def use(model):
             combo.setCurrentText(model)
