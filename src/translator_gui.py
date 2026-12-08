@@ -14166,10 +14166,11 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         ):
             count = int(status.get('account_count', 0) or 0)
             self.ocagy_login_btn.setText(f"➕ OCAGY ({count})")
-            self.ocagy_login_btn.setToolTip(
+            from welcome_model_page import wrap_tip
+            self.ocagy_login_btn.setToolTip(wrap_tip(
                 "OpenCode and opencode-antigravity-auth are ready. "
                 "The plugin manages OAuth, quota handling, and account rotation."
-            )
+            ))
             self.ocagy_login_btn.setStyleSheet(
                 "background-color: #16803c; color: white; font-weight: bold; "
                 "font-size: 10pt; padding: 4px 8px; border-radius: 4px;"
@@ -14177,11 +14178,12 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             return
 
         self.ocagy_login_btn.setText("🔐 OCAGY Login")
-        self.ocagy_login_btn.setToolTip(
+        from welcome_model_page import wrap_tip
+        self.ocagy_login_btn.setToolTip(wrap_tip(
             "Uses the OpenCode terminal CLI with the opencode-antigravity-auth plugin. "
             "Glossarion installs both automatically when needed; OCAGY_CLI_PATH can "
             "select an existing custom OpenCode executable."
-        )
+        ))
         self.ocagy_login_btn.setStyleSheet(
             "background-color: #7c3aed; color: white; font-weight: bold; "
             "font-size: 10pt; padding: 4px 8px; border-radius: 4px;"
@@ -16820,9 +16822,10 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             "font-size: 11pt; padding: 4px 0px; border-radius: 4px; "
             "border: 1px solid #a78bfa;"
         )
-        self.ocagy_status_btn.setToolTip(
+        from welcome_model_page import wrap_tip
+        self.ocagy_status_btn.setToolTip(wrap_tip(
             "Check live Antigravity and Gemini CLI fallback quota for each OcAgy OAuth account."
-        )
+        ))
         self.ocagy_status_btn.clicked.connect(self._ocagy_status_clicked)
         self.ocagy_status_btn.hide()
         model_btn_layout.addWidget(self.ocagy_status_btn)

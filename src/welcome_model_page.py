@@ -611,8 +611,11 @@ class WelcomeModelPage(QWidget):
             button.setText(("✓ " if signed else "⏳ " if waiting else "") + label)
             if owner_button is not None and owner_button.toolTip():
                 tip = owner_button.toolTip()
-                if signed and not tip.lstrip().startswith("<"):
-                    tip += " Right-click to log out."
+                if signed and "log out" not in tip.lower():
+                    if tip.rstrip().endswith("</p></qt>"):  # a wrapped tip: inside its paragraph
+                        tip = tip.rstrip()[:-len("</p></qt>")] + " Right-click to log out.</p></qt>"
+                    else:
+                        tip += " Right-click to log out."
                 tip = wrap_tip(tip)
                 if button.toolTip() != tip:
                     button.setToolTip(tip)

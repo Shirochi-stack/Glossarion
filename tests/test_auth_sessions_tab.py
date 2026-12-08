@@ -292,3 +292,29 @@ def test_ocagy_logout_empties_the_plugin_account_store(monkeypatch, tmp_path):
 def test_main_window_has_the_ocagy_logout_handler():
     source = (SRC / 'translator_gui.py').read_text(encoding='utf-8-sig')
     assert 'def _ocagy_logout_clicked(self):' in source and 'def _ocagy_logout_finished(self):' in source
+
+
+def test_ocagy_tooltips_wrap_and_connect_keeps_the_log_out_hint(qapp):
+    # owner 2026-12-08: "also this needs text wrapping" (the OCAGY (1) tooltip was one long line)
+    source = (SRC / 'translator_gui.py').read_text(encoding='utf-8-sig')
+    for start in ('self.ocagy_login_btn.setToolTip(wrap_tip(\n                "OpenCode and opencode-antigravity-auth are ready.',
+                  'self.ocagy_login_btn.setToolTip(wrap_tip(\n            "Uses the OpenCode terminal CLI',
+                  'self.ocagy_status_btn.setToolTip(wrap_tip('):
+        assert start in source.replace('\r\n', '\n')
+    from PySide6.QtWidgets import QComboBox, QPushButton
+    from welcome_model_page import WelcomeModelPage, wrap_tip
+    combo = QComboBox()
+    owner_button = QPushButton('➕ OCAGY (1)')
+    owner_button.setToolTip(wrap_tip('OpenCode and opencode-antigravity-auth are ready.'))
+    page = WelcomeModelPage(SimpleNamespace(config={}, model_combo=combo, _model_all_values=[],
+                                            ocagy_login_btn=owner_button))
+    try:
+        page._mirror_sign_ins()
+        tip = page.sign_in_buttons['ocagy'].toolTip()
+        assert tip.endswith('are ready. Right-click to log out.</p></qt>') and tip.count('<qt>') == 1
+    finally:
+        page._status_timer.stop()
+        page.deleteLater()
+        combo.deleteLater()
+        owner_button.deleteLater()
+        qapp.processEvents()
