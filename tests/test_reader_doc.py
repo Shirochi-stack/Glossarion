@@ -181,7 +181,8 @@ READER_DIALOG_CHANGED = {"_finalize_post_load", "_render_current", "_open_google
 READER_DIALOG_ADDED = {"_reader_file_url", "_build_settings_panel", "_fill_style_combo", "_sync_style_controls",
                        "_on_theme_picked", "_on_style_preset_changed", "_set_style_preset",
                        "_toggle_settings_panel", "_chrome_palette", "_chrome_widgets", "_apply_chrome_style",
-                       "_rebuild_theme_buttons", "_open_custom_theme_dialog"}
+                       "_rebuild_theme_buttons", "_toggle_theme_editor", "_show_theme_editor",
+                       "_store_custom_theme", "_place_settings_panel"}
 
 
 # =============================================================================================

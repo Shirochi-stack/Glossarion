@@ -459,41 +459,79 @@ def _reader(tmp_path, monkeypatch, config):
 
 
 def test_the_desktop_reader_makes_edits_and_deletes_a_theme_of_your_own(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QDialog
-
+    """⋯ opens the theme editor inside the Aa panel, under the Theme row (no separate window), and closes it again."""
     config = {"epub_reader_custom_themes": [{"name": "Old", "bg": "#222222", "fg": "#eeeeee", "dark": True}],
               "epub_reader_theme": 6}
     app, el, dialog = _reader(tmp_path, monkeypatch, config)
-    answers = []
-
-    def fake_exec(self):
-        action = answers.pop(0)
-        if action == "delete":
-            self.deleted = True
-        else:
-            self.name_edit.setText(action["name"])
-            self._colours.update({k: action[k] for k in ("bg", "fg", "link")})
-            self.dark_check.setChecked(action["dark"])
-        return QDialog.Accepted
-
-    monkeypatch.setattr(el._CustomThemeDialog, "exec", fake_exec)
+    editor = dialog._theme_editor
     try:
+        assert editor.parentWidget() is dialog._settings_panel and editor.isHidden()
         builtin = len(reader_doc.READER_THEMES)
         assert len(dialog._theme_buttons) == builtin + 1 and dialog._theme_buttons[builtin].isChecked()
         assert dialog._get_theme()["name"] == "Old"  # epub_reader_theme indexes the list with the reader's own
-        answers.append({"name": "Paper", "bg": "#fafafa", "fg": "#111111", "link": "#aa0000", "dark": False})
+        # a built-in theme in use: ⋯ opens a new one made from it; ⋯ again closes it
         dialog._on_theme_picked(1)
-        dialog._open_custom_theme_dialog()  # a built-in theme in use: ⋯ makes a new one
-        assert [t["name"] for t in config["epub_reader_custom_themes"]] == ["Old", "Paper"]
-        assert dialog._theme_index == builtin + 1 and dialog._get_theme()["bg"] == "#fafafa"
+        dialog._custom_theme_btn.click()
+        assert not editor.isHidden() and dialog._custom_theme_btn.isChecked() and editor.delete_btn.isHidden()
+        dialog._custom_theme_btn.click()
+        assert editor.isHidden() and not dialog._custom_theme_btn.isChecked()
+        dialog._custom_theme_btn.click()
+        editor.name_edit.setText("Paper")
+        editor._colour_buttons["bg"].click()
+        editor.set_colour("#fafafa")
+        editor._colour_buttons["fg"].click()
+        editor._swatch_buttons[1].click()  # a swatch sets the selected colour (Text)
+        editor._colour_buttons["link"].click()
+        editor.hex_edit.setText("#aa0000")
+        editor.hex_edit.editingFinished.emit()
+        editor.dark_check.setChecked(False)
+        editor.save_btn.click()
+        assert config["epub_reader_custom_themes"][1] == {
+            "name": "Paper", "bg": "#fafafa", "fg": el._THEME_SWATCHES[1], "link": "#aa0000", "dark": False}
+        assert editor.isHidden() and dialog._theme_index == builtin + 1 and dialog._get_theme()["bg"] == "#fafafa"
         assert len(dialog._theme_buttons) == builtin + 2 and dialog._theme_buttons[builtin + 1].isChecked()
-        answers.append({"name": "Paper 2", "bg": "#f0f0f0", "fg": "#111111", "link": "#aa0000", "dark": False})
-        dialog._open_custom_theme_dialog()  # one of your own in use: ⋯ edits it
-        assert config["epub_reader_custom_themes"][1]["name"] == "Paper 2" and dialog._get_theme()["bg"] == "#f0f0f0"
-        answers.append("delete")
-        dialog._open_custom_theme_dialog()
+        # one of your own in use: ⋯ edits it; Cancel keeps it; Delete removes it
+        dialog._custom_theme_btn.click()
+        assert not editor.delete_btn.isHidden() and editor.name_edit.text() == "Paper"
+        editor.name_edit.setText("Paper 2")
+        editor.cancel_btn.click()
+        assert editor.isHidden() and config["epub_reader_custom_themes"][1]["name"] == "Paper"
+        dialog._custom_theme_btn.click()
+        editor.name_edit.setText("Paper 2")
+        editor.save_btn.click()
+        assert config["epub_reader_custom_themes"][1]["name"] == "Paper 2"
+        dialog._custom_theme_btn.click()
+        editor.delete_btn.click()
         assert [t["name"] for t in config["epub_reader_custom_themes"]] == ["Old"] and dialog._theme_index == 0
     finally:
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()
+
+
+def test_the_theme_circles_and_the_custom_button_share_one_row_and_the_panel_grows_in_place(tmp_path, monkeypatch):
+    """Owner report: ⋯ wrapped onto a second row, and opened a separate window."""
+    app, el, dialog = _reader(tmp_path, monkeypatch, {"epub_reader_style_preset": "Halgakos Rose"})
+    panel = dialog._settings_panel
+    try:
+        dialog.resize(1000, 700)
+        dialog.show()
+        dialog._toggle_settings_panel()
+        app.processEvents()
+        circles = dialog._theme_buttons + [dialog._style_swatch, dialog._custom_theme_btn]
+        assert len({b.y() for b in circles if not b.isHidden()}) == 1  # one row
+        assert dialog._custom_theme_btn.geometry().right() <= dialog._themes_row.width()
+        closed_height, right = panel.height(), panel.geometry().right()
+        dialog._custom_theme_btn.click()
+        app.processEvents()
+        assert panel.isVisible() and not dialog._theme_editor.isHidden()  # the same popup, grown
+        assert panel.height() > closed_height and panel.geometry().right() == right  # anchored under Aa
+        assert dialog._theme_editor.y() > dialog._themes_row.y()  # under the Theme row
+        dialog._custom_theme_btn.click()
+        app.processEvents()
+        assert panel.height() == closed_height and panel.isVisible()
+    finally:
+        panel.hide()
         dialog.close()
         dialog.deleteLater()
         app.processEvents()
