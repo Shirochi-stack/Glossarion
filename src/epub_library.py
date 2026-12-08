@@ -11629,9 +11629,12 @@ class _ReaderSettingsPanel(QFrame):
 
     def set_colours(self, colours):
         """``(card, border, label)`` colours (an interactive style's palette), or ``None`` for the reader's own."""
-        self._card, self._border, label = colours or ("#252536", "#3a3a5e", "#a0a0b8")
+        self._card, self._border, label = colours or ("#252536", "#3a3a5e", "#ffffff")
+        # rows (Size, Theme) stay see-through: an inherited sheet must never paint them over the card
         self.setStyleSheet(
             f"QLabel[role=\"rs-label\"] {{ color: {label}; font-size: 9pt; background: transparent; }}"
+            "QWidget[role=\"rs-row\"] { background: transparent; }"
+            "QFrame#readerSettingsPanel { background: transparent; }"
         )
         self.update()
 
@@ -12502,7 +12505,7 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
                           "padding: 0px; margin: 0px; font-size: 8.5pt; }")
             widget.setStyleSheet(sheet)
         if panel is not None:
-            panel.set_colours((bar, border, muted))
+            panel.set_colours((bar, border, fg))  # labels in the style's own text colour, never dimmed
 
     # ── Reader settings panel (the toolbar's Aa popup) ───────────────────────
 
@@ -12584,6 +12587,8 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
 
         # Font size controls
         size_row = QWidget()
+        size_row.setProperty("role", "rs-row")
+        size_row.setAttribute(Qt.WA_TranslucentBackground, True)
         size_layout = QHBoxLayout(size_row)
         size_layout.setContentsMargins(0, 0, 0, 0)
         size_layout.setSpacing(6)
@@ -12593,7 +12598,7 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         self._font_label = QLabel(f"{self._font_size}pt")
         self._font_label.setAlignment(Qt.AlignCenter)
         self._font_label.setMinimumWidth(40)
-        self._font_label.setStyleSheet("color: #c0c0d0; font-size: 9pt;")
+        self._font_label.setStyleSheet("color: #ffffff; font-size: 9pt; background: transparent;")
         size_layout.addWidget(self._font_label)
         self._font_up_btn = self._make_toolbar_btn("A+", "Increase font size", width=42)
         self._font_up_btn.clicked.connect(lambda: self._change_font_size(1))
@@ -12618,6 +12623,8 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         # Colour themes: one circle each, like the mobile card's theme circles (_rebuild_theme_buttons fills it
         # once the style row exists)
         self._themes_row = QWidget()
+        self._themes_row.setProperty("role", "rs-row")
+        self._themes_row.setAttribute(Qt.WA_TranslucentBackground, True)
         self._themes_row_layout = _FlowLayout(self._themes_row, horizontal_spacing=8, vertical_spacing=8)
         self._theme_buttons = []
         add_row("Theme", self._themes_row)

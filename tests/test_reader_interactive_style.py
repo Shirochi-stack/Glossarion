@@ -514,3 +514,27 @@ def test_a_forced_style_selects_its_own_circle_and_books_own_gives_the_theme_bac
         dialog.close()
         dialog.deleteLater()
         app.processEvents()
+
+
+def test_the_aa_panel_labels_are_full_contrast_and_its_rows_never_paint_black(tmp_path, monkeypatch):
+    """Owner report: dimmed row labels and black strips behind the Size and Theme rows under an inherited sheet."""
+    from PySide6.QtCore import Qt
+
+    app, _el, dialog = _reader(tmp_path, monkeypatch, {"epub_reader_style_preset": "Halgakos Rose"})
+    try:
+        panel = dialog._settings_panel
+        app.setStyleSheet("QWidget { background-color: #000000; }")  # a parent GUI's sheet reaching every widget
+        dialog._apply_reader_style()
+        pal = icp.reader_palette(icp.preset_stylesheet({}, "Halgakos Rose"))
+        assert f"color: {pal['fg']}" in panel.styleSheet()  # the style's own text colour, not a muted grey
+        for row in (dialog._themes_row, dialog._font_label.parentWidget()):
+            assert row.property("role") == "rs-row" and row.testAttribute(Qt.WA_TranslucentBackground)
+        assert 'QWidget[role="rs-row"] { background: transparent; }' in panel.styleSheet()
+        dialog._show_raw = True  # no style: white labels
+        dialog._apply_reader_style()
+        assert "color: #ffffff" in panel.styleSheet()
+    finally:
+        app.setStyleSheet("")
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()
