@@ -600,3 +600,53 @@ def test_welcome_page_lets_the_welcome_gradient_through(qapp):
     for name in ("QWidget#welcomeModelPage", "QStackedWidget#welcomeModelStack", "QWidget#welcomeModelTab"):
         assert name in rule
     assert "background: transparent" in rule
+
+
+def test_voice_models_are_listed_but_ollama_cannot_use_them(qapp, hub):
+    dialog = hsd.HfSearchDialog(None, auto_search=False)
+    dialog.type_combo.setCurrentIndex(dialog.type_combo.findData("voice"))  # searches by itself
+    assert wait_for(lambda: dialog.results.topLevelItemCount() == 1)
+    assert dialog.selected_repo() == "someone/tts-GGUF" and dialog._searched[2] == "voice"
+    assert wait_for(lambda: dialog.selected_file() is not None)
+    assert not dialog.use_button.isEnabled()
+    assert "text and vision models only" in dialog.use_button.toolTip()
+    assert "text and vision models only" in dialog.use_note.text()
+    assert wait_for(lambda: not dialog._jobs)
+
+
+def test_every_pool_has_search_hugging_face_beside_its_region_field(qapp, monkeypatch):
+    # owner 2026-12-08: in every pool and the Schedules tab, next to Region, whatever prefix is typed
+    import multi_api_key_manager as mkm
+
+    owner = FakeOwner()
+    statuses = []
+    manager = SimpleNamespace(translator_gui=owner, _show_status=statuses.append)
+    manager._open_pool_hf_search = lambda combo: mkm.MultiAPIKeyDialog._open_pool_hf_search(manager, combo)
+    monkeypatch.setattr(hsd.HfSearchDialog, "search", lambda self: None)
+    combo = QComboBox()
+    combo.setEditable(True)
+    combo.setCurrentText("gpt-5.4")
+    region = QLineEdit("us-east5")
+    row = mkm.MultiAPIKeyDialog._region_with_hf_search(manager, region, combo)
+    button = combo._hf_search_button
+    assert button.parent() is row and region.parent() is row and button.isEnabled()
+    button.click()
+    dialog = owner._hf_search_dialog
+    try:
+        dialog.on_use("ollamapull/hf.co/a/b-GGUF:Q4_K_M")
+        assert combo.currentText() == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"   # this pool's field
+        assert owner.model_combo.currentText() != combo.currentText()      # not the main window's
+        assert statuses and "ollamapull/hf.co/a/b-GGUF:Q4_K_M" in statuses[-1]
+        # the main window opening the same window points it back at the main model field
+        assert hsd.open_hf_search(owner) is dialog
+        dialog.on_use("ollamapull/hf.co/c/d-GGUF:Q8_0")
+        assert owner.model_combo.currentText() == "ollamapull/hf.co/c/d-GGUF:Q8_0"
+        assert combo.currentText() == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"
+    finally:
+        dialog.setAttribute(Qt.WA_DeleteOnClose, False)
+        dialog.close()
+        dialog.deleteLater()
+        row.deleteLater()
+        combo.deleteLater()
+    source = (Path(mkm.__file__)).read_text(encoding="utf-8")
+    assert source.count("self._region_with_hf_search(") == 4   # Translation, Fallback, Glossary, dedicated pools

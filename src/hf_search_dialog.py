@@ -163,6 +163,14 @@ class HfSearchDialog(QDialog):
         self._typing_timer.timeout.connect(self._typing_paused)
         self.query_edit.textEdited.connect(lambda _text: self._typing_timer.start())
         row.addWidget(self.query_edit, 1)
+        self.type_combo = QComboBox()
+        for key, label, _tag in hf.MODEL_TYPES:
+            self.type_combo.addItem(label, key)
+        self.type_combo.setToolTip("Text, vision, voice or image models (Hugging Face's task tag)")
+        style_combo(self.type_combo)
+        self.type_combo.setMinimumWidth(110)
+        self.type_combo.currentIndexChanged.connect(lambda _i: self.search())
+        row.addWidget(self.type_combo)
         self.sort_combo = QComboBox()
         for key, label, _field in hf.SORTS:
             self.sort_combo.addItem(label, key)
@@ -342,7 +350,8 @@ class HfSearchDialog(QDialog):
         self.more_button.setEnabled(False)
         query = self.query_edit.text().strip()
         sort = self.sort_combo.currentData() or "downloads"
-        self._searched = (query, sort)
+        kind = self.type_combo.currentData() or "all"
+        self._searched = (query, sort, kind)
         self._start_search_animation()
         self._match_sort(sort)
         self.status_label.setText(f"Searching Hugging Face for “{query}”…" if query
@@ -350,13 +359,14 @@ class HfSearchDialog(QDialog):
         cancel = self._search_cancel
 
         def task(_progress):
-            return hf.search_models(query, sort=sort, cancel=cancel)
+            return hf.search_models(query, sort=sort, cancel=cancel, kind=kind)
 
-        self._start(_job(("search", self._generation, (query, sort)), task))
+        self._start(_job(("search", self._generation, (query, sort, kind)), task))
 
     def _typing_paused(self) -> None:
         """Typing stopped: search for the new text (nothing when it is what was searched last)."""
-        if (self.query_edit.text().strip(), self.sort_combo.currentData() or "downloads") != self._searched:
+        if (self.query_edit.text().strip(), self.sort_combo.currentData() or "downloads",
+                self.type_combo.currentData() or "all") != self._searched:
             self.search()
 
     def _tick_search_animation(self) -> None:
@@ -423,7 +433,7 @@ class HfSearchDialog(QDialog):
         self.more_button.setEnabled(bool(page.next_url))
         total = self.results.topLevelItemCount()
         self.status_label.setText(f"{total} repositories" + (" · more available" if page.next_url else "")
-                                  if total else "No GGUF repositories match that search.")
+                                  if total else "No GGUF repositories of that type match that search.")
         del self._prefetch[PREFETCH_SIZES:]
         self._pump_prefetch()
         if not append and total:
@@ -580,6 +590,8 @@ class HfSearchDialog(QDialog):
         model = self._models.get(repo)
         if model is not None and (model.gated or model.private):
             return "Gated repository: Ollama cannot download it without a Hugging Face sign-in"
+        if model is not None and hf.ollama_cannot_run(model.pipeline_tag):
+            return hf.ollama_cannot_run(model.pipeline_tag)
         if file.split and not file.shards:
             return "Hugging Face does not list every part of this split file"
         quant = hf.quant_label(file.name)
@@ -629,21 +641,10 @@ class HfSearchDialog(QDialog):
         super().done(result)
 
 
-def open_hf_search(owner: Any, parent=None, query: str = "") -> "HfSearchDialog":
-    """Open the search as a normal window, like the Progress Manager (it never blocks the other windows; a second
-    call brings the open one to the front). "Use with Ollama" puts the model in the main window's model field
-    (``owner.model_combo``). Opened from a modal window (the welcome dialog), that window owns it, so it is not
-    blocked. Returns the dialog."""
-    existing = getattr(owner, "_hf_search_dialog", None)
-    if existing is not None:
-        try:
-            if existing.isVisible():
-                existing.setWindowState((existing.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
-                existing.raise_()
-                existing.activateWindow()
-                return existing
-        except RuntimeError:  # closed and deleted
-            pass
+def _use_target(owner: Any, on_use: Optional[Callable[[str], Any]]) -> Callable[[str], None]:
+    """Where "Use with Ollama" puts the model: ``on_use`` (a key pool's field), else the main model field."""
+    if on_use is not None:
+        return on_use
 
     def use(model: str) -> None:
         combo = getattr(owner, "model_combo", None)
@@ -653,6 +654,28 @@ def open_hf_search(owner: Any, parent=None, query: str = "") -> "HfSearchDialog"
         if callable(log):
             log(f"🤗 Model set to {model} (Ollama downloads it on first use)")
 
+    return use
+
+
+def open_hf_search(owner: Any, parent=None, query: str = "",
+                   on_use: Optional[Callable[[str], Any]] = None) -> "HfSearchDialog":
+    """Open the search as a normal window, like the Progress Manager (it never blocks the other windows; a second
+    call brings the open one to the front). "Use with Ollama" puts the model in the main window's model field
+    (``owner.model_combo``), or hands it to ``on_use`` (a key pool's own model field). Opened from a modal window
+    (the welcome dialog), that window owns it, so it is not blocked. Returns the dialog."""
+    existing = getattr(owner, "_hf_search_dialog", None)
+    if existing is not None:
+        try:
+            if existing.isVisible():
+                existing.on_use = _use_target(owner, on_use)  # the field it was opened from this time
+                existing.setWindowState((existing.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+                existing.raise_()
+                existing.activateWindow()
+                return existing
+        except RuntimeError:  # closed and deleted
+            pass
+
+    use = _use_target(owner, on_use)
     host = parent if parent is not None else (QApplication.activeModalWidget() or owner)
     dialog = HfSearchDialog(host if isinstance(host, QWidget) else None, on_use=use, query=query)
     try:

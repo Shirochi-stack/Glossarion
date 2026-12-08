@@ -38,6 +38,8 @@ class FakeHub:
              {"id": "not a repo id"}, _model("ggml-org/tiny-GGUF", 20, 1)],
             [_model("someone/second-page-GGUF", 5, 0)],
         ]
+        # found only by a type filter (``pipeline_tag``)
+        self.typed = [_model("someone/tts-GGUF", 50, 3, pipeline_tag="text-to-speech")]
         self.tree = [
             {"type": "file", "path": "Qwen3.5-2B-Q4_K_M.gguf", "size": 1, "lfs": {"oid": "a" * 64, "size": int(1.2 * GIB)}},
             {"type": "file", "path": "Qwen3.5-2B-Q8_0.gguf", "size": 1, "lfs": {"oid": "b" * 64, "size": int(2.1 * GIB)}},
@@ -57,6 +59,10 @@ class FakeHub:
                     return self._reply(hub.status, {"error": "nope"})
                 if parts.path == "/api/models":
                     query = parse_qs(parts.query)
+                    if "pipeline_tag" in query:
+                        tag = query["pipeline_tag"][0]
+                        return self._reply(200, [e for e in hub.pages[0] + hub.typed
+                                                 if isinstance(e, dict) and e.get("pipeline_tag") == tag])
                     page = 1 if "cursor" in query else 0
                     headers = {}
                     if page == 0:
@@ -262,3 +268,17 @@ def test_a_split_gguf_counts_all_its_shards(hub):
     plain = by_name["M-Q2_K.gguf"]
     assert not plain.split and plain.split_size == 0 and plain.model_size == 9 * GIB
     assert hf.size_range(listing.files) == "9.0 GB – 80.0 GB"
+
+
+def test_the_type_filter_asks_for_the_task_tag_and_says_what_ollama_cannot_run(hub):
+    # owner 2026-12-08: "filter between text, voice, vision, and image models"
+    assert [key for key, _label, _tag in hf.MODEL_TYPES] == ["all", "text", "vision", "voice", "image"]
+    tags = {kind: parse_qs(urlsplit(hf.search_url("x", kind=kind)).query).get("pipeline_tag")
+            for kind in ("all", "text", "vision", "voice", "image", "bogus")}
+    assert tags == {"all": None, "text": ["text-generation"], "vision": ["image-text-to-text"],
+                    "voice": ["text-to-speech"], "image": ["text-to-image"], "bogus": None}
+    assert [m.repo for m in hf.search_models("", kind="voice").results] == ["someone/tts-GGUF"]
+    assert parse_qs(urlsplit(hub.requests[-1]).query)["filter"] == ["gguf"]
+    assert hf.ollama_cannot_run("text-generation") == "" and hf.ollama_cannot_run("image-text-to-text") == ""
+    assert "text-to-speech" in hf.ollama_cannot_run("text-to-speech")
+    assert "image generation" in hf.ollama_cannot_run("text-to-image")

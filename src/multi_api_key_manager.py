@@ -4626,7 +4626,9 @@ class MultiAPIKeyDialog(QDialog):
         self.fallback_google_region_entry = QLineEdit("us-east5")
         self.fallback_google_region_entry.setStyleSheet("font-size: 7pt;")
         self.fallback_google_region_entry.setMaximumWidth(100)
-        add_fallback_grid.addWidget(self.fallback_google_region_entry, 1, 4, 1, 1, Qt.AlignLeft)
+        add_fallback_grid.addWidget(
+            self._region_with_hf_search(self.fallback_google_region_entry, self.fallback_model_combo),
+            1, 4, 1, 1, Qt.AlignLeft)
 
         # Row 2: Individual Endpoint Toggle for fallback
         self.fallback_use_individual_endpoint_var = False
@@ -6019,7 +6021,8 @@ class MultiAPIKeyDialog(QDialog):
         self.google_region_entry = QLineEdit("us-east5")
         self.google_region_entry.setStyleSheet("font-size: 8pt;")
         self.google_region_entry.setMaximumWidth(120)
-        add_grid.addWidget(self.google_region_entry, 2, 4, 1, 1, Qt.AlignLeft)
+        add_grid.addWidget(self._region_with_hf_search(self.google_region_entry, self.model_combo),
+                           2, 4, 1, 1, Qt.AlignLeft)
 
         # Row 3: Individual Endpoint Toggle
         self.use_individual_endpoint_var = False
@@ -7265,7 +7268,9 @@ class MultiAPIKeyDialog(QDialog):
         self.glossary_google_region_entry = QLineEdit("us-east5")
         self.glossary_google_region_entry.setStyleSheet("font-size: 7pt;")
         self.glossary_google_region_entry.setMaximumWidth(100)
-        add_glossary_grid.addWidget(self.glossary_google_region_entry, 1, 4, 1, 1, Qt.AlignLeft)
+        add_glossary_grid.addWidget(
+            self._region_with_hf_search(self.glossary_google_region_entry, self.glossary_model_combo),
+            1, 4, 1, 1, Qt.AlignLeft)
 
         # Row 2: Individual Endpoint Toggle
         self.glossary_use_individual_endpoint_var = False
@@ -9065,6 +9070,36 @@ class MultiAPIKeyDialog(QDialog):
         combo._ollama_settings_button = button
         combo._ollama_route_controller = controller
         return container
+
+    def _region_with_hf_search(self, region_entry, combo):
+        """A pool's Region field with "🤗 Search Hugging Face" beside it: always there, whatever the model field
+        holds; "Use with Ollama" puts the ``ollamapull/hf.co/...`` model in this pool's model field (*combo*).
+        The ⏰ Schedules tab borrows these add forms, so it has the button too."""
+        container = QWidget()
+        row = QHBoxLayout(container)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(region_entry)
+        button = QPushButton("🤗 Search Hugging Face")
+        button.setToolTip("Find a GGUF model on Hugging Face and put it in this pool's model field "
+                          "(Ollama runs it through ollamapull/)")
+        button.clicked.connect(lambda _checked=False, c=combo: self._open_pool_hf_search(c))
+        row.addWidget(button)
+        combo._hf_search_button = button
+        return container
+
+    def _open_pool_hf_search(self, combo):
+        """Open the Hugging Face search (one window, shared with the main window) for this pool's model field."""
+        from hf_search_dialog import open_hf_search
+
+        def use(model):
+            combo.setCurrentText(model)
+            try:
+                self._show_status(f"🤗 Model set to {model} (Ollama downloads it on first use)")
+            except Exception:
+                pass
+
+        return open_hf_search(self.translator_gui, self, on_use=use)
 
     def _attach_model_autofill(self, combo: QComboBox, on_change=None, model_values=None):
         """Attach the same prefix-priority contains completer used by translator_gui."""
@@ -11869,7 +11904,7 @@ class MultiAPIKeyDialog(QDialog):
         region_entry.setStyleSheet("font-size: 7pt;")
         region_entry.setMaximumWidth(100)
         setattr(self, self._dedicated_attr(pool_name, 'google_region_entry'), region_entry)
-        add_grid.addWidget(region_entry, 1, 4, 1, 1, Qt.AlignLeft)
+        add_grid.addWidget(self._region_with_hf_search(region_entry, model_combo), 1, 4, 1, 1, Qt.AlignLeft)
 
         endpoint_toggle = self._create_styled_checkbox("Use Individual Endpoint")
         endpoint_toggle.toggled.connect(lambda _checked=False, p=pool_name: self._dedicated_toggle_endpoint_fields(p))

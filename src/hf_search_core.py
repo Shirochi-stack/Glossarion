@@ -40,6 +40,7 @@ __all__ = [
     "HF_ENDPOINT", "HfCancelled", "HfError", "HfFile", "HfModel", "HfRef", "PROJECTOR_ORDER", "QUANT_ORDER", "RepoFiles", "SORTS",
     "SearchPage", "fit_hint", "is_projector_name", "list_files", "list_repo", "ollama_ref", "parse_ref", "pick_file",
     "pick_projector", "quant_label", "repo_url", "resolve_url", "search_models", "search_url",
+    "MODEL_TYPES", "model_type_tag", "ollama_cannot_run",
     "size_range", "size_text",
 ]
 
@@ -404,6 +405,33 @@ SORTS = (
     ("likes", "Most likes", "likes"),
     ("updated", "Recently updated", "lastModified"),
 )
+#: (key, label, Hugging Face ``pipeline_tag``): the model types the search screens filter by ("" = every type)
+MODEL_TYPES = (
+    ("all", "All types", ""),
+    ("text", "Text", "text-generation"),
+    ("vision", "Vision", "image-text-to-text"),
+    ("voice", "Voice", "text-to-speech"),
+    ("image", "Image", "text-to-image"),
+)
+#: pipeline tags Ollama has no runtime for (speech and image generation): a GGUF of one cannot be pulled and run
+_NOT_FOR_OLLAMA = {
+    "text-to-speech": "a text-to-speech model", "text-to-audio": "an audio model",
+    "automatic-speech-recognition": "a speech recognition model", "audio-to-audio": "an audio model",
+    "text-to-image": "an image generation model", "image-to-image": "an image generation model",
+}
+
+
+def model_type_tag(kind: str) -> str:
+    """The ``pipeline_tag`` of a ``MODEL_TYPES`` key ("" for "all" or an unknown key)."""
+    return next((tag for key, _label, tag in MODEL_TYPES if key == kind), "")
+
+
+def ollama_cannot_run(pipeline_tag: str) -> str:
+    """Why Ollama cannot run a model of this ``pipeline_tag`` ("" when it can: text and vision models)."""
+    what = _NOT_FOR_OLLAMA.get(str(pipeline_tag or "").strip().lower())
+    return f"Ollama runs text and vision models only; this is {what}" if what else ""
+
+
 #: what one result row asks Hugging Face for (``expand[]``; anything else is left out of the answer)
 _EXPAND = ("author", "downloads", "likes", "lastModified", "createdAt", "gated", "private", "pipeline_tag",
            "tags", "trendingScore")
@@ -481,11 +509,15 @@ def _model_from_json(entry: Any) -> Optional[HfModel]:
     )
 
 
-def search_url(query: str = "", sort: str = "downloads", limit: int = SEARCH_LIMIT) -> str:
-    """The first-page URL of a GGUF model search (``sort``: a ``SORTS`` key or API field)."""
+def search_url(query: str = "", sort: str = "downloads", limit: int = SEARCH_LIMIT, kind: str = "all") -> str:
+    """The first-page URL of a GGUF model search (``sort``: a ``SORTS`` key or API field; ``kind``: a
+    ``MODEL_TYPES`` key)."""
     field = next((api for key, _label, api in SORTS if sort in (key, api)), "downloads")
     params = [("filter", "gguf"), ("sort", field), ("direction", "-1"),
               ("limit", str(max(1, min(int(limit or SEARCH_LIMIT), _MAX_LIMIT))))]
+    tag = model_type_tag(kind)
+    if tag:
+        params.append(("pipeline_tag", tag))
     text = " ".join(str(query or "").split())[:200]
     if text:
         params.insert(0, ("search", text))
@@ -494,13 +526,14 @@ def search_url(query: str = "", sort: str = "downloads", limit: int = SEARCH_LIM
 
 
 def search_models(query: str = "", *, sort: str = "downloads", limit: int = SEARCH_LIMIT,
-                  next_url: Optional[str] = None, session: Any = None, cancel: Any = None) -> SearchPage:
+                  next_url: Optional[str] = None, session: Any = None, cancel: Any = None,
+                  kind: str = "all") -> SearchPage:
     """One page of public GGUF repositories matching ``query`` (all of them when empty), in ``sort`` order;
     ``next_url`` (a previous page's) fetches the page after it. ``HfError`` says why not (offline, rate
     limited, refused); ``HfCancelled`` when ``cancel`` is set first."""
     if next_url is not None and not str(next_url).startswith(f"{HF_ENDPOINT}/api/models?"):
         raise HfError("That is not a Hugging Face search page")
-    url = next_url or search_url(query, sort, limit)
+    url = next_url or search_url(query, sort, limit, kind)
     entries, response = _get_json(session, url, "", cancel)
     if not isinstance(entries, list):
         raise HfError("Hugging Face sent an unreadable answer")
