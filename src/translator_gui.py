@@ -74,6 +74,12 @@ if __name__ == '__main__':
             raise SystemExit(1)
         raise SystemExit(_instance_worker_main(_job_path))
 
+    # The local Halgakos voice on an NVIDIA card runs in a process of its own (halgakos_voice_worker:
+    # GPU PyTorch and transformers 5 from the downloaded GPU folder). Handled before any GUI import.
+    if len(_early_sys.argv) > 1 and _early_sys.argv[1] == "--halgakos-voice-worker":
+        from halgakos_voice_worker import main as _voice_worker_main
+        raise SystemExit(_voice_worker_main(_early_sys.argv[2:]))
+
     # Use the executable's bundled PySide6 for Arena's isolated browser helper.
     # Exit here before importing or opening the full translator GUI.
     if "--autharena-qt-browser" in _early_sys.argv:

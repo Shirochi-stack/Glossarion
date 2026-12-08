@@ -69,6 +69,48 @@ LOCAL_ENGINE_WHEELS = (
 )
 LOCAL_ENGINE_DIRNAME = "voice_engine"
 LOCAL_ENGINE_MODULE = "halgakos_local_voice"
+#: With an NVIDIA graphics card (Windows) "Install and read" also downloads the GPU engine into its own folder
+#: (:func:`gpu_dir`): CUDA PyTorch and faster-qwen3-tts, the Halgakos AI engine (CUDA graphs: ~3.5x faster than real
+#: time on an RTX 4090, against ~4.5x slower than real time on an 8-core CPU). It needs transformers 5, which cannot
+#: share a process with the app's transformers 4 (manga OCR pins), so it runs in a voice process of its own
+#: (``halgakos_voice_worker``) that loads these packages ahead of the app's. The app's own PyTorch is never replaced.
+GPU_CUDA = "cu128"
+GPU_TORCH = "2.11.0"
+#: always fetched into the GPU folder (they replace the app's copies in the voice process): (distribution, version,
+#: import name); transformers 5.15.1 is the faster-qwen3-tts minimum (5.24 broke qwen-tts's tokenizer: 'upsample').
+GPU_WHEELS = (
+    ("faster-qwen3-tts", "0.5.4", "faster_qwen3_tts"),
+    ("qwen-tts-hf", "0.1.1.post1", "qwen_tts"),
+    ("transformers", "5.15.1", "transformers"),
+    ("huggingface-hub", "1.33.0", "huggingface_hub"),
+    ("tokenizers", "0.22.2", "tokenizers"),
+    ("safetensors", "0.8.0", "safetensors"),
+    ("hf-xet", "1.8.0", "hf_xet"),
+    # a compiled build bundles only the jinja2 modules the app uses; transformers 5 imports jinja2.meta as well
+    ("jinja2", "3.1.6", "jinja2"),
+    ("markupsafe", "3.0.3", "markupsafe"),
+)
+#: fetched into the GPU folder only when the app cannot import them (huggingface-hub 1.x / transformers 5 needs)
+GPU_EXTRA_WHEELS = (
+    ("httpx", "0.28.1", "httpx"),
+    ("httpcore", "1.0.9", "httpcore"),
+    ("h11", "0.16.0", "h11"),
+    ("anyio", "4.16.0", "anyio"),
+    ("idna", "3.21", "idna"),
+    ("certifi", "2026.11.20", "certifi"),
+    ("filelock", "3.20.0", "filelock"),
+    ("fsspec", "2026.9.0", "fsspec"),
+    ("pyyaml", "6.0.4", "yaml"),
+    ("regex", "2026.12.6", "regex"),
+    ("tqdm", "4.70.1", "tqdm"),
+    ("typing-extensions", "4.16.0", "typing_extensions"),
+    ("click", "8.2.1", "click"),
+    ("packaging", "26.4", "packaging"),
+)
+#: the modules the voice process takes from the GPU folder, never from the app (torch's own companions included)
+GPU_PREFERRED = ("torch", "torchaudio", "torchgen", "functorch") + tuple(w[2] for w in GPU_WHEELS)
+#: about what the GPU download weighs (CUDA PyTorch is ~2.6 GB of it)
+GPU_DOWNLOAD_GB = 2.8
 #: (Hugging Face model id, label, download size in GB). The 1.7B model is the Halgakos AI default.
 LOCAL_MODELS = (
     ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "Qwen3-TTS 1.7B (best quality)", 4.3),
@@ -288,7 +330,10 @@ def local_voice_status() -> dict:
     elif engine_installable():
         status.update(installable=True, reason=(
             "Install and read downloads the speech engine first (Qwen's qwen-tts and its audio packages, about "
-            "150 MB, into a separate folder beside the manga models; nothing else changes)."))
+            "150 MB, into a separate folder beside the manga models; nothing else changes)."
+            + (f" With your {nvidia_gpu()} it also downloads the GPU engine (CUDA PyTorch and faster-qwen3-tts, "
+               f"about {GPU_DOWNLOAD_GB:g} GB) so speech runs faster than real time."
+               if gpu_wanted() and not gpu_ready() else "")))
     else:
         status["reason"] = "The speech engine (qwen-tts) cannot be downloaded here: this build lacks 'packaging'."
     return status
@@ -466,7 +511,163 @@ def install_local_engine(progress=None, log=None) -> str:
 
 def install_local_voice(model_id=LOCAL_DEFAULT_MODEL, progress=None, log=None):
     """Everything "Install and read" needs: the speech engine when it is missing (``progress(done, -total)``: the
-    engine's bytes), then the model download (``halgakos_local_voice.install``, ``progress(done, total)``)."""
+    engine's bytes), the GPU engine when an NVIDIA card is here (the same), then the model download
+    (``halgakos_local_voice.install``, ``progress(done, total)``)."""
     if not local_voice_status().get("ready"):
         install_local_engine(progress, log)
+    if gpu_wanted() and not gpu_ready():
+        install_gpu_engine(progress, log)
     return local_voice_module().install(model_id, progress=progress)
+
+
+# ---- the GPU engine (NVIDIA, Windows) ------------------------------------------------------------------------------
+
+def nvidia_gpu() -> str:
+    """The first NVIDIA graphics card's name, from the driver itself (``nvcuda.dll``), or '' (no card, no driver, not
+    Windows). Nothing is imported and no program runs."""
+    if not sys.platform.startswith("win"):
+        return ""
+    try:
+        import ctypes
+        cuda = ctypes.WinDLL("nvcuda.dll")
+        count = ctypes.c_int(0)
+        if cuda.cuInit(0) != 0 or cuda.cuDeviceGetCount(ctypes.byref(count)) != 0 or count.value < 1:
+            return ""
+        device = ctypes.c_int(0)
+        if cuda.cuDeviceGet(ctypes.byref(device), 0) != 0:
+            return "NVIDIA GPU"
+        name = ctypes.create_string_buffer(256)
+        cuda.cuDeviceGetName(name, 256, device)
+        return name.value.decode("utf-8", "replace").strip() or "NVIDIA GPU"
+    except Exception:
+        return ""
+
+
+def gpu_dir() -> str:
+    """The GPU engine's folder, beside :func:`engine_dir` (never on the app's ``sys.path``)."""
+    return f"{engine_dir()}-{GPU_CUDA}"
+
+
+def gpu_wanted() -> bool:
+    return bool(engine_installable() and nvidia_gpu())
+
+
+def gpu_ready() -> bool:
+    """The GPU engine is downloaded (CUDA PyTorch and faster-qwen3-tts are in :func:`gpu_dir`)."""
+    folder = gpu_dir()
+    return all(os.path.isfile(os.path.join(folder, name, "__init__.py")) for name in ("torch", "faster_qwen3_tts"))
+
+
+def _pytorch_cuda_files(name, version):
+    """``[(filename, url, sha256)]`` of ``name`` ``version``+:data:`GPU_CUDA` on PyTorch's CUDA index."""
+    import re
+    base = "https://download.pytorch.org"
+    with _http_get(f"{base}/whl/{GPU_CUDA}/{name}/") as response:
+        page = response.read().decode("utf-8", "replace")
+    files = []
+    for href in re.findall(r'href="([^"]+)"', page):
+        href = href.replace("&amp;", "&")
+        filename = href.split("/")[-1].split("#")[0].replace("%2B", "+")
+        if filename.startswith(f"{name}-{version}+{GPU_CUDA}-"):
+            url = href if href.startswith("http") else base + href
+            sha = href.split("#sha256=")[-1] if "#sha256=" in href else ""
+            files.append((filename, url.split("#")[0], sha))
+    return files
+
+
+def _gpu_plan():
+    """``[(name, import name, (filename, url, sha256))]`` the GPU folder still lacks."""
+    folder = gpu_dir()
+
+    def present(import_name):
+        return (os.path.isfile(os.path.join(folder, import_name, "__init__.py"))
+                or os.path.isfile(os.path.join(folder, f"{import_name}.py")))
+
+    wanted = [("torch", GPU_TORCH, "torch", True), ("torchaudio", GPU_TORCH, "torchaudio", True)]
+    wanted += [(n, v, i, False) for n, v, i in GPU_WHEELS]
+    wanted += [(n, v, i, False) for n, v, i in GPU_EXTRA_WHEELS if not _has_module(i)]
+    plan = []
+    for name, version, import_name, cuda in wanted:
+        if present(import_name):
+            continue
+        picked = _pick_wheel(_pytorch_cuda_files(name, version) if cuda else _pypi_files(name, version))
+        if picked is None or not picked[0].endswith(".whl"):
+            raise RuntimeError(f"No {name} {version} download fits this computer.")
+        plan.append((name, import_name, picked))
+    return plan
+
+
+def install_gpu_engine(progress=None, log=None) -> str:
+    """Download the GPU engine into :func:`gpu_dir` (about :data:`GPU_DOWNLOAD_GB` GB the first time; files already
+    there are kept). ``progress(done_bytes, -total_bytes)`` like :func:`install_local_engine`."""
+    import tempfile
+    if not gpu_wanted():
+        raise RuntimeError("The GPU speech engine needs an NVIDIA graphics card on Windows.")
+    folder = gpu_dir()
+    os.makedirs(folder, exist_ok=True)
+    plan = _gpu_plan()
+    sizes = []
+    for _name, _import_name, (_filename, url, _sha) in plan:
+        try:
+            with _http_get(url, method="HEAD") as response:
+                sizes.append(int(response.headers.get("Content-Length") or 0))
+        except Exception:
+            sizes.append(0)
+    total = max(1, sum(sizes))
+    done = [0]
+
+    def on_bytes(count):
+        done[0] += count
+        if progress is not None:
+            progress(done[0], -total)
+
+    # unpacked beside the folder, then moved in: a cut-off download never leaves a half torch that looks ready
+    with tempfile.TemporaryDirectory(prefix="glossarion-gpu-", dir=os.path.dirname(folder)) as scratch:
+        for name, import_name, (filename, url, sha) in plan:
+            if log:
+                log(f"Downloading {filename}")
+            target = os.path.join(scratch, filename)
+            _download(url, target, sha, on_bytes)
+            staging = os.path.join(scratch, f"unpacked-{name}")
+            _unpack(target, staging, import_name)
+            os.remove(target)
+            for entry in os.listdir(staging):
+                destination = os.path.join(folder, entry)
+                if os.path.exists(destination):
+                    continue
+                os.replace(os.path.join(staging, entry), destination)
+    if not gpu_ready():
+        raise RuntimeError(f"The GPU speech engine was downloaded to {folder} but is incomplete.")
+    return folder
+
+
+_GPU_BACKGROUND = []   # the background GPU download thread (one per run)
+
+
+def install_gpu_engine_in_background(log=print) -> bool:
+    """Start :func:`install_gpu_engine` on a thread when the card is here and the engine is not (a voice set up
+    before the GPU engine existed). Reading goes on with the processor meanwhile. True when a download started."""
+    if _GPU_BACKGROUND or gpu_ready() or not gpu_wanted():
+        return False
+    import threading
+    state = {"next": 0}
+
+    def report(done, total):
+        total = abs(total)
+        if total and done * 100 // total >= state["next"]:
+            state["next"] += 10
+            log(f"🔊 Local Halgakos voice: GPU speech engine {done / 1048576:,.0f} of {total / 1048576:,.0f} MB")
+
+    def run():
+        try:
+            install_gpu_engine(report)
+            log("🔊 Local Halgakos voice: the GPU speech engine is ready; the next clips are spoken on the graphics card.")
+        except Exception as exc:
+            log(f"🔊 Local Halgakos voice: the GPU speech engine could not be downloaded ({exc}); the processor reads.")
+
+    thread = threading.Thread(target=run, name="local-voice-gpu-download", daemon=True)
+    _GPU_BACKGROUND.append(thread)
+    log(f"🔊 Local Halgakos voice: {nvidia_gpu()} found; downloading the GPU speech engine (about "
+        f"{GPU_DOWNLOAD_GB:g} GB) into {gpu_dir()}. Reading uses the processor until it is done.")
+    thread.start()
+    return True

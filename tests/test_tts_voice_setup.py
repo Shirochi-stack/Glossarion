@@ -317,6 +317,86 @@ def test_stop_cancels_a_synth_that_computes_here(tmp_path):
     read.close()
 
 
+def test_the_gpu_voice_process_takes_its_packages_from_the_gpu_folder_first(tmp_path):
+    import halgakos_voice_worker as worker
+    (tmp_path / 'packaging').mkdir()
+    (tmp_path / 'packaging' / '__init__.py').write_text('', encoding='utf-8')
+    finder = worker._PreferFolders([str(tmp_path)], ('packaging',))
+    spec = finder.find_spec('packaging')
+    assert spec is not None and Path(spec.origin).parent == tmp_path / 'packaging'
+    assert finder.find_spec('json') is None                               # other modules: the app's own
+
+
+def test_a_gpu_voice_process_that_cannot_start_says_why(monkeypatch, tmp_path):
+    import halgakos_local_voice as engine
+    monkeypatch.setattr(setup, 'gpu_dir', lambda: str(tmp_path / 'no-gpu-engine'))
+    with pytest.raises(RuntimeError) as failure:
+        engine._WorkerVoice(setup.LOCAL_DEFAULT_MODEL, 'ref.wav')
+    assert 'Error' in str(failure.value)                                  # the process's own reason, e.g. no module
+
+
+class FakeGpuVoice:
+    fast = True
+    device = 'NVIDIA GeForce RTX 4090'
+    made, closed = [], []
+
+    def __init__(self, model_id, reference):
+        FakeGpuVoice.made.append(model_id)
+
+    def speak_to(self, text, path):
+        with open(path, 'wb') as handle:
+            handle.write(b'RIFF')
+        return 1.5
+
+    def close(self):
+        FakeGpuVoice.closed.append(True)
+
+
+def test_the_gpu_voice_is_used_once_downloaded_and_the_processor_reads_until_then(monkeypatch, tmp_path):
+    import halgakos_local_voice as engine
+    engine.unload()
+    ready, started = [False], []
+    monkeypatch.setattr(engine, '_GPU_FAILED', [])
+    monkeypatch.setattr(setup, 'gpu_ready', lambda: ready[0])
+    monkeypatch.setattr(setup, 'nvidia_gpu', lambda: 'NVIDIA GeForce RTX 4090')
+    monkeypatch.setattr(setup, 'install_gpu_engine_in_background', lambda: started.append(True) or True)
+    monkeypatch.setattr(setup, 'local_voice_assets', lambda: ('ref.wav', 'ref.txt'))
+    monkeypatch.setattr(engine, 'model_installed', lambda model_id: True)
+    monkeypatch.setattr(engine, '_Voice', FakeVoice)
+    monkeypatch.setattr(engine, '_WorkerVoice', FakeGpuVoice)
+    FakeGpuVoice.made.clear(), FakeGpuVoice.closed.clear()
+    engine.synthesize('One.', str(tmp_path / 'a.wav'))
+    assert started == [True] and isinstance(engine._VOICES[setup.LOCAL_DEFAULT_MODEL], FakeVoice)
+    ready[0] = True                                                       # the background download finished
+    engine.synthesize('Two.', str(tmp_path / 'b.wav'))
+    assert FakeGpuVoice.made == [setup.LOCAL_DEFAULT_MODEL] and (tmp_path / 'b.wav').read_bytes() == b'RIFF'
+    engine.unload()
+    assert FakeGpuVoice.closed == [True]
+
+
+def test_the_processor_reads_when_the_gpu_voice_process_fails(monkeypatch, tmp_path):
+    import halgakos_local_voice as engine
+    engine.unload()
+    tries = []
+
+    def broken(model_id, reference):
+        tries.append(model_id)
+        raise RuntimeError('CUDA is not available')
+
+    monkeypatch.setattr(engine, '_GPU_FAILED', [])
+    monkeypatch.setattr(setup, 'gpu_ready', lambda: True)
+    monkeypatch.setattr(setup, 'nvidia_gpu', lambda: 'NVIDIA GeForce RTX 4090')
+    monkeypatch.setattr(setup, 'local_voice_assets', lambda: ('ref.wav', 'ref.txt'))
+    monkeypatch.setattr(engine, 'model_installed', lambda model_id: True)
+    monkeypatch.setattr(engine, '_Voice', FakeVoice)
+    monkeypatch.setattr(engine, '_WorkerVoice', broken)
+    engine.synthesize('One.', str(tmp_path / 'a.wav'))
+    engine.synthesize('Two.', str(tmp_path / 'b.wav'))
+    assert tries == [setup.LOCAL_DEFAULT_MODEL]                           # tried once per run, then the processor
+    assert isinstance(engine._VOICES[setup.LOCAL_DEFAULT_MODEL], FakeVoice)
+    engine.unload()
+
+
 def test_the_local_engine_settings_mirror_halgakos_ai():
     import halgakos_local_voice as engine
     assert setup.LOCAL_CLONE_MODE == 'xvec' and setup.LOCAL_CHUNK_STEPS == 12
@@ -794,8 +874,8 @@ def test_the_specs_ship_the_setup_everywhere_and_the_local_voice_only_in_the_pyt
         for name in ('tts_voice_setup', 'tts_playback'):
             assert files.count(name) == 1 and modules.count(name) == 1, (spec.name, name)
         local = spec.name in local_specs
-        assert (files.count('halgakos_local_voice'), modules.count('halgakos_local_voice')) == ((1, 1) if local
-                                                                                                 else (0, 0)), spec.name
+        for name in ('halgakos_local_voice', 'halgakos_voice_worker'):
+            assert (files.count(name), modules.count(name)) == ((1, 1) if local else (0, 0)), (spec.name, name)
         assert ("'halgakos.wav'), 'local_voice'))" in source) == local, spec.name
 
 

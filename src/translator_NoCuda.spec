@@ -439,6 +439,7 @@ app_files = [
     ('tts_voice_setup.py', '.'),
     ('tts_playback.py', '.'),
     ('halgakos_local_voice.py', '.'),  # the local Halgakos voice (PyTorch builds only)
+    ('halgakos_voice_worker.py', '.'),  # its GPU voice process (--halgakos-voice-worker)
     ('interactive_images_progress_core.py', '.'),
     ('qa_image_review_core.py', '.'),
     ('qa_scan_client.py', '.'),
@@ -882,6 +883,7 @@ app_modules = [
     'tts_voice_setup',
     'tts_playback',
     'halgakos_local_voice',  # the local Halgakos voice (PyTorch builds only)
+    'halgakos_voice_worker',  # its GPU voice process (--halgakos-voice-worker)
     'interactive_images_progress_core',
     'qa_image_review_core',
     'qa_scan_client',

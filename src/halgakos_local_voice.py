@@ -268,14 +268,147 @@ class _AllCores:
         return False
 
 
+class _WorkerVoice:
+    """The voice on the NVIDIA card: faster-qwen3-tts in its own process (``halgakos_voice_worker``), with the GPU
+    folder's CUDA PyTorch and transformers 5 (``tts_voice_setup.install_gpu_engine``)."""
+
+    fast = True
+
+    def __init__(self, model_id, reference):
+        import collections
+        import queue
+        import subprocess
+        import sys
+
+        self.model_id, self.reference = model_id, reference
+        if getattr(sys, "frozen", False):
+            command = [sys.executable, "--halgakos-voice-worker"]
+        else:
+            command = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                    "halgakos_voice_worker.py")]
+        command += [setup.gpu_dir(), setup.engine_dir()]
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        self.process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.replies, self.tail, self.next_id = queue.Queue(), collections.deque(maxlen=30), 0
+        threading.Thread(target=self._read_replies, name="local-voice-worker-out", daemon=True).start()
+        threading.Thread(target=self._read_errors, name="local-voice-worker-err", daemon=True).start()
+        first = self._reply(None)
+        if not first.get("ready"):
+            self.close()
+            raise RuntimeError(first.get("fatal") or "the GPU voice process did not start")
+        self.device = first.get("device", "")
+
+    def _read_replies(self):
+        import json
+        for line in self.process.stdout:
+            try:
+                self.replies.put(json.loads(line.decode("utf-8", "replace")))
+            except ValueError:
+                continue
+        self.replies.put(None)
+
+    def _read_errors(self):
+        for line in self.process.stderr:
+            self.tail.append(line.decode("utf-8", "replace").rstrip())
+
+    def _send(self, message):
+        import json
+        self.process.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+        self.process.stdin.flush()
+
+    def _reply(self, rid, started=None):
+        import queue
+        cancel_sent = False
+        while True:
+            try:
+                reply = self.replies.get(timeout=0.1)
+            except queue.Empty:
+                if rid is not None and not cancel_sent and started is not None and _CANCELS[0] != started:
+                    try:
+                        self._send({"op": "cancel", "id": rid})
+                    except OSError:
+                        pass
+                    cancel_sent = True
+                continue
+            if reply is None:
+                tail = " | ".join(line for line in self.tail if line.strip())[-600:]
+                raise RuntimeError(f"the GPU voice process ended (exit {self.process.poll()}): {tail}")
+            if rid is None or reply.get("id") == rid:
+                return reply
+
+    def speak_to(self, text, path):
+        """Speak ``text`` into the WAV file ``path``; the length of the audio in seconds."""
+        self.next_id += 1
+        rid = self.next_id
+        self._send({"op": "speak", "id": rid, "text": text, "out": os.path.abspath(path), "model": self.model_id,
+                    "ref": self.reference, "max_new_tokens": frame_cap(text)})
+        reply = self._reply(rid, _SPEAKING[0])
+        if reply.get("cancelled"):
+            raise Cancelled(_CANCELS[1])
+        if not reply.get("ok"):
+            raise RuntimeError(f"GPU voice: {reply.get('error') or 'failed'}")
+        return float(reply.get("seconds") or 0.0)
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+            self.process.wait(timeout=5)
+        except Exception:
+            try:
+                self.process.kill()
+            except Exception:
+                pass
+
+
+_GPU_FAILED = []   # why the GPU voice process could not start this run (then the processor reads)
+
+
+def _gpu_voice_usable() -> bool:
+    try:
+        return not _GPU_FAILED and setup.gpu_ready() and bool(setup.nvidia_gpu())
+    except Exception:
+        return False
+
+
+def _new_voice(model_id, reference):
+    """The GPU voice process when the GPU engine is downloaded, else this process (the processor, or the card
+    through qwen-tts); the GPU engine starts downloading in the background on a computer with an NVIDIA card."""
+    if _gpu_voice_usable():
+        try:
+            voice = _WorkerVoice(model_id, reference)
+            print(f"🔊 Local Halgakos voice: speaking on {voice.device} (faster-qwen3-tts, its own process)")
+            return voice
+        except Exception as exc:
+            _GPU_FAILED.append(str(exc))
+            print(f"🔊 Local Halgakos voice: the GPU voice could not start ({exc}); the processor reads.")
+    else:
+        try:
+            setup.install_gpu_engine_in_background()
+        except Exception:
+            pass
+    return _Voice(model_id, reference)
+
+
+def _close(voice):
+    close = getattr(voice, "close", None)
+    if close is not None:
+        close()
+
+
 def _voice(model_id, factory=None):
     voice = _VOICES.get(model_id)
+    if voice is not None and factory is None and not getattr(voice, "fast", False) and _gpu_voice_usable():
+        voice = None             # the GPU engine finished downloading while the processor read: switch to it
     if voice is None:
         assets = setup.local_voice_assets()
         if assets is None:
             raise RuntimeError("The local Halgakos voice clip (local_voice/halgakos.wav) is not in this build.")
+        for old in _VOICES.values():
+            _close(old)
         _VOICES.clear()          # one model in memory at a time
-        voice = (factory or _Voice)(model_id, assets[0])
+        voice = (factory or _new_voice)(model_id, assets[0])
         _VOICES[model_id] = voice
     return voice
 
@@ -310,12 +443,18 @@ def synthesize(text, output_path, model_id=setup.LOCAL_DEFAULT_MODEL, voice=setu
         started = time.time()
         _SPEAKING[0] = token
         try:
-            samples, rate = _voice(model_id, factory).speak(text)
+            speaker = _voice(model_id, factory)
+            if hasattr(speaker, "speak_to"):
+                seconds, path = speaker.speak_to(text, output_path), output_path
+            else:
+                samples, rate = speaker.speak(text)
+                seconds, path = len(samples) / max(1, rate), None
         finally:
             _SPEAKING[0] = None
-    path = write_wav(output_path, samples, rate)
+    if path is None:
+        path = write_wav(output_path, samples, rate)
     try:
-        print(f"🔊 Local Halgakos voice: {len(text):,} chars -> {len(samples) / max(1, rate):.1f} s of audio "
+        print(f"🔊 Local Halgakos voice: {len(text):,} chars -> {seconds:.1f} s of audio "
               f"in {time.time() - started:.1f} s")
     except Exception:   # a console that cannot print the emoji must not cost the clip
         pass
@@ -324,4 +463,6 @@ def synthesize(text, output_path, model_id=setup.LOCAL_DEFAULT_MODEL, voice=setu
 
 def unload():
     with _LOCK:
+        for voice in _VOICES.values():
+            _close(voice)
         _VOICES.clear()
