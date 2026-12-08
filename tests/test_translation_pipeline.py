@@ -684,6 +684,12 @@ def test_desktop_run_translation_thread_is_preflight_plus_the_shared_pipeline(le
         "        if request is None:\n"
         "            return\n"
         "        \n"
+        # 2026-12-08: a starting translation stops the local read-aloud voice (it computes in this process)
+        "        try:   # the local read-aloud voice computes in this process: a run takes the computer back\n"
+        "            import tts_voice_setup\n"
+        "            tts_voice_setup.interrupt_local_voice(\"Read-aloud stopped: a translation started.\")\n"
+        "        except Exception:\n"
+        "            pass\n"
     ) + launch
     assert new == expected
 
