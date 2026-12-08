@@ -23870,6 +23870,11 @@ If you see multiple p-b cookies, use the one with the longest value."""
         if request is None:
             return
         
+        try:   # the local read-aloud voice computes in this process: a run takes the computer back
+            import tts_voice_setup
+            tts_voice_setup.interrupt_local_voice("Read-aloud stopped: a translation started.")
+        except Exception:
+            pass
         thread_name = f"TranslationThread_{int(time.time())}"
         try:
             from antigravity_proxy import allow_proxy_update_retry_for_new_run
@@ -23970,6 +23975,11 @@ If you see multiple p-b cookies, use the one with the longest value."""
         except Exception:
             pass
 
+        try:   # the local read-aloud voice computes in this process: a run takes the computer back
+            import tts_voice_setup
+            tts_voice_setup.interrupt_local_voice("Read-aloud stopped: a glossary extraction started.")
+        except Exception:
+            pass
         # Clear shared stop file before starting extraction
         prepare_glossary_stop_file()
         

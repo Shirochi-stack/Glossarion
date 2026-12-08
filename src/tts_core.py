@@ -664,6 +664,13 @@ def make_live_synth(config, output_dir='', formats=None):
         with runner._tts_environment(config):
             return client.text_to_speech(text, out_path, voice=None, audio_format=ext)
 
+    if str(info.get('provider') or '').strip().lower() in TTS_PROVIDER_HALGAKOS_LOCAL:
+        def cancel():   # the local voice computes in this process: Stop ends the clip it is generating
+            import tts_voice_setup
+            tts_voice_setup.local_voice_module().cancel()
+
+        synth.cancel = cancel
+
     with _LIVE_LOCK:
         _LIVE_SYNTH.clear()   # one reader setup at a time: an older one is dropped
         _LIVE_SYNTH[signature] = (synth, info)
@@ -818,7 +825,9 @@ class ReadAloud:
                 path = queue.clip(index)
             except Exception as exc:
                 if gen == self.generation:
-                    self._fail(f"Text-to-speech failed: {exc}")
+                    stopped = next((e for e in (exc, exc.__cause__, exc.__context__)
+                                    if e is not None and type(e).__name__ == 'Cancelled'), None)
+                    self._fail(str(stopped) if stopped is not None else f"Text-to-speech failed: {exc}")
                 return
             with self._thread_lock:
                 if gen != self.generation or queue is not self.queue:
@@ -877,6 +886,12 @@ class ReadAloud:
         self._held = None
         if self.queue is not None:
             self.queue.cancelled = True
+            cancel = getattr(self.synth, 'cancel', None)   # a synth that computes here stops the clip it is on
+            if cancel is not None:
+                try:
+                    cancel()
+                except Exception:
+                    pass
             self._close_queue()   # start() builds a fresh queue: no cancelled prefetch carries over
         if self.state != READ_IDLE:
             try:

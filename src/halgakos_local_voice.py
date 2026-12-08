@@ -21,6 +21,37 @@ import tts_voice_setup as setup
 
 _LOCK = threading.Lock()        # one model, one sentence at a time
 _VOICES = {}                    # model id -> _Voice
+_CANCELS = [0, ""]              # how many times speech was stopped, and why (the last time)
+_SPEAKING = [None]              # the cancel count the clip being generated started under
+
+
+class Cancelled(RuntimeError):
+    """The clip was stopped while it was generated (:func:`cancel`)."""
+
+
+def cancel(reason="Read-aloud stopped."):
+    """Stop the clip being generated (within one audio frame) and every clip waiting for the model."""
+    _CANCELS[1] = str(reason or "Read-aloud stopped.")
+    _CANCELS[0] += 1
+
+
+def _check_cancelled(started):
+    if started is not None and _CANCELS[0] != started:
+        raise Cancelled(_CANCELS[1])
+
+
+#: audio frames per second of the 12 Hz Qwen3-TTS codec
+_FRAME_RATE = 12
+_WIDE = re.compile(r"[぀-ヿ가-힯ᄀ-ᇿ一-鿿]")
+
+
+def frame_cap(text) -> int:
+    """The most audio frames a clip of ``text`` may take: about twice a slow reading of it. Without a cap the model
+    may go on past the words (2048 frames, nearly three minutes: "001" came back as 9 s of babble) and a short line
+    then takes minutes on a CPU."""
+    text = str(text or "")
+    wide = len(_WIDE.findall(text))   # a kana / hangul / han character takes about as long as three Latin ones
+    return int(2 * _FRAME_RATE + 4 * wide + 1.5 * (len(text) - wide))
 
 
 # ---- install (download from Hugging Face) ------------------------------------------------------------------------
@@ -173,6 +204,11 @@ class _Voice:
             self.languages = []
         # timbre only: no accent carried over, clean switching between languages (Halgakos AI clone_mode "xvec")
         self.prompt = self.base.create_voice_clone_prompt(ref_audio=reference, ref_text="", x_vector_only_mode=True)
+        # Stop / a starting translation end a clip mid-generation: the talker runs once per audio frame, and a
+        # check before each run raises (qwen_tts passes no stopping criteria through to generate)
+        talker = getattr(getattr(self.base, "model", None), "talker", None)
+        if talker is not None and hasattr(talker, "register_forward_pre_hook"):
+            talker.register_forward_pre_hook(lambda _module, _args: _check_cancelled(_SPEAKING[0]))
 
     def speak(self, text):
         """``(float32 mono samples, sample rate)``."""
@@ -185,8 +221,10 @@ class _Voice:
                     text=text, language=language, chunk_size=setup.LOCAL_CHUNK_STEPS,
                     voice_clone_prompt=self.prompt):
                 pieces.append(_mono(audio))
+                _check_cancelled(_SPEAKING[0])
             return (np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)), int(rate)
-        wavs, rate = self.base.generate_voice_clone(text=text, language=language, voice_clone_prompt=self.prompt)
+        wavs, rate = self.base.generate_voice_clone(text=text, language=language, voice_clone_prompt=self.prompt,
+                                                    max_new_tokens=frame_cap(text))
         audio = wavs[0] if isinstance(wavs, (list, tuple)) else wavs
         return _mono(audio), int(rate)
 
@@ -266,9 +304,15 @@ def synthesize(text, output_path, model_id=setup.LOCAL_DEFAULT_MODEL, voice=setu
     if not model_installed(model_id) and factory is None:
         raise RuntimeError(f"The local voice model {model_id} is not downloaded: start read-aloud in the reader and "
                            "choose \"Install the local Halgakos voice\".")
+    token = _CANCELS[0]
     with _LOCK, _AllCores():
+        _check_cancelled(token)   # stopped while it waited for the model
         started = time.time()
-        samples, rate = _voice(model_id, factory).speak(text)
+        _SPEAKING[0] = token
+        try:
+            samples, rate = _voice(model_id, factory).speak(text)
+        finally:
+            _SPEAKING[0] = None
     path = write_wav(output_path, samples, rate)
     try:
         print(f"🔊 Local Halgakos voice: {len(text):,} chars -> {len(samples) / max(1, rate):.1f} s of audio "

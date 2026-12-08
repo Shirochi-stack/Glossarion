@@ -299,6 +299,19 @@ def local_voice_module():
     return importlib.import_module(LOCAL_ENGINE_MODULE)
 
 
+def interrupt_local_voice(reason="Read-aloud stopped: a translation started.") -> bool:
+    """A translation / glossary run takes the computer back from the local voice: the clip it is generating stops
+    and read-aloud ends with ``reason``. Nothing happens (and nothing is imported) when the voice never ran."""
+    module = sys.modules.get(LOCAL_ENGINE_MODULE)
+    if module is None or not getattr(module, "_VOICES", None):
+        return False
+    try:
+        module.cancel(reason)
+        return True
+    except Exception:
+        return False
+
+
 def _torch_version() -> str:
     try:
         import importlib.metadata as metadata

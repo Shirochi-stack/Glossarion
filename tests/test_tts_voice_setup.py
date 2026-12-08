@@ -237,6 +237,86 @@ def test_the_local_engine_writes_a_wav_with_the_bundled_clip(tmp_path):
     engine.unload()
 
 
+def test_a_clip_is_capped_near_the_length_of_its_words():
+    import halgakos_local_voice as engine
+    assert engine.frame_cap('001') < 3 * 12                              # "001" may not run on for a minute
+    assert engine.frame_cap('가' * 60) > engine.frame_cap('a' * 60)       # hangul reads slower than Latin
+    assert engine.frame_cap('a' * 150) / 12 < 25                          # 150 Latin characters: at most ~20 s
+
+
+def test_cancel_stops_the_clip_being_generated_and_the_ones_waiting(tmp_path):
+    import threading
+    import halgakos_local_voice as engine
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowVoice(FakeVoice):
+        def speak(self, text):
+            entered.set()
+            while not release.is_set():                                   # the talker's per-frame check
+                engine._check_cancelled(engine._SPEAKING[0])
+                release.wait(0.01)
+            return super().speak(text)
+
+    engine.unload()
+    errors = []
+
+    def run(name):
+        try:
+            engine.synthesize('Hello.', str(tmp_path / f'{name}.wav'), factory=SlowVoice)
+        except engine.Cancelled as exc:
+            errors.append(str(exc))
+
+    first = threading.Thread(target=run, args=('a',))
+    first.start()
+    assert entered.wait(5)
+    waiting = threading.Thread(target=run, args=('b',))                  # queued behind the model lock
+    waiting.start()
+    threading.Event().wait(0.3)                                          # it is waiting for the model by now
+    try:
+        assert setup.interrupt_local_voice('Read-aloud stopped: a translation started.')
+        first.join(5)
+        waiting.join(5)
+    finally:
+        release.set()
+    assert errors == ['Read-aloud stopped: a translation started.'] * 2
+    engine.unload()
+    assert not setup.interrupt_local_voice()                              # no voice loaded: nothing to stop
+
+
+def test_stop_cancels_a_synth_that_computes_here(tmp_path):
+    import threading
+    import tts_core
+    stopped = []
+
+    def synth(text, out):
+        threading.Event().wait(0.2)
+        with open(out, 'wb') as handle:
+            handle.write(b'x')
+
+    synth.cancel = lambda: stopped.append(True)
+
+    class Player:
+        def play(self, path, rate):
+            pass
+
+        def pause(self):
+            pass
+
+        def resume(self):
+            pass
+
+        def stop(self):
+            pass
+
+    read = tts_core.ReadAloud(Player(), cache_dir=str(tmp_path / 'c'))
+    read.configure(synth, {'ok': True, 'voice': 'v', 'model': 'm'})
+    read.load('<html><body><p>Words.</p></body></html>')
+    read.start()
+    read.stop()
+    assert stopped == [True]
+    read.close()
+
+
 def test_the_local_engine_settings_mirror_halgakos_ai():
     import halgakos_local_voice as engine
     assert setup.LOCAL_CLONE_MODE == 'xvec' and setup.LOCAL_CHUNK_STEPS == 12
