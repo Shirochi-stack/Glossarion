@@ -83,6 +83,14 @@ def _job(operation: str, function: Callable[[Callable[[str], None]], Any]):
 
 _count = hf.count_text
 
+#: the model type toggles (checked: highlighted like the dialog's selection)
+TYPE_BUTTON_STYLE = """
+    QPushButton { background-color: #2d2d2d; color: #c8c8c8; border: 1px solid #4a5568; border-radius: 3px;
+                  padding: 4px 10px; }
+    QPushButton:hover { border-color: #5a9fd4; }
+    QPushButton:checked { background-color: #2f5f8f; color: white; border-color: #5a9fd4; font-weight: bold; }
+"""
+
 
 class _SortItem(QTreeWidgetItem):
     """Numeric columns sort by their number (stored in UserRole), not their text."""
@@ -115,7 +123,7 @@ class HfSearchDialog(QDialog):
     FILE_COLUMNS = ("Quant", "Size", "Fit on this PC", "File")
 
     def __init__(self, parent=None, on_use: Optional[Callable[[str], Any]] = None, query: str = "",
-                 auto_search: bool = True):
+                 auto_search: bool = True, kinds: Any = hf.DEFAULT_TYPES):
         super().__init__(parent)
         self.setWindowTitle("Search Hugging Face")
         self.setStyleSheet(DIALOG_STYLE)
@@ -126,7 +134,7 @@ class HfSearchDialog(QDialog):
         self._detail_cancel = threading.Event()
         self._prefetch_cancel = threading.Event()
         self._generation = 0
-        self._next_url: Optional[str] = None
+        self._next_urls: tuple = ()  # the next page of each searched type
         self._listings: dict = {}  # repo -> hf.RepoFiles
         self._listing_errors: dict = {}  # repo -> message
         self._models: dict = {}  # repo -> hf.HfModel
@@ -136,6 +144,7 @@ class HfSearchDialog(QDialog):
         self._hardware: dict = {}
         self._searched: Optional[tuple] = None  # (query, sort) of the last search started
         self._build(query)
+        self.set_kinds(kinds, search=False)
         self.resize(1280, 620)
         self._start(_job("hardware", self._hardware_task))
         if auto_search:
@@ -163,14 +172,18 @@ class HfSearchDialog(QDialog):
         self._typing_timer.timeout.connect(self._typing_paused)
         self.query_edit.textEdited.connect(lambda _text: self._typing_timer.start())
         row.addWidget(self.query_edit, 1)
-        self.type_combo = QComboBox()
-        for key, label, _tag in hf.MODEL_TYPES:
-            self.type_combo.addItem(label, key)
-        self.type_combo.setToolTip("Text, vision, voice or image models (Hugging Face's task tag)")
-        style_combo(self.type_combo)
-        self.type_combo.setMinimumWidth(110)
-        self.type_combo.currentIndexChanged.connect(lambda _i: self.search())
-        row.addWidget(self.type_combo)
+        # model types: any number checked (none: every type); each change searches
+        self.type_buttons: dict = {}
+        for key, label, tag in hf.MODEL_TYPES:
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setToolTip(f"Show {label.lower()} models (Hugging Face task: {tag}). Check several to "
+                              "combine them; none checked shows every type.")
+            button.setStyleSheet(TYPE_BUTTON_STYLE)
+            button.toggled.connect(lambda _on: self._types_changed())
+            self.type_buttons[key] = button
+            row.addWidget(button)
         self.sort_combo = QComboBox()
         for key, label, _field in hf.SORTS:
             self.sort_combo.addItem(label, key)
@@ -313,7 +326,7 @@ class HfSearchDialog(QDialog):
             if error:
                 if not isinstance(error, str) or error != "Cancelled":
                     self.status_label.setText(f"⚠ {error}")
-                self.more_button.setEnabled(bool(self._next_url))
+                self.more_button.setEnabled(bool(self._next_urls))
                 return
             self._add_page(result, append=kind == "more")
             return
@@ -337,6 +350,25 @@ class HfSearchDialog(QDialog):
 
     # ---- search --------------------------------------------------------------------------------
 
+    def kinds(self) -> tuple:
+        """The checked model types, in ``hf.MODEL_TYPES`` order (empty: every type)."""
+        return tuple(key for key, button in self.type_buttons.items() if button.isChecked())
+
+    def set_kinds(self, kinds: Any, search: bool = True) -> None:
+        """Check exactly ``kinds``; searches again when that changed what is checked (and ``search``)."""
+        wanted = set(kinds or ())
+        if wanted == set(self.kinds()):
+            return
+        for key, button in self.type_buttons.items():
+            blocked = button.blockSignals(True)
+            button.setChecked(key in wanted)
+            button.blockSignals(blocked)
+        if search:
+            self.search()
+
+    def _types_changed(self) -> None:
+        self.search()
+
     def search(self) -> None:
         """Start a new search (cancels the running one and the size lookups of the old results)."""
         self._search_cancel.set()
@@ -346,12 +378,12 @@ class HfSearchDialog(QDialog):
         self._prefetch = []
         self._typing_timer.stop()
         self._generation += 1
-        self._next_url = None
+        self._next_urls = ()
         self.more_button.setEnabled(False)
         query = self.query_edit.text().strip()
         sort = self.sort_combo.currentData() or "downloads"
-        kind = self.type_combo.currentData() or "all"
-        self._searched = (query, sort, kind)
+        kinds = self.kinds()
+        self._searched = (query, sort, kinds)
         self._start_search_animation()
         self._match_sort(sort)
         self.status_label.setText(f"Searching Hugging Face for “{query}”…" if query
@@ -359,14 +391,14 @@ class HfSearchDialog(QDialog):
         cancel = self._search_cancel
 
         def task(_progress):
-            return hf.search_models(query, sort=sort, cancel=cancel, kind=kind)
+            return hf.search_types(query, kinds=kinds, sort=sort, cancel=cancel)
 
-        self._start(_job(("search", self._generation, (query, sort, kind)), task))
+        self._start(_job(("search", self._generation, (query, sort, kinds)), task))
 
     def _typing_paused(self) -> None:
         """Typing stopped: search for the new text (nothing when it is what was searched last)."""
         if (self.query_edit.text().strip(), self.sort_combo.currentData() or "downloads",
-                self.type_combo.currentData() or "all") != self._searched:
+                self.kinds()) != self._searched:
             self.search()
 
     def _tick_search_animation(self) -> None:
@@ -405,14 +437,15 @@ class HfSearchDialog(QDialog):
             self.results.sortByColumn(column, Qt.DescendingOrder)
 
     def load_more(self) -> None:
-        if not self._next_url:
+        if not self._next_urls:
             return
-        url, cancel = self._next_url, self._search_cancel
+        urls, cancel = self._next_urls, self._search_cancel
+        sort = self.sort_combo.currentData() or "downloads"
         self.more_button.setEnabled(False)
         self.status_label.setText("Loading more…")
 
         def task(_progress):
-            return hf.search_models(next_url=url, cancel=cancel)
+            return hf.search_more(urls, sort=sort, cancel=cancel)
 
         self._start(_job(("more", self._generation, None), task))
 
@@ -429,8 +462,8 @@ class HfSearchDialog(QDialog):
             self.results.addTopLevelItem(self._result_item(model))
             self._prefetch.append(model.repo)
         self.results.setSortingEnabled(sorting)
-        self._next_url = page.next_url
-        self.more_button.setEnabled(bool(page.next_url))
+        self._next_urls = tuple(page.next_urls or ((page.next_url,) if page.next_url else ()))
+        self.more_button.setEnabled(bool(self._next_urls))
         total = self.results.topLevelItemCount()
         self.status_label.setText(f"{total} repositories" + (" · more available" if page.next_url else "")
                                   if total else "No GGUF repositories of that type match that search.")
@@ -658,16 +691,19 @@ def _use_target(owner: Any, on_use: Optional[Callable[[str], Any]]) -> Callable[
 
 
 def open_hf_search(owner: Any, parent=None, query: str = "",
-                   on_use: Optional[Callable[[str], Any]] = None) -> "HfSearchDialog":
+                   on_use: Optional[Callable[[str], Any]] = None, kinds: Any = None) -> "HfSearchDialog":
     """Open the search as a normal window, like the Progress Manager (it never blocks the other windows; a second
     call brings the open one to the front). "Use with Ollama" puts the model in the main window's model field
     (``owner.model_combo``), or hands it to ``on_use`` (a key pool's own model field). Opened from a modal window
-    (the welcome dialog), that window owns it, so it is not blocked. Returns the dialog."""
+    (the welcome dialog), that window owns it, so it is not blocked. ``kinds``: the model types it starts with
+    (``hf.types_for_pool``; default text and vision); an open search switches to them. Returns the dialog."""
+    kinds = tuple(kinds) if kinds is not None else hf.DEFAULT_TYPES
     existing = getattr(owner, "_hf_search_dialog", None)
     if existing is not None:
         try:
             if existing.isVisible():
                 existing.on_use = _use_target(owner, on_use)  # the field it was opened from this time
+                existing.set_kinds(kinds)
                 existing.setWindowState((existing.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
                 existing.raise_()
                 existing.activateWindow()
@@ -677,7 +713,7 @@ def open_hf_search(owner: Any, parent=None, query: str = "",
 
     use = _use_target(owner, on_use)
     host = parent if parent is not None else (QApplication.activeModalWidget() or owner)
-    dialog = HfSearchDialog(host if isinstance(host, QWidget) else None, on_use=use, query=query)
+    dialog = HfSearchDialog(host if isinstance(host, QWidget) else None, on_use=use, query=query, kinds=kinds)
     try:
         icon = getattr(owner, "windowIcon", None)
         if callable(icon):

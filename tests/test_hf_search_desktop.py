@@ -604,9 +604,11 @@ def test_welcome_page_lets_the_welcome_gradient_through(qapp):
 
 def test_voice_models_are_listed_but_ollama_cannot_use_them(qapp, hub):
     dialog = hsd.HfSearchDialog(None, auto_search=False)
-    dialog.type_combo.setCurrentIndex(dialog.type_combo.findData("voice"))  # searches by itself
+    assert dialog.kinds() == ("text", "vision")                         # what Ollama runs, by default
+    dialog.set_kinds(("voice",))                                          # searches by itself
     assert wait_for(lambda: dialog.results.topLevelItemCount() == 1)
-    assert dialog.selected_repo() == "someone/tts-GGUF" and dialog._searched[2] == "voice"
+    assert dialog.selected_repo() == "someone/tts-GGUF" and dialog._searched[2] == ("voice",)
+    assert [k for k, b in dialog.type_buttons.items() if b.isChecked()] == ["voice"]
     assert wait_for(lambda: dialog.selected_file() is not None)
     assert not dialog.use_button.isEnabled()
     assert "text and vision models only" in dialog.use_button.toolTip()
@@ -627,7 +629,9 @@ def test_every_pool_has_search_hugging_face_beside_its_region_field(qapp, monkey
     combo.setEditable(True)
     combo.setCurrentText("gpt-5.4")
     region = QLineEdit("us-east5")
-    row = mkm.MultiAPIKeyDialog._region_with_hf_search(manager, region, combo)
+    manager._open_pool_hf_search = (lambda combo, pool=None:
+                                    mkm.MultiAPIKeyDialog._open_pool_hf_search(manager, combo, pool))
+    row = mkm.MultiAPIKeyDialog._region_with_hf_search(manager, region, combo, "tts")
     button = combo._hf_search_button
     assert button.parent() is row and region.parent() is row and button.isEnabled()
     button.click()
@@ -637,8 +641,10 @@ def test_every_pool_has_search_hugging_face_beside_its_region_field(qapp, monkey
         assert combo.currentText() == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"   # this pool's field
         assert owner.model_combo.currentText() != combo.currentText()      # not the main window's
         assert statuses and "ollamapull/hf.co/a/b-GGUF:Q4_K_M" in statuses[-1]
-        # the main window opening the same window points it back at the main model field
+        assert dialog.kinds() == ("voice",)                               # opened from Audio/TTS
+        # the main window opening the same window points it back at the main model field (text + vision)
         assert hsd.open_hf_search(owner) is dialog
+        assert dialog.kinds() == ("text", "vision")
         dialog.on_use("ollamapull/hf.co/c/d-GGUF:Q8_0")
         assert owner.model_combo.currentText() == "ollamapull/hf.co/c/d-GGUF:Q8_0"
         assert combo.currentText() == "ollamapull/hf.co/a/b-GGUF:Q4_K_M"
@@ -650,3 +656,17 @@ def test_every_pool_has_search_hugging_face_beside_its_region_field(qapp, monkey
         combo.deleteLater()
     source = (Path(mkm.__file__)).read_text(encoding="utf-8")
     assert source.count("self._region_with_hf_search(") == 4   # Translation, Fallback, Glossary, dedicated pools
+
+def test_type_toggles_combine_and_none_checked_searches_every_type(qapp, hub):
+    hub.typed.append(hf_model_entry := {"id": "someone/vl-GGUF", "author": "someone", "downloads": 700,
+                                        "likes": 2, "pipeline_tag": "image-text-to-text", "tags": ["gguf"]})
+    dialog = hsd.HfSearchDialog(None, auto_search=False)
+    dialog.search()
+    assert wait_for(lambda: dialog.results.topLevelItemCount() == 4)      # text + vision merged
+    assert "someone/vl-GGUF" in _shown_repos(dialog)
+    dialog.type_buttons["text"].setChecked(False)                          # vision only
+    assert wait_for(lambda: _shown_repos(dialog) == ["someone/vl-GGUF"])
+    dialog.type_buttons["vision"].setChecked(False)                        # none: every type
+    assert wait_for(lambda: dialog.results.topLevelItemCount() == 3 and dialog._searched[2] == ())
+    assert hf_model_entry["id"] not in _shown_repos(dialog)                # the untyped page has no extras
+    assert wait_for(lambda: not dialog._jobs)

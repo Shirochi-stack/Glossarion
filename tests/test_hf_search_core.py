@@ -59,16 +59,20 @@ class FakeHub:
                     return self._reply(hub.status, {"error": "nope"})
                 if parts.path == "/api/models":
                     query = parse_qs(parts.query)
-                    if "pipeline_tag" in query:
-                        tag = query["pipeline_tag"][0]
-                        return self._reply(200, [e for e in hub.pages[0] + hub.typed
-                                                 if isinstance(e, dict) and e.get("pipeline_tag") == tag])
-                    page = 1 if "cursor" in query else 0
+                    tag = query.get("pipeline_tag", [None])[0]
+
+                    def keep(entry):  # a type filter keeps that task's models only
+                        return tag is None or (isinstance(entry, dict) and entry.get("pipeline_tag") == tag)
+
+                    if "cursor" in query:
+                        return self._reply(200, [e for e in hub.pages[1] if keep(e)])
                     headers = {}
-                    if page == 0:
-                        link = hub.next_link or f"{hub.url}/api/models?cursor=p2&filter=gguf"
+                    if any(keep(e) for e in hub.pages[1]):
+                        link = hub.next_link or (f"{hub.url}/api/models?cursor=p2&filter=gguf"
+                                                 + (f"&pipeline_tag={tag}" if tag else ""))
                         headers["Link"] = f'<{link}>; rel="next"'
-                    return self._reply(200, hub.pages[page], headers)
+                    first = hub.pages[0] + (hub.typed if tag else [])
+                    return self._reply(200, [e for e in first if keep(e)], headers)
                 if parts.path.endswith("/revision/main"):
                     return self._reply(200, {"sha": "abc123"})
                 if "/tree/" in parts.path:
@@ -272,7 +276,7 @@ def test_a_split_gguf_counts_all_its_shards(hub):
 
 def test_the_type_filter_asks_for_the_task_tag_and_says_what_ollama_cannot_run(hub):
     # owner 2026-12-08: "filter between text, voice, vision, and image models"
-    assert [key for key, _label, _tag in hf.MODEL_TYPES] == ["all", "text", "vision", "voice", "image"]
+    assert [key for key, _label, _tag in hf.MODEL_TYPES] == ["text", "vision", "voice", "image"]
     tags = {kind: parse_qs(urlsplit(hf.search_url("x", kind=kind)).query).get("pipeline_tag")
             for kind in ("all", "text", "vision", "voice", "image", "bogus")}
     assert tags == {"all": None, "text": ["text-generation"], "vision": ["image-text-to-text"],
@@ -282,3 +286,28 @@ def test_the_type_filter_asks_for_the_task_tag_and_says_what_ollama_cannot_run(h
     assert hf.ollama_cannot_run("text-generation") == "" and hf.ollama_cannot_run("image-text-to-text") == ""
     assert "text-to-speech" in hf.ollama_cannot_run("text-to-speech")
     assert "image generation" in hf.ollama_cannot_run("text-to-image")
+
+def test_several_types_are_one_request_each_merged_in_the_chosen_order(hub):
+    # owner 2026-12-08: "i want to be able to select multiple" (Hugging Face filters one task per request)
+    hub.typed.append(_model("someone/vl-GGUF", 700, 2, pipeline_tag="image-text-to-text"))
+    page = hf.search_types("", kinds=("text", "vision", "text", "bogus"), sort="downloads")
+    tags = [parse_qs(urlsplit(r).query).get("pipeline_tag") for r in hub.requests]
+    assert tags == [["text-generation"], ["image-text-to-text"]]
+    assert [m.repo for m in page.results] == ["unsloth/Qwen3.5-2B-GGUF", "someone/vl-GGUF", "bartowski/gated-GGUF",
+                                              "ggml-org/tiny-GGUF"]
+    assert len(page.next_urls) == 1 and "pipeline_tag=text-generation" in page.next_urls[0]  # vision: no page 2
+    more = hf.search_more(page.next_urls, sort="downloads")
+    assert [m.repo for m in more.results] == ["someone/second-page-GGUF"] and more.next_urls == ()
+    # none checked: every type, one request without a task
+    hub.requests.clear()
+    every = hf.search_types("", kinds=())
+    assert "pipeline_tag" not in parse_qs(urlsplit(hub.requests[0]).query) and len(every.next_urls) == 1
+
+
+def test_the_starting_types_follow_the_pool():
+    assert hf.types_for_pool(None) == hf.DEFAULT_TYPES == ("text", "vision")      # the main window
+    assert hf.types_for_pool("main") == hf.types_for_pool("glossary") == ("text", "vision")
+    assert hf.types_for_pool("tts") == ("voice",) and hf.types_for_pool("inpainter") == ("image",)
+    assert hf.types_for_pool("qa_scan") == ("vision",)
+    import key_pool_service
+    assert set(hf.POOL_TYPES) <= set(key_pool_service.POOL_IDS)

@@ -40,7 +40,8 @@ __all__ = [
     "HF_ENDPOINT", "HfCancelled", "HfError", "HfFile", "HfModel", "HfRef", "PROJECTOR_ORDER", "QUANT_ORDER", "RepoFiles", "SORTS",
     "SearchPage", "fit_hint", "is_projector_name", "list_files", "list_repo", "ollama_ref", "parse_ref", "pick_file",
     "pick_projector", "quant_label", "repo_url", "resolve_url", "search_models", "search_url",
-    "MODEL_TYPES", "model_type_tag", "ollama_cannot_run",
+    "MODEL_TYPES", "DEFAULT_TYPES", "POOL_TYPES", "model_type_tag", "ollama_cannot_run", "search_more",
+    "search_types", "types_for_pool",
     "size_range", "size_text",
 ]
 
@@ -405,9 +406,9 @@ SORTS = (
     ("likes", "Most likes", "likes"),
     ("updated", "Recently updated", "lastModified"),
 )
-#: (key, label, Hugging Face ``pipeline_tag``): the model types the search screens filter by ("" = every type)
+#: (key, label, Hugging Face ``pipeline_tag``): the model types the search screens filter by (several may be
+#: checked; none checked searches every type)
 MODEL_TYPES = (
-    ("all", "All types", ""),
     ("text", "Text", "text-generation"),
     ("vision", "Vision", "image-text-to-text"),
     ("voice", "Voice", "text-to-speech"),
@@ -419,6 +420,17 @@ _NOT_FOR_OLLAMA = {
     "automatic-speech-recognition": "a speech recognition model", "audio-to-audio": "an audio model",
     "text-to-image": "an image generation model", "image-to-image": "an image generation model",
 }
+
+
+#: the types a search opened from the main window (and most key pools) starts with: what Ollama can run
+DEFAULT_TYPES = ("text", "vision")
+#: key pools whose models are of another type (``key_pool_service`` pool ids)
+POOL_TYPES = {"qa_scan": ("vision",), "inpainter": ("image",), "tts": ("voice",)}
+
+
+def types_for_pool(pool: Any = None) -> tuple:
+    """The types the search starts with when opened from key pool ``pool`` (None: the main window)."""
+    return POOL_TYPES.get(str(pool or ""), DEFAULT_TYPES)
 
 
 def model_type_tag(kind: str) -> str:
@@ -466,9 +478,11 @@ class HfModel:
 
 @dataclasses.dataclass(frozen=True)
 class SearchPage:
-    """One page of results; ``next_url`` fetches the page after it (None on the last page)."""
+    """One page of results; ``next_url`` fetches the page after it (None on the last page). A search over
+    several types has one next page per type: ``next_urls`` (``search_more``)."""
     results: tuple
     next_url: Optional[str] = None
+    next_urls: tuple = ()
 
 
 def count_int(value: Any) -> int:
@@ -539,6 +553,47 @@ def search_models(query: str = "", *, sort: str = "downloads", limit: int = SEAR
         raise HfError("Hugging Face sent an unreadable answer")
     results = tuple(m for m in (_model_from_json(e) for e in entries) if m is not None)
     return SearchPage(results, _next_link(getattr(response, "headers", {}) or {}, "/api/models?"))
+
+
+#: how merged results of several types are ordered (``SORTS`` key -> ``HfModel`` attribute, largest first)
+_MERGE_ORDER = {"downloads": "downloads", "likes": "likes", "updated": "last_modified", "trending": "trending"}
+
+
+def _merge(pages, sort: str) -> SearchPage:
+    seen, results = set(), []
+    for page in pages:
+        for model in page.results:
+            if model.repo not in seen:
+                seen.add(model.repo)
+                results.append(model)
+    attribute = _MERGE_ORDER.get(sort, "downloads")
+    results.sort(key=lambda m: getattr(m, attribute) or 0 if attribute != "last_modified"
+                 else (m.last_modified or m.created_at or ""), reverse=True)
+    urls = tuple(page.next_url for page in pages if page.next_url)
+    return SearchPage(tuple(results), urls[0] if urls else None, urls)
+
+
+def search_types(query: str = "", *, kinds: Any = (), sort: str = "downloads", limit: int = SEARCH_LIMIT,
+                 session: Any = None, cancel: Any = None) -> SearchPage:
+    """``search_models`` over several ``MODEL_TYPES`` at once. Hugging Face filters by one task per request,
+    so each checked type is one request, and the answers are merged (no duplicates) in ``sort`` order. None
+    checked: every type, one request in Hugging Face's own order."""
+    kinds = [k for k in dict.fromkeys(kinds or ()) if model_type_tag(k)]
+    if len(kinds) <= 1:
+        page = search_models(query, sort=sort, limit=limit, session=session, cancel=cancel,
+                             kind=kinds[0] if kinds else "all")
+        return SearchPage(page.results, page.next_url, (page.next_url,) if page.next_url else ())
+    return _merge([search_models(query, sort=sort, limit=limit, session=session, cancel=cancel, kind=kind)
+                   for kind in kinds], sort)
+
+
+def search_more(next_urls: Any, *, sort: str = "downloads", session: Any = None, cancel: Any = None) -> SearchPage:
+    """The next page of every type a ``search_types`` page has more of, merged the same way."""
+    urls = [u for u in (next_urls or ()) if u]
+    if len(urls) == 1:
+        page = search_models(next_url=urls[0], session=session, cancel=cancel)
+        return SearchPage(page.results, page.next_url, (page.next_url,) if page.next_url else ())
+    return _merge([search_models(next_url=u, session=session, cancel=cancel) for u in urls], sort)
 
 
 # ---- describing a listing --------------------------------------------------------------------------
