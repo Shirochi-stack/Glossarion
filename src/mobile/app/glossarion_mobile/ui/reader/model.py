@@ -221,7 +221,7 @@ CUSTOM_THEMES_KEY = "epub_reader_custom_themes"
 #: Prefs ``reader_prefs``: the theme circles picked last, newest first (``style_token``), for the card's row.
 RECENT_STYLES_KEY = "recent_styles"
 MAX_RECENT_STYLES = 8
-MAX_CUSTOM_THEMES = 40
+MAX_CUSTOM_THEMES = 40  # = interactive_css_presets.MAX_CUSTOM_THEMES (custom_themes caps the list there)
 READER_PREFS_VERSION = 2  # 2: tap-zone paging became opt-in (see ``migrate_reader_prefs``)
 BASE_FONT_SIZE = 14  # pt; the text-size control shows the size as a percent of this (14 pt = 100 %)
 #: One page turn's slide (the paged page, and a chapter page entering from the side it was turned from).
@@ -511,71 +511,31 @@ def theme_dark(theme: Mapping[str, Any]) -> bool:
     return colour_is_dark((theme or {}).get("bg") if isinstance(theme, Mapping) else None)
 
 
-def _theme_name(value: Any) -> str:
-    return " ".join(str(value or "").split())[:40]
-
-
 def unique_theme_name(names: Sequence[str], base: str = "Custom") -> str:
-    """``base``, else ``base 2``, ``base 3``… (case-insensitive against ``names``)."""
-    taken = {str(n).casefold() for n in names}
-    base = _theme_name(base) or "Custom"
-    if base.casefold() not in taken:
-        return base
-    number = 2
-    while f"{base} {number}".casefold() in taken:
-        number += 1
-    return f"{base} {number}"
+    """``base``, else ``base 2``, ``base 3``… (case-insensitive against ``names``; shared with the desktop reader)."""
+    return _presets().unique_theme_name(names, base)
 
 
 def custom_themes(value: Any, builtin_names: Sequence[str] = ()) -> list:
-    """The stored ``epub_reader_custom_themes`` list, cleaned: ``[{"name", "bg", "fg", "link", "dark", "custom"}]``
-    with readable colours, unique names (a name the built-in themes use gets a number) and at most
-    ``MAX_CUSTOM_THEMES``. Anything unreadable is dropped (an older or newer build's value never breaks the Reader)."""
-    out: list = []
-    names = list(builtin_names)
-    for item in value if isinstance(value, (list, tuple)) else ():
-        if not isinstance(item, Mapping):
-            continue
-        bg = (_hex_colour(item.get("bg")) or "")[:7]
-        if not bg:
-            continue
-        fg = (_hex_colour(item.get("fg")) or _contrast(bg))[:7]
-        link = (_hex_colour(item.get("link")) or fg)[:7]
-        name = unique_theme_name(names, _theme_name(item.get("name")) or "Custom")
-        names.append(name)
-        dark = bool(item["dark"]) if "dark" in item else colour_is_dark(bg)
-        out.append({"name": name, "bg": bg, "fg": fg, "link": link, "heading": fg, "dark": dark, "custom": True,
-                    **theme_surfaces(bg)})
-        if len(out) >= MAX_CUSTOM_THEMES:
-            break
-    return out
-
-
-#: How far a custom theme's code background and border (also the scrollbar thumb) move from its page colour.
-CODE_BG_SHIFT = 0.05
-BORDER_SHIFT = 0.14
+    """The stored ``epub_reader_custom_themes`` list, cleaned (``interactive_css_presets.custom_themes``, which the
+    desktop reader's Aa panel uses too)."""
+    return _presets().custom_themes(value, builtin_names)
 
 
 def theme_surfaces(bg: str) -> dict:
-    """``code_bg`` / ``border`` for a custom theme, from its page colour (lighter on a dark page, darker on a light
-    one), so ``set_theme`` never fills them from the built-in Dark theme on a light custom page."""
-    page = (_hex_colour(bg) or "#1e1e1e")[:7]
-    target = 255 if colour_is_dark(page) else 0
-    return {"code_bg": _mix(page, target, CODE_BG_SHIFT), "border": _mix(page, target, BORDER_SHIFT)}
+    """``code_bg`` / ``border`` for a custom theme, from its page colour (``interactive_css_presets``)."""
+    return _presets().theme_surfaces(bg)
 
 
 def stored_custom_themes(themes: Sequence[Mapping[str, Any]]) -> list:
     """What goes to config.json for the custom themes (``custom_themes`` reads it back)."""
-    return [{"name": str(t.get("name") or ""), "bg": str(t.get("bg") or ""), "fg": str(t.get("fg") or ""),
-             "link": str(t.get("link") or ""), "dark": bool(t.get("dark"))}
-            for t in themes if isinstance(t, Mapping) and t.get("custom")]
+    return _presets().stored_custom_themes(themes)
 
 
 def theme_list(builtin: Sequence[Mapping[str, Any]], custom: Any) -> list:
     """Every colour theme in index order: the built-in ``READER_THEMES``, then the user's own (``custom_themes``);
-    ``epub_reader_theme`` indexes this list (a desktop without the custom themes falls back to its first theme)."""
-    base = [dict(t) for t in builtin or ()]
-    return base + custom_themes(custom, [str(t.get("name") or "") for t in base])
+    ``epub_reader_theme`` indexes this list, on the desktop reader too."""
+    return _presets().theme_list(builtin, custom)
 
 
 def theme_change(index: int) -> dict:

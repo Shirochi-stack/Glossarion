@@ -110,6 +110,13 @@ READER_MOVED = (
 _QURL_SCHEME = ("QUrl(src).scheme().lower()", "_url_scheme(src)")
 #: Documented Qt replacements inside moved methods: (mixin, member) -> [(old, new)].
 METHOD_EDITS = {
+    # the desktop reader's colour themes include the reader's own (interactive_css_presets.theme_list)
+    ("ReaderDocMixin", "_get_theme"): [(
+        "idx = self._theme_index if 0 <= self._theme_index < len(_READER_THEMES) else 0\n"
+        "    return _READER_THEMES[idx]",
+        "themes = getattr(self, '_theme_list', None) or _READER_THEMES\n"
+        "    idx = self._theme_index if 0 <= self._theme_index < len(themes) else 0\n"
+        "    return themes[idx]")],
     ("ReaderImagePreloadMixin", "run"): [_QURL_SCHEME],
     ("ReaderDocMixin", "_process_html"): [
         ("QUrl.fromLocalFile(warmed_path).toString()", "self._reader_file_url(warmed_path)"),
@@ -173,7 +180,8 @@ READER_DIALOG_CHANGED = {"_finalize_post_load", "_render_current", "_open_google
 #: Members the Qt reader added after the move: the Qt file URL, the Aa settings panel and the Interactive style choice.
 READER_DIALOG_ADDED = {"_reader_file_url", "_build_settings_panel", "_fill_style_combo", "_sync_style_controls",
                        "_on_theme_picked", "_on_style_preset_changed", "_set_style_preset",
-                       "_toggle_settings_panel", "_chrome_palette", "_chrome_widgets", "_apply_chrome_style"}
+                       "_toggle_settings_panel", "_chrome_palette", "_chrome_widgets", "_apply_chrome_style",
+                       "_rebuild_theme_buttons", "_open_custom_theme_dialog"}
 
 
 # =============================================================================================

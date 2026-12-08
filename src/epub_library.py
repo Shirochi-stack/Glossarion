@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QMessageBox, QSizePolicy, QToolButton,
     QApplication, QMenu, QComboBox, QStackedWidget, QStyledItemDelegate,
     QStyle, QStyleOptionViewItem, QLayout, QFormLayout, QDialogButtonBox,
-    QPlainTextEdit
+    QPlainTextEdit, QColorDialog
 )
 from PySide6.QtCore import Qt, QSize, QRect, QRectF, Signal, Slot, QThread, QTimer, QSizeF, QPoint, QPointF, QUrl, QEventLoop, QAbstractAnimation, QPropertyAnimation, QEasingCurve, QBuffer, QByteArray, QIODevice
 from PySide6.QtGui import QPixmap, QFont, QFontMetrics, QIcon, QImage, QImageReader, QMovie, QCursor, QShortcut, QKeySequence, QTransform, QTextLayout, QTextOption, QPainter, QColor, QPen
@@ -11511,6 +11511,111 @@ def _colour_dot_icon(bg, fg, size=14):
     return QIcon(pixmap)
 
 
+class _CustomThemeDialog(QDialog):
+    """The reader's own colour theme (the Aa panel's ⋯; the mobile reader's Themes page editor): a name, Background /
+    Text / Links colours (``QColorDialog``) and "Use dark interface". Its values are a theme as
+    ``interactive_css_presets.custom_themes`` stores it; ``deleted`` is set when Delete was pressed."""
+
+    def __init__(self, parent, theme, *, editing=False):
+        super().__init__(parent)
+        self.setWindowTitle("Edit theme" if editing else "New theme")
+        self.setStyleSheet(
+            "QDialog { background-color: #1e1e1e; color: white; }"
+            "QLabel { color: #c0c0d0; font-size: 9pt; background: transparent; }"
+            "QLineEdit { background: #2a2a3e; color: #e0e0e0; border: 1px solid #3a3a5e; border-radius: 4px; "
+            "padding: 4px 8px; font-size: 9pt; }"
+        )
+        self.deleted = False
+        self._colours = {key: str(theme.get(key) or default)
+                         for key, default in (("bg", "#1e1e1e"), ("fg", "#d4d4d4"), ("link", "#6c9bd2"))}
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+        form = QFormLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        self.name_edit = QLineEdit(str(theme.get("name") or "Custom"))
+        self.name_edit.setMaxLength(40)
+        form.addRow("Name", self.name_edit)
+        self._colour_buttons = {}
+        for key, label in (("bg", "Background"), ("fg", "Text"), ("link", "Links")):
+            button = QPushButton()
+            button.setAutoDefault(False)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setFixedSize(120, 28)
+            button.clicked.connect(lambda _checked=False, k=key: self._pick(k))
+            self._colour_buttons[key] = button
+            form.addRow(label, button)
+        layout.addLayout(form)
+        self.dark_check = _create_styled_checkbox("Use dark interface")
+        self.dark_check.setToolTip("Dark bars and panels, like the built-in dark themes")
+        self.dark_check.setChecked(bool(theme.get("dark", True)))
+        layout.addWidget(self.dark_check)
+        self.preview = QLabel("A paragraph in this theme, and <a href='#'>a link</a>.")
+        self.preview.setTextFormat(Qt.RichText)
+        self.preview.setWordWrap(True)
+        layout.addWidget(self.preview)
+        buttons = QHBoxLayout()
+        if editing:
+            delete = QPushButton("🗑 Delete")
+            delete.setAutoDefault(False)
+            delete.clicked.connect(self._delete)
+            buttons.addWidget(delete)
+        buttons.addStretch()
+        cancel = QPushButton("Cancel")
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        self.save_btn = QPushButton("💾 Save")
+        self.save_btn.setAutoDefault(False)
+        self.save_btn.clicked.connect(self._save)
+        buttons.addWidget(self.save_btn)
+        layout.addLayout(buttons)
+        for button in (cancel, self.save_btn) + ((delete,) if editing else ()):
+            button.setStyleSheet(
+                "QPushButton { background: #2a2a3e; border: 1px solid #3a3a5e; border-radius: 4px; color: #e0e0e0; "
+                "font-size: 9pt; padding: 5px 14px; } QPushButton:hover { background: #3a3a5e; }")
+        self._refresh()
+
+    def _pick(self, key):
+        colour = QColorDialog.getColor(QColor(self._colours[key]), self, "Choose a colour")
+        if colour.isValid():
+            self._colours[key] = colour.name()
+            self._refresh()
+
+    def _refresh(self):
+        import interactive_css_presets as presets
+
+        for key, button in self._colour_buttons.items():
+            value = presets.hex_colour(self._colours[key]) or "#808080"
+            button.setText(value)
+            button.setStyleSheet(
+                f"QPushButton {{ background: {value}; color: {presets.contrast(value)}; "
+                "border: 1px solid #55556a; border-radius: 4px; font-size: 9pt; }")
+        self.preview.setStyleSheet(
+            f"QLabel {{ background: {self._colours['bg']}; color: {self._colours['fg']}; padding: 10px; "
+            "border-radius: 4px; font-size: 10pt; }")
+        self.preview.setText(f"A paragraph in this theme, and <a href='#' style='color: {self._colours['link']};'>"
+                             "a link</a>.")
+
+    def theme(self):
+        """The edited theme (name, bg, fg, link, dark)."""
+        return {"name": self.name_edit.text().strip() or "Custom", **self._colours,
+                "dark": self.dark_check.isChecked()}
+
+    def _save(self):
+        try:
+            from qt_widget_helpers import saved_beep
+            saved_beep()
+        except Exception:
+            pass
+        self.accept()
+
+    def _delete(self):
+        self.deleted = True
+        self.accept()
+
+
 class _ReaderSettingsPanel(QFrame):
     """The reader's Aa panel: a popup under the top bar (closes on an outside click). ``closed_at`` lets the Aa
     button tell its own second click (which first closes the popup) from a click that should open it."""
@@ -11655,6 +11760,10 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         self._font_size = self._config.get('epub_reader_font_size', 14)
         self._line_spacing = self._config.get('epub_reader_line_spacing', 1.8)
         self._theme_index = self._config.get('epub_reader_theme', 0)
+        # the colour themes: built-in, then the reader's own (shared with the mobile reader; _get_theme)
+        import interactive_css_presets as _presets
+        self._theme_list = _presets.theme_list(
+            _READER_THEMES, self._config.get(_presets.CUSTOM_THEMES_KEY, []))
         # an interactive style preset forced over the book's own ('' = the book's own; reader_doc)
         self._style_preset = str(self._config.get('epub_reader_style_preset', '') or '').strip()
         self._font_family = self._config.get('epub_reader_font_family', 'Embedded CSS')
@@ -11989,8 +12098,17 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
 
         # Reader settings (the mobile reader's Aa card): page layout, font, size, line spacing,
         # colour theme and interactive style in one panel, where the layout selector used to be.
-        self._settings_btn = self._make_toolbar_btn(
-            "Aa", "Reader settings: layout, font, size, line spacing, theme and interactive style", width=40)
+        self._settings_btn = QPushButton("\u2699  Aa")
+        self._settings_btn.setToolTip("Reader settings: layout, font, size, line spacing, theme and interactive style")
+        self._settings_btn.setFixedHeight(26)
+        self._settings_btn.setCursor(Qt.PointingHandCursor)
+        self._settings_btn.setStyleSheet("""
+            QPushButton { background: #2a2a3e; border: 1px solid #3a3a5e; border-radius: 4px;
+                color: #b0b0c0; font-size: 8.5pt; font-weight: bold; padding: 2px 10px; }
+            QPushButton:hover { background: #3a3a5e; color: #e0e0e0; }
+        """)
+        self._settings_btn.setAutoDefault(False)
+        self._settings_btn.setDefault(False)
         self._settings_panel = self._build_settings_panel()
         self._settings_btn.clicked.connect(self._toggle_settings_panel)
         toolbar.addWidget(self._settings_btn)
@@ -12324,7 +12442,7 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         ``_make_toolbar_btn`` button, ``"pill"`` a labelled toggle, ``"combo"`` a dropdown, ``"label"`` a label."""
         out = [(getattr(self, name, None), kind) for name, kind in (
             ("_toc_btn", "icon"), ("_native_toc_btn", "pill"), ("_translate_btn", "pill"),
-            ("_settings_btn", "icon"), ("_raw_btn", "pill"), ("_tts_btn", "icon"),
+            ("_settings_btn", "pill"), ("_raw_btn", "pill"), ("_tts_btn", "icon"),
             ("_font_down_btn", "icon"), ("_font_up_btn", "icon"), ("_font_label", "label"),
             ("_layout_combo", "combo"), ("_font_combo", "combo"), ("_spacing_combo", "combo"),
             ("_style_combo", "combo"), ("_title_lbl", "title"),
@@ -12497,26 +12615,12 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         self._spacing_combo.installEventFilter(self)
         add_row("Line spacing", self._spacing_combo)
 
-        # Colour themes: one circle each, like the mobile card's theme circles
-        themes_row = QWidget()
-        themes_layout = QHBoxLayout(themes_row)
-        themes_layout.setContentsMargins(0, 0, 0, 0)
-        themes_layout.setSpacing(8)
+        # Colour themes: one circle each, like the mobile card's theme circles (_rebuild_theme_buttons fills it
+        # once the style row exists)
+        self._themes_row = QWidget()
+        self._themes_row_layout = _FlowLayout(self._themes_row, horizontal_spacing=8, vertical_spacing=8)
         self._theme_buttons = []
-        for index, theme in enumerate(_READER_THEMES):
-            button = QPushButton("A")
-            button.setCheckable(True)
-            button.setAutoDefault(False)
-            button.setDefault(False)
-            button.setFixedSize(32, 32)
-            button.setCursor(Qt.PointingHandCursor)
-            button.setToolTip(str(theme.get("name") or f"Theme {index + 1}"))
-            button.setStyleSheet(_theme_circle_style(theme.get("bg"), theme.get("fg")))
-            button.clicked.connect(lambda _checked=False, i=index: self._on_theme_picked(i))
-            themes_layout.addWidget(button)
-            self._theme_buttons.append(button)
-        themes_layout.addStretch()
-        add_row("Theme", themes_row)
+        add_row("Theme", self._themes_row)
 
         # Interactive style: the book's own (Interactive Images) or a preset forced over it
         self._style_combo = QComboBox()
@@ -12531,10 +12635,92 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         self._style_combo.activated.connect(
             lambda idx: self._on_style_preset_changed(self._style_combo.itemData(idx) or ""))
         add_row("Interactive style", self._style_combo)
+        self._rebuild_theme_buttons()
 
         grid.setColumnStretch(1, 1)
         panel.setMinimumWidth(360)
         return panel
+
+    def _rebuild_theme_buttons(self):
+        """The Theme row: a circle per colour theme (built-in, then the reader's own), the forced interactive
+        style's circle (shown while one is in force, like the mobile card's style circles) and ⋯ (a new theme of
+        your own, or edit the one in use)."""
+        layout = self._themes_row_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        self._theme_buttons = []
+        for index, theme in enumerate(self._theme_list):
+            name = str(theme.get("name") or f"Theme {index + 1}")
+            button = QPushButton("A", self._themes_row)
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            button.setDefault(False)
+            button.setFixedSize(32, 32)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setToolTip(f"{name} (your own: ⋯ edits it)" if theme.get("custom") else name)
+            button.setStyleSheet(_theme_circle_style(theme.get("bg"), theme.get("fg")))
+            button.clicked.connect(lambda _checked=False, i=index: self._on_theme_picked(i))
+            layout.addWidget(button)
+            self._theme_buttons.append(button)
+        self._style_swatch = QPushButton("A", self._themes_row)
+        self._style_swatch.setCheckable(True)
+        self._style_swatch.setAutoDefault(False)
+        self._style_swatch.setFixedSize(32, 32)
+        self._style_swatch.clicked.connect(lambda _checked=False: self._sync_style_controls())
+        layout.addWidget(self._style_swatch)
+        self._custom_theme_btn = QPushButton("⋯", self._themes_row)
+        self._custom_theme_btn.setAutoDefault(False)
+        self._custom_theme_btn.setFixedSize(32, 32)
+        self._custom_theme_btn.setCursor(Qt.PointingHandCursor)
+        self._custom_theme_btn.setToolTip("A colour theme of your own (edits the one in use when it is yours)")
+        self._custom_theme_btn.setStyleSheet(
+            "QPushButton { background: #2a2a3e; color: #e0e0e0; border: 1px solid #55556a; border-radius: 16px; "
+            "font-size: 12pt; font-weight: bold; } QPushButton:hover { border: 2px solid #8a84ff; }")
+        self._custom_theme_btn.clicked.connect(self._open_custom_theme_dialog)
+        layout.addWidget(self._custom_theme_btn)
+        self._sync_style_controls()
+
+    def _open_custom_theme_dialog(self):
+        """⋯: edit the theme in use when it is one of your own, else make a new one from it; saved to
+        ``epub_reader_custom_themes`` (the mobile reader's list) and put in use."""
+        import interactive_css_presets as presets
+
+        self._settings_panel.hide()
+        current = self._get_theme()
+        editing = bool(current.get("custom"))
+        base = dict(current)
+        if not editing:
+            names = [str(t.get("name") or "") for t in self._theme_list]
+            base["name"] = presets.unique_theme_name(names, "Custom")
+            base.setdefault("dark", presets.colour_is_dark(base.get("bg")))
+        dialog = _CustomThemeDialog(self, base, editing=editing)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        custom = presets.stored_custom_themes(self._theme_list)
+        builtin = len(self._theme_list) - len(custom)
+        if editing:
+            position = self._theme_index - builtin
+            if dialog.deleted:
+                del custom[position]
+                index = 0
+            else:
+                custom[position] = dialog.theme()
+                index = self._theme_index
+        else:
+            if len(custom) >= presets.MAX_CUSTOM_THEMES:
+                QMessageBox.information(self, "Themes", f"At most {presets.MAX_CUSTOM_THEMES} themes of your own.")
+                return
+            custom.append(dialog.theme())
+            index = builtin + len(custom) - 1
+        self._config[presets.CUSTOM_THEMES_KEY] = custom
+        self._theme_list = presets.theme_list(_READER_THEMES, custom)
+        self._config['epub_reader_theme'] = index
+        _persist_config_via_parent(self)
+        self._rebuild_theme_buttons()
+        self._on_theme_picked(index)
 
     def _fill_style_combo(self):
         """``_style_combo``'s rows: Book's own (no preset forced), then the interactive style presets (built-in,
@@ -12553,9 +12739,23 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
         combo.blockSignals(False)
 
     def _sync_style_controls(self):
-        """The theme circles and the interactive style row show the choice in force."""
+        """The theme circles and the interactive style row show the choice in force. A forced interactive style
+        selects its own circle (its page and text colours, like the mobile card); the book's own style leaves the
+        colour theme selected."""
+        import interactive_css_presets as presets
+
+        forced = self._style_preset if presets.preset_css(self._config, self._style_preset) else ""
         for index, button in enumerate(getattr(self, "_theme_buttons", None) or []):
-            button.setChecked(index == self._theme_index)
+            button.setChecked(not forced and index == self._theme_index)
+        swatch = getattr(self, "_style_swatch", None)
+        if swatch is not None:
+            palette = presets.reader_palette(presets.preset_stylesheet(self._config, forced)) if forced else None
+            swatch.setVisible(bool(forced))
+            swatch.setChecked(bool(forced))
+            if forced:
+                swatch.setToolTip(f"Interactive style: {forced}")
+                swatch.setStyleSheet(_theme_circle_style((palette or {}).get("bg", "#808080"),
+                                                         (palette or {}).get("fg", "#ffffff")))
         combo = getattr(self, "_style_combo", None)
         if combo is not None:
             index = combo.findData(self._style_preset)

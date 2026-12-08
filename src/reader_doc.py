@@ -1625,8 +1625,10 @@ class ReaderDocMixin:
     """
 
     def _get_theme(self):
-        idx = self._theme_index if 0 <= self._theme_index < len(_READER_THEMES) else 0
-        return _READER_THEMES[idx]
+        # the desktop reader's list adds the reader's own themes (interactive_css_presets.theme_list)
+        themes = getattr(self, "_theme_list", None) or _READER_THEMES
+        idx = self._theme_index if 0 <= self._theme_index < len(themes) else 0
+        return themes[idx]
 
     def _all_chapters_html(self) -> str:
         """The "Scroll All" body: every chapter under a numbered heading."""

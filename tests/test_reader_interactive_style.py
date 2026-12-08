@@ -305,6 +305,7 @@ def test_the_desktop_reader_toolbar_keeps_its_buttons_and_gains_the_aa_panel(tmp
         assert dialog._raw_btn.text() == "\U0001f524  Raw" and dialog._raw_btn.isCheckable()
         assert not hasattr(dialog, "_more_btn") and not hasattr(dialog, "_more_menu")
         assert "background: #2a2a3e" in dialog._settings_btn.styleSheet()  # solid like the other buttons
+        assert dialog._settings_btn.text() == "⚙  Aa" and dialog._settings_btn.height() == dialog._raw_btn.height()
         for name in ("_layout_combo", "_font_combo", "_spacing_combo", "_font_label", "_style_combo"):
             assert getattr(dialog, name).window() is dialog._settings_panel, name
 
@@ -417,6 +418,98 @@ def test_the_desktop_reader_chrome_follows_the_interactive_style(tmp_path, monke
         dialog._apply_reader_style()
         assert {name: getattr(dialog, name).styleSheet() for name in plain} == plain
         assert dialog._toc_list.styleSheet() == plain_toc and dialog._settings_panel._card == "#252536"
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()
+
+
+# ---- the reader's own colour themes (shared with the mobile reader) and the style circle -----------------------
+
+def test_custom_themes_are_one_model_for_both_readers():
+    stored = [{"name": "Dark", "bg": "#ABC", "fg": "", "dark": False}, {"bg": "nope"}, {"name": "Mine", "bg": "#101010"}]
+    themes = icp.theme_list(reader_doc.READER_THEMES, stored)
+    assert len(themes) == len(reader_doc.READER_THEMES) + 2
+    first, second = themes[-2:]
+    assert first["name"] == "Dark 2" and first["bg"] == "#aabbcc" and first["fg"] == icp.contrast("#aabbcc")
+    assert first["custom"] and first["dark"] is False and second["dark"] is True
+    assert set(first) >= {"code_bg", "border", "link", "heading"}
+    assert icp.stored_custom_themes(themes) == [
+        {"name": "Dark 2", "bg": "#aabbcc", "fg": "#000000", "link": "#000000", "dark": False},
+        {"name": "Mine", "bg": "#101010", "fg": "#ffffff", "link": "#ffffff", "dark": True}]
+    model = (Path(_SRC) / "mobile" / "app" / "glossarion_mobile" / "ui" / "reader" / "model.py").read_text(encoding="utf-8")
+    assert "return _presets().custom_themes(value, builtin_names)" in model
+    assert "return _presets().theme_list(builtin, custom)" in model
+    assert 'CUSTOM_THEMES_KEY = "epub_reader_custom_themes"' in model and icp.CUSTOM_THEMES_KEY == "epub_reader_custom_themes"
+    assert f"MAX_CUSTOM_THEMES = {icp.MAX_CUSTOM_THEMES} " in model
+
+
+def _reader(tmp_path, monkeypatch, config):
+    from PySide6.QtWidgets import QApplication
+
+    import epub_library
+
+    app = QApplication.instance() or QApplication([])
+    epub = _epub_with_style(tmp_path, "")
+    monkeypatch.setattr(epub_library, "_HAS_WEBENGINE", False)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_start_loading", lambda self, preserve_shell=False: None)
+    monkeypatch.setattr(epub_library.EpubReaderDialog, "_render_current", lambda self, *a, **k: None)
+    monkeypatch.setattr(epub_library, "_persist_config_via_parent", lambda widget: None)
+    return app, epub_library, epub_library.EpubReaderDialog(str(epub), config=config)
+
+
+def test_the_desktop_reader_makes_edits_and_deletes_a_theme_of_your_own(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    config = {"epub_reader_custom_themes": [{"name": "Old", "bg": "#222222", "fg": "#eeeeee", "dark": True}],
+              "epub_reader_theme": 6}
+    app, el, dialog = _reader(tmp_path, monkeypatch, config)
+    answers = []
+
+    def fake_exec(self):
+        action = answers.pop(0)
+        if action == "delete":
+            self.deleted = True
+        else:
+            self.name_edit.setText(action["name"])
+            self._colours.update({k: action[k] for k in ("bg", "fg", "link")})
+            self.dark_check.setChecked(action["dark"])
+        return QDialog.Accepted
+
+    monkeypatch.setattr(el._CustomThemeDialog, "exec", fake_exec)
+    try:
+        builtin = len(reader_doc.READER_THEMES)
+        assert len(dialog._theme_buttons) == builtin + 1 and dialog._theme_buttons[builtin].isChecked()
+        assert dialog._get_theme()["name"] == "Old"  # epub_reader_theme indexes the list with the reader's own
+        answers.append({"name": "Paper", "bg": "#fafafa", "fg": "#111111", "link": "#aa0000", "dark": False})
+        dialog._on_theme_picked(1)
+        dialog._open_custom_theme_dialog()  # a built-in theme in use: ⋯ makes a new one
+        assert [t["name"] for t in config["epub_reader_custom_themes"]] == ["Old", "Paper"]
+        assert dialog._theme_index == builtin + 1 and dialog._get_theme()["bg"] == "#fafafa"
+        assert len(dialog._theme_buttons) == builtin + 2 and dialog._theme_buttons[builtin + 1].isChecked()
+        answers.append({"name": "Paper 2", "bg": "#f0f0f0", "fg": "#111111", "link": "#aa0000", "dark": False})
+        dialog._open_custom_theme_dialog()  # one of your own in use: ⋯ edits it
+        assert config["epub_reader_custom_themes"][1]["name"] == "Paper 2" and dialog._get_theme()["bg"] == "#f0f0f0"
+        answers.append("delete")
+        dialog._open_custom_theme_dialog()
+        assert [t["name"] for t in config["epub_reader_custom_themes"]] == ["Old"] and dialog._theme_index == 0
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        app.processEvents()
+
+
+def test_a_forced_style_selects_its_own_circle_and_books_own_gives_the_theme_back(tmp_path, monkeypatch):
+    app, _el, dialog = _reader(tmp_path, monkeypatch, {"epub_reader_theme": 2})
+    try:
+        assert dialog._style_swatch.isHidden() and dialog._theme_buttons[2].isChecked()
+        dialog._on_style_preset_changed("Halgakos Rose")
+        pal = icp.reader_palette(icp.preset_stylesheet({}, "Halgakos Rose"))
+        assert not dialog._style_swatch.isHidden() and dialog._style_swatch.isChecked()
+        assert pal["bg"] in dialog._style_swatch.styleSheet() and pal["fg"] in dialog._style_swatch.styleSheet()
+        assert not any(b.isChecked() for b in dialog._theme_buttons)
+        dialog._on_style_preset_changed("")
+        assert dialog._style_swatch.isHidden() and dialog._theme_buttons[2].isChecked() and dialog._theme_index == 2
     finally:
         dialog.close()
         dialog.deleteLater()

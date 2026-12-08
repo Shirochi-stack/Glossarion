@@ -16,6 +16,7 @@ The EPUB builder links it after every other stylesheet of a chapter.
 import base64
 import os
 import re
+from collections.abc import Mapping
 import tempfile
 
 INTERACTIVE_FOLDER = 'Interactive_Images'
@@ -1169,6 +1170,85 @@ def reader_palette(css):
         'bar': bar_colour(page), 'code_bg': mix(page, toward, BAR_SHIFT_DARK if dark else BAR_SHIFT_LIGHT),
         'border': mix(page, toward, BORDER_SHIFT), 'dark': dark, 'font': page_font(css),
     }
+
+
+def colour_is_dark(colour):
+    """True for a dark page colour (the one ``contrast`` gives white text); a colour we cannot read counts as dark."""
+    text = hex_colour(colour)
+    return not text or contrast(text) == '#ffffff'
+
+
+# -- the readers' own colour themes (desktop Aa panel ⋯, mobile Themes page) --------------------------------------
+
+#: config.json key of the reader's own colour themes; ``epub_reader_theme`` indexes ``theme_list``.
+CUSTOM_THEMES_KEY = 'epub_reader_custom_themes'
+MAX_CUSTOM_THEMES = 40
+#: How far a custom theme's code background and border (also the scrollbar thumb) move from its page colour.
+THEME_CODE_BG_SHIFT = 0.05
+THEME_BORDER_SHIFT = 0.14
+
+
+def _theme_name(value):
+    return ' '.join(str(value or '').split())[:40]
+
+
+def unique_theme_name(names, base='Custom'):
+    """``base``, else ``base 2``, ``base 3``… (case-insensitive against ``names``)."""
+    taken = {str(n).casefold() for n in names}
+    base = _theme_name(base) or 'Custom'
+    if base.casefold() not in taken:
+        return base
+    number = 2
+    while f'{base} {number}'.casefold() in taken:
+        number += 1
+    return f'{base} {number}'
+
+
+def theme_surfaces(bg):
+    """``code_bg`` / ``border`` for a custom theme, from its page colour (lighter on a dark page, darker on a light
+    one), so a light custom page never gets the built-in Dark theme's surfaces."""
+    page = hex_colour(bg) or '#1e1e1e'
+    target = 255 if colour_is_dark(page) else 0
+    return {'code_bg': mix(page, target, THEME_CODE_BG_SHIFT), 'border': mix(page, target, THEME_BORDER_SHIFT)}
+
+
+def custom_themes(value, builtin_names=()):
+    """The stored ``epub_reader_custom_themes`` list, cleaned: ``[{"name", "bg", "fg", "link", "heading", "dark",
+    "custom", "code_bg", "border"}]`` with readable colours, unique names (a name the built-in themes use gets a
+    number) and at most ``MAX_CUSTOM_THEMES``. Anything unreadable is dropped (an older or newer build's value never
+    breaks a reader)."""
+    out = []
+    names = list(builtin_names)
+    for item in value if isinstance(value, (list, tuple)) else ():
+        if not isinstance(item, Mapping):
+            continue
+        bg = hex_colour(item.get('bg'))
+        if not bg:
+            continue
+        fg = hex_colour(item.get('fg')) or contrast(bg)
+        link = hex_colour(item.get('link')) or fg
+        name = unique_theme_name(names, _theme_name(item.get('name')) or 'Custom')
+        names.append(name)
+        dark = bool(item['dark']) if 'dark' in item else colour_is_dark(bg)
+        out.append({'name': name, 'bg': bg, 'fg': fg, 'link': link, 'heading': fg, 'dark': dark, 'custom': True,
+                    **theme_surfaces(bg)})
+        if len(out) >= MAX_CUSTOM_THEMES:
+            break
+    return out
+
+
+def stored_custom_themes(themes):
+    """What goes to config.json for the custom themes (``custom_themes`` reads it back)."""
+    return [{'name': str(t.get('name') or ''), 'bg': str(t.get('bg') or ''), 'fg': str(t.get('fg') or ''),
+             'link': str(t.get('link') or ''), 'dark': bool(t.get('dark'))}
+            for t in themes if isinstance(t, Mapping) and t.get('custom')]
+
+
+def theme_list(builtin, custom):
+    """Every colour theme in index order: the built-in reader themes, then the user's own (``custom_themes``);
+    ``epub_reader_theme`` indexes this list."""
+    base = [dict(t) for t in builtin or ()]
+    return base + custom_themes(custom, [str(t.get('name') or '') for t in base])
 
 
 def page_rule(css):
