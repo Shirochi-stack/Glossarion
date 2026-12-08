@@ -21,8 +21,8 @@ import os
 import threading
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
-                               QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+                               QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 import tts_core
 import tts_voice_setup
@@ -130,6 +130,12 @@ class _Signals(QObject):
     state = Signal(str)
     error = Signal(str)
     end = Signal()
+    gpu_progress = Signal(float, float)
+    gpu_done = Signal(str)
+
+
+#: the GPU speech engine offer is made once per app run (a "Use the processor" answer is not asked again until then)
+_GPU_ASKED = []
 
 
 class _WebPlayer:
@@ -380,6 +386,8 @@ class ReaderTtsMixin:
         signals.state.connect(self._tts_on_state)
         signals.error.connect(self._tts_show_error)
         signals.end.connect(self._tts_on_end)
+        signals.gpu_progress.connect(self._tts_on_gpu_progress)
+        signals.gpu_done.connect(self._tts_on_gpu_done)
         speed = float(self._tts_cfg_get(SPEED_KEY, DEFAULT_SPEED) or DEFAULT_SPEED)
         self._tts_read = tts_core.ReadAloud(
             _WebPlayer(signals), cache_dir=self._tts_cache_dir(), speed=speed,
@@ -493,6 +501,8 @@ class ReaderTtsMixin:
         if read.state == tts_core.READ_IDLE:
             mode = self._tts_prepare_chapter()
             if mode == tts_core.MODE_LIVE and self._tts_offer_setup_if_needed():
+                return
+            if mode == tts_core.MODE_LIVE and self._tts_offer_gpu_if_wanted():
                 return
             self._tts_start()
         else:
@@ -809,6 +819,66 @@ class ReaderTtsMixin:
         else:
             self._tts_show_error((self._tts_read.setup or {}).get('error') or "No text-to-speech provider is set.")
 
+    # ---- the GPU speech engine offer (local voice, NVIDIA card) --------------------------------------------------
+
+    def _tts_offer_gpu_if_wanted(self):
+        """Ask once per run, before reading with the local voice, whether to download the GPU speech engine
+        (``tts_voice_setup.gpu_offer``). True: the question is open, reading starts from its answer."""
+        setup = getattr(self._tts_read, 'setup', None) or {}
+        if _GPU_ASKED or str(setup.get('provider') or '').strip().lower() not in tts_core.TTS_PROVIDER_HALGAKOS_LOCAL:
+            return False
+        try:
+            text = tts_voice_setup.gpu_offer()
+        except Exception:
+            text = ""
+        if not text:
+            return False
+        _GPU_ASKED.append(True)
+        box = QMessageBox(QMessageBox.Question, "Read aloud: GPU speech engine", text, QMessageBox.NoButton, self)
+        download = box.addButton(f"Download ({tts_voice_setup.GPU_DOWNLOAD_GB:g} GB)", QMessageBox.AcceptRole)
+        box.addButton("Use the processor", QMessageBox.RejectRole)
+        box.setDefaultButton(download)
+
+        def answered(_result=None):
+            if box.clickedButton() is download:
+                self._tts_start_gpu_download()
+            self._tts_start()
+
+        box.finished.connect(answered)
+        self._tts_gpu_box = box
+        box.open()
+        return True
+
+    def _tts_start_gpu_download(self):
+        signals = self._tts_signals
+        self._tts_gpu_note = "the GPU speech engine is downloading"
+        started = tts_voice_setup.install_gpu_engine_in_background(
+            on_progress=lambda done, total: signals.gpu_progress.emit(float(done), float(total)),
+            on_done=lambda error: signals.gpu_done.emit(str(error or "")))
+        if started:
+            self._tts_set_status("Downloading the GPU speech engine…")
+        else:
+            self._tts_gpu_note = ""
+
+    @Slot(float, float)
+    def _tts_on_gpu_progress(self, done, total):
+        if total <= 0:
+            return
+        percent = int(done * 100 / total)
+        if percent == getattr(self, '_tts_gpu_percent', None):
+            return
+        self._tts_gpu_percent = percent
+        self._tts_gpu_note = f"GPU speech engine {done / 1048576:,.0f} of {total / 1048576:,.0f} MB"
+        self._tts_set_status(f"Downloading the {self._tts_gpu_note}; the processor reads meanwhile.")
+
+    @Slot(str)
+    def _tts_on_gpu_done(self, error):
+        self._tts_gpu_note = ""
+        if error:
+            self._tts_show_error(f"The GPU speech engine could not be downloaded ({error}); the processor reads.")
+        else:
+            self._tts_set_status("GPU speech engine ready: the next paragraphs are spoken on the graphics card.")
+
     def _tts_add_pool_entry(self, entry):
         """Add (and enable) a voice in the Audio / TTS key pool and save the config like the key manager does."""
         config = getattr(self, '_config', None)
@@ -891,7 +961,8 @@ class ReaderTtsMixin:
     def _tts_on_state(self, state):
         self._tts_play.setText("⏸" if state in (tts_core.READ_PLAYING, tts_core.READ_LOADING) else "▶")
         if state == tts_core.READ_LOADING:
-            self._tts_set_status("Generating speech…")
+            note = getattr(self, '_tts_gpu_note', "")
+            self._tts_set_status(f"Generating speech on the processor… ({note})" if note else "Generating speech…")
         elif state == tts_core.READ_PLAYING and self._tts_read.mode == tts_core.MODE_LIVE:
             self._tts_set_status("")
         if state == tts_core.READ_IDLE:

@@ -374,7 +374,8 @@ def _gpu_voice_usable() -> bool:
 
 def _new_voice(model_id, reference):
     """The GPU voice process when the GPU engine is downloaded, else this process (the processor, or the card
-    through qwen-tts); the GPU engine starts downloading in the background on a computer with an NVIDIA card."""
+    through qwen-tts). The GPU engine is downloaded when the reader's offer is accepted (``tts_voice_setup.gpu_offer``)
+    or by "Install and read"."""
     if _gpu_voice_usable():
         try:
             voice = _WorkerVoice(model_id, reference)
@@ -383,11 +384,7 @@ def _new_voice(model_id, reference):
         except Exception as exc:
             _GPU_FAILED.append(str(exc))
             print(f"🔊 Local Halgakos voice: the GPU voice could not start ({exc}); the processor reads.")
-    else:
-        try:
-            setup.install_gpu_engine_in_background()
-        except Exception:
-            pass
+    print("🔊 Local Halgakos voice: loading the voice on the processor (the first clip takes about half a minute)")
     return _Voice(model_id, reference)
 
 

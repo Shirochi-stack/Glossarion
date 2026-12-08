@@ -366,12 +366,37 @@ def test_the_gpu_voice_is_used_once_downloaded_and_the_processor_reads_until_the
     monkeypatch.setattr(engine, '_WorkerVoice', FakeGpuVoice)
     FakeGpuVoice.made.clear(), FakeGpuVoice.closed.clear()
     engine.synthesize('One.', str(tmp_path / 'a.wav'))
-    assert started == [True] and isinstance(engine._VOICES[setup.LOCAL_DEFAULT_MODEL], FakeVoice)
+    assert started == [] and isinstance(engine._VOICES[setup.LOCAL_DEFAULT_MODEL], FakeVoice)   # no silent download
     ready[0] = True                                                       # the background download finished
     engine.synthesize('Two.', str(tmp_path / 'b.wav'))
     assert FakeGpuVoice.made == [setup.LOCAL_DEFAULT_MODEL] and (tmp_path / 'b.wav').read_bytes() == b'RIFF'
     engine.unload()
     assert FakeGpuVoice.closed == [True]
+
+
+def test_a_gpu_download_cut_off_half_way_is_not_taken_as_ready(monkeypatch, tmp_path):
+    folder = tmp_path / 'engine-cu128'
+    monkeypatch.setattr(setup, 'gpu_dir', lambda: str(folder))
+    for name in ('torch', 'faster_qwen3_tts'):                           # the app was closed during hf_xet
+        (folder / name).mkdir(parents=True)
+        (folder / name / '__init__.py').write_text('', encoding='utf-8')
+    assert not setup.gpu_ready()
+    (folder / setup.GPU_MARKER).write_text('cu128 torch==2.0.0', encoding='utf-8')   # an older package list
+    assert not setup.gpu_ready()
+    (folder / setup.GPU_MARKER).write_text(setup._gpu_fingerprint(), encoding='utf-8')
+    assert setup.gpu_ready()
+
+
+def test_the_gpu_engine_is_offered_only_with_the_card_and_without_the_engine(monkeypatch):
+    monkeypatch.setattr(setup, 'nvidia_gpu', lambda: 'NVIDIA GeForce RTX 4090')
+    monkeypatch.setattr(setup, 'gpu_ready', lambda: False)
+    text = setup.gpu_offer()
+    assert 'RTX 4090' in text and f'{setup.GPU_DOWNLOAD_GB:g} GB' in text
+    monkeypatch.setattr(setup, 'gpu_ready', lambda: True)
+    assert setup.gpu_offer() == ''
+    monkeypatch.setattr(setup, 'gpu_ready', lambda: False)
+    monkeypatch.setattr(setup, 'nvidia_gpu', lambda: '')
+    assert setup.gpu_offer() == ''
 
 
 def test_the_processor_reads_when_the_gpu_voice_process_fails(monkeypatch, tmp_path):
@@ -769,6 +794,44 @@ def test_the_popup_installs_the_local_voice_and_reads_with_it(tmp_path, qt_clean
         entry = dialog._config['tts_keys'][0]
         assert installed == ['Qwen/Qwen3-TTS-12Hz-0.6B-Base'] and entry['model'] == installed[0]
         assert entry['tts_provider'] == 'halgakos_local' and entry['tts_voice'] == 'halgakos' and entry['enabled']
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_play_with_the_local_voice_offers_the_gpu_engine_once_and_shows_its_download(tmp_path, qt_cleanup,
+                                                                                   monkeypatch):
+    import reader_tts_ui as rtu
+    calls, downloads = [], []
+    monkeypatch.setattr(rtu, '_GPU_ASKED', [])
+    monkeypatch.setattr(tts_core, 'make_live_synth', lambda config, output_dir='', formats=None: (
+        _synth(calls), {'ok': True, 'ext': 'wav', 'provider': 'halgakos_local'}))
+    monkeypatch.setattr(setup, 'gpu_offer', lambda: 'Your NVIDIA GeForce RTX 4090 can speak ... Download?')
+
+    def background(log=print, on_progress=None, on_done=None):
+        downloads.append(True)
+        on_progress(512 * 1024 ** 2, 2048 * 1024 ** 2)
+        on_done('')
+        return True
+
+    monkeypatch.setattr(setup, 'install_gpu_engine_in_background', background)
+    dialog = _text_reader(tmp_path, config={'use_tts_keys': True, 'tts_keys': [setup.local_voice_entry()]})
+    shown = []
+    real_status = dialog._tts_set_status
+    monkeypatch.setattr(dialog, '_tts_set_status', lambda text, error=False: (shown.append(text),
+                                                                              real_status(text, error)))
+    try:
+        dialog._tts_ensure()
+        dialog._tts_play_pause()
+        box = dialog._tts_gpu_box
+        assert box.isVisible() and 'RTX 4090' in box.text() and not calls        # reading waits for the answer
+        next(b for b in box.buttons() if 'Download' in b.text()).click()
+        assert _wait(lambda: calls) and downloads == [True]                       # reading starts as well
+        assert _wait(lambda: any('graphics card' in text for text in shown))
+        assert any('512 of 2,048 MB' in text for text in shown)
+        dialog._tts_read.stop()
+        dialog._tts_play_pause()                                                  # asked once per run
+        assert _wait(lambda: len(calls) >= 2) and downloads == [True]
     finally:
         dialog._tts_shutdown()
         dialog.deleteLater()

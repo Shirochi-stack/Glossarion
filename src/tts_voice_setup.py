@@ -552,10 +552,37 @@ def gpu_wanted() -> bool:
     return bool(engine_installable() and nvidia_gpu())
 
 
+#: written into :func:`gpu_dir` when a download finished; it names what was downloaded, so a download cut off (the
+#: app closed half-way) or one made before a package was added is not taken as ready
+GPU_MARKER = ".glossarion-gpu-engine"
+
+
+def _gpu_fingerprint() -> str:
+    return " ".join([GPU_CUDA, f"torch=={GPU_TORCH}"] + [f"{name}=={version}" for name, version, _i in GPU_WHEELS])
+
+
 def gpu_ready() -> bool:
-    """The GPU engine is downloaded (CUDA PyTorch and faster-qwen3-tts are in :func:`gpu_dir`)."""
-    folder = gpu_dir()
-    return all(os.path.isfile(os.path.join(folder, name, "__init__.py")) for name in ("torch", "faster_qwen3_tts"))
+    """The GPU engine is downloaded completely (:data:`GPU_MARKER` names the current packages)."""
+    try:
+        with open(os.path.join(gpu_dir(), GPU_MARKER), encoding="utf-8") as marker:
+            return marker.read().strip() == _gpu_fingerprint()
+    except OSError:
+        return False
+
+
+def gpu_downloading() -> bool:
+    """A GPU engine download started by :func:`install_gpu_engine_in_background` is running in this app."""
+    return any(thread.is_alive() for thread in _GPU_BACKGROUND)
+
+
+def gpu_offer() -> str:
+    """What the reader asks before reading with the local voice when the card is here and the GPU engine is not
+    (and no download is running); '' otherwise."""
+    if gpu_ready() or gpu_downloading() or not gpu_wanted():
+        return ""
+    return (f"Your {nvidia_gpu()} can speak the local Halgakos voice faster than real time. Download the GPU speech "
+            f"engine (CUDA PyTorch and faster-qwen3-tts, about {GPU_DOWNLOAD_GB:g} GB) into {gpu_dir()}? Until it "
+            "is done the processor reads, and each paragraph takes a while.")
 
 
 def _pytorch_cuda_files(name, version):
@@ -600,11 +627,22 @@ def _gpu_plan():
 def install_gpu_engine(progress=None, log=None) -> str:
     """Download the GPU engine into :func:`gpu_dir` (about :data:`GPU_DOWNLOAD_GB` GB the first time; files already
     there are kept). ``progress(done_bytes, -total_bytes)`` like :func:`install_local_engine`."""
+    import shutil
     import tempfile
+    import time
     if not gpu_wanted():
         raise RuntimeError("The GPU speech engine needs an NVIDIA graphics card on Windows.")
     folder = gpu_dir()
     os.makedirs(folder, exist_ok=True)
+    parent = os.path.dirname(folder)
+    for entry in os.listdir(parent):   # the scratch folder of a download the app was closed in the middle of
+        stale = os.path.join(parent, entry)
+        if entry.startswith("glossarion-gpu-") and time.time() - os.path.getmtime(stale) > 600:
+            shutil.rmtree(stale, ignore_errors=True)
+    try:
+        os.remove(os.path.join(folder, GPU_MARKER))
+    except OSError:
+        pass
     plan = _gpu_plan()
     sizes = []
     for _name, _import_name, (_filename, url, _sha) in plan:
@@ -636,36 +674,46 @@ def install_gpu_engine(progress=None, log=None) -> str:
                 if os.path.exists(destination):
                     continue
                 os.replace(os.path.join(staging, entry), destination)
-    if not gpu_ready():
+    if not all(os.path.isfile(os.path.join(folder, name, "__init__.py")) for name in ("torch", "faster_qwen3_tts")):
         raise RuntimeError(f"The GPU speech engine was downloaded to {folder} but is incomplete.")
+    with open(os.path.join(folder, GPU_MARKER), "w", encoding="utf-8") as marker:
+        marker.write(_gpu_fingerprint())
     return folder
 
 
 _GPU_BACKGROUND = []   # the background GPU download thread (one per run)
 
 
-def install_gpu_engine_in_background(log=print) -> bool:
-    """Start :func:`install_gpu_engine` on a thread when the card is here and the engine is not (a voice set up
-    before the GPU engine existed). Reading goes on with the processor meanwhile. True when a download started."""
-    if _GPU_BACKGROUND or gpu_ready() or not gpu_wanted():
+def install_gpu_engine_in_background(log=print, on_progress=None, on_done=None) -> bool:
+    """Start :func:`install_gpu_engine` on a thread (the reader's "Download" answer to :func:`gpu_offer`). Reading
+    goes on with the processor meanwhile. ``on_progress(done_bytes, total_bytes)`` / ``on_done(error or '')`` are
+    called on that thread. True when a download started."""
+    if gpu_downloading() or gpu_ready() or not gpu_wanted():
         return False
     import threading
     state = {"next": 0}
 
     def report(done, total):
         total = abs(total)
+        if on_progress is not None:
+            on_progress(done, total)
         if total and done * 100 // total >= state["next"]:
             state["next"] += 10
             log(f"🔊 Local Halgakos voice: GPU speech engine {done / 1048576:,.0f} of {total / 1048576:,.0f} MB")
 
     def run():
+        error = ""
         try:
             install_gpu_engine(report)
             log("🔊 Local Halgakos voice: the GPU speech engine is ready; the next clips are spoken on the graphics card.")
         except Exception as exc:
-            log(f"🔊 Local Halgakos voice: the GPU speech engine could not be downloaded ({exc}); the processor reads.")
+            error = str(exc) or type(exc).__name__
+            log(f"🔊 Local Halgakos voice: the GPU speech engine could not be downloaded ({error}); the processor reads.")
+        if on_done is not None:
+            on_done(error)
 
     thread = threading.Thread(target=run, name="local-voice-gpu-download", daemon=True)
+    del _GPU_BACKGROUND[:]
     _GPU_BACKGROUND.append(thread)
     log(f"🔊 Local Halgakos voice: {nvidia_gpu()} found; downloading the GPU speech engine (about "
         f"{GPU_DOWNLOAD_GB:g} GB) into {gpu_dir()}. Reading uses the processor until it is done.")
