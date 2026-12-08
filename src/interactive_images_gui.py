@@ -27,7 +27,7 @@ from PySide6.QtCore import (QEvent, QFileSystemWatcher, QPoint, QItemSelectionMo
 from PySide6.QtGui import QColor, QFont, QIcon, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGroupBox,
                                QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
-                               QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+                               QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser,
                                QVBoxLayout, QWidget)
@@ -599,13 +599,86 @@ def accept_css_drops(owner, widget, on_imported=None):
     return drop_filter
 
 
-def new_style_from_prompt(owner, parent=None):
-    """Ask for a description, let the text model write the CSS and store it as a new user preset. Returns
-    ``(name, warnings)``, or None when cancelled / nothing came back (the user has been told). Shared by the
-    Interactive Styles dialog's "New from prompt" and the quick styles dropdown."""
+def ask_style_request(parent=None):
+    """The "New from prompt" description box: the text, or None when cancelled / empty."""
     request, ok = QInputDialog.getMultiLineText(
         parent, "New Style from Prompt", "Describe the style you want (it becomes {user_request} in the CSS prompt):")
     if not ok or not str(request).strip():
+        return None
+    return request
+
+
+def store_generated_style(owner, request, css):
+    """Store the text model's ``css`` for ``request`` as a new user preset (named from the request) and make it the
+    active style. Returns the name."""
+    name = presets.preset_name_for_request(_config(owner), request)
+    name, _store_warnings = store_style(owner, name, css)
+    return name
+
+
+class StyleRequest(QObject):
+    """"New from prompt" without a modal window: ``generate_stylesheet`` runs on a worker thread while the caller's
+    window stays usable. On the GUI thread, ``finished(name, warnings)`` follows a stored style and ``failed(message)``
+    an error or an empty reply. ``cancel()`` drops the reply (the request already sent is not recalled)."""
+
+    finished = Signal(str, list)
+    failed = Signal(str)
+
+    def __init__(self, owner, request, parent=None):
+        super().__init__(parent)
+        self.owner = owner
+        self.request = request
+        self.cancelled = False
+        self._outcome = {}
+        self._timer = QTimer(self)
+        self._timer.setInterval(100)
+        self._timer.timeout.connect(self._poll)
+
+    def start(self):
+        from interactive_images_runner import generate_stylesheet
+
+        config = _config(self.owner)
+
+        def run():
+            try:
+                self._outcome['result'] = generate_stylesheet(config, self.request)
+            except Exception as exc:  # noqa: BLE001 - reported on the GUI thread
+                self._outcome['error'] = exc
+            finally:
+                self._outcome['done'] = True
+
+        threading.Thread(target=run, name="InteractiveStyleRequest", daemon=True).start()
+        self._timer.start()
+
+    def running(self):
+        return self._timer.isActive()
+
+    def cancel(self):
+        self.cancelled = True
+        self._timer.stop()
+
+    def _poll(self):
+        if not self._outcome.get('done'):
+            return
+        self._timer.stop()
+        if self.cancelled:
+            return
+        if 'error' in self._outcome:
+            self.failed.emit(f"The text model did not return a stylesheet:\n{self._outcome['error']}")
+            return
+        css, warnings = self._outcome.get('result') or ('', [])
+        if not str(css or '').strip():
+            self.failed.emit("The text model returned no CSS.")
+            return
+        self.finished.emit(store_generated_style(self.owner, self.request, css), list(warnings or []))
+
+
+def new_style_from_prompt(owner, parent=None):
+    """Ask for a description, let the text model write the CSS and store it as a new user preset. Returns
+    ``(name, warnings)``, or None when cancelled / nothing came back (the user has been told). The quick styles
+    dropdown's entry (the Interactive Styles dialog uses ``StyleRequest``, which does not block it)."""
+    request = ask_style_request(parent)
+    if request is None:
         return None
     from interactive_images_runner import generate_stylesheet
     try:
@@ -622,9 +695,7 @@ def new_style_from_prompt(owner, parent=None):
     if not str(css or '').strip():
         QMessageBox.warning(parent, "New Style", "The text model returned no CSS.")
         return None
-    name = presets.preset_name_for_request(_config(owner), request)
-    name, _store_warnings = store_style(owner, name, css)
-    return name, warnings
+    return store_generated_style(owner, request, css), warnings
 
 
 class InteractiveStylesDialog(QDialog):
@@ -668,6 +739,26 @@ class InteractiveStylesDialog(QDialog):
             row.addWidget(button)
         row.addStretch(1)
         layout.addLayout(row)
+
+        # "New from prompt" runs here, not in a modal window: a status line, a busy bar and Cancel
+        self.style_request = None
+        self.request_row = QWidget()
+        request_layout = QHBoxLayout(self.request_row)
+        request_layout.setContentsMargins(0, 0, 0, 0)
+        request_layout.setSpacing(8)
+        self.request_label = QLabel("✨ Writing the style: asking the text model for a stylesheet…")
+        self.request_label.setStyleSheet("color: #c4b5fd;")
+        request_layout.addWidget(self.request_label)
+        self.request_bar = QProgressBar()
+        self.request_bar.setRange(0, 0)
+        self.request_bar.setFixedHeight(10)
+        self.request_bar.setTextVisible(False)
+        request_layout.addWidget(self.request_bar, 1)
+        self.request_cancel_btn = _button("Cancel", 'default', "Stop waiting for this style (the reply is dropped)")
+        self.request_cancel_btn.clicked.connect(self._cancel_style_request)
+        request_layout.addWidget(self.request_cancel_btn)
+        self.request_row.hide()
+        layout.addWidget(self.request_row)
 
         self.warnings = QLabel("")
         self.warnings.setWordWrap(True)
@@ -787,13 +878,38 @@ class InteractiveStylesDialog(QDialog):
         self._fill(presets.active_preset_name(_config(self.owner)))
 
     def _new_from_prompt(self):
-        result = new_style_from_prompt(self.owner, self)
-        if result is None:
+        """Ask for a description, then write the style in the background (``StyleRequest``): the dialog stays usable,
+        only this button waits; the new style is selected when it arrives."""
+        if self.style_request is not None and self.style_request.running():
             return
-        name, warnings = result
+        request = ask_style_request(self)
+        if request is None:
+            return
+        self.style_request = StyleRequest(self.owner, request, self)
+        self.style_request.finished.connect(self._on_style_written)
+        self.style_request.failed.connect(self._on_style_failed)
+        self.prompt_btn.setEnabled(False)
+        self.request_row.show()
+        self.style_request.start()
+
+    def _end_style_request(self):
+        self.prompt_btn.setEnabled(True)
+        self.request_row.hide()
+
+    def _cancel_style_request(self):
+        if self.style_request is not None:
+            self.style_request.cancel()
+        self._end_style_request()
+
+    def _on_style_written(self, name, warnings):
+        self._end_style_request()
         self._fill(name)
         self._show_warnings(warnings)
         self.editor.show()
+
+    def _on_style_failed(self, message):
+        self._end_style_request()
+        QMessageBox.warning(self, "New Style", message)
 
     def _upload_css(self):
         result = upload_css_styles(self.owner, self)

@@ -240,3 +240,27 @@ def test_upload_button_stores_the_picked_files(qt_cleanup, tmp_path, monkeypatch
     assert dialog.current_name() == "paper"
     assert "#333333" in icp.preset_css(owner.config, "paper")
     dialog.deleteLater()
+
+
+def test_the_real_attach_css_row_dims_load_css_and_clear_while_styles_are_on(qt_cleanup):
+    """Owner report: the Attach CSS checkbox greyed out, but Load CSS… and Clear still looked enabled. The row is run
+    from other_settings.py's own source."""
+    import textwrap
+    from PySide6.QtWidgets import QLabel, QPushButton, QVBoxLayout, QWidget
+    import interactive_images_gui as ixg
+
+    source = (SRC / "other_settings.py").read_text(encoding="utf-8")
+    block = textwrap.dedent(source[source.index("    # CSS Attachment toggle"):
+                                   source.index("    def _on_load_css_clicked():")])
+    host = QWidget()
+    owner = SimpleNamespace(config={icp.ENABLED_KEY: True, icp.PRESET_KEY: "Halgakos Rose",
+                                    "attach_css_to_chapters": True}, attach_css_to_chapters_var=True,
+                            save_config=lambda show_message=False: True)
+    owner._create_styled_checkbox = lambda text: ixg._create_styled_checkbox(owner, text)
+    exec(block, {"self": owner, "parent": host, "section_v": QVBoxLayout(host), "os": os, "QWidget": QWidget,
+                 "QLabel": QLabel, "QPushButton": QPushButton})
+    checkbox, load, clear = owner._attach_css_widgets
+    assert not checkbox.isChecked() and not any(w.isEnabled() for w in (checkbox, load, clear))
+    for button in (load, clear):
+        assert "QPushButton:disabled { background-color: #555; color: #999; }" in button.styleSheet()
+    host.deleteLater()

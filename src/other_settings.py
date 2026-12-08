@@ -8707,6 +8707,7 @@ def _create_prompt_management_section(self, parent):
         "QPushButton { background-color: #17a2b8; color: white; padding: 4px 10px; "
         "border-radius: 4px; font-weight: bold; } "
         "QPushButton:hover { background-color: #138496; }"
+        "QPushButton:disabled { background-color: #555; color: #999; }"
     )
     css_row_h.addWidget(load_css_btn)
 
@@ -8717,6 +8718,7 @@ def _create_prompt_management_section(self, parent):
         "QPushButton { background-color: #6c757d; color: white; padding: 4px 8px; "
         "border-radius: 4px; font-weight: bold; } "
         "QPushButton:hover { background-color: #5a6268; }"
+        "QPushButton:disabled { background-color: #555; color: #999; }"
     )
     css_row_h.addWidget(clear_css_btn)
 

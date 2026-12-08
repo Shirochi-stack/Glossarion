@@ -190,15 +190,80 @@ def test_new_style_entry_calls_the_shared_function(monkeypatch):
     assert combo.currentText() == 'Pirate Map'
 
 
-def test_the_styles_dialog_uses_the_same_new_from_prompt_function(monkeypatch):
+def _blocking_client(monkeypatch, reply="```css\n.glx-callout { color: #ff0000; }\n```"):
+    """The text model stubbed with a client that answers only once ``release`` is set."""
+    import threading
+    import interactive_images_runner as runner
+
+    release, sent = threading.Event(), []
+
+    class StubClient:
+        def send(self, messages, **kwargs):
+            sent.append(messages)
+            release.wait(10)
+            return reply
+
+    monkeypatch.setattr(runner, '_default_client_factory', lambda *a, **k: StubClient())
+    return release, sent
+
+
+def _wait(app, condition, seconds=10):
+    import time
+    end = time.monotonic() + seconds
+    while not condition() and time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.02)
+    return condition()
+
+
+def test_the_styles_dialog_writes_a_style_without_blocking_itself(monkeypatch):
+    """Owner report: "Writing the style" was a modal window over Interactive Styles. The request now runs in the
+    background: the dialog stays enabled and usable, only New from prompt waits, and the style is selected when it
+    arrives."""
     import interactive_images_gui as ixg
 
-    owner = _owner()
+    app = _app()
+    release, sent = _blocking_client(monkeypatch)
+    monkeypatch.setattr(ixg.QInputDialog, 'getMultiLineText', staticmethod(lambda *a, **k: ("red callouts", True)))
+    owner = _owner({'model': 'stub-model'})
     dialog = ixg.InteractiveStylesDialog(owner, None, force_fallback=True)
-    monkeypatch.setattr(ixg, 'new_style_from_prompt', lambda o, parent=None: ('Retro Terminal', ['x']))
-    dialog._new_from_prompt()
+    dialog.prompt_btn.click()
+    assert _wait(app, lambda: sent)  # the request is out
+    assert not dialog.request_row.isHidden() and not dialog.prompt_btn.isEnabled()
+    assert dialog.isEnabled() and dialog.combo.isEnabled() and dialog.duplicate_btn.isEnabled()
+    assert QApplication_modal() is None
+    dialog.combo.setCurrentText('Retro Terminal')  # still usable while it waits
     assert dialog.current_name() == 'Retro Terminal'
+    release.set()
+    assert _wait(app, lambda: dialog.request_row.isHidden())
+    name = dialog.current_name()
+    assert name not in ('Retro Terminal', '') and '#ff0000' in owner.config['interactive_css_user_presets'][name]
+    assert dialog.prompt_btn.isEnabled()
     dialog.deleteLater()
+
+
+def test_cancel_drops_the_reply_and_frees_the_button(monkeypatch):
+    import interactive_images_gui as ixg
+
+    app = _app()
+    release, sent = _blocking_client(monkeypatch)
+    monkeypatch.setattr(ixg.QInputDialog, 'getMultiLineText', staticmethod(lambda *a, **k: ("red callouts", True)))
+    owner = _owner({'model': 'stub-model'})
+    dialog = ixg.InteractiveStylesDialog(owner, None, force_fallback=True)
+    dialog.prompt_btn.click()
+    assert _wait(app, lambda: sent)
+    dialog.request_cancel_btn.click()
+    assert dialog.request_row.isHidden() and dialog.prompt_btn.isEnabled()
+    release.set()
+    for _ in range(20):
+        app.processEvents()
+    assert not owner.config.get('interactive_css_user_presets')  # the late reply is dropped
+    dialog.deleteLater()
+
+
+def QApplication_modal():
+    from PySide6.QtWidgets import QApplication
+    return QApplication.activeModalWidget()
 
 
 def test_progress_manager_images_tab_has_the_quick_controls_on_top(tmp_path):
@@ -288,7 +353,9 @@ def test_quick_new_style_is_listed_in_other_settings_and_the_other_dropdown(monk
     monkeypatch.setattr(interactive_images_runner, 'generate_stylesheet', fake_generate)
     monkeypatch.setattr(ixg.QInputDialog, 'getMultiLineText', staticmethod(lambda *a, **k: ('Pirate map', True)))
     import qt_widget_helpers
-    monkeypatch.setattr(qt_widget_helpers, 'run_with_progress', lambda parent, title, fn, **k: fn())
+    # the real signature: work(state, cancelled)
+    monkeypatch.setattr(qt_widget_helpers, 'run_with_progress',
+                        lambda parent, title, fn, **k: fn({'text': ''}, lambda: False))
     first.choose(ixg.NEW_STYLE_ENTRY)
     name = owner.config['interactive_css_preset']
     assert name in owner.config['interactive_css_user_presets']
