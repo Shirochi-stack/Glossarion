@@ -14874,6 +14874,41 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         err = getattr(self, '_antigravity_status_error_msg', 'Unknown error')
         self.append_log(f"❌ Antigravity status failed: {err}")
 
+    def _antigravity_logout_clicked(self):
+        """Log out of every Google account of the local Antigravity proxy after asking (Connect's right-click,
+        Signed-In Sessions); the Antigravity button itself only adds accounts."""
+        summary = self._auth_status_snapshot('antigravity') or {}
+        count = len(summary.get("accounts") or []) or len((getattr(self, '_antigravity_status_data', {}) or {}).get("accounts") or [])
+        noun = "the Antigravity account" if count == 1 else (f"all {count} Antigravity accounts" if count else "every Antigravity account")
+        reply = QMessageBox.question(
+            self._auth_prompt_parent(), "Antigravity",
+            f"Log out of {noun} (antigravity/)?\n\nThis removes the Google accounts from the local Antigravity proxy.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self.antigravity_login_btn.setEnabled(False)
+        self.antigravity_login_btn.setText("⏳ Logging out…")
+
+        def worker():
+            try:
+                from antigravity_proxy import logout
+                removed = logout(log_fn=self.append_log)
+                self._antigravity_logout_result = f"🔓 Antigravity: logged out of {removed} account(s)"
+            except Exception as exc:
+                self._antigravity_logout_result = f"❌ Antigravity logout failed: {exc}"
+            QMetaObject.invokeMethod(self, "_antigravity_logout_finished", Qt.QueuedConnection)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot()
+    def _antigravity_logout_finished(self):
+        self._antigravity_status_data = {}
+        getattr(self, '_auth_status_cache', {}).pop(('antigravity', 0), None)
+        self.antigravity_login_btn.setEnabled(True)
+        self._update_antigravity_login_status()
+        self.append_log(getattr(self, '_antigravity_logout_result', '') or "Antigravity logout finished.")
+
     def _antigravity_reset_clicked(self):
         reply = QMessageBox.question(
             self,

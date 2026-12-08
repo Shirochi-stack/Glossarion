@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from typing import Any, Optional
 
 from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer, Signal
@@ -85,15 +86,21 @@ SIGN_INS = (
     ("authds", "DeepSeek", "authds/", "authds_login_btn", "_authds_login_clicked"),
     ("autharena", "Arena", "autharena/", "autharena_login_btn", None),
     ("ocagy", "OCAGY", "ocagy/", "ocagy_login_btn", "_ocagy_login_clicked"),
+    ("antigravity", "Antigravity", "antigravity/", "antigravity_login_btn", "_antigravity_login_clicked"),
 )
 #: routes that work without an account: (label, model route prefix, the SIGN_INS login they reuse when signed in)
 KEYLESS = (("ChatGPT web chat", "authchatgpt/", "authgpt"), ("Google AI Mode", "search/gemini", "google"))
 #: sign-ins whose login button only adds accounts: Log out runs this main-window handler instead
-LOG_OUT_HANDLERS = {"ocagy": "_ocagy_logout_clicked"}
+LOG_OUT_HANDLERS = {"ocagy": "_ocagy_logout_clicked", "antigravity": "_antigravity_logout_clicked"}
+#: Connect keys whose Signed-In Sessions provider has another name (the rest share theirs)
+SESSION_KEYS = {"google": "search_gemini"}
+#: how often the saved sign-ins are read again while the page shows (Signed-In Sessions polls as often)
+STORED_POLL_MS = 3000
 #: the main window's login-status refreshers run when the page opens (cheap token-store reads)
 STATUS_REFRESHERS = ("_update_authgpt_login_status", "_update_authcd_login_status", "_update_authgrok_login_status",
                      "_update_authnan_login_status", "_update_authds_login_status",
-                     "_update_search_gemini_login_status", "_update_ocagy_login_status")
+                     "_update_search_gemini_login_status", "_update_ocagy_login_status",
+                     "_update_authgem_login_status", "_update_antigravity_login_status")
 #: API-key providers (``model_options`` catalog provider -> label), in the order the picker lists them
 API_KEY_PROVIDERS = (
     ("openai", "OpenAI"), ("anthropic", "Anthropic"), ("gemini", "Google Gemini"), ("deepseek", "DeepSeek"),
@@ -156,6 +163,19 @@ def owner_text_signed_in(text: Any) -> bool:
     return bool(match and int(match.group(1)))
 
 
+def read_stored_sign_ins(keys) -> dict:
+    """Blocking: per sign-in key, the signed-in rows of every saved account of its route, read the way Signed-In
+    Sessions reads them (``auth_sessions_tab.read_provider``). A route counts as signed in when any account is,
+    also one the Model field does not use now (Arena's restored accounts, a Vertex slot) or before a click."""
+    from auth_sessions_tab import read_provider
+
+    result = {}
+    for key in keys:
+        rows = read_provider(SESSION_KEYS.get(key, key))
+        result[key] = [row for row in rows if row.get("signed_in") and not row.get("error")]
+    return result
+
+
 def _label(text: str, role: Optional[str] = None, wrap: bool = False) -> QLabel:
     label = QLabel(text)
     if role:
@@ -214,6 +234,8 @@ class WelcomeModelPage(QWidget):
     TABS = (("signin", "🔐 Sign in"), ("apikey", "🔑 API key"), ("local", "🦙 Local"))
     #: the page's height changed (another tab): the welcome dialog fits itself to it again
     size_changed = Signal()
+    #: :func:`read_stored_sign_ins` finished in its thread
+    stored_sign_ins_ready = Signal(object)
 
     def __init__(self, owner: Any, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -281,6 +303,12 @@ class WelcomeModelPage(QWidget):
         self._status_timer = QTimer(self)
         self._status_timer.setInterval(700)
         self._status_timer.timeout.connect(self._mirror_sign_ins)
+        self._stored_signed: dict = {}
+        self._stored_loading = False
+        self.stored_sign_ins_ready.connect(self._receive_stored_sign_ins)
+        self._stored_timer = QTimer(self)
+        self._stored_timer.setInterval(STORED_POLL_MS)
+        self._stored_timer.timeout.connect(self._load_stored_sign_ins)
         self._refresh_sign_in_status()
         self._show_current_model()
         self.show_tab(self._initial_tab())
@@ -503,8 +531,37 @@ class WelcomeModelPage(QWidget):
         return model
 
     def is_signed_in(self, key: str) -> bool:
+        """The main window's button says signed in, or a saved account of the route is (:func:`read_stored_sign_ins`)."""
+        return self._owner_signed_in(key) or bool(self._stored_signed.get(key))
+
+    def _owner_signed_in(self, key: str) -> bool:
         owner_button = self._owner_button(key)
         return owner_text_signed_in(owner_button.text() if owner_button is not None else "")
+
+    def _load_stored_sign_ins(self) -> None:
+        """Read every route's saved sign-ins off the UI thread (decrypts the token stores)."""
+        if self._stored_loading:
+            return
+        self._stored_loading = True
+        keys = [row[0] for row in SIGN_INS]
+
+        def work():
+            try:
+                result = read_stored_sign_ins(keys)
+            except Exception:
+                result = None
+            try:
+                self.stored_sign_ins_ready.emit(result)
+            except RuntimeError:  # the page was closed meanwhile
+                pass
+
+        threading.Thread(target=work, daemon=True, name="Connect saved sign-ins").start()
+
+    def _receive_stored_sign_ins(self, result) -> None:
+        self._stored_loading = False
+        if result is not None:
+            self._stored_signed = result
+            self._mirror_sign_ins()
 
     def _owner_button(self, key: str) -> Optional[QPushButton]:
         attr = next(a for k, _l, _r, a, _h in SIGN_INS if k == key)
@@ -551,7 +608,30 @@ class WelcomeModelPage(QWidget):
             getattr(self.owner, handler)()
             self._mirror_sign_ins()
             return True
+        if not self._owner_signed_in(key) and self._log_out_saved_account(key):
+            return True
         return self._run_owner_login(key)
+
+    def _log_out_saved_account(self, key: str) -> bool:
+        """Log out a signed-in account the main window's button does not show (its slot is not the selected
+        one): the same per-slot handlers Signed-In Sessions runs, which ask first."""
+        rows = self._stored_signed.get(key) or []
+        slot = rows[0].get("slot") if rows else None
+        if slot is None:
+            return False
+        if key == "autharena":
+            controls = getattr(self.owner, "autharena_controls", None)
+            if controls is None:
+                return False
+            if not controls.accounts_ready:
+                controls.saved_accounts = [row["account"] for row in rows if row.get("account")]
+            controls.toggle(slot, prompt_parent=self.window())
+        elif callable(getattr(self.owner, "_sign_in_session_slot", None)):
+            self.owner._sign_in_session_slot(SESSION_KEYS.get(key, key), slot)
+        else:
+            return False
+        self._mirror_sign_ins()
+        return True
 
     def _sign_in_menu(self, key: str, pos, button: Optional[QPushButton] = None, on_sign_in=None) -> None:
         from PySide6.QtWidgets import QMenu
@@ -602,11 +682,11 @@ class WelcomeModelPage(QWidget):
 
     def _mirror_sign_ins(self) -> None:
         """Each cell shows the main window button's state: ✓ when signed in, ⏳ while signing in."""
-        for key, label, _route, _attr, _handler in SIGN_INS:
+        for key, label, route, _attr, _handler in SIGN_INS:
             button = self.sign_in_buttons[key]
             owner_button = self._owner_button(key)
             text = str(owner_button.text() if owner_button is not None else "")
-            signed = owner_text_signed_in(text)
+            signed = self.is_signed_in(key)
             waiting = text.startswith("⏳")
             button.setText(("✓ " if signed else "⏳ " if waiting else "") + label)
             if owner_button is not None and owner_button.toolTip():
@@ -617,6 +697,13 @@ class WelcomeModelPage(QWidget):
                     else:
                         tip += " Right-click to log out."
                 tip = wrap_tip(tip)
+                if button.toolTip() != tip:
+                    button.setToolTip(tip)
+            if signed and not owner_text_signed_in(text):  # signed in through a saved account the button omits
+                names = ", ".join(row.get("detail") or (f"#{row['slot']}" if row.get("slot") is not None else "")
+                                  for row in self._stored_signed.get(key, []))
+                tip = wrap_tip(f"Signed in{': ' + names if names.strip(', ') else ''}. Pick it to choose a {route} "
+                               "model; right-click to log out.")
                 if button.toolTip() != tip:
                     button.setToolTip(tip)
             if (button.property("signed") == "true") != signed:
@@ -1016,7 +1103,10 @@ class WelcomeModelPage(QWidget):
         super().showEvent(event)
         self._refresh_sign_in_status()
         self._status_timer.start()  # mirrors the main window's sign-in buttons while the page shows
+        self._load_stored_sign_ins()
+        self._stored_timer.start()
 
     def hideEvent(self, event) -> None:
         self._status_timer.stop()
+        self._stored_timer.stop()
         super().hideEvent(event)

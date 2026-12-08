@@ -3366,6 +3366,26 @@ def reset_account_rankings(log_fn=None) -> Dict[str, Any]:
     return get_account_summary()
 
 
+def logout(log_fn=None) -> int:
+    """Remove every Google account from the local proxy (its ``DELETE /api/accounts/<email>`` route, the one its
+    dashboard's remove button uses, so the running proxy forgets them too). Returns how many were removed."""
+    emails = [str(a.get("email") or "") for a in _load_stored_accounts()]
+    emails = [email for email in dict.fromkeys(emails) if email]
+    if not emails:
+        return 0
+    status = ensure_proxy_running(log_fn=log_fn)
+    if not status.get("running"):
+        raise RuntimeError(status.get("error") or "Antigravity proxy is not running.")
+    from urllib.parse import quote
+
+    for email in emails:
+        resp = requests.delete(f"{get_proxy_url()}/api/accounts/{quote(email, safe='@')}", timeout=15)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Antigravity logout failed: HTTP {resp.status_code} - {(resp.text or '')[:500]}")
+    (log_fn or _log_noop)(f"🔓 Antigravity: removed {len(emails)} account(s) from the local proxy.")
+    return len(emails)
+
+
 # ---------------------------------------------------------------------------
 # Send request helpers
 # ---------------------------------------------------------------------------

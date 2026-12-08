@@ -318,3 +318,121 @@ def test_ocagy_tooltips_wrap_and_connect_keeps_the_log_out_hint(qapp):
         combo.deleteLater()
         owner_button.deleteLater()
         qapp.processEvents()
+
+
+# ---- owner 2026-12-08: "why are vertex and arena unchecked after clicked on? they stay unchecked after a restart"
+# and "antigravity/ is also missing here, ensure it is present in the welcome screen as well"
+
+def _connect_page(owner_buttons, **extra):
+    from PySide6.QtWidgets import QComboBox, QPushButton
+    from welcome_model_page import WelcomeModelPage
+    combo = QComboBox()
+    combo.setEditable(True)
+    buttons = {attr: QPushButton(text) for attr, text in owner_buttons.items()}
+    owner = SimpleNamespace(config={}, model_combo=combo, _model_all_values=[], **buttons, **extra)
+    return WelcomeModelPage(owner), [combo, *buttons.values()]
+
+
+def _close(page, widgets, qapp):
+    page._status_timer.stop()
+    page._stored_timer.stop()
+    page.deleteLater()
+    for widget in widgets:
+        widget.deleteLater()
+    qapp.processEvents()
+
+
+def test_saved_vertex_and_arena_accounts_show_signed_in_without_a_click(qapp):
+    from welcome_model_page import STATUS_REFRESHERS
+    assert '_update_authgem_login_status' in STATUS_REFRESHERS  # the Vertex button is read at once too
+    page, widgets = _connect_page({'authgem_login_btn': '⏳ Gemini', 'autharena_login_btn': 'Arena Login'})
+    try:
+        page._mirror_sign_ins()
+        assert page.sign_in_buttons['authgem'].text() == '⏳ Vertex (pay as you go)'
+        assert page.sign_in_buttons['autharena'].text() == 'Arena'
+        page._receive_stored_sign_ins({
+            'authgem': [{'slot': 2, 'signed_in': True, 'detail': 'a@example.com'}],
+            'autharena': [{'slot': 1, 'signed_in': True, 'detail': 'b@example.com', 'account': {'slot': 1}}]})
+        assert page.sign_in_buttons['authgem'].text() == '✓ Vertex (pay as you go)'
+        assert page.sign_in_buttons['autharena'].text() == '✓ Arena'
+        assert page.sign_in_buttons['autharena'].property('signed') == 'true'
+        assert 'b@example.com' in page.sign_in_buttons['autharena'].toolTip()
+    finally:
+        _close(page, widgets, qapp)
+
+
+def test_saved_sign_ins_are_read_off_the_ui_thread_with_the_sessions_reader(qapp, monkeypatch):
+    import auth_sessions_tab
+    import welcome_model_page
+    seen = []
+    monkeypatch.setattr(auth_sessions_tab, 'read_provider', lambda key, *a, **k: seen.append(key) or (
+        [{'slot': None, 'signed_in': True, 'detail': ''}] if key == 'search_gemini' else
+        [{'slot': 0, 'signed_in': False, 'detail': ''}, {'slot': None, 'signed_in': False, 'error': 'x', 'detail': ''}]))
+    assert welcome_model_page.read_stored_sign_ins(['google', 'authgem']) == {
+        'google': [{'slot': None, 'signed_in': True, 'detail': ''}], 'authgem': []}
+    assert seen == ['search_gemini', 'authgem']
+    page, widgets = _connect_page({'autharena_login_btn': 'Arena Login'})
+    monkeypatch.setattr(welcome_model_page, 'read_stored_sign_ins',
+                        lambda keys: {'autharena': [{'slot': 3, 'signed_in': True, 'detail': ''}]})
+    try:
+        page._load_stored_sign_ins()
+        import time
+        end = time.time() + 5
+        while page._stored_loading and time.time() < end:
+            qapp.processEvents()
+        assert page.sign_in_buttons['autharena'].text() == '✓ Arena'
+    finally:
+        _close(page, widgets, qapp)
+
+
+def test_log_out_of_a_saved_slot_the_button_does_not_show(qapp):
+    calls = []
+    controls = SimpleNamespace(accounts_ready=False, saved_accounts=[],
+                               toggle=lambda slot, prompt_parent=None: calls.append(('arena', slot)))
+    page, widgets = _connect_page({'authgem_login_btn': '🔐 Gemini Login', 'autharena_login_btn': 'Arena Login'},
+                                  autharena_controls=controls,
+                                  _sign_in_session_slot=lambda key, slot: calls.append((key, slot)))
+    try:
+        page._receive_stored_sign_ins({
+            'authgem': [{'slot': 2, 'signed_in': True, 'detail': ''}],
+            'autharena': [{'slot': 1, 'signed_in': True, 'detail': '', 'account': {'slot': 1, 'email': 'b@example.com'}}]})
+        assert page.log_out('authgem') and page.log_out('autharena')
+        assert calls == [('authgem', 2), ('arena', 1)]
+        assert controls.saved_accounts == [{'slot': 1, 'email': 'b@example.com'}]
+    finally:
+        _close(page, widgets, qapp)
+
+
+def test_antigravity_is_a_sign_in_with_its_own_log_out(qapp):
+    from welcome_model_page import LOG_OUT_HANDLERS, SIGN_INS
+    assert ('antigravity', 'Antigravity', 'antigravity/', 'antigravity_login_btn',
+            '_antigravity_login_clicked') in SIGN_INS
+    assert LOG_OUT_HANDLERS['antigravity'] == '_antigravity_logout_clicked'
+    calls = []
+    page, widgets = _connect_page({'antigravity_login_btn': '➕ Antigravity (2)'},
+                                  _antigravity_login_clicked=lambda: calls.append('login'),
+                                  _antigravity_logout_clicked=lambda: calls.append('logout'))
+    try:
+        page._mirror_sign_ins()
+        assert page.sign_in_buttons['antigravity'].text() == '✓ Antigravity'
+        assert page.log_out('antigravity') and calls == ['logout']
+    finally:
+        _close(page, widgets, qapp)
+    source = (SRC / 'translator_gui.py').read_text(encoding='utf-8-sig')
+    assert 'def _antigravity_logout_clicked(self):' in source and 'def _antigravity_logout_finished(self):' in source
+
+
+def test_antigravity_logout_deletes_each_account_through_the_proxy(monkeypatch):
+    import antigravity_proxy
+    deleted = []
+    monkeypatch.setattr(antigravity_proxy, '_load_stored_accounts', lambda: [
+        {'email': 'a@example.com'}, {'email': 'b+x@example.com'}, {'email': 'a@example.com'}])
+    monkeypatch.setattr(antigravity_proxy, 'ensure_proxy_running', lambda log_fn=None: {'running': True})
+    monkeypatch.setattr(antigravity_proxy, 'get_proxy_url', lambda: 'http://127.0.0.1:3000')
+    monkeypatch.setattr(antigravity_proxy.requests, 'delete',
+                        lambda url, timeout: deleted.append(url) or SimpleNamespace(status_code=200, text='OK'))
+    assert antigravity_proxy.logout() == 2
+    assert deleted == ['http://127.0.0.1:3000/api/accounts/a@example.com',
+                       'http://127.0.0.1:3000/api/accounts/b%2Bx@example.com']
+    monkeypatch.setattr(antigravity_proxy, '_load_stored_accounts', lambda: [])
+    assert antigravity_proxy.logout() == 0 and len(deleted) == 2
