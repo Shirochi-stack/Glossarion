@@ -589,6 +589,9 @@ def test_the_read_aloud_bar_takes_the_interactive_style_colours(tmp_path, monkey
         assert pal["bar"] in bar.styleSheet()
         for name in ("_tts_prev", "_tts_play", "_tts_stop", "_tts_next", "_tts_speed", "_tts_auto", "_tts_keys_btn"):
             assert pal["fg"] in getattr(dialog, name).styleSheet(), name
+        from PySide6.QtWidgets import QLabel
+        assert dialog._tts_auto.isChecked()  # Auto-continue starts on, with the app's ticked checkbox
+        assert icp.contrast(pal["accent"]) in dialog._tts_auto.findChild(QLabel).styleSheet()
         dialog._tts_set_status("Reading")
         assert dialog._tts_status_colour in dialog._tts_status.styleSheet()
         dialog._on_style_preset_changed("Dark Fantasy")  # a new style recolours the bar already built

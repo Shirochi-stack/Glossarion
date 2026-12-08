@@ -281,6 +281,9 @@ def _configure_epub_reader_web_settings(view) -> bool:
             QWebEngineSettings.LocalContentCanAccessRemoteUrls,
             True,
         )
+        # read-aloud plays its clips in the page, started from the Qt bar (not a click in the page); Chromium reads
+        # this when the page is made, so it is set before the first chapter loads
+        settings.setAttribute(QWebEngineSettings.PlaybackRequiresUserGesture, False)
         return True
     except Exception:
         logger.debug(
@@ -12522,6 +12525,15 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
             ("_tts_next", "icon"), ("_tts_speed", "combo"), ("_tts_auto", "check"), ("_tts_keys_btn", "pill"))]
         return [(w, kind) for w, kind in out if w is not None]
 
+    def _colour_check_ticks(self, colour):
+        """The ✓ of the styled checkboxes (``_create_styled_checkbox``) in the style's text-on-accent colour."""
+        from PySide6.QtWidgets import QLabel
+        for widget, kind in self._chrome_widgets():
+            tick = widget.findChild(QLabel) if kind == "check" else None
+            if tick is not None:
+                tick.setStyleSheet("QLabel { color: %s; background: transparent; font-weight: bold; font-size: 11px; }"
+                                   % (colour or "white"))
+
     def _recolour_tts_status(self):
         """The read-aloud status line already showing takes the new text colour (an error keeps its red)."""
         status = getattr(self, "_tts_status", None)
@@ -12553,6 +12565,7 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
                 widget.setStyleSheet(defaults[widget])
             if panel is not None:
                 panel.set_colours(None)
+            self._colour_check_ticks(None)
             self._tts_status_colour = None
             self._recolour_tts_status()
             return
@@ -12583,11 +12596,13 @@ class EpubReaderDialog(ReaderTtsMixin, ReaderDocMixin, LiveStreamMixin, QDialog)
             "bar": f"background: {bar}; border-bottom: 1px solid {border};",
             "tts_bar": f"QWidget#readerTtsBar {{ background: {bar}; border-top: 1px solid {border}; }}",
             "check": (f"QCheckBox {{ color: {fg}; background: transparent; font-size: 9pt; spacing: 6px; }}"
-                      f"QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {border}; "
-                      f"border-radius: 3px; background: {button}; }}"
-                      f"QCheckBox::indicator:checked {{ background: {accent}; border-color: {accent}; }}"),
+                      f"QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {accent}; "
+                      f"border-radius: 2px; background-color: {button}; }}"
+                      f"QCheckBox::indicator:checked {{ background-color: {accent}; border-color: {accent}; }}"
+                      f"QCheckBox::indicator:hover {{ border-color: {fg}; }}"),
         }
         self._tts_status_colour = muted  # the read-aloud bar's status line (reader_tts_ui._tts_set_status)
+        self._colour_check_ticks(on_accent)
         self._recolour_tts_status()
         for widget, kind in widgets:
             sheet = sheets[kind]

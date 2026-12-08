@@ -182,7 +182,8 @@ READER_DIALOG_ADDED = {"_reader_file_url", "_build_settings_panel", "_fill_style
                        "_on_theme_picked", "_on_style_preset_changed", "_set_style_preset",
                        "_toggle_settings_panel", "_chrome_palette", "_chrome_widgets", "_apply_chrome_style",
                        "_rebuild_theme_buttons", "_toggle_theme_editor", "_show_theme_editor",
-                       "_store_custom_theme", "_place_settings_panel", "_recolour_tts_status", "_refresh_chrome"}
+                       "_store_custom_theme", "_place_settings_panel", "_recolour_tts_status", "_refresh_chrome",
+                       "_colour_check_ticks"}
 
 
 # =============================================================================================

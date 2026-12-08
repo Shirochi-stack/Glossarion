@@ -433,3 +433,50 @@ def test_the_other_language_or_chapter_on_the_page_is_what_gets_read(tmp_path, q
     finally:
         dialog._tts_shutdown()
         dialog.deleteLater()
+
+
+def test_auto_continue_is_on_by_default_and_has_the_apps_tick(tmp_path, qt_cleanup):
+    from PySide6.QtWidgets import QLabel
+    dialog, scripts = _harness(tmp_path)
+    try:
+        dialog._tts_ensure()
+        assert dialog._tts_auto.isChecked()
+        _app().processEvents()
+        tick = dialog._tts_auto.findChild(QLabel)
+        assert tick is not None and tick.text() == '✓' and not tick.isHidden()
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_the_end_of_a_clip_is_seen_through_the_pages_json_answer(tmp_path, qt_cleanup):
+    """Owner report "stuck on the first sentence": WebEngine hands a JavaScript array back as '', so the poll never
+    saw a clip end. The poll asks for a JSON string."""
+    import reader_tts_ui as rtu
+    assert rtu._POLL_JS.startswith('JSON.stringify(')
+    dialog, scripts = _harness(tmp_path)
+    finished = []
+    try:
+        dialog._tts_ensure()
+        dialog._tts_read.clip_finished = lambda: finished.append(1)
+        dialog._tts_js = lambda script, callback=None: callback('[1, "", 0.5]') if callback else None
+        dialog._tts_ended_seen = 0
+        dialog._tts_poll_page()
+        assert finished == [1] and dialog._tts_now_time == 0.5
+    finally:
+        dialog._tts_shutdown()
+        dialog.deleteLater()
+
+
+def test_the_reader_page_may_play_read_aloud_clips_without_a_click_in_it(qt_cleanup):
+    import epub_library
+    if not epub_library._HAS_WEBENGINE:
+        pytest.skip('no WebEngine')
+    from PySide6.QtWebEngineCore import QWebEngineSettings
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+    view = QWebEngineView()
+    try:
+        assert epub_library._configure_epub_reader_web_settings(view)
+        assert not view.settings().testAttribute(QWebEngineSettings.PlaybackRequiresUserGesture)
+    finally:
+        view.deleteLater()

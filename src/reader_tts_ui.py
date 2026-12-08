@@ -21,7 +21,7 @@ import os
 import threading
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+from PySide6.QtWidgets import (QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
                                QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 import tts_core
@@ -57,13 +57,20 @@ _HIGHLIGHT_JS = r"""
   var key = norm(t).slice(0, 60);
   if (!key) { return -1; }
   var els = document.querySelectorAll('p,li,blockquote,h1,h2,h3,h4,h5,h6,div,span');
-  var hit = null;
+  // a line the chapter has more than once ("...", a repeated cry): the one nearest the paragraph read before,
+  // a later one on a tie, so the page never jumps back to the first of them
+  var hit = null, at = -1, last = (typeof window.__glxTtsAt === 'number') ? window.__glxTtsAt : -1;
   for (var j = 0; j < els.length; j++) {
     var el = els[j];
     if (el.querySelector && el.querySelector('p,li,blockquote,h1,h2,h3,h4,h5,h6,div')) { continue; }
-    if (norm(el.textContent).indexOf(key) === 0) { hit = el; break; }
+    if (norm(el.textContent).indexOf(key) !== 0) { continue; }
+    if (!hit || (j >= last && at < last) || (at < last && j < last && j > at)) {
+      hit = el; at = j;
+    }
+    if (last < 0 || j >= last) { break; }
   }
   if (!hit) { return -1; }
+  window.__glxTtsAt = at;
   hit.classList.add('glx-tts-now');
   var c = document.getElementById('columns');
   if (c) {
@@ -99,8 +106,9 @@ _PLAY_JS = r"""
 })(%(url)s, %(rate)s, %(start)s, %(paused)s)
 """
 
-_POLL_JS = ("[window.__glxTtsEnded || 0, window.__glxTtsError || '', "
-            "(window.__glxTts ? window.__glxTts.currentTime : 0) || 0]")
+# a JSON string: WebEngine hands a JavaScript array back to Python as '' (the end of a clip was never seen)
+_POLL_JS = ("JSON.stringify([window.__glxTtsEnded || 0, window.__glxTtsError || '', "
+            "(window.__glxTts ? window.__glxTts.currentTime : 0) || 0])")
 
 
 def js_literal(value) -> str:
@@ -450,9 +458,10 @@ class ReaderTtsMixin:
             pass
         self._tts_speed.currentIndexChanged.connect(self._tts_speed_changed)
         row.addWidget(self._tts_speed)
-        self._tts_auto = QCheckBox("Auto-continue")
-        self._tts_auto.setToolTip("Read on into the next chapter when this one ends")
-        self._tts_auto.setChecked(bool(self._tts_cfg_get(AUTO_CONTINUE_KEY, False)))
+        from epub_library import _create_styled_checkbox   # the app's checkbox, with its tick
+        self._tts_auto = _create_styled_checkbox("Auto-continue")
+        self._tts_auto.setToolTip("Read on through the pages and into the next chapter, turning the pages as it reads")
+        self._tts_auto.setChecked(bool(self._tts_cfg_get(AUTO_CONTINUE_KEY, True)))
         self._tts_auto.toggled.connect(lambda on: self._tts_cfg_set(AUTO_CONTINUE_KEY, bool(on)))
         row.addWidget(self._tts_auto)
         self._tts_status = QLabel("")
@@ -966,6 +975,8 @@ class ReaderTtsMixin:
 
         def _cb(result):
             try:
+                if isinstance(result, str):
+                    result = json.loads(result)
                 ended, error = int(result[0]), str(result[1] or '')
             except Exception:
                 return
