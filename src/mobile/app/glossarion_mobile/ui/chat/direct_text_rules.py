@@ -417,7 +417,7 @@ class DirectTextSettings:
     """Effective Direct Text settings for one chat (global keys, then chat overrides). No "Force Multipass
     off" on mobile: chat runs follow the Multipass setting (``FORCE_MULTIPASS_OFF``)."""
 
-    attachment_prompt_role: str = "user"
+    attachment_prompt_role: str = "system"
     glossary_override_mode: str = "attachments_only"
     disable_thinking: bool = False
     skip_prompt_profile: bool = False
@@ -448,7 +448,7 @@ class DirectTextSettings:
                 get('direct_text_skip_system_prompt_profile', False)
                 or get('direct_text_skip_user_prompt_profile', False)
             )
-        role = str(get('direct_text_attachment_prompt_role', 'user') or 'user').strip().lower()
+        role = str(get('direct_text_attachment_prompt_role', 'system') or 'system').strip().lower()
         parent_mode = get('output_mode', 'text')
         configured_mode = str(get('direct_text_output_mode', parent_mode) or parent_mode or 'text').strip().lower()
         auto_accept = False
@@ -458,7 +458,7 @@ class DirectTextSettings:
             except Exception:
                 auto_accept = False
         return cls(
-            attachment_prompt_role=role if role in _ROLES else 'user',
+            attachment_prompt_role=role if role in _ROLES else 'system',
             glossary_override_mode=normalize_glossary_override_mode(get('direct_text_glossary_override_mode', '')),
             disable_thinking=bool(get('direct_text_disable_thinking', False)),
             skip_prompt_profile=bool(skip_profile),
@@ -486,8 +486,8 @@ class DirectTextSettings:
             if overrides.get(field_name) is not None:
                 values[field_name] = bool(overrides[field_name])
         values["glossary_override_mode"] = normalize_glossary_override_mode(values["glossary_override_mode"])
-        role = str(values["attachment_prompt_role"] or "user").strip().lower()
-        values["attachment_prompt_role"] = role if role in _ROLES else "user"
+        role = str(values["attachment_prompt_role"] or "system").strip().lower()
+        values["attachment_prompt_role"] = role if role in _ROLES else "system"
         values["rendered_card_limit"] = normalize_rendered_card_limit(values["rendered_card_limit"])
         values["output_mode"] = normalize_mode(values["output_mode"])
         for flag in ("disable_thinking", "skip_prompt_profile", "disable_auto_scroll"):

@@ -2794,8 +2794,8 @@ class _InputOutputDialog(DirectTextStreamMixin, ChatStoreMixin, QDialog):
             QComboBox::down-arrow:on {{ top: 1px; }}
         """)
         configured_attachment_role = str(
-            translator.config.get('direct_text_attachment_prompt_role', 'user')
-            or 'user'
+            translator.config.get('direct_text_attachment_prompt_role', 'system')
+            or 'system'
         ).strip().lower()
         role_index = self.attachment_prompt_role_combo.findData(
             configured_attachment_role
@@ -2806,7 +2806,7 @@ class _InputOutputDialog(DirectTextStreamMixin, ChatStoreMixin, QDialog):
         self.attachment_prompt_role_combo.currentIndexChanged.connect(
             lambda _index: self._persist_dialog_value(
                 'direct_text_attachment_prompt_role',
-                self.attachment_prompt_role_combo.currentData() or 'user',
+                self.attachment_prompt_role_combo.currentData() or 'system',
             )
         )
         self.rendered_card_limit_spinbox = QSpinBox()

@@ -128,7 +128,7 @@ class DirectTextRun:
     started_at: float = 0.0
     output_mode: str = "text"
     attachment_prompt: str = ""
-    attachment_prompt_role: str = "user"
+    attachment_prompt_role: str = "system"
     display_name: str = ""
     created_at: str = ""
     extra: dict = field(default_factory=dict)
@@ -147,7 +147,7 @@ def prepare_direct_text_run(
     text: str,
     attachment: Optional[Mapping[str, Any]],
     output_mode: str = "text",
-    attachment_prompt_role: str = "user",
+    attachment_prompt_role: str = "system",
     manual_glossary: Optional[ManualGlossarySource] = None,
     temp_dir: Optional[str] = None,
 ) -> DirectTextRun:

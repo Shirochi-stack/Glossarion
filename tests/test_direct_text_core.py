@@ -1150,7 +1150,7 @@ def _headless_child(fixtures, sandbox, out_path):
         attachment = dts.normalize_attachment_record(attachment)
         store.title_chat_from_text(session, attachment["name"] if attachment else text)
         session["messages"].append(
-            ("user_file", attachment["name"], attachment["path"], attachment["size"], text, "user")
+            ("user_file", attachment["name"], attachment["path"], attachment["size"], text, "system")
             if attachment else ("user", text))
         manual = case.get("manual_source")
         if manual is not None:
@@ -1336,13 +1336,12 @@ def golden_view(observations):
 
 def capture_golden():
     """Run the BASE_SHA dialog probe and store its synthetic observations as ``GOLDEN_PATH``."""
-    data = subprocess.run(["git", "show", f"{BASE_SHA}:src/translator_gui.py"], env=oracle_git_environment(), cwd=str(REPO_ROOT),
-                          capture_output=True, check=True, timeout=120).stdout
+    legacy_text = _legacy_tg_text(runnable=True)
     root = Path(tempfile.mkdtemp(prefix="dtprobe_"))  # same prefix (path length) as the test run
     try:
         legacy_dir = root / "legacy_tg"
         legacy_dir.mkdir()
-        (legacy_dir / "translator_gui.py").write_bytes(data)
+        (legacy_dir / "translator_gui.py").write_text(legacy_text, encoding="utf-8")
         if (SRC / "Halgakos.ico").exists():
             shutil.copy2(SRC / "Halgakos.ico", legacy_dir / "Halgakos.ico")
         build_fixtures(root / "fixtures")
@@ -1594,6 +1593,18 @@ U7_DIALOG_EDITS = {
 }
 
 
+#: 9.15.27: the Attached-text prompt role defaults to System, not User (owner request), applied to the
+#: pinned dialog so the parity tiers compare against the new default.
+ATTACHMENT_ROLE_DEFAULT_EDITS = (
+    ("            translator.config.get('direct_text_attachment_prompt_role', 'user')\n"
+     "            or 'user'\n",
+     "            translator.config.get('direct_text_attachment_prompt_role', 'system')\n"
+     "            or 'system'\n"),
+    ("                self.attachment_prompt_role_combo.currentData() or 'user',\n",
+     "                self.attachment_prompt_role_combo.currentData() or 'system',\n"),
+)
+
+
 def _apply_u7_dialog_edits(name, text):
     for old, new in U7_DIALOG_EDITS.get(name, ()):
         assert text.count(_dedent4(old)) == 1, (name, old[:80])
@@ -1614,6 +1625,9 @@ def _legacy_tg_text(*, runnable=False):
 
         pytest.skip(f"git show {BASE_SHA[:12]}:src/translator_gui.py unavailable: {exc}")
     text = data.decode("utf-8-sig").replace("\r\n", "\n")
+    for old, new in ATTACHMENT_ROLE_DEFAULT_EDITS:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
     if runnable:
         return text
     from parity.approved_changes import shared_subtitle_lists

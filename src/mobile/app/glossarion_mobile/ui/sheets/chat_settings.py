@@ -797,7 +797,7 @@ class ChatSettingsSheet:
         role_button = ft.SegmentedButton(
             segments=[ft.Segment(value=value, label=label) for label, value in ATTACHMENT_PROMPT_ROLES],
             selected=[str(self.value_of("attachment_prompt_role"))],
-            on_change=lambda e: self.set_value("attachment_prompt_role", (list(e.control.selected) or ["user"])[0]),
+            on_change=lambda e: self.set_value("attachment_prompt_role", (list(e.control.selected) or ["system"])[0]),
         )
         text_scale = float(self.chats.meta(self.cid).get("text_scale") or 1.0)
         self.sections = {

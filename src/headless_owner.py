@@ -324,7 +324,7 @@ class DirectTextRunOptions:
     manual_glossary_path: str = ''
     skip_thinking: bool = False
     attachment_prompt: str = ''
-    attachment_prompt_role: str = 'user'
+    attachment_prompt_role: str = 'system'
     skip_prompt_profile: bool = False
     output_mode: str = 'text'
 
@@ -406,7 +406,7 @@ class DirectTextRunOptions:
             manual_glossary_path=getattr(owner, '_direct_text_manual_glossary_path', ''),
             skip_thinking=getattr(owner, '_direct_text_skip_thinking', False),
             attachment_prompt=getattr(owner, '_direct_text_attachment_prompt', ''),
-            attachment_prompt_role=getattr(owner, '_direct_text_attachment_prompt_role', 'user'),
+            attachment_prompt_role=getattr(owner, '_direct_text_attachment_prompt_role', 'system'),
             skip_prompt_profile=getattr(owner, '_direct_text_skip_prompt_profile', False),
             output_mode=getattr(owner, '_direct_text_output_mode', 'text'),
         )

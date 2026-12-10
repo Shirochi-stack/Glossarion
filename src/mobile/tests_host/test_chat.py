@@ -457,7 +457,7 @@ def test_dialog_inline_rules_the_chat_mirrors_match_the_dialog():
     for snippet in ("translator.config.get('direct_text_force_simple_mode', True)",
                     "'direct_text_force_multipass_off', legacy_simple_mode",
                     "'direct_text_skip_system_prompt_profile', False",
-                    "translator.config.get('direct_text_attachment_prompt_role', 'user')"):
+                    "translator.config.get('direct_text_attachment_prompt_role', 'system')"):
         assert snippet in init, snippet
     text = _desktop_source()["text"]
     for message in ("*No translated output was produced for this message.*",
@@ -559,7 +559,7 @@ def test_manual_glossary_source_and_settings_migrations(tmp_path):
 
     fresh = DirectTextSettings.from_config(getter({}))
     assert (fresh.glossary_override_mode, fresh.attachment_prompt_role,
-            fresh.skip_prompt_profile, fresh.rendered_card_limit, fresh.output_mode) == ("attachments_only", "user", False, 20, "text")
+            fresh.skip_prompt_profile, fresh.rendered_card_limit, fresh.output_mode) == ("attachments_only", "system", False, 20, "text")
     legacy = DirectTextSettings.from_config(getter({
         "direct_text_force_simple_mode": False, "direct_text_skip_user_prompt_profile": True,
         "direct_text_glossary_override_mode": "bogus", "direct_text_attachment_prompt_role": "ROBOT",
@@ -569,11 +569,11 @@ def test_manual_glossary_source_and_settings_migrations(tmp_path):
     assert not hasattr(legacy, "force_multipass_off")
     assert (legacy.skip_prompt_profile, legacy.glossary_override_mode,
             legacy.attachment_prompt_role, legacy.rendered_card_limit, legacy.output_mode) == (
-        True, "attachments_only", "user", 200, "refinement")
+        True, "attachments_only", "system", 200, "refinement")
     chat = fresh.with_overrides({"glossary_override_mode": "manual", "disable_thinking": True, "skip_plan": True,
-                                 "attachment_prompt_role": "system", "model": "ignored-here"})
+                                 "attachment_prompt_role": "assistant", "model": "ignored-here"})
     assert (chat.glossary_override_mode, chat.disable_thinking, chat.skip_plan, chat.attachment_prompt_role) == (
-        "manual", True, True, "system")
+        "manual", True, True, "assistant")
     assert rules.glossary_override_updates("no_glossary") == {
         "direct_text_glossary_override_mode": "no_glossary", "direct_text_force_no_glossary": True,
         "direct_text_manual_glossary": False}
