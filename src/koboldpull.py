@@ -143,11 +143,11 @@ def _ask(items: list[dict[str, Any]], what: str) -> None:
         raise KoboldPullCancelled(f"KoboldCpp: the download for {what} was declined.")
 
 
-def _http(url: str, timeout: float = 60, stream: bool = False):
+def _http(url: str, timeout: float = 60, stream: bool = False, *, who: str = "KoboldCpp", error=None):
     import requests
     response = requests.get(url, headers={"User-Agent": "Glossarion"}, timeout=timeout, stream=stream)
     if response.status_code >= 400:
-        raise KoboldPullError(f"KoboldCpp: {url} answered HTTP {response.status_code}.")
+        raise (error or KoboldPullError)(f"{who}: {url} answered HTTP {response.status_code}.")
     return response
 
 
@@ -157,8 +157,12 @@ def _eta(seconds: float) -> str:
 
 
 def _download(item: dict[str, Any], progress: Callable[[str], None],
-              should_stop: Optional[Callable[[], bool]]) -> None:
-    """Fetch one file to ``<target>.part`` with MB / % / speed / ETA lines, check its SHA-256, then move it in place."""
+              should_stop: Optional[Callable[[], bool]], *, who: str = "KoboldCpp", error=None,
+              cancelled=None) -> None:
+    """Fetch one file to ``<target>.part`` with MB / % / speed / ETA lines, check its SHA-256, then move it in place.
+    ``who`` / ``error`` / ``cancelled``: the caller's name and exception classes (``chrome_for_testing`` reuses it)."""
+    error = error or KoboldPullError
+    cancelled = cancelled or KoboldPullCancelled
     import hashlib
     target = Path(item["target"])
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -166,12 +170,12 @@ def _download(item: dict[str, Any], progress: Callable[[str], None],
     digest = hashlib.sha256()
     done, size, started, reported = 0, item["size"], time.time(), 0.0
     progress(f"Downloading {item['label']} ({_size(size)}) from {item['source']}...")
-    with _http(item["url"], timeout=120, stream=True) as response, open(part, "wb") as out:
+    with _http(item["url"], timeout=120, stream=True, who=who, error=error) as response, open(part, "wb") as out:
         for block in response.iter_content(1 << 20):
             if should_stop and should_stop():
                 out.close()
                 part.unlink(missing_ok=True)
-                raise KoboldPullCancelled(f"KoboldCpp: download of {item['label']} stopped.")
+                raise cancelled(f"{who}: download of {item['label']} stopped.")
             out.write(block)
             digest.update(block)
             done += len(block)
@@ -185,7 +189,7 @@ def _download(item: dict[str, Any], progress: Callable[[str], None],
                          f"({speed / 1e6:.1f} MB/s, {_eta(left)} left)")
     if item.get("sha256") and digest.hexdigest() != item["sha256"].lower():
         part.unlink(missing_ok=True)
-        raise KoboldPullError(f"KoboldCpp: {item['label']} did not match its published checksum; try again.")
+        raise error(f"{who}: {item['label']} did not match its published checksum; try again.")
     os.replace(part, target)
 
 

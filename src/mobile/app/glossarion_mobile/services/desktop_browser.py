@@ -33,8 +33,9 @@ __all__ = ["DesktopBrowserDriver", "DesktopBrowserError", "DesktopPage", "instal
 
 BROWSER_ENV = "GLOSSARION_DESKTOP_BROWSER_BINARY"
 PROFILE_ENV = "GLOSSARION_DESKTOP_BROWSER_DIR"
-NO_BROWSER = ("This route needs Google Chrome or Microsoft Edge on this computer. Install one of them "
-              f"(or set {BROWSER_ENV} to its executable) and restart Glossarion.")
+NO_BROWSER = (f"This route opens a web page in a browser, and no {cdp_browser.BROWSER_NAMES} was found on this "
+              "computer (Glossarion's own browser download has no build for it). Install one of them (or set "
+              f"{BROWSER_ENV} to its executable) and restart Glossarion. API keys and local models work without it.")
 SCRIPT_SECONDS = 15.0
 WAIT_SLICE = 0.05
 SETTLE_EVERY = 0.1
@@ -67,16 +68,10 @@ class _RawPage(cdp_browser.CdpPage):
         return _error(message, error_type)
 
 
-def _browser_binary() -> Optional[str]:
-    try:
-        return cdp_browser.find_browser_binary(BROWSER_ENV, _error)
-    except DesktopBrowserError:
-        return None
-
-
 def unavailable_reason() -> str:
-    """"" when a Chrome / Edge is found, else :data:`NO_BROWSER`."""
-    return "" if _browser_binary() else NO_BROWSER
+    """"" when a browser is found or Glossarion's own (``chrome_for_testing``) can be downloaded here, else
+    :data:`NO_BROWSER`."""
+    return "" if cdp_browser.browser_obtainable(BROWSER_ENV) else NO_BROWSER
 
 
 def profile_dir() -> Path:
@@ -86,7 +81,9 @@ def profile_dir() -> Path:
 
 @contextmanager
 def _launch(*, visible: bool = False, cancel_check=None):
-    binary = _browser_binary()
+    # a found browser, else Glossarion's own download (asked first: chrome_for_testing.set_confirm)
+    binary = cdp_browser.ensure_browser_binary(BROWSER_ENV, lambda message: _error(message, "config_error"),
+                                               "This route", should_stop=cancel_check)
     if not binary:
         raise _error(NO_BROWSER, "config_error")
     width, height = browser_driver.DEFAULT_VIEWPORT

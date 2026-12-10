@@ -223,11 +223,12 @@ class _Page(cdp_browser.CdpPage):
 
 
 def _browser_binary():
-    found = cdp_browser.find_browser_binary(
-        "AUTHCHATGPT_BROWSER_BINARY", lambda message: AuthChatGPTError(message, "config_error"))
+    found = cdp_browser.ensure_browser_binary(
+        "AUTHCHATGPT_BROWSER_BINARY", lambda message: AuthChatGPTError(message, "config_error"),
+        "ChatGPT (authchatgpt/)")
     if found:
         return found
-    raise AuthChatGPTError("AuthChatGPT needs Google Chrome or Microsoft Edge installed. "
+    raise AuthChatGPTError(f"AuthChatGPT needs a browser ({cdp_browser.BROWSER_NAMES}) installed. "
                            "You can also set AUTHCHATGPT_BROWSER_BINARY.", "config_error")
 
 

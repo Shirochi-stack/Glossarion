@@ -9,6 +9,10 @@ Screens and services never branch on the operating system themselves. They ask t
   ``services.webview_bridge``, ``services.google_signin``); ``"desktop"`` on a desktop: the PySide app's own
   Chrome / Edge profile logins (``gemini_free.login`` for the Gemini subscription, ``authds_auth.login`` for
   DeepSeek), driven through ``cdp_browser``.
+* :func:`deepseek_signin_route`: DeepSeek's own route. On a Windows / macOS desktop with no Chromium-based browser
+  installed it signs in in the built-in WebView, like the phones; with one installed (or with no WebView) it
+  uses that browser's profile (``authds_auth.login``), downloading Glossarion's own (``chrome_for_testing``,
+  asked first) where none is installed.
 * :func:`configure_desktop_routes`: points the backend routes at those same desktop browsers (the routes' mode
   variables, ``browser_driver.use_driver``), so a sign-in and the requests that follow always use one session.
 * :func:`this_device` / :func:`device_noun`: "this PC" / "this phone" for the texts that name the device.
@@ -28,6 +32,7 @@ __all__ = [
     "DESKTOP_DRIVER_NAME",
     "configure",
     "configure_desktop_routes",
+    "deepseek_signin_route",
     "desktop_platform",
     "desktop_words",
     "device_noun",
@@ -39,7 +44,7 @@ __all__ = [
 PLATFORMS = ("windows", "macos", "linux")
 #: the name of the Chrome / Edge based ``browser_driver`` (``services.desktop_browser``)
 DESKTOP_DRIVER_NAME = "desktop-chrome"
-_state = {"platform": ""}
+_state: dict = {"platform": "", "driver": None, "applied": {}}
 
 
 def configure(page: Any) -> str:
@@ -99,11 +104,42 @@ def signin_route() -> str:
     return "desktop" if is_desktop() else "in_app"
 
 
+def _webview_driver() -> bool:
+    """A WebView driver (Windows WebView2, macOS WKWebView) is registered: not the Chrome / Edge based one."""
+    name = _state.get("driver") or ""
+    return bool(name) and name != DESKTOP_DRIVER_NAME
+
+
+def _browser_installed() -> bool:
+    """A Chromium-based browser is installed (or ``AUTHDS_BROWSER_BINARY`` names one)."""
+    if os.environ.get("AUTHDS_BROWSER_BINARY", "").strip():
+        return True
+    try:
+        import cdp_browser
+
+        return bool(cdp_browser.installed_browser_binary())
+    except Exception:
+        return False
+
+
+def deepseek_signin_route() -> str:
+    """``"in_app"`` (the WebView sign-in sheet, the phones' way) or ``"desktop"`` (a browser profile).
+
+    A desktop uses the WebView only when one is registered and no Chromium-based browser is installed: a user who
+    signed in with Chrome / Edge keeps that session, and nobody is asked to download a browser the WebView
+    replaces. Linux (no WebView) keeps the browser profile, with Glossarion's own download as the fallback."""
+    if not is_desktop():
+        return "in_app"
+    return "in_app" if (_webview_driver() and not _browser_installed()) else "desktop"
+
+
 def configure_desktop_routes(driver_name: Optional[str] = None) -> dict:
     """On a desktop, point the browser-backed backend routes at the desktop browser; returns the variables set.
 
-    * ``authds/`` and ``authgem/``: always the Chrome / Edge profile of the PySide app (their sign-in is that
-      profile's: ``authds_auth.login`` / ``gemini_free.login``), never a hidden page of the registered driver;
+    * ``authgem/``: always the browser profile of the PySide app (its sign-in is that profile's:
+      ``gemini_free.login``), never a hidden page of the registered driver;
+    * ``authds/``: the same, unless :func:`deepseek_signin_route` says the WebView (then the variable this function
+      set before the WebView was registered is taken back, and the route runs on the driver like a phone's);
     * ``authchatgpt/``: the Chrome / Edge tab, unless a WebView driver (Windows WebView2, macOS WKWebView) is
       registered, which runs it as before;
     * ``authnd/`` and ``search/gemini``: they need an embedded page the desktop app's QtWebEngine gave them, and
@@ -113,12 +149,21 @@ def configure_desktop_routes(driver_name: Optional[str] = None) -> dict:
     A variable the user already set is kept. A phone sets nothing."""
     if not is_desktop():
         return {}
-    wanted = {"AUTHDS_MODE": "desktop", "AUTHGEM_WEB_MODE": "desktop"}
-    if driver_name == DESKTOP_DRIVER_NAME:
+    if driver_name is not None:
+        _state["driver"] = driver_name
+    wanted = {"AUTHGEM_WEB_MODE": "desktop"}
+    if deepseek_signin_route() == "desktop":
+        wanted["AUTHDS_MODE"] = "desktop"
+    if _state.get("driver") == DESKTOP_DRIVER_NAME:
         wanted["AUTHCHATGPT_MODE"] = "desktop"
+    ours = _state["applied"]
+    for name in [name for name in ours if name not in wanted]:
+        if os.environ.get(name) == ours.pop(name):  # only what this function set, never the user's own value
+            os.environ.pop(name, None)
     applied = {}
     for name, value in wanted.items():
         if not os.environ.get(name, "").strip():
             os.environ[name] = value
             applied[name] = value
+            ours[name] = value
     return applied

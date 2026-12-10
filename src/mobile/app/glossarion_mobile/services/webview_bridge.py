@@ -211,7 +211,7 @@ def deepseek_availability() -> Tuple[bool, str]:
     on the PySide app's Chrome / Edge profile (``authds_auth.login``), which needs one of them installed."""
     from glossarion_mobile.services import platform_caps
 
-    if platform_caps.signin_route() != "desktop":
+    if platform_caps.deepseek_signin_route() != "desktop":
         return availability()
     try:
         from glossarion_mobile.services import desktop_browser
@@ -224,10 +224,10 @@ def deepseek_availability() -> Tuple[bool, str]:
 
 def needs_chip() -> str:
     """The ReasonChip text of a browser route that cannot run here: "Needs the in-app browser" on a phone,
-    "Needs Chrome or Edge" on a desktop."""
+    "Needs a browser" on a desktop."""
     from glossarion_mobile.services import platform_caps
 
-    return "Needs Chrome or Edge" if platform_caps.is_desktop() else "Needs the in-app browser"
+    return "Needs a browser" if platform_caps.is_desktop() else "Needs the in-app browser"
 
 
 def _set_current(bridge: Optional["PageDriver"], reason: str = "") -> None:

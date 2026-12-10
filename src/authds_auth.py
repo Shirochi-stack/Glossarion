@@ -108,11 +108,12 @@ def _driver_token_present(page, cancel_check=None, timeout=None):
 
 
 def _browser_binary():
-    found = cdp_browser.find_browser_binary(
-        "AUTHDS_BROWSER_BINARY", lambda message: AuthDSError(message, "config_error"))
+    found = cdp_browser.ensure_browser_binary(
+        "AUTHDS_BROWSER_BINARY", lambda message: AuthDSError(message, "config_error"), "DeepSeek (authds/)")
     if found:
         return found
-    raise AuthDSError("AuthDS needs Google Chrome or Microsoft Edge installed. You can also set AUTHDS_BROWSER_BINARY.", "config_error")
+    raise AuthDSError(f"AuthDS needs a browser ({cdp_browser.BROWSER_NAMES}) installed. You can also set "
+                      "AUTHDS_BROWSER_BINARY.", "config_error")
 
 class _Page(cdp_browser.CdpPage):
     command_failed = "AuthDS browser command failed."

@@ -658,8 +658,9 @@ class GcpProjectPicker:
 
 async def deepseek_session_present(run_io: Optional[Callable[..., Any]] = None) -> bool:
     """Whether the in-app browser holds a DeepSeek session (``authds_auth.driver_session_present``); on a desktop
-    the PySide app's DeepSeek Login marker (``authds_auth.has_session``)."""
-    if platform_caps.signin_route() == "desktop":
+    the PySide app's DeepSeek Login marker (``authds_auth.has_session``) where DeepSeek signs in in a browser
+    profile (``platform_caps.deepseek_signin_route``)."""
+    if platform_caps.deepseek_signin_route() == "desktop":
         from glossarion_mobile.services import desktop_login
 
         return desktop_login.deepseek_signed_in()
@@ -701,7 +702,7 @@ def show_deepseek_sign_in(page: Any, *, run_io: Optional[Callable[..., Any]] = N
     # one at a time (v9.15.7 hotfix 3, owner: sign-in "crashes the mobile app"): a second tap before the first
     # sheet was drawn opened a second sheet with the same key; Flet diffs a keyed pair as frozen, and the
     # frozen sheet's dismiss raised "Frozen controls cannot be updated", leaving both sheets stuck
-    if platform_caps.signin_route() == "desktop":
+    if platform_caps.deepseek_signin_route() == "desktop":
         return _show_desktop_deepseek_sign_in(page, run_io, on_signed_in, on_closed)
     dialogs = getattr(page, "_dialogs", None)
     for dialog in list(getattr(dialogs, "controls", None) or []):

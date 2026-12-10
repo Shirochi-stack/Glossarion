@@ -2135,12 +2135,12 @@ class _GoogleLoginPage(_GooglePage):
 
 
 def _browser_binary() -> str:
-    found = cdp_browser.find_browser_binary(
-        "GEMINI_FREE_BROWSER_BINARY", lambda message: AIModeError(message, "config_error"))
+    found = cdp_browser.ensure_browser_binary(
+        "GEMINI_FREE_BROWSER_BINARY", lambda message: AIModeError(message, "config_error"), "The Google sign-in")
     if found:
         return found
     raise AIModeError(
-        "The Google sign-in for search/gemini needs Google Chrome or Microsoft Edge installed. "
+        f"The Google sign-in for search/gemini needs a browser ({cdp_browser.BROWSER_NAMES}) installed. "
         "You can also set GEMINI_FREE_BROWSER_BINARY.",
         "config_error",
     )
