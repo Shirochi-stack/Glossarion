@@ -24,29 +24,141 @@ from contextlib import contextmanager
 import mobile_runtime
 
 
+#: Chromium-based browsers that speak the DevTools protocol, most common first (Windows: under Program Files,
+#: Program Files (x86) and the user's AppData\Local; macOS: /Applications and ~/Applications; Linux: on PATH)
+WINDOWS_BROWSERS = (
+    "Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe",
+    "BraveSoftware/Brave-Browser/Application/brave.exe", "Vivaldi/Application/vivaldi.exe",
+    "Chromium/Application/chrome.exe", "Google/Chrome Beta/Application/chrome.exe",
+    "Microsoft/Edge Beta/Application/msedge.exe", "Microsoft/Edge Dev/Application/msedge.exe",
+)
+MAC_BROWSERS = (
+    "Google Chrome.app/Contents/MacOS/Google Chrome", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "Brave Browser.app/Contents/MacOS/Brave Browser", "Vivaldi.app/Contents/MacOS/Vivaldi",
+    "Chromium.app/Contents/MacOS/Chromium", "Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+)
+LINUX_BROWSERS = (
+    "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge",
+    "microsoft-edge-stable", "brave-browser", "brave", "vivaldi", "vivaldi-stable", "google-chrome-beta",
+)
+BROWSER_NAMES = "Chrome, Edge, Brave, Vivaldi or Chromium"
+
+
+#: the executables Windows registers under "App Paths" (where an installer says the program is)
+WINDOWS_APP_PATHS = ("chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe")
+
+
+def _windows_roots():
+    """Program Files, Program Files (x86) and AppData\\Local: from the environment, and the standard places when
+    a process was started without those variables (Flet Mini's embedded Python on Windows 11 found no Edge)."""
+    if os.name != "nt":
+        return []
+    drive = os.environ.get("SystemDrive") or "C:"
+    roots = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), os.environ.get("ProgramW6432"),
+             os.environ.get("LOCALAPPDATA"), f"{drive}\\Program Files", f"{drive}\\Program Files (x86)",
+             str(Path.home() / "AppData" / "Local")]
+    seen, out = set(), []
+    for root in roots:
+        key = os.path.normcase(root or "")
+        if root and key not in seen:
+            seen.add(key)
+            out.append(root)
+    return out
+
+
+def _registry_browsers():
+    """The browsers Windows knows of (``App Paths`` in HKCU / HKLM, both registry views)."""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    found = []
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (0, winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+            for exe in WINDOWS_APP_PATHS:
+                try:
+                    with winreg.OpenKey(hive, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}", 0,
+                                        winreg.KEY_READ | view) as key:
+                        value = str(winreg.QueryValueEx(key, "")[0] or "").strip().strip('"')
+                except OSError:
+                    continue
+                if value and value not in found:
+                    found.append(value)
+    return found
+
+
+def installed_browser_binary():
+    """A Chromium-based browser installed on this computer (not Glossarion's own download), or None."""
+    candidates = []
+    for root in _windows_roots():
+        candidates += [str(Path(root) / p) for p in WINDOWS_BROWSERS]
+    candidates += _registry_browsers()
+    for apps in ("/Applications", str(Path.home() / "Applications")):
+        candidates += [f"{apps}/{p}" for p in MAC_BROWSERS]
+    for candidate in candidates:
+        if Path(candidate).is_file():
+            return candidate
+    for name in LINUX_BROWSERS + (("msedge", "chrome", "brave") if os.name == "nt" else ()):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
 def find_browser_binary(env_var, error):
-    """Path of Chrome or Edge; ``env_var`` overrides. ``error(message)`` builds the route's error."""
+    """Path of a Chromium-based browser (:func:`installed_browser_binary`, else the Chrome for Testing that
+    Glossarion already downloaded); ``env_var`` overrides. ``error(message)`` builds the route's error.
+    Never downloads anything: :func:`ensure_browser_binary` does, after asking."""
     configured = os.environ.get(env_var)
     if configured:
         if Path(configured).is_file():
             return configured
         raise error(f"{env_var} does not point to a browser executable.")
-    candidates = []
-    for root in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"),
-                 os.environ.get("LOCALAPPDATA")):
-        if root:
-            candidates += [str(Path(root) / p) for p in
-                           ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe")]
-    candidates += ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                   "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
-    for candidate in candidates:
-        if Path(candidate).is_file():
-            return candidate
-    for name in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
+    found = installed_browser_binary()
+    if found:
+        return found
+    try:
+        import chrome_for_testing
+        downloaded = chrome_for_testing.installed_binary()
+    except Exception:
+        downloaded = None
+    return str(downloaded) if downloaded else None
+
+
+def browser_obtainable(env_var=None):
+    """True when a route can get a browser here: one is found, or Chrome for Testing can be downloaded (asked
+    first) on this computer."""
+    try:
+        if find_browser_binary(env_var or "GLOSSARION_BROWSER_BINARY", lambda message: RuntimeError(message)):
+            return True
+    except RuntimeError:
+        return False
+    try:
+        import chrome_for_testing
+        return chrome_for_testing.supported()
+    except Exception:
+        return False
+
+
+def ensure_browser_binary(env_var, error, what="This route", progress=None, should_stop=None):
+    """:func:`find_browser_binary`, else Glossarion's own Chrome for Testing: asked first with its size
+    (``chrome_for_testing.set_confirm``), then downloaded. None where no download exists for this computer;
+    a declined or failed download raises ``error(message)``."""
+    found = find_browser_binary(env_var, error)
+    if found:
+        return found
+    try:
+        import chrome_for_testing
+    except Exception:
+        return None
+    if not chrome_for_testing.supported():
+        return None
+    try:
+        return str(chrome_for_testing.install(what, progress=progress, should_stop=should_stop))
+    except chrome_for_testing.BrowserDownloadError as exc:
+        raise error(str(exc)) from exc
 
 
 class CdpPage:

@@ -118,6 +118,11 @@ def install_kobold_confirm(window: Any) -> None:
 
     window._kobold_confirm = _Ask()
     koboldpull.set_confirm(window._kobold_confirm)
+    try:  # the same question before Glossarion's own browser download (no Chromium-based browser installed)
+        import chrome_for_testing
+        chrome_for_testing.set_confirm(window._kobold_confirm)
+    except Exception:
+        pass
 
 
 def _job(operation: str, function: Callable[[Callable[[str], None]], Any]):

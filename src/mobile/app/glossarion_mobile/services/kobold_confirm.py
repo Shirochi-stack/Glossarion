@@ -73,4 +73,9 @@ def install(page: Callable[[], Any], loop: Callable[[], Any]) -> Optional[Kobold
         return None
     confirm = KoboldConfirm(page=page, loop=loop)
     koboldpull.set_confirm(confirm)
+    try:  # the same question before Glossarion's own browser download (a desktop with no Chromium browser)
+        import chrome_for_testing
+        chrome_for_testing.set_confirm(confirm)
+    except Exception as exc:
+        log.info("chrome_for_testing is not available: %s", exc)
     return confirm

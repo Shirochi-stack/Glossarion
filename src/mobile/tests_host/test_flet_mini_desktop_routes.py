@@ -39,9 +39,11 @@ def _platform(monkeypatch):
     for name in ("AUTHDS_MODE", "AUTHGEM_WEB_MODE", "AUTHCHATGPT_MODE"):
         monkeypatch.delenv(name, raising=False)
     platform_caps.configure("")
+    platform_caps._state.update(driver=None, applied={})
     google_signin._current = None
     yield
     platform_caps.configure("")
+    platform_caps._state.update(driver=None, applied={})
     google_signin._current = None
 
 
@@ -129,6 +131,40 @@ def test_desktop_routes_point_the_backend_at_the_desktop_browsers(monkeypatch):
     assert applied["AUTHDS_MODE"] == "desktop" and applied["AUTHCHATGPT_MODE"] == "desktop"
     # the routes read those variables through browser_driver.use_driver: "desktop" is not the driver
     assert browser_driver.use_driver("AUTHDS_MODE") is False and browser_driver.use_driver("AUTHGEM_WEB_MODE") is False
+
+
+def test_deepseek_signs_in_in_the_webview_on_a_desktop_without_a_browser(monkeypatch):
+    """Windows / macOS with a WebView and no Chromium-based browser: DeepSeek uses the phones' WebView sheet, and the
+    AUTHDS_MODE set before the WebView was registered is taken back. With a browser installed, or on Linux (no
+    WebView), DeepSeek keeps the browser profile (and Glossarion's own download as the fallback)."""
+    import os
+
+    import cdp_browser
+
+    monkeypatch.setattr(cdp_browser, "installed_browser_binary", lambda: None)
+    monkeypatch.delenv("AUTHDS_BROWSER_BINARY", raising=False)
+    platform_caps.configure("windows")
+    assert platform_caps.configure_desktop_routes()["AUTHDS_MODE"] == "desktop"  # at start: no WebView yet
+    assert platform_caps.deepseek_signin_route() == "desktop"
+    platform_caps.configure_desktop_routes("webview")  # the WebView bridge registered
+    assert platform_caps.deepseek_signin_route() == "in_app" and "AUTHDS_MODE" not in os.environ
+    assert os.environ["AUTHGEM_WEB_MODE"] == "desktop"
+    monkeypatch.setattr(webview_bridge, "availability", lambda: (True, ""))
+    assert webview_bridge.deepseek_availability() == (True, "")  # the WebView, not a browser check
+
+    monkeypatch.setattr(cdp_browser, "installed_browser_binary", lambda: "C:/Chrome/chrome.exe")
+    platform_caps.configure_desktop_routes("webview")
+    assert platform_caps.deepseek_signin_route() == "desktop" and os.environ["AUTHDS_MODE"] == "desktop"
+
+    monkeypatch.setattr(cdp_browser, "installed_browser_binary", lambda: None)
+    monkeypatch.setenv("AUTHDS_MODE", "desktop-mine")  # a value the user set is never taken back
+    platform_caps._state["applied"].pop("AUTHDS_MODE", None)
+    platform_caps.configure_desktop_routes("webview")
+    assert os.environ["AUTHDS_MODE"] == "desktop-mine"
+
+    platform_caps.configure("linux")
+    platform_caps._state.update(driver=platform_caps.DESKTOP_DRIVER_NAME)
+    assert platform_caps.deepseek_signin_route() == "desktop"
 
 
 # ---- Gemini subscription (authgem/): gemini_free.login ------------------------------------------------------------
@@ -321,7 +357,7 @@ def test_limitations_and_chip_say_desktop_things_on_a_desktop():
     assert text == webview_bridge.DESKTOP_LIMITATIONS
     for word in ("Android", "iOS", "phone", "mobile WebView", "in-app"):
         assert word not in text
-    assert webview_bridge.needs_chip() == "Needs Chrome or Edge"
+    assert webview_bridge.needs_chip() == "Needs a browser"
     platform_caps.configure("")
     assert webview_bridge.needs_chip() == "Needs the in-app browser"
     assert webview_bridge.limitations() != webview_bridge.DESKTOP_LIMITATIONS

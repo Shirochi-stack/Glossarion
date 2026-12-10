@@ -659,8 +659,11 @@ What each platform includes:
   no WebView driver runs) at those same browsers, so a sign-in and its requests share one session. `authnd/` and
   `search/gemini` need an embedded page (QtWebEngine in the PySide app, which Flet Mini does not ship): they run on
   the Windows / macOS WebView driver, and on Linux and a `flet run` window on `services/desktop_browser.py`, the
-  same `browser_driver` contract over a headless Chrome / Edge tab. Without Chrome or Edge those rows say
-  "Needs Chrome or Edge". The desktop bundle adds `websocket-client` (`cdp_browser`); the Android / iOS bundles
+  same `browser_driver` contract over a headless Chrome / Edge tab. Any Chromium-based browser counts (Chrome,
+  Edge, Brave, Vivaldi, Chromium; on Windows also through the registry's App Paths). Where none is installed,
+  DeepSeek signs in in the Windows / macOS WebView (`platform_caps.deepseek_signin_route`), and every other route
+  offers Glossarion's own Chrome for Testing download (`chrome_for_testing`, asked first with its size, into
+  `<models>/chrome_for_testing`). Only a computer with no download for it (Linux ARM) says "Needs a browser". The desktop bundle adds `websocket-client` (`cdp_browser`); the Android / iOS bundles
   are unchanged.
 - **macOS** is Apple silicon only (`target_arch = ["arm64"]`). The engine wheel and some index wheels
   exist only for arm64. The app is not notarized, so the first start needs right-click › Open. Flutter's
