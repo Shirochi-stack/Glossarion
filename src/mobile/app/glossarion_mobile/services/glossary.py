@@ -1101,6 +1101,7 @@ class GlossaryService:
     def save_edits(self, doc: Any, *, update_outputs: Optional[bool] = None) -> dict:
         """Save (``save_edited_glossary`` after its question): backup "before_save", the shared save (gender
         resolution, the format writers), the output-file update, the new baseline."""
+        self.sync_history_settings(doc)
         report = dict(doc.save_edits(update_output_files=update_outputs) or {})
         if report.get("saved"):
             self.mark_saved(doc)
@@ -1108,6 +1109,7 @@ class GlossaryService:
 
     def save_document(self, doc: Any) -> bool:
         """``save_current_glossary`` alone (the swipe-delete Undo writes the restored rows back)."""
+        self.sync_history_settings(doc)
         ok = bool(doc.save())
         if ok:
             self.mark_saved(doc)
@@ -1330,6 +1332,7 @@ class GlossaryService:
     def backup_callback(self, doc: Any, operation_name: str = "manual") -> bool:
         """``GlossaryDocument(backup=...)``: the desktop ``create_glossary_backup`` (glossary_files). A failed
         backup asks "Failed to create backup: … Continue anyway?" (``ask_continue``, blocking on the io pool)."""
+        self.sync_history_settings(doc)  # every editor tool backs up before it saves
         if operation_name != "manual" and not self.cfg("glossary_auto_backup", True):
             return True
         fn = self.fn("create_backup")
@@ -1354,6 +1357,21 @@ class GlossaryService:
             self.log(f"⚠️ Backup failed: {exc}")
             return self._ask_continue("Backup Failed", f"Failed to create backup: {exc}\n\nContinue anyway?")
         return result is not False
+
+    def sync_history_settings(self, doc: Any) -> None:
+        """The diff history settings as they are now into the document's config (read when it was opened), so a
+        save records a version (``glossary_document.save_document`` -> ``glossary_history.record``) right after
+        Tools › Glossary diff history turned tracking on or off."""
+        gh = self.core.module("glossary_history")
+        config = getattr(doc, "config", None)
+        if gh is None or not isinstance(config, dict):
+            return
+        for key in (gh.SETTING, gh.MAX_SETTING):
+            value = self.cfg(key, None)
+            if value is None:
+                config.pop(key, None)
+            else:
+                config[key] = value
 
     def _ask_continue(self, title: Any, text: Optional[str] = None) -> bool:
         if text is None:  # called as ask_continue(text) by a shared function

@@ -1713,6 +1713,9 @@ def save_document(doc, path, config):
     saved = _write_document(doc, path, config)
     if saved and doc.current_glossary_format in ['list', 'token_csv']:
         _sync_relations_tracker(doc.current_glossary_data, path, config)
+    if saved:
+        import glossary_history
+        glossary_history.record(path, "editor_save", config)
     return saved
 
 
@@ -3208,11 +3211,15 @@ def backup_extracted_glossary(output_path, *, complete, stopped=False, config, a
     so Restore Backup takes it like one of the editor's own, and it follows the automatic backup
     setting and limit (glossary_files.create_glossary_backup). When the newest backup already
     holds these entries (a run that added nothing), that backup is named and none is written.
+    The glossary's change history (glossary_history) records the run either way.
     """
-    if not config.get('glossary_auto_backup', True):
-        return None
     glossary_path = next((path for path in (os.path.splitext(output_path)[0] + '.csv', output_path)
                           if os.path.isfile(path)), None)
+    if glossary_path is not None:
+        import glossary_history
+        glossary_history.record(glossary_path, "extraction", config)
+    if not config.get('glossary_auto_backup', True):
+        return None
     if glossary_path is None:
         return None
     operation = "after_extraction" if complete else (

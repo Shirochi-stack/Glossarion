@@ -1657,7 +1657,9 @@ def test_tools_feature_wraps_the_screen_factory(tmp_path):
                                       # U7 (screens: tests_host/test_tools_u7.py)
                                       "tools.async", "tools.review", "tools.sdlxliff", "tools.rpgmaker",
                                       # Interactive Images (tests_host/test_interactive_images_mobile.py)
-                                      "tools.interactive-images"}
+                                      "tools.interactive-images",
+                                      # Glossary diff history (tests_host/test_glossary_history_tool.py)
+                                      "tools.glossary-history"}
 
     asyncio.run(scenario())
 

@@ -74,8 +74,9 @@ modules = [
   # prompt-profile config helpers, lifted from GlossaryManager_GUI), the main window's glossary
   # file actions (editor backups, delete / restore glossary files, Map Glossaries, JSON repair,
   # lifted from translator_gui) and the Parallel EPUB pair core (parallel_epub_glossary). The
-  # Glossary Manager screens load them through services/library.SharedCore (importlib).
-  "glossary_document", "glossary_files", "parallel_epub_core",
+  # Glossary Manager screens load them through services/library.SharedCore (importlib). The glossary
+  # change history (diff tracker) both call, shown by Tools › Glossary diff history.
+  "glossary_document", "glossary_files", "glossary_history", "parallel_epub_core",
   # U7 shared core: the image / generative and RPG Maker runner mixins translation_pipeline
   # inherits (lifted from translator_gui; the chat's Generate from prompt and Tools › RPG Maker
   # run them), the async batch core (async_api_processor + its dialog workflow; Tools › Async
