@@ -387,7 +387,7 @@ def _reencoded_parent(data, old):
     return matches[0]
 
 
-def _resolve_parent(data, identity, reencoded=False):
+def _resolve_parent(data, identity, reencoded=False, linked_name=''):
     old = data['parents'].get(identity)
     if not old:
         return None
@@ -403,6 +403,12 @@ def _resolve_parent(data, identity, reencoded=False):
         return same_path[0]
     if len(candidates) == 1:
         return candidates[0]
+    if linked_name:
+        # Identical copies at several source paths (a gallery page repeating a chapter's pictures, say): the copy
+        # the page already links to is this picture, so nothing has to be guessed or rewritten.
+        linked = [i for i in candidates if data['parents'][i].get('filename', '').casefold() == linked_name.casefold()]
+        if len(linked) == 1:
+            return linked[0]
     return None
 
 
@@ -573,7 +579,7 @@ def repair_image_references(folder, source_dir=None, log=print, only=None):
         for url, setter in _references(soup):
             name = _basename(url)
             identity = _binding(prior, data, name, renames)
-            target = _resolve_parent(data, identity, reencoded=True)
+            target = _resolve_parent(data, identity, reencoded=True, linked_name=name)
             record = data['parents'].get(target, {})
             filename = record.get('filename', '')
             target_path = Path(folder) / 'images' / filename

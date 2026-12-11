@@ -362,7 +362,14 @@ def _write_epub_stoppable(out_path, book, options, is_stopped):
                 if getattr(writer, 'out', None) is not None:
                     writer.out.fp = None   # the unfinished zip must not try to finish itself later
                 raise
-        os.replace(temporary, out_path)
+        try:
+            os.replace(temporary, out_path)
+        except PermissionError:
+            # Windows refuses to rename over a file another program has open (a reader, Explorer's preview,
+            # antivirus) but still lets it be overwritten, which is what the writer always did before.
+            import shutil
+            with open(temporary, 'rb') as finished, open(out_path, 'wb') as target:
+                shutil.copyfileobj(finished, target, 1024 * 1024)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -9041,7 +9048,9 @@ img {
         except Exception as e:
             self.log(f"[ERROR] Write failed: {e}")
             raise
-        
+        finally:
+            write_completed.set()   # a failed write must not leave "Still writing..." running
+
         # Verify the final file. Organized library replacements remove
         # out_path after copying it into Library/Translated.
         final_path = self.last_epub_output_path or out_path

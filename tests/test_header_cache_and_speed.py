@@ -123,6 +123,20 @@ def test_repair_saves_the_image_map_once_for_all_repaired_pages(tmp_path, monkey
     assert state["pages"]["response_Plain.xhtml"] == {} and not state.get("repairs")
 
 
+def test_a_picture_repeated_on_a_gallery_page_resolves_to_the_copy_the_page_links(tmp_path):
+    """A newer EPUB renamed its image files and repeated each chapter picture on a notice page: the old picture
+    matches two identical current copies, and the one the chapter already links to is the answer."""
+    inventory(tmp_path, {"170.png": b"pic"}, {"170.png": "chapter0001_img_1.png"})
+    chapter = page(tmp_path, "response_chapter0001.html", ["chapter0001_img_1.png"])
+    tracking.snapshot_before_refresh(tmp_path)
+    inventory(tmp_path, {"OEBPS/Images/60.png": b"pic", "OEBPS/Images/179.png": b"pic"},
+              {"60.png": "chapter_notice0005_img_1.png", "179.png": "chapter0001_img_1.png"})
+    log = []
+    assert tracking.repair_image_references(tmp_path, log=log.append) == 0
+    assert sources(chapter) == ["images/chapter0001_img_1.png"]
+    assert not [line for line in log if "Unresolved" in line]
+
+
 def test_referencing_pages_are_the_pages_that_name_each_image(tmp_path):
     data = {"version": 1, "parents": {"a": {}, "b": {}, "c": {}}, "current": {}, "pending": False,
             "pages": {"p2": {"x": "a", "y": "b"}, "p1": {"z": "a"}, "p3": {}}}
@@ -186,4 +200,32 @@ def test_stop_ends_the_epub_write_and_keeps_the_previous_file(tmp_path):
         ec._write_epub_stoppable(str(out), book(), {"epub3": True},
                                  lambda: checks.append(1) or len(checks) > 5)
     assert out.read_bytes() == before
+    assert os.listdir(tmp_path) == ["book.epub"]
+
+
+def test_an_epub_open_in_another_program_is_overwritten_in_place(tmp_path, monkeypatch):
+    """Windows refuses to rename over an open file (WinError 5) but lets it be overwritten."""
+    import epub_converter as ec
+    from ebooklib import epub
+    b = epub.EpubBook()
+    b.set_identifier("id")
+    b.set_title("T")
+    b.set_language("en")
+    c = epub.EpubHtml(title="c", file_name="c.xhtml", lang="en")
+    c.content = "<h1>c</h1><p>text</p>"
+    b.add_item(c)
+    b.toc = [c]
+    b.add_item(epub.EpubNcx())
+    b.add_item(epub.EpubNav())
+    b.spine = ["nav", c]
+    out = tmp_path / "book.epub"
+    out.write_bytes(b"old")
+
+    def refuse(*_args):
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(ec.os, "replace", refuse)
+    ec._write_epub_stoppable(str(out), b, {"epub3": True}, lambda: False)
+    with zipfile.ZipFile(out) as zf:
+        assert zf.testzip() is None
     assert os.listdir(tmp_path) == ["book.epub"]
