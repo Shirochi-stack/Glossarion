@@ -344,6 +344,8 @@ app_files = [
     # Parallel EPUB pair core (GlossaryManager_GUI, translator_gui and parallel_epub_glossary import them)
     ('glossary_document.py', '.'),
     ('glossary_files.py', '.'),
+    ('glossary_history.py', '.'),
+    ('glossary_history_dialog.py', '.'),
     ('parallel_epub_core.py', '.'),
     # Mobile rewrite U7: the image / generative and RPG Maker runners (translation_pipeline), the async
     # batch core (async_api_processor), the output tools core (other_settings) and the SDLXLIFF reviewer
@@ -627,6 +629,8 @@ app_modules = [
     # Parallel EPUB pair core (GlossaryManager_GUI, translator_gui and parallel_epub_glossary import them)
     'glossary_document',
     'glossary_files',
+    'glossary_history',
+    'glossary_history_dialog',
     'parallel_epub_core',
     # Mobile rewrite U7: the image / generative and RPG Maker runners (translation_pipeline), the async
     # batch core (async_api_processor), the output tools core (other_settings) and the SDLXLIFF reviewer

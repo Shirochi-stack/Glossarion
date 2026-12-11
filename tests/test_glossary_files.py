@@ -108,6 +108,13 @@ MOVED_BODIES = {
          "        return False\n"
          "    return bool(ask_continue(\"Backup Failed\",\n"
          "                             f\"Failed to create backup: {str(e)}\\n\\nContinue anyway?\"))"),
+        # 2026-12-11: the diff tracker (glossary_history) first records a change made outside the editor
+        ("# For manual backups, always proceed. For automatic backups, check the setting.",
+         "# The change history first records the file as it is on disk, when it changed since its newest\n"
+         "# version outside the editor (a translation's auto-glossary, another program).\n"
+         "import glossary_history\n"
+         "glossary_history.catch_up(glossary_path, config)\n"
+         "# For manual backups, always proceed. For automatic backups, check the setting."),
     ]),
     # clean_old_backups (frozen lines 10436-10456) is no longer the frozen body: since 2026-11-20 it counts
     # the manual and the automatic backups apart and orders them by the time in their names

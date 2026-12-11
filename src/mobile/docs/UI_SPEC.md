@@ -196,7 +196,7 @@ From top to bottom:
 | `/reader/<bid>?ch=<index>&mode=translated\|original\|bilingual` | Reader (full screen on every size class) | full-screen View |
 | `/jobs`, `/jobs/<jid>` (alias `/job/<jid>`) | Jobs page, job detail | View |
 | `/glossary`, `/glossary/<gid>?tab=editor\|general\|balanced\|minimal\|refinement`, `/glossary/<gid>/entry/<n>`, `/glossary/unified`, `/glossary/parallel-pair` | Glossaries | View; an entry opens as a sheet |
-| `/tools`, and `/tools/{progress,progress/glossary,qa,convert,headers,async,review,sdlxliff,manga,rpgmaker}` with `?out=<oid>` / `?tab=<enum>` | Tools | View |
+| `/tools`, and `/tools/{progress,progress/glossary,qa,convert,headers,async,review,sdlxliff,manga,rpgmaker,glossary-history}` with `?out=<oid>` / `?tab=<enum>` | Tools | View |
 | `/tools/qa/report/<rid>` | QA report viewer | View |
 | `/tools/files/<root>`, `/tools/files/<root>/<fid>` | File browser at a root (`output`, `library`, `inbox`, `chats` or a workspace `oid`), optionally opened at a folder | View |
 | `/tools/text/<fid>?hit=<n>` | Text editor on a file. `hit` is the index of a QA issue or search hit, computed by the opener | full-screen View |

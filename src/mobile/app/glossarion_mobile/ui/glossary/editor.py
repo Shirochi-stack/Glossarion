@@ -384,6 +384,10 @@ class EditorPane:
             self.changed_on_disk = False
             if self.root is not None:
                 self.reload_dot.bgcolor = ft.Colors.GREEN_400
+            # Tools › Glossary diff history opens on the glossary edited last
+            from glossarion_mobile.ui.tools.glossary_history import remember_glossary
+
+            remember_glossary(getattr(self.ctx, "prefs", None), self.path)
         if self.root is not None:
             self.loading_bar.visible = False
         await self._after_reload(keep_window=silent)

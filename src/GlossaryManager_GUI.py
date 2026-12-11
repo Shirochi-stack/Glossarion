@@ -10539,6 +10539,10 @@ Do not stop after the glossary."""
         )
         backups_btn.setToolTip(_wrapped_tooltip_html("Open the Backups folder in your file explorer"))
         toolbar_layout.addWidget(backups_btn)
+        # Diff tracker: the "Track changes" toggle and the "🕓 Diff History" window (glossary_history_dialog)
+        import glossary_history_dialog
+        glossary_history_dialog.add_editor_controls(self, parent, toolbar_layout, load_glossary_for_editing,
+                                                    _wrapped_tooltip_html)
 
         toolbar_layout.addStretch()
         content_frame_layout.insertWidget(0, toolbar_widget)

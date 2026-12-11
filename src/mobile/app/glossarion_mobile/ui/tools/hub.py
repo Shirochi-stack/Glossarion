@@ -47,6 +47,7 @@ HUB_GROUPS = (
         ToolTile("tools.glossary-names", "Glossary name mismatches", "FIND_IN_PAGE", "tools.glossary-names"),
         ToolTile("tools.progress", "Progress manager", "LIST_ALT", "tools.progress"),
         ToolTile("tools.progress.glossary", "Glossary progress", "SPELLCHECK", "tools.progress.glossary"),
+        ToolTile("tools.glossary-history", "Glossary diff history", "HISTORY", "tools.glossary-history"),
         ToolTile("tools.sdlxliff", "SDLXLIFF reviewer", "TRANSLATE", "tools.sdlxliff"),
     )),
     ("Build", (

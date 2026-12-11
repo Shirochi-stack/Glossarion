@@ -109,6 +109,10 @@ def create_glossary_backup(glossary_path, current_glossary_data, operation_name=
     failed backup ``ask_continue("Backup Failed", text) -> bool`` decides whether the caller may
     go ahead (without it: no). Returns True when the caller may go ahead.
     """
+    # The change history first records the file as it is on disk, when it changed since its newest
+    # version outside the editor (a translation's auto-glossary, another program).
+    import glossary_history
+    glossary_history.catch_up(glossary_path, config)
     # For manual backups, always proceed. For automatic backups, check the setting.
     if operation_name != "manual" and not config.get('glossary_auto_backup', True):
         return True
