@@ -46,9 +46,12 @@ def _load(folder):
 
 
 def _save(folder, data):
+    referencing = {}
+    for page, refs in data['pages'].items():
+        for identity in set(refs.values()):
+            referencing.setdefault(identity, []).append(page)
     for identity, record in data['parents'].items():
-        record['referencing_pages'] = sorted(
-            page for page, refs in data['pages'].items() if identity in refs.values())
+        record['referencing_pages'] = sorted(referencing.get(identity, ()))
     path = Path(folder) / SIDECAR
     serialized = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
     if path.exists() and path.read_text(encoding='utf-8') == serialized:
@@ -224,13 +227,27 @@ def _parent(data, source_path, sha256, filename):
     return identity
 
 
+def _reference_urls(html):
+    """The image URLs of a page, in document order, for reading only (nothing is written back): pages with no
+    image markup are not parsed, and the others go through lxml, many times faster than html.parser."""
+    if not _REFERENCE_MARKUP.search(html):
+        return []
+    try:
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')   # XHTML through the HTML parser is intended here
+            soup = BeautifulSoup(html, 'lxml')
+    except Exception:   # lxml missing
+        soup = BeautifulSoup(html, 'html.parser')
+    return [url for url, _ in _references(soup)]
+
+
 def _capture_pages(folder, data):
     renames = _renames(folder)
     for path in _html_files(folder):
-        soup = BeautifulSoup(path.read_text(encoding='utf-8'), 'html.parser')
         prior = data['pages'].get(path.name, {})
         refs = {}
-        for url, _ in _references(soup):
+        for url in _reference_urls(path.read_text(encoding='utf-8')):
             name = _basename(url)
             # Preserve old/unresolved bindings if the same ref is still present.
             refs[name] = _binding(prior, data, name, renames)
@@ -335,8 +352,7 @@ def publish_extracted_images(folder, zf, categorize_resource):
     for member in zf.namelist():
         if not member.lower().endswith(('.html', '.xhtml', '.htm')):
             continue
-        soup = BeautifulSoup(zf.read(member).decode('utf-8', errors='replace'), 'html.parser')
-        for url, _ in _references(soup):
+        for url in _reference_urls(zf.read(member).decode('utf-8', errors='replace')):
             source = posixpath.normpath(posixpath.join(posixpath.dirname(member), unquote(urlsplit(url).path)))
             identity = by_source.get(source)
             if identity and member not in data['parents'][identity]['source_pages']:
@@ -371,7 +387,7 @@ def _reencoded_parent(data, old):
     return matches[0]
 
 
-def _resolve_parent(data, identity, reencoded=False):
+def _resolve_parent(data, identity, reencoded=False, linked_name=''):
     old = data['parents'].get(identity)
     if not old:
         return None
@@ -387,6 +403,12 @@ def _resolve_parent(data, identity, reencoded=False):
         return same_path[0]
     if len(candidates) == 1:
         return candidates[0]
+    if linked_name:
+        # Identical copies at several source paths (a gallery page repeating a chapter's pictures, say): the copy
+        # the page already links to is this picture, so nothing has to be guessed or rewritten.
+        linked = [i for i in candidates if data['parents'][i].get('filename', '').casefold() == linked_name.casefold()]
+        if len(linked) == 1:
+            return linked[0]
     return None
 
 
@@ -543,17 +565,21 @@ def repair_image_references(folder, source_dir=None, log=print, only=None):
     renames = _renames(source_dir)
     changed = 0
     verified = {}
+    pending = []   # (path, rendered HTML, its new refs): written together after one journal save
     for path in _html_files(folder):
         if only is not None and path.name.casefold() not in only:
             continue
         content = path.read_text(encoding='utf-8')
+        if not _REFERENCE_MARKUP.search(content):
+            data['pages'][path.name] = {}   # no image link to repair (nothing to parse)
+            continue
         soup = BeautifulSoup(content, 'html.parser')
         prior = data['pages'].get(path.name, {})
         refs, modified = {}, False
         for url, setter in _references(soup):
             name = _basename(url)
             identity = _binding(prior, data, name, renames)
-            target = _resolve_parent(data, identity, reencoded=True)
+            target = _resolve_parent(data, identity, reencoded=True, linked_name=name)
             record = data['parents'].get(target, {})
             filename = record.get('filename', '')
             target_path = Path(folder) / 'images' / filename
@@ -581,7 +607,14 @@ def repair_image_references(folder, source_dir=None, log=print, only=None):
                 'after_sha256': _digest(rendered.encode('utf-8')),
                 'before_refs': prior, 'after_refs': refs,
             }
-            _save(source_dir, data)
+            pending.append((path, rendered, refs))
+        else:
+            data['pages'][path.name] = refs
+    if pending:
+        # One journal save for every repaired page (the map is large: saving it per page took
+        # about a second each), then the pages, then their bindings
+        _save(source_dir, data)
+        for path, rendered, refs in pending:
             fd, temporary = tempfile.mkstemp(prefix='.image-html-', dir=folder)
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8', newline='') as handle:
@@ -591,10 +624,8 @@ def repair_image_references(folder, source_dir=None, log=print, only=None):
                 if os.path.exists(temporary):
                     os.unlink(temporary)
             changed += 1
-        data['pages'][path.name] = refs
-        if modified:
+            data['pages'][path.name] = refs
             del data['repairs'][path.name]
-            _save(source_dir, data)
     _save(source_dir, data)
     if only is None:
         # The whole-folder repair of a run also puts pictures back inside the

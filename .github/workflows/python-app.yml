@@ -88,6 +88,7 @@ jobs:
           tests/test_shared_core_p1.py \
           tests/test_config_corruption_recovery.py \
           tests/test_headless_owner.py \
+          tests/test_header_cache_and_speed.py \
           tests/test_settings_schema.py \
           tests/test_job_runner.py \
           tests/test_text_jobs.py \

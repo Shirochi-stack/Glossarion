@@ -2121,24 +2121,46 @@ def _source_chapter_first_heading(html_dir, html_file):
     """The first heading (h1, else h2 ... h6) of the source EPUB chapter behind
     an output file, parsed on its own, or None."""
     from output_workspace import read_workspace_source_path
-    from progress_core import _index_epub_html_members, _normalize_progress_match_name
+    from progress_core import _normalize_progress_match_name
     epub_path = read_workspace_source_path(html_dir)
     if not epub_path.lower().endswith('.epub') or not os.path.isfile(epub_path):
         return None
+    found = _source_first_headings(epub_path).get(_normalize_progress_match_name(html_file).lower())
+    return BeautifulSoup(found[1], 'html.parser').find(found[0]) if found else None
+
+
+_SOURCE_HEADINGS_CACHE = {}
+_HEADING_TAG = re.compile(r'<h[1-6][\s>/]', re.IGNORECASE)
+
+
+def _source_first_headings(epub_path):
+    """``{chapter stem: (tag name, first heading HTML)}`` of a source EPUB, read once per version of the file
+    (opening the EPUB again for every output file took most of a header update)."""
+    from progress_core import _index_epub_html_members
+    try:
+        stat = os.stat(epub_path)
+    except OSError:
+        return {}
+    key = os.path.abspath(epub_path)
+    cached = _SOURCE_HEADINGS_CACHE.get(key)
+    if cached and cached[0] == (stat.st_mtime_ns, stat.st_size):
+        return cached[1]
+    headings = {}
     try:
         with zipfile.ZipFile(epub_path, 'r') as zf:
             _by_path, _by_basename, by_stem = _index_epub_html_members(zf.namelist())
-            member = by_stem.get(_normalize_progress_match_name(html_file).lower())
-            if not member:
-                return None
-            source = zf.read(member).decode('utf-8', errors='ignore')
+            for stem, member in by_stem.items():
+                source = zf.read(member).decode('utf-8', errors='ignore')
+                for tag_name in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
+                    match = re.search(rf'<{tag_name}\b[^>]*>[\s\S]*?</{tag_name}>', source, flags=re.IGNORECASE)
+                    if match:
+                        headings[stem] = (tag_name, match.group(0))
+                        break
     except (OSError, KeyError, zipfile.BadZipFile):
-        return None
-    for tag_name in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
-        match = re.search(rf'<{tag_name}\b[^>]*>[\s\S]*?</{tag_name}>', source, flags=re.IGNORECASE)
-        if match:
-            return BeautifulSoup(match.group(0), 'html.parser').find(tag_name)
-    return None
+        return {}
+    _SOURCE_HEADINGS_CACHE.clear()   # one book at a time
+    _SOURCE_HEADINGS_CACHE[key] = ((stat.st_mtime_ns, stat.st_size), headings)
+    return headings
 
 
 def restore_source_heading_links(html_dir, html_file):
@@ -2177,6 +2199,8 @@ def restore_source_heading_links(html_dir, html_file):
         str(link.get('href')).strip() for link in source_heading.find_all('a')
         if str(link.get('href') or '').strip()
     ]
+    if not source_links:
+        return False   # nothing to restore: no need to parse the whole page
     output_links = {
         str(link.get('href') or '').strip()
         for link in BeautifulSoup(content, 'html.parser').find_all('a')
@@ -3154,11 +3178,13 @@ class BatchHeaderTranslator:
                 continue
 
             try:
-                # Check if HTML has a header
-                has_header, soup = self._check_html_has_header(html_path)
-                
-                if not soup:
+                # Check if HTML has a header (h1-h6): a plain text search, no parse of the page
+                if not os.path.exists(html_path):
                     continue
+                with open(html_path, 'r', encoding='utf-8') as rf:
+                    has_header = bool(_HEADING_TAG.search(rf.read()))
+                if not has_header:
+                    print(f"📝 {html_file} has no header tags (h1-h6)")
                 
                 if not has_header:
                     # HTML has no header, insert the translated one WITHOUT rewriting the rest of the file

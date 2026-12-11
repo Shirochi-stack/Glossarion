@@ -4060,12 +4060,12 @@ def test_epub_writer_renames_windows_invalid_and_too_long_title(tmp_path, monkey
     max_path = len(os.path.abspath(tmp_path)) + 1 + 18 + len(".epub")
     captured = {}
 
-    def fake_write_epub(out_path, _book, _opts):
+    def fake_write_epub(out_path, _book, _opts, _is_stopped):
         captured["out_path"] = out_path
         Path(out_path).write_bytes(b"epub")
 
     monkeypatch.setattr(FileUtils, "WINDOWS_MAX_PATH", max_path)
-    monkeypatch.setattr(epub_converter.epub, "write_epub", fake_write_epub)
+    monkeypatch.setattr(epub_converter, "_write_epub_stoppable", fake_write_epub)
     monkeypatch.setattr(epub_converter, "_replace_organized_library_epub", lambda *_args: None)
 
     class Book:

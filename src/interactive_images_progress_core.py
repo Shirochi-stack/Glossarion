@@ -279,6 +279,24 @@ def book_spine(output_dir):
 
 _STRUCTURE_CACHE = {}
 
+# Markup whose text the glossary's classification leaves out of a chapter's body text
+_NON_BODY = re.compile(r'<!--.*?-->|<!\[CDATA\[.*?\]\]>|<!DOCTYPE[^>]*>|<\?.*?\?>'
+                       r'|<(script|style|noscript|template|title|h[1-6])\b[^>]*>.*?</\1\s*>', re.I | re.S)
+_TAG = re.compile(r'<[^>]*>')
+_WORD = re.compile(r'\w{2}')
+
+
+def _has_body_text(raw):
+    """Whether a chapter has text outside its headings, title, scripts and comments -- then its structural kind is
+    plainly '' (a normal chapter). A quick text check: no HTML parse, which took seconds over a long book and,
+    on the Progress Manager's worker thread, starved the window. ``False`` only means "not sure"."""
+    try:
+        text = raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else str(raw)
+    except Exception:
+        return False
+    body = _TAG.sub(' ', _NON_BODY.sub(' ', text))
+    return bool(_WORD.search(re.sub(r'&[#\w]+;', ' ', body)))
+
 
 def _structural_kind(path):
     """The glossary's structural kind of a chapter file (``image_only`` / ``title_header_only`` / ``empty`` / ''),
@@ -290,7 +308,8 @@ def _structural_kind(path):
     try:
         from epub_special_files import classify_glossary_html_document
         with open(path, 'rb') as handle:
-            kind = classify_glossary_html_document(handle.read())['structural_kind']
+            raw = handle.read()
+        kind = '' if _has_body_text(raw) else classify_glossary_html_document(raw)['structural_kind']
     except Exception:
         kind = ''
     _STRUCTURE_CACHE[path] = (sig, kind)

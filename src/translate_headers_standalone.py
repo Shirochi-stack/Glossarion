@@ -112,7 +112,18 @@ def extract_source_chapters_with_opf_mapping(
     if not os.path.exists(epub_path):
         log(f"⚠️ Source EPUB not found: {epub_path}")
         return chapter_mapping, spine_order
-    
+
+    # One header update reads the source this way several times (repairs, reconcile, apply): once per version
+    try:
+        stat = os.stat(epub_path)
+        cache_key = (os.path.abspath(epub_path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        cache_key = None
+    if cache_key and cache_key in _SOURCE_CHAPTERS_CACHE:
+        cached_mapping, cached_spine = _SOURCE_CHAPTERS_CACHE[cache_key]
+        log(f"📚 Extracted {len(cached_mapping)} titles from source EPUB (already read this run)")
+        return dict(cached_mapping), list(cached_spine)
+
     try:
         with zipfile.ZipFile(epub_path, 'r') as zf:
             # Find and parse OPF file
@@ -175,7 +186,6 @@ def extract_source_chapters_with_opf_mapping(
                                 
                                 # Skip navigation/toc files - BUT only if basename has NO numbers
                                 # Files with numbers like 'nav01', 'toc05' are real chapters
-                                import re
                                 has_numbers = bool(re.search(r'\d', basename))
                                 if not has_numbers and any(skip in basename for skip in skip_keywords):
                                     continue
@@ -194,7 +204,6 @@ def extract_source_chapters_with_opf_mapping(
             else:
                 # Fallback: alphabetical order
                 skip_keywords = ['nav', 'toc', 'contents', 'cover']
-                import re
                 epub_html_files = sorted([
                     f for f in zf.namelist() 
                     if f.endswith(('.html', '.xhtml', '.htm')) 
@@ -214,11 +223,12 @@ def extract_source_chapters_with_opf_mapping(
                     if not html_content:
                         continue
                     
-                    soup = BeautifulSoup(html_content, 'html.parser')
-                    
+                    # Only the first heading is read: parse just that, not the whole chapter
                     title = None
                     for tag_name in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
-                        tag = soup.find(tag_name)
+                        found = re.search(rf'<{tag_name}\b[^>]*>[\s\S]*?</{tag_name}\s*>', html_content,
+                                          flags=re.IGNORECASE)
+                        tag = BeautifulSoup(found.group(0), 'html.parser').find(tag_name) if found else None
                         if tag:
                             text = _strip_xml_control_chars(tag.get_text())
                             if text:
@@ -237,13 +247,19 @@ def extract_source_chapters_with_opf_mapping(
                     continue
             
             log(f"📚 Extracted {len(chapter_mapping)} titles from source EPUB")
-    
+            if cache_key:
+                _SOURCE_CHAPTERS_CACHE.clear()   # one book at a time
+                _SOURCE_CHAPTERS_CACHE[cache_key] = (dict(chapter_mapping), list(spine_order))
+
     except Exception as e:
         log(f"❌ Error extracting source chapters: {e}")
         import traceback
         log(traceback.format_exc())
-    
+
     return chapter_mapping, spine_order
+
+
+_SOURCE_CHAPTERS_CACHE = {}
 
 
 def _source_header_tag_state(epub_path: str, spine_order: List[str]) -> str:
@@ -332,7 +348,15 @@ def match_output_to_source_chapters(
     
     matched_count = 0
     skipped_count = 0
-    
+
+    # Output files by clean name, built once (searching the folder for each spine document was spine x files)
+    candidates_by_name = {}
+    for candidate in sorted(output_files_set, key=lambda name: (not name.startswith('response_'), name)):
+        candidate_no_ext = get_basename_without_ext(candidate)
+        if candidate_no_ext.startswith('response_'):
+            candidate_no_ext = candidate_no_ext[9:]
+        candidates_by_name.setdefault(candidate_no_ext, candidate)
+
     # Iterate in spine order instead of alphabetical
     for source_file in spine_order:
         source_basename = get_basename_without_ext(os.path.basename(source_file))
@@ -349,16 +373,7 @@ def match_output_to_source_chapters(
             target_match_name = explicit_mapping[source_basename]
         
         # Find matching output file
-        output_file = None
-        for candidate in output_files_set:
-            candidate_no_ext = get_basename_without_ext(candidate)
-            # Strip response_ prefix if present
-            if candidate_no_ext.startswith('response_'):
-                candidate_no_ext = candidate_no_ext[9:]
-            
-            if candidate_no_ext == target_match_name:
-                output_file = candidate
-                break
+        output_file = candidates_by_name.get(target_match_name)
         
         # Always include this chapter for translation, even if output file doesn't exist
         current_title = source_title  # Use source title as default
@@ -372,11 +387,11 @@ def match_output_to_source_chapters(
                     continue
                 with open(output_path, 'r', encoding='utf-8') as f:
                     content = f.read()
-                
-                soup = BeautifulSoup(content, 'html.parser')
-                
+
+                # Only the first heading is read: parse just that, not the whole chapter
                 for tag_name in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
-                    tag = soup.find(tag_name)
+                    found = re.search(rf'<{tag_name}\b[^>]*>[\s\S]*?</{tag_name}\s*>', content, flags=re.IGNORECASE)
+                    tag = BeautifulSoup(found.group(0), 'html.parser').find(tag_name) if found else None
                     if tag:
                         text = _strip_xml_control_chars(tag.get_text())
                         if text:
@@ -516,6 +531,138 @@ def load_translations_from_file(translations_file: str, log_callback=None) -> Tu
     return source_headers, translated_headers, output_files
 
 
+def _output_stem(name) -> str:
+    """An output file's clean name as translated_headers.txt records it (``response_`` and extensions dropped)."""
+    stem = os.path.basename(str(name or ''))
+    while True:
+        base, ext = os.path.splitext(stem)
+        if ext.lower() not in ('.html', '.xhtml', '.htm', '.xml'):
+            break
+        stem = base
+    return stem[9:] if stem.startswith('response_') else stem
+
+
+def align_cached_headers(translated_headers: Dict[int, str], current_titles: Dict[int, Dict[str, str]],
+                         output_files: Dict[int, str] = None, source_headers: Dict[int, str] = None,
+                         log_callback=None) -> Dict[int, str]:
+    """Key cached header translations by this run's chapter numbers (``current_titles``).
+
+    A cached ``Chapter N`` is the place the chapter had in the run that wrote the file. When the source EPUB
+    gains or loses a chapter with a header, every later number moves, so an entry goes to the chapter with its
+    ``Output File``. An entry with no output file keeps its number. Either way, an entry whose ``Original``
+    is not this chapter's source header is left out, so a heading never gets another chapter's title."""
+    def _same(a, b):
+        return ' '.join(str(a).split()) == ' '.join(str(b).split())
+
+    by_stem = {}
+    for idx, info in (current_titles or {}).items():
+        stem = _output_stem((info or {}).get('filename'))
+        if stem:
+            by_stem.setdefault(stem, idx)
+    aligned, moved, dropped = {}, 0, 0
+    for num, title in (translated_headers or {}).items():
+        out = (output_files or {}).get(num)
+        target = by_stem.get(_output_stem(out)) if out else (num if num in (current_titles or {}) else None)
+        source = (source_headers or {}).get(num)
+        current_source = ((current_titles or {}).get(target) or {}).get('source_title') if target is not None else None
+        if target is None or target in aligned or (source and current_source and not _same(source, current_source)):
+            dropped += 1
+            continue
+        aligned[target] = title
+        moved += target != num
+    if (moved or dropped) and log_callback:
+        log_callback(f"🔗 Matched cached header translations by output file: {moved} renumbered, "
+                     f"{dropped} left out (their chapter or source header changed)")
+    return aligned
+
+
+def numbered_source_headers(source_mapping, spine_order):
+    """This run's chapter numbers: ``{n: (source basename, header)}`` for the spine documents that have a header, in
+    spine order from 1 -- the same numbers :func:`match_output_to_source_chapters` gives the output files."""
+    numbered, seen = {}, set()
+    for src_file in spine_order or ():
+        basename = get_basename_without_ext(os.path.basename(src_file))
+        if basename in (source_mapping or {}) and basename not in seen:
+            seen.add(basename)
+            numbered[len(numbered) + 1] = (basename, source_mapping[basename])
+    return numbered
+
+
+def rekey_header_cache(existing_source, existing_trans, existing_out, numbered):
+    """Move a cached header file's entries to this run's numbers (``numbered``: :func:`numbered_source_headers`).
+
+    An entry goes to the chapter whose source file its ``Output File`` names, else to the one chapter with its
+    ``Original`` header; an entry neither finds is dropped (that chapter left the book or its header changed).
+    Returns ``(source, translated, output_files)`` keyed by the new numbers."""
+    def _norm(text):
+        return ' '.join(str(text or '').split())
+
+    by_basename = {basename: num for num, (basename, _title) in numbered.items()}
+    by_title = {}
+    for num, (_basename, title) in numbered.items():
+        by_title.setdefault(_norm(title), []).append(num)
+    source, translated, outputs = {}, {}, {}
+    for old, original in (existing_source or {}).items():
+        out = (existing_out or {}).get(old)
+        new = by_basename.get(_output_stem(out)) if out else None
+        if new is None:
+            same = by_title.get(_norm(original), [])
+            new = same[0] if len(same) == 1 else None
+        if new is None or new in source or _norm(numbered[new][1]) != _norm(original):
+            continue
+        source[new] = numbered[new][1]
+        if old in (existing_trans or {}):
+            translated[new] = existing_trans[old]
+        outputs[new] = out or numbered[new][0]
+    return source, translated, outputs
+
+
+def write_header_cache(path, source, translated, outputs):
+    """Write translated_headers.txt whole, sorted by chapter number (the format :func:`load_translations_from_file`
+    reads; an entry without a translation is marked failed so the next run retries it)."""
+    nums = sorted(source)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write("Chapter Header Translations\n")
+        f.write("=" * 50 + "\n\n")
+        if 0 in nums:
+            f.write("Note: This novel uses 0-based chapter numbering (starts with Chapter 0)\n")
+            f.write("-" * 50 + "\n\n")
+        for num in nums:
+            orig = source.get(num, "Unknown")
+            f.write(f"Chapter {num}:\n")
+            f.write(f"  Original:   {orig}\n")
+            f.write(f"  Translated: {translated.get(num, orig)}\n")
+            if outputs.get(num):
+                f.write(f"  Output File: {outputs[num]}\n")
+            if num not in translated:
+                f.write("  Status:     ⚠️ Using original (translation failed)\n")
+            f.write("-" * 40 + "\n")
+        f.write("\nSummary:\n")
+        f.write(f"Total chapters: {len(nums)}\n")
+        if nums:
+            f.write(f"Chapter range: {min(nums)} to {max(nums)}\n")
+        f.write(f"Successfully translated: {len(translated)}\n")
+
+
+def discover_output_file(num, original, spine_order, source_mapping, out_files_list):
+    """The output file (clean name) of a cached entry that has none, or '' when it is not certain.
+
+    The entry's number is only a guess at its spine place, so that document counts only when its source header
+    is the entry's ``Original``; otherwise the one spine document with that header, if exactly one has it."""
+    def _same(a, b):
+        return ' '.join(str(a).split()) == ' '.join(str(b).split())
+
+    stems = {_output_stem(name): _output_stem(name) for name in out_files_list
+             if str(name).lower().endswith(('.html', '.xhtml', '.htm'))}
+    basenames = [get_basename_without_ext(os.path.basename(f)) for f in spine_order]
+    source_mapping = source_mapping or {}
+    guess = basenames[num - 1] if 0 < num <= len(basenames) else None
+    if guess and _same(source_mapping.get(guess, ''), original):
+        return stems.get(guess, '')
+    same_title = [bn for bn in basenames if bn in source_mapping and _same(source_mapping[bn], original)]
+    return stems.get(same_title[0], '') if len(same_title) == 1 else ''
+
+
 def repair_translation_file(
     translations_file: str,
     epub_path: str,
@@ -582,21 +729,11 @@ def repair_translation_file(
         
         for num in source_headers:
             if num not in output_files and spine_order:
-                # Try to find output file from spine order
-                if 0 < num <= len(spine_order):
-                    src_file = spine_order[num - 1]
-                    src_bn = get_basename_without_ext(os.path.basename(src_file))
-                    for candidate in out_files_list:
-                        cand_bn = get_basename_without_ext(candidate)
-                        if cand_bn.startswith('response_'):
-                            cand_bn = cand_bn[9:]
-                        if cand_bn == src_bn:
-                            clean = get_basename_without_ext(candidate)
-                            if clean.startswith('response_'):
-                                clean = clean[9:]
-                            output_files[num] = clean
-                            missing_out.add(num)
-                            break
+                found = discover_output_file(num, source_headers[num], spine_order,
+                                             source_mapping, out_files_list)
+                if found:
+                    output_files[num] = found
+                    missing_out.add(num)
     
     if not needs_sort and not missing_out:
         return False  # Nothing to repair
@@ -727,7 +864,11 @@ def apply_existing_translations(
             'source_title': source_title,
         }
         chapter_to_output[idx] = output_file
-    
+
+    # The file's chapter numbers are the previous run's: match its entries by output file
+    translated_headers = align_cached_headers(translated_headers, current_titles_map, output_files,
+                                              source_headers, log_callback)
+
     # Step 5: Apply translations if update_html is enabled
     result = {}
     
@@ -1718,24 +1859,23 @@ def translate_headers_now(gui_instance, *, show_error=None, process_events=None,
                         current_epub, gui_instance.append_log
                     )
                     
-                    # Build numbered source headers from spine for comparison
-                    current_source_count = len(source_mapping)
-                    existing_count = len(existing_source)
-                    
-                    if current_source_count > existing_count:
-                        new_count = current_source_count - existing_count
-                        gui_instance.append_log(f"📦 Source EPUB has {new_count} NEW chapter(s) ({existing_count} → {current_source_count})")
-                        
-                        # Build the full numbered headers from spine order
-                        all_headers = {}
-                        for idx, src_file in enumerate(spine_order, 1):
-                            src_basename = get_basename_without_ext(os.path.basename(src_file))
-                            if src_basename in source_mapping:
-                                all_headers[idx] = source_mapping[src_basename]
-                        
-                        # Find which chapter numbers are new
-                        new_nums = set(all_headers.keys()) - set(existing_source.keys())
-                        
+                    # This run's numbers (the ones the HTML update uses); the file's entries move to them by
+                    # output file, so a chapter added or removed in the source EPUB never shifts the others
+                    numbered = numbered_source_headers(source_mapping, spine_order)
+                    all_headers = {n: title for n, (_basename, title) in numbered.items()}
+                    loaded = (existing_source, existing_trans, existing_out)
+                    existing_source, existing_trans, existing_out = rekey_header_cache(
+                        existing_source, existing_trans, existing_out, numbered)
+                    renumbered = (existing_source, existing_trans, existing_out) != loaded
+                    new_nums = set(all_headers) - set(existing_source)
+
+                    if new_nums or renumbered:
+                        if renumbered:
+                            write_header_cache(translations_file, existing_source, existing_trans, existing_out)
+                            gui_instance.append_log("🔗 Renumbered translated_headers.txt to the source EPUB's chapters")
+                        if new_nums:
+                            gui_instance.append_log(f"📦 Source EPUB has {len(new_nums)} NEW chapter(s) not in translated_headers.txt")
+
                         if new_nums:
                             new_headers_to_translate = {n: all_headers[n] for n in sorted(new_nums)}
 
@@ -1785,70 +1925,17 @@ def translate_headers_now(gui_instance, *, show_error=None, process_events=None,
                                         )
 
                                     # ── Rebuild the entire file sorted, with Output File for all entries ──
-                                    # Merge originals: existing + new
+                                    # (all numbers are this run's: the existing entries were moved to them above)
                                     merged_source = dict(existing_source)
-                                    merged_source.update(all_headers)
-                                    
-                                    # Merge translations: existing + new
                                     merged_trans = dict(existing_trans)
-                                    merged_trans.update(new_translations)
-                                    
-                                    # Merge output files: existing + discover for ALL missing entries
                                     merged_out = dict(existing_out)
-                                    # Build output dir listing once for efficiency
-                                    try:
-                                        _out_files_list = os.listdir(output_dir)
-                                    except OSError:
-                                        _out_files_list = []
-                                    for num in merged_source:
-                                        if num not in merged_out:
-                                            # Try to find output file from spine order
-                                            if 0 < num <= len(spine_order):
-                                                src_file = spine_order[num - 1]
-                                                src_bn = get_basename_without_ext(os.path.basename(src_file))
-                                                # Check if an output file with this basename exists
-                                                for candidate in _out_files_list:
-                                                    cand_bn = get_basename_without_ext(candidate)
-                                                    if cand_bn.startswith('response_'):
-                                                        cand_bn = cand_bn[9:]
-                                                    if cand_bn == src_bn:
-                                                        # Strip response_ prefix and extensions
-                                                        clean = get_basename_without_ext(candidate)
-                                                        if clean.startswith('response_'):
-                                                            clean = clean[9:]
-                                                        merged_out[num] = clean
-                                                        break
-                                    
-                                    # Write the entire file sorted by chapter number
-                                    all_nums = sorted(merged_source.keys())
-                                    with open(translations_file, 'w', encoding='utf-8') as f:
-                                        f.write("Chapter Header Translations\n")
-                                        f.write("=" * 50 + "\n\n")
-                                        
-                                        has_chapter_zero = 0 in all_nums
-                                        if has_chapter_zero:
-                                            f.write("Note: This novel uses 0-based chapter numbering (starts with Chapter 0)\n")
-                                            f.write("-" * 50 + "\n\n")
-                                        
-                                        for num in all_nums:
-                                            orig = merged_source.get(num, "Unknown")
-                                            trans = merged_trans.get(num, orig)
-                                            f.write(f"Chapter {num}:\n")
-                                            f.write(f"  Original:   {orig}\n")
-                                            f.write(f"  Translated: {trans}\n")
-                                            if num in merged_out:
-                                                f.write(f"  Output File: {merged_out[num]}\n")
-                                            if num not in merged_trans:
-                                                f.write("  Status:     ⚠️ Using original (translation failed)\n")
-                                            f.write("-" * 40 + "\n")
-                                        
-                                        f.write(f"\nSummary:\n")
-                                        f.write(f"Total chapters: {len(all_nums)}\n")
-                                        if all_nums:
-                                            f.write(f"Chapter range: {min(all_nums)} to {max(all_nums)}\n")
-                                        total_translated = len(merged_trans)
-                                        f.write(f"Successfully translated: {total_translated}\n")
-                                    
+                                    for num in new_nums:
+                                        merged_source[num] = all_headers[num]
+                                        merged_out[num] = numbered[num][0]
+                                    merged_trans.update(
+                                        {n: t for n, t in new_translations.items() if n in new_nums})
+                                    write_header_cache(translations_file, merged_source, merged_trans, merged_out)
+
                                     gui_instance.append_log(f"📝 Rebuilt translated_headers.txt with {len(new_translations)} new entries (sorted)")
                             except Exception as new_err:
                                 gui_instance.append_log(f"⚠️ Failed to translate new headers: {new_err}")
