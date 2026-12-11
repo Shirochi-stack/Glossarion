@@ -10410,7 +10410,7 @@ Do not stop after the glossary."""
         for text, handler, color in [
             ("💾 Save", save_edited_glossary, "#15803d"),
             ("Save As...", save_as_glossary, "#0f766e"),
-            ("Delete Selected", delete_selected_entries, "#991b1b"),
+            ("🗑 Delete", delete_selected_entries, "#991b1b"),
             ("✏️ Edit in Notepad", lambda: _open_glossary_in_editor(), "#1e40af"),
             ("🔗 Relations", lambda: self._open_relations_diagram(
                 parent.window(), glossary_path=self.editor_file_entry.text()), "#7c3aed"),

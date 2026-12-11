@@ -703,6 +703,7 @@ REWIRE_SPANS = (
     (10541, 10543, 3),  # the editor's 💾 Save flashes "Saved!" (qt_widget_helpers.flash_saved) instead of a popup
     (10570, 10595, 3), (10607, 10619, 1), (10631, 10637, 1), (10683, 10828, 13),
     (10875, 10875, 1),  # "💾 Save"
+    (10877, 10877, 1),  # "🗑 Delete"
     (10879, 10878, 2),  # Relations Tracker
     # the toolbar buttons are as wide as their text ("Hide unused entries" was pushed off the row); the Save
     # button is kept for its flash
@@ -2227,7 +2228,8 @@ def _qt():
 #: the frozen editor's save confirmation (``_SCRIPT.log`` entry head); the editor now flashes its Save button
 _SAVED_POPUP = ("box", "Success", "Glossary saved successfully")
 #: buttons renamed since the frozen editor: the frozen label -> the label now
-_RENAMED_BUTTONS = {"Save": ("💾 Save", "💾 Saved!")}  # "Saved!" while its flash shows
+_RENAMED_BUTTONS = {"Save": ("💾 Save", "💾 Saved!"),  # "Saved!" while its flash shows
+                    "Delete Selected": ("🗑 Delete",)}
 
 
 def _button(widget, text):
