@@ -2551,6 +2551,7 @@ def extract_chapters(zf, output_dir, parser=None, progress_callback=None, patter
     
     print(f"🔍 VERIFICATION: {extraction_mode.capitalize()} chapter extraction completed successfully")
     print(f"⚡ Used {max_workers} workers for parallel processing")
+    print("🖼️ Recording which pages use each image...")
     publish_extracted_images(output_dir, zf, _categorize_resource)
     
     return chapters

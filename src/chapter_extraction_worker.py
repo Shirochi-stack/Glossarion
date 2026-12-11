@@ -159,7 +159,13 @@ def run_chapter_extraction(epub_path, output_dir, extraction_mode="smart", progr
 
 def main():
     """Main entry point for worker process"""
-    
+    # Every line reaches the GUI log as it is printed: through a pipe stdout is block-buffered, so the
+    # extractor's own prints arrived only at its end and the log sat on "100%" meanwhile
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
     # Parse command line arguments
     if len(sys.argv) < 3:
         print("[ERROR] Usage: chapter_extraction_worker.py <epub_path> <output_dir> [extraction_mode]", flush=True)

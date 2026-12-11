@@ -324,6 +324,50 @@ def _organized_library_replacement_target(output_dir: str) -> Optional[str]:
     return None
 
 
+class _EpubWriteStopped(Exception):
+    """Stop was pressed while the EPUB was being written (not an OSError: ebooklib swallows those)."""
+
+
+class _StopCheckedFile:
+    """A file whose every write first checks the stop flag; ebooklib writes the EPUB file by file through it."""
+
+    def __init__(self, handle, is_stopped):
+        self._handle = handle
+        self._is_stopped = is_stopped
+
+    def write(self, data):
+        if self._is_stopped():
+            raise _EpubWriteStopped()
+        return self._handle.write(data)
+
+    def __getattr__(self, name):
+        return getattr(self._handle, name)
+
+
+def _write_epub_stoppable(out_path, book, options, is_stopped):
+    """``epub.write_epub`` that Stop can end between any two files of the book. It writes a temporary file beside
+    ``out_path`` and puts it in place only when complete, so a stopped write never leaves a broken EPUB behind."""
+    import tempfile
+    folder = os.path.dirname(os.path.abspath(out_path))
+    fd, temporary = tempfile.mkstemp(prefix='.epub-writing-', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(fd, 'w+b') as handle:
+            writer = epub.EpubWriter(_StopCheckedFile(handle, is_stopped), book, options)
+            writer.process()
+            if is_stopped():
+                raise _EpubWriteStopped()
+            try:
+                writer.write()
+            except _EpubWriteStopped:
+                if getattr(writer, 'out', None) is not None:
+                    writer.out.fp = None   # the unfinished zip must not try to finish itself later
+                raise
+        os.replace(temporary, out_path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def _replace_organized_library_epub(out_path: str, output_dir: str,
                                     log_callback: Callable[[str], None]) -> Optional[str]:
     """Replace an organized Library/Translated EPUB and remove the duplicate."""
@@ -2239,14 +2283,24 @@ class EPUBCompiler:
                                             source_epub_path, self.log
                                         )
                                         
-                                        # Build numbered headers from spine for comparison
-                                        from translate_headers_standalone import get_basename_without_ext
-                                        all_source_headers = {}
-                                        for idx, src_file in enumerate(spine_order, 1):
-                                            src_basename = get_basename_without_ext(os.path.basename(src_file))
-                                            if src_basename in source_mapping:
-                                                all_source_headers[idx] = source_mapping[src_basename]
-                                        
+                                        # This run's numbers (the ones the HTML update uses): the file's
+                                        # entries move to them by output file first, so a chapter added
+                                        # or removed in the source never shifts the others' titles
+                                        from translate_headers_standalone import (
+                                            load_translations_from_file,
+                                            numbered_source_headers,
+                                            rekey_header_cache,
+                                            write_header_cache,
+                                        )
+                                        numbered = numbered_source_headers(source_mapping, spine_order)
+                                        all_source_headers = {n: t for n, (_b, t) in numbered.items()}
+                                        loaded = load_translations_from_file(translations_file, lambda _m: None)
+                                        rekeyed = rekey_header_cache(*loaded, numbered)
+                                        if rekeyed != loaded:
+                                            write_header_cache(translations_file, *rekeyed)
+                                            self.log("🔗 Renumbered translated_headers.txt to the source EPUB's chapters")
+                                        chapters_info, translated_headers = rekeyed[0], dict(rekeyed[1])
+
                                         existing_nums = set(chapters_info.keys()) if chapters_info else set()
                                         current_nums = set(all_source_headers.keys())
                                         new_nums = current_nums - existing_nums
@@ -8948,7 +9002,7 @@ img {
                 # Check stop flag during write
                 if self.is_stopped():
                     elapsed = time.time() - start_time
-                    self.log(f"⏳ Still writing... ({elapsed:.0f}s elapsed) - Stop requested, will finish current write operation")
+                    self.log(f"⏳ Still writing... ({elapsed:.0f}s elapsed) - Stop requested, stopping at the next file")
                 else:
                     elapsed = time.time() - start_time
                     self.log(f"⏳ Still writing... ({elapsed:.0f}s elapsed)")
@@ -8961,24 +9015,22 @@ img {
         try:
             legacy = getattr(self, 'legacy_epub_structure', False)
             opts = {'epub3': (not legacy)}
-            epub.write_epub(out_path, book, opts)
+            try:
+                _write_epub_stoppable(out_path, book, opts, self.is_stopped)
+            except _EpubWriteStopped:
+                write_completed.set()
+                logger_thread.join(timeout=1)
+                self.log(f"🛑 EPUB writing stopped after {time.time() - start_time:.0f}s - "
+                         "the previous EPUB file (if any) was left as it was")
+                return
             write_completed.set()  # Signal completion
             logger_thread.join(timeout=1)  # Wait for logger to finish
-            
-            # Check if stop was requested during write
-            if self.is_stopped():
-                elapsed = time.time() - start_time
-                if legacy:
-                    self.log(f"[SUCCESS] Written as EPUB2 (took {elapsed:.1f}s) - Write completed before stop")
-                else:
-                    self.log(f"[SUCCESS] Written as EPUB 3.3 (took {elapsed:.1f}s) - Write completed before stop")
-                self.log("🛑 Note: Stop was requested but write operation finished normally")
+
+            elapsed = time.time() - start_time
+            if legacy:
+                self.log(f"[SUCCESS] Written as EPUB2 (took {elapsed:.1f}s)")
             else:
-                elapsed = time.time() - start_time
-                if legacy:
-                    self.log(f"[SUCCESS] Written as EPUB2 (took {elapsed:.1f}s)")
-                else:
-                    self.log(f"[SUCCESS] Written as EPUB 3.3 (took {elapsed:.1f}s)")
+                self.log(f"[SUCCESS] Written as EPUB 3.3 (took {elapsed:.1f}s)")
             self.last_epub_output_path = out_path
             replacement_path = _replace_organized_library_epub(
                 out_path, self.output_dir, self.log
