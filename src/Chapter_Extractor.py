@@ -331,6 +331,50 @@ def _collect_image_srcs(soup):
     return image_srcs
 
 
+def _images_the_new_epub_dropped(zf, output_dir, images_dir, html_names, image_name_by_fold):
+    """Image files linked from these translated pages whose bytes are nowhere in the new EPUB. Without this the
+    resource refresh deletes them, although the pages still link to them until they are retranslated; a picture the
+    new EPUB still has (under any name) is left to the refresh and the image reference map relinks it."""
+    import hashlib
+    try:
+        from image_reference_map import _reference_urls
+    except Exception:
+        return set()
+    linked = set()
+    for html_name in html_names:
+        try:
+            with open(os.path.join(output_dir, html_name), 'r', encoding='utf-8', errors='ignore') as handle:
+                urls = _reference_urls(handle.read())
+        except OSError:
+            continue
+        for url in urls:
+            parsed = urllib.parse.urlsplit(str(url).strip())
+            if parsed.scheme.lower() in {'data', 'http', 'https'}:
+                continue
+            name = os.path.basename(urllib.parse.unquote(parsed.path).replace('\\', '/'))
+            actual = image_name_by_fold.get(name.casefold())
+            if actual:
+                linked.add(actual)
+    if not linked:
+        return set()
+    source_digests = set()
+    for member in zf.namelist():
+        if os.path.splitext(member)[1].lower() in _REMOTE_CACHE_IMAGE_EXTENSIONS:
+            try:
+                source_digests.add(hashlib.sha256(zf.read(member)).hexdigest())
+            except Exception:
+                continue
+    kept = set()
+    for name in linked:
+        try:
+            with open(os.path.join(images_dir, name), 'rb') as handle:
+                if hashlib.sha256(handle.read()).hexdigest() not in source_digests:
+                    kept.add(name)
+        except OSError:
+            continue
+    return kept
+
+
 def _unmapped_workspace_image_filenames(zf, output_dir):
     """Return existing image files referenced only by workspace HTML outside the OPF.
 
@@ -379,22 +423,28 @@ def _unmapped_workspace_image_filenames(zf, output_dir):
             name for name in os.listdir(images_dir)
             if os.path.isfile(os.path.join(images_dir, name))
         }
-        workspace_html = [
+        all_html = [
             name for name in os.listdir(output_dir)
             if (
                 name.lower().endswith(('.html', '.xhtml', '.htm'))
                 and os.path.isfile(os.path.join(output_dir, name))
-                and _special_file_stem(name) not in mapped_cores
             )
         ]
+        workspace_html = [name for name in all_html if _special_file_stem(name) not in mapped_cores]
+        # Translated pages of chapters the new EPUB still has keep their links until they are retranslated, so
+        # a picture they link to that the new EPUB no longer has (removed or replaced by the author) is kept too.
+        mapped_translations = [name for name in all_html
+                               if name.startswith('response_') and _special_file_stem(name) in mapped_cores]
     except OSError:
         return set()
-    if not image_names or not workspace_html:
+    if not image_names or not (workspace_html or mapped_translations):
         return set()
 
     image_name_by_fold = {name.casefold(): name for name in image_names}
     rename_exact, rename_folded = _load_image_rename_targets(output_dir)
     protected = set()
+    if mapped_translations:
+        protected |= _images_the_new_epub_dropped(zf, output_dir, images_dir, mapped_translations, image_name_by_fold)
     for html_name in workspace_html:
         try:
             with open(
@@ -1622,7 +1672,7 @@ def _rename_images_to_chapter_format(
     if protected_images:
         print(
             f"   🛡️ Preserving {len(protected_images)} image file(s) "
-            "referenced by unmapped workspace HTML"
+            "kept for translated pages that still link to them"
         )
 
     # A valid resource fingerprint reuses the already-renamed image files.
@@ -2228,7 +2278,7 @@ def extract_chapters(zf, output_dir, parser=None, progress_callback=None, patter
         if preserved_unmapped_images:
             print(
                 f"🛡️ Found {len(preserved_unmapped_images)} image file(s) "
-                "used by HTML outside the current OPF spine"
+                "kept for translated pages that still link to them"
             )
     images_dir = os.path.join(output_dir, 'images')
     try:
@@ -4554,7 +4604,7 @@ def _cleanup_old_resources(
                         os.remove(entry.path)
                 print(
                     f"   🛡️ Preserved {preserved_count} image file(s) "
-                    "referenced by unmapped workspace HTML"
+                    "kept for translated pages that still link to them"
                 )
                 continue
             except Exception as e:

@@ -137,6 +137,36 @@ def test_a_picture_repeated_on_a_gallery_page_resolves_to_the_copy_the_page_link
     assert not [line for line in log if "Unresolved" in line]
 
 
+def test_reextraction_keeps_pictures_the_new_epub_dropped_until_the_chapter_is_retranslated(tmp_path):
+    import Chapter_Extractor as ce
+    epub_path = tmp_path / "book.epub"
+    with zipfile.ZipFile(epub_path, "w") as zf:
+        zf.writestr("META-INF/container.xml",
+                    '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+                    '<rootfile full-path="OEBPS/content.opf"/></rootfiles></container>')
+        zf.writestr("OEBPS/content.opf",
+                    '<package xmlns="http://www.idpf.org/2007/opf"><manifest>'
+                    '<item id="n" href="Text/chapter_notice0004.xhtml" media-type="application/xhtml+xml"/>'
+                    '<item id="c" href="Text/chapter0001.xhtml" media-type="application/xhtml+xml"/>'
+                    '</manifest><spine><itemref idref="n"/><itemref idref="c"/></spine></package>')
+        zf.writestr("OEBPS/Text/chapter_notice0004.xhtml", "<html><body><p>pictures removed</p></body></html>")
+        zf.writestr("OEBPS/Text/chapter0001.xhtml", '<html><body><img src="../Images/179.png"/></body></html>')
+        zf.writestr("OEBPS/Images/179.png", b"kept-picture")
+    out = tmp_path / "out"
+    (out / "images").mkdir(parents=True)
+    (out / "images" / "chapter_notice0004_img_1.png").write_bytes(b"removed-picture")
+    (out / "images" / "chapter0001_img_1.png").write_bytes(b"kept-picture")
+    notice = out / "response_chapter_notice0004.html"
+    notice.write_text('<html><body><img src="images/chapter_notice0004_img_1.png"/></body></html>', encoding="utf-8")
+    (out / "response_chapter0001.html").write_text(
+        '<html><body><img src="images/chapter0001_img_1.png"/></body></html>', encoding="utf-8")
+    with zipfile.ZipFile(epub_path) as zf:
+        # the dropped picture is kept; the one the new EPUB still has is refreshed as before
+        assert ce._unmapped_workspace_image_filenames(zf, str(out)) == {"chapter_notice0004_img_1.png"}
+        notice.write_text("<html><body><p>retranslated</p></body></html>", encoding="utf-8")
+        assert ce._unmapped_workspace_image_filenames(zf, str(out)) == set()
+
+
 def test_referencing_pages_are_the_pages_that_name_each_image(tmp_path):
     data = {"version": 1, "parents": {"a": {}, "b": {}, "c": {}}, "current": {}, "pending": False,
             "pages": {"p2": {"x": "a", "y": "b"}, "p1": {"z": "a"}, "p3": {}}}
