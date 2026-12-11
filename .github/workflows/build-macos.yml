@@ -129,7 +129,8 @@ jobs:
       - name: Install system dependencies
         run: |
           brew install create-dmg
-          brew install pango cairo libffi gdk-pixbuf gobject-introspection
+          # pango pulls in python@3.15, whose link fails on the Intel image (bin/idle3.15 already exists)
+          brew install pango cairo libffi gdk-pixbuf gobject-introspection || brew link --overwrite python@3.15
           brew install pkg-config cmake
       
       - name: Build Intel (x86_64)
@@ -178,7 +179,8 @@ jobs:
       - name: Install system dependencies
         run: |
           brew install create-dmg
-          brew install pango cairo libffi gdk-pixbuf gobject-introspection
+          # pango pulls in python@3.15, whose link fails on the Intel image (bin/idle3.15 already exists)
+          brew install pango cairo libffi gdk-pixbuf gobject-introspection || brew link --overwrite python@3.15
           brew install pkg-config cmake
 
       - name: Build Intel NoCuda (x86_64)
