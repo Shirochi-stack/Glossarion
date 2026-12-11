@@ -10248,9 +10248,9 @@ Do not stop after the glossary."""
                    and hasattr(self, '_apply_hide_unused_entries_filter')
                ):
                    self._apply_hide_unused_entries_filter()
-               _ok_msg = QMessageBox(QMessageBox.Information, "Success", "Glossary saved successfully", QMessageBox.Ok, self.dialog)
-               _ok_msg.layout().setAlignment(Qt.AlignCenter)
-               _ok_msg.exec()
+               # the saved flash and sound of the app's other Save buttons (no popup)
+               from qt_widget_helpers import flash_saved
+               flash_saved(self._editor_save_btn)
                self.append_log(f"✅ Saved glossary to: {self.editor_file_entry.text()}")
                # Update auto-reload baseline so the timer doesn't re-trigger
                try:
@@ -10408,7 +10408,7 @@ Do not stop after the glossary."""
         toolbar_layout.addWidget(html_toggle_widget)
 
         for text, handler, color in [
-            ("Save", save_edited_glossary, "#15803d"),
+            ("💾 Save", save_edited_glossary, "#15803d"),
             ("Save As...", save_as_glossary, "#0f766e"),
             ("Delete Selected", delete_selected_entries, "#991b1b"),
             ("✏️ Edit in Notepad", lambda: _open_glossary_in_editor(), "#1e40af"),
@@ -10416,10 +10416,13 @@ Do not stop after the glossary."""
                 parent.window(), glossary_path=self.editor_file_entry.text()), "#7c3aed"),
         ]:
             btn = QPushButton(text)
-            btn.setFixedWidth(135)
             btn.clicked.connect(handler)
-            btn.setStyleSheet(f"background-color: {color}; color: white; padding: 6px; font-weight: bold;")
+            # as wide as the text: fixed widths pushed "Hide unused entries" off the row
+            btn.setStyleSheet(f"background-color: {color}; color: white; padding: 6px 10px; font-weight: bold;")
+            btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             toolbar_layout.addWidget(btn)
+            if handler is save_edited_glossary:
+                self._editor_save_btn = btn
 
         # ── Undo / Redo / Open Backups ──
         def _push_undo_snapshot():

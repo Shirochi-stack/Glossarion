@@ -700,8 +700,13 @@ REWIRE_SPANS = (
     (9537, 9537, 3), (9582, 9585, 1),
     (9616, 9625, 1), (9701, 9701, 3), (9712, 9714, 3), (9732, 9746, 1), (9885, 9937, 12), (9948, 9958, 3),
     (9984, 9988, 1), (10044, 10089, 7), (10096, 10111, 5), (10289, 10494, 17), (10499, 10503, 5), (10523, 10528, 5),
+    (10541, 10543, 3),  # the editor's 💾 Save flashes "Saved!" (qt_widget_helpers.flash_saved) instead of a popup
     (10570, 10595, 3), (10607, 10619, 1), (10631, 10637, 1), (10683, 10828, 13),
+    (10875, 10875, 1),  # "💾 Save"
     (10879, 10878, 2),  # Relations Tracker
+    # the toolbar buttons are as wide as their text ("Hide unused entries" was pushed off the row); the Save
+    # button is kept for its flash
+    (10881, 10881, 0), (10883, 10883, 3), (10885, 10884, 2),
     (10887, 10892, 0), (10895, 10906, 2), (10916, 10925, 3), (10927, 10933, 2),
     (10941, 10963, 2), (10968, 10973, 2), (10981, 11001, 2), (11018, 11018, 1),
     (11076, 11075, 4),  # the toolbar's diff tracker: "Track changes" and "🕓 Diff History" (glossary_history_dialog)
@@ -2219,10 +2224,17 @@ def _qt():
     return QtCore, QtWidgets
 
 
+#: the frozen editor's save confirmation (``_SCRIPT.log`` entry head); the editor now flashes its Save button
+_SAVED_POPUP = ("box", "Success", "Glossary saved successfully")
+#: buttons renamed since the frozen editor: the frozen label -> the label now
+_RENAMED_BUTTONS = {"Save": ("💾 Save", "💾 Saved!")}  # "Saved!" while its flash shows
+
+
 def _button(widget, text):
     _QtCore, QtWidgets = _qt()
+    labels = (text, *_RENAMED_BUTTONS.get(text, ()))
     for button in widget.findChildren(QtWidgets.QPushButton):
-        if button.text() == text:
+        if button.text() in labels:
             return button
     raise AssertionError(f"no button {text!r}")
 
@@ -2573,7 +2585,8 @@ class EditorSide:
                        getattr(owner, "_glossary_editor_manual_source", None)],
             "env": dict(self.env),
             "logs": self.logs,
-            "script": _SCRIPT.log,
+            # approved: the editor's 💾 Save confirms with the button's "Saved!" flash, not this popup
+            "script": [entry for entry in _SCRIPT.log if entry[:3] != _SAVED_POPUP],
             "saved_configs": self.saved_configs,
         }, self.root)
 

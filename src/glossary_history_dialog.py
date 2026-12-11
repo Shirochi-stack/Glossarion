@@ -7,12 +7,13 @@ field) and per line of the file. Both views filter by kind of change, entry type
 """
 from __future__ import annotations
 
-import html
 import os
 import sys
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QBrush, QColor, QGuiApplication
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import (
+    QBrush, QColor, QFont, QFontMetrics, QGuiApplication, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMessageBox, QPushButton, QSplitter, QTabWidget, QTextBrowser, QTreeWidget, QTreeWidgetItem,
@@ -33,6 +34,16 @@ BUTTON = ("QPushButton {{ background-color: {0}; color: white; padding: 6px 10px
 KIND_BUTTON = ("QPushButton {{ background-color: #2d3748; color: #9ca3af; padding: 5px 10px; border-radius: 3px; "
                "border: 1px solid #4a5568; font-weight: bold; }} QPushButton:checked {{ background-color: {0}; "
                "color: white; border-color: {0}; }}")
+#: File diff line kinds: (background, text colour, mark), GitHub's dark diff colours
+LINE_STYLES = {"added": ("#12361f", "#aff5b4", "+"), "removed": ("#4a1d1f", "#ffdcd7", "-"),
+               "context": ("#0d1117", "#c9d1d9", " "), "hunk": ("#1c2b41", "#79c0ff", "")}
+WRAP_SETTING = "glossary_diff_text_wrap"
+
+
+def _char_format(colour: str) -> QTextCharFormat:
+    fmt = QTextCharFormat()
+    fmt.setForeground(QColor(colour))
+    return fmt
 TIP = ("Keeps every saved version of this glossary in Backups/History and shows what changed between them, "
        "like a GitHub diff: editor saves, extractions, restores and changes made outside the editor.")
 
@@ -62,8 +73,18 @@ def set_tracking(gm, on: bool) -> None:
                 box.blockSignals(True)
                 box.setChecked(bool(on))
                 box.blockSignals(False)
+                # the styled tick follows stateChanged, which the blocked signals skipped
+                update_tick = getattr(box, "_update_checkmark", None)
+                if update_tick:
+                    update_tick()
         except RuntimeError:
             gm._diff_tracking_boxes.remove(box)
+    dialog = getattr(gm, "_glossary_history_dialog", None)
+    try:
+        if dialog is not None and dialog.isVisible():
+            dialog.refresh()  # the baseline just recorded, and "tracking on/off" under the versions
+    except RuntimeError:
+        pass
     if on:
         where = f" (baseline: {os.path.basename(path)})" if first else ""
         gm.append_log(f"🕓 Glossary diff tracking on: every change is kept in Backups/History{where}")
@@ -114,6 +135,12 @@ class GlossaryHistoryDialog(QDialog):
         self._stay_above = _stay_above
         self.rows: list[dict] = []
         self.result: dict = {"changes": [], "lines": []}
+        self._compared: dict = {}  # compare() results of this window, until the history changes
+        self._lines_stale = True  # the File diff tab renders when it is shown
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(250)
+        self._search_timer.timeout.connect(self._apply_filters)
         self.setWindowTitle(f"Diff History - {os.path.basename(path)}")
         self.setWindowIcon(self.owner_window.windowIcon())
         self.setFont(parent.font())
@@ -135,12 +162,8 @@ class GlossaryHistoryDialog(QDialog):
         where.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(where)
 
+        # tracking is turned on and off by the editor toolbar's "Track changes" toggle only
         settings = QHBoxLayout()
-        self.tracking_box = _tracking_box(gm, "Track every change to the glossary (diff history)")
-        self.tracking_box.setToolTip(TIP)
-        self.tracking_box.toggled.connect(lambda _on: self.refresh())
-        settings.addWidget(self.tracking_box)
-        settings.addSpacing(20)
         settings.addWidget(QLabel("Versions to keep:"))
         self.keep_spin = _plain_spinbox(0, 99999, gh.max_versions(gm.config), width=96)
         settings.addWidget(self.keep_spin)
@@ -278,15 +301,20 @@ class GlossaryHistoryDialog(QDialog):
         filters.addWidget(self.field_combo)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search names and values…")
-        self.search.textChanged.connect(lambda _t: self._apply_filters())
+        self.search.textChanged.connect(lambda _t: self._search_timer.start())  # after a pause in typing
         filters.addWidget(self.search, 1)
+        self.wrap_box = self.gm._create_styled_checkbox("⤶ Text wrap")
+        self.wrap_box.setToolTip("Show long names and values on several lines instead of cutting them off")
+        self.wrap_box.setChecked(bool(self.gm.config.get(WRAP_SETTING, False)))
+        self.wrap_box.toggled.connect(self._set_wrap)
+        filters.addWidget(self.wrap_box)
         layout.addLayout(filters)
 
         self.tabs = QTabWidget()
         self.entry_tree = QTreeWidget()
         self.entry_tree.setHeaderLabels(["", "Type", "Raw name", "Translation", "Changed fields"])
         self.entry_tree.setAlternatingRowColors(False)
-        self.entry_tree.setUniformRowHeights(True)
+        self._set_wrap(self.wrap_box.isChecked(), save=False)
         header = self.entry_tree.header()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -301,6 +329,7 @@ class GlossaryHistoryDialog(QDialog):
         file_layout = QVBoxLayout(file_tab)
         file_layout.setContentsMargins(0, 4, 0, 0)
         context_row = QHBoxLayout()
+        context_row.setContentsMargins(8, 0, 0, 0)  # off the tab's border
         context_row.addWidget(QLabel("Unchanged lines around each change:"))
         self.context_combo = self._combo(["3", "10", "All"])
         self.context_combo.setMinimumWidth(90)
@@ -313,6 +342,7 @@ class GlossaryHistoryDialog(QDialog):
         self.file_view.setStyleSheet("QTextBrowser { background-color: #0d1117; border: 1px solid #30363d; }")
         file_layout.addWidget(self.file_view, 1)
         self.tabs.addTab(file_tab, "File diff")
+        self.tabs.currentChanged.connect(lambda _i: self._render_lines_if_shown())
         layout.addWidget(self.tabs, 1)
         self.shown_label = QLabel("")
         self.shown_label.setStyleSheet("color: gray; font-size: 9pt;")
@@ -322,7 +352,28 @@ class GlossaryHistoryDialog(QDialog):
     # ------------------------------------------------------------------------------------------ data
     def refresh(self):
         self.rows = gh.versions(self.path)
+        self._compared.clear()
         self._fill_versions()
+
+    def _compare(self, newer, older=None, context=3) -> dict:
+        """gh.compare, kept per window: versions never change, the file ("current") may."""
+        if "current" in (newer, older):
+            return gh.compare(self.path, newer, older, context)
+        key = (newer, older, context)
+        if key not in self._compared:
+            self._compared[key] = gh.compare(self.path, newer, older, context)
+        return self._compared[key]
+
+    def _set_wrap(self, on, save=True):
+        """Text wrap: long names and values go onto several lines (rows then size to their text)."""
+        tree = self.entry_tree
+        tree.setWordWrap(bool(on))
+        tree.setUniformRowHeights(not on)
+        tree.setTextElideMode(Qt.ElideNone if on else Qt.ElideRight)
+        tree.doItemsLayout()
+        if save:
+            self.gm.config[WRAP_SETTING] = bool(on)
+            _save_config(self.gm)
 
     def _version_matches(self, row) -> bool:
         wanted = gh.OPERATION_FILTERS.get(self.operation_combo.currentText())
@@ -332,7 +383,7 @@ class GlossaryHistoryDialog(QDialog):
             return False
         needle = self.version_search.text().strip()
         if needle:
-            changes = gh.compare(self.path, row["id"])["changes"]
+            changes = self._compare(row["id"])["changes"]
             if not gh.filter_changes(changes, query=needle):
                 return False
         return True
@@ -361,7 +412,9 @@ class GlossaryHistoryDialog(QDialog):
         state = "on" if gh.enabled(self.gm.config) else "off (turn it on to record new changes)"
         self.version_count.setText(f"{shown} of {len(self.rows)} versions · tracking {state}")
         if not self.version_tree.selectedItems() and self.version_tree.topLevelItemCount():
+            self.version_tree.blockSignals(True)  # shown once, below
             self.version_tree.topLevelItem(0).setSelected(True)
+            self.version_tree.blockSignals(False)
         self._fill_base()
         self._show_selected()
 
@@ -398,19 +451,19 @@ class GlossaryHistoryDialog(QDialog):
         context = {"3": 3, "10": 10}.get(self.context_combo.currentText(), 10 ** 6)
         if len(ids) >= 2:
             newer, older = ids[0], ids[-1]
-            result = gh.compare(self.path, newer, older, context)
+            result = self._compare(newer, older, context)
             what = f"Comparing {labels[older]} → {labels[newer]}"
         else:
             newer = ids[0]
             base = self.base_combo.currentData()
             if base == "current":
-                result = gh.compare(self.path, "current", newer, context)
+                result = self._compare("current", newer, context)
                 what = f"{labels[newer]} → the glossary now"
             elif base == "empty":
-                result = gh.compare(self.path, newer, "", context)
+                result = self._compare(newer, "", context)
                 what = f"Everything in {labels[newer]}"
             else:
-                result = gh.compare(self.path, newer, base, context)
+                result = self._compare(newer, base, context)
                 older = result.get("older")
                 what = (f"{labels.get(older, older)} → {labels[newer]}" if older
                         else f"{labels[newer]}: the first version")
@@ -445,7 +498,9 @@ class GlossaryHistoryDialog(QDialog):
         return gh.filter_changes(self.result["changes"], kinds, types_, self.search.text(), field)
 
     def _apply_filters(self):
+        self._search_timer.stop()
         changes = self._filtered()
+        self.entry_tree.setUpdatesEnabled(False)
         self.entry_tree.clear()
         for change in changes:
             colour = QColor(KIND_COLOURS[change["kind"]])
@@ -470,38 +525,56 @@ class GlossaryHistoryDialog(QDialog):
             self.entry_tree.addTopLevelItem(item)
             if change["kind"] == "modified" and len(changes) <= 300:
                 item.setExpanded(True)
+        self.entry_tree.setUpdatesEnabled(True)
         total = len(self.result["changes"])
         self.shown_label.setText(f"Showing {len(changes)} of {total} changed entries")
-        self._render_lines()
+        self._lines_stale = True
+        self._render_lines_if_shown()
+
+    def _render_lines_if_shown(self):
+        """The file diff is the slow part (one HTML row per line): it renders only while its tab is open."""
+        if self._lines_stale and self.tabs.currentIndex() == 1:
+            self._lines_stale = False
+            self._render_lines()
 
     def _render_lines(self):
+        """One coloured text block per line (an HTML table of thousands of rows took seconds to lay out)."""
         needle = self.search.text().strip().lower()
         kinds = {kind for kind, button in self.kind_buttons.items() if button.isChecked()}
         show_added, show_removed = "added" in kinds or "modified" in kinds, "removed" in kinds or "modified" in kinds
-        parts = ["<table cellspacing='0' cellpadding='1' width='100%' style='font-family: Consolas, monospace; "
-                 "font-size: 10pt;'>"]
-        for row in self.result.get("lines", []):
+        rows = [row for row in self.result.get("lines", [])
+                if not ((row["kind"] == "added" and not show_added) or (row["kind"] == "removed" and not show_removed))]
+        width = max([len(str(row.get(side) or "")) for row in rows for side in ("old", "new")] + [3])
+        doc = QTextDocument(self.file_view)
+        doc.setUndoRedoEnabled(False)
+        doc.setDefaultFont(QFont("Consolas", 10))
+        cursor = QTextCursor(doc)
+        number_format = _char_format("#6e7681")
+        # a wrapped line continues after the line numbers and the +/- mark, not under them
+        indent = QFontMetrics(doc.defaultFont()).horizontalAdvance("0" * (2 * width + 4))
+        if not rows:
+            cursor.insertText("No line changes for this selection.", _char_format("#8b949e"))
+        for index, row in enumerate(rows):
             kind = row["kind"]
-            if (kind == "added" and not show_added) or (kind == "removed" and not show_removed):
-                continue
-            text = html.escape(row["text"]).replace(" ", "&nbsp;") or "&nbsp;"
-            if needle and kind in ("added", "removed", "context") and needle in row["text"].lower():
-                text = f"<span style='background-color:#6e5a00;'>{text}</span>"
+            bg, fg, mark = LINE_STYLES[kind]
+            block = QTextBlockFormat()
+            block.setBackground(QColor(bg))
+            if kind != "hunk":
+                block.setLeftMargin(indent)
+                block.setTextIndent(-indent)
+            if index:
+                cursor.insertBlock(block)
+            else:
+                cursor.setBlockFormat(block)
             if kind == "hunk":
-                parts.append(f"<tr style='background-color:#1c2b41;'><td colspan='3' style='color:#79c0ff;'>"
-                             f"{text}</td></tr>")
+                cursor.insertText(row["text"], _char_format(fg))
                 continue
-            bg, fg, mark = {"added": ("#12361f", "#aff5b4", "+"), "removed": ("#4a1d1f", "#ffdcd7", "-"),
-                            "context": ("#0d1117", "#c9d1d9", "&nbsp;")}[kind]
-            old = row["old"] or ""
-            new = row["new"] or ""
-            parts.append(f"<tr style='background-color:{bg};'><td width='44' align='right' style='color:#6e7681;'>"
-                         f"{old}</td><td width='44' align='right' style='color:#6e7681;'>{new}</td>"
-                         f"<td style='color:{fg};'>{mark}&nbsp;{text}</td></tr>")
-        parts.append("</table>")
-        if len(parts) == 2:
-            parts = ["<p style='color:#8b949e;'>No line changes for this selection.</p>"]
-        self.file_view.setHtml("".join(parts))
+            cursor.insertText(f"{str(row['old'] or ''):>{width}} {str(row['new'] or ''):>{width}} ", number_format)
+            text_format = _char_format(fg)
+            if needle and needle in row["text"].lower():
+                text_format.setBackground(QColor("#6e5a00"))
+            cursor.insertText(f"{mark} {row['text']}", text_format)
+        self.file_view.setDocument(doc)
 
     # ------------------------------------------------------------------------------------------ actions
     def _save_settings(self):
