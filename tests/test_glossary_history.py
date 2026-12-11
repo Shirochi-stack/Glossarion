@@ -190,8 +190,13 @@ def test_desktop_window_lists_versions_filters_and_restores(qapp, tmp_path, monk
     dialog = ghd.GlossaryHistoryDialog(gm, owner, str(path), lambda: reloads.append(1))
     try:
         assert dialog.version_tree.topLevelItemCount() == 2
-        assert dialog.tracking_box.isChecked()
+        assert "tracking on" in dialog.version_count.text()
         assert dialog.entry_tree.topLevelItemCount() == 3  # +1 -1 ~1 against the baseline
+        assert "12361f" not in dialog.file_view.toHtml()  # the file diff waits for its tab
+        dialog.wrap_box.setChecked(True)
+        assert dialog.entry_tree.wordWrap() and config[ghd.WRAP_SETTING] is True
+        dialog.wrap_box.setChecked(False)
+        dialog.tabs.setCurrentIndex(1)
         assert "+ Added (1)" in dialog.kind_buttons["added"].text()
         dialog.kind_buttons["modified"].setChecked(False)
         dialog.kind_buttons["removed"].setChecked(False)
@@ -199,6 +204,7 @@ def test_desktop_window_lists_versions_filters_and_restores(qapp, tmp_path, monk
             == ["이영희"]
         dialog.kind_buttons["modified"].setChecked(True)
         dialog.search.setText("chulsoo")
+        dialog._search_timer.timeout.emit()  # the search runs after a pause in typing
         assert dialog.entry_tree.topLevelItemCount() == 1
         assert "Kim Cheolsu" in dialog.entry_tree.topLevelItem(0).text(3)
         assert "#12361f" in dialog.file_view.toHtml() or "12361f" in dialog.file_view.toHtml()
@@ -215,8 +221,11 @@ def test_desktop_window_lists_versions_filters_and_restores(qapp, tmp_path, monk
         assert path.read_text(encoding="utf-8") == CSV_A and reloads
         assert gh.versions(str(path))[0]["operation"] == "restore_version"
 
-        toggle.setChecked(False)  # both toggles follow
-        assert dialog.tracking_box.isChecked() is False and config[gh.SETTING] is False
+        gm._glossary_history_dialog = dialog
+        dialog.show()
+        toggle.setChecked(False)  # the open window follows the toolbar toggle
+        assert config[gh.SETTING] is False and "tracking off" in dialog.version_count.text()
+        assert toggle._checkmark_label.isHidden()
     finally:
         dialog.close()
         dialog.deleteLater()

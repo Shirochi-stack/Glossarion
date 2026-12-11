@@ -1407,7 +1407,8 @@ def _build_gemini_request_body(
 # the reply, so translations do not fill the user's Gemini history.
 # ===========================================================================
 
-GEMINI_WEB_ORIGIN = "https://gemini.google.com"
+GEMINI_WEB_HOST = "gemini.google.com"
+GEMINI_WEB_ORIGIN = f"https://{GEMINI_WEB_HOST}"
 GEMINI_WEB_APP_URL = f"{GEMINI_WEB_ORIGIN}/app?hl=en"
 _GEMINI_WEB_STREAM_PATH = "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
 _GEMINI_WEB_BATCH_PATH = "/_/BardChatUi/data/batchexecute"
@@ -1648,14 +1649,16 @@ class _WebPage:
             except Exception:
                 found = None  # a navigation replaced the page's script context
             info = found if isinstance(found, dict) else {}
-            if info.get("at"):
+            # Google's sign-in pages (accounts.google.com) carry a token of their own: only the app's counts
+            on_app = info.get("host") == GEMINI_WEB_HOST
+            if on_app and info.get("at"):
                 break
-            if info.get("ready") == "complete" and info.get("host") and info.get("host") != "gemini.google.com":
+            if info.get("ready") == "complete" and info.get("host") and not on_app:
                 break  # sent to accounts.google.com: signed out
             if info.get("ready") == "complete" and info.get("bl"):
                 break  # the app loaded without a session token: signed out
             self.wait(250)
-        if not info.get("at"):
+        if info.get("host") != GEMINI_WEB_HOST or not info.get("at"):
             raise GeminiWebError(SESSION_ENDED, "auth_error")
         self.at, self.bl, self.sid = info["at"], info.get("bl", ""), info.get("sid", "")
         self.push_id = info.get("push", "")

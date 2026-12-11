@@ -2230,8 +2230,70 @@ def login(log_fn: Callable[[str], None] = print, cancel_check=None, timeout: int
                     raise AIModeError("Google sign-in timed out. Select Google Login and try again.", KIND_SIGN_IN)
                 time.sleep(.5)
             _mark_session(True)
+            _finish_gemini_app_sign_in(page, log_fn, cancel_check, deadline)
             time.sleep(1.5)  # let the browser write the session cookies before it closes
     log_fn("Gemini Free: Google session saved.")
+
+
+#: The page's host and the Gemini app's session token (``authgem/`` reads the same token).
+_LOGIN_PAGE_STATE = ("JSON.stringify({host: location.hostname, ready: document.readyState, "
+                     "at: !!(window.WIZ_global_data && window.WIZ_global_data.SNlM0e), "
+                     "app: !!(window.WIZ_global_data && window.WIZ_global_data.cfb2h)})")
+GEMINI_APP_URL = "https://gemini.google.com/app?hl=en"
+#: How long a loaded Gemini app page may stay without a session token before the login gives up on it.
+_GEMINI_APP_SETTLE = 20
+
+
+def _login_page_state(page) -> Dict[str, Any]:
+    try:
+        value = page.evaluate(_LOGIN_PAGE_STATE)
+        return json.loads(value) if isinstance(value, str) else {}
+    except AIModeError as exc:
+        if exc.kind == KIND_CANCELLED:
+            raise
+        return {}  # a navigation replaced the page's script context
+    except Exception:
+        return {}
+
+
+def _finish_gemini_app_sign_in(page, log_fn, cancel_check, deadline: float) -> None:
+    """After the google.com cookies appear: let Google's redirects finish, then open the Gemini app in
+    the same window so gemini.google.com gets its own sign-in cookie while the user can still answer
+    an account chooser. Headless tabs cannot (issue 319: account chooser, SetOSID error 400)."""
+    settle = min(deadline, time.monotonic() + 30)
+    while time.monotonic() < settle:  # CheckCookie -> SetSID -> the continue page
+        _login_check(cancel_check)
+        state = _login_page_state(page)
+        if state.get("ready") == "complete" and state.get("host") and state["host"] != "accounts.google.com":
+            break
+        time.sleep(.5)
+    try:
+        page.call("Page.navigate", {"url": GEMINI_APP_URL})
+    except Exception:
+        return
+    log_fn("Gemini Free: Opening the Gemini app in the same window to finish the sign-in. "
+           "If Google asks you to choose an account, choose it there.")
+    loaded_without_token = None
+    last_answer = time.monotonic()
+    while time.monotonic() < deadline:
+        _login_check(cancel_check)
+        state = _login_page_state(page)
+        if state:
+            last_answer = time.monotonic()
+        elif time.monotonic() - last_answer >= _GEMINI_APP_SETTLE:
+            break  # the window was closed
+        if state.get("host") == "gemini.google.com" and state.get("ready") == "complete":
+            if state.get("at"):
+                return
+            if state.get("app"):
+                loaded_without_token = loaded_without_token or time.monotonic()
+                if time.monotonic() - loaded_without_token >= _GEMINI_APP_SETTLE:
+                    break
+        else:
+            loaded_without_token = None
+        time.sleep(.5)
+    log_fn("Gemini Free: The Gemini app did not open signed in. search/gemini works; if authgem/ says the "
+           "session ended, select Google Login again and open gemini.google.com in that window.")
 
 
 def logout(cancel_check=None) -> None:

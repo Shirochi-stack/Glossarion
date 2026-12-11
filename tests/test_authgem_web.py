@@ -221,6 +221,74 @@ def test_a_signed_out_page_is_a_sign_in_error():
         web_page(redirected)
 
 
+def test_the_account_chooser_token_is_not_a_gemini_session():
+    # issue 319: Google's sign-in page has a WIZ token of its own; a request sent from it fails with
+    # "Failed to fetch" (cross-origin), so it must read as a signed-out session
+    chooser = ScriptedPage(tokens={"at": "AAlqD0I:1", "bl": "boq_identityfrontendauthuiserver", "sid": "-5",
+                                   "host": "accounts.google.com", "ready": "complete"})
+    with pytest.raises(auth.GeminiWebError) as caught:
+        web_page(chooser)
+    assert caught.value.kind == "auth_error" and chooser.started == []
+
+
+class LoginWindow:
+    """The visible Google Login page: cookies appear, then the pages it shows (one per evaluate)."""
+
+    def __init__(self, states):
+        self.states = list(states)
+        self.navigated = []
+
+    def call(self, method, params=None):
+        if method == "Network.getCookies":
+            return {"cookies": [{"name": "SID", "value": "x"}]}
+        if method == "Page.navigate":
+            self.navigated.append(params["url"])
+        return {}
+
+    def evaluate(self, _expression):
+        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        if isinstance(state, Exception):
+            raise state
+        return json.dumps(state)
+
+
+def _login(monkeypatch, window):
+    import contextlib
+    import gemini_free
+
+    @contextlib.contextmanager
+    def open_interactive(_cancel_check):
+        yield window
+
+    monkeypatch.setattr(gemini_free._LEASES, "open_interactive", open_interactive)
+    monkeypatch.setattr(gemini_free, "_mark_session", lambda on: None)
+    monkeypatch.setattr(gemini_free.time, "sleep", lambda s: None)
+    logs = []
+    gemini_free.login(logs.append)
+    return gemini_free, logs
+
+
+def test_google_login_finishes_on_the_gemini_app_in_the_same_window(monkeypatch):
+    window = LoginWindow([{"host": "accounts.google.com", "ready": "loading"},
+                          {"host": "www.google.com", "ready": "complete"},
+                          {"host": "accounts.google.com", "ready": "complete"},  # account chooser: user picks
+                          {"host": "gemini.google.com", "ready": "complete", "at": True, "app": True}])
+    gemini_free, logs = _login(monkeypatch, window)
+    assert window.navigated[-1] == gemini_free.GEMINI_APP_URL
+    assert window.states == [window.states[-1]] and logs[-1] == "Gemini Free: Google session saved."
+    assert not any("did not open signed in" in line for line in logs)
+
+
+def test_google_login_still_saves_when_the_gemini_app_stays_signed_out(monkeypatch):
+    clock = iter(range(0, 10_000, 1))
+    window = LoginWindow([{"host": "www.google.com", "ready": "complete"},
+                          {"host": "gemini.google.com", "ready": "complete", "at": False, "app": True}])
+    import gemini_free
+    monkeypatch.setattr(gemini_free.time, "monotonic", lambda: float(next(clock)))
+    gemini_free, logs = _login(monkeypatch, window)
+    assert any("did not open signed in" in line for line in logs) and logs[-1].endswith("session saved.")
+
+
 def _closed_browser(monkeypatch, in_use):
     import contextlib
     import gemini_free
