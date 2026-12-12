@@ -113,7 +113,7 @@ PROXY_UPDATE_CHECK_INTERVAL_SECONDS = 300
 PROXY_ARCHIVE_DOWNLOAD_TIMEOUT_SECONDS = 90
 BUN_NPM_PACKAGE = os.environ.get("ANTIGRAVITY_BUN_PACKAGE", "bun@latest")
 BUN_INSTALL_TIMEOUT_SECONDS = 300
-RUNTIME_PATCH_VERSION = "2026-11-16-no-proxy-request-timeout-v1"
+RUNTIME_PATCH_VERSION = "2026-12-13-login-expired-v1"
 
 ANTIGRAVITY_SITE_URL = "https://antigravity.google/changelog"
 # Oldest app version Google still lists Gemini 4 Argon for (2026-10-21). The proxy floors
@@ -1369,6 +1369,126 @@ def _patch_runtime_no_request_timeout(runtime_dir: str) -> bool:
     )
 
 
+_REFRESH_EXPIRED_MARKER = "Glossarion: Google refused the refresh token"
+_LOGIN_EXPIRED_RESPONSE_MARKER = 'type: "auth_expired"'
+
+
+def _replace_once(content: str, needle: str, replacement: str) -> str:
+    return content.replace(needle, replacement, 1) if needle in content else content
+
+
+def _patch_runtime_login_expired(runtime_dir: str) -> bool:
+    """Make the proxy report a Google sign-in that expired or was revoked.
+
+    The proxy refreshes each account's access token itself, but swallowed a
+    failed refresh and then answered 429 "Quota Exhausted", which Glossarion
+    retried as a rate limit. Patched, a refresh Google rejects (invalid_grant:
+    the refresh token expired or was revoked) is kept on the account as
+    ``authError`` (cleared by the next good refresh or a new sign-in), an access
+    token Google rejects with 401 is refreshed once before giving up, and a
+    request that no signed-in account can serve answers 401 ``auth_expired``.
+
+    Best effort: Glossarion also reads these failures from the proxy's error
+    text, so a runtime whose code moved on stays usable.
+    """
+    manager_path = os.path.join(runtime_dir, "src", "auth", "manager.ts")
+    server_path = os.path.join(runtime_dir, "src", "server.ts")
+    if not os.path.exists(manager_path) or not os.path.exists(server_path):
+        return False
+
+    with open(manager_path, "r", encoding="utf-8") as f:
+        manager = f.read()
+    original_manager = manager
+    if _REFRESH_EXPIRED_MARKER not in manager:
+        manager = _replace_once(
+            manager,
+            '      await saveAccounts(accounts);\n'
+            '    } catch (e) {\n'
+            '      account.healthScore = Math.max(0, account.healthScore - 20);\n',
+            '      delete (account as any).authError;\n'
+            '      await saveAccounts(accounts);\n'
+            '    } catch (e) {\n'
+            f'      // {_REFRESH_EXPIRED_MARKER} (expired or revoked), so only a new sign-in helps.\n'
+            '      const authMessage = String((e as any)?.message || e || "");\n'
+            '      if (/invalid_grant|expired or revoked/i.test(authMessage)) {\n'
+            '        console.log(`[Auth] Google sign-in expired or was revoked for ${account.email}: sign in again.`);\n'
+            '        (account as any).authError = { reason: "invalid_grant", message: authMessage.slice(0, 500), detectedAt: Date.now() };\n'
+            '      }\n'
+            '      account.healthScore = Math.max(0, account.healthScore - 20);\n',
+        )
+    if "delete (existing as any).authError" not in manager:
+        manager = _replace_once(
+            manager,
+            "  if (existing) Object.assign(existing, account);\n",
+            "  if (existing) { delete (existing as any).authError; Object.assign(existing, account); }\n",
+        )
+    if manager != original_manager:
+        with open(manager_path, "w", encoding="utf-8") as f:
+            f.write(manager)
+
+    with open(server_path, "r", encoding="utf-8") as f:
+        server = f.read()
+    original_server = server
+    if "const authRetriedEmails" not in server:
+        server = _replace_once(
+            server,
+            "       const triedEmails: string[] = [];\n",
+            "       const triedEmails: string[] = [];\n"
+            "       const authRetriedEmails: string[] = [];\n",
+        )
+    if "authRetriedEmails.push" not in server:
+        server = _replace_once(
+            server,
+            "               aggressive = false;\n",
+            "               aggressive = false;\n"
+            "\n"
+            "               if (status === 401 && !authRetriedEmails.includes(account.email)) {\n"
+            "                  // Glossarion: Google rejected the access token before its expiry; refresh it once.\n"
+            "                  console.log(`[Auth] Google rejected the access token of ${account.email}, refreshing it...`);\n"
+            "                  authRetriedEmails.push(account.email);\n"
+            "                  account.accessToken = undefined;\n"
+            "                  account.expiresAt = 0;\n"
+            "                  attempts--;\n"
+            "                  continue;\n"
+            "               }\n",
+        )
+    if _LOGIN_EXPIRED_RESPONSE_MARKER not in server:
+        server = _replace_once(
+            server,
+            '      const resetTime = getEarliestReset(useCliPool ? "cli" : "sandbox");\n',
+            "      // Glossarion: no signed-in account could serve this request because Google ended its sign-in.\n"
+            "      const routedAccounts = getAccounts().filter(a => !forcedAccountEmail || a.email.toLowerCase() === forcedAccountEmail);\n"
+            "      const expiredAccounts = routedAccounts.filter(a => (a as any).authError);\n"
+            "      if (expiredAccounts.length > 0 && expiredAccounts.length === routedAccounts.length) {\n"
+            "          const expiredEmails = expiredAccounts.map(a => a.email);\n"
+            "          return new Response(JSON.stringify({\n"
+            "            error: {\n"
+            "                message: `Google sign-in expired or was revoked for ${expiredEmails.join(\", \")}. Sign in again.`,\n"
+            '                type: "auth_expired",\n'
+            '                code: "auth_expired",\n'
+            "                accounts: expiredEmails,\n"
+            '                google_message: (expiredAccounts[0] as any).authError?.message || "",\n'
+            "                attempts: attemptLogs\n"
+            "            }\n"
+            "          }), {\n"
+            "            status: 401,\n"
+            '            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "X-Antigravity-Attempts": attempts.toString() }\n'
+            "          });\n"
+            "      }\n"
+            '      const resetTime = getEarliestReset(useCliPool ? "cli" : "sandbox");\n',
+        )
+    if server != original_server:
+        with open(server_path, "w", encoding="utf-8") as f:
+            f.write(server)
+
+    return (
+        _REFRESH_EXPIRED_MARKER in manager
+        and "delete (existing as any).authError" in manager
+        and "authRetriedEmails.push" in server
+        and _LOGIN_EXPIRED_RESPONSE_MARKER in server
+    )
+
+
 def _runtime_has_entrypoint(runtime_dir: str) -> bool:
     return os.path.exists(os.path.join(runtime_dir, "src", "server.ts")) and os.path.exists(
         os.path.join(runtime_dir, "package.json")
@@ -1570,6 +1690,8 @@ def _download_proxy_runtime(
             raise RuntimeError("Downloaded proxy archive could not be patched for verbose access-denied errors")
         if not _patch_runtime_no_request_timeout(archive_root):
             raise RuntimeError("Downloaded proxy archive could not be patched to drop its own request timeout")
+        if not _patch_runtime_login_expired(archive_root):
+            _log("Antigravity: could not patch the proxy to report expired Google sign-ins; reading its errors instead.")
         _write_runtime_metadata(archive_root, release, client_version)
 
         _copy_runtime_tree(archive_root, runtime_dir)
@@ -1758,6 +1880,8 @@ def _patch_cached_runtime(
             return False
         if not _patch_runtime_no_request_timeout(runtime_dir):
             return False
+        if not _patch_runtime_login_expired(runtime_dir):
+            logger.debug("Antigravity: proxy runtime not patched to report expired Google sign-ins")
         cached_metadata.update({
             "client_version": client_version,
             "patch_version": RUNTIME_PATCH_VERSION,
@@ -2631,6 +2755,116 @@ def _should_wait_for_auth_status_error(status_code: int, error_text: str = "") -
     return _error_text_suggests_account_setup(error_text)
 
 
+class AntigravityLoginExpiredError(RuntimeError):
+    """Google ended the sign-in of the account(s) a request needs: only a new sign-in helps."""
+
+    login_expired = True
+
+    def __init__(self, message: str, emails: Iterable[str] = ()):
+        super().__init__(message)
+        self.emails = [str(email) for email in emails if email]
+
+
+# Google's token endpoint answers a refresh token that expired or was revoked
+# with invalid_grant ("Token has been expired or revoked."); the patched proxy
+# reports it as auth_expired.
+_LOGIN_EXPIRED_TEXT_MARKERS = (
+    "auth_expired",
+    "invalid_grant",
+    "expired or revoked",
+    "expired or was revoked",
+)
+
+
+def login_expired_message(emails: Iterable[str] = ()) -> str:
+    """The one message an expired Antigravity sign-in is reported with."""
+    emails = [str(email) for email in emails if email]
+    who = ", ".join(emails) if emails else "your Google account"
+    return (
+        f"Antigravity: the Google sign-in for {who} has expired or was revoked, so Google refuses its requests. "
+        "Sign in again: click ⚠ Antigravity beside the model field (or Manage Models → Signed-In Sessions → "
+        "Antigravity → Sign in again) and log in with the same Google account."
+    )
+
+
+def _account_login_expired(account: Any) -> bool:
+    return isinstance(account, dict) and isinstance(account.get("authError"), dict)
+
+
+def _expired_account_emails(account_id: Optional[int] = None) -> List[str]:
+    """Accounts the proxy marked as signed out by Google (no network I/O).
+
+    A numbered slot counts alone; rotation (slot 0 or none) only when every
+    account is expired, since any other account can still serve the request.
+    """
+    try:
+        accounts = _load_stored_accounts()
+    except Exception:
+        return []
+    if account_id:
+        index = int(account_id) - 1
+        if 0 <= index < len(accounts) and _account_login_expired(accounts[index]):
+            return [str(accounts[index].get("email") or f"account slot #{account_id}")]
+        return []
+    expired = [account for account in accounts if _account_login_expired(account)]
+    if expired and len(expired) == len(accounts):
+        return [str(account.get("email") or "unknown") for account in expired]
+    return []
+
+
+def _proxy_error_object(error_text: str) -> Dict[str, Any]:
+    try:
+        data = json.loads(str(error_text or ""))
+    except Exception:
+        return {}
+    error = data.get("error") if isinstance(data, dict) else None
+    return error if isinstance(error, dict) else {}
+
+
+def _attempt_is_unauthenticated(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    text = " ".join(str(item.get(key) or "") for key in ("reason", "message")).lower()
+    return str(item.get("status") or "").strip() == "401" or "unauthenticated" in text
+
+
+def _login_expired_error(
+    status_code: int,
+    error_text: str,
+    account_id: Optional[int] = None,
+) -> Optional[AntigravityLoginExpiredError]:
+    """Return the error to raise when a failed proxy response means the sign-in ended.
+
+    Expired when the proxy says so (auth_expired / invalid_grant), when Google
+    answered 401 for every attempt (the patched proxy has already refreshed the
+    token once by then), or when the routed account carries the proxy's expired
+    flag. Quota and other errors return None and keep their own handling.
+    """
+    text = str(error_text or "")
+    lowered = text.lower()
+    error = _proxy_error_object(text)
+    attempts = error.get("attempts") if isinstance(error.get("attempts"), list) else []
+    says_expired = any(marker in lowered for marker in _LOGIN_EXPIRED_TEXT_MARKERS) or (
+        bool(attempts) and all(_attempt_is_unauthenticated(item) for item in attempts)
+    )
+    stored = _expired_account_emails(account_id) if says_expired or status_code in (401, 429) else []
+    if not says_expired and not stored:
+        return None
+    emails = stored or [str(email) for email in (error.get("accounts") or []) if email]
+    if not emails:
+        emails = sorted({
+            str(item.get("email")) for item in attempts
+            if isinstance(item, dict) and item.get("email") and item.get("email") != "unknown"
+        })
+    if not emails and account_id:
+        try:
+            email = _account_email_for_id(account_id)
+        except Exception:
+            email = None
+        emails = [email] if email else []
+    return AntigravityLoginExpiredError(login_expired_message(emails), emails)
+
+
 class _HttpxStreamResponseAdapter:
     """Keep an httpx.stream() context alive while exposing a response-like API."""
 
@@ -3270,7 +3504,19 @@ def _safe_account_summary(account: Dict[str, Any]) -> Dict[str, Any]:
         "quota": quota_rows,
         "model_scores": dict(sorted(model_scores.items(), key=lambda item: str(item[0]))),
         "unsupported_models": unsupported,
+        "auth_expired": _account_login_expired(account),
     }
+
+
+def expired_accounts_notice(summary: Any) -> str:
+    """The sign-in-again message for a summary with expired accounts, else ''."""
+    accounts = summary.get("accounts") if isinstance(summary, dict) else None
+    emails = [
+        str(account.get("email") or "unknown")
+        for account in (accounts if isinstance(accounts, list) else [])
+        if isinstance(account, dict) and account.get("auth_expired")
+    ]
+    return login_expired_message(emails) if emails else ""
 
 
 def _accounts_file_path() -> str:
@@ -3733,6 +3979,10 @@ def send_message(
         )
 
     _raise_if_cancelled()
+    if resp.status_code != 200:
+        expired = _login_expired_error(resp.status_code, getattr(resp, "text", "") or "", account_id)
+        if expired is not None:
+            raise expired
     if _should_wait_for_auth(resp):
         error_text = _extract_error_message(resp)
         auth_resp = _wait_for_auth(
@@ -4025,6 +4275,9 @@ def send_message_stream(
                 except Exception:
                     error_text = ""
 
+                expired = _login_expired_error(resp.status_code, error_text, account_id)
+                if expired is not None:
+                    raise expired
                 if _should_wait_for_auth_status_error(resp.status_code, error_text):
                     auth_resp = _wait_for_auth(
                         url,
@@ -4139,6 +4392,17 @@ def send_message_stream(
         except Exception:
             pass
         raise
+    if resp.status_code != 200:
+        try:
+            expired = _login_expired_error(resp.status_code, resp.text[:20000], account_id)
+        except Exception:
+            expired = None
+        if expired is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            raise expired
     if _should_wait_for_auth(resp):
         error_text = _extract_error_message(resp)
         try:

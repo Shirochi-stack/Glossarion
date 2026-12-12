@@ -12485,6 +12485,11 @@ class UnifiedClient:
                     print("OpenCode Antigravity setup/authentication error - not retrying")
                     raise
 
+                # antigravity/: Google ended the account's sign-in (expired or revoked).
+                if self.client_type == "antigravity" and e.error_type == "auth_error":
+                    print("Antigravity Google sign-in expired - sign in again; not retrying")
+                    raise
+
                 if self.client_type == "opencode-zen" and e.error_type == "config_error":
                     print("OpenCode Zen model/setup error - choose an available free model; not retrying")
                     raise
@@ -30911,6 +30916,20 @@ class UnifiedClient:
             else None
         )
 
+        def antigravity_hard_stopped() -> bool:
+            # Stop Now, or a hard stop of this request's generation. Graceful
+            # stop does not count: the send crossed its provider boundary before
+            # this handler ran, so its first attempt runs to the end and is saved.
+            if self._is_stop_requested() or os.environ.get('TRANSLATION_CANCELLED') == '1':
+                return True
+            try:
+                return bool(
+                    _antigravity_generation_cancelled is not None
+                    and _antigravity_generation_cancelled(antigravity_cancel_generation)
+                )
+            except Exception:
+                return False
+
         def antigravity_operation_cancelled() -> bool:
             if self._should_abort_retry():
                 return True
@@ -30922,9 +30941,16 @@ class UnifiedClient:
             except Exception:
                 return False
 
-        if antigravity_operation_cancelled():
-            if _antigravity_cancel_stream is not None:
+        def abort_in_flight_streams_on_hard_stop() -> None:
+            # The Antigravity cancel event is process-wide: setting it ends the
+            # in-flight streams of every worker. Graceful stop only holds back
+            # this request; calls already running finish and are saved. Only a
+            # hard stop (Stop Now) aborts them.
+            if self._is_stop_requested() and _antigravity_cancel_stream is not None:
                 _antigravity_cancel_stream()
+
+        if antigravity_hard_stopped():
+            abort_in_flight_streams_on_hard_stop()
             raise UnifiedClientError(
                 "Antigravity: Translation stopped by user",
                 error_type="cancelled",
@@ -30964,9 +30990,8 @@ class UnifiedClient:
                     f"Antigravity proxy could not be started: {error_msg}",
                     error_type="config_error"
                 )
-        if antigravity_operation_cancelled():
-            if _antigravity_cancel_stream is not None:
-                _antigravity_cancel_stream()
+        if antigravity_hard_stopped():
+            abort_in_flight_streams_on_hard_stop()
             raise UnifiedClientError(
                 "Antigravity: Translation stopped by user",
                 error_type="cancelled",
@@ -31002,11 +31027,10 @@ class UnifiedClient:
 
 
         for attempt in range(max_retries):
-            # Retry attempts must stop for both immediate and graceful Stop.
-            if antigravity_operation_cancelled():
-                # Also signal the antigravity cancel event so any in-flight stream aborts
-                if _antigravity_cancel_stream is not None:
-                    _antigravity_cancel_stream()
+            # Retry attempts must stop for both immediate and graceful Stop;
+            # the first attempt only for an immediate one.
+            if antigravity_operation_cancelled() if attempt else antigravity_hard_stopped():
+                abort_in_flight_streams_on_hard_stop()
                 raise UnifiedClientError(
                     "Antigravity: Translation stopped by user",
                     error_type="cancelled"
@@ -31024,9 +31048,8 @@ class UnifiedClient:
                 # Never clear Antigravity's process-wide cancel event from a
                 # worker. Recheck immediately before the POST so a Stop racing
                 # request setup cannot launch another retry.
-                if antigravity_operation_cancelled():
-                    if _antigravity_cancel_stream is not None:
-                        _antigravity_cancel_stream()
+                if antigravity_operation_cancelled() if attempt else antigravity_hard_stopped():
+                    abort_in_flight_streams_on_hard_stop()
                     raise UnifiedClientError(
                         "Antigravity: Translation stopped by user",
                         error_type="cancelled",
@@ -31035,9 +31058,8 @@ class UnifiedClient:
                 # This request keeps the generation captured when it entered
                 # the provider. A new translation may clear the shared event,
                 # but it cannot make this older operation valid again.
-                if antigravity_operation_cancelled():
-                    if _antigravity_cancel_stream is not None:
-                        _antigravity_cancel_stream()
+                if antigravity_operation_cancelled() if attempt else antigravity_hard_stopped():
+                    abort_in_flight_streams_on_hard_stop()
                     raise UnifiedClientError(
                         "Antigravity: Translation stopped by user",
                         error_type="cancelled",
@@ -31094,6 +31116,11 @@ class UnifiedClient:
                         "Antigravity: Translation stopped by user",
                         error_type="cancelled",
                     )
+
+                # Google ended the account's sign-in (refresh token expired or
+                # revoked): only a new sign-in helps, so never retry it.
+                if getattr(exc, "login_expired", False):
+                    raise UnifiedClientError(error_str, error_type="auth_error")
 
                 # Avoid a nested provider retry. The outer scheduler owns the
                 # cooldown wait and the next visible retry count.

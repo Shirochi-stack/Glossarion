@@ -129,7 +129,8 @@ def read_provider(key, model='', config=None, pending=()):
         elif key == 'antigravity':
             import antigravity_proxy
             accounts = antigravity_proxy.get_stored_account_summary().get('accounts') or []
-            rows = [{'slot': None, 'signed_in': True, 'detail': str(a.get('email') or f'Account {i + 1}')}
+            rows = [{'slot': None, 'signed_in': True, 'detail': str(a.get('email') or f'Account {i + 1}'),
+                     'expired': bool(a.get('auth_expired'))}
                     for i, a in enumerate(accounts)]
         elif key == 'ocagy':
             import ocagy_cli
@@ -235,7 +236,7 @@ class SignedInSessionsTab(QWidget):
                         cache = self.main.__dict__.setdefault('_auth_status_cache', {})
                         self.main.__dict__.setdefault('_auth_status_pending', set())
                     cache[(key, row['slot'])] = row['status']
-        shown = (self._model(), {k: [(r['slot'], r['signed_in'], r['detail'], r.get('error'))
+        shown = (self._model(), {k: [(r['slot'], r['signed_in'], r['detail'], r.get('error'), r.get('expired'))
                                      for r in rows] for k, rows in result.items()})
         if shown == self._shown:
             return
@@ -311,12 +312,13 @@ class SignedInSessionsTab(QWidget):
             text = f"<span style='color:#e0a800;'>⚠ Could not read: {row['error']}</span>"
         else:
             name = f"<b>#{slot}</b>&nbsp;&nbsp;" if slot is not None else ''
-            state = ("<span style='color:#28a745;'>✓ Signed in</span>" if signed
+            state = ("<span style='color:#dc3545;'>⚠ Sign-in expired</span>" if row.get('expired')
+                     else "<span style='color:#28a745;'>✓ Signed in</span>" if signed
                      else "<span style='color:#9aa4b2;'>Not signed in</span>")
             detail = f"&nbsp;&nbsp;<span style='color:#c8d0da;'>{row['detail']}</span>" if row.get('detail') else ''
             use = ''
             if matched and (active == 'pool' and signed or (slot is not None and slot == active)
-                            or (provider.kind != 'slots' and signed)):
+                            or (provider.kind != 'slots' and signed and not row.get('expired'))):
                 badge = 'In pool' if active == 'pool' else 'Active'
                 use = f"&nbsp;&nbsp;<span style='color:#4fc3f7;'>● {badge}</span>"
             text = name + state + detail + use
@@ -324,6 +326,15 @@ class SignedInSessionsTab(QWidget):
         label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         h.addWidget(label, 1)
         if provider.kind == 'pool':
+            if row.get('expired'):
+                # Google ended this sign-in: its own login adds the same account back.
+                again = QPushButton("Sign in again")
+                again.setStyleSheet(SIGN_IN_STYLE)
+                again.setToolTip("Google ended this account's sign-in (expired or revoked). "
+                                 "Log in with the same Google account.")
+                again.clicked.connect(lambda _=False, p=provider: self.add_account(p))
+                h.addWidget(again)
+                line.action_button = again
             if hasattr(self.main, f'_{provider.key}_status_clicked'):
                 status = QPushButton("Status…")
                 status.setStyleSheet(SIGN_OUT_STYLE)
