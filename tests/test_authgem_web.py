@@ -69,6 +69,32 @@ def test_picker_rpc_payload_lists_every_model():
     }
 
 
+def test_poll_marks_every_selectable_picker_row_and_not_the_locked_one(monkeypatch):
+    """The picker list of an account without 4 Carbon (2026-12-12): Auto, 4 Hydrogen and 4 Neon (a mode,
+    "Neon4p0") are rows; locked Carbon is not in the list; the Thinking level and tool menus are no rows."""
+    caps = [2, 140, 3]
+    payload = [1, [False], False, None, None, None, True, None, None, None, None, None, False, False, None, [
+        ["8c46e95b1a07cecc", "Auto", "Adapts to your needs", caps, 2, None, [], False, "", 1, "Auto", "Auto",
+         "Adapts to your needs", None, None, False, "", 6, [], "Auto"],
+        ["56fdd199312815e2", "4 Hydrogen", "4 Hydrogen", caps, 2, None, [], False, "", 20, "4 Hydrogen",
+         "Everyday help", "4 Hydrogen", None, None, False, "", 1, [], "4 Hydrogen"],
+        ["e6fa609c3fa255c0", "Neon", "4 Neon", caps, 2, None, ["95a4c0abcba24364"], True, "Neon4p0", 4, "Neon",
+         "Deeper analysis", "4 Neon", None, None, True, "Neon4p0", 3, [], "4 Neon"],
+    ], [8, 0, 38], caps, "", [
+        [14, 248, 1, "Thinking level", "Thinking level", None, "Thinking level",
+         [[1, 248, True, "Low", "Fast and efficient"], [2, 248, None, "Medium", "Balanced depth"],
+          [3, 248, None, "High", "Extra thorough"]]],
+    ]]
+
+    @contextmanager
+    def open_page(cancel_check=None):
+        yield object()
+
+    monkeypatch.setattr(auth, "_open_web_page", open_page)
+    monkeypatch.setattr(auth, "_web_rpc", lambda page, rpcid, body, timeout=30.0: payload)
+    assert auth.fetch_web_models() == ["auto", "gemini-4-hydrogen", "gemini-4-neon"]
+
+
 def test_answer_frames_arrive_in_pieces_and_keep_text_chat_and_served_model():
     reader = auth._WebAnswer()
     stream = "\n".join([")]}'", "", "5470", answer_frame("o"), "120", answer_frame("ok"),

@@ -1866,12 +1866,14 @@ def _web_models(page: _WebPage) -> Dict[str, Tuple[str, str]]:
 
 
 def fetch_web_models(timeout: float = 30.0, cancel_check=None) -> List[str]:
-    """authgem/ model names the signed-in account's Gemini picker offers."""
+    """authgem/ model names the signed-in account's Gemini picker offers: every model row it can select,
+    modes such as 4 Neon included (the poll marks what the account has). A locked row (4 Carbon on a plan
+    without it) is not in the picker list at all; the picker's Thinking level submenu has no model id."""
     with _open_web_page(cancel_check) as page:
         models = _cache_web_models(_web_rpc(page, _RPC_LIST_MODELS, [], timeout=timeout))
     if not models:
         raise GeminiWebError("The Gemini app sent no model list.", "api_error")
-    return [name for name in models if not _is_web_mode(name)]
+    return list(models)
 
 
 def _resolve_web_model(models: Dict[str, Tuple[str, str]], model: str) -> Tuple[str, str, str]:
