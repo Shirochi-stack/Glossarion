@@ -69,6 +69,32 @@ def test_picker_rpc_payload_lists_every_model():
     }
 
 
+def test_poll_marks_every_selectable_picker_row_and_not_the_locked_one(monkeypatch):
+    """The picker list of an account without 4 Carbon (2026-12-12): Auto, 4 Hydrogen and 4 Neon (a mode,
+    "Neon4p0") are rows; locked Carbon is not in the list; the Thinking level and tool menus are no rows."""
+    caps = [2, 140, 3]
+    payload = [1, [False], False, None, None, None, True, None, None, None, None, None, False, False, None, [
+        ["8c46e95b1a07cecc", "Auto", "Adapts to your needs", caps, 2, None, [], False, "", 1, "Auto", "Auto",
+         "Adapts to your needs", None, None, False, "", 6, [], "Auto"],
+        ["56fdd199312815e2", "4 Hydrogen", "4 Hydrogen", caps, 2, None, [], False, "", 20, "4 Hydrogen",
+         "Everyday help", "4 Hydrogen", None, None, False, "", 1, [], "4 Hydrogen"],
+        ["e6fa609c3fa255c0", "Neon", "4 Neon", caps, 2, None, ["95a4c0abcba24364"], True, "Neon4p0", 4, "Neon",
+         "Deeper analysis", "4 Neon", None, None, True, "Neon4p0", 3, [], "4 Neon"],
+    ], [8, 0, 38], caps, "", [
+        [14, 248, 1, "Thinking level", "Thinking level", None, "Thinking level",
+         [[1, 248, True, "Low", "Fast and efficient"], [2, 248, None, "Medium", "Balanced depth"],
+          [3, 248, None, "High", "Extra thorough"]]],
+    ]]
+
+    @contextmanager
+    def open_page(cancel_check=None):
+        yield object()
+
+    monkeypatch.setattr(auth, "_open_web_page", open_page)
+    monkeypatch.setattr(auth, "_web_rpc", lambda page, rpcid, body, timeout=30.0: payload)
+    assert auth.fetch_web_models() == ["auto", "gemini-4-hydrogen", "gemini-4-neon"]
+
+
 def test_answer_frames_arrive_in_pieces_and_keep_text_chat_and_served_model():
     reader = auth._WebAnswer()
     stream = "\n".join([")]}'", "", "5470", answer_frame("o"), "120", answer_frame("ok"),
@@ -386,11 +412,196 @@ def test_the_gemini_thinking_settings_pick_the_app_thinking_level(monkeypatch, f
     assert fake_app["sent"][-1]["thinking"] == expected
 
 
-def test_a_mode_like_4_neon_is_refused_before_anything_is_sent(fake_app):
+# ---------------------------------------------------------------- modes (4 Neon): the page's own composer
+
+NEON_ID = "e6fa609c3fa255c0"
+
+
+def chat_read_payload(text, label="4 Neon", model_id=NEON_ID, thoughts="**Translated**\n\nKept the tags."):
+    """The chat-read RPC (hNvQHb) answer, trimmed from what gemini.google.com sent on 2026-12-12."""
+    candidate = ["rc_907bd04a2cea8fab", [text]] + [None] * 36
+    candidate[8] = [2]
+    candidate[37] = [[thoughts]] if thoughts else None
+    candidate += [None, None, "rc_907bd04a2cea8fab", None, "AE", True, None, [[]], None, model_id, None, None,
+                  model_id, None, None, None, label, None, None, 3, 1, None, "gemini-4-neon"]
+    turn = [["c_fe6089c33c7da316", "r_c843239992db3125"], None, [["the prompt"], 2, None, 1, model_id],
+            [[candidate]], [1797099419, 868697000]]
+    return [[turn], None, None, []]
+
+
+class Composer:
+    """``run_js`` of a gemini.google.com page driven through its picker and composer: the model picker
+    (``options``: the model ids the account can pick), its Thinking level submenu, the composer, Send,
+    and the new chat the page opens (it answers after a few reads)."""
+
+    def __init__(self, options=(NEON_ID,), level="Low"):
+        self.options = options
+        self.level = level
+        self.menu = self.sub = False
+        self.picked = None
+        self.editor = ""
+        self.sent = None
+        self.stopped = False
+        self.polls = 0
+
+    @staticmethod
+    def _arg(expression, template, marker):
+        head, tail = template.split(marker)
+        if expression.startswith(head) and expression.endswith(tail):
+            return json.loads(expression[len(head):len(expression) - len(tail)])
+        return None
+
+    def run_js(self, e):
+        if e == auth._JS_MODE_STATE:
+            if self.sent is None:
+                return {"path": "/app", "stop": False, "answers": 0}
+            self.polls += 1
+            if self.polls < 2:
+                return {"path": "/app", "stop": True, "answers": 0}
+            return {"path": "/app/fe6089c33c7da316", "stop": self.polls < 4, "answers": 1}
+        if e == auth._JS_TYPED:
+            return len("".join(self.editor.split()))
+        if e == auth._JS_CHECKED_LEVEL:
+            return self.level if self.sub else ""
+        if e == auth._JS_CLOSE_MENUS:
+            self.menu = self.sub = False
+            return True
+        text = self._arg(e, auth._JS_TYPE, "__TEXT__")
+        if text is not None:
+            self.editor = text
+            return True
+        selector = self._arg(e, auth._JS_CLICK, "__SEL__")
+        if selector is not None:
+            return self._click(selector)
+        pattern = self._arg(e, auth._JS_CLICK_MENU_ITEM, "__RE__")
+        if pattern is not None:
+            if pattern.startswith("^Thinking level") and self.menu:
+                self.sub = True
+                return True
+            if self.sub:
+                self.level = pattern[1:].split("\\")[0]
+                self.menu = self.sub = False
+                return True
+            return False
+        if "bard-mode-option-" in e:
+            return self.menu and any(option in e for option in self.options)
+        if e == "!document.querySelector('gem-menu-item')":
+            return not self.menu
+        if "Thinking level" in e and ".some(" in e:
+            return self.menu
+        if "(Low|Medium|High)" in e and ".some(" in e:
+            return self.sub
+        if "bard-mode-menu-button" in e and "ql-editor" in e:
+            return True
+        raise AssertionError(f"unexpected page script: {e[:120]}")
+
+    def _click(self, selector):
+        if selector == auth._MODE_BUTTON:
+            self.menu, self.sub = not self.menu, False
+            return True
+        if selector.startswith("[data-test-id=bard-mode-option-"):
+            option = selector.split("bard-mode-option-")[1].rstrip("]")
+            if self.menu and option in self.options:
+                self.picked, self.menu = option, False
+                return True
+            return False
+        if selector == auth._SEND_BUTTON:
+            if not self.editor:
+                return False
+            self.sent = self.editor
+            return True
+        if selector == auth._STOP_BUTTON:
+            self.stopped = True
+            return True
+        raise AssertionError(f"unexpected click: {selector}")
+
+
+@pytest.fixture
+def composer_app(monkeypatch):
+    composer = Composer()
+    state = {"composer": composer, "deleted": [], "reads": [], "payload": chat_read_payload("<p>Hello.</p>")}
+
+    @contextmanager
+    def open_page(cancel_check=None):
+        yield auth._WebPage(composer.run_js, lambda ms: None)
+
+    def rpc(page, rpcid, payload, timeout=30.0):
+        assert rpcid == auth._RPC_READ_CHAT
+        state["reads"].append(payload[0])
+        return state["payload"]
+
+    monkeypatch.setattr(auth, "_open_web_page", open_page)
+    monkeypatch.setattr(auth, "_web_models", lambda pg: dict(auth.GEMINI_WEB_KNOWN_MODELS))
+    monkeypatch.setattr(auth, "_web_rpc", rpc)
+    monkeypatch.setattr(auth, "_web_generate", lambda *a, **kw: pytest.fail("a mode went to StreamGenerate"))
+    monkeypatch.setattr(auth, "_delete_web_chat", lambda pg, chat_id: state["deleted"].append(chat_id))
+    return state
+
+
+def test_4_neon_is_sent_by_the_page_composer_and_read_back_from_its_chat(monkeypatch, composer_app):
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "medium")
+    seen = []
+    reply = auth.send_chat_completion_web(
+        [{"role": "system", "content": "You are a translator."}, {"role": "user", "content": "<p>안녕하세요.</p>"}],
+        model="gemini-4-neon", log_fn=seen.append)
+    composer = composer_app["composer"]
+    assert reply["content"] == "<p>Hello.</p>" and reply["model"] == "4 Neon"
+    assert composer.picked == NEON_ID and composer.level == "Medium"
+    assert composer.sent == "[system]\nYou are a translator.\n\n[user]\n<p>안녕하세요.</p>"
+    assert set(composer_app["reads"]) == {"c_fe6089c33c7da316"}
+    assert composer_app["deleted"] == ["c_fe6089c33c7da316"]
+    assert seen[0] == "🧠 AuthGem: 4 Neon · thinking level Medium"
+    assert "    **Translated**" in seen and "<p>Hello.</p>" in seen
+    assert seen[-1].startswith("📡 AuthGem: 4 Neon answered")
+    assert not any("swapped" in line or "did not take" in line for line in seen)
+
+
+@pytest.mark.parametrize("setting, level", [("low", "Low"), ("medium", "Medium"), ("high", "High"),
+                                            ("minimal", "Low")])
+def test_the_thinking_level_is_picked_in_the_page_for_a_mode(monkeypatch, composer_app, setting, level):
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", setting)
+    composer_app["composer"].level = "Medium" if level != "Medium" else "Low"
+    auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-4-neon")
+    assert composer_app["composer"].level == level
+
+
+def test_a_mode_another_model_answered_is_logged_as_a_swap(composer_app):
+    composer_app["payload"] = chat_read_payload("ok", label="4 Hydrogen", model_id="56fdd199312815e2")
+    seen = []
+    reply = auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-4-neon",
+                                          log_fn=seen.append)
+    assert reply["model"] == "4 Hydrogen"
+    assert any("swapped 4 Neon for 4 Hydrogen" in line for line in seen)
+
+
+def test_a_mode_the_account_cannot_pick_is_unavailable(composer_app):
+    composer_app["composer"].options = ()
     with pytest.raises(auth.GeminiWebError) as caught:
         auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-4-neon")
-    assert caught.value.kind == "model_unavailable" and "authgem/auto" in str(caught.value)
-    assert fake_app["sent"] == []
+    assert caught.value.kind == "model_unavailable" and "4 Neon" in str(caught.value)
+    assert composer_app["composer"].sent is None
+
+
+def test_a_mode_takes_text_prompts_only(monkeypatch, composer_app):
+    import authds_auth
+
+    def build_prompt(messages, *, error, label, images):
+        images.append({"b64": "AAAA", "mime": "image/png", "name": "p.png"})
+        return "describe"
+
+    monkeypatch.setattr(authds_auth, "build_prompt", build_prompt)
+    with pytest.raises(auth.GeminiWebError) as caught:
+        auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-4-neon")
+    assert caught.value.kind == "config_error"
+    assert composer_app["composer"].sent is None
+
+
+def test_chat_read_candidate_text_thoughts_and_model():
+    candidate = auth._web_chat_candidate(chat_read_payload("<p>A</p>"))
+    assert auth._web_candidate_text(candidate) == "<p>A</p>"
+    assert auth._web_candidate_thoughts(candidate) == "**Translated**\n\nKept the tags."
+    assert auth._web_candidate_model(candidate) == "4 Neon"
+    assert auth._web_chat_candidate([[None, ["x"]]]) is None
 
 
 @pytest.mark.parametrize("model, served, line", [
@@ -530,7 +741,7 @@ def test_unknown_model_lists_the_available_ones(fake_app):
     with pytest.raises(auth.GeminiWebError) as caught:
         auth.send_chat_completion_web([{"role": "user", "content": "hi"}], model="gemini-9-xenon")
     assert caught.value.kind == "config_error" and "authgem/gemini-4-carbon" in str(caught.value)
-    assert "gemini-4-neon" not in str(caught.value)  # a mode authgem/ cannot run
+    assert "authgem/gemini-4-neon" in str(caught.value)  # a mode: sent through the page's composer
 
 
 def test_registered_probe_answers_has_session():

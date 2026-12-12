@@ -1816,8 +1816,9 @@ def _parse_web_models(payload: Any) -> Dict[str, Tuple[str, str]]:
 
 def _web_mode_names(payload: Any) -> set:
     """Picker entries that are a Gemini app mode, not a plain model: a mode string in slot 8 ("Neon4p0" for
-    4 Neon; "" for Auto, Hydrogen and Carbon). The app sends extra mode fields for them that authgem/'s
-    request does not carry; with the model id alone the app answers with its canned error text."""
+    4 Neon; "" for Auto, Hydrogen and Carbon). The app answers a StreamGenerate request for a mode with its
+    canned error text, so authgem/ sends a mode's prompt through the page's own composer
+    (``_web_generate_in_page``)."""
     return {name for name, entry in _web_model_entries(payload)
             if len(entry) > 8 and isinstance(entry[8], str) and entry[8].strip()}
 
@@ -1842,13 +1843,6 @@ def _is_web_mode(name: str) -> bool:
     return name in (GEMINI_WEB_KNOWN_MODES if modes is None else modes)
 
 
-def _web_mode_unavailable(name: str, label: str) -> "GeminiWebError":
-    return GeminiWebError(
-        f"authgem/{name} ({label}) is a Gemini app mode that authgem/ cannot run yet: the app answers it with "
-        f"an error message instead of a translation. Use authgem/auto, authgem/gemini-4-hydrogen or "
-        f"authgem/gemini-4-carbon.", "model_unavailable")
-
-
 def _web_models(page: _WebPage) -> Dict[str, Tuple[str, str]]:
     """The picker list, cached for ``_GEMINI_WEB_MODELS_TTL``; the known list when it cannot be read."""
     with _web_models_lock:
@@ -1866,12 +1860,14 @@ def _web_models(page: _WebPage) -> Dict[str, Tuple[str, str]]:
 
 
 def fetch_web_models(timeout: float = 30.0, cancel_check=None) -> List[str]:
-    """authgem/ model names the signed-in account's Gemini picker offers."""
+    """authgem/ model names the signed-in account's Gemini picker offers: every model row it can select,
+    modes such as 4 Neon included (the poll marks what the account has). A locked row (4 Carbon on a plan
+    without it) is not in the picker list at all; the picker's Thinking level submenu has no model id."""
     with _open_web_page(cancel_check) as page:
         models = _cache_web_models(_web_rpc(page, _RPC_LIST_MODELS, [], timeout=timeout))
     if not models:
         raise GeminiWebError("The Gemini app sent no model list.", "api_error")
-    return [name for name in models if not _is_web_mode(name)]
+    return list(models)
 
 
 def _resolve_web_model(models: Dict[str, Tuple[str, str]], model: str) -> Tuple[str, str, str]:
@@ -1881,7 +1877,7 @@ def _resolve_web_model(models: Dict[str, Tuple[str, str]], model: str) -> Tuple[
         return (name,) + tuple(models[name])
     if name in GEMINI_WEB_KNOWN_MODELS:
         return (name,) + GEMINI_WEB_KNOWN_MODELS[name]
-    available = ", ".join(f"authgem/{key}" for key in models if not _is_web_mode(key))
+    available = ", ".join(f"authgem/{key}" for key in models)
     raise GeminiWebError(f"The Gemini app has no model '{model}'. Available: {available}.", "config_error")
 
 
@@ -2112,6 +2108,260 @@ def _delete_web_chat(page: _WebPage, chat_id: str) -> None:
         logger.debug("AuthGem: could not delete chat %s: %s", chat_id, exc)
 
 
+# ---- modes (4 Neon): the page's own composer ------------------------------------------------
+# The Gemini app answers a StreamGenerate request for a mode with its canned error text: it sends a mode's
+# prompt over its own session channel, with the page's own request checks. authgem/ lets the page do exactly
+# what it does when the user picks the mode: pick it (and the thinking level) in the page's picker, type the
+# prompt into the composer, press Send, then read the answer back from the chat (the app's chat-read RPC).
+
+_RPC_READ_CHAT = "hNvQHb"
+#: Seconds between two reads of a running mode answer (the chat-read RPC; the live log follows it).
+_GEMINI_WEB_MODE_POLL = 3.0
+#: Seconds the page may take to show the new chat after Send.
+_GEMINI_WEB_MODE_START_TIMEOUT = 90.0
+#: The thinking levels as the picker's "Thinking level" submenu names them.
+_GEMINI_WEB_THINKING_LABELS = {"low": "Low", "medium": "Medium", "high": "High"}
+_MODE_BUTTON = "[data-test-id=bard-mode-menu-button]"
+_COMPOSER = "rich-textarea .ql-editor"
+_SEND_BUTTON = 'button[aria-label="Send message"]'
+_STOP_BUTTON = 'button[aria-label="Stop response"]'
+
+_JS_CLICK = r"""((sel) => { const el = document.querySelector(sel);
+  if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false; el.click(); return true; })(__SEL__)"""
+
+_JS_CLICK_MENU_ITEM = r"""((re) => { const rx = new RegExp(re);
+  const el = [...document.querySelectorAll('gem-menu-item, [role=menuitem], [role=menuitemradio]')]
+    .find(e => rx.test((e.innerText || '').trim()));
+  if (!el) return false; el.click(); return true; })(__RE__)"""
+
+_JS_CLOSE_MENUS = r"""(() => { for (const t of ['keydown', 'keyup'])
+  document.activeElement && document.activeElement.dispatchEvent(new KeyboardEvent(t, {key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true}));
+  const backdrop = document.querySelector('.cdk-overlay-backdrop'); if (backdrop) backdrop.click(); return true; })()"""
+
+#: The prompt goes in as a paste: the composer (Quill) keeps only the first line of a typed text with line
+#: breaks. Quill takes the paste a moment later: ``_JS_TYPED`` is the composer's text length without
+#: whitespace (Quill adds blank lines between paragraphs).
+_JS_TYPE = r"""((text) => { const ed = document.querySelector('rich-textarea .ql-editor'); if (!ed) return false;
+  ed.focus(); document.execCommand('selectAll', false, null); document.execCommand('delete', false, null);
+  const dt = new DataTransfer(); dt.setData('text/plain', text);
+  ed.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true}));
+  return true; })(__TEXT__)"""
+_JS_TYPED = r"""(() => { const ed = document.querySelector('rich-textarea .ql-editor');
+  return ed ? ed.innerText.replace(/\s+/g, '').length : -1; })()"""
+
+#: The checked level of the Thinking level submenu (the model rows are radio items too).
+_JS_CHECKED_LEVEL = r"""(() => { const el = [...document.querySelectorAll('[role=menuitemradio]')]
+  .find(e => e.getAttribute('aria-checked') === 'true' && /^(Low|Medium|High)\b/.test((e.innerText || '').trim()));
+  return el ? (el.innerText || '').trim().split(/\s/)[0] : ''; })()"""
+
+_JS_MODE_STATE = r"""JSON.stringify({path: location.pathname,
+  stop: !!document.querySelector('button[aria-label="Stop response"]'),
+  answers: document.querySelectorAll('model-response').length,
+  mode: ((document.querySelector('[data-test-id=bard-mode-menu-button]') || {}).innerText || '').trim()})"""
+
+
+def _web_chat_candidate(payload: Any) -> Optional[list]:
+    """The answer of the chat-read RPC: its candidate ``["rc_...", [text], ...]`` (the newest turn first)."""
+    if not isinstance(payload, list):
+        return None
+    if (len(payload) > 1 and isinstance(payload[0], str) and payload[0].startswith("rc_")
+            and isinstance(payload[1], list)):
+        return payload
+    for item in payload:
+        found = _web_chat_candidate(item)
+        if found is not None:
+            return found
+    return None
+
+
+def _web_candidate_model(candidate: list) -> str:
+    """The model label of a chat-read candidate: the first label after its last model id ("4 Neon")."""
+    last = max((i for i, v in enumerate(candidate) if isinstance(v, str) and _HEX16.match(v)), default=-1)
+    if last < 0:
+        return ""
+    for value in candidate[last + 1:]:
+        if isinstance(value, str) and value.strip() and not _HEX16.match(value):
+            return value.strip()
+    return ""
+
+
+def _web_candidate_text(candidate: list) -> str:
+    try:
+        text = candidate[1][0]
+    except (IndexError, TypeError):
+        return ""
+    if isinstance(text, str) and _CARD_CONTENT_RE.fullmatch(text):
+        try:
+            card = candidate[22][0]
+        except (IndexError, TypeError):
+            card = None
+        if isinstance(card, str) and card:
+            text = card
+    return text if isinstance(text, str) else ""
+
+
+def _web_candidate_thoughts(candidate: list) -> str:
+    try:
+        steps = candidate[37][0]
+    except (IndexError, TypeError):
+        return ""
+    if not isinstance(steps, list):
+        return ""
+    return "\n\n".join(s.strip() for s in steps if isinstance(s, str) and s.strip())
+
+
+def _read_web_chat(page: _WebPage, chat_id: str) -> Optional[list]:
+    return _web_chat_candidate(_web_rpc(page, _RPC_READ_CHAT, [chat_id, 10, None, 1, [0], [4], None, 1]))
+
+
+def _web_ui_wait_for(page: _WebPage, expression: str, seconds: float, what: str) -> Any:
+    deadline = time.monotonic() + seconds
+    while True:
+        value = page.js(expression)
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"The Gemini app page did not {what} in {seconds:.0f}s")
+        page.wait(200)
+
+
+def _web_ui_click(page: _WebPage, selector: str) -> bool:
+    return bool(page.js(_JS_CLICK.replace("__SEL__", json.dumps(selector))))
+
+
+def _web_ui_menu_item(page: _WebPage, pattern: str) -> bool:
+    return bool(page.js(_JS_CLICK_MENU_ITEM.replace("__RE__", json.dumps(pattern))))
+
+
+def _web_ui_pick(page: _WebPage, model_id: str, label: str, thinking: str, _log) -> None:
+    """The mode and thinking level in the page's picker, as the user picks them."""
+    _web_ui_wait_for(page, f"!!document.querySelector({json.dumps(_MODE_BUTTON)}) && "
+                           f"!!document.querySelector({json.dumps(_COMPOSER)})", _GEMINI_WEB_LOAD_TIMEOUT,
+                     "show its composer")
+    option = f"[data-test-id=bard-mode-option-{model_id}]"
+    _web_ui_click(page, _MODE_BUTTON)
+    try:
+        _web_ui_wait_for(page, f"!!document.querySelector({json.dumps(option)})", 10, "open its model picker")
+    except RuntimeError:
+        raise GeminiWebError(f"The Gemini app's picker has no {label} for this Google account.",
+                             "model_unavailable") from None
+    _web_ui_click(page, option)
+    word = _GEMINI_WEB_THINKING_LABELS.get(thinking, "High")
+    if _web_ui_thinking_level(page, word) != word:
+        _log(f"⚠️ AuthGem: the Gemini app's picker did not take thinking level {word} for {label}; "
+             f"it keeps its own level")
+
+
+def _web_ui_open_thinking_menu(page: _WebPage) -> bool:
+    """The picker's Thinking level submenu, open (its level items shown)."""
+    menus_closed = "!document.querySelector('gem-menu-item')"
+    has_item = r"""[...document.querySelectorAll('gem-menu-item')].some(e => /^Thinking level/.test((e.innerText || '').trim()))"""
+    has_levels = r"""[...document.querySelectorAll('[role=menuitemradio]')].some(e => /^(Low|Medium|High)\b/.test((e.innerText || '').trim()))"""
+    try:
+        _web_ui_wait_for(page, menus_closed, 5, "close its model picker")
+        _web_ui_click(page, _MODE_BUTTON)
+        _web_ui_wait_for(page, has_item, 8, "show its Thinking level menu")
+        _web_ui_menu_item(page, r"^Thinking level")
+        _web_ui_wait_for(page, has_levels, 8, "show its thinking levels")
+        return True
+    except RuntimeError:
+        return False
+
+
+def _web_ui_thinking_level(page: _WebPage, word: str) -> str:
+    """Picks ``word`` (Low / Medium / High) in the picker's Thinking level submenu; the level it shows after."""
+    shown = ""
+    for _attempt in range(2):
+        if _web_ui_open_thinking_menu(page):
+            if page.js(_JS_CHECKED_LEVEL) != word:
+                _web_ui_menu_item(page, rf"^{word}\b")
+            else:
+                page.js(_JS_CLOSE_MENUS)
+        else:
+            page.js(_JS_CLOSE_MENUS)
+        if _web_ui_open_thinking_menu(page):
+            shown = page.js(_JS_CHECKED_LEVEL) or ""
+        page.js(_JS_CLOSE_MENUS)
+        if shown == word:
+            break
+    try:
+        _web_ui_wait_for(page, "!document.querySelector('gem-menu-item')", 5, "close its model picker")
+    except RuntimeError:
+        pass
+    return shown
+
+
+def _web_generate_in_page(page: _WebPage, prompt: str, label: str, model_id: str, timeout, _log,
+                          thinking: str = "high") -> _WebAnswer:
+    """A mode's answer: the prompt sent by the page's own composer, the answer read from the new chat."""
+    stream_log = _web_stream_log(_log)
+    answer = _WebAnswer(stream_log, expect=label, log=_log)
+    _web_ui_pick(page, model_id, label, thinking, _log)
+    page.js(_JS_TYPE.replace("__TEXT__", json.dumps(prompt)))
+    wanted = len(re.sub(r"\s+", "", prompt))
+    typed_by = time.monotonic() + 20
+    while True:
+        typed = page.js(_JS_TYPED)
+        if isinstance(typed, int) and typed >= wanted * 0.99 - 5:
+            break
+        if time.monotonic() > typed_by:
+            raise RuntimeError(f"The Gemini app page did not take the whole prompt ({typed} of {wanted} characters)")
+        page.wait(250)
+    _web_ui_wait_for(page, _JS_CLICK.replace("__SEL__", json.dumps(_SEND_BUTTON)), 15, "send the prompt")
+    stream_log.waiting()
+    deadline = time.monotonic() + max(30.0, float(timeout or 300))
+    start_by = time.monotonic() + _GEMINI_WEB_MODE_START_TIMEOUT
+    next_read = 0.0
+    finished = 0
+    try:
+        while True:
+            state = page.js(_JS_MODE_STATE)
+            state = state if isinstance(state, dict) else {}
+            path = str(state.get("path") or "")
+            if path.startswith("/app/") and len(path) > 5 and not answer.chat_id:
+                answer.chat_id = "c_" + path[5:].split("/")[0]
+            if not answer.chat_id and time.monotonic() > start_by:
+                raise RuntimeError(f"The Gemini app page did not start a chat for {label} "
+                                   f"in {_GEMINI_WEB_MODE_START_TIMEOUT:.0f}s")
+            done = bool(answer.chat_id) and not state.get("stop") and int(state.get("answers") or 0) > 0
+            finished = finished + 1 if done else 0
+            if answer.chat_id and (finished >= 2 or time.monotonic() >= next_read):
+                next_read = time.monotonic() + _GEMINI_WEB_MODE_POLL
+                candidate = _read_web_chat(page, answer.chat_id)
+                if candidate is not None:
+                    _take_web_candidate(answer, candidate)
+                if finished >= 2:
+                    break
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"Gemini app timeout: no complete answer after {timeout:.0f}s")
+            page.wait(int(_GEMINI_WEB_POLL * 1000) * 2)
+    except BaseException:
+        try:
+            page.js(_JS_CLICK.replace("__SEL__", json.dumps(_STOP_BUTTON)))
+        except Exception:
+            pass
+        raise
+    answer.close()
+    return answer
+
+
+def _take_web_candidate(answer: _WebAnswer, candidate: list) -> None:
+    served = _web_candidate_model(candidate)
+    if served:
+        answer.served = served
+        if (answer.expect and not answer.swap_logged and served.casefold() != answer.expect.casefold()):
+            answer.swap_logged = True
+            answer.log(f"⚠️ AuthGem: the Gemini app swapped {answer.expect} for {served} "
+                       f"(this Google account cannot use {answer.expect} right now); the answer comes from {served}")
+    if answer.stream_log is not None:
+        answer.stream_log.summary(_web_candidate_thoughts(candidate))
+    text = _web_candidate_text(candidate)
+    if text and len(text) >= len(answer.text):
+        answer.text = text
+        if answer.stream_log is not None:
+            answer.stream_log.text(text)
+
+
 def web_thinking_level() -> str:
     """The Gemini app thinking level for the Gemini thinking settings (the other Gemini routes' settings):
     GEMINI_THINKING_LEVEL minimal / low -> low, medium -> medium, high -> high; thinking off
@@ -2169,15 +2419,21 @@ def send_chat_completion_web(
     started = time.time()
     with _open_web_page(cancel_check=is_cancelled) as page:
         name, model_id, label = _resolve_web_model(_web_models(page), model)
-        if _is_web_mode(name):
-            raise _web_mode_unavailable(name, label)
+        mode = _is_web_mode(name)
+        if mode and images:
+            raise GeminiWebError(f"authgem/{name} ({label}) takes text prompts only: authgem/ sends a Gemini app "
+                                 f"mode through the page's composer. Use authgem/auto or authgem/gemini-4-hydrogen "
+                                 f"for prompts with images.", "config_error")
         thinking = web_thinking_level()
         if name == DEFAULT_WEB_MODEL:
             _log(f"🧠 AuthGem: {label} · thinking level {thinking.capitalize()} (when Auto picks a thinking model)")
         else:
             _log(f"🧠 AuthGem: {label} · thinking level {thinking.capitalize()}")
-        answer = _web_generate(page, prompt, images, model_id, timeout, _log, thinking,
-                               expect="" if name == DEFAULT_WEB_MODEL else label)
+        if mode:
+            answer = _web_generate_in_page(page, prompt, label, model_id, timeout, _log, thinking)
+        else:
+            answer = _web_generate(page, prompt, images, model_id, timeout, _log, thinking,
+                                   expect="" if name == DEFAULT_WEB_MODEL else label)
         _delete_web_chat(page, answer.chat_id)
     elapsed = time.time() - started
     if not answer.text:
