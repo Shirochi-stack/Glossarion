@@ -14684,7 +14684,23 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             # replaced while OAuth completes or is temporarily unreadable.
             pass
 
-        if accounts:
+        expired = [str(a.get("email") or "unknown") for a in accounts
+                   if isinstance(a, dict) and a.get("auth_expired")]
+        if expired:
+            # Google ended these sign-ins (refresh token expired or revoked).
+            count = f" ({len(accounts)})" if len(accounts) > len(expired) else ""
+            from html import escape as _html_escape
+            self.antigravity_login_btn.setText(f"⚠ Antigravity{count}: sign in again")
+            self.antigravity_login_btn.setToolTip(
+                "<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>"
+                f"Google sign-in expired or was revoked for: {_html_escape(', '.join(expired))}.<br>"
+                "Click to sign in again with the same Google account.</p></qt>"
+            )
+            self.antigravity_login_btn.setStyleSheet(
+                "background-color: #dc3545; color: white; font-weight: bold; "
+                "font-size: 10pt; padding: 4px 12px; border-radius: 4px;"
+            )
+        elif accounts:
             self.antigravity_login_btn.setText(f"➕ Antigravity ({len(accounts)})")
             self.antigravity_login_btn.setToolTip(
                 "<qt><p style='white-space: normal; max-width: 36em; margin: 0;'>"
@@ -14712,6 +14728,11 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         accounts = summary.get("accounts") or [] if summary.get("healthy") else []
         return len(accounts)
 
+    def _antigravity_current_expired_count(self):
+        summary = getattr(self, '_antigravity_status_data', {}) or {}
+        accounts = summary.get("accounts") or [] if summary.get("healthy") else []
+        return sum(1 for a in accounts if isinstance(a, dict) and a.get("auth_expired"))
+
     def _stop_antigravity_login_poll(self):
         timer = getattr(self, '_antigravity_login_poll_timer', None)
         if timer is not None:
@@ -14729,6 +14750,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 self._antigravity_current_account_count(),
             )
             or 0
+        )
+        self._antigravity_login_poll_expired_baseline = int(
+            getattr(self, '_antigravity_login_start_expired_count', 0) or 0
         )
         self._antigravity_login_poll_attempts_remaining = 150  # 5 minutes at 2 seconds
 
@@ -14750,13 +14774,19 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             stored_summary = get_stored_account_summary()
             accounts = stored_summary.get("accounts") or []
             baseline = int(getattr(self, '_antigravity_login_poll_baseline', 0) or 0)
-            if len(accounts) > baseline:
+            expired = sum(1 for a in accounts if isinstance(a, dict) and a.get("auth_expired"))
+            expired_baseline = int(getattr(self, '_antigravity_login_poll_expired_baseline', 0) or 0)
+            if len(accounts) > baseline or expired < expired_baseline:
                 self._antigravity_status_data = stored_summary
+                getattr(self, '_auth_status_cache', {}).pop(('antigravity', 0), None)
                 self._update_antigravity_login_status()
                 self._stop_antigravity_login_poll()
-                self.append_log(
-                    f"✅ Antigravity account linked. Login button updated to {len(accounts)} account(s)."
-                )
+                if expired < expired_baseline:
+                    self.append_log("✅ Antigravity: signed in again; the expired Google sign-in is renewed.")
+                else:
+                    self.append_log(
+                        f"✅ Antigravity account linked. Login button updated to {len(accounts)} account(s)."
+                    )
                 return
         except Exception:
             pass
@@ -14772,6 +14802,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         self._stop_antigravity_login_poll()
         self._update_antigravity_login_status()
         self._antigravity_login_start_account_count = self._antigravity_current_account_count()
+        self._antigravity_login_start_expired_count = self._antigravity_current_expired_count()
         self.antigravity_login_btn.setText("⏳ Opening…")
         self.antigravity_login_btn.setEnabled(False)
         self.append_log("🔐 Antigravity: starting local proxy and opening Google login…")
@@ -14852,6 +14883,8 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             project = account.get("project_id") or "no project"
             health = account.get("health_score")
             self.append_log(f"👤 {email} | project={project} | health={health}")
+            if account.get("auth_expired"):
+                self.append_log("   ⛔ Google sign-in expired or was revoked: sign in again.")
 
             unsupported = account.get("unsupported_models") or []
             if unsupported:
@@ -14872,6 +14905,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     left = quota.get("left") or "?"
                     reset_in = quota.get("reset_in") or "?"
                     self.append_log(f"   📈 {name}: {left}, reset {reset_in}")
+
+        try:
+            from antigravity_proxy import expired_accounts_notice
+            notice = expired_accounts_notice(summary)
+        except Exception:
+            notice = ""
+        if notice:
+            self.append_log(f"⚠️ {notice}")
 
     @Slot()
     def _antigravity_status_error(self):
@@ -15528,6 +15569,14 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 status = dict(status or {})
                 status["update_check"] = last_update_check()
                 self._manual_catalog_proxy_status = status
+                if status.get("running"):
+                    try:
+                        from antigravity_proxy import expired_accounts_notice, get_stored_account_summary
+                        notice = expired_accounts_notice(get_stored_account_summary())
+                    except Exception:
+                        notice = ""
+                    if notice:
+                        self.append_log(f"⚠️ {notice}")
             except Exception as exc:
                 self._manual_catalog_proxy_status = {
                     "running": False,

@@ -177,7 +177,9 @@ def read_stored_sign_ins(keys) -> dict:
     result = {}
     for key in keys:
         rows = read_provider(SESSION_KEYS.get(key, key))
-        result[key] = [row for row in rows if row.get("signed_in") and not row.get("error")]
+        # An account whose Google sign-in expired (antigravity/) needs a new sign-in.
+        result[key] = [row for row in rows
+                       if row.get("signed_in") and not row.get("error") and not row.get("expired")]
     return result
 
 
