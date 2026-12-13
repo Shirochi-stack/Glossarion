@@ -305,3 +305,36 @@ def test_mobile_calls_it_only_for_a_fresh_config_and_the_reset():
     assert "apply_fresh_entry_types(self.store)" in integration
     danger = (MOBILE_APP / "glossarion_mobile" / "ui" / "screens" / "danger_zone.py").read_text(encoding="utf-8")
     assert "apply_fresh_entry_types(store, reset=True)" in danger
+# Owner 2026-12-13, after the first change: "i literally clicked reset to default on all my prompt. it still uses
+# the old surname prompts. i even removed surname as an active entry type" -- the "Surname of ..." character rows
+# came from {name_split_example} / {description_name_split_example}, so they now follow a Surnames type as well.
+NAME_SPLIT_TYPES = {"character": {"enabled": True, "has_gender": True}, "term": {"enabled": True, "has_gender": False}}
+
+
+@pytest.mark.parametrize("surnames", [True, False, None], ids=["on", "off", "absent"])
+@pytest.mark.parametrize("description", [True, False], ids=["description", "no_description"])
+def test_name_split_examples_follow_the_surnames_type(monkeypatch, surnames, description):
+    types_ = dict(NAME_SPLIT_TYPES)
+    if surnames is not None:
+        types_["surnames"] = {"enabled": surnames, "has_gender": False}
+    monkeypatch.setenv("GLOSSARY_CUSTOM_ENTRY_TYPES", json.dumps(types_))
+    for prompt in (eg.DEFAULT_GLOSSARY_PROMPT, eg.DEFAULT_AUTO_GLOSSARY_PROMPT):
+        out = eg._apply_description_rule_placeholders(prompt, description_active=description)
+        assert "name_split_example}" not in out
+        assert "\n- \n" not in out and not out.rstrip().endswith("\n-")
+        if surnames:
+            split = eg._DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT if description else eg._NAME_SPLIT_EXAMPLE_TEXT
+            if ("{description_name_split_example}" if description else "{name_split_example}") in prompt:
+                assert split in out
+        else:
+            assert "surname" not in out.lower()
+
+
+def test_name_split_examples_inactive_on_hover_without_surnames(monkeypatch):
+    monkeypatch.setenv("GLOSSARY_CUSTOM_ENTRY_TYPES", json.dumps(NAME_SPLIT_TYPES))
+    for mode in ("balanced", "minimal"):
+        assert not eg._preview_active("name_split_example", mode)
+        assert not eg._preview_active("description_name_split_example", mode)
+    notes = {e["name"]: e["note"] for e in eg.editable_placeholders()}
+    assert "Surnames entry type" in notes["name_split_example"]
+    assert "Surnames entry type" in notes["description_name_split_example"]

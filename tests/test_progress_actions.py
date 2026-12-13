@@ -621,6 +621,14 @@ def _run_while(module, fixture, work, running, spec):
         assert chosen, spec["label"]
     else:
         pl.select_rows(data, spec["predicate"])
+        # 2026-12-13 (owner: "can you disable/enable the associated buttons"): greyed out while a job runs,
+        # with the refusal as its tooltip; a forced click still gets the refusal (the backstop)
+        from PySide6.QtWidgets import QPushButton
+        button = next(b for b in data['container'].findChildren(QPushButton) if b.text().strip() == spec["button"])
+        assert button.isEnabled() is (not running), spec["button"]
+        if running:
+            assert button.toolTip() == pc.PROCESS_RUNNING_MESSAGE
+            button.setEnabled(True)
         pl.click_button(data, spec["button"])
     pl.pump(20, timeout=0.5)
     pl.pump(until=lambda: not data.get('_retranslate_selected_active'), timeout=5.0)
