@@ -537,11 +537,11 @@ mod tests {
         {
             let file = std::fs::File::create(&zip_path).unwrap();
             let mut zw = zip::ZipWriter::new(file);
-            let opts: zip::write::SimpleFileOptions = Default::default();
-            zw.add_directory("Glossarion_Rust/", opts).unwrap();
-            zw.start_file("Glossarion_Rust/README.txt", opts).unwrap();
+            let opts = zip::write::SimpleFileOptions::default;
+            zw.add_directory("Glossarion_Rust/", opts()).unwrap();
+            zw.start_file("Glossarion_Rust/README.txt", opts()).unwrap();
             zw.write_all(b"readme").unwrap();
-            zw.start_file("Glossarion_Rust/glossarion-rust.exe", opts).unwrap();
+            zw.start_file("Glossarion_Rust/glossarion-rust.exe", opts()).unwrap();
             zw.write_all(b"MZ-new-exe").unwrap();
             zw.finish().unwrap();
         }
