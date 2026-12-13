@@ -898,6 +898,21 @@ def test_glossary_tab_write_actions_wait_while_a_job_runs():
     jobs.any_busy = False
     assert tab._reason("mark_completed", rows) is None and tab._reason("remove", rows) is None
 
+    # An open bulk bar is rebuilt when the job state changes (every JobsView delivery calls
+    # sync_extract_button), so the buttons do not stay off after the job ends
+    synced = []
+    tab.extract_wait_reason = lambda view: None
+    tab.extract_button = types.SimpleNamespace(disabled=False, tooltip=None)
+    tab.ctx = types.SimpleNamespace(push=lambda *controls: None)
+    tab._sync_selection = lambda: synced.append(pm.jobs_running(service))
+    tab.selecting, tab.selected = True, {"gp-1"}
+    jobs.any_busy = True
+    tab.sync_extract_button(None)
+    tab.sync_extract_button(None)  # unchanged: no rebuild
+    jobs.any_busy = False
+    tab.sync_extract_button(None)
+    assert synced == [True, False]
+
 
 class InlineJobs:
     """Runs a submitted U7 job inline when asked, then delivers its terminal transition."""

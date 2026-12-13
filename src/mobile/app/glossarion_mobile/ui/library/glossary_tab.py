@@ -247,6 +247,13 @@ class GlossaryTab:
             button.disabled = disabled
             button.tooltip = reason
             self.ctx.push(button)
+        # Mark as Completed / Remove are disabled while a job runs (``_reason``): rebuild an open bulk bar when
+        # that changes, or they stay disabled after the job ends (or enabled after one starts)
+        running = pm.jobs_running(self.page.service)
+        if running != getattr(self, "_jobs_were_running", None):
+            self._jobs_were_running = running
+            if self.selecting and self.selected:
+                self._sync_selection()
         return reason
 
     # ---- data -------------------------------------------------------------------------------------
