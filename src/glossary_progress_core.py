@@ -1379,27 +1379,43 @@ def make_glossary_progress_model(
         panel_state['_glossary_path'] = None
         return []
 
-    def _gp_minimal_pass_toggle_enabled():
-        """Whether 'Add minimal glossary pass' is currently on.
+    def _gp_toggle_enabled(checkbox_attr, config_key, env_name):
+        """Whether a Glossary Manager toggle is currently on.
 
         Read live rather than cached: the dialog can be open while the
-        setting is flipped in Glossary Manager, and the row should
-        appear or vanish on the next refresh.
+        setting is flipped in Glossary Manager, and the rows and totals
+        should follow on the next refresh.
         """
         try:
-            checkbox = getattr(self, 'glossary_add_minimal_pass_checkbox', None)
+            checkbox = getattr(self, checkbox_attr, None)
             if checkbox is not None:
                 return bool(checkbox.isChecked())
         except Exception:
             pass
         try:
             config = getattr(self, 'config', None)
-            if isinstance(config, dict) and 'glossary_add_minimal_pass' in config:
-                return bool(config.get('glossary_add_minimal_pass'))
+            if isinstance(config, dict) and config_key in config:
+                return bool(config.get(config_key))
         except Exception:
             pass
-        return str(os.environ.get('GLOSSARY_ADD_MINIMAL_PASS', '0')).strip().lower() in (
+        return str(os.environ.get(env_name, '0')).strip().lower() in (
             '1', 'true', 'yes', 'on'
+        )
+
+    def _gp_minimal_pass_toggle_enabled():
+        """Whether 'Add minimal glossary pass' is currently on."""
+        return _gp_toggle_enabled(
+            'glossary_add_minimal_pass_checkbox',
+            'glossary_add_minimal_pass',
+            'GLOSSARY_ADD_MINIMAL_PASS',
+        )
+
+    def _gp_refinement_toggle_enabled():
+        """Whether 'Enable Glossary Refinement' is currently on."""
+        return _gp_toggle_enabled(
+            'glossary_refinement_enabled_checkbox',
+            'glossary_refinement_enabled',
+            'GLOSSARY_REFINEMENT_ENABLED',
         )
 
     def _gp_minimal_pass_row(_d):
@@ -1471,7 +1487,13 @@ def make_glossary_progress_model(
         status = str(row[2] or 'unknown').lower().replace(' ', '_')
         return {status: 1}
 
-    def _gp_refinement_rows(_d):
+    def _gp_refinement_rows(_d, include_unrun=True):
+        """Refinement rows for the panel.
+
+        include_unrun=False leaves out rows no refinement ever touched
+        (no saved progress), which is what the totals use while
+        'Enable Glossary Refinement' is off.
+        """
         from glossary_refinement import _find_type_refinement_progress
 
         refinement = _d.get('refinement', {}) if isinstance(_d, dict) else {}
@@ -1526,6 +1548,8 @@ def make_glossary_progress_model(
         for key, info in merged_rows.items():
             if not isinstance(info, dict):
                 continue
+            if not include_unrun and not info.get('_has_saved_progress'):
+                continue
             entry_type = str(info.get('entry_type') or key.replace('type::', '')).strip() or 'entry type'
             raw_status = str(info.get('status') or 'unknown').lower()
             status = 'refine_failed' if raw_status in ('failed', 'error') else raw_status
@@ -1557,8 +1581,12 @@ def make_glossary_progress_model(
         return rows
 
     def _gp_refinement_status_counts(_d):
+        # With refinement off, rows that never ran are not work the user
+        # asked for, so they stay out of Total/Completed; rows a manual
+        # "Refine this" (or an earlier run) touched still count.
         counts = {}
-        for _key, _display, status in _gp_refinement_rows(_d):
+        include_unrun = _gp_refinement_toggle_enabled()
+        for _key, _display, status in _gp_refinement_rows(_d, include_unrun):
             status = str(status or 'unknown').lower().replace(' ', '_')
             counts[status] = counts.get(status, 0) + 1
         return counts
