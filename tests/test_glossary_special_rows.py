@@ -234,8 +234,10 @@ def test_mobile_rows_follow_the_extractors_own_decision(clean_env, tmp_path, nam
         assert gpc.GLOSSARY_SPECIAL_SKIPPED_LABEL in row.display and row.display.startswith(
             f"[{names.index(row.filename) + 1:03d}] ")
         assert row.status in gpc.GLOSSARY_STATUS_GROUPS["skipped"]
-    # the special files are not counted (the total is the chapters plus the Minimal pass / refinement rows)
-    others = [r for r in rows if r.kind not in ("chapter", "special")]
+    # the special files are not counted (the total is the chapters plus the Minimal pass / refinement rows;
+    # owner 2026-12-13: with Enable Glossary Refinement off, as here, refinement rows that never ran do not count)
+    assert not owner.config.get("glossary_refinement_enabled")
+    others = [r for r in rows if r.kind not in ("chapter", "special", "refinement")]
     assert gpc.glossary_stats(model)["total"] == len(chapters) + len(others)
     if "completed" in progress:
         assert [r.status for r in chapters[:3]] == ["completed"] * 3

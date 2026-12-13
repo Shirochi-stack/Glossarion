@@ -5525,7 +5525,7 @@ SETTINGS = {
      'origins': ('dialog', 'env'),
      'tooltip': 'Run a final refinement API pass after glossary extraction completes.',
      'type': 'bool',
-     'ui_sites': ('glossary.refinement', 'glossary.other')},
+     'ui_sites': ('glossary.refinement', 'glossary.other', 'progress')},
     'glossary_refinement_keys': {'default': [],
      'default_source': 'env:translation',
      'env': (('GLOSSARY_REFINEMENT_API_KEYS', 'translation', []),
