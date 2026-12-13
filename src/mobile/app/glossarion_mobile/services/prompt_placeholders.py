@@ -211,7 +211,8 @@ def glossary_refinement_links(source: Any) -> PlaceholderLinks:
             entry_types=entry_types,
             chunking_mode=settings.get("GLOSSARY_REFINEMENT_CHUNKING_MODE"),
             type_mode=settings.get("GLOSSARY_REFINEMENT_TYPE_MODE"),
-            selected=list(live.get("glossary_refinement_selected_types", []) or []))
+            selected=list(live.get("glossary_refinement_selected_types", []) or []),
+            placeholder_texts=parsed("GLOSSARY_PLACEHOLDER_TEXTS", {}))
 
     return PlaceholderLinks(names, value)
 
