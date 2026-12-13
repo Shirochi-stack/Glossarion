@@ -534,7 +534,11 @@ MOVED_BLOCKS = {
         ("                data_entry.pop(col_key, None)\n",
          "                data_entry.pop(col_key, None)\n"
          "            if col_key == 'gender':\n"
-         "                apply_gender_edit(self, data_entry)\n"),
+         "                apply_gender_edit(self, data_entry, previous_value)\n"),
+        # ... and confirming an unchanged gender records no decision (automatic tracking keeps running)
+        ("            if new_value:\n",
+         "            previous_value = data_entry.get(col_key, '')\n"
+         "            if new_value:\n"),
         SELF_TO_DOC,
     ]),
     "default_convert_path": (12804, 12808, 8, 4, [

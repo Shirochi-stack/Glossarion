@@ -159,3 +159,14 @@ def test_undo_restores_the_tracker_decision(book):
     doc.undo()
     assert [e["gender"] for _i, e in _rows(doc, "루나")] == ["Male", "Male"]
     assert all(_label(doc, e) == "Male" for _i, e in _rows(doc, "루나"))
+
+def test_unchanged_gender_confirm_keeps_automatic_tracking(book):
+    glossary, tracker_path = book
+    doc = gd.GlossaryDocument({})
+    doc.load(str(glossary))
+    (ref, _luna), _title = _rows(doc, "루나")
+    doc.edit_cell(ref, "gender", "Male")  # the Edit Gender dialog confirmed with no change
+    assert doc._pending_gender_decisions == {}
+    doc.save()
+    tracker = json.loads(tracker_path.read_text(encoding="utf-8"))
+    assert tracker["entries"][gender_tracking.tracker_key("루나")]["decision"] == "auto"
