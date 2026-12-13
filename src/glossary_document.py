@@ -1503,6 +1503,46 @@ def apply_gender_decision(doc, tracker_entry, data_entry, raw_name, selected):
     ))
 
 
+def apply_gender_edit(doc, data_entry, previous_gender=None):
+    """A Male / Female typed into the Gender cell of a tracked character wins over the tracker.
+
+    Owner 2026-12-13: "i just went to my glossary editor and changed the gender from Male to
+    Female, but it got forcibly auto updated back [...] our editor has to be updated accordingly
+    to update all entries." The editor shows, saves and translates a tracked raw name with the
+    gender tracker's result, so the edit is recorded as that name's tracker decision (written on
+    Save, as Resolve Gender does: :func:`apply_gender_decision`) and copied to every other
+    gendered row of the same raw name. A row without a tracker entry, or another value, is left
+    as typed. Returns the indices of the rows whose gender it set.
+
+    ``previous_gender`` is the cell's value before the edit: confirming an unchanged gender of a
+    name the tracker still resolves automatically records no decision, so automatic tracking
+    keeps running for it.
+    """
+    tracker_data = getattr(doc, 'current_gender_tracker_data', None)
+    tracker_entry = tracker_entry_for_entry(data_entry, tracker_data)
+    wanted = normalize_gender(data_entry.get('gender', '')) if isinstance(data_entry, dict) else ''
+    if not tracker_entry or wanted not in BINARY_GENDERS:
+        return []
+    if (previous_gender is not None
+            and current_gender_decision(tracker_entry) == 'auto'
+            and normalize_gender(previous_gender) == wanted
+            and resolved_storage_gender(tracker_entry, previous_gender) == wanted):
+        return []
+    if not isinstance(getattr(doc, '_pending_gender_decisions', None), dict):
+        doc._pending_gender_decisions = {}
+    raw_name = str(data_entry.get('raw_name', '') or '').strip()
+    apply_gender_decision(doc, tracker_entry, data_entry, raw_name, wanted)
+    updated = []
+    for index, entry in enumerate(doc.current_glossary_data or []):
+        if entry is data_entry:
+            updated.append(index)
+        elif (tracker_entry_for_entry(entry, tracker_data) is tracker_entry
+                and normalize_gender(entry.get('gender', '')) in BINARY_GENDERS):
+            entry['gender'] = data_entry['gender']
+            updated.append(index)
+    return updated
+
+
 def reload_flash_rows(old_rows, new_row_keys):
     """Rows to flash after an external reload: ``[(index, colour)]``.
 
@@ -2074,12 +2114,15 @@ def apply_entry_edit(doc, ref, col_key, new_value):
             # Standard fields must be kept as empty strings, not removed,
             # to avoid losing columns (e.g. gender) when saved.
             _standard_fields = {'type', 'raw_name', 'translated_name', 'gender', 'description'}
+            previous_value = data_entry.get(col_key, '')
             if new_value:
                 data_entry[col_key] = new_value
             elif col_key in _standard_fields:
                 data_entry[col_key] = ''
             else:
                 data_entry.pop(col_key, None)
+            if col_key == 'gender':
+                apply_gender_edit(doc, data_entry, previous_value)
 
     elif doc.current_glossary_format == 'dict':
         key = ref
