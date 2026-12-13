@@ -9107,6 +9107,27 @@ APPROVED = (
         "source": _FRESH_SURNAMES_ROWS,
         "values": {},
     },
+    {
+        "date": "2026-12-13",
+        "what": "{name_split_example} / {description_name_split_example} are removed unless an enabled Surnames entry "
+                "type exists (owner: \"i literally clicked reset to default on all my prompt. it still uses the old "
+                "surname prompts. i even removed surname as an active entry type\"); the placeholder tooltips say so",
+        "source": {
+            "src/GlossaryManager_GUI.py": [
+                (f"<br/>Active when {cond}; stripped otherwise</td></tr>\"\n"
+                 f"            \"<tr><td style='white-space:nowrap; vertical-align:top; border-bottom:1px solid "
+                 f"#444;'><b>{{{nxt}}}</b></td>\"",
+                 f"<br/>Active when {cond} and an enabled Surnames entry type exists; stripped otherwise</td></tr>\"\n"
+                 f"            \"<tr><td style='white-space:nowrap; vertical-align:top; border-bottom:1px solid "
+                 f"#444;'><b>{{{nxt}}}</b></td>\"")
+                for cond, nxt in (("'description' in Custom Fields", "name_split_example"),
+                                  ("'description' NOT in Custom Fields", "gender_instruction"),
+                                  ("Include Description Column is ON", "name_split_example"),
+                                  ("Include Description Column is OFF", "gender_instruction"))
+            ],
+        },
+        "values": {},
+    },
 )
 
 

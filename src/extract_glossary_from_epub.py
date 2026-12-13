@@ -5197,9 +5197,9 @@ def editable_placeholders():
         {'name': 'example', 'default': _EXAMPLE_TEXT,
          'note': _DESCRIPTION_OFF_NOTE + _LINE_NOTE},
         {'name': 'description_name_split_example', 'default': _DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT,
-         'note': _DESCRIPTION_ON_NOTE + _LINE_NOTE},
+         'note': _DESCRIPTION_ON_NOTE + " and an enabled Surnames entry type exists" + _LINE_NOTE},
         {'name': 'name_split_example', 'default': _NAME_SPLIT_EXAMPLE_TEXT,
-         'note': _DESCRIPTION_OFF_NOTE + _LINE_NOTE},
+         'note': _DESCRIPTION_OFF_NOTE + " and an enabled Surnames entry type exists" + _LINE_NOTE},
         {'name': 'gender_instruction', 'default': _GENDER_INSTRUCTION_TEXT,
          'note': "Active when at least one enabled entry type has gender; empty otherwise. "
                  "Token: {gender_types} (the entry types with gender, comma-separated)."},
@@ -5310,6 +5310,10 @@ def _preview_relations_on(mode):
 
 def _preview_active(name, mode):
     """Whether the builder puts ``{name}`` in the prompt now (False: its line is removed / it is emptied)."""
+    if name in ('description_name_split_example', 'name_split_example'):
+        from glossary_refinement import surname_type_enabled
+        if not surname_type_enabled():
+            return False
     if name in _DESCRIPTION_ON_PLACEHOLDERS:
         return _preview_description_on(mode)
     if name in ('example', 'name_split_example'):
@@ -5734,8 +5738,15 @@ def _apply_description_rule_placeholders(prompt_text, custom_fields=None, descri
     else:
         active = _glossary_description_active(custom_fields)
     import re as _re_dr
+    # Owner 2026-12-13: the name-split examples tell the model to make separate "Surname of ..." entries, so,
+    # like {surname_tracking_instruction}, they only apply while an enabled Surnames entry type exists; otherwise
+    # their line is removed.
+    from glossary_refinement import surname_type_enabled
+    surnames_on = surname_type_enabled()
     if active:
         result = prompt_text
+        if not surnames_on:
+            result = _strip_placeholder_line(result, '{description_name_split_example}')
         result = _expand_line_placeholder(
             result, '{description_mandatory}',
             placeholder_text('description_mandatory', _DESCRIPTION_MANDATORY_TEXT))
@@ -5767,6 +5778,8 @@ def _apply_description_rule_placeholders(prompt_text, custom_fields=None, descri
         cleaned = cleaned.replace(placeholder, '')
     # Expand the no-description placeholders
     cleaned = _expand_line_placeholder(cleaned, '{example}', placeholder_text('example', _EXAMPLE_TEXT))
+    if not surnames_on:
+        cleaned = _strip_placeholder_line(cleaned, '{name_split_example}')
     cleaned = _expand_line_placeholder(
         cleaned, '{name_split_example}', placeholder_text('name_split_example', _NAME_SPLIT_EXAMPLE_TEXT))
     cleaned = _re_dr.sub(r'\n{3,}', '\n\n', cleaned)

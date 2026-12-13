@@ -299,6 +299,12 @@ def isolated(tmp_path, monkeypatch):
         monkeypatch.setenv(key, str(path))
     for key in _PROMPT_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+    # 2026-12-13: {name_split_example} / {description_name_split_example} are removed unless an enabled Surnames
+    # entry type exists (owner: "i literally clicked reset to default on all my prompt. it still uses the old
+    # surname prompts. i even removed surname as an active entry type"). The digests pin the prompts as before,
+    # with the split examples in; test_name_split_lines_are_the_only_change_without_surnames covers the removal.
+    import glossary_refinement
+    monkeypatch.setattr(glossary_refinement, "surname_type_enabled", lambda entry_types=None: True)
     yield
 
 
@@ -321,6 +327,18 @@ def test_default_prompts_are_byte_identical_to_before(extra_env):
     changed = [name for name, text in prompts.items() if digest(as_before(name, text)) != BASELINE_DIGESTS[name]]
     assert not changed
     assert {name: digest(text) for name, text in prompts.items()} == CURRENT_DIGESTS
+
+
+def test_name_split_lines_are_the_only_change_without_surnames(eg, monkeypatch):
+    with_split = capture_prompts()
+    import glossary_refinement
+    monkeypatch.setattr(glossary_refinement, "surname_type_enabled", lambda entry_types=None: False)
+    without = capture_prompts()
+    for name, text in with_split.items():
+        split = eg._DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT if "_desc1_" in name else eg._NAME_SPLIT_EXAMPLE_TEXT
+        assert text.count(split) == 1, name
+        line = "- " + split + "\n"
+        assert without[name] == text.replace(line, "", 1), name
 
 
 def test_minimal_gets_the_gender_instruction_and_balanced_the_language():

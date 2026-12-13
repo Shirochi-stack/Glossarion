@@ -543,6 +543,33 @@ _PM_FILE_COMBO_STYLE = (
 # Qt handles window management and UI utilities automatically
 
 
+def _follow_job_state(owner, parent, buttons, interval_ms=500):
+    """Grey out Progress Manager write buttons while a job runs (owner 2026-12-13: "can you disable/enable the
+    associated buttons"). Uses the same check as the refusal (``progress_core.any_job_running``: what makes the
+    main window's Stop buttons active); the buttons come back on when the job ends. Returns the timer."""
+    from progress_core import PROCESS_RUNNING_MESSAGE, any_job_running
+    tips = {button: button.toolTip() for button in buttons}
+    state = {'running': None}
+
+    def _sync():
+        running = any_job_running(owner)
+        if running == state['running']:
+            return
+        state['running'] = running
+        for button in buttons:
+            try:
+                button.setEnabled(not running)
+                button.setToolTip(PROCESS_RUNNING_MESSAGE if running else tips[button])
+            except RuntimeError:  # the button was deleted with its dialog
+                pass
+
+    timer = QTimer(parent)
+    timer.timeout.connect(_sync)
+    timer.start(interval_ms)
+    _sync()
+    return timer
+
+
 class AnimatedRefreshButton(QPushButton):
     """Custom QPushButton with rotation animation for refresh action using Halgakos.ico"""
     
@@ -13624,6 +13651,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         btn_remove_qa.setStyleSheet("QPushButton { background-color: #28a745; color: white; padding: 6px 16px; font-weight: bold; font-size: 10pt; }")
         btn_remove_qa.clicked.connect(remove_qa_failed_mark)
         button_layout.addWidget(btn_remove_qa, 1, 2, 1, 1)
+        data['_job_state_timer'] = _follow_job_state(self, btn_retranslate, [btn_retranslate, btn_remove_qa])
         
         # Add animated refresh button
         btn_refresh = AnimatedRefreshButton("  Refresh")  # Double space for icon padding
@@ -16708,6 +16736,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         btn_delete.setStyleSheet("QPushButton { background-color: #dc3545; color: white; padding: 5px 15px; font-weight: bold; }")
         btn_delete.clicked.connect(retranslate_selected)
         button_layout.addWidget(btn_delete, 1, 0, 1, 1)
+        btn_delete._job_state_timer = _follow_job_state(self, btn_delete, [btn_mark_skipped, btn_delete])
         
         # Add animated refresh button
         btn_refresh = AnimatedRefreshButton("  Refresh")  # Double space for icon padding
