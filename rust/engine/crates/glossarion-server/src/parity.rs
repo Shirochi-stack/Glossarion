@@ -512,28 +512,41 @@ async fn glossary_attach(
         .trim();
     let (book_id, display_name, out_dir) = crate::resolve_glossary_target(&st, book_ref);
 
-    if path_str == "global" && book_id != "global" {
-        let added = st.glossary.copy_to_book("global", &book_id).unwrap_or(0);
-        if let Some(dir) = &out_dir {
-            let _ = st.glossary.export_book_files(&book_id, dir);
+    let st_bg = st.clone();
+    let book_id_bg = book_id.clone();
+    let path_str_bg = path_str.to_string();
+    let out_dir_bg = out_dir.clone();
+    let (added, total, did_update) = tokio::task::spawn_blocking(move || {
+        let mut did = false;
+        let mut added = 0usize;
+        if path_str_bg == "global" && book_id_bg != "global" {
+            added = st_bg.glossary.copy_to_book("global", &book_id_bg).unwrap_or(0);
+            if let Some(ref dir) = out_dir_bg {
+                let _ = st_bg.glossary.export_book_files(&book_id_bg, dir);
+            }
+            did = true;
+        } else if !path_str_bg.is_empty() && Path::new(&path_str_bg).is_file() {
+            added = st_bg
+                .glossary
+                .import_file(&book_id_bg, Path::new(&path_str_bg))
+                .unwrap_or(0);
+            if let Some(ref dir) = out_dir_bg {
+                let _ = st_bg.glossary.export_book_files(&book_id_bg, dir);
+            }
+            did = true;
         }
-        let total = st.glossary.list(&book_id).map(|r| r.len()).unwrap_or(0);
-        st.bus
-            .emit_glossary_updated("attach", &book_id, added, 0, total, vec![]);
-    } else if !path_str.is_empty() && Path::new(path_str).is_file() {
-        let added = st
-            .glossary
-            .import_file(&book_id, Path::new(path_str))
-            .unwrap_or(0);
-        if let Some(dir) = &out_dir {
-            let _ = st.glossary.export_book_files(&book_id, dir);
-        }
-        let total = st.glossary.list(&book_id).map(|r| r.len()).unwrap_or(0);
+        let total = st_bg.glossary.list(&book_id_bg).map(|r| r.len()).unwrap_or(0);
+        (added, total, did)
+    })
+    .await
+    .unwrap_or((0, 0, false));
+
+    if did_update {
         st.bus
             .emit_glossary_updated("attach", &book_id, added, 0, total, vec![]);
     }
 
-    let terms = st.glossary.list(&book_id).map(|r| r.len()).unwrap_or(0);
+    let terms = total;
     Json(json!({
         "path": book_id,
         "name": Path::new(path_str)

@@ -836,7 +836,10 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
   async importPathsDirect(paths) {
     const { api } = get();
     if (!api || !paths.length) return;
-    const res = await api.importPaths(paths);
+    const prevActive = get().activeBookPath;
+    const hasBookFile = paths.some((p) => !/\.(csv|json)$/i.test(p));
+    const directBookTarget = !hasBookFile && prevActive ? prevActive : undefined;
+    const res = await api.importPaths(paths, directBookTarget);
     const [libRes, glossary] = await Promise.all([
       api.library(),
       api.glossarySummary().catch(() => get().glossary),
@@ -846,7 +849,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
       [...res.imported].reverse().find((p) => !/\.(csv|json)$/i.test(p)) ||
       [...paths].reverse().find((p) => !/\.(csv|json)$/i.test(p)) ||
       "";
-    let nextActive = get().activeBookPath;
+    let nextActive = prevActive;
     if (bookTarget) {
       const base = bookTarget.split(/[\\/]/).pop()?.toLowerCase() ?? "";
       const stem = base.replace(/\.[^.]+$/, "");
@@ -865,22 +868,30 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
     }
     const importedGlossary = paths.some((p) => /\.(csv|json)$/i.test(p));
     let finalGlossary = glossary;
-    if (bookTarget && !importedGlossary && typeof api.syncBookGlossary === "function" && nextActive !== get().activeBookPath) {
+    if (bookTarget && !importedGlossary && typeof api.syncBookGlossary === "function" && nextActive !== prevActive) {
       try {
         finalGlossary = await api.syncBookGlossary(nextActive);
         useSettings.setState((st) => ({
           config: { ...st.config, manual_glossary_path: finalGlossary?.path ?? "" },
         }));
       } catch { /* ignore */ }
-    } else if (importedGlossary && glossary?.path) {
-      if (nextActive && typeof api.attachBookGlossary === "function") {
+    } else if (importedGlossary) {
+      if (directBookTarget && nextActive === directBookTarget) {
+        if (typeof api.syncBookGlossary === "function") {
+          try {
+            finalGlossary = await api.syncBookGlossary(nextActive);
+          } catch { /* ignore */ }
+        }
+      } else if (glossary?.path && nextActive && typeof api.attachBookGlossary === "function") {
         try {
           finalGlossary = await api.attachBookGlossary(nextActive, glossary.path);
         } catch { /* ignore */ }
       }
-      useSettings.setState((st) => ({
-        config: { ...st.config, manual_glossary_path: finalGlossary?.path ?? glossary.path },
-      }));
+      if (finalGlossary?.path || glossary?.path) {
+        useSettings.setState((st) => ({
+          config: { ...st.config, manual_glossary_path: finalGlossary?.path ?? glossary?.path ?? "" },
+        }));
+      }
     }
     set((s) => ({
       books: libRes.books,
@@ -898,6 +909,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
   async importDroppedFiles(fileList) {
     const { api } = get();
     if (!api || !fileList.length) return;
+    const prevActive = get().activeBookPath;
     const payload: Array<{ name: string; data_base64: string }> = [];
     for (const file of Array.from(fileList)) {
       const buf = await file.arrayBuffer();
@@ -908,7 +920,9 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
       }
       payload.push({ name: file.name, data_base64: btoa(bin) });
     }
-    const res = await api.importFiles(payload);
+    const hasBookFile = payload.some((p) => !/\.(csv|json)$/i.test(p.name));
+    const directBookTarget = !hasBookFile && prevActive ? prevActive : undefined;
+    const res = await api.importFiles(payload, directBookTarget);
     const [libRes, glossary] = await Promise.all([
       api.library(),
       api.glossarySummary().catch(() => get().glossary),
@@ -917,7 +931,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
       res.selected_path ||
       [...res.imported].reverse().find((p) => !/\.(csv|json)$/i.test(p)) ||
       "";
-    let nextActive = get().activeBookPath;
+    let nextActive = prevActive;
     if (bookTarget) {
       const base = bookTarget.split(/[\\/]/).pop()?.toLowerCase() ?? "";
       const stem = base.replace(/\.[^.]+$/, "");
@@ -936,22 +950,30 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
     }
     const importedGlossary = payload.some((p) => /\.(csv|json)$/i.test(p.name));
     let finalGlossary = glossary;
-    if (bookTarget && !importedGlossary && typeof api.syncBookGlossary === "function" && nextActive !== get().activeBookPath) {
+    if (bookTarget && !importedGlossary && typeof api.syncBookGlossary === "function" && nextActive !== prevActive) {
       try {
         finalGlossary = await api.syncBookGlossary(nextActive);
         useSettings.setState((st) => ({
           config: { ...st.config, manual_glossary_path: finalGlossary?.path ?? "" },
         }));
       } catch { /* ignore */ }
-    } else if (importedGlossary && glossary?.path) {
-      if (nextActive && typeof api.attachBookGlossary === "function") {
+    } else if (importedGlossary) {
+      if (directBookTarget && nextActive === directBookTarget) {
+        if (typeof api.syncBookGlossary === "function") {
+          try {
+            finalGlossary = await api.syncBookGlossary(nextActive);
+          } catch { /* ignore */ }
+        }
+      } else if (glossary?.path && nextActive && typeof api.attachBookGlossary === "function") {
         try {
           finalGlossary = await api.attachBookGlossary(nextActive, glossary.path);
         } catch { /* ignore */ }
       }
-      useSettings.setState((st) => ({
-        config: { ...st.config, manual_glossary_path: finalGlossary?.path ?? glossary.path },
-      }));
+      if (finalGlossary?.path || glossary?.path) {
+        useSettings.setState((st) => ({
+          config: { ...st.config, manual_glossary_path: finalGlossary?.path ?? glossary?.path ?? "" },
+        }));
+      }
     }
     set((s) => ({
       books: libRes.books,

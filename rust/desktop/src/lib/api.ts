@@ -886,15 +886,15 @@ export class Api {
       `/api/library/book/${encodeURIComponent(bookId)}`,
       { method: "DELETE" },
     );
-  importPaths = (paths: string[]) =>
+  importPaths = (paths: string[], bookId?: string) =>
     this.request<{ imported: string[]; skipped: string[]; errors: string[]; selected_path?: string }>("/api/library/import", {
       method: "POST",
-      body: JSON.stringify({ paths }),
+      body: JSON.stringify({ paths, ...(bookId ? { book_id: bookId } : {}) }),
     });
-  importFiles = (files: Array<{ name: string; data_base64: string }>) =>
+  importFiles = (files: Array<{ name: string; data_base64: string }>, bookId?: string) =>
     this.request<{ imported: string[]; skipped: string[]; errors: string[]; selected_path?: string }>("/api/library/import", {
       method: "POST",
-      body: JSON.stringify({ files }),
+      body: JSON.stringify({ files, ...(bookId ? { book_id: bookId } : {}) }),
     });
 
   jobs = () => this.request<JobsSnapshot>("/api/jobs");

@@ -3,7 +3,7 @@ use anyhow::Result;
 use chrono::Utc;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -999,6 +999,15 @@ impl GlossaryStore {
 
     pub fn replace_all(&self, book_id: &str, terms: &[NewGlossaryTerm]) -> Result<usize> {
         let now = Utc::now().timestamp();
+        let mut prev_meta: HashMap<String, (i64, String)> = HashMap::new();
+        if let Ok(existing) = self.list(book_id) {
+            for ex in existing {
+                let key = ex.source.trim().to_lowercase();
+                if !key.is_empty() {
+                    prev_meta.insert(key, (ex.occurrences.max(1), ex.first_chapter));
+                }
+            }
+        }
         self.db.with_conn(|c| {
             let tx = c.unchecked_transaction()?;
             tx.execute(
@@ -1011,20 +1020,27 @@ impl GlossaryStore {
                     INSERT INTO glossary_terms (
                         book_id, source, translation, category, gender, aliases_json,
                         note, auto_inject, occurrences, first_chapter, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, '', ?9)
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                     "#,
                 )?;
                 for t in terms {
+                    let src_trim = t.source.trim();
+                    let (occ, first_ch) = prev_meta
+                        .get(&src_trim.to_lowercase())
+                        .cloned()
+                        .unwrap_or_else(|| (1, String::new()));
                     let aliases_json = serde_json::to_string(&t.aliases)?;
                     stmt.execute(params![
                         book_id,
-                        t.source.trim(),
+                        src_trim,
                         t.translation.trim(),
                         t.category.trim(),
                         t.gender.trim(),
                         aliases_json,
                         t.note.trim(),
                         if t.auto_inject { 1 } else { 0 },
+                        occ,
+                        first_ch,
                         now,
                     ])?;
                 }
@@ -1840,83 +1856,274 @@ impl GlossaryStore {
         Ok((removed_terms, removed_progress))
     }
 
+    /// Fast single-transaction bulk upsert with O(1) exact + honorific-stripped deduplication.
+    /// Replaces O(N²) per-row table scans + per-row commits during CSV/JSON imports and copies.
+    /// Returns `(added_count, merged_count)`.
+    pub fn bulk_upsert_terms_detailed(
+        &self,
+        book_id: &str,
+        items: &[(NewGlossaryTerm, String)],
+    ) -> Result<(usize, usize)> {
+        if items.is_empty() {
+            return Ok((0, 0));
+        }
+
+        struct IndexedEntry {
+            id: i64,
+            source: String,
+            gender: String,
+            note: String,
+            aliases: Vec<String>,
+        }
+
+        let existing = self.list(book_id)?;
+        let mut entries: Vec<IndexedEntry> = Vec::with_capacity(existing.len() + items.len());
+        let mut exact_map: HashMap<String, usize> =
+            HashMap::with_capacity(existing.len() + items.len());
+        let mut norm_map: HashMap<String, usize> =
+            HashMap::with_capacity(existing.len() + items.len());
+
+        for ex in existing {
+            let idx = entries.len();
+            let exact_key = ex.source.trim().to_ascii_lowercase();
+            let norm_key = despaced(&strip_honorifics(ex.source.trim()));
+            if !exact_key.is_empty() {
+                exact_map.entry(exact_key).or_insert(idx);
+            }
+            if !norm_key.is_empty() {
+                norm_map.entry(norm_key).or_insert(idx);
+            }
+            entries.push(IndexedEntry {
+                id: ex.id,
+                source: ex.source,
+                gender: ex.gender,
+                note: ex.note,
+                aliases: ex.aliases,
+            });
+        }
+
+        let now = Utc::now().timestamp();
+        let mut added = 0usize;
+        let mut merged = 0usize;
+
+        self.db.with_conn(|c| {
+            let tx = c.unchecked_transaction()?;
+            {
+                let mut insert_stmt = tx.prepare(
+                    r#"
+                    INSERT INTO glossary_terms (
+                        book_id, source, translation, category, gender, aliases_json,
+                        note, auto_inject, occurrences, first_chapter, updated_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)
+                    "#,
+                )?;
+                let mut update_stmt = tx.prepare(
+                    r#"
+                    UPDATE glossary_terms
+                    SET occurrences = occurrences + 1,
+                        gender = ?1,
+                        note = ?2,
+                        aliases_json = ?3,
+                        updated_at = ?4
+                    WHERE id = ?5
+                    "#,
+                )?;
+
+                for (term, chapter_ref) in items {
+                    let src = term.source.trim();
+                    let tr = term.translation.trim();
+                    if src.is_empty() || tr.is_empty() {
+                        continue;
+                    }
+                    let exact_key = src.to_ascii_lowercase();
+                    let norm_key = despaced(&strip_honorifics(src));
+
+                    let match_idx = exact_map
+                        .get(&exact_key)
+                        .copied()
+                        .or_else(|| {
+                            if norm_key.is_empty() {
+                                None
+                            } else {
+                                norm_map.get(&norm_key).copied()
+                            }
+                        });
+
+                    if let Some(idx) = match_idx {
+                        let ex = &mut entries[idx];
+                        if !ex.source.trim().eq_ignore_ascii_case(src)
+                            && !ex.aliases.iter().any(|a| a.eq_ignore_ascii_case(src))
+                        {
+                            ex.aliases.push(src.to_string());
+                        }
+                        for a in &term.aliases {
+                            let at = a.trim();
+                            if !at.is_empty()
+                                && !ex.aliases.iter().any(|x| x.eq_ignore_ascii_case(at))
+                            {
+                                ex.aliases.push(at.to_string());
+                            }
+                        }
+                        if ex.gender.trim().is_empty() && !term.gender.trim().is_empty() {
+                            ex.gender = term.gender.trim().to_string();
+                        }
+                        if ex.note.trim().is_empty() && !term.note.trim().is_empty() {
+                            ex.note = term.note.trim().to_string();
+                        }
+                        let aliases_json = serde_json::to_string(&ex.aliases)?;
+                        update_stmt.execute(params![
+                            ex.gender,
+                            ex.note,
+                            aliases_json,
+                            now,
+                            ex.id,
+                        ])?;
+                        merged += 1;
+                    } else {
+                        let cat = {
+                            let c_trim = term.category.trim();
+                            if c_trim.is_empty() {
+                                "Other"
+                            } else {
+                                c_trim
+                            }
+                        };
+                        let aliases_clean: Vec<String> = term
+                            .aliases
+                            .iter()
+                            .map(|a| a.trim())
+                            .filter(|a| !a.is_empty())
+                            .map(String::from)
+                            .collect();
+                        let aliases_json = serde_json::to_string(&aliases_clean)?;
+                        insert_stmt.execute(params![
+                            book_id,
+                            src,
+                            tr,
+                            cat,
+                            term.gender.trim(),
+                            aliases_json,
+                            term.note.trim(),
+                            if term.auto_inject { 1 } else { 0 },
+                            chapter_ref,
+                            now,
+                        ])?;
+                        let id = tx.last_insert_rowid();
+                        let new_idx = entries.len();
+                        exact_map.entry(exact_key).or_insert(new_idx);
+                        if !norm_key.is_empty() {
+                            norm_map.entry(norm_key).or_insert(new_idx);
+                        }
+                        entries.push(IndexedEntry {
+                            id,
+                            source: src.to_string(),
+                            gender: term.gender.trim().to_string(),
+                            note: term.note.trim().to_string(),
+                            aliases: aliases_clean,
+                        });
+                        added += 1;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        Ok((added, merged))
+    }
+
     /// Copy all terms from `from_book_id` into `to_book_id` (used when attaching global glossary to a book).
     pub fn copy_to_book(&self, from_book_id: &str, to_book_id: &str) -> Result<usize> {
         if from_book_id == to_book_id {
             return Ok(0);
         }
         let terms = self.list(from_book_id)?;
-        let mut added = 0usize;
-        for t in terms {
-            let outcome = self.upsert_or_merge(
-                to_book_id,
-                &NewGlossaryTerm {
-                    source: t.source,
-                    translation: t.translation,
-                    category: t.category,
-                    gender: t.gender,
-                    aliases: t.aliases,
-                    note: t.note,
-                    auto_inject: t.auto_inject,
-                },
-                &t.first_chapter,
-                0.95,
-            )?;
-            if matches!(outcome, UpsertOutcome::Added(_)) {
-                added += 1;
-            }
-        }
+        let items: Vec<(NewGlossaryTerm, String)> = terms
+            .into_iter()
+            .map(|t| {
+                (
+                    NewGlossaryTerm {
+                        source: t.source,
+                        translation: t.translation,
+                        category: t.category,
+                        gender: t.gender,
+                        aliases: t.aliases,
+                        note: t.note,
+                        auto_inject: t.auto_inject,
+                    },
+                    t.first_chapter,
+                )
+            })
+            .collect();
+        let (added, _) = self.bulk_upsert_terms_detailed(to_book_id, &items)?;
         Ok(added)
     }
 
     /// Import a legacy CSV or JSON glossary file into a book's glossary table.
+    /// Reads CSV headers dynamically (supporting custom categories like `Epithet`, `Species`,
+    /// `Rank`, `Surname`, `Term`, etc.) and commits all entries in a single fast SQLite transaction.
     pub fn import_file(&self, book_id: &str, path: &Path) -> Result<usize> {
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        let mut count = 0;
+        let mut items: Vec<(NewGlossaryTerm, String)> = Vec::new();
         if ext == "json" {
             let text = std::fs::read_to_string(path)?;
-            let val: serde_json::Value = serde_json::from_str(&text)?;
-            if let Some(arr) = val.as_array() {
+            let text = text.trim_start_matches('\u{FEFF}');
+            let val: serde_json::Value = serde_json::from_str(text)?;
+            let arr_opt = val.as_array().or_else(|| {
+                val.get("terms")
+                    .or_else(|| val.get("entries"))
+                    .or_else(|| val.get("glossary"))
+                    .and_then(|v| v.as_array())
+            });
+            if let Some(arr) = arr_opt {
+                items.reserve(arr.len());
                 for item in arr {
                     let src = item
                         .get("raw_name")
                         .or_else(|| item.get("source"))
+                        .or_else(|| item.get("original"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                        .unwrap_or("")
+                        .trim();
                     let tr = item
                         .get("translated_name")
                         .or_else(|| item.get("translation"))
+                        .or_else(|| item.get("target"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if src.is_empty() {
+                        .unwrap_or("")
+                        .trim();
+                    if src.is_empty() || tr.is_empty() {
                         continue;
                     }
                     let cat = item
                         .get("type")
                         .or_else(|| item.get("category"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("Character");
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Other");
                     let note = item
                         .get("context_note")
                         .or_else(|| item.get("description"))
                         .or_else(|| item.get("note"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                        .unwrap_or("")
+                        .trim();
                     let aliases = item
                         .get("aliases")
                         .and_then(|v| v.as_array())
                         .map(|a| {
                             a.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
+                                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
                                 .collect()
                         })
                         .unwrap_or_default();
-                    self.upsert_or_merge(
-                        book_id,
-                        &NewGlossaryTerm {
+                    items.push((
+                        NewGlossaryTerm {
                             source: src.to_string(),
                             translation: tr.to_string(),
                             category: cat.to_string(),
@@ -1924,79 +2131,263 @@ impl GlossaryStore {
                                 .get("gender")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
+                                .trim()
                                 .to_string(),
+                            aliases,
+                            note: note.to_string(),
+                            auto_inject: item
+                                .get("auto_inject")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true),
+                        },
+                        String::new(),
+                    ));
+                }
+            }
+        } else {
+            let mut rdr = csv::ReaderBuilder::new()
+                .flexible(true)
+                .has_headers(false)
+                .from_path(path)?;
+            let mut records_iter = rdr.records().flatten();
+            let Some(first_rec) = records_iter.next() else {
+                return Ok(0);
+            };
+            let header_map = detect_csv_header_map(&first_rec);
+            let mut push_record = |rec: &csv::StringRecord| {
+                if let Some(ref map) = header_map {
+                    let src = map
+                        .source_col
+                        .and_then(|i| rec.get(i))
+                        .unwrap_or("")
+                        .trim()
+                        .trim_start_matches('\u{FEFF}');
+                    let tr = map
+                        .translation_col
+                        .and_then(|i| rec.get(i))
+                        .unwrap_or("")
+                        .trim();
+                    if src.is_empty() || tr.is_empty() {
+                        return;
+                    }
+                    let cat = map
+                        .category_col
+                        .and_then(|i| rec.get(i))
+                        .map(|s| s.trim().trim_start_matches('\u{FEFF}'))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Other");
+                    let gender = map
+                        .gender_col
+                        .and_then(|i| rec.get(i))
+                        .unwrap_or("")
+                        .trim();
+                    let note = map
+                        .note_col
+                        .and_then(|i| rec.get(i))
+                        .unwrap_or("")
+                        .trim();
+                    let aliases: Vec<String> = map
+                        .aliases_col
+                        .and_then(|i| rec.get(i))
+                        .map(|s| {
+                            s.split(['|', ';'])
+                                .map(str::trim)
+                                .filter(|a| !a.is_empty())
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    items.push((
+                        NewGlossaryTerm {
+                            source: src.to_string(),
+                            translation: tr.to_string(),
+                            category: cat.to_string(),
+                            gender: gender.to_string(),
                             aliases,
                             note: note.to_string(),
                             auto_inject: true,
                         },
-                        "",
-                        0.95,
-                    )?;
-                    count += 1;
-                }
-            }
-        } else {
-            let mut rdr = csv::ReaderBuilder::new().flexible(true).from_path(path)?;
-            for rec in rdr.records().flatten() {
-                let c0 = rec.get(0).unwrap_or("").trim();
-                let c1 = rec.get(1).unwrap_or("").trim();
-                let c2 = rec.get(2).unwrap_or("").trim();
-                if c0.is_empty() {
-                    continue;
-                }
-                let c0_is_cat = matches!(
-                    c0.to_ascii_lowercase().as_str(),
-                    "character"
-                        | "location"
-                        | "organization"
-                        | "faction"
-                        | "item"
-                        | "skill"
-                        | "technique"
-                        | "title"
-                        | "concept"
-                        | "realm"
-                        | "other"
-                );
-                let (src, tr, cat, gender, note) = if c0_is_cat && !c1.is_empty() {
-                    (
-                        c1,
-                        c2,
-                        c0,
-                        rec.get(3).unwrap_or("").trim(),
-                        rec.get(4).unwrap_or("").trim(),
-                    )
+                        String::new(),
+                    ));
                 } else {
-                    (
-                        c0,
-                        c1,
-                        if c2.is_empty() { "Character" } else { c2 },
-                        "",
-                        rec.get(3).unwrap_or("").trim(),
-                    )
-                };
-                if src.is_empty() {
-                    continue;
+                    let c0 = rec.get(0).unwrap_or("").trim().trim_start_matches('\u{FEFF}');
+                    let c1 = rec.get(1).unwrap_or("").trim();
+                    let c2 = rec.get(2).unwrap_or("").trim();
+                    if c0.is_empty() {
+                        return;
+                    }
+                    let c0_is_cat = is_likely_headerless_category(c0, c1, c2, rec.len());
+                    let (src, tr, cat, gender, note) = if c0_is_cat && !c1.is_empty() {
+                        (
+                            c1,
+                            c2,
+                            c0,
+                            rec.get(3).unwrap_or("").trim(),
+                            rec.get(4).unwrap_or("").trim(),
+                        )
+                    } else {
+                        (
+                            c0,
+                            c1,
+                            if c2.is_empty() { "Character" } else { c2 },
+                            "",
+                            rec.get(3).unwrap_or("").trim(),
+                        )
+                    };
+                    if src.is_empty() || tr.is_empty() {
+                        return;
+                    }
+                    items.push((
+                        NewGlossaryTerm {
+                            source: src.to_string(),
+                            translation: tr.to_string(),
+                            category: cat.to_string(),
+                            gender: gender.to_string(),
+                            aliases: Vec::new(),
+                            note: note.to_string(),
+                            auto_inject: true,
+                        },
+                        String::new(),
+                    ));
                 }
-                self.upsert_or_merge(
-                    book_id,
-                    &NewGlossaryTerm {
-                        source: src.to_string(),
-                        translation: tr.to_string(),
-                        category: cat.to_string(),
-                        gender: gender.to_string(),
-                        aliases: Vec::new(),
-                        note: note.to_string(),
-                        auto_inject: true,
-                    },
-                    "",
-                    0.95,
-                )?;
-                count += 1;
+            };
+
+            if header_map.is_none() {
+                push_record(&first_rec);
+            }
+            for rec in records_iter {
+                push_record(&rec);
             }
         }
-        Ok(count)
+        let (added, merged) = self.bulk_upsert_terms_detailed(book_id, &items)?;
+        Ok(added + merged)
     }
+}
+
+struct CsvHeaderMap {
+    category_col: Option<usize>,
+    source_col: Option<usize>,
+    translation_col: Option<usize>,
+    gender_col: Option<usize>,
+    note_col: Option<usize>,
+    aliases_col: Option<usize>,
+}
+
+fn detect_csv_header_map(rec: &csv::StringRecord) -> Option<CsvHeaderMap> {
+    let mut map = CsvHeaderMap {
+        category_col: None,
+        source_col: None,
+        translation_col: None,
+        gender_col: None,
+        note_col: None,
+        aliases_col: None,
+    };
+    for (idx, raw) in rec.iter().enumerate() {
+        let cell = raw
+            .trim()
+            .trim_start_matches('\u{FEFF}')
+            .to_ascii_lowercase()
+            .replace([' ', '-'], "_");
+        match cell.as_str() {
+            "type" | "category" | "entry_type" | "kind" | "class" => {
+                map.category_col.get_or_insert(idx);
+            }
+            "raw_name" | "source" | "original" | "raw" | "src" | "source_term" | "term"
+            | "japanese" | "chinese" | "korean" | "jp" | "cn" | "kr" => {
+                map.source_col.get_or_insert(idx);
+            }
+            "translated_name" | "translation" | "target" | "translated" | "dst" | "english"
+            | "target_term" | "en" => {
+                map.translation_col.get_or_insert(idx);
+            }
+            "gender" | "sex" => {
+                map.gender_col.get_or_insert(idx);
+            }
+            "description" | "note" | "context_note" | "notes" | "desc" | "context"
+            | "comment" => {
+                map.note_col.get_or_insert(idx);
+            }
+            "aliases" | "alias" | "variants" => {
+                map.aliases_col.get_or_insert(idx);
+            }
+            _ => {}
+        }
+    }
+    if map.source_col.is_some() && (map.translation_col.is_some() || map.category_col.is_some()) {
+        Some(map)
+    } else {
+        None
+    }
+}
+
+fn is_likely_headerless_category(c0: &str, c1: &str, c2: &str, len: usize) -> bool {
+    let lc = c0.to_ascii_lowercase();
+    if matches!(
+        lc.as_str(),
+        "character"
+            | "characters"
+            | "location"
+            | "locations"
+            | "organization"
+            | "organizations"
+            | "faction"
+            | "factions"
+            | "item"
+            | "items"
+            | "skill"
+            | "skills"
+            | "technique"
+            | "techniques"
+            | "title"
+            | "titles"
+            | "concept"
+            | "concepts"
+            | "realm"
+            | "realms"
+            | "other"
+            | "epithet"
+            | "epithets"
+            | "rank"
+            | "ranks"
+            | "term"
+            | "terms"
+            | "species"
+            | "surname"
+            | "surnames"
+            | "creature"
+            | "creatures"
+            | "monster"
+            | "monsters"
+            | "clan"
+            | "sect"
+            | "place"
+            | "ability"
+            | "magic"
+            | "spell"
+            | "weapon"
+            | "artifact"
+            | "currency"
+            | "event"
+            | "era"
+            | "nickname"
+            | "occupation"
+            | "object"
+            | "guild"
+            | "group"
+            | "family"
+    ) {
+        return true;
+    }
+    // Fallback for custom categories in headerless Legacy 5-column CSVs (`Category,NonAsciiSource,Translation,...`)
+    len >= 4
+        && !c1.is_empty()
+        && !c2.is_empty()
+        && c0.len() <= 24
+        && c0.is_ascii()
+        && c0
+            .chars()
+            .all(|ch| ch.is_ascii_alphabetic() || ch == ' ' || ch == '_' || ch == '-')
+        && !c1.is_ascii()
 }
 
 #[cfg(test)]
@@ -2107,5 +2498,129 @@ mod tests {
         assert_eq!(inj.injected_count, 1);
         assert!(inj.prompt_block.contains("Constellation"));
         assert!(!inj.prompt_block.contains("Kim Dokja"));
+    }
+
+    #[test]
+    fn csv_import_honors_headers_custom_categories_and_is_fast() {
+        let db = Db::open_in_memory().unwrap();
+        let store = GlossaryStore::new(db);
+        let tmp = tempfile::tempdir().unwrap();
+        let csv_path = tmp.path().join("custom_categories.csv");
+        // Include UTF-8 BOM, custom categories (`Epithet`, `Species`, `Rank`, `Surname`, `Term`),
+        // quoted commas, and multiple rows per custom category so none collapse or shift left.
+        let mut csv_body = String::from("\u{FEFF}type,raw_name,translated_name,gender,description\n");
+        csv_body.push_str("Epithet,断肢阿姨,Amputee Auntie,Female,\n");
+        csv_body.push_str("Epithet,黑裙公主,Black-dressed Princess,Female,\"Girl in black, ward 3\"\n");
+        csv_body.push_str("Species,怪兽,Monster,,Supernatural entity\n");
+        csv_body.push_str("Species,骑士,Knight,,A specific type of Monster\n");
+        csv_body.push_str("Rank,心理治疗师,Psychotherapist,,\n");
+        csv_body.push_str("Surname,顾,Gu,,Surname of Gu Ran.\n");
+        csv_body.push_str("Term,窥阴症,Voyeurism,,Psychological disorder.\n");
+        for i in 0..1500 {
+            csv_body.push_str(&format!("Item,道具{i},Artifact {i},,Desc {i}\n"));
+        }
+        std::fs::write(&csv_path, &csv_body).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let imported = store.import_file("b1", &csv_path).unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(imported, 1507);
+        assert!(
+            elapsed.as_secs() < 5,
+            "bulk import of 1,507 rows should finish well under 5s, took {:?}",
+            elapsed
+        );
+
+        let all = store.list("b1").unwrap();
+        assert_eq!(all.len(), 1507);
+
+        let auntie = all.iter().find(|t| t.source == "断肢阿姨").expect("断肢阿姨 present");
+        assert_eq!(auntie.translation, "Amputee Auntie");
+        assert_eq!(auntie.category, "Epithet");
+        assert_eq!(auntie.gender, "Female");
+
+        let princess = all.iter().find(|t| t.source == "黑裙公主").expect("黑裙公主 present");
+        assert_eq!(princess.translation, "Black-dressed Princess");
+        assert_eq!(princess.category, "Epithet");
+        assert_eq!(princess.note, "Girl in black, ward 3");
+
+        let monster = all.iter().find(|t| t.source == "怪兽").expect("怪兽 present");
+        assert_eq!(monster.category, "Species");
+        assert_eq!(monster.translation, "Monster");
+
+        let therapist = all.iter().find(|t| t.source == "心理治疗师").expect("心理治疗师 present");
+        assert_eq!(therapist.category, "Rank");
+        assert_eq!(therapist.translation, "Psychotherapist");
+
+        let gu = all.iter().find(|t| t.source == "顾").expect("顾 present");
+        assert_eq!(gu.category, "Surname");
+        assert_eq!(gu.translation, "Gu");
+
+        let term = all.iter().find(|t| t.source == "窥阴症").expect("窥阴症 present");
+        assert_eq!(term.category, "Term");
+        assert_eq!(term.translation, "Voyeurism");
+
+        // Ensure NO shifted bogus categories exist
+        assert!(!all.iter().any(|t| t.source == "Epithet" || t.category == "Amputee Auntie"));
+        assert!(!all.iter().any(|t| t.source == "Rank" || t.category == "Psychotherapist"));
+        assert!(!all.iter().any(|t| t.source == "Term" || t.category == "Voyeurism"));
+    }
+
+    #[test]
+    fn replace_all_preserves_term_occurrences_and_first_chapter() {
+        let db = Db::open_in_memory().unwrap();
+        let store = GlossaryStore::new(db);
+        store
+            .add_with_chapter(
+                "b1",
+                &NewGlossaryTerm {
+                    source: "顾燃".into(),
+                    translation: "Gu Ran".into(),
+                    category: "Character".into(),
+                    gender: "Male".into(),
+                    aliases: vec![],
+                    note: "".into(),
+                    auto_inject: true,
+                },
+                "Chapter 1",
+            )
+            .unwrap();
+        store
+            .upsert_or_merge(
+                "b1",
+                &NewGlossaryTerm {
+                    source: "顾燃".into(),
+                    translation: "Gu Ran".into(),
+                    category: "Character".into(),
+                    gender: "Male".into(),
+                    aliases: vec![],
+                    note: "Protagonist".into(),
+                    auto_inject: true,
+                },
+                "Chapter 2",
+                0.95,
+            )
+            .unwrap();
+
+        store
+            .replace_all(
+                "b1",
+                &[NewGlossaryTerm {
+                    source: "顾燃".into(),
+                    translation: "Gu Ran".into(),
+                    category: "Character".into(),
+                    gender: "Male".into(),
+                    aliases: vec!["Ran".into()],
+                    note: "Refined protagonist".into(),
+                    auto_inject: true,
+                }],
+            )
+            .unwrap();
+
+        let after = store.list("b1").unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].occurrences, 2);
+        assert_eq!(after[0].first_chapter, "Chapter 1");
+        assert_eq!(after[0].note, "Refined protagonist");
     }
 }

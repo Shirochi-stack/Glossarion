@@ -656,6 +656,11 @@ impl JobEngine {
             .await?;
 
             // Optional post-extraction LLM Glossary Refinement
+            let wait_for_100 = self
+                .config
+                .get_bool_any(&["glossary_refinement_wait_for_completion"], false);
+            let extraction_complete = summary_g.chapters_total == 0
+                || summary_g.chapters_processed >= summary_g.chapters_total;
             if self
                 .config
                 .get_bool_any(&["glossary_refinement_enabled"], false)
@@ -663,35 +668,50 @@ impl JobEngine {
                 && !cancel.is_cancelled()
                 && !soft_stop.load(Ordering::SeqCst)
             {
-                self.update_job_phase(job_id, "Refining Glossary (LLM)");
-                let _ = run_glossary_refinement(
-                    &self.config,
-                    &self.glossary,
-                    &self.providers,
-                    &self.bus,
-                    job_id,
-                    &book,
-                    cancel,
-                    false,
-                    |done, total| {
-                        let pct = if total > 0 {
-                            ((done as f64 / total as f64) * 1000.0).round() / 10.0
-                        } else {
-                            100.0
-                        };
-                        self.update_job_progress(
-                            job_id,
-                            JobProgress {
-                                completed: done,
-                                total,
-                                failed: 0,
-                                percent: pct,
-                                eta_seconds: None,
-                            },
-                        );
-                    },
-                )
-                .await?;
+                if wait_for_100 && !extraction_complete {
+                    self.bus.log_stage(
+                        job_id,
+                        book_id,
+                        "glossary",
+                        "info",
+                        "glossary_refine_deferred",
+                        format!(
+                            "⏸️ Deferring automatic glossary refinement until extraction is 100% complete ({}/{} chapters).",
+                            summary_g.chapters_processed, summary_g.chapters_total
+                        ),
+                        None,
+                    );
+                } else {
+                    self.update_job_phase(job_id, "Refining Glossary (LLM)");
+                    let _ = run_glossary_refinement(
+                        &self.config,
+                        &self.glossary,
+                        &self.providers,
+                        &self.bus,
+                        job_id,
+                        &book,
+                        cancel,
+                        false,
+                        |done, total| {
+                            let pct = if total > 0 {
+                                ((done as f64 / total as f64) * 1000.0).round() / 10.0
+                            } else {
+                                100.0
+                            };
+                            self.update_job_progress(
+                                job_id,
+                                JobProgress {
+                                    completed: done,
+                                    total,
+                                    failed: 0,
+                                    percent: pct,
+                                    eta_seconds: None,
+                                },
+                            );
+                        },
+                    )
+                    .await?;
+                }
             }
 
             // Optional Interactive Glossary Review Gate
@@ -1119,7 +1139,25 @@ impl JobEngine {
             })),
         );
 
-        // Phase 2: Translate book metadata once if missing
+        let initial_done = chapters.iter().filter(|c| c.status == "completed").count();
+        let initial_failed = chapters.iter().filter(|c| c.status == "failed").count();
+        let total = chapters.len();
+        self.update_job_progress(
+            job_id,
+            JobProgress {
+                completed: initial_done,
+                total,
+                failed: initial_failed,
+                percent: if total > 0 {
+                    ((initial_done as f64 / total as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                },
+                eta_seconds: None,
+            },
+        );
+
+        // Phase 2: Translate book metadata once if missing (skip on selective chapter re-runs)
         let meta_path = Path::new(&book.output_folder).join("metadata.json");
         if meta_path.is_file() {
             if book
@@ -1143,17 +1181,20 @@ impl JobEngine {
                     }
                 }
             }
-        } else if !cancel.is_cancelled() && !soft_stop.load(Ordering::SeqCst) {
-            let _ = self.translate_metadata_inline(job_id, book, cancel).await;
+        } else if options.chapter_keys.is_none()
+            && !cancel.is_cancelled()
+            && !soft_stop.load(Ordering::SeqCst)
+        {
+            let _ = self
+                .translate_metadata_inline(job_id, book, cancel, false)
+                .await;
         }
 
         let request_delay_ms = self.config.get_u64_any(&["request_delay_ms"], 0);
         let sem = Arc::new(Semaphore::new(concurrency));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let consecutive_failures = Arc::new(AtomicUsize::new(0));
-        let initial_done = chapters.iter().filter(|c| c.status == "completed").count();
         let eta = Arc::new(Mutex::new(EtaEstimator::with_start(12, initial_done)));
-        let total = chapters.len();
         let pending_total = pending.len();
 
         let mut handles = Vec::new();
@@ -1854,7 +1895,13 @@ impl JobEngine {
         job_id: &str,
         book: &BookRecord,
         cancel: &CancellationToken,
+        force: bool,
     ) -> Result<()> {
+        let meta_path = Path::new(&book.output_folder).join("metadata.json");
+        if !force && meta_path.is_file() {
+            return Ok(());
+        }
+
         let epub_meta = glossarion_core::epub::inspect_epub(Path::new(&book.source_path)).ok();
         let orig_desc = epub_meta
             .as_ref()
@@ -1869,10 +1916,15 @@ impl JobEngine {
             .map(|m| m.publisher.clone())
             .unwrap_or_default();
 
-        let mut translated_title = book
-            .translated_title
+        let fresh_book = self.db.get_book(&book.id).ok().flatten();
+        let db_translated_title = fresh_book
+            .as_ref()
+            .and_then(|b| b.translated_title.clone())
+            .or_else(|| book.translated_title.clone())
+            .filter(|s| !s.trim().is_empty());
+
+        let mut translated_title = db_translated_title
             .clone()
-            .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| book.title.clone());
         let mut translated_desc = orig_desc.clone();
         let mut translated_subjects = orig_subjects.clone();
@@ -1885,17 +1937,46 @@ impl JobEngine {
             .get_str("model")
             .unwrap_or_else(|| "gpt-4o".into());
 
-        let needs_llm = (!book.title.is_ascii() && translated_title == book.title)
-            || (!orig_desc.is_empty() && !orig_desc.is_ascii())
-            || orig_subjects.iter().any(|s| !s.is_ascii());
+        // Honor `translate_metadata_fields` config dict (`title`, `description`, `subject`; default true)
+        let (want_title, want_desc, want_subjects) = match self.config.get("translate_metadata_fields").ok().flatten() {
+            Some(Value::Object(map)) => (
+                map.get("title").and_then(|v| v.as_bool()).unwrap_or(true),
+                map.get("description").and_then(|v| v.as_bool()).unwrap_or(true),
+                map.get("subject")
+                    .or_else(|| map.get("subjects"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            ),
+            _ => (true, true, true),
+        };
 
-        if needs_llm && !cancel.is_cancelled() {
+        let title_needs_llm = want_title && !book.title.is_ascii() && (force || translated_title == book.title);
+        let desc_needs_llm = want_desc && !orig_desc.is_empty() && !orig_desc.is_ascii();
+        let subjects_need_llm = want_subjects && orig_subjects.iter().any(|s| !s.is_ascii());
+        let needs_llm = title_needs_llm || desc_needs_llm || subjects_need_llm;
+
+        if needs_llm {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
             let rotators = build_context_rotators(
                 &self.config,
                 &self.providers,
                 KeyContext::Metadata,
                 &model_spec,
             );
+            let meta_provider_id = {
+                let reg = self.providers.lock().unwrap();
+                reg.resolve_model(&model_spec).0.id.clone()
+            };
+            let (meta_reasoning_effort, meta_thinking_budget) = if self
+                .config
+                .get_bool_any(&["skip_metadata_thinking"], true)
+            {
+                (None, None)
+            } else {
+                resolve_thinking_params(&self.config, &meta_provider_id)
+            };
             self.bus.log_stage(
                 job_id,
                 &book.id,
@@ -1910,22 +1991,36 @@ impl JobEngine {
                 None,
             );
             let payload = json!({
-                "title": book.title,
-                "description": orig_desc,
-                "subjects": orig_subjects,
+                "title": if want_title { book.title.as_str() } else { "" },
+                "description": if want_desc { orig_desc.as_str() } else { "" },
+                "subjects": if want_subjects { orig_subjects.as_slice() } else { &[] },
             });
+            let custom_sys = self
+                .config
+                .get_str("metadata_system_prompt")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let system_prompt = custom_sys
+                .map(|s| s.replace("{target_lang}", &target_lang).replace("{language}", &target_lang))
+                .unwrap_or_else(|| {
+                    format!(
+                        "You are a literary translator. Translate the JSON fields `title`, `description`, and `subjects` into natural {target_lang}. Do NOT translate the author name. Return ONLY valid raw JSON with keys `title`, `description`, `subjects`."
+                    )
+                });
             let req = CompletionRequest {
                 model: model_spec.clone(),
-                system_prompt: format!("You are a literary translator. Translate the JSON fields `title`, `description`, and `subjects` into natural {target_lang}. Do NOT translate the author name. Return ONLY valid raw JSON with keys `title`, `description`, `subjects`."),
+                system_prompt,
                 messages: vec![ChatMessage {
                     role: "user".into(),
                     content: payload.to_string(),
                 }],
                 temperature: Some(0.2),
                 max_tokens: Some(1536),
+                reasoning_effort: meta_reasoning_effort,
+                thinking_budget: meta_thinking_budget,
                 ..Default::default()
             };
-            if let Ok(res) = dispatch_completion(DispatchContext {
+            match dispatch_completion(DispatchContext {
                 config: &self.config,
                 providers: &self.providers,
                 rotators: &rotators,
@@ -1945,58 +2040,83 @@ impl JobEngine {
             })
             .await
             {
-                let raw = res.response.text.trim();
-                if let Ok(v) = serde_json::from_str::<Value>(raw) {
-                    if let Some(t) = v
-                        .get("title")
-                        .and_then(|x| x.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        translated_title = t.to_string();
-                    }
-                    if let Some(d) = v.get("description").and_then(|x| x.as_str()).map(str::trim) {
-                        translated_desc = d.to_string();
-                    }
-                    if let Some(arr) = v.get("subjects").and_then(|x| x.as_array()) {
-                        let parsed: Vec<String> = arr
-                            .iter()
-                            .filter_map(|x| {
-                                x.as_str()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(String::from)
-                            })
-                            .collect();
-                        if !parsed.is_empty() {
-                            translated_subjects = parsed;
+                Ok(res) => {
+                    let raw = res.response.text.trim();
+                    if let Some(v) = parse_metadata_json_response(raw) {
+                        if want_title {
+                            if let Some(t) = v
+                                .get("title")
+                                .and_then(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                translated_title = t.to_string();
+                            }
                         }
+                        if want_desc {
+                            if let Some(d) = v
+                                .get("description")
+                                .and_then(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                translated_desc = d.to_string();
+                            }
+                        }
+                        if want_subjects {
+                            if let Some(arr) = v.get("subjects").and_then(|x| x.as_array()) {
+                                let parsed: Vec<String> = arr
+                                    .iter()
+                                    .filter_map(|x| {
+                                        x.as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(String::from)
+                                    })
+                                    .collect();
+                                if !parsed.is_empty() {
+                                    translated_subjects = parsed;
+                                }
+                            }
+                        }
+                    } else if want_title && !raw.is_empty() && raw.chars().count() <= 140 && !raw.contains('{') {
+                        translated_title = raw.trim_matches('"').to_string();
                     }
-                } else if !raw.is_empty() && raw.chars().count() <= 140 && !raw.contains('{') {
-                    translated_title = raw.trim_matches('"').to_string();
+                    let _ = self
+                        .db
+                        .set_book_translated_title(&book.id, &translated_title);
+                    self.bus.log_stage(
+                        job_id,
+                        &book.id,
+                        "metadata",
+                        "info",
+                        "metadata_done",
+                        format!(
+                            "💾 Translated metadata in {:.1}s: \"{}\" → \"{}\" ({} tags)",
+                            res.elapsed_secs,
+                            book.title,
+                            translated_title,
+                            translated_subjects.len()
+                        ),
+                        None,
+                    );
                 }
-                let _ = self
-                    .db
-                    .set_book_translated_title(&book.id, &translated_title);
-                self.bus.log_stage(
-                    job_id,
-                    &book.id,
-                    "metadata",
-                    "info",
-                    "metadata_done",
-                    format!(
-                        "💾 Translated metadata in {:.1}s: \"{}\" → \"{}\" ({} tags)",
-                        res.elapsed_secs,
-                        book.title,
-                        translated_title,
-                        translated_subjects.len()
-                    ),
-                    None,
-                );
+                Err(err) => {
+                    // Do NOT write an untranslated metadata.json on failure/cancellation
+                    self.bus.log_stage(
+                        job_id,
+                        &book.id,
+                        "metadata",
+                        "warn",
+                        "metadata_error",
+                        format!("⚠️ Book metadata translation failed ({err}) — will retry on next run."),
+                        None,
+                    );
+                    return Ok(());
+                }
             }
         }
 
-        let meta_path = Path::new(&book.output_folder).join("metadata.json");
         let meta_json = json!({
             "original_title": book.title,
             "translated_title": translated_title,
@@ -2014,6 +2134,16 @@ impl JobEngine {
         let _ = atomic_write(
             &meta_path,
             serde_json::to_string_pretty(&meta_json).unwrap_or_default(),
+        );
+        self.bus.emit_chapter_updated(
+            job_id,
+            &book.id,
+            "metadata.json",
+            "completed",
+            "",
+            false,
+            &model_spec,
+            1,
         );
         Ok(())
     }
@@ -2729,6 +2859,11 @@ impl JobEngine {
                 .await;
                 match summary_g {
                     Ok(s) => {
+                        let wait_for_100 = engine
+                            .config
+                            .get_bool_any(&["glossary_refinement_wait_for_completion"], false);
+                        let extraction_complete =
+                            s.chapters_total == 0 || s.chapters_processed >= s.chapters_total;
                         if engine
                             .config
                             .get_bool_any(&["glossary_refinement_enabled"], false)
@@ -2736,36 +2871,52 @@ impl JobEngine {
                             && !cancel.is_cancelled()
                             && !soft_stop.load(Ordering::SeqCst)
                         {
-                            engine.update_job_phase(&jid, "Refining Glossary (LLM)");
-                            run_glossary_refinement(
-                                &engine.config,
-                                &engine.glossary,
-                                &engine.providers,
-                                &engine.bus,
-                                &jid,
-                                &book,
-                                &cancel,
-                                false,
-                                |done, total| {
-                                    let pct = if total > 0 {
-                                        ((done as f64 / total as f64) * 1000.0).round() / 10.0
-                                    } else {
-                                        100.0
-                                    };
-                                    engine.update_job_progress(
-                                        &jid,
-                                        JobProgress {
-                                            completed: done,
-                                            total,
-                                            failed: 0,
-                                            percent: pct,
-                                            eta_seconds: None,
-                                        },
-                                    );
-                                },
-                            )
-                            .await
-                            .map(|_| ())
+                            if wait_for_100 && !extraction_complete {
+                                engine.bus.log_stage(
+                                    &jid,
+                                    &book.id,
+                                    "glossary",
+                                    "info",
+                                    "glossary_refine_deferred",
+                                    format!(
+                                        "⏸️ Deferring automatic glossary refinement until extraction is 100% complete ({}/{} chapters).",
+                                        s.chapters_processed, s.chapters_total
+                                    ),
+                                    None,
+                                );
+                                Ok(())
+                            } else {
+                                engine.update_job_phase(&jid, "Refining Glossary (LLM)");
+                                run_glossary_refinement(
+                                    &engine.config,
+                                    &engine.glossary,
+                                    &engine.providers,
+                                    &engine.bus,
+                                    &jid,
+                                    &book,
+                                    &cancel,
+                                    false,
+                                    |done, total| {
+                                        let pct = if total > 0 {
+                                            ((done as f64 / total as f64) * 1000.0).round() / 10.0
+                                        } else {
+                                            100.0
+                                        };
+                                        engine.update_job_progress(
+                                            &jid,
+                                            JobProgress {
+                                                completed: done,
+                                                total,
+                                                failed: 0,
+                                                percent: pct,
+                                                eta_seconds: None,
+                                            },
+                                        );
+                                    },
+                                )
+                                .await
+                                .map(|_| ())
+                            }
                         } else {
                             Ok(())
                         }
@@ -2931,7 +3082,9 @@ impl JobEngine {
         let engine = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
-            let res = engine.translate_metadata_inline(&jid, &book, &cancel).await;
+            let res = engine
+                .translate_metadata_inline(&jid, &book, &cancel, true)
+                .await;
             engine.update_job_progress(
                 &jid,
                 JobProgress {
@@ -3675,9 +3828,46 @@ impl JobEngine {
     }
 }
 
+fn parse_metadata_json_response(raw: &str) -> Option<Value> {
+    static THINK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = THINK_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?is)<(?:think|thinking|thought|reasoning)\b[^>]*>.*?</(?:think|thinking|thought|reasoning)>",
+        )
+        .unwrap()
+    });
+    let cleaned = re.replace_all(raw, "");
+    let mut trimmed = cleaned.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some(nl) = rest.find('\n') {
+            let body = &rest[nl + 1..];
+            if let Some(end) = body.rfind("```") {
+                trimmed = body[..end].trim();
+            } else {
+                trimmed = body.trim();
+            }
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if end > start {
+            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+                if v.is_object() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{chapter_in_ranges, parse_chapter_range};
+    use super::{chapter_in_ranges, parse_chapter_range, parse_metadata_json_response};
     use crate::dispatch::{is_retryable_error, parse_retry_after_secs};
 
     #[test]
@@ -3709,5 +3899,18 @@ mod tests {
         assert!(chapter_in_ranges(10, &r));
         assert!(chapter_in_ranges(42, &r));
         assert!(parse_chapter_range("   ").is_none());
+    }
+
+    #[test]
+    fn parses_metadata_json_with_thinking_and_markdown_fences() {
+        let fenced = "<think>translating title</think>\n```json\n{\"title\": \"Love in the Mental Hospital\", \"description\": \"A story\", \"subjects\": [\"Romance\", \"Psychological\"]}\n```";
+        let v = parse_metadata_json_response(fenced).expect("should parse fenced JSON");
+        assert_eq!(v["title"], "Love in the Mental Hospital");
+        assert_eq!(v["description"], "A story");
+        assert_eq!(v["subjects"][0], "Romance");
+
+        let wrapped = "Here is the translated metadata:\n{\"title\": \"Sanatorium Love\", \"description\": \"\", \"subjects\": []}\nHope this helps!";
+        let v2 = parse_metadata_json_response(wrapped).expect("should parse embedded JSON");
+        assert_eq!(v2["title"], "Sanatorium Love");
     }
 }

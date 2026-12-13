@@ -1494,22 +1494,47 @@ async fn import_library(
                 Err(e) => errors.push(format!("{raw_path}: {e}")),
             }
         } else if matches!(ext.as_str(), "csv" | "json") {
-            let target_book_id = body
+            let target_book = body
                 .book_id
                 .as_deref()
-                .and_then(|r| st.db.get_book(r).ok().flatten().map(|b| b.id))
+                .and_then(|r| st.db.get_book(r).ok().flatten());
+            let target_book_id = target_book
+                .as_ref()
+                .map(|b| b.id.clone())
                 .unwrap_or_else(|| "global".into());
-            match st.glossary.import_file(&target_book_id, p) {
-                Ok(n) => {
-                    let total = st
-                        .glossary
-                        .list(&target_book_id)
-                        .map(|v| v.len())
-                        .unwrap_or(0);
+            let target_out_dir = target_book
+                .as_ref()
+                .map(|b| std::path::PathBuf::from(&b.output_folder));
+            let st_bg = st.clone();
+            let bid_bg = target_book_id.clone();
+            let out_bg = target_out_dir.clone();
+            let path_bg = p.to_path_buf();
+            let import_res = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, usize)> {
+                let n = st_bg.glossary.import_file(&bid_bg, &path_bg)?;
+                if let Some(ref dir) = out_bg {
+                    let _ = st_bg.glossary.export_book_files(&bid_bg, dir);
+                }
+                if n > 0 {
+                    record_glossary_history(
+                        &st_bg,
+                        &bid_bg,
+                        out_bg.as_deref(),
+                        "manual_import",
+                        false,
+                        "",
+                    );
+                }
+                let total = st_bg.glossary.list(&bid_bg).map(|v| v.len()).unwrap_or(0);
+                Ok((n, total))
+            })
+            .await;
+            match import_res {
+                Ok(Ok((n, total))) => {
                     st.bus
                         .emit_glossary_updated("import", &target_book_id, n, 0, total, vec![]);
                     imported.push(raw_path);
                 }
+                Ok(Err(e)) => errors.push(format!("{raw_path}: {e}")),
                 Err(e) => errors.push(format!("{raw_path}: {e}")),
             }
         } else {
