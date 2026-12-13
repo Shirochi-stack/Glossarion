@@ -527,6 +527,14 @@ MOVED_BLOCKS = {
         ("row_idx = int(item.data(0, Qt.UserRole))", "row_idx = int(ref)"),
         ("key = item.data(0, Qt.UserRole)", "key = ref"),
         ("item.setData(0, Qt.UserRole, new_key)", "new_ref, ref_changed = new_key, True"),
+        # Owner 2026-12-13: "i just went to my glossary editor and changed the gender from Male to Female,
+        # but it got forcibly auto updated back [...] our editor has to be updated accordingly to update all
+        # entries." A tracked name's Male / Female edit is its tracker decision on every row of that name
+        # (tests/test_glossary_editor_gender_edit.py).
+        ("                data_entry.pop(col_key, None)\n",
+         "                data_entry.pop(col_key, None)\n"
+         "            if col_key == 'gender':\n"
+         "                apply_gender_edit(self, data_entry)\n"),
         SELF_TO_DOC,
     ]),
     "default_convert_path": (12804, 12808, 8, 4, [
@@ -713,6 +721,9 @@ REWIRE_SPANS = (
     (11076, 11075, 4),  # the toolbar's diff tracker: "Track changes" and "🕓 Diff History" (glossary_history_dialog)
     (11096, 11128, 1), (11165, 11173, 3),
     (11177, 11190, 2), (11208, 11210, 1), (11235, 11238, 1), (11251, 11258, 3), (11264, 11266, 1), (11301, 11306, 1),
+    # Owner 2026-12-13 ("changed the gender from Male to Female, but it got forcibly auto updated back"):
+    # after a Gender cell edit every row of the tracked name shows the recorded decision
+    (11322, 11321, 14), (11324, 11323, 1),
     (11371, 11415, 13), (11417, 11442, 3), (11444, 11483, 7), (11485, 11527, 10), (11537, 11588, 0), (11691, 11769, 1),
     (11811, 11823, 17), (11833, 11875, 8), (11882, 11885, 3), (11927, 11928, 2), (12072, 12129, 3),
     (12139, 12139, 1),  # ... and the glossary editor's selected EPUBs read it
@@ -720,7 +731,9 @@ REWIRE_SPANS = (
     (12275, 12290, 4), (12296, 12307, 6),
     (12330, 12329, 19),  # the file row's "Open Folder" button (shows the glossary in the file manager)
     (12357, 12356, 1),  # the "Restore Backup" button, above "About Format"
-    (12467, 12528, 8), (12677, 12679, 1), (12685, 12713, 5), (12803, 12808, 2),
+    (12467, 12528, 8), (12677, 12679, 1), (12685, 12713, 5),
+    (12714, 12713, 4),  # Owner 2026-12-13: the Gender edit refreshes every row of the tracked name
+    (12803, 12808, 2),
     (12822, 12984, 5),
 )
 

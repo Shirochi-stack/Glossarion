@@ -10725,8 +10725,23 @@ Do not stop after the glossary."""
                 resolution_dialog.exec()
             return True
 
+        def _refresh_gender_rows(edited_item):
+            """After a Gender cell edit: every row of a tracked name shows the recorded decision
+            (glossary_document.apply_gender_edit) and is marked updated until Save."""
+            tracker_entry = _gender_tracker_entry(_editor_entry_for_item(edited_item))
+            if not tracker_entry:
+                return
+            for i in range(self.glossary_tree.topLevelItemCount()):
+                tree_item = self.glossary_tree.topLevelItem(i)
+                entry = _editor_entry_for_item(tree_item)
+                if entry is None or _gender_tracker_entry(entry) is not tracker_entry:
+                    continue
+                _decorate_gender_item(tree_item, entry, self.glossary_column_fields)
+                mark_row_updated(tree_item, True)
+
         self._open_gender_resolution_for_item = _open_gender_resolution
         self._can_resolve_gender_item = _can_resolve_gender
+        self._refresh_editor_gender_rows = _refresh_gender_rows
 
         def show_tree_context_menu(pos):
             menu = QMenu(self.glossary_tree)
@@ -11700,6 +11715,10 @@ Do not stop after the glossary."""
            )
            if ref_changed:
                item.setData(0, Qt.UserRole, new_ref)
+           # a tracked name's gender edit is now its tracker decision on every row of that name
+           refresh_gender_rows = getattr(self, '_refresh_editor_gender_rows', None)
+           if col_key == 'gender' and callable(refresh_gender_rows):
+               refresh_gender_rows(item)
            # Local highlight update to mark changed translated fields
            if col_key in ['translated_name', 'translated']:
                try:
