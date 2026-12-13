@@ -31,6 +31,7 @@ def test_buttons_are_disabled_while_a_job_runs_and_enabled_after():
     owner = _Owner()
     parent = QWidget()
     retranslate = QPushButton("Retranslate Selected", parent)
+    retranslate.setStyleSheet("QPushButton { background-color: #d39e00; color: white; }")
     remove_qa = QPushButton("Remove QA Failed Mark", parent)
     remove_qa.setToolTip("own tip")
     try:
@@ -40,6 +41,8 @@ def test_buttons_are_disabled_while_a_job_runs_and_enabled_after():
         timer.timeout.emit()
         assert not retranslate.isEnabled() and not remove_qa.isEnabled()
         assert remove_qa.toolTip() == progress_core.PROCESS_RUNNING_MESSAGE
+        # and they look disabled (owner 2026-12-14: "still look the same while disabled")
+        assert "QPushButton:disabled" in retranslate.styleSheet() and "#3a3a3a" in remove_qa.styleSheet()
         owner.running = False
         timer.timeout.emit()
         assert retranslate.isEnabled() and remove_qa.isEnabled()

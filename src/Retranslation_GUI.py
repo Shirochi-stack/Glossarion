@@ -543,6 +543,10 @@ _PM_FILE_COMBO_STYLE = (
 # Qt handles window management and UI utilities automatically
 
 
+#: The greyed look of a disabled Progress Manager button (as the Placeholder Text dialog's disabled buttons).
+DISABLED_BUTTON_STYLE = " QPushButton:disabled { background-color: #3a3a3a; color: #777777; border-color: #444444; }"
+
+
 def _follow_job_state(owner, parent, buttons, interval_ms=500):
     """Grey out Progress Manager write buttons while a job runs (owner 2026-12-13: "can you disable/enable the
     associated buttons"). Uses the same check as the refusal (``progress_core.any_job_running``: what makes the
@@ -550,6 +554,11 @@ def _follow_job_state(owner, parent, buttons, interval_ms=500):
     from progress_core import PROCESS_RUNNING_MESSAGE, any_job_running
     tips = {button: button.toolTip() for button in buttons}
     state = {'running': None}
+    # Their own colour sheets have no disabled look, so a greyed-out button looked the same (owner 2026-12-14:
+    # "retranslate selected and remove qa failed mark still look the same while disabled").
+    for button in buttons:
+        if ':disabled' not in button.styleSheet():
+            button.setStyleSheet(button.styleSheet() + DISABLED_BUTTON_STYLE)
 
     def _sync():
         running = any_job_running(owner)
