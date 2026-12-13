@@ -96,6 +96,10 @@ except ImportError:
     _apply_relations_placeholder = None
     warn_missing_relations_placeholder = None
 try:
+    from extract_glossary_from_epub import relations_instruction_active
+except ImportError:
+    relations_instruction_active = None
+try:
     # the settings the prompt builders read (a placeholder preview sets them for its own call)
     from extract_glossary_from_epub import _prompt_env, _prompt_settings
 except ImportError:
@@ -5238,11 +5242,11 @@ def build_minimal_system_prompt(custom_prompt, all_text, min_frequency, max_name
     if _apply_subject_tracking_placeholder is not None:
         _inc_gender_ctx = _prompt_env("GLOSSARY_INCLUDE_GENDER_CONTEXT", "0") == "1"
         system_prompt = _apply_subject_tracking_placeholder(
-            system_prompt, include_gender_context=_inc_gender_ctx
+            system_prompt, include_gender_context=_inc_gender_ctx, mode='minimal'
         )
     # Same rule and text as Balanced/Full: the entry types with gender, empty when none.
     if gender_instruction_text is not None:
-        system_prompt = system_prompt.replace('{gender_instruction}', gender_instruction_text())
+        system_prompt = system_prompt.replace('{gender_instruction}', gender_instruction_text(mode='minimal'))
 
     # Relations Tracker: expand (or strip) {relations_instruction}. Unless the
     # {fields} header already lists the relations field, the column is declared
@@ -5250,6 +5254,9 @@ def build_minimal_system_prompt(custom_prompt, all_text, min_frequency, max_name
     # Minimal asks only with its own "Include Relations Column" toggle on as well.
     relations_sink = None
     _minimal_relations_on = relations_tracking.minimal_tracking_enabled(settings)
+    if _minimal_relations_on and relations_instruction_active is not None:
+        # the placeholder's own conditions (Placeholder Text dialog) too: no instruction, no relations column
+        _minimal_relations_on = relations_instruction_active(True, mode='minimal')
     if _apply_relations_placeholder is not None:
         _rel_uses_fields = '{fields}' in system_prompt or '{fields1}' in system_prompt
         _rel_fields = _minimal_custom_fields()
@@ -5264,7 +5271,7 @@ def build_minimal_system_prompt(custom_prompt, all_text, min_frequency, max_name
         # The example rows of the instruction follow the columns the rows are read with.
         system_prompt = _apply_relations_placeholder(
             system_prompt, enabled=_minimal_relations_on, declare_column=_rel_declare,
-            columns=relations_sink['columns'] if relations_sink else None,
+            columns=relations_sink['columns'] if relations_sink else None, mode='minimal',
         )
 
     # --- {fields1}, {fields}, {entries} placeholder replacement ---
@@ -5309,7 +5316,7 @@ def build_minimal_system_prompt(custom_prompt, all_text, min_frequency, max_name
         from extract_glossary_from_epub import _apply_description_rule_placeholders
         _inc_desc = _prompt_env("GLOSSARY_INCLUDE_DESCRIPTION", "0") == "1"
         system_prompt = _apply_description_rule_placeholders(
-            system_prompt, description_active=_inc_desc
+            system_prompt, description_active=_inc_desc, mode='minimal'
         )
     except Exception as _desc_err:
         print(f"⚠️ Description placeholder expansion failed: {_desc_err}")

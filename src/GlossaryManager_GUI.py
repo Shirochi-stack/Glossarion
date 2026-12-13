@@ -714,11 +714,33 @@ class GlossaryManagerMixin:
         stored = self.config.get(PLACEHOLDER_TEXTS_CONFIG_KEY)
         return {str(k): v for k, v in stored.items() if isinstance(v, str)} if isinstance(stored, dict) else {}
 
-    def _store_placeholder_texts(self, texts):
-        """Config + env at once (the next extraction uses them), then save like the other live toggles."""
-        from extract_glossary_from_epub import PLACEHOLDER_TEXTS_CONFIG_KEY, PLACEHOLDER_TEXTS_ENV
-        self.config[PLACEHOLDER_TEXTS_CONFIG_KEY] = dict(texts)
-        os.environ[PLACEHOLDER_TEXTS_ENV] = json.dumps(dict(texts), ensure_ascii=False)
+    def _stored_placeholder_conditions(self):
+        """{name: [condition, ...]} the user set in the Placeholder Text dialog (stored with the texts)."""
+        from extract_glossary_from_epub import PLACEHOLDER_TEXTS_CONFIG_KEY, stored_placeholder_conditions
+        stored = self.config.get(PLACEHOLDER_TEXTS_CONFIG_KEY)
+        return stored_placeholder_conditions(stored if isinstance(stored, dict) else {})
+
+    def _stored_placeholder_config(self):
+        """What GLOSSARY_PLACEHOLDER_TEXTS carries: the texts and, under PLACEHOLDER_CONDITIONS_KEY, the conditions."""
+        from extract_glossary_from_epub import PLACEHOLDER_CONDITIONS_KEY
+        data = self._stored_placeholder_texts()
+        conditions = self._stored_placeholder_conditions()
+        if conditions:
+            data[PLACEHOLDER_CONDITIONS_KEY] = conditions
+        return data
+
+    def _store_placeholder_texts(self, texts, conditions=None):
+        """Config + env at once (the next extraction uses them), then save like the other live toggles.
+        ``conditions``: {name: [condition, ...]} to store with them (None keeps the stored ones)."""
+        from extract_glossary_from_epub import (PLACEHOLDER_CONDITIONS_KEY, PLACEHOLDER_TEXTS_CONFIG_KEY,
+                                                PLACEHOLDER_TEXTS_ENV)
+        if conditions is None:
+            conditions = self._stored_placeholder_conditions()
+        data = dict(texts)
+        if conditions:
+            data[PLACEHOLDER_CONDITIONS_KEY] = {name: list(items) for name, items in conditions.items()}
+        self.config[PLACEHOLDER_TEXTS_CONFIG_KEY] = data
+        os.environ[PLACEHOLDER_TEXTS_ENV] = json.dumps(data, ensure_ascii=False)
         try:
             self.save_config(show_message=False)
         except Exception:
@@ -740,7 +762,8 @@ class GlossaryManagerMixin:
         from review_dialog import confirm_prompt_profile_action
         items = editable_placeholders()
         defaults = {item['name']: item['default'] for item in items}
-        notes = {item['name']: item['note'] for item in items}
+        default_conditions = {item['name']: item['default_conditions'] for item in items}
+        locked_conditions = {item['name']: item['locked'] for item in items}
         names = [item['name'] for item in items]
 
         dialog = QDialog(parent)
@@ -792,6 +815,29 @@ class GlossaryManagerMixin:
         note.setStyleSheet("color: #9aa0a6; font-size: 9pt;")
         layout.addWidget(note)
 
+        # Conditions (owner 2026-12-13: "conditional placeholder prompt configuration here"): the placeholder is
+        # active while all of them hold; the line under them says whether it is active right now.
+        small_button_style = ("QPushButton { background-color: #2d2d2d; color: white; border: 1px solid #4a5568;"
+                              " border-radius: 3px; padding: 3px 10px; }"
+                              " QPushButton:hover { border-color: #5a9fd4; }")
+        conditions_title = QLabel("Active when all of these hold (no condition: always active):")
+        conditions_title.setObjectName("placeholder_conditions_title")
+        layout.addWidget(conditions_title)
+        condition_rows = QVBoxLayout()
+        condition_rows.setSpacing(4)
+        layout.addLayout(condition_rows)
+        add_row = QHBoxLayout()
+        add_condition_button = QPushButton("➕ Add condition")
+        add_condition_button.setObjectName("placeholder_condition_add_button")
+        add_condition_button.setStyleSheet(small_button_style)
+        add_row.addWidget(add_condition_button)
+        add_row.addStretch()
+        layout.addLayout(add_row)
+        live_status = QLabel()
+        live_status.setObjectName("placeholder_condition_live")
+        live_status.setWordWrap(True)
+        layout.addWidget(live_status)
+
         editor = QTextEdit()
         editor.setObjectName("placeholder_text_editor")
         editor.setAcceptRichText(False)
@@ -821,11 +867,147 @@ class GlossaryManagerMixin:
         layout.addLayout(buttons_row)
 
         # Unsaved edits per placeholder, kept while the dialog is open (switching does not lose them).
-        state = {'name': None, 'drafts': {}, 'closing': False}
+        state = {'name': None, 'drafts': {}, 'condition_drafts': {}, 'closing': False}
 
         def effective(name):
             stored = self._stored_placeholder_texts()
             return stored[name] if name in stored else defaults[name]
+
+        def saved_conditions(name):
+            from extract_glossary_from_epub import placeholder_conditions
+            return placeholder_conditions(name, self._stored_placeholder_conditions())
+
+        def conditions_of(name):
+            """The conditions as the dialog shows them (unsaved ones included)."""
+            return list(state['condition_drafts'].get(name, saved_conditions(name)))
+
+        def all_conditions():
+            return {item_name: conditions_of(item_name) for item_name in names}
+
+        def current_note(name):
+            from extract_glossary_from_epub import placeholder_note
+            return placeholder_note(name, conditions_of(name))
+
+        def condition_options(conditions, entry_types):
+            """(label, condition) for the pickers: the flags, each entry type (and any type a condition names)."""
+            from extract_glossary_from_epub import (CONDITION_LABELS, ENTRY_TYPE_CONDITION,
+                                                    describe_placeholder_condition)
+            from glossary_refinement import _refinement_type_key
+            options = list(CONDITION_LABELS)
+            type_names, keys = [], set()
+            named = [c.lstrip('!')[len(ENTRY_TYPE_CONDITION):] for c in conditions
+                     if c.lstrip('!').startswith(ENTRY_TYPE_CONDITION)]
+            for type_name in list(entry_types or {}) + named:
+                key = _refinement_type_key(type_name)
+                if key not in keys:
+                    keys.add(key)
+                    type_names.append(type_name)
+            for type_name in type_names:
+                options += [ENTRY_TYPE_CONDITION + type_name, '!' + ENTRY_TYPE_CONDITION + type_name]
+            # a stored condition naming a type by another spelling ("surname") keeps its own entry
+            options += [c for c in conditions if c not in options]
+            return [(describe_placeholder_condition(c, label=True), c) for c in options]
+
+        def set_conditions(name, conditions):
+            if conditions == saved_conditions(name):
+                state['condition_drafts'].pop(name, None)
+            else:
+                state['condition_drafts'][name] = list(conditions)
+            state.get('set_note', note.setText)(current_note(name))
+            refresh_status()
+            refresh_live()
+
+        def change_condition(index, value):
+            conditions = conditions_of(state['name'])
+            if 0 <= index < len(conditions) and value:
+                conditions[index] = value
+                set_conditions(state['name'], conditions)
+
+        def remove_condition(index):
+            conditions = conditions_of(state['name'])
+            if 0 <= index < len(conditions):
+                conditions.pop(index)
+                set_conditions(state['name'], conditions)
+                rebuild_conditions()
+
+        def add_condition():
+            conditions = conditions_of(state['name'])
+            entry_types = self._live_glossary_prompt_settings()['GLOSSARY_CUSTOM_ENTRY_TYPES']
+            def opposite(value):
+                return value[1:] if value.startswith('!') else '!' + value
+            unused = [value for _label, value in condition_options(conditions, entry_types)
+                      if value not in conditions and opposite(value) not in conditions]
+            if unused:
+                set_conditions(state['name'], conditions + [unused[0]])
+                rebuild_conditions()
+
+        def rebuild_conditions():
+            while condition_rows.count():
+                widget = condition_rows.takeAt(0).widget()
+                if widget is not None:
+                    widget.hide()
+                    widget.deleteLater()
+            name = state['name']
+            conditions = conditions_of(name)
+            options = condition_options(conditions, self._live_glossary_prompt_settings()['GLOSSARY_CUSTOM_ENTRY_TYPES'])
+            for index, condition in enumerate(conditions):
+                row = QWidget()
+                row.setObjectName("placeholder_condition_row")
+                row_layout = QHBoxLayout(row)
+                row_layout.setContentsMargins(0, 0, 0, 0)
+                picker = QComboBox()
+                picker.setObjectName("placeholder_condition_combo")
+                picker.setMinimumWidth(320)
+                self._style_glossary_profile_combo(picker)
+                for label, value in options:
+                    picker.addItem(label, value)
+                picker.setCurrentIndex(max(picker.findData(condition), 0))
+                row_layout.addWidget(picker)
+                if condition in locked_conditions[name]:
+                    picker.setEnabled(False)
+                    picker.setToolTip("Always required: the relations column is only read while the Relations "
+                                      "Tracker is on.")
+                else:
+                    picker.currentIndexChanged.connect(
+                        lambda _index, i=index, box=picker: change_condition(i, box.currentData()))
+                    remove = QPushButton("✕")
+                    remove.setObjectName("placeholder_condition_remove_button")
+                    remove.setToolTip("Remove this condition")
+                    remove.setStyleSheet(small_button_style)
+                    remove.clicked.connect(lambda _checked=False, i=index: remove_condition(i))
+                    row_layout.addWidget(remove)
+                row_layout.addStretch()
+                condition_rows.addWidget(row)
+
+        def refresh_live():
+            """Whether each placeholder is active right now (Glossary Manager's live settings, unsaved conditions
+            included): the selected one in words under its conditions, the inactive ones greyed in the list."""
+            from extract_glossary_from_epub import (REFINEMENT_ONLY_PLACEHOLDERS, describe_placeholder_condition,
+                                                    placeholder_condition_status)
+            try:
+                settings = self._live_glossary_prompt_settings()
+            except Exception:
+                return
+            parts = []
+            for index in range(combo.count()):
+                item_name = combo.itemData(index)
+                modes = ((("Glossary Refinement", 'balanced'),) if item_name in REFINEMENT_ONLY_PLACEHOLDERS
+                         else (("Balanced/Full", 'balanced'), ("Minimal", 'minimal')))
+                results = [(label, placeholder_condition_status(item_name, mode=mode, settings=settings,
+                                                                conditions=conditions_of(item_name)))
+                           for label, mode in modes]
+                active_somewhere = any(active for _label, (active, _unmet) in results)
+                combo.setItemData(index, QColor('#ffffff' if active_somewhere else '#808080'), Qt.ForegroundRole)
+                if item_name == state['name']:
+                    for label, (active, unmet) in results:
+                        if active:
+                            parts.append(f"{label}: active")
+                        else:
+                            missing = ", ".join(describe_placeholder_condition(c, label=True) for c in unmet)
+                            parts.append(f"{label}: inactive (not met: {missing})")
+                    live_status.setStyleSheet("color: %s; font-size: 9pt;"
+                                              % ('#6fcf97' if active_somewhere else '#f2a65a'))
+            live_status.setText("Right now: " + " · ".join(parts))
 
         def remember():
             name = state['name']
@@ -844,7 +1026,9 @@ class GlossaryManagerMixin:
             stored = name in self._stored_placeholder_texts()
             text = editor.toPlainText()
             label = "Edited" if stored else "Default text"
-            if text != effective(name):
+            if saved_conditions(name) != default_conditions[name]:
+                label += ", edited conditions"
+            if text != effective(name) or name in state['condition_drafts']:
                 label += " (unsaved changes)"
             status.setText(label)
 
@@ -855,8 +1039,10 @@ class GlossaryManagerMixin:
                 editor.setPlainText(state['drafts'].get(name, effective(name)))
             finally:
                 editor.blockSignals(False)
-            state.get('set_note', note.setText)(notes[name])
+            state.get('set_note', note.setText)(current_note(name))
+            rebuild_conditions()
             refresh_status()
+            refresh_live()
 
         def on_select(index):
             if index < 0:
@@ -872,9 +1058,16 @@ class GlossaryManagerMixin:
                 texts.pop(name, None)
             else:
                 texts[name] = text
-            self._store_placeholder_texts(texts)
+            conditions = self._stored_placeholder_conditions()
+            if conditions_of(name) == default_conditions[name]:
+                conditions.pop(name, None)
+            else:
+                conditions[name] = conditions_of(name)
+            self._store_placeholder_texts(texts, conditions)
             state['drafts'].pop(name, None)
+            state['condition_drafts'].pop(name, None)
             refresh_status()
+            refresh_live()
             from qt_widget_helpers import flash_saved
             flash_saved(buttons['save'])  # green "Saved!" and the Windows sound, like the Multi API Key Manager
 
@@ -884,14 +1077,17 @@ class GlossaryManagerMixin:
             name = state['name']
             if not confirm_prompt_profile_action(
                     dialog, "Placeholder Text",
-                    f"Reset {{{name}}} to the built-in default text?\n\n"
-                    "Your saved text and any unsaved changes for this placeholder will be removed."):
+                    f"Reset {{{name}}} to the built-in default text and conditions?\n\n"
+                    "Your saved text and conditions and any unsaved changes for this placeholder will be removed."):
                 return
             texts = self._stored_placeholder_texts()
-            if name in texts:
-                texts.pop(name)
-                self._store_placeholder_texts(texts)
+            conditions = self._stored_placeholder_conditions()
+            if name in texts or name in conditions:
+                texts.pop(name, None)
+                conditions.pop(name, None)
+                self._store_placeholder_texts(texts, conditions)
             state['drafts'].pop(name, None)
+            state['condition_drafts'].pop(name, None)
             load(name)
             from qt_widget_helpers import flash_saved
             flash_saved(buttons['reset'], text="✅ Reset!")
@@ -899,22 +1095,24 @@ class GlossaryManagerMixin:
         def reset_all():
             if not confirm_prompt_profile_action(
                     dialog, "Placeholder Text",
-                    f"Reset all {len(names)} placeholder texts to their built-in defaults?\n\n"
-                    "Every saved text and every unsaved change in this window will be removed."):
+                    f"Reset all {len(names)} placeholder texts and conditions to their built-in defaults?\n\n"
+                    "Every saved text and condition and every unsaved change in this window will be removed."):
                 return
-            if self._stored_placeholder_texts():
-                self._store_placeholder_texts({})
+            if self._stored_placeholder_texts() or self._stored_placeholder_conditions():
+                self._store_placeholder_texts({}, {})
             state['drafts'].clear()
+            state['condition_drafts'].clear()
             load(state['name'])
             from qt_widget_helpers import flash_saved
             flash_saved(buttons['reset_all'], text="✅ All Reset!")
 
         def may_close():
             remember()
-            if state['drafts'] and not confirm_prompt_profile_action(
+            if (state['drafts'] or state['condition_drafts']) and not confirm_prompt_profile_action(
                     dialog, "Placeholder Text", "Discard the unsaved placeholder text changes?"):
                 return False
             state['drafts'].clear()
+            state['condition_drafts'].clear()
             return True
 
         def close_dialog():
@@ -940,8 +1138,19 @@ class GlossaryManagerMixin:
         buttons['reset'].clicked.connect(lambda _checked=False: reset())
         buttons['reset_all'].clicked.connect(lambda _checked=False: reset_all())
         buttons['close'].clicked.connect(lambda _checked=False: close_dialog())
+        add_condition_button.clicked.connect(lambda _checked=False: add_condition())
+        # Glossary Manager settings change while the dialog is open: keep "Right now" and the grey items current.
+        live_timer = QTimer(dialog)
+        live_timer.timeout.connect(lambda: refresh_live() if dialog.isVisible() else None)
+        live_timer.start(1500)
         dialog.reject = close_dialog  # Esc
         dialog.closeEvent = close_event  # the title bar's X
+        dialog.placeholder_condition_rows = condition_rows
+        dialog.placeholder_add_condition_button = add_condition_button
+        dialog.placeholder_live_status = live_status
+        dialog.placeholder_conditions_now = lambda: conditions_of(state['name'])
+        dialog.placeholder_refresh_live = refresh_live
+        state['all_conditions'] = all_conditions
         dialog.reload_placeholder_texts = reload_placeholder_texts
         dialog.placeholder_combo = combo
         dialog.placeholder_editor = editor
@@ -1009,7 +1218,7 @@ class GlossaryManagerMixin:
             'GLOSSARY_ENABLE_RELATIONS_TRACKER': self._relations_tracker_enabled(),
             'GLOSSARY_MINIMAL_INCLUDE_RELATIONS': self._minimal_relations_enabled(),
             'GLOSSARY_RELATIONS_FIELD': self._relations_field_name(),
-            'GLOSSARY_PLACEHOLDER_TEXTS': self._stored_placeholder_texts(),
+            'GLOSSARY_PLACEHOLDER_TEXTS': self._stored_placeholder_config(),
             'GLOSSARY_MIN_FREQUENCY': text_of(('glossary_min_frequency_entry',), 'glossary_min_frequency', '2'),
             'GLOSSARY_MAX_NAMES': text_of(('glossary_max_names_entry',), 'glossary_max_names', '50'),
             'GLOSSARY_MAX_TITLES': text_of(('glossary_max_titles_entry',), 'glossary_max_titles', '30'),
@@ -1122,6 +1331,9 @@ class GlossaryManagerMixin:
             settings = self._live_glossary_prompt_settings()
             texts = dict(settings['GLOSSARY_PLACEHOLDER_TEXTS'])
             texts[state['name']] = editor.toPlainText()  # unsaved edits included
+            if 'all_conditions' in state:  # and the conditions as the dialog shows them
+                from extract_glossary_from_epub import PLACEHOLDER_CONDITIONS_KEY
+                texts[PLACEHOLDER_CONDITIONS_KEY] = state['all_conditions']()
             settings['GLOSSARY_PLACEHOLDER_TEXTS'] = texts
             settings.update(mode_settings or {})
             return settings
@@ -8025,10 +8237,12 @@ Do not stop after the glossary."""
             "<tr><td><b>{entries}</b></td><td>comma-separated active refinement entry types.</td></tr>"
             "<tr><td><b>{chunk_index}</b></td><td>current refinement chunk number.</td></tr>"
             "<tr><td><b>{total_chunks}</b></td><td>total chunks for this entry type.</td></tr>"
-            "<tr><td><b>{surname_tracking_instruction}</b></td><td>the Character &amp; Surname Tracking rule, while an "
-            "enabled Surnames entry type exists; its line is removed otherwise.</td></tr>"
+            "<tr><td><b>{surname_tracking_instruction}</b></td><td>the Character &amp; Surname Tracking rule, while its "
+            "conditions hold (built in: an enabled Surnames entry type exists); its line is removed otherwise.</td></tr>"
             "</table></qt>"
         )
+        # right-click: Copy / Select All in readable white and "Edit placeholder text…", as on the other prompts
+        self._attach_placeholder_text_menu(placeholder_line)
         self._link_glossary_refinement_placeholders(placeholder_line)
         prompt_layout.addWidget(placeholder_line)
 
