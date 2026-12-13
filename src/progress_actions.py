@@ -75,6 +75,7 @@ from progress_core import (
     _sync_parent_chunk_qa_summary,
     mutate_progress,
     progress_entry_has_qa_mark,
+    progress_write_refusal,
 )
 from sdlxliff_review_core import _sdlxliff_machine_translation_path
 from sdlxliff_sidecar_writer import _reset_sdlxliff_target_for_manual_retranslation
@@ -1978,7 +1979,8 @@ def plan_retranslation(book, rows, settings=None, *, owner=None):
     ``progress_core.BookProgress``.  ``settings``: ``{'manual_editing': bool}`` (the
     Progress Manager's "Manual editing" toggle).  Returns a ``RetranslationPlan``
     carrying the guard refusals and the confirmation copy exactly as the desktop
-    shows them.
+    shows them.  While the owner runs any job the plan is refused
+    (``progress_core.progress_write_refusal``): the job would overwrite the reset.
     """
     self, data = _retranslation_book(book, owner)
     settings = settings if isinstance(settings, dict) else {}
@@ -1987,6 +1989,11 @@ def plan_retranslation(book, rows, settings=None, *, owner=None):
         return bool(settings.get('manual_editing'))
 
     plan = RetranslationPlan()
+    job_refusal = progress_write_refusal(self)
+    if job_refusal is not None:
+        plan.mode = 'refused'
+        plan.refusal = job_refusal
+        return plan
     selected_chapters = _retranslation_rows(data, rows)
     if not selected_chapters:
         plan.mode = 'refused'
@@ -3091,7 +3098,7 @@ def prepare_single_qa_resolution(owner, data, display_info):
 
     Refuses (nothing changes) when the entry no longer has a raw foreign-text QA
     issue (``refresh`` is True: the desktop re-reads the view), when the source file
-    is missing, or while a translation or glossary thread runs.  Otherwise sets the
+    is missing, or while any job runs (``progress_write_refusal``).  Otherwise sets the
     owner's run state exactly like the desktop (``_single_qa_resolution_request``,
     ``selected_files = [source]``, ``current_file_index = 0``, and clears
     ``_metadata_only_run`` / ``_single_chapter_filter`` / ``_force_stream_all``);
@@ -3131,18 +3138,11 @@ def prepare_single_qa_resolution(owner, data, display_info):
         )
         return outcome
     self = owner
-    if (
-        getattr(self, 'translation_thread', None)
-        and self.translation_thread.is_alive()
-    ) or (
-        getattr(self, 'glossary_thread', None)
-        and self.glossary_thread.is_alive()
-    ):
-        outcome['refusal'] = (
-            'info',
-            "Process Running",
-            "Wait for the current translation or glossary process to finish first.",
-        )
+    # Any running job (the Stop buttons' state, owner 2026-12-13), not only a
+    # translation or glossary thread: progress_core.progress_write_refusal.
+    job_refusal = progress_write_refusal(self)
+    if job_refusal is not None:
+        outcome['refusal'] = job_refusal
         return outcome
 
     self._single_qa_resolution_request = _partial_b_request(

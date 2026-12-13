@@ -4557,3 +4557,24 @@ the self-test suite `background` (`ci/android_smoke.sh` presses HOME while it wa
 - **Parity.** `test_glossary_progress_dialog_matches_frozen_desktop` / `..._actions_match_frozen_desktop` compare
   the frozen dialog with the Glossary page (`dialog._glossary_progress_dialog` is the page): rows, colours, labels
   and progress writes are unchanged.
+
+## Progress Manager writes refused while a job runs (2026-12-13, desktop and mobile)
+
+- **Why.** A running translation keeps `translation_progress.json` in memory (`TransateKRtoEN.ProgressManager.prog`)
+  and saves it whole every few seconds without re-reading the file, so a Progress Manager write made during the run
+  was overwritten (owner: "when "retranslate selected" is used during translation. the progress file undos my
+  change"). Owner decision: "tie it to the entire PySide6 stop logic, and the FletUI job process".
+- **Change.** `progress_core.progress_write_refusal(owner)` refuses with `("info", "Process Running",
+  PROCESS_RUNNING_MESSAGE)` while `owner._is_any_process_running()` is true: on desktop the main window's own method
+  (the Stop buttons' state: translation, glossary extraction, QA scan, EPUB / PDF, multi-instance runs, Interactive
+  Images); on mobile the Book page's `ProgressOwner`, whose `job_running` is the job service's `any_busy` (a job of
+  any instance). Refused: Retranslate Selected / Reset TTS (`plan_retranslation`), Restore In Progress, Remove
+  Pending Mark, Remove QA Failed Mark, Remove refinement status, Delete Audio File, Resolve QA issue (LLM-token,
+  image and Partial.b: `prepare_single_qa_resolution`), Insert Missing Image, the image-folder Mark as Skipped /
+  Delete Selected, Image Order, and the Glossary Progress Mark as Completed / Remove from progress. Not refused: the
+  view's automatic cleanup merges (`_commit_view_progress`), Do not skip (a config write) and every read-only action.
+- **Parity.** The frozen preflight refused only while `translation_thread` / `glossary_thread` was alive, with "Wait
+  for the current translation or glossary process to finish first."; `test_qa_resolution_desktop_matches_frozen`
+  ("busy") now gives the host the window's `_is_any_process_running` and expects the new message text, everything
+  else unchanged. Harness hosts without `_is_any_process_running` are idle, so the other frozen comparisons are
+  unaffected.

@@ -825,6 +825,80 @@ def test_real_retranslate_plan_then_job_resets_the_workspace(real_env):
     retranslate_kind.discard(pm.retranslate_spec(service, book, vm).params["plan"])
 
 
+def test_real_progress_writes_are_refused_while_a_job_runs(real_env, tmp_path):
+    """Owner 2026-12-13 ("tie it to ... the FletUI job process"): while a job of any instance runs (a translation,
+    a glossary extraction, a QA scan...), the shared refusal stops every Progress Manager write: Retranslate, the row
+    actions, the image-folder writes and the glossary progress writes. Idle: they plan as before."""
+    if _real_core("progress_core", "progress_write_refusal") is None:
+        pytest.skip("progress_core.progress_write_refusal not in this tree")
+    import progress_core as real_pc
+    from glossarion_mobile.ui.library import progress_model as pm
+
+    refused = ("info", "Process Running", real_pc.PROCESS_RUNNING_MESSAGE)
+    service = real_env["service"]
+    ws = real_env["ws"]
+    jobs = types.SimpleNamespace(any_busy=False, busy=False)
+    service.jobs = jobs
+    asyncio.run(service.refresh())
+    book = service.snapshot.in_progress[0]
+    view = pm.load_progress_view(service, book)
+    done = next(r for r in view.rows if r.status == "completed")
+    qa_row = next(r for r in view.rows if r.status == "qa_failed")
+    before = _tree(ws), (ws / "translation_progress.json").read_bytes()
+    for kind in ("translation", "glossary", "qa_scan"):   # the job service only knows "a job runs"
+        jobs.any_busy = True
+        assert view.state.owner._is_any_process_running(), kind
+        assert pm.jobs_running(service) and pm.write_refusal(service) == refused
+        vm = pm.plan_retranslation(service, view, [done])
+        assert vm.mode == "refused" and vm.refusal == refused
+        for action in sorted(pm.WRITE_ACTIONS):
+            plan = pm.plan_action(service, view, action, [qa_row])
+            assert plan.refusal == real_pc.PROCESS_RUNNING_MESSAGE, action
+            assert plan.extra == {"refusal_title": "Process Running"} and not plan.targets
+        assert pm.plan_action(service, view, "do_not_skip", [qa_row]).refusal != real_pc.PROCESS_RUNNING_MESSAGE
+        image_view = pm.ImageFolderView(state={"folder_path": str(tmp_path)})
+        assert pm.image_folder_action(service, image_view, "delete", []) == ("Process Running",
+                                                                             real_pc.PROCESS_RUNNING_MESSAGE)
+        glossary = pm.GlossaryView(state=types.SimpleNamespace())
+        for action in ("mark_completed", "remove"):
+            assert pm.run_glossary_action(service, glossary, action, []) == {"changed": False, "refusal": refused}
+    assert (_tree(ws), (ws / "translation_progress.json").read_bytes()) == before   # nothing was written
+    jobs.any_busy = False
+    jobs.busy = True    # a service without any_busy would answer from busy; this one has any_busy (False)
+    assert not view.state.owner._is_any_process_running() and pm.write_refusal(service) is None
+    vm = pm.plan_retranslation(service, view, [done])
+    assert vm.mode == "retranslate" and vm.refusal is None
+    plan = pm.plan_action(service, view, "remove_qa", [qa_row])
+    assert plan.refusal is None and plan.count == 1
+    retranslate_kind.discard(pm.retranslate_spec(service, book, vm).params["plan"])
+
+
+@needs_flet
+def test_glossary_tab_write_actions_wait_while_a_job_runs():
+    """The Glossary tab's Mark as Completed / Remove from progress are off (the shared refusal as the reason) while a
+    job runs; the read-only footnote / summary stay available."""
+    real_pc = _real_core("progress_core", "progress_write_refusal")
+    if real_pc is None:
+        pytest.skip("progress_core.progress_write_refusal not in this tree")
+    from glossarion_mobile.ui.library import progress_model as pm
+    from glossarion_mobile.ui.library.glossary_tab import GlossaryTab
+
+    gpc = _module("glossary_progress_core", mark_glossary_completed=lambda m, t: {"changed": True},
+                  remove_glossary_progress=lambda m, t: {"changed": True},
+                  glossary_footnotes=lambda m, i: {}, write_glossary_summary=lambda m: ("", ""))
+    jobs = types.SimpleNamespace(any_busy=True)
+    service = FakeService({"glossary_progress_core": gpc, "progress_core": real_pc}, jobs=jobs)
+    tab = GlossaryTab.__new__(GlossaryTab)
+    tab.page = types.SimpleNamespace(service=service)
+    rows = [pm.GlossaryRowVM(key="gp-1", kind="chapter", status="failed", icon="❌", label="Failed", title="Ch.1")]
+    tab.view = pm.GlossaryView(path="Book_glossary_progress.json", rows=tuple(rows), state=object())
+    for action in ("mark_completed", "remove"):
+        assert tab._reason(action, rows) == real_pc.PROCESS_RUNNING_MESSAGE, action
+    assert tab._reason("footnote", rows) is None and tab._reason("summary", rows) is None
+    jobs.any_busy = False
+    assert tab._reason("mark_completed", rows) is None and tab._reason("remove", rows) is None
+
+
 class InlineJobs:
     """Runs a submitted U7 job inline when asked, then delivers its terminal transition."""
 
@@ -1331,9 +1405,14 @@ def test_chapters_tab_resolve_qa_runs_a_partial_b_job_unless_busy(tmp_path, u7_k
         tab.view = view
         jobs.busy = True
         assert await tab.run_action("resolve_qa", [row]) is None
+        # owner 2026-12-13: the shared refusal text (progress_core.PROCESS_RUNNING_MESSAGE), any job
         assert tab.last_message == ("Process Running",
-                                    "Wait for the current translation or glossary process to finish first.")
+                                    "Wait for the running job to finish (or stop it) first. "
+                                    "It saves its own copy of the progress and would undo this change.")
         jobs.busy = False
+        jobs.any_busy = True   # a job of another instance runs: refused too
+        assert await tab.run_action("resolve_qa", [row]) is None and not service.submitted
+        jobs.any_busy = False
         job_id = await tab.run_action("resolve_qa", [row])
         spec = service.submitted[-1]
         assert job_id == "job1" and spec.kind == "resolve_qa" and spec.params["request"] == request

@@ -598,6 +598,28 @@ def test_glossary_progress_actions_match_frozen_desktop(action, gp_fixture, tmp_
     assert results[1][2] == (legacy_rows, legacy_labels)
 
 
+@pytest.mark.parametrize("action", sorted(GP_ACTIONS))
+def test_glossary_progress_actions_are_refused_while_a_job_runs(action, gp_fixture, tmp_path):
+    """Owner 2026-12-13 ("tie it to the entire PySide6 stop logic"): while the window runs any job (its Stop
+    buttons' _is_any_process_running) Mark as Completed / Remove from progress write nothing and say why."""
+    label, rows = GP_ACTIONS[action]
+    work, host, data, gp_dialog = _open_gp(pl.current_rg(), gp_fixture, tmp_path / "busy")
+    host._is_any_process_running = lambda: True
+    gp_file = work / "out" / "Glossary" / "Book" / "Book_glossary_progress.json"
+    before = gp_file.read_bytes()
+    pl.MESSAGES.clear()
+    assert _gp_context_action(gp_dialog, label, rows)
+    pl.pump(30, timeout=0.8)
+    assert gp_file.read_bytes() == before
+    assert list(pl.MESSAGES) == [("info", "Process Running", pc.PROCESS_RUNNING_MESSAGE)]
+    host._is_any_process_running = lambda: False   # idle: the write goes ahead
+    assert _gp_context_action(gp_dialog, label, rows)
+    pl.pump(30, until=lambda: gp_file.read_bytes() != before, timeout=5)
+    assert gp_file.read_bytes() != before
+    gp_dialog.hide()
+    data["dialog"].hide()
+
+
 # ===========================================================================
 # Tier C: the extractor's lock
 # ===========================================================================

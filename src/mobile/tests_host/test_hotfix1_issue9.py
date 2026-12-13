@@ -680,7 +680,7 @@ class _Backend:
 
 
 @needs_flet
-def test_retranslate_queued_behind_a_job_says_so_then_resets_the_row(real_env, tmp_path):
+def test_retranslate_is_refused_while_a_job_runs_then_resets_the_row(real_env, tmp_path):
     _needs_cores()
     from glossarion_mobile import job_kinds
     from glossarion_mobile.services.jobs import JobService, JobSpec
@@ -722,17 +722,24 @@ def test_retranslate_queued_behind_a_job_says_so_then_resets_the_row(real_env, t
             await phone.long_press(ch.controls[done.key])
             assert ch.selecting and ch.bulk_bar.control.visible
             await phone.bulk(ch, "retranslate")
-            await phone.confirm("Confirm Retranslation")
-            # queued behind the compile: said at once (the strip still shows the compile)
-            queued = await phone.note(1)
-            assert queued.message == "Queued: resetting 1 row(s) for retranslation · runs after the current job"
-            assert queued.action == "Jobs" and callable(queued.on_action)
-            _assert_snackbar_shown(phone, queued)
-            assert not ch.selecting and not ch.bulk_bar.control.visible
-            assert queued.screen["rows"][done.key] == "✅ Completed"  # nothing reset yet: the job waits
-            assert phone.row_status(done.key) == "✅ Completed"
-            start = len(phone.conn.messages)
+            # Owner 2026-12-13 ("tie it to the entire PySide6 stop logic, and the FletUI job process"): while a
+            # job runs, Retranslate is refused (a running job would undo the reset) instead of queueing behind it
+            refused = await phone.note(1)
+            assert refused.message == ("Wait for the running job to finish (or stop it) first. "
+                                       "It saves its own copy of the progress and would undo this change.")
+            _assert_snackbar_shown(phone, refused)
+            assert ch.last_message == ("Process Running", refused.message)
+            assert phone.row_status(done.key) == "✅ Completed"  # nothing reset, nothing queued
+            assert [s.spec.kind for s in jobs.view().queue] == []
             release.set()
+            assert await _until(lambda: screen.job is None and not screen.strip_job.visible)
+            await phone.settle()
+            # the job ended: the same Retranslate goes ahead
+            ch.last_message = None
+            assert ch.selecting and ch.bulk_bar.control.visible
+            start = len(phone.conn.messages)
+            await phone.bulk(ch, "retranslate")
+            await phone.confirm("Confirm Retranslation")
             # the reset ran: the refreshed rows are the result (the desktop "Success" box is not shown, owner
             # 2026-11-18: no pop-up for what the screen shows)
             await _assert_refreshed(phone, start, done.key, "❓ Pending", chip_texts=expected)

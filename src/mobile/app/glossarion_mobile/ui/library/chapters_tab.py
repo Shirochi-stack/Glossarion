@@ -78,9 +78,10 @@ EMPTY_BODY = "Start a translation to see chapter progress."
 RETRANSLATE_TITLE = "Retranslate chapter"
 ALREADY_RUNNING = "A translation is already running.\nPlease wait for it to finish (or stop it) first."
 UNTRACKED_STATUSES = ("", "not_translated")  # rows with no progress entry to reset
-# Desktop _start_single_progress_qa_resolution / prepare_single_qa_resolution "Process Running"
+# progress_core.progress_write_refusal (PROCESS_RUNNING_TITLE / _MESSAGE): any job runs (owner 2026-12-13)
 PROCESS_RUNNING_TITLE = "Process Running"
-PROCESS_RUNNING = "Wait for the current translation or glossary process to finish first."
+PROCESS_RUNNING = ("Wait for the running job to finish (or stop it) first. "
+                   "It saves its own copy of the progress and would undo this change.")
 RETRANSLATE_FAILED = "Retranslation Reset Failed"
 #: The desktop result-box title of an action that did what it was asked: the reloaded rows / grid show it, so
 #: no message (owner 2026-11-18: no pop-up for what the screen already shows); a warning or "nothing changed"
@@ -468,6 +469,10 @@ class ChaptersTab:
         if not items:
             self.ctx.say("Please select at least one image to mark as skipped." if action == "mark_skipped"
                          else "Please select at least one file.")
+            return None
+        refusal = pm.write_refusal(self.page.service)
+        if refusal is not None:  # a running job would undo the change (the shared refusal, owner 2026-12-13)
+            self.show_message(str(refusal[1]), str(refusal[2]))
             return None
         copy_text = image_confirm_copy(action, items)
         if copy_text is None:
@@ -1691,11 +1696,8 @@ class ChaptersTab:
         return getattr(self.page, "job", None) is not None
 
     def _jobs_busy(self) -> bool:
-        jobs = getattr(self.page.service, "jobs", None)
-        busy = getattr(jobs, "busy", False) if jobs is not None else False
-        if callable(busy):
-            busy = busy()
-        return bool(busy)
+        """A job of any instance runs (``progress_model.jobs_running``)."""
+        return pm.jobs_running(self.page.service)
 
     def show_message(self, title: str, message: str) -> Any:
         """A desktop message box: short texts as a snackbar, long ones in a sheet."""
