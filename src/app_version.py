@@ -1,4 +1,4 @@
-﻿# Central application version metadata.
+# Central application version metadata.
 #
 # Bump APP_VERSION here; GUI titles, startup logs, splash text, and PyInstaller
 # spec APP_NAME values read from this module.
