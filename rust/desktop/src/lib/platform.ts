@@ -28,6 +28,12 @@ export function getRemoteConfig(): RemoteConfig {
   };
 }
 
+/** Forget a stored remote engine (URL, token, switch): the app then uses its built-in engine. */
+export function clearRemoteConfig(): void {
+  if (typeof localStorage === "undefined") return;
+  for (const key of [REMOTE_ENABLED_KEY, REMOTE_URL_KEY, REMOTE_TOKEN_KEY]) localStorage.removeItem(key);
+}
+
 export function setRemoteConfig(cfg: RemoteConfig): void {
   if (typeof localStorage === "undefined") return;
   localStorage.setItem(REMOTE_ENABLED_KEY, cfg.enabled ? "1" : "0");
@@ -45,9 +51,17 @@ export const isMac = (): boolean =>
 
 export const isMacTauri = (): boolean => isTauri() && isMac();
 
+/**
+ * Remote mode is off in the desktop app: its CSP only lets the webview reach 127.0.0.1, so a
+ * remote URL could never connect and every launch would stop at "Can't reach the engine".
+ * Browser-tab development (`npm run dev` against `glossarion-server`) keeps it.
+ */
+export const remoteModeAvailable = (): boolean => !isTauri();
+
 export async function getConnection(): Promise<Connection> {
+  if (!remoteModeAvailable()) clearRemoteConfig();
   const remote = getRemoteConfig();
-  if (remote.enabled && remote.url) {
+  if (remoteModeAvailable() && remote.enabled && remote.url) {
     return {
       baseUrl: remote.url.replace(/\/$/, ""),
       token: remote.token,

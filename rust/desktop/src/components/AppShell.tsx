@@ -5,7 +5,8 @@ import {
   ScanSearch, Search, Settings, Sun, User,
 } from "lucide-react";
 import type { ComponentType } from "react";
-import { isMacTauri, setMinimizeToTray, subscribeMenuActions } from "../lib/platform";
+import { clearRemoteConfig, getRemoteConfig, isMacTauri, setMinimizeToTray, subscribeMenuActions } from "../lib/platform";
+import { UpdateBanner, useUpdates } from "../features/updates/UpdatePanel";
 import { CommandPalette } from "../features/command-palette/CommandPalette";
 import { EpubStudioWorkspace } from "../features/epub-studio/EpubStudioWorkspace";
 import { GlossaryWorkspace } from "../features/glossary/GlossaryWorkspace";
@@ -118,7 +119,17 @@ export function AppShell() {
       <div className="flex h-full flex-col items-center justify-center gap-3" role="alert">
         <div className="text-[15px] font-semibold tracking-tight">Can't reach the Glossarion engine</div>
         <div className="max-w-md text-center text-[13px] text-muted">{error}</div>
-        <button onClick={() => void init()} className="rounded-[7px] bg-accent px-4 py-1.5 text-[13px] font-medium text-[var(--accent-fg)]">Retry</button>
+        <div className="flex items-center gap-2">
+          <button onClick={() => void init()} className="rounded-[7px] bg-accent px-4 py-1.5 text-[13px] font-medium text-[var(--accent-fg)]">Retry</button>
+          {(getRemoteConfig().enabled || getRemoteConfig().url) && (
+            <button
+              onClick={() => { clearRemoteConfig(); void init(); }}
+              className="rounded-[7px] border border-hairline px-4 py-1.5 text-[13px] font-medium text-fg hover:bg-[var(--hairline)]"
+            >
+              Use the built-in engine
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -148,7 +159,7 @@ export function AppShell() {
       >
         <div className="mb-3 flex items-center justify-between px-2 pt-1" data-tauri-drag-region>
           <span className="text-[15px] font-semibold tracking-[-0.025em] text-fg" data-tauri-drag-region>
-            Glossarion
+            Glossarion Rust
           </span>
           <button
             aria-label="Command Palette"
@@ -208,6 +219,7 @@ export function AppShell() {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
+        <UpdateBanner onOpen={() => { useUpdates.getState().setAboutOpen(true); setWorkspace("settings"); }} />
         <div className="min-h-0 flex-1">
           {workspace === "translate" ? (
             <TranslateWorkspace />

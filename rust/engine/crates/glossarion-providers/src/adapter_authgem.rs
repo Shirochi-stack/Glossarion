@@ -127,13 +127,7 @@ fn authgem_profile_dir(manifest: &ProviderManifest) -> PathBuf {
     let base = manifest
         .auth_dir
         .clone()
-        .or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .ok()
-                .map(|h| PathBuf::from(h).join(".glossarion"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(crate::paths::data_dir_or_temp);
     base.join("authgem_chrome_profile")
 }
 

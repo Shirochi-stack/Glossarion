@@ -1,0 +1,432 @@
+# Glossarion Rust (experimental): the Tauri v2 + React desktop app in rust/ (rust/desktop, linking the Rust
+# engine workspace rust/engine by path) built for Windows, macOS and Linux. An experimental alternative desktop
+# app; the PySide6 GUI stays Glossarion's main desktop app. Modelled on build-flet-mini.yml.
+#
+#   prepare --+-- test (engine cargo tests, frontend typecheck + build + vitest)
+#             +-- windows (windows-latest) -------------------+
+#             +-- macos (macos-26, universal arm64 + x86_64) --+-- update-release (v* tags only)
+#             +-- linux (ubuntu-22.04, AppImage, xvfb smoke) --+
+#
+# The app carries Glossarion's version (src/app_version.py); rust/desktop/scripts/sync-version.mjs writes it
+# into package.json, tauri.conf.json and the Cargo.toml files before each build. Release files:
+#
+#   R_Glossarion_Rust_v<ver>_Windows_x64.zip   artifact R_Glossarion-Rust-Windows (one top folder: the exe;
+#                                              WebView2 comes with Windows 10/11)
+#   R_Glossarion_Rust_v<ver>_MAC.dmg           artifact R_Glossarion-Rust-MAC (universal .app)
+#   R_Glossarion_Rust_v<ver>_Linux.zip         artifact R_Glossarion-Rust-Linux (the AppImage, glibc 2.35+)
+#
+# A dispatch with rebuild N (1-99) names the files R_Glossarion_Rust_v<ver>_hotfixN_<platform> (the owner's
+# hotfix convention, as Flet Mini) and builds N into the app (GLOSSARION_RUST_HOTFIX), so its own updater
+# (src-tauri/src/updater.rs + engine/crates/glossarion-update) offers newer hotfixes of the same release.
+# The PySide updater (update_core._is_rust_asset) and the Flet Mini updater never offer these files.
+#
+# Triggers: a v* tag push and a manual dispatch (rebuild, targets), as Flet Mini and Mobile, plus pull requests
+# that touch rust/ or this file (every platform builds; nothing is uploaded to a release).
+# This workflow never creates a release. On a v* tag push its update-release job attaches the files to the
+# release that already exists for that tag (.github/actions/update-tag-release); without one it uploads
+# nothing. Every run keeps the files as run artifacts for 7 days.
+
+name: Build Glossarion Rust (experimental)
+
+on:
+  push:
+    tags:
+      - 'v*'  # build, then update that tag's existing release
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/build-rust.yml'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Same-version rebuild counter (0-99; hotfix1 = 1, files named _hotfix1)
+        type: string
+        default: '0'
+      targets:
+        description: Desktop platforms to build
+        type: choice
+        options: [all, windows, macos, linux]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  NODE_VERSION: '22'
+
+jobs:
+  # ==========================================================================
+  # prepare: version (src/app_version.py), hotfix number, file names, targets
+  # ==========================================================================
+  prepare:
+    name: Prepare (version, file names)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build_version: ${{ steps.meta.outputs.build_version }}
+      hotfix: ${{ steps.meta.outputs.hotfix }}
+      windows_asset: ${{ steps.meta.outputs.windows_asset }}
+      macos_asset: ${{ steps.meta.outputs.macos_asset }}
+      linux_asset: ${{ steps.meta.outputs.linux_asset }}
+      run_windows: ${{ steps.opts.outputs.run_windows }}
+      run_macos: ${{ steps.opts.outputs.run_macos }}
+      run_linux: ${{ steps.opts.outputs.run_linux }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve run options
+        id: opts
+        env:
+          IN_TARGETS: ${{ inputs.targets }}
+        run: |
+          targets="${IN_TARGETS:-all}"
+          case "$targets" in
+            all|windows|macos|linux) ;;
+            *) echo "::error title=Invalid input::targets must be all, windows, macos or linux (got '$targets')"; exit 1 ;;
+          esac
+          for p in windows macos linux; do
+            if [ "$targets" = all ] || [ "$targets" = "$p" ]; then v=true; else v=false; fi
+            echo "run_$p=$v" | tee -a "$GITHUB_OUTPUT"
+          done
+
+      # The plain version is enough here (no build number), so this reads src/app_version.py directly
+      # instead of .github/actions/mobile-version (which needs uv and computes mobile build numbers).
+      - name: Read version (src/app_version.py)
+        id: meta
+        env:
+          IN_REBUILD: ${{ inputs.rebuild }}
+        run: |
+          version="$(python3 -c 'import runpy; print(runpy.run_path("src/app_version.py")["APP_VERSION"])')"
+          case "$version" in
+            ''|*[!0-9.]*) echo "::error::APP_VERSION '$version' is not a dotted number."; exit 1 ;;
+          esac
+          rebuild="${IN_REBUILD:-0}"
+          case "$rebuild" in
+            ''|*[!0-9]*) echo "::error title=Invalid input::rebuild must be a number 0-99 (got '$rebuild')"; exit 1 ;;
+          esac
+          rebuild=$((10#$rebuild))
+          if [ "$rebuild" -gt 99 ]; then echo "::error title=Invalid input::rebuild must be 0-99"; exit 1; fi
+          hf=""
+          if [ "$rebuild" -gt 0 ]; then hf="_hotfix$rebuild"; fi
+          {
+            echo "build_version=$version"
+            echo "hotfix=$rebuild"
+            echo "windows_asset=R_Glossarion_Rust_v${version}${hf}_Windows_x64.zip"
+            echo "macos_asset=R_Glossarion_Rust_v${version}${hf}_MAC.dmg"
+            echo "linux_asset=R_Glossarion_Rust_v${version}${hf}_Linux.zip"
+          } | tee -a "$GITHUB_OUTPUT"
+          {
+            echo "## Glossarion Rust (experimental) $version"
+            echo
+            echo "| Key | Value |"
+            echo "|---|---|"
+            echo "| Version | \`$version\` |"
+            echo "| Hotfix (rebuild) | \`$rebuild\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ==========================================================================
+  # test: engine cargo tests (incl. the updater's version / file choice) and the frontend checks
+  # ==========================================================================
+  test:
+    name: Tests (engine cargo test, frontend typecheck + build + vitest)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/engine -> target
+
+      - name: Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: rust/desktop/package-lock.json
+
+      - name: Engine tests
+        run: cargo test --manifest-path rust/engine/Cargo.toml --workspace
+
+      - name: npm ci
+        working-directory: rust/desktop
+        run: npm ci --no-audit --no-fund
+
+      - name: Version files match src/app_version.py
+        working-directory: rust/desktop
+        run: node scripts/sync-version.mjs --check
+
+      - name: Frontend typecheck and build
+        working-directory: rust/desktop
+        run: npm run build
+
+      - name: Frontend tests (vitest)
+        working-directory: rust/desktop
+        run: npx vitest run
+
+  # ==========================================================================
+  # windows: tauri build (no installer), zip with one top folder holding the exe
+  # ==========================================================================
+  windows:
+    name: Windows build (Glossarion Rust)
+    needs: prepare
+    if: needs.prepare.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      GLOSSARION_RUST_HOTFIX: ${{ needs.prepare.outputs.hotfix }}
+      ASSET: ${{ needs.prepare.outputs.windows_asset }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/desktop/src-tauri -> target
+
+      - name: Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: rust/desktop/package-lock.json
+
+      - name: npm ci and version
+        working-directory: rust/desktop
+        run: |
+          npm ci --no-audit --no-fund
+          node scripts/sync-version.mjs
+
+      - name: tauri build
+        working-directory: rust/desktop
+        run: npx tauri build --no-bundle
+
+      - name: Package the release file
+        run: |
+          set -euo pipefail
+          exe="rust/desktop/src-tauri/target/release/glossarion-rust.exe"
+          test -f "$exe" || { echo "::error::$exe was not built"; ls -la rust/desktop/src-tauri/target/release; exit 1; }
+          mkdir -p dist-rust/Glossarion_Rust
+          cp "$exe" dist-rust/Glossarion_Rust/
+          (cd dist-rust && 7z a -tzip -mx=9 "$ASSET" Glossarion_Rust >/dev/null)
+          ls -la dist-rust
+          7z l "dist-rust/$ASSET"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: R_Glossarion-Rust-Windows
+          path: dist-rust/${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==========================================================================
+  # macos: universal (arm64 + x86_64) .app in a dmg
+  # ==========================================================================
+  macos:
+    name: macOS build (Glossarion Rust, universal)
+    needs: prepare
+    if: needs.prepare.outputs.run_macos == 'true'
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      GLOSSARION_RUST_HOTFIX: ${{ needs.prepare.outputs.hotfix }}
+      ASSET: ${{ needs.prepare.outputs.macos_asset }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/desktop/src-tauri -> target
+
+      - name: Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: rust/desktop/package-lock.json
+
+      - name: npm ci and version
+        working-directory: rust/desktop
+        run: |
+          npm ci --no-audit --no-fund
+          node scripts/sync-version.mjs
+
+      - name: tauri build (universal dmg)
+        working-directory: rust/desktop
+        run: npx tauri build --target universal-apple-darwin --bundles dmg
+
+      - name: Package the release file
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(rust/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          if [ "${#dmgs[@]}" -ne 1 ]; then echo "::error::expected one dmg, found ${#dmgs[@]}"; exit 1; fi
+          mkdir -p dist-rust
+          cp "${dmgs[0]}" "dist-rust/$ASSET"
+          app=(rust/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app)
+          lipo -info "${app[0]}/Contents/MacOS/"*
+          ls -la dist-rust
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: R_Glossarion-Rust-MAC
+          path: dist-rust/${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==========================================================================
+  # linux: AppImage (ubuntu-22.04 for a wide glibc range), zipped; a short xvfb smoke run
+  # ==========================================================================
+  linux:
+    name: Linux build (Glossarion Rust, AppImage)
+    needs: prepare
+    if: needs.prepare.outputs.run_linux == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      GLOSSARION_RUST_HOTFIX: ${{ needs.prepare.outputs.hotfix }}
+      ASSET: ${{ needs.prepare.outputs.linux_asset }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Tauri system packages (and xvfb for the smoke run)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libdbus-1-dev pkg-config build-essential file patchelf xvfb xauth dbus-x11 zip
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/desktop/src-tauri -> target
+
+      - name: Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: rust/desktop/package-lock.json
+
+      - name: npm ci and version
+        working-directory: rust/desktop
+        run: |
+          npm ci --no-audit --no-fund
+          node scripts/sync-version.mjs
+
+      - name: tauri build (AppImage)
+        working-directory: rust/desktop
+        env:
+          NO_STRIP: 'true'
+        run: npx tauri build --bundles appimage
+
+      - name: Package the release file
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(rust/desktop/src-tauri/target/release/bundle/appimage/*.AppImage)
+          if [ "${#images[@]}" -ne 1 ]; then echo "::error::expected one AppImage, found ${#images[@]}"; exit 1; fi
+          mkdir -p dist-rust/stage
+          cp "${images[0]}" dist-rust/stage/Glossarion_Rust-x86_64.AppImage
+          chmod 755 dist-rust/stage/Glossarion_Rust-x86_64.AppImage
+          (cd dist-rust/stage && zip -9 "../$ASSET" Glossarion_Rust-x86_64.AppImage)
+          ls -la dist-rust
+          unzip -Z "dist-rust/$ASSET"
+
+      # The app must start and its embedded engine come up (no crash) within a few seconds.
+      - name: Smoke run (xvfb)
+        run: |
+          set -uo pipefail
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          xvfb-run -a dbus-run-session -- timeout 25 dist-rust/stage/Glossarion_Rust-x86_64.AppImage > smoke.log 2>&1
+          code=$?
+          cat smoke.log
+          if [ "$code" -ne 124 ]; then echo "::error::the app exited with $code before the timeout"; exit 1; fi
+          grep -q "glossarion-engine\] ready on http://127.0.0.1:" smoke.log || { echo "::error::the engine did not report ready"; exit 1; }
+          echo "Smoke run OK (still running after 25 s, engine ready)"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: R_Glossarion-Rust-Linux
+          path: dist-rust/${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==========================================================================
+  # update-release: v* tags only; attach the files to the tag's existing release (never creates one)
+  # ==========================================================================
+  update-release:
+    name: Update the tag's release (Glossarion Rust)
+    needs: [prepare, windows, macos, linux]
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # Only for the shared step .github/actions/update-tag-release (a local action needs the repository)
+      - name: Checkout (shared actions)
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions
+
+      - name: Download the built files
+        uses: actions/download-artifact@v8
+        with:
+          pattern: R_Glossarion-Rust-*
+          path: release-files
+
+      # gh release view gate, then gh release upload --clobber (shared with build-mobile.yml / Flet Mini)
+      - name: Attach them to the existing release
+        uses: ./.github/actions/update-tag-release
+        with:
+          tag: ${{ github.ref_name }}
+          files: |
+            R_Glossarion_Rust_v*_Windows_x64.zip
+            R_Glossarion_Rust_v*_MAC.dmg
+            R_Glossarion_Rust_v*_Linux.zip
+          what: Glossarion Rust file

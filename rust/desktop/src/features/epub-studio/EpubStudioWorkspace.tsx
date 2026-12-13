@@ -399,7 +399,7 @@ export function EpubStudioWorkspace() {
                 </div>
               </div>
             ) : (
-              <div className="mx-auto grid max-w-[960px] grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+              <div className="grid w-full grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
                 {(data?.illustrations ?? []).length === 0 ? (
                   <div className="col-span-full py-16 text-center text-[13px] text-muted">
                     No illustrations found in workspace.

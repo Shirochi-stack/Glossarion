@@ -86,7 +86,7 @@ pub fn token_path_readonly(manifest: &ProviderManifest, auth: &AuthConfig) -> Pa
     let root = manifest
         .auth_dir
         .clone()
-        .unwrap_or_else(|| PathBuf::from(".glossarion"));
+        .unwrap_or_else(crate::paths::data_dir_or_temp);
     root.join(path)
 }
 

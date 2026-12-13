@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Globe, LogIn, Plus, RefreshCw, Server, Trash2 } from "lucide-react";
 import { SelectDropdown } from "../../components/controls";
 import type { AuthStart, AuthStatus, ProviderManifest } from "../../lib/api";
-import { getRemoteConfig, setRemoteConfig } from "../../lib/platform";
+import { getRemoteConfig, remoteModeAvailable, setRemoteConfig } from "../../lib/platform";
 import { useWorkspace } from "../../state/workspace";
 
 export function ProvidersRemotePanel() {
@@ -463,8 +463,8 @@ export function ProvidersRemotePanel() {
         </div>}
       </section>
 
-      {/* Remote Mode Switcher */}
-      <section className="surface-card rounded-[12px] p-5">
+      {/* Remote Mode Switcher (browser-tab development only; the desktop app always uses its built-in engine) */}
+      {remoteModeAvailable() && <section className="surface-card rounded-[12px] p-5">
         <div className="mb-3 flex items-center justify-between gap-2">
           <div>
             <h3 className="flex items-center gap-2 text-[14px] font-semibold tracking-[-0.01em] text-fg">
@@ -520,7 +520,7 @@ export function ProvidersRemotePanel() {
             </button>
           </div>
         </div>
-      </section>
+      </section>}
     </div>
   );
 }

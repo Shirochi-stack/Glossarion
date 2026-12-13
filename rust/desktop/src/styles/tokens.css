@@ -1,6 +1,6 @@
 @import "tailwindcss" source("../");
 
-/* Orion dual-theme palette:
+/* Glossarion Rust dual-theme palette:
    Dark  — Glossarion Violet-Purple on obsidian-plum surfaces
    Light — Halgakos Rose on warm rose-porcelain surfaces */
 :root,
@@ -29,6 +29,7 @@
   --trace-opacity: 0.18;
   --card-shadow: inset 0 1px 0 rgba(236, 224, 252, 0.045), 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow: 0 22px 54px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(236, 224, 252, 0.07);
+  --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.66), 0 0 0 1px rgba(236, 224, 252, 0.08);
   --kbd-bg: rgba(236, 224, 252, 0.06);
   --kbd-border: rgba(236, 224, 252, 0.12);
   --kbd-fg: rgba(242, 238, 248, 0.78);
@@ -65,6 +66,7 @@
   --trace-opacity: 0.22;
   --card-shadow: 0 1px 2px rgba(91, 61, 87, 0.06);
   --shadow: 0 20px 48px rgba(42, 32, 48, 0.14), 0 0 0 1px rgba(91, 61, 87, 0.08);
+  --shadow-lg: 0 26px 64px rgba(42, 32, 48, 0.2), 0 0 0 1px rgba(91, 61, 87, 0.1);
   --kbd-bg: rgba(91, 61, 87, 0.055);
   --kbd-border: rgba(91, 61, 87, 0.13);
   --kbd-fg: rgba(42, 32, 48, 0.72);

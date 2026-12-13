@@ -172,7 +172,7 @@ export function LibraryWorkspace() {
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
     >
-      <div className="mx-auto flex w-full max-w-[1360px] flex-1 flex-col gap-5 overflow-hidden">
+      <div className="flex w-full flex-1 flex-col gap-5 overflow-hidden">
         {/* Header */}
         <header className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-4">

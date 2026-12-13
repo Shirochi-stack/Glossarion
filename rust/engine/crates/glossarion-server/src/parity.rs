@@ -220,7 +220,7 @@ async fn export_config(
     match settings {
         Ok(map) => Json(json!({
             "schema_version": 2,
-            "app": "orion",
+            "app": "glossarion-rust",
             "exported_at": chrono::Utc::now().to_rfc3339(),
             "redacted": redact,
             "count": map.len(),
@@ -239,7 +239,7 @@ async fn import_config(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    // Accept either an Orion v2 bundle (`{ settings: { ... } }`) or a flat legacy config.json object
+    // Accept either a Glossarion Rust v2 bundle (`{ settings: { ... } }`) or a flat legacy config.json object
     let incoming = body
         .get("settings")
         .and_then(|v| v.as_object())
@@ -247,7 +247,7 @@ async fn import_config(
     let Some(map) = incoming else {
         return err_resp(
             StatusCode::BAD_REQUEST,
-            "Expected a JSON config object or Orion config bundle",
+            "Expected a JSON config object or Glossarion Rust config bundle",
         );
     };
     if map.is_empty() {
@@ -1781,7 +1781,7 @@ async fn payloads_summary(State(st): State<AppState>, headers: HeaderMap) -> Res
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Orion — Debug Payloads Summary</title>
+<title>Glossarion Rust — Debug Payloads Summary</title>
 <style>
   :root {{ --bg:#faf8f8; --card:#ffffff; --fg:#18181b; --muted:#71717a; --line:#e4e4e7; --accent:#e11d48; }}
   @media (prefers-color-scheme:dark) {{ :root {{ --bg:#111114; --card:#18181d; --fg:#f4f4f5; --muted:#a1a1aa; --line:#27272f; }} }}

@@ -641,7 +641,7 @@ export function ProgressWorkspace() {
             <div className="text-[12.5px]">Run a translation or switch books in Library to inspect chapter progress.</div>
           </div>
         ) : (
-          <div className="surface-card mx-auto max-w-[1320px] overflow-hidden rounded-[12px]">
+          <div className="surface-card w-full overflow-hidden rounded-[12px]">
             <div className="grid grid-cols-[36px_1.8fr_120px_1fr_72px_96px] border-b border-hairline bg-field px-4 py-2 text-[11px] font-semibold uppercase tracking-wider text-muted">
               <span />
               <span>Chapter</span>

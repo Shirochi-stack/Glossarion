@@ -476,7 +476,7 @@ export function TranslateWorkspace() {
 
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-canvas px-7 py-6">
-      <div className="mx-auto flex w-full max-w-[1360px] flex-1 flex-col gap-4">
+      <div className="flex w-full flex-1 flex-col gap-4">
         {/* Top Book Header */}
         <header className="surface-card flex items-center justify-between gap-5 rounded-[14px] px-6 py-5">
           <div className="flex min-w-0 items-center gap-4.5">

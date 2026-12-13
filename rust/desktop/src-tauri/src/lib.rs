@@ -2,10 +2,11 @@
 //! tray status, safe folder reveal, and logical window geometry persistence.
 
 mod sidecar;
+mod updater;
 
 use serde::{Deserialize, Serialize};
 use sidecar::{Connection, SidecarState};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,6 +19,9 @@ use tauri::{
 };
 #[cfg(target_os = "macos")]
 use tauri::{menu::Submenu, Emitter};
+
+/// Window, tray and menu name (matches productName in tauri.conf.json).
+const APP_TITLE: &str = "Glossarion Rust (experimental)";
 #[cfg(not(target_os = "linux"))]
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
@@ -97,7 +101,7 @@ fn toggle_floating_pill(app: tauri::AppHandle, show: Option<bool>) -> Result<boo
             return Ok(false);
         }
         WebviewWindowBuilder::new(&app, "pill", WebviewUrl::App("index.html?pill=1".into()))
-            .title("Glossarion Progress")
+            .title("Glossarion Rust Progress")
             .inner_size(380.0, 56.0)
             .resizable(false)
             .decorations(false)
@@ -135,19 +139,41 @@ fn reveal_path(path: String) -> Result<(), String> {
     status.map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Extensions `open_file` never hands to the OS: programs, scripts, installers, shortcuts and
+/// app bundles would run instead of opening.
+const BLOCKED_OPEN_EXTENSIONS: &[&str] = &[
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi",
+    "msp", "msix", "msixbundle", "appx", "appxbundle", "scr", "pif", "cpl", "hta", "lnk", "url",
+    "reg", "inf", "scf", "jar", "sh", "bash", "zsh", "csh", "ksh", "fish", "command", "tool", "app",
+    "pkg", "dmg", "appimage", "deb", "rpm", "run", "bin", "desktop", "py", "pyw", "pl", "rb", "php",
+    "dll", "so", "dylib", "sys", "drv", "workflow", "action", "scpt", "applescript",
+];
+
+fn is_blocked_open_target(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| BLOCKED_OPEN_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Open an existing document or folder with its default app (reports, EPUBs, output folders).
+/// Never a program or script, and never through a shell (`cmd /C start` split paths on `&`).
 #[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
     let target = PathBuf::from(&path);
-    if !target.exists() {
-        return Err("File does not exist".into());
+    if !target.is_absolute() {
+        return Err("Only absolute paths can be opened".into());
     }
-    #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(&target).spawn();
-    #[cfg(target_os = "windows")]
-    let status = Command::new("cmd").args(["/C", "start", "", &path]).spawn();
-    #[cfg(target_os = "linux")]
-    let status = Command::new("xdg-open").arg(&target).spawn();
-    status.map(|_| ()).map_err(|e| e.to_string())
+    let meta = std::fs::metadata(&target).map_err(|_| "File does not exist".to_string())?;
+    if !(meta.is_file() || meta.is_dir()) {
+        return Err("Only files and folders can be opened".into());
+    }
+    // Check the link target too: a harmless name may point at a program.
+    let resolved = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    if is_blocked_open_target(&target) || is_blocked_open_target(&resolved) {
+        return Err("Glossarion Rust does not open programs or scripts".into());
+    }
+    tauri_plugin_opener::open_path(&target, None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -190,11 +216,11 @@ fn ensure_linux_wayland_icon() {
         return;
     }
 
-    let icon_path = icon_dir.join("glossarion-desktop.png");
+    let icon_path = icon_dir.join("glossarion-rust.png");
     if std::fs::read(&icon_path).map(|b| b != CHIBI_PNG).unwrap_or(true) {
         let _ = std::fs::write(&icon_path, CHIBI_PNG);
     }
-    let alt_icon_path = icon_dir.join("io.glossarion.desktop.png");
+    let alt_icon_path = icon_dir.join("io.glossarion.rust.png");
     if std::fs::read(&alt_icon_path).map(|b| b != CHIBI_PNG).unwrap_or(true) {
         let _ = std::fs::write(&alt_icon_path, CHIBI_PNG);
     }
@@ -202,13 +228,13 @@ fn ensure_linux_wayland_icon() {
     let exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "glossarion-desktop".to_string());
+        .unwrap_or_else(|| "glossarion-rust".to_string());
     let icon_str = icon_path.to_string_lossy();
 
-    for app_id in ["glossarion-desktop", "io.glossarion.desktop"] {
+    for app_id in ["glossarion-rust", "io.glossarion.rust"] {
         let desktop_file = apps_dir.join(format!("{app_id}.desktop"));
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Glossarion\nExec=\"{exe}\"\nIcon={icon_str}\nStartupWMClass={app_id}\nNoDisplay=true\n"
+            "[Desktop Entry]\nType=Application\nName=Glossarion Rust\nExec=\"{exe}\"\nIcon={icon_str}\nStartupWMClass={app_id}\nNoDisplay=true\n"
         );
         if std::fs::read_to_string(&desktop_file).map(|s| s != entry).unwrap_or(true) {
             let _ = std::fs::write(desktop_file, entry);
@@ -224,7 +250,7 @@ fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
     let app_menu = Submenu::with_items(
         app,
-        "Glossarion",
+        "Glossarion Rust",
         true,
         &[
             &PredefinedMenuItem::about(app, None, None)?,
@@ -259,12 +285,20 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(state)
+        .manage(updater::UpdaterState::default())
         .setup(|app| {
             #[cfg(target_os = "linux")]
             ensure_linux_wayland_icon();
 
+            // The app's own data folder (identifier io.glossarion.rust), never ~/.glossarion.
+            let data_dir = app.path().app_data_dir()?;
             let state = app.state::<SidecarState>().inner().clone();
-            std::thread::spawn(move || state.start());
+            std::thread::spawn(move || state.start(data_dir));
+            std::thread::spawn(updater::cleanup_previous_update);
+            if let Some(win) = app.get_webview_window("main") {
+                let version = app.package_info().version.to_string();
+                let _ = win.set_title(&format!("{APP_TITLE} {version}"));
+            }
 
             let tray_flag = Arc::new(AtomicBool::new(false));
             app.manage(MinimizeToTray(tray_flag.clone()));
@@ -303,13 +337,13 @@ pub fn run() {
                 });
             }
 
-            let show_item = MenuItem::with_id(app, "tray_show", "Show Glossarion", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(app, "tray_show", "Show Glossarion Rust", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&show_item, &PredefinedMenuItem::separator(app)?, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&tray_menu)
-                .tooltip("Glossarion")
+                .tooltip(APP_TITLE)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "tray_show" => {
                         if let Some(w) = app.get_webview_window("main") {
@@ -341,9 +375,14 @@ pub fn run() {
             reveal_path,
             open_file,
             set_minimize_to_tray,
+            updater::app_info,
+            updater::check_for_updates,
+            updater::download_update,
+            updater::install_update,
+            updater::restart_after_update,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Glossarion");
+        .expect("error while building Glossarion Rust");
 
     app.run(|handle, event| match event {
         RunEvent::Exit => handle.state::<SidecarState>().kill(),

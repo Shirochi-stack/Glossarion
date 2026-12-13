@@ -533,29 +533,37 @@ pub async fn complete_login(manifest: &ProviderManifest, input: &str) -> Result<
     Ok(tokens)
 }
 
+/// Open an http(s) URL in the default browser without a shell: ShellExecute on Windows,
+/// `open` on macOS and `xdg-open` (or similar) on Linux, with the URL as one argument.
+/// URLs carry `&` and other characters that `cmd /C start` would split or run.
 pub fn open_url(url: &str) {
-    #[cfg(target_os = "linux")]
-    let mut cmd = std::process::Command::new("xdg-open");
-    #[cfg(target_os = "macos")]
-    let mut cmd = std::process::Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    };
-    #[cfg(target_os = "linux")]
-    cmd.arg(url);
-    #[cfg(target_os = "macos")]
-    cmd.arg(url);
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = url;
+    if !is_browser_url(url) {
+        tracing::warn!("Refusing to open a non-http(s) URL");
         return;
     }
-    let _ = cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    if let Err(e) = open::that_detached(url) {
+        tracing::warn!("Could not open the browser: {e}");
+    }
+}
+
+/// Only absolute http:// or https:// URLs are handed to the OS opener.
+pub fn is_browser_url(url: &str) -> bool {
+    match url::Url::parse(url.trim()) {
+        Ok(u) => matches!(u.scheme(), "http" | "https") && u.host_str().is_some(),
+        Err(_) => false,
+    }
+}
+#[cfg(test)]
+mod open_url_tests {
+    use super::is_browser_url;
+
+    #[test]
+    fn only_http_urls_reach_the_os_opener() {
+        assert!(is_browser_url("https://accounts.example.com/o/oauth2/auth?a=1&b=2&state=x"));
+        assert!(is_browser_url("http://127.0.0.1:8085/callback"));
+        assert!(!is_browser_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_browser_url("C:\\Windows\\System32\\calc.exe"));
+        assert!(!is_browser_url("calc & whoami"));
+        assert!(!is_browser_url("javascript:alert(1)"));
+    }
 }

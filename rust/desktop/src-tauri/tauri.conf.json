@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Glossarion",
-  "version": "2.0.0",
-  "identifier": "io.glossarion.desktop",
+  "productName": "Glossarion Rust (experimental)",
+  "version": "9.15.30",
+  "identifier": "io.glossarion.rust",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:5173",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Glossarion",
+        "title": "Glossarion Rust (experimental)",
         "width": 1280,
         "height": 820,
         "minWidth": 960,
@@ -31,6 +31,14 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+    "category": "Productivity",
+    "shortDescription": "Glossarion Rust (experimental)",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
   }
 }

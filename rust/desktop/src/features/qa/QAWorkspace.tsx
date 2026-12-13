@@ -518,7 +518,7 @@ export function QAWorkspace() {
           {/* Pinned Inline Issue Bubbles & Strictness Sub-bar (always visible while scrolling) */}
           {diff && diff.paragraphs.length > 0 && (
             <div className="shrink-0 border-b border-hairline bg-card/75 px-6 py-2.5">
-              <div className="mx-auto flex w-full max-w-[1320px] flex-wrap items-center justify-between gap-2">
+              <div className="flex w-full flex-wrap items-center justify-between gap-2">
                 <div className="flex max-h-20 flex-1 flex-wrap items-center gap-1.5 overflow-y-auto pr-1">
                   {visibleInlineIssues.length === 0 ? (
                     <span className="inline-flex items-center gap-1.5 rounded-full border border-ok/30 bg-ok/10 px-3 py-1 text-[12px] font-medium text-ok">
@@ -658,7 +658,7 @@ export function QAWorkspace() {
           <div ref={detailPaneRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-4">
           {/* Scanner Findings Card for Selected Chapter */}
           {currentChapter && (currentChapter.qa_failed || currentChapter.issues.length > 0) && (
-            <section className="mx-auto mb-4 w-full max-w-[1320px] rounded-[12px] border border-danger/30 bg-card p-4">
+            <section className="mb-4 w-full rounded-[12px] border border-danger/30 bg-card p-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="flex items-center gap-2">
                   <AlertTriangle size={16} className="shrink-0 text-danger" />
@@ -727,7 +727,7 @@ export function QAWorkspace() {
               <div className="text-[12.5px]">Run a QA scan or select a translated chapter to inspect paragraph alignment.</div>
             </div>
           ) : (
-            <div className="mx-auto w-full max-w-[1320px] rounded-[12px] border border-hairline bg-card">
+            <div className="w-full rounded-[12px] border border-hairline bg-card">
               <div className="grid grid-cols-2 rounded-t-[11px] border-b border-hairline bg-field px-5 py-2 text-[11px] font-semibold uppercase tracking-wider text-muted">
                 <span>Source</span>
                 <span>Translation</span>

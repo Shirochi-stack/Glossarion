@@ -93,6 +93,12 @@ fn python() -> String {
     if cfg!(windows) { "python".into() } else { "python3".into() }
 }
 
+/// A fresh bearer token per launch: 32 random bytes (OS-seeded CSPRNG), hex encoded.
+fn session_token() -> String {
+    let bytes: [u8; 32] = rand::random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl SidecarState {
     fn publish(&self, value: Result<Connection, String>) {
         *self.0.result.lock().unwrap() = Some(value);
@@ -100,7 +106,9 @@ impl SidecarState {
     }
 
     /// Boot the embedded Rust engine by default (or legacy Python sidecar if `GLOSSARION_ENGINE=python`).
-    pub fn start(&self) {
+    /// `data_dir` is the app's own data folder (Tauri `app_data_dir()`, `io.glossarion.rust`), never
+    /// Python Glossarion's `~/.glossarion`; an absolute `GLOSSARION_DATA_DIR` may point it elsewhere.
+    pub fn start(&self, data_dir: PathBuf) {
         if std::env::var("GLOSSARION_ENGINE")
             .map(|v| v.eq_ignore_ascii_case("python"))
             .unwrap_or(false)
@@ -108,10 +116,10 @@ impl SidecarState {
             self.start_python_sidecar();
             return;
         }
-        self.start_embedded_rust();
+        self.start_embedded_rust(data_dir);
     }
 
-    fn start_embedded_rust(&self) {
+    fn start_embedded_rust(&self, app_data_dir: PathBuf) {
         let t0 = std::time::Instant::now();
         eprintln!("[glossarion-engine] starting embedded Rust engine in-process");
         let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -127,18 +135,10 @@ impl SidecarState {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var("HOME")
-                    .map(|h| PathBuf::from(h).join(".glossarion"))
-                    .unwrap_or_else(|_| PathBuf::from(".glossarion"))
-            });
-        let token = format!(
-            "gl-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
+            .filter(|p| p.is_absolute())
+            .unwrap_or(app_data_dir);
+        eprintln!("[glossarion-engine] data folder: {}", data_dir.display());
+        let token = session_token();
         let bind_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
         let (addr, server_task) = match rt.block_on(glossarion_server::start_server(
             &data_dir,

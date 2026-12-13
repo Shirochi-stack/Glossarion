@@ -36,7 +36,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
-use tower_http::cors::{Any, CorsLayer};
+use axum::http::HeaderValue;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use uuid::Uuid;
 
 pub const DEFAULT_POLL_CACHE_TTL_SECS: u64 = 24 * 3600;
@@ -225,9 +226,40 @@ impl AppState {
     }
 }
 
+/// Browser origins allowed to call the engine: the Tauri webview on each platform and the
+/// Vite dev server (`npm run tauri dev`). Other web pages can't read its responses.
+pub const ALLOWED_ORIGINS: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+];
+
+/// Keep an `epub_asset` name inside the book folder: a relative path made only of normal
+/// components (no `..`, no root, no drive letter). Returns `None` for anything else.
+pub(crate) fn safe_relative_asset_path(name: &str) -> Option<std::path::PathBuf> {
+    let mut out = std::path::PathBuf::new();
+    for part in name.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') || part.contains('\0') {
+            return None;
+        }
+        out.push(part);
+    }
+    if name.starts_with('/') || name.starts_with('\\') || out.as_os_str().is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::list(
+            ALLOWED_ORIGINS.iter().copied().map(HeaderValue::from_static),
+        ))
         .allow_methods(Any)
         .allow_headers(Any);
 
@@ -1744,6 +1776,9 @@ async fn epub_asset(
         .cloned()
         .unwrap_or_default();
     let name = q.get("name").cloned().unwrap_or_default();
+    let Some(rel_name) = safe_relative_asset_path(&name) else {
+        return err_resp(StatusCode::BAD_REQUEST, "Invalid asset name");
+    };
     let book = match st.db.get_book(&book_ref) {
         Ok(Some(b)) => b,
         _ => return err_resp(StatusCode::NOT_FOUND, "Book not found"),
@@ -1763,13 +1798,13 @@ async fn epub_asset(
 
     // Check output folder assets first, then fall back to source EPUB archive
     let out_dir = Path::new(&book.output_folder);
-    let base = Path::new(&name)
+    let base = rel_name
         .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| name.clone());
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| rel_name.clone());
     for candidate in [
         out_dir.join("assets").join(&base),
-        out_dir.join(&name),
+        out_dir.join(&rel_name),
         out_dir.join(&base),
     ] {
         if candidate.is_file() {
@@ -3164,6 +3199,67 @@ async fn handle_ws(socket: WebSocket, st: AppState, after_seq: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epub_asset_names_stay_inside_the_book_folder() {
+        use std::path::PathBuf;
+        assert_eq!(
+            safe_relative_asset_path("images/cover.jpg"),
+            Some(PathBuf::from("images").join("cover.jpg"))
+        );
+        assert_eq!(
+            safe_relative_asset_path("OEBPS\\img\\a.png"),
+            Some(PathBuf::from("OEBPS").join("img").join("a.png"))
+        );
+        assert_eq!(safe_relative_asset_path("./a.png"), Some(PathBuf::from("a.png")));
+        for bad in [
+            "",
+            "../secret.png",
+            "images/../../x.png",
+            "..\\..\\x.png",
+            "/etc/passwd",
+            "\\\\server\\share\\x.png",
+            "C:\\Windows\\win.ini",
+            "C:x.png",
+        ] {
+            assert_eq!(safe_relative_asset_path(bad), None, "{bad:?} must be refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_only_allows_tauri_and_dev_origins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (addr, server_task) =
+            start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), "tok".into())
+                .await
+                .expect("start_server");
+        let client = reqwest::Client::new();
+        for (origin, allowed) in [
+            ("tauri://localhost", true),
+            ("http://tauri.localhost", true),
+            ("https://tauri.localhost", true),
+            ("http://127.0.0.1:5173", true),
+            ("https://evil.example", false),
+        ] {
+            let resp = client
+                .get(format!("http://{addr}/api/health"))
+                .header("Origin", origin)
+                .send()
+                .await
+                .unwrap();
+            let echoed = resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            if allowed {
+                assert_eq!(echoed.as_deref(), Some(origin));
+            } else {
+                assert!(echoed.is_none(), "{origin} must not be allowed");
+            }
+        }
+        server_task.abort();
+    }
 
     #[tokio::test]
     async fn server_health_config_providers_and_glossary_roundtrip() {

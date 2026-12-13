@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, Lock, Moon, RefreshCw, Search, Sun, Upload, X } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, Info, Lock, Moon, RefreshCw, Search, Sun, Upload, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, SettingControl, Segmented } from "../../components/controls";
 import { CategoryIcon } from "../../components/icons";
 import type { SettingMeta } from "../../lib/api";
@@ -10,6 +10,7 @@ import { useWorkspace } from "../../state/workspace";
 import { KeyPoolsPanel } from "../tools/KeyPoolsPanel";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
+import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
 
 const WIDE_TYPES = new Set(["list", "dict", "json"]);
 
@@ -41,7 +42,7 @@ const SettingRow = memo(function SettingRow({ meta, crumb }: { meta: SettingMeta
       ref={ref}
       data-setting={meta.key}
       className={`${focused ? "hl" : "row-cv"} px-5 py-3.5 transition-colors ${
-        wide ? "flex flex-col gap-2.5" : "flex flex-wrap items-center justify-between gap-4 sm:flex-nowrap"
+        wide ? "flex flex-col gap-2.5" : "grid grid-cols-[minmax(240px,420px)_minmax(0,1fr)] items-center gap-x-6 gap-y-2"
       }`}
     >
       <div className="min-w-0 flex-1">
@@ -56,7 +57,7 @@ const SettingRow = memo(function SettingRow({ meta, crumb }: { meta: SettingMeta
           </div>
         )}
       </div>
-      <div className={wide ? "w-full" : "shrink-0"}>
+      <div className={wide ? "w-full" : "min-w-0 justify-self-start"}>
         <SettingControl meta={meta} value={value} locked={locked} onChange={(v) => setValue(meta.key, v)} />
       </div>
     </div>
@@ -162,7 +163,7 @@ function Footer() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `orion-config-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `glossarion-rust-config-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -211,7 +212,7 @@ function Footer() {
           <button type="button" className={btn} disabled={!api} onClick={() => void handleExport()} title="Export all settings, prompt profiles & key pools to JSON">
             <Download size={13} /> Export Config
           </button>
-          <button type="button" className={btn} disabled={!api} onClick={() => fileInputRef.current?.click()} title="Import an Orion config bundle or legacy config.json (auto-saves a safety backup first)">
+          <button type="button" className={btn} disabled={!api} onClick={() => fileInputRef.current?.click()} title="Import a Glossarion Rust config bundle or legacy config.json (auto-saves a safety backup first)">
             <Upload size={13} /> Import Config
           </button>
           <button className={btn} disabled={!backup} onClick={() => setConfirmKind("restore")}>
@@ -336,6 +337,8 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
 }) {
   const { taxonomy, config, category, subtab, query, flat, focusKey, setCategory, setSubtab, setQuery, setValue } = useSettings();
   const searchRef = useRef<HTMLInputElement>(null);
+  const aboutOpen = useUpdates((s) => s.aboutOpen);
+  const setAboutOpen = useUpdates((s) => s.setAboutOpen);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -360,6 +363,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
   }, [sub]);
 
   if (!taxonomy || !cat) return null;
+  const showAbout = aboutOpen && !results;
 
   const showModelPanel = !results && ((cat.id === "models" && sub?.title === "Model & Run") || (cat.id === "model" && sub?.title === "Model & API"));
   const showProvidersPanel = !results && (cat.id === "model" || cat.id === "models") && (sub?.title === "Model & API" || sub?.title === "Model & Run");
@@ -386,7 +390,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
         <div className="mb-3 flex items-center justify-between gap-1">
           {onBack ? (
             <button
-              onClick={onBack}
+              onClick={() => { setAboutOpen(false); onBack(); }}
               className="flex items-center gap-2 rounded-[8px] px-2 py-1.5 text-[13px] font-medium text-muted transition-colors hover:bg-[var(--hairline)] hover:text-fg"
             >
               <ArrowLeft size={14} strokeWidth={2} />
@@ -427,27 +431,39 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
           {taxonomy.categories.map((c) => (
             <li key={c.id}>
               <button
-                onClick={() => setCategory(c.id)}
-                aria-current={c.id === category && !results ? "page" : undefined}
+                onClick={() => { setAboutOpen(false); setCategory(c.id); }}
+                aria-current={c.id === category && !results && !showAbout ? "page" : undefined}
                 className={`flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left text-[13.5px] font-medium tracking-[-0.01em] transition-colors ${
-                  c.id === category && !results ? "bg-accent-soft text-fg" : "text-fg/80 hover:bg-[var(--hairline)] hover:text-fg"
+                  c.id === category && !results && !showAbout ? "bg-accent-soft text-fg" : "text-fg/80 hover:bg-[var(--hairline)] hover:text-fg"
                 }`}
               >
-                <CategoryIcon name={c.icon} size={16} className={c.id === category && !results ? "text-accent" : "text-muted"} />
+                <CategoryIcon name={c.icon} size={16} className={c.id === category && !results && !showAbout ? "text-accent" : "text-muted"} />
                 {c.title}
               </button>
             </li>
           ))}
         </ul>
+        <div className="mt-auto border-t border-hairline pt-2.5">
+          <button
+            onClick={() => { setQuery(""); setAboutOpen(true); }}
+            aria-current={showAbout ? "page" : undefined}
+            className={`flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left text-[13.5px] font-medium tracking-[-0.01em] transition-colors ${
+              showAbout ? "bg-accent-soft text-fg" : "text-fg/80 hover:bg-[var(--hairline)] hover:text-fg"
+            }`}
+          >
+            <Info size={16} className={showAbout ? "text-accent" : "text-muted"} />
+            About &amp; Updates
+          </button>
+        </div>
       </nav>
 
       <main className="flex min-w-0 flex-1 flex-col bg-canvas">
         <header className="px-7 pt-6">
-          <div className="mx-auto w-full max-w-[1160px]">
+          <div className="w-full">
             <h1 className="text-[24px] font-semibold tracking-[-0.025em] text-fg">
-              {results ? "Search results" : cat.title}
+              {results ? "Search results" : showAbout ? "About & Updates" : cat.title}
             </h1>
-            {!results && cat.subtabs.length > 1 && (
+            {!results && !showAbout && cat.subtabs.length > 1 && (
               <div className="mt-3.5 overflow-x-auto pb-1">
                 <Segmented label="Sub-sections" value={sub?.title ?? ""} onChange={setSubtab}
                   options={cat.subtabs.map((s) => ({ value: s.title, label: s.title }))} />
@@ -456,7 +472,8 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
           </div>
         </header>
         <div className="flex-1 overflow-y-auto px-7 py-5" data-testid="settings-scroll">
-          <div className="mx-auto w-full max-w-[1160px]">
+          <div className="w-full">
+            {showAbout ? <AboutPanel /> : <>
             {showModelPanel && (
               <section className="surface-card mb-5 rounded-[12px] p-5">
                 <ModelPickerPanel onOpenKeys={() => setCategory(cat.id === "model" ? "model" : "network", cat.id === "model" ? "Generation" : "Keys & Endpoints")} />
@@ -502,7 +519,8 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
             {results ? (
               <SearchResults results={results} />
             ) : (
-              groups.map((g, idx) => {
+              <div className="2xl:columns-2 2xl:gap-4 [&>section]:break-inside-avoid">
+              {groups.map((g, idx) => {
                 const hasFocused = !!focusKey && g.items.some((m) => m.key === focusKey);
                 return (
                   <Card
@@ -516,11 +534,13 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
                     {g.items.map((m) => <SettingRow key={m.key} meta={m} />)}
                   </Card>
                 );
-              })
+              })}
+              </div>
             )}
+            </>}
           </div>
         </div>
-        <Footer />
+        {!showAbout && <Footer />}
       </main>
     </div>
   );

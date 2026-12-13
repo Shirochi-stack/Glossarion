@@ -1,13 +1,14 @@
 {
   "name": "glossarion-desktop",
   "private": true,
-  "version": "2.0.0-dev",
+  "version": "9.15.30",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "sync-version": "node scripts/sync-version.mjs",
     "test": "vitest run",
     "sidecar": "cd ../src && \"${GLOSSARION_PYTHON:-${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}}\" -m sidecar.server --port 8765 --token dev || (cd ../src && python3 -m sidecar.server --port 8765 --token dev)",
     "tauri": "tauri"
