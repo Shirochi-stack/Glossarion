@@ -1,0 +1,14 @@
+id = "google-translate-free"
+name = "Google Translate Free"
+adapter = "google_translate_free"
+base_url = "https://translate.googleapis.com/translate_a/single"
+models_endpoint = ""
+api_key_header = ""
+api_key_prefix = ""
+supports_streaming = false
+supports_reasoning = false
+default_models = ["google-translate-free"]
+route_prefixes = []
+poll_models = false
+requires_api_key = false
+enabled = true

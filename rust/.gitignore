@@ -1,0 +1,40 @@
+# Glossarion Rust (experimental): build outputs, local state and secrets under rust/ only.
+# The repo-root .gitattributes already keeps *.sh and *.patch at LF endings.
+
+# Build outputs & dependencies
+/engine/target/
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/
+/desktop/node_modules/
+/desktop/dist/
+target/
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Local runtime state, databases, caches & logs
+.glossarion/
+logs/
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.tmp
+*.tmp.*
+
+# Secrets, credentials & local configs
+.env
+.env.*
+*.key
+*_key
+.glossarion_key
+**/config.json
+**/tokens.json
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

@@ -1,0 +1,27 @@
+id = "authgpt"
+name = "AuthGPT"
+adapter = "authgpt"
+base_url = "https://chatgpt.com/backend-api"
+models_endpoint = "/models"
+api_key_header = "Authorization"
+api_key_prefix = "Bearer "
+supports_streaming = true
+supports_reasoning = true
+default_models = ["gpt-6.1-sol", "gpt-6-luna", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.5", "gpt-5.4", "gpt-5.4-pro", "gpt-5.3-codex", "gpt-5.3-codex-spark", "gpt-5.2", "gpt-5.2-codex"]
+route_prefixes = ["authgpt"]
+requires_api_key = false
+enabled = true
+
+[auth]
+kind = "oauth"
+client_id = "app_EMoamEEZ73f0CkXaXp7hrann"
+auth_url = "https://auth.openai.com/oauth/authorize"
+token_url = "https://auth.openai.com/oauth/token"
+scopes = "openid profile email offline_access"
+redirect_uri = "http://localhost:1455/auth/callback"
+callback_path = "/auth/callback"
+callback_port = 1455
+audience = "https://api.openai.com/v1"
+refresh_margin_seconds = 300
+auto_login = true
+token_file = "authgpt_tokens.json"

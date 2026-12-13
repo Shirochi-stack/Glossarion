@@ -1,0 +1,29 @@
+[package]
+name = "glossarion-desktop"
+version = "2.0.0"
+description = "Orion desktop shell"
+edition = "2021"
+
+[lib]
+name = "glossarion_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+glossarion-server = { path = "../../engine/crates/glossarion-server" }
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+window-vibrancy = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
+panic = "abort"

@@ -1,0 +1,2023 @@
+use anyhow::Result;
+use glossarion_core::glossary::GlossaryTerm;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QaScanMode {
+    Quick,
+    Full,
+    AiHunter,
+    GlossaryOnly,
+}
+
+impl QaScanMode {
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" | "deep" => Self::Full,
+            "ai_hunter" | "ai" | "artifacts" => Self::AiHunter,
+            "glossary" | "glossary_only" => Self::GlossaryOnly,
+            _ => Self::Quick,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaIssue {
+    pub id: String,
+    pub paragraph: usize,
+    pub category: String,
+    pub label: String,
+    pub token: String,
+    pub expected: String,
+    #[serde(default = "default_severity")]
+    pub severity: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn default_severity() -> String {
+    "high".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaParagraph {
+    pub index: usize,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub tr_index: usize,
+    #[serde(default)]
+    pub tr_end: usize,
+    pub source: String,
+    pub translation: String,
+    pub issues: Vec<QaIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaDiffData {
+    pub chapter_id: String,
+    pub trans_path: String,
+    pub paragraphs: Vec<QaParagraph>,
+    pub issues: Vec<QaIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaChapterReport {
+    pub id: String,
+    pub title: String,
+    pub output_file: String,
+    pub qa_failed: bool,
+    pub issue_count: usize,
+    pub issues: Vec<String>,
+    pub issue_classes: Vec<String>,
+    pub issue_previews: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaScanReport {
+    pub mode: QaScanMode,
+    pub total_chapters: usize,
+    pub flagged_count: usize,
+    pub issue_counts: BTreeMap<String, usize>,
+    pub chapters: Vec<QaChapterReport>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QaScanOptions {
+    pub mode: QaScanMode,
+    pub min_duplicate_words: usize,
+    pub duplicate_overlap_threshold: f64,
+    pub max_foreign_chars: usize,
+    /// When `false` (default), glossary QA checks strict proper nouns (characters, locations,
+    /// sects/organizations, titles) to keep alert precision high. When `true`, soft concepts,
+    /// cultivation terms, skills, and items are also audited.
+    pub strict_terms: bool,
+}
+
+impl Default for QaScanOptions {
+    fn default() -> Self {
+        Self {
+            mode: QaScanMode::Quick,
+            min_duplicate_words: 300,
+            duplicate_overlap_threshold: 0.78,
+            max_foreign_chars: 6,
+            strict_terms: false,
+        }
+    }
+}
+
+fn block_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?is)<(?:p|h[1-6]|div|li|blockquote)\b[^>]*>(.*?)</(?:p|h[1-6]|div|li|blockquote)>",
+        )
+        .unwrap()
+    })
+}
+
+fn tag_strip_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<[^>]+>").unwrap())
+}
+
+fn ai_artifact_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:as an ai|i cannot translate|i'm sorry,? i cannot|here is the translation|here's the translation|translation note:|translator's note:|sure,? here is)\b").unwrap()
+    })
+}
+
+pub fn html_unescape(input: &str) -> String {
+    input
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+fn non_body_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?is)<head\b[^>]*>.*?</head>|<style\b[^>]*>.*?</style>|<script\b[^>]*>.*?</script>|<!--.*?-->")
+            .unwrap()
+    })
+}
+
+fn body_inner_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<body\b[^>]*>(.*?)</body>").unwrap())
+}
+
+fn image_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)<(?:img|image|svg)\b").unwrap())
+}
+
+fn strip_non_body_html(raw: &str) -> String {
+    let body_slice = body_inner_re()
+        .captures(raw)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+        .unwrap_or(raw);
+    non_body_re().replace_all(body_slice, "").into_owned()
+}
+
+/// Classify non-translatable HTML pages (such as EPUB `cover.xhtml`, SVG/image-only illustration
+/// inserts, or blank spacers) so translators copy them untouched as `COPIED` without calling an LLM.
+/// Returns `Some("image_only")`, `Some("empty")`, or `None` when meaningful body text is present.
+pub fn classify_non_text_html(raw: &str) -> Option<&'static str> {
+    let body = strip_non_body_html(raw);
+    let has_images = image_tag_re().is_match(&body);
+    let stripped = tag_strip_re().replace_all(&body, " ");
+    let unescaped = html_unescape(&stripped);
+    let trimmed: String = unescaped
+        .chars()
+        .filter(|&c| !matches!(c, '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{00AD}'))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let has_alnum = trimmed.chars().any(|c| c.is_alphanumeric());
+    if !has_alnum {
+        return Some(if has_images { "image_only" } else { "empty" });
+    }
+    if has_images {
+        let lc = trimmed.to_ascii_lowercase();
+        if matches!(
+            lc.as_str(),
+            "cover"
+                | "cover page"
+                | "front cover"
+                | "back cover"
+                | "title"
+                | "title page"
+                | "illustration"
+                | "illustrations"
+                | "封面"
+                | "插图"
+                | "插画"
+        ) {
+            return Some("image_only");
+        }
+    }
+    None
+}
+
+/// Split an HTML or plain-text document into clean per-paragraph strings (ignoring `<head>`/`<style>`/`<script>`).
+pub fn split_paragraphs(raw: &str) -> Vec<String> {
+    let body = strip_non_body_html(raw);
+    let text = html_unescape(&body);
+    let mut out = Vec::new();
+    for cap in block_re().captures_iter(&text) {
+        let inner = tag_strip_re().replace_all(&cap[1], "");
+        let cleaned = inner.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    let stripped = tag_strip_re().replace_all(&text, "\n");
+    for line in stripped.lines() {
+        let cleaned = line.trim();
+        if !cleaned.is_empty() {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+fn is_character_category(cat: &str) -> bool {
+    let lc = cat.trim().to_ascii_lowercase();
+    matches!(
+        lc.as_str(),
+        "character" | "characters" | "person" | "people" | "name" | "names" | "surname" | "surnames"
+    )
+}
+
+fn is_strict_proper_noun_category(cat: &str) -> bool {
+    let lc = cat.trim().to_ascii_lowercase();
+    is_character_category(&lc)
+        || matches!(
+            lc.as_str(),
+            "location"
+                | "locations"
+                | "place"
+                | "places"
+                | "organization"
+                | "organizations"
+                | "faction"
+                | "factions"
+                | "sect"
+                | "sects"
+                | "clan"
+                | "clans"
+                | "title"
+                | "titles"
+        )
+}
+
+fn is_soft_term_category(cat: &str) -> bool {
+    let lc = cat.trim().to_ascii_lowercase();
+    matches!(
+        lc.as_str(),
+        "skill"
+            | "skills"
+            | "item"
+            | "items"
+            | "cultivation"
+            | "concept"
+            | "concepts"
+            | "term"
+            | "terms"
+            | "technique"
+            | "techniques"
+            | "other"
+            | "misc"
+    )
+}
+
+fn normalize_tr(s: &str) -> String {
+    s.replace(['’', '‘', '`'], "'")
+        .replace(['‐', '‑', '‒', '–', '—'], "-")
+        .to_ascii_lowercase()
+}
+
+fn normalize_loose(s: &str) -> String {
+    let norm = normalize_tr(s)
+        .replace("'s", " ")
+        .replace("s'", "s ");
+    norm.chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_ascii_word_present(hay: &str, needle: &str) -> bool {
+    let h_lc = hay.to_ascii_lowercase();
+    let n_lc = needle.to_ascii_lowercase();
+    if n_lc.is_empty() {
+        return false;
+    }
+    let bytes = h_lc.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = h_lc[start..].find(&n_lc) {
+        let abs = start + rel;
+        let end = abs + n_lc.len();
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Lightweight rule-based English stemmer for matching natural LLM inflections
+/// (e.g. `enter`/`entering`/`entered`/`enters`, `cultivate`/`cultivating`/`cultivation`,
+/// `refine`/`refining`/`refinement`, plurals, possessives).
+fn english_stem(word: &str) -> String {
+    let mut w = word.to_ascii_lowercase();
+    if w.len() <= 3 || !w.is_ascii() {
+        return w;
+    }
+    if w.ends_with("ies") && w.len() > 4 {
+        w.truncate(w.len() - 3);
+        w.push('y');
+        return w;
+    }
+    for (suffix, min_stem) in [
+        ("ation", 3usize),
+        ("tion", 3),
+        ("ment", 3),
+        ("ing", 3),
+        ("ed", 3),
+        ("es", 3),
+    ] {
+        if w.ends_with(suffix) && w.len() > suffix.len() + min_stem - 1 {
+            w.truncate(w.len() - suffix.len());
+            // Collapse doubled trailing consonant from `stepping` -> `step`, `running` -> `run`
+            let bytes = w.as_bytes();
+            if bytes.len() >= 4
+                && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+                && matches!(
+                    bytes[bytes.len() - 1],
+                    b'b' | b'd' | b'g' | b'm' | b'n' | b'p' | b'r' | b't'
+                )
+            {
+                w.pop();
+            }
+            if w.ends_with('e') && w.len() > 3 {
+                w.pop();
+            }
+            return w;
+        }
+    }
+    if w.ends_with('s')
+        && !w.ends_with("ss")
+        && !w.ends_with("us")
+        && !w.ends_with("is")
+        && w.len() > 3
+    {
+        w.pop();
+    }
+    if w.ends_with('e') && w.len() > 3 {
+        w.pop();
+    }
+    w
+}
+
+fn tokenize_stems(loose_text: &str) -> Vec<String> {
+    loose_text
+        .split_whitespace()
+        .map(english_stem)
+        .collect()
+}
+
+fn is_minor_article(tok: &str) -> bool {
+    matches!(tok, "the" | "a" | "an" | "of")
+}
+
+/// Check if an expected phrase matches a haystack using morphological stems,
+/// tolerating optional articles and up to 2 intervening tokens between phrase words.
+fn phrase_matches_morphologically(hay_stems: &[String], expected_loose: &str) -> bool {
+    if hay_stems.is_empty() || expected_loose.is_empty() {
+        return false;
+    }
+    let raw_words: Vec<&str> = expected_loose.split_whitespace().collect();
+    if raw_words.is_empty() {
+        return false;
+    }
+    let content_words: Vec<String> = if raw_words.len() >= 2 {
+        let filtered: Vec<String> = raw_words
+            .iter()
+            .copied()
+            .filter(|w| !is_minor_article(w))
+            .map(english_stem)
+            .collect();
+        if filtered.is_empty() {
+            raw_words.iter().map(|w| english_stem(w)).collect()
+        } else {
+            filtered
+        }
+    } else {
+        vec![english_stem(raw_words[0])]
+    };
+
+    if content_words.len() == 1 {
+        let needle = &content_words[0];
+        // Require >= 3 chars so single-word stems don't collide accidentally
+        if needle.len() < 3 {
+            return false;
+        }
+        return hay_stems.iter().any(|h| h == needle);
+    }
+
+    for start in 0..hay_stems.len() {
+        if hay_stems[start] != content_words[0] {
+            continue;
+        }
+        let mut cursor = start;
+        let mut ok = true;
+        for cw in content_words.iter().skip(1) {
+            let max_end = (cursor + 4).min(hay_stems.len());
+            if let Some(rel) = hay_stems[(cursor + 1)..max_end]
+                .iter()
+                .position(|h| h == cw)
+            {
+                cursor = cursor + 1 + rel;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn term_matches_text(
+    term: &GlossaryTerm,
+    tr_norm: &str,
+    tr_loose: &str,
+    tr_stems: &[String],
+) -> bool {
+    let check_candidate = |cand: &str| -> bool {
+        let cn = normalize_tr(cand);
+        let cl = normalize_loose(cand);
+        if (!cn.is_empty() && tr_norm.contains(&cn)) || (!cl.is_empty() && tr_loose.contains(&cl)) {
+            return true;
+        }
+        phrase_matches_morphologically(tr_stems, &cl)
+    };
+    if check_candidate(&term.translation) {
+        return true;
+    }
+    term.aliases.iter().any(|a| check_candidate(a))
+}
+
+/// For character names already established in full elsewhere in the chapter (e.g. `Yu Xianxian`
+/// or `Xuan Chimei`), allow a distinctive given-name / surname token (`Xianxian`, `Chimei`)
+/// to satisfy subsequent mentions naturally.
+fn partial_character_name_matches(term: &GlossaryTerm, tr_loose: &str) -> bool {
+    if !is_character_category(&term.category) {
+        return false;
+    }
+    let loose_exp = normalize_loose(&term.translation);
+    let parts: Vec<&str> = loose_exp.split_whitespace().collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let tr_words: HashSet<&str> = tr_loose.split_whitespace().collect();
+    for part in parts {
+        if part.len() < 4 {
+            continue;
+        }
+        if matches!(
+            part,
+            "lord"
+                | "lady"
+                | "elder"
+                | "master"
+                | "sect"
+                | "clan"
+                | "young"
+                | "senior"
+                | "junior"
+                | "brother"
+                | "sister"
+                | "uncle"
+                | "aunt"
+                | "king"
+                | "queen"
+                | "prince"
+                | "princess"
+                | "emperor"
+                | "saint"
+                | "immortal"
+                | "great"
+                | "grand"
+                | "little"
+                | "first"
+                | "second"
+                | "third"
+                | "chief"
+                | "deacon"
+                | "disciple"
+        ) {
+            continue;
+        }
+        if tr_words.contains(part) {
+            return true;
+        }
+    }
+    false
+}
+
+fn source_contains_term(src: &str, term: &GlossaryTerm) -> bool {
+    if term.source.is_ascii() {
+        is_ascii_word_present(src, &term.source)
+    } else {
+        src.contains(&term.source)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AlignedRow {
+    src_start: usize, // 1-based inclusive, 0 if empty
+    src_end: usize,   // 1-based inclusive, 0 if empty
+    tr_start: usize,  // 1-based inclusive, 0 if empty
+    tr_end: usize,    // 1-based inclusive, 0 if empty
+    source: String,
+    translation: String,
+}
+
+impl AlignedRow {
+    fn source_label(&self) -> String {
+        match (self.src_start, self.src_end) {
+            (0, _) => "—".into(),
+            (s, e) if e > s => format!("{s}–{e}"),
+            (s, _) => s.to_string(),
+        }
+    }
+}
+
+/// Banded DP paragraph aligner supporting 1:1, 2:1 (LLM merged split source lines),
+/// 1:2 (LLM split a long block), 1:0, and 0:1 alignments using length-ratio + proper-noun
+/// glossary anchor scoring.
+fn align_paragraphs(
+    src_paras: &[String],
+    tr_paras: &[String],
+    anchor_terms: &[&GlossaryTerm],
+) -> Vec<AlignedRow> {
+    let n = src_paras.len();
+    let m = tr_paras.len();
+    if n == 0 && m == 0 {
+        return Vec::new();
+    }
+    if n == 0 {
+        return tr_paras
+            .iter()
+            .enumerate()
+            .map(|(j, t)| AlignedRow {
+                src_start: 0,
+                src_end: 0,
+                tr_start: j + 1,
+                tr_end: j + 1,
+                source: String::new(),
+                translation: t.clone(),
+            })
+            .collect();
+    }
+    if m == 0 {
+        return src_paras
+            .iter()
+            .enumerate()
+            .map(|(i, s)| AlignedRow {
+                src_start: i + 1,
+                src_end: i + 1,
+                tr_start: 0,
+                tr_end: 0,
+                source: s.clone(),
+                translation: String::new(),
+            })
+            .collect();
+    }
+
+    let src_lens: Vec<usize> = src_paras.iter().map(|s| s.chars().count()).collect();
+    let tr_lens: Vec<usize> = tr_paras.iter().map(|t| t.chars().count()).collect();
+    let total_src: usize = src_lens.iter().sum::<usize>().max(1);
+    let total_tr: usize = tr_lens.iter().sum::<usize>().max(1);
+    let ratio = (total_tr as f64 / total_src as f64).clamp(0.4, 8.0);
+
+    // Precompute anchor term sets per source & translated paragraph for fast O(1) overlap checks.
+    let src_anchors: Vec<Vec<usize>> = src_paras
+        .iter()
+        .map(|s| {
+            anchor_terms
+                .iter()
+                .enumerate()
+                .filter_map(|(ti, term)| source_contains_term(s, term).then_some(ti))
+                .collect()
+        })
+        .collect();
+    let tr_anchors: Vec<Vec<usize>> = tr_paras
+        .iter()
+        .map(|t| {
+            let tn = normalize_tr(t);
+            let tl = normalize_loose(t);
+            let ts = tokenize_stems(&tl);
+            anchor_terms
+                .iter()
+                .enumerate()
+                .filter_map(|(ti, term)| {
+                    (term_matches_text(term, &tn, &tl, &ts)
+                        || partial_character_name_matches(term, &tl))
+                    .then_some(ti)
+                })
+                .collect()
+        })
+        .collect();
+
+    let pair_cost = |s_idx: &[usize], t_idx: &[usize]| -> f64 {
+        let s_chars: usize = s_idx.iter().map(|&i| src_lens[i]).sum();
+        let t_chars: usize = t_idx.iter().map(|&j| tr_lens[j]).sum();
+        let expected_t = (s_chars as f64 * ratio).max(12.0);
+        let denom = expected_t.max(t_chars as f64).max(18.0);
+        let mut cost = ((t_chars as f64 - expected_t).abs() / denom) * 1.45;
+
+        let mut shared = 0usize;
+        let mut missed = 0usize;
+        for &si in s_idx {
+            for &aid in &src_anchors[si] {
+                let hit = t_idx.iter().any(|&tj| tr_anchors[tj].contains(&aid));
+                if hit {
+                    shared += 1;
+                } else {
+                    missed += 1;
+                }
+            }
+        }
+        cost -= (shared as f64) * 0.75;
+        cost += (missed as f64) * 0.18;
+        cost
+    };
+
+    // Band width wide enough to handle real chapter drift without O(n*m) explosion.
+    let band = (n.abs_diff(m) + 18).max(24);
+    let cols = m + 1;
+    let inf = 1e15_f64;
+    let mut dp = vec![inf; (n + 1) * cols];
+    // Transition codes: 1 = (1:1), 2 = (2:1), 3 = (1:2), 4 = (1:0), 5 = (0:1)
+    let mut back = vec![0u8; (n + 1) * cols];
+    dp[0] = 0.0;
+
+    let in_band = |i: usize, j: usize| -> bool {
+        let projected = (i as f64 * m as f64 / n as f64).round() as isize;
+        (j as isize - projected).unsigned_abs() <= band
+    };
+
+    for i in 0..=n {
+        let center = (i as f64 * m as f64 / n as f64).round() as isize;
+        let j_lo = (center - band as isize).max(0) as usize;
+        let j_hi = (center + band as isize).min(m as isize) as usize;
+        for j in j_lo..=j_hi {
+            if i == 0 && j == 0 {
+                continue;
+            }
+            let mut best = inf;
+            let mut best_op = 0u8;
+
+            // 1:1
+            if i >= 1 && j >= 1 && in_band(i - 1, j - 1) {
+                let prev = dp[(i - 1) * cols + (j - 1)];
+                if prev < inf * 0.5 {
+                    let cand = prev + pair_cost(&[i - 1], &[j - 1]);
+                    if cand < best {
+                        best = cand;
+                        best_op = 1;
+                    }
+                }
+            }
+            // 2:1 (two source paragraphs merged into one translated paragraph)
+            if i >= 2 && j >= 1 && in_band(i - 2, j - 1) {
+                let prev = dp[(i - 2) * cols + (j - 1)];
+                if prev < inf * 0.5 {
+                    let cand = prev + pair_cost(&[i - 2, i - 1], &[j - 1]) + 0.55;
+                    if cand < best {
+                        best = cand;
+                        best_op = 2;
+                    }
+                }
+            }
+            // 1:2 (one source paragraph split into two translated paragraphs)
+            if i >= 1 && j >= 2 && in_band(i - 1, j - 2) {
+                let prev = dp[(i - 1) * cols + (j - 2)];
+                if prev < inf * 0.5 {
+                    let cand = prev + pair_cost(&[i - 1], &[j - 2, j - 1]) + 0.55;
+                    if cand < best {
+                        best = cand;
+                        best_op = 3;
+                    }
+                }
+            }
+            // 1:0 (source omitted)
+            if i >= 1 && in_band(i - 1, j) {
+                let prev = dp[(i - 1) * cols + j];
+                if prev < inf * 0.5 {
+                    let cand = prev + 1.35;
+                    if cand < best {
+                        best = cand;
+                        best_op = 4;
+                    }
+                }
+            }
+            // 0:1 (extra translated paragraph)
+            if j >= 1 && in_band(i, j - 1) {
+                let prev = dp[i * cols + (j - 1)];
+                if prev < inf * 0.5 {
+                    let cand = prev + 1.35;
+                    if cand < best {
+                        best = cand;
+                        best_op = 5;
+                    }
+                }
+            }
+
+            dp[i * cols + j] = best;
+            back[i * cols + j] = best_op;
+        }
+    }
+
+    let mut rows = Vec::with_capacity(n.max(m));
+    let mut i = n;
+    let mut j = m;
+    while i > 0 || j > 0 {
+        let op = back[i * cols + j];
+        match op {
+            1 => {
+                rows.push(AlignedRow {
+                    src_start: i,
+                    src_end: i,
+                    tr_start: j,
+                    tr_end: j,
+                    source: src_paras[i - 1].clone(),
+                    translation: tr_paras[j - 1].clone(),
+                });
+                i -= 1;
+                j -= 1;
+            }
+            2 => {
+                rows.push(AlignedRow {
+                    src_start: i - 1,
+                    src_end: i,
+                    tr_start: j,
+                    tr_end: j,
+                    source: format!("{}\n{}", src_paras[i - 2], src_paras[i - 1]),
+                    translation: tr_paras[j - 1].clone(),
+                });
+                i -= 2;
+                j -= 1;
+            }
+            3 => {
+                rows.push(AlignedRow {
+                    src_start: i,
+                    src_end: i,
+                    tr_start: j - 1,
+                    tr_end: j,
+                    source: src_paras[i - 1].clone(),
+                    translation: format!("{}\n{}", tr_paras[j - 2], tr_paras[j - 1]),
+                });
+                i -= 1;
+                j -= 2;
+            }
+            4 => {
+                rows.push(AlignedRow {
+                    src_start: i,
+                    src_end: i,
+                    tr_start: 0,
+                    tr_end: 0,
+                    source: src_paras[i - 1].clone(),
+                    translation: String::new(),
+                });
+                i -= 1;
+            }
+            5 => {
+                rows.push(AlignedRow {
+                    src_start: 0,
+                    src_end: 0,
+                    tr_start: j,
+                    tr_end: j,
+                    source: String::new(),
+                    translation: tr_paras[j - 1].clone(),
+                });
+                j -= 1;
+            }
+            _ => {
+                // Defensive fallback if unreachable outside band
+                if i > 0 && j > 0 {
+                    rows.push(AlignedRow {
+                        src_start: i,
+                        src_end: i,
+                        tr_start: j,
+                        tr_end: j,
+                        source: src_paras[i - 1].clone(),
+                        translation: tr_paras[j - 1].clone(),
+                    });
+                    i -= 1;
+                    j -= 1;
+                } else if i > 0 {
+                    rows.push(AlignedRow {
+                        src_start: i,
+                        src_end: i,
+                        tr_start: 0,
+                        tr_end: 0,
+                        source: src_paras[i - 1].clone(),
+                        translation: String::new(),
+                    });
+                    i -= 1;
+                } else {
+                    rows.push(AlignedRow {
+                        src_start: 0,
+                        src_end: 0,
+                        tr_start: j,
+                        tr_end: j,
+                        source: String::new(),
+                        translation: tr_paras[j - 1].clone(),
+                    });
+                    j -= 1;
+                }
+            }
+        }
+    }
+    rows.reverse();
+    rows
+}
+
+fn count_open_tag(html: &str, tag: &str) -> usize {
+    let bytes = html.as_bytes();
+    let needle = format!("<{tag}");
+    let nlen = needle.len();
+    let lc = html.to_ascii_lowercase();
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = lc[pos..].find(&needle) {
+        let idx = pos + rel;
+        let next_idx = idx + nlen;
+        if let Some(&b) = bytes.get(next_idx) {
+            if b == b'>' || b.is_ascii_whitespace() {
+                count += 1;
+            }
+        }
+        pos = next_idx;
+    }
+    count
+}
+
+fn has_unbalanced_tags(html: &str) -> Option<&'static str> {
+    let lc = html.to_ascii_lowercase();
+    for (tag, close, label) in [
+        ("p", "</p>", "<p>"),
+        ("i", "</i>", "<i>"),
+        ("b", "</b>", "<b>"),
+        ("em", "</em>", "<em>"),
+    ] {
+        let o = count_open_tag(html, tag);
+        let c = lc.matches(close).count();
+        if o != c {
+            return Some(label);
+        }
+    }
+    None
+}
+
+/// Build a paragraph-by-paragraph diff and inline issue list for QA Studio.
+/// Uses banded DP alignment (`1:1`, `2:1`, `1:2`) + morphological/alias matching +
+/// tiered strictness + `±1` neighbor window suppression so LLM merges and natural
+/// English inflections do not cause cascades of false positives.
+pub fn analyze_chapter_diff(
+    chapter_id: &str,
+    trans_path: &str,
+    source_html: &str,
+    translated_html: &str,
+    glossary: &[GlossaryTerm],
+    opts: &QaScanOptions,
+) -> QaDiffData {
+    let src_paras = split_paragraphs(source_html);
+    let tr_paras = split_paragraphs(translated_html);
+    let src_joined = src_paras.join("\n");
+
+    let include_soft = opts.strict_terms || opts.mode == QaScanMode::GlossaryOnly;
+
+    // Pre-filter glossary to ONLY terms whose source text actually appears in this chapter!
+    // In a 1,000-chapter novel with 2,000+ glossary entries, this shrinks work ~100x.
+    let chapter_glossary: Vec<&GlossaryTerm> = if src_joined.is_empty() {
+        Vec::new()
+    } else {
+        glossary
+            .iter()
+            .filter(|t| {
+                t.auto_inject
+                    && t.source.chars().count() >= 2
+                    && !t.translation.trim().is_empty()
+                    && source_contains_term(&src_joined, t)
+            })
+            .collect()
+    };
+
+    // Anchor terms used for DP alignment: proper nouns present in this chapter.
+    let anchor_terms: Vec<&GlossaryTerm> = chapter_glossary
+        .iter()
+        .copied()
+        .filter(|t| t.category.is_empty() || is_strict_proper_noun_category(&t.category))
+        .collect();
+
+    // Candidate terms checked for QA mismatches according to strictness setting.
+    let candidate_terms: Vec<&GlossaryTerm> = chapter_glossary
+        .iter()
+        .copied()
+        .filter(|t| {
+            if t.category.is_empty() || is_strict_proper_noun_category(&t.category) {
+                true
+            } else if include_soft && is_soft_term_category(&t.category) {
+                true
+            } else {
+                include_soft
+            }
+        })
+        .collect();
+
+    let aligned = align_paragraphs(&src_paras, &tr_paras, &anchor_terms);
+
+    // Precompute normalized text + stems per aligned row for fast window & chapter checks.
+    let row_tr_meta: Vec<(String, String, Vec<String>)> = aligned
+        .iter()
+        .map(|row| {
+            let tn = normalize_tr(&row.translation);
+            let tl = normalize_loose(&row.translation);
+            let ts = tokenize_stems(&tl);
+            (tn, tl, ts)
+        })
+        .collect();
+
+    // Chapter-wide presence: does each candidate term match ANY row in the translated chapter?
+    let chapter_has_term: Vec<bool> = candidate_terms
+        .iter()
+        .map(|term| {
+            row_tr_meta
+                .iter()
+                .any(|(tn, tl, ts)| term_matches_text(term, tn, tl, ts))
+        })
+        .collect();
+
+    let mut paragraphs = Vec::with_capacity(aligned.len());
+    let mut all_issues = Vec::new();
+    let mut issue_seq = 0usize;
+
+    for (r_idx, row) in aligned.iter().enumerate() {
+        let src = row.source.clone();
+        let tr = row.translation.clone();
+        let para_num = r_idx + 1;
+        let mut p_issues = Vec::new();
+
+        // 1. AI Artifacts / Refusals
+        if matches!(
+            opts.mode,
+            QaScanMode::Quick | QaScanMode::Full | QaScanMode::AiHunter
+        ) {
+            if let Some(m) = ai_artifact_re().find(&tr) {
+                issue_seq += 1;
+                p_issues.push(QaIssue {
+                    id: format!("ai-{issue_seq}"),
+                    paragraph: para_num,
+                    category: "ai_artifact".into(),
+                    label: "AI artifact / refusal".into(),
+                    token: m.as_str().to_string(),
+                    expected: String::new(),
+                    severity: "high".into(),
+                    reason: "Detected AI refusal or meta-commentary in translation".into(),
+                });
+            }
+        }
+
+        // 2. Untranslated foreign / CJK characters
+        if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full) {
+            let foreign: String = tr.chars().filter(|&c| is_cjk(c)).collect();
+            if foreign.chars().count() >= opts.max_foreign_chars {
+                issue_seq += 1;
+                let preview: String = foreign.chars().take(16).collect();
+                p_issues.push(QaIssue {
+                    id: format!("foreign-{issue_seq}"),
+                    paragraph: para_num,
+                    category: "untranslated".into(),
+                    label: "Untranslated text".into(),
+                    token: preview,
+                    expected: String::new(),
+                    severity: "high".into(),
+                    reason: "Untranslated CJK/foreign script remains in paragraph".into(),
+                });
+            }
+        }
+
+        // 3. Balanced Glossary Mismatch (aligned + morphological + ±1 window + chapter-established partial names)
+        if !src.is_empty() && !tr.is_empty() {
+            let (ref tr_norm, ref tr_loose, ref tr_stems) = row_tr_meta[r_idx];
+
+            let mut present_terms: Vec<(usize, &GlossaryTerm, bool)> = candidate_terms
+                .iter()
+                .enumerate()
+                .filter(|(_, term)| source_contains_term(&src, term))
+                .map(|(ti, &term)| {
+                    let direct_or_morph = term_matches_text(term, tr_norm, tr_loose, tr_stems);
+                    let partial_char_hit = chapter_has_term[ti]
+                        && partial_character_name_matches(term, tr_loose);
+
+                    // ±1 aligned neighbor window suppresses residual sentence-boundary shuffling
+                    // and natural pronoun elision right after a character was named.
+                    let neighbor_hit = if direct_or_morph || partial_char_hit {
+                        false
+                    } else {
+                        let prev_ok = r_idx > 0 && {
+                            let (ref pn, ref pl, ref ps) = row_tr_meta[r_idx - 1];
+                            term_matches_text(term, pn, pl, ps)
+                                || (chapter_has_term[ti] && partial_character_name_matches(term, pl))
+                        };
+                        let next_ok = r_idx + 1 < row_tr_meta.len() && {
+                            let (ref nn, ref nl, ref ns) = row_tr_meta[r_idx + 1];
+                            term_matches_text(term, nn, nl, ns)
+                                || (chapter_has_term[ti] && partial_character_name_matches(term, nl))
+                        };
+                        prev_ok || next_ok
+                    };
+
+                    (ti, term, direct_or_morph || partial_char_hit || neighbor_hit)
+                })
+                .collect();
+            present_terms.sort_by(|a, b| {
+                b.1.source
+                    .chars()
+                    .count()
+                    .cmp(&a.1.source.chars().count())
+            });
+
+            let matched_sources: Vec<&str> = present_terms
+                .iter()
+                .filter(|(_, _, matched)| *matched)
+                .map(|(_, t, _)| t.source.as_str())
+                .collect();
+            let mut seen_mismatch = HashSet::new();
+
+            for &(ti, term, matched) in &present_terms {
+                if matched {
+                    continue;
+                }
+                // Suppress shorter term if a longer matched glossary term contains it
+                // (e.g. matched "天青剑宗" shouldn't cause a false positive on "剑宗").
+                let subsumed = matched_sources
+                    .iter()
+                    .any(|&longer| longer.len() > term.source.len() && longer.contains(&term.source));
+                if subsumed {
+                    continue;
+                }
+                let dedupe_key = (term.source.clone(), term.translation.to_ascii_lowercase());
+                if !seen_mismatch.insert(dedupe_key) {
+                    continue;
+                }
+                let is_soft = !term.category.is_empty() && is_soft_term_category(&term.category);
+                let missing_chapter_wide = !chapter_has_term[ti];
+                let (severity, reason) = if missing_chapter_wide && !is_soft {
+                    (
+                        "high".to_string(),
+                        "Glossary name never appears anywhere in this chapter".to_string(),
+                    )
+                } else if is_soft {
+                    (
+                        "advisory".to_string(),
+                        "Soft terminology audit (Strict Terms enabled)".to_string(),
+                    )
+                } else {
+                    (
+                        "high".to_string(),
+                        "Proper noun not found in aligned paragraph or adjacent context".to_string(),
+                    )
+                };
+                issue_seq += 1;
+                p_issues.push(QaIssue {
+                    id: format!("gloss-{issue_seq}"),
+                    paragraph: para_num,
+                    category: "glossary".into(),
+                    label: "Glossary mismatch".into(),
+                    token: term.source.clone(),
+                    expected: term.translation.clone(),
+                    severity,
+                    reason,
+                });
+            }
+        }
+
+        // 4. Truncation (non-empty source paragraph with empty translation)
+        if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full)
+            && src.chars().count() >= 25
+            && tr.trim().is_empty()
+        {
+            issue_seq += 1;
+            p_issues.push(QaIssue {
+                id: format!("trunc-{issue_seq}"),
+                paragraph: para_num,
+                category: "truncation".into(),
+                label: "Missing translation".into(),
+                token: src.chars().take(24).collect(),
+                expected: String::new(),
+                severity: "high".into(),
+                reason: "Source paragraph has no aligned translation".into(),
+            });
+        }
+
+        all_issues.extend(p_issues.clone());
+        paragraphs.push(QaParagraph {
+            index: para_num,
+            source_label: row.source_label(),
+            tr_index: row.tr_start,
+            tr_end: row.tr_end,
+            source: src,
+            translation: tr,
+            issues: p_issues,
+        });
+    }
+
+    // 5. Document-level broken HTML tags, missing images, repetition loops & severe length truncation
+    if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full) {
+        if let Some(tag) = has_unbalanced_tags(translated_html) {
+            issue_seq += 1;
+            let tag_issue = QaIssue {
+                id: format!("tag-{issue_seq}"),
+                paragraph: 1,
+                category: "tags".into(),
+                label: format!("Unbalanced {tag} tags"),
+                token: tag.to_string(),
+                expected: String::new(),
+                severity: "high".into(),
+                reason: "Opening and closing HTML tags do not match".into(),
+            };
+            all_issues.push(tag_issue.clone());
+            if let Some(first) = paragraphs.first_mut() {
+                first.issues.push(tag_issue);
+            }
+        }
+
+        // 5b. Missing <img> tags vs source HTML
+        let img_re = Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#).unwrap();
+        let src_img_count = img_re.captures_iter(source_html).count();
+        let tr_img_count = img_re.captures_iter(translated_html).count();
+        if src_img_count > tr_img_count {
+            issue_seq += 1;
+            let img_issue = QaIssue {
+                id: format!("img-{issue_seq}"),
+                paragraph: 1,
+                category: "missing_image".into(),
+                label: format!("Missing {} image(s)", src_img_count - tr_img_count),
+                token: format!("{tr_img_count}/{src_img_count} images"),
+                expected: format!("{src_img_count} images"),
+                severity: "high".into(),
+                reason: "Translated chapter has fewer <img> tags than source".into(),
+            };
+            all_issues.push(img_issue.clone());
+            if let Some(first) = paragraphs.first_mut() {
+                first.issues.push(img_issue);
+            }
+        }
+
+        // 5c. Degenerate repetition loop (same 30+ char paragraph repeated 3+ times)
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for p in &tr_paras {
+            let norm = p.trim().to_ascii_lowercase();
+            if norm.chars().count() >= 30 {
+                let c = counts.entry(norm.clone()).or_insert(0);
+                *c += 1;
+                if *c == 3 {
+                    issue_seq += 1;
+                    let rep_issue = QaIssue {
+                        id: format!("rep-{issue_seq}"),
+                        paragraph: 1,
+                        category: "repetition".into(),
+                        label: "Repetition loop detected".into(),
+                        token: p.chars().take(36).collect(),
+                        expected: String::new(),
+                        severity: "high".into(),
+                        reason: "Identical paragraph repeated 3 or more times".into(),
+                    };
+                    all_issues.push(rep_issue.clone());
+                    if let Some(first) = paragraphs.first_mut() {
+                        first.issues.push(rep_issue);
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 5d. Chapter-level severe length truncation
+        let src_total_chars: usize = src_paras.iter().map(|s| s.chars().count()).sum();
+        let tr_total_chars: usize = tr_paras.iter().map(|s| s.chars().count()).sum();
+        if src_total_chars >= 400 && (tr_total_chars as f64 / src_total_chars as f64) < 0.15 {
+            issue_seq += 1;
+            let trunc_issue = QaIssue {
+                id: format!("chtrunc-{issue_seq}"),
+                paragraph: 1,
+                category: "truncation".into(),
+                label: "Severe chapter truncation".into(),
+                token: format!("{tr_total_chars} / {src_total_chars} chars"),
+                expected: String::new(),
+                severity: "high".into(),
+                reason: "Translated length is under 15% of source length".into(),
+            };
+            all_issues.push(trunc_issue.clone());
+            if let Some(first) = paragraphs.first_mut() {
+                first.issues.push(trunc_issue);
+            }
+        }
+    }
+
+    QaDiffData {
+        chapter_id: chapter_id.to_string(),
+        trans_path: trans_path.to_string(),
+        paragraphs,
+        issues: all_issues,
+    }
+}
+
+fn word_set(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
+fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = (a.len() + b.len()) as f64 - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+/// Chapter input for batch QA scanning.
+#[derive(Debug, Clone)]
+pub struct ChapterScanInput {
+    pub id: String,
+    pub title: String,
+    pub output_file: String,
+    pub source_html: String,
+    pub translated_html: String,
+}
+
+/// Run a multi-threaded native QA scan across all chapters of a book.
+pub fn scan_chapters(
+    inputs: &[ChapterScanInput],
+    glossary: &[GlossaryTerm],
+    opts: &QaScanOptions,
+) -> QaScanReport {
+    let mut reports: Vec<QaChapterReport> = std::thread::scope(|s| {
+        let chunk_size = (inputs.len()
+            / std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .max(1))
+        .max(1);
+        let mut handles = Vec::new();
+        for chunk in inputs.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|ch| {
+                        let diff = analyze_chapter_diff(
+                            &ch.id,
+                            &ch.output_file,
+                            &ch.source_html,
+                            &ch.translated_html,
+                            glossary,
+                            opts,
+                        );
+                        let mut classes: Vec<String> =
+                            diff.issues.iter().map(|i| i.category.clone()).collect();
+                        classes.sort();
+                        classes.dedup();
+                        let summaries: Vec<String> = diff
+                            .issues
+                            .iter()
+                            .take(12)
+                            .map(|i| {
+                                if i.expected.is_empty() {
+                                    format!("¶{}: {} ({})", i.paragraph, i.label, i.token)
+                                } else {
+                                    format!(
+                                        "¶{}: {} ({} → {})",
+                                        i.paragraph, i.label, i.token, i.expected
+                                    )
+                                }
+                            })
+                            .collect();
+                        let previews: Vec<String> = summaries.iter().take(3).cloned().collect();
+                        QaChapterReport {
+                            id: ch.id.clone(),
+                            title: ch.title.clone(),
+                            output_file: ch.output_file.clone(),
+                            qa_failed: !diff.issues.is_empty(),
+                            issue_count: diff.issues.len(),
+                            issues: summaries,
+                            issue_classes: classes,
+                            issue_previews: previews,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    // Duplicate detection across consecutive chapters (or all pairs in Full mode)
+    if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full) && inputs.len() >= 2 {
+        let word_sets: Vec<(usize, HashSet<String>)> = inputs
+            .iter()
+            .map(|ch| {
+                let plain = split_paragraphs(&ch.translated_html).join(" ");
+                let wc = plain.split_whitespace().count();
+                (wc, word_set(&plain))
+            })
+            .collect();
+
+        for i in 0..inputs.len() {
+            if word_sets[i].0 < opts.min_duplicate_words {
+                continue;
+            }
+            let max_j = if opts.mode == QaScanMode::Full {
+                inputs.len()
+            } else {
+                (i + 2).min(inputs.len())
+            };
+            for j in (i + 1)..max_j {
+                if word_sets[j].0 < opts.min_duplicate_words {
+                    continue;
+                }
+                let sim = jaccard(&word_sets[i].1, &word_sets[j].1);
+                if sim >= opts.duplicate_overlap_threshold {
+                    let msg = format!(
+                        "Duplicate of {} ({:.0}% word overlap)",
+                        inputs[i].title,
+                        sim * 100.0
+                    );
+                    let rep = &mut reports[j];
+                    rep.qa_failed = true;
+                    rep.issue_count += 1;
+                    rep.issues.push(msg.clone());
+                    if !rep.issue_classes.iter().any(|c| c == "duplicate") {
+                        rep.issue_classes.push("duplicate".into());
+                    }
+                    if rep.issue_previews.len() < 3 {
+                        rep.issue_previews.push(msg);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut issue_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut flagged_count = 0usize;
+    for rep in &reports {
+        if rep.qa_failed {
+            flagged_count += 1;
+        }
+        for cls in &rep.issue_classes {
+            *issue_counts.entry(cls.clone()).or_insert(0) += 1;
+        }
+    }
+
+    QaScanReport {
+        mode: opts.mode,
+        total_chapters: reports.len(),
+        flagged_count,
+        issue_counts,
+        chapters: reports,
+    }
+}
+
+/// Replace 1-indexed paragraph `paragraph_index` in an HTML file on disk while preserving
+/// surrounding DOM markup (`<h1>`, `<img>`, `<style>`, attributes, etc.).
+pub fn apply_paragraph_fix(
+    trans_path: &Path,
+    paragraph_index: usize,
+    new_text: &str,
+) -> Result<String> {
+    apply_paragraph_fix_range(trans_path, paragraph_index, paragraph_index, new_text)
+}
+
+/// Replace 1-indexed paragraph range `start_index..=end_index` in an HTML file on disk while
+/// preserving surrounding DOM markup. Supports 1:1, 2:1, and 1:2 aligned rows cleanly.
+pub fn apply_paragraph_fix_range(
+    trans_path: &Path,
+    start_index: usize,
+    end_index: usize,
+    new_text: &str,
+) -> Result<String> {
+    let end_index = end_index.max(start_index);
+    let raw = std::fs::read_to_string(trans_path)?;
+
+    // Collect (outer_start, outer_end, inner_start, inner_end) for non-empty blocks
+    let mut blocks: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for cap in block_re().captures_iter(&raw) {
+        let Some(outer_m) = cap.get(0) else { continue };
+        let Some(inner_m) = cap.get(1) else { continue };
+        let stripped = tag_strip_re().replace_all(inner_m.as_str(), "");
+        if stripped.split_whitespace().next().is_some() {
+            blocks.push((
+                outer_m.start(),
+                outer_m.end(),
+                inner_m.start(),
+                inner_m.end(),
+            ));
+        }
+    }
+
+    if !blocks.is_empty() && start_index >= 1 && end_index <= blocks.len() {
+        let count = end_index - start_index + 1;
+        let lines: Vec<String> = new_text
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                l.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            })
+            .collect();
+
+        let mut updated = raw.clone();
+        if count == 1 {
+            let (_, _, inner_s, inner_e) = blocks[start_index - 1];
+            let escaped = new_text
+                .trim()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            updated.replace_range(inner_s..inner_e, &escaped);
+        } else if lines.len() >= count {
+            // Replace each block in-place right-to-left so earlier byte offsets remain valid
+            for offset in (0..count).rev() {
+                let (_, _, inner_s, inner_e) = blocks[start_index - 1 + offset];
+                let seg = if offset + 1 == count {
+                    lines[offset..].join(" ")
+                } else {
+                    lines[offset].clone()
+                };
+                updated.replace_range(inner_s..inner_e, &seg);
+            }
+        } else {
+            // User merged a 1:2 split into fewer lines: remove extra trailing blocks right-to-left
+            for offset in (1..count).rev() {
+                let (outer_s, outer_e, _, _) = blocks[start_index - 1 + offset];
+                updated.replace_range(outer_s..outer_e, "");
+            }
+            let (_, _, inner_s, inner_e) = blocks[start_index - 1];
+            let merged = lines.join(" ");
+            updated.replace_range(inner_s..inner_e, &merged);
+        }
+        std::fs::write(trans_path, &updated)?;
+        return Ok(updated);
+    }
+
+    // Fallback for plain-text files without HTML block tags
+    let mut paras = split_paragraphs(&raw);
+    if start_index == 0 || end_index > paras.len() {
+        anyhow::bail!(
+            "Paragraph range {start_index}..={end_index} out of range (1..={})",
+            paras.len()
+        );
+    }
+    let replacement_lines: Vec<String> = new_text
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let replacement = if replacement_lines.is_empty() {
+        vec![new_text.trim().to_string()]
+    } else {
+        replacement_lines
+    };
+    paras.splice((start_index - 1)..end_index, replacement);
+
+    let mut html =
+        String::from("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"/></head><body>\n");
+    for p in &paras {
+        let esc = p
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        html.push_str("<p>");
+        html.push_str(&esc);
+        html.push_str("</p>\n");
+    }
+    html.push_str("</body></html>\n");
+    std::fs::write(trans_path, &html)?;
+    Ok(html)
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Render a standalone, Orion-styled HTML QA Scan Report with KPI summary,
+/// issue-type breakdown, interactive search/filter, and expandable per-chapter details.
+pub fn render_qa_report_html(book_title: &str, report: &QaScanReport) -> String {
+    let clean_count = report.total_chapters.saturating_sub(report.flagged_count);
+    let health_pct = if report.total_chapters > 0 {
+        (clean_count as f64 / report.total_chapters as f64) * 100.0
+    } else {
+        100.0
+    };
+
+    let mut chips = String::new();
+    let mut keys: Vec<_> = report.issue_counts.iter().collect();
+    keys.sort_by(|a, b| b.1.cmp(a.1));
+    for (kind, count) in keys {
+        chips.push_str(&format!(
+            r#"<span class="chip"><strong>{}</strong> {}</span>"#,
+            count,
+            html_escape(&kind.replace('_', " "))
+        ));
+    }
+
+    let mut cards = String::new();
+    for ch in &report.chapters {
+        if !ch.qa_failed {
+            continue;
+        }
+        let mut issue_items = String::new();
+        for iss in &ch.issues {
+            issue_items.push_str(&format!(r#"<li>{}</li>"#, html_escape(iss)));
+        }
+        let badges: String = ch
+            .issue_classes
+            .iter()
+            .map(|t| {
+                format!(
+                    r#"<span class="badge">{}</span>"#,
+                    html_escape(&t.replace('_', " "))
+                )
+            })
+            .collect();
+        cards.push_str(&format!(
+            r#"<details class="card" data-search="{search}" open>
+  <summary>
+    <div class="ch-title"><strong>{title}</strong><span class="mono">{id}</span></div>
+    <div class="badges">{badges}<span class="count">{cnt} issue(s)</span></div>
+  </summary>
+  <ul class="issues">{issues}</ul>
+</details>
+"#,
+            search = html_escape(
+                &format!("{} {} {}", ch.title, ch.id, ch.issues.join(" ")).to_lowercase()
+            ),
+            title = html_escape(&ch.title),
+            id = html_escape(&ch.id),
+            badges = badges,
+            cnt = ch.issues.len(),
+            issues = issue_items,
+        ));
+    }
+    if cards.is_empty() {
+        cards.push_str(
+            r#"<div class="empty">All scanned chapters passed QA with zero issues.</div>"#,
+        );
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>QA Scan Report — {title}</title>
+<style>
+  :root {{ --bg:#faf8f8; --card:#ffffff; --fg:#18181b; --muted:#71717a; --line:#e4e4e7; --accent:#e11d48; --ok:#10b981; --warn:#f59e0b; }}
+  @media (prefers-color-scheme:dark) {{ :root {{ --bg:#111114; --card:#18181d; --fg:#f4f4f5; --muted:#a1a1aa; --line:#27272f; }} }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:var(--bg); color:var(--fg); line-height:1.5; }}
+  .wrap {{ max-width:1100px; margin:0 auto; padding:28px 24px 56px; }}
+  header {{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:20px; }}
+  h1 {{ margin:0; font-size:20px; letter-spacing:-0.02em; }}
+  .sub {{ color:var(--muted); font-size:13px; }}
+  .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:18px; }}
+  .kpi {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }}
+  .kpi .lbl {{ font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); font-weight:600; }}
+  .kpi .val {{ font-size:24px; font-weight:700; margin-top:4px; font-variant-numeric:tabular-nums; }}
+  .ok {{ color:var(--ok); }} .bad {{ color:var(--accent); }}
+  .chips {{ display:flex; flex-wrap:wrap; gap:8px; margin-bottom:18px; }}
+  .chip {{ background:var(--card); border:1px solid var(--line); border-radius:999px; padding:4px 11px; font-size:12px; }}
+  .search {{ width:100%; padding:10px 14px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--fg); font-size:13px; margin-bottom:16px; outline:none; }}
+  .search:focus {{ border-color:var(--accent); }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-radius:12px; margin-bottom:10px; overflow:hidden; }}
+  .card summary {{ list-style:none; cursor:pointer; padding:13px 16px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }}
+  .ch-title {{ display:flex; align-items:center; gap:10px; font-size:14px; }}
+  .mono {{ font-family:"JetBrains Mono",ui-monospace,monospace; font-size:11.5px; color:var(--muted); }}
+  .badges {{ display:flex; flex-wrap:wrap; align-items:center; gap:6px; }}
+  .badge {{ background:rgba(225,29,72,0.12); color:var(--accent); border-radius:999px; padding:2px 8px; font-size:11px; font-weight:600; }}
+  .count {{ font-size:12px; color:var(--muted); margin-left:4px; }}
+  .issues {{ margin:0; padding:10px 20px 14px 36px; border-top:1px solid var(--line); font-size:13px; }}
+  .issues li {{ margin:4px 0; }}
+  .empty {{ text-align:center; padding:48px 20px; color:var(--ok); font-weight:600; background:var(--card); border:1px solid var(--line); border-radius:12px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>QA Scan Report — {title}</h1>
+      <div class="sub">Generated by Orion Native Rust QA Engine</div>
+    </div>
+  </header>
+  <div class="kpis">
+    <div class="kpi"><div class="lbl">Scanned Chapters</div><div class="val">{total}</div></div>
+    <div class="kpi"><div class="lbl">Clean Chapters</div><div class="val ok">{clean}</div></div>
+    <div class="kpi"><div class="lbl">Flagged Chapters</div><div class="val bad">{flagged}</div></div>
+    <div class="kpi"><div class="lbl">Health Score</div><div class="val">{health:.1}%</div></div>
+  </div>
+  <div class="chips">{chips}</div>
+  <input class="search" id="q" type="search" placeholder="Filter flagged chapters or issue text…"/>
+  <div id="list">{cards}</div>
+</div>
+<script>
+document.getElementById('q').addEventListener('input', e => {{
+  const q = e.target.value.trim().toLowerCase();
+  for (const el of document.querySelectorAll('#list .card')) {{
+    el.style.display = !q || el.dataset.search.includes(q) ? '' : 'none';
+  }}
+}});
+</script>
+</body>
+</html>
+"#,
+        title = html_escape(book_title),
+        total = report.total_chapters,
+        clean = clean_count,
+        flagged = report.flagged_count,
+        health = health_pct,
+        chips = chips,
+        cards = cards,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_glossary_ai_foreign_and_duplicates() {
+        let glossary = vec![
+            GlossaryTerm {
+                id: 1,
+                book_id: "b1".into(),
+                source: "余泽".into(),
+                translation: "Yu Ze".into(),
+                category: "character".into(),
+                gender: "male".into(),
+                note: String::new(),
+                aliases: vec![],
+                auto_inject: true,
+                occurrences: 1,
+                first_chapter: String::new(),
+            },
+            // Single-char term should NOT trigger noisy mismatch
+            GlossaryTerm {
+                id: 2,
+                book_id: "b1".into(),
+                source: "主".into(),
+                translation: "Zhu".into(),
+                category: "character".into(),
+                gender: String::new(),
+                note: String::new(),
+                aliases: vec![],
+                auto_inject: true,
+                occurrences: 1,
+                first_chapter: String::new(),
+            },
+        ];
+
+        let src = "<p>余泽看着宗主，微微一笑。</p><p>第二段内容。</p>";
+        let tr = "<p>Someone looked at the Sect Master and smiled.</p><p>As an AI, I cannot translate 这段未翻译的中文内容。</p>";
+        let diff = analyze_chapter_diff(
+            "ch1",
+            "ch1.html",
+            src,
+            tr,
+            &glossary,
+            &QaScanOptions::default(),
+        );
+
+        assert!(diff
+            .issues
+            .iter()
+            .any(|i| i.category == "glossary" && i.token == "余泽"));
+        assert!(
+            !diff.issues.iter().any(|i| i.token == "主"),
+            "single-char term must not trigger noise"
+        );
+        assert!(diff.issues.iter().any(|i| i.category == "ai_artifact"));
+        assert!(diff.issues.iter().any(|i| i.category == "untranslated"));
+    }
+
+    #[test]
+    fn applies_paragraph_fix_preserving_dom_markup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ch1.html");
+        std::fs::write(
+            &path,
+            "<html><body><h1>Chapter 1</h1><img src=\"art.jpg\"/><p>Wrong name.</p></body></html>",
+        )
+        .unwrap();
+        let updated = apply_paragraph_fix(&path, 2, "Yu Ze smiled.").unwrap();
+        assert!(updated.contains("<h1>Chapter 1</h1>"));
+        assert!(updated.contains("<img src=\"art.jpg\"/>"));
+        assert!(updated.contains("<p>Yu Ze smiled.</p>"));
+    }
+
+    #[test]
+    fn detects_repetition_loop_and_missing_images() {
+        let src = r#"<p>Hello</p><img src="a.jpg"/><img src="b.jpg"/>"#;
+        let line = "This exact translated sentence is repeated over and over again.";
+        let tr = format!("<p>{line}</p><p>{line}</p><p>{line}</p><img src=\"a.jpg\"/>");
+        let diff =
+            analyze_chapter_diff("ch1", "ch1.html", src, &tr, &[], &QaScanOptions::default());
+        assert!(diff.issues.iter().any(|i| i.category == "repetition"));
+        assert!(diff.issues.iter().any(|i| i.category == "missing_image"));
+    }
+
+    #[test]
+    fn glossary_mismatch_suppresses_subsumed_and_normalized_hits() {
+        let glossary = vec![
+            GlossaryTerm {
+                id: 1,
+                book_id: "b1".into(),
+                source: "天青剑宗".into(),
+                translation: "Azure-Sword Sect".into(),
+                category: "organization".into(),
+                gender: String::new(),
+                note: String::new(),
+                aliases: vec![],
+                auto_inject: true,
+                occurrences: 1,
+                first_chapter: String::new(),
+            },
+            GlossaryTerm {
+                id: 2,
+                book_id: "b1".into(),
+                source: "剑宗".into(),
+                translation: "Blade Order".into(),
+                category: "organization".into(),
+                gender: String::new(),
+                note: String::new(),
+                aliases: vec![],
+                auto_inject: true,
+                occurrences: 1,
+                first_chapter: String::new(),
+            },
+        ];
+        // Hyphen vs space normalized ("Azure Sword Sect" matches "Azure-Sword Sect"),
+        // and shorter subsumed "剑宗" should not trigger a false positive.
+        let src = "<p>他加入了天青剑宗。</p>";
+        let tr = "<p>He joined the Azure Sword Sect.</p>";
+        let diff = analyze_chapter_diff("ch1", "ch1.html", src, tr, &glossary, &QaScanOptions::default());
+        assert!(
+            diff.issues.is_empty(),
+            "expected no false positives, got: {:?}",
+            diff.issues
+        );
+    }
+
+    fn make_term(source: &str, translation: &str, category: &str) -> GlossaryTerm {
+        GlossaryTerm {
+            id: 1,
+            book_id: "b1".into(),
+            source: source.into(),
+            translation: translation.into(),
+            category: category.into(),
+            gender: String::new(),
+            note: String::new(),
+            aliases: vec![],
+            auto_inject: true,
+            occurrences: 1,
+            first_chapter: String::new(),
+        }
+    }
+
+    #[test]
+    fn dp_aligner_handles_merged_source_paragraphs_without_cascade_drift() {
+        let glossary = vec![
+            make_term("虞弦纤", "Yu Xianxian", "character"),
+            make_term("宣尺媚", "Xuan Chimei", "character"),
+            make_term("陈淮生", "Chen Huaisheng", "character"),
+        ];
+        // Reproduces Chapter 6 ¶83–¶87 where source ¶2 + ¶3 were merged by the LLM into 1 paragraph
+        let src = concat!(
+            "<p>看着陈淮生有些艳羡的目光，虞弦纤倒是能理解对方的感触。</p>",
+            "<p>但现实就是如此残酷，同样是先天道种，你奔波数年，年近</p>",
+            "<p>二十，却一无所得，而人家才不过十三四岁就要入大宗门静待高飞了。</p>",
+            "<p>“尺媚，你和世兄也多年未见，不如就先去说说话。”虞弦纤很识趣。</p>",
+            "<p>宣尺媚也点点头。</p>",
+        );
+        let tr = concat!(
+            "<p>Seeing Chen Huaisheng's envious gaze, Yu Xianxian could understand his feelings.</p>",
+            "<p>But reality was simply this cruel. They were both born with an Innate Dao Seed. He had traveled and struggled for years, approaching twenty with nothing to show for it, while she was only thirteen or fourteen and was already about to enter a major sect, waiting to soar.</p>",
+            "<p>“Chimei, you and your elder brother have not seen each other in many years. Why don't you go talk with him?” Yu Xianxian was being considerate.</p>",
+            "<p>Xuan Chimei nodded as well.</p>",
+        );
+
+        let diff = analyze_chapter_diff("ch6", "ch6.html", src, tr, &glossary, &QaScanOptions::default());
+        assert!(
+            diff.issues.is_empty(),
+            "merged source paragraphs must not trigger cascade glossary mismatches, got: {:?}",
+            diff.issues
+        );
+        assert_eq!(diff.paragraphs.len(), 4);
+        assert_eq!(diff.paragraphs[1].source_label, "2–3");
+        assert_eq!(diff.paragraphs[2].source_label, "4");
+        assert_eq!(diff.paragraphs[2].tr_index, 3);
+    }
+
+    #[test]
+    fn morphological_inflections_and_soft_categories_suppress_false_positives() {
+        let glossary = vec![
+            make_term("入道", "Enter the Dao", "cultivation"),
+            make_term("炼气", "Qi Refinement", "cultivation"),
+            make_term("先天道种", "Innate Dao Seed", "concept"),
+        ];
+        // Reproduces Chapter 5 ¶64–¶65 natural English gerund/past tense inflections
+        let src = concat!(
+            "<p>或者这就是所谓的入道？</p>",
+            "<p>每个人入道破境的感觉都完全不一样，而尤以入道炼气为最独特。</p>",
+            "<p>甚至有人不知不觉间就入道破境了。</p>",
+            "<p>先天道种极其罕见。</p>",
+        );
+        let tr = concat!(
+            "<p>Could this be what it meant to Enter the Dao?</p>",
+            "<p>Everyone's sensation upon entering the Dao and breaking through a realm was completely different, especially when entering the Dao and beginning Qi Refinement.</p>",
+            "<p>Some people even entered the Dao and broke through without realizing it.</p>",
+            "<p>A natural spiritual aptitude was extremely rare.</p>",
+        );
+
+        // Default mode: soft categories are quiet (0 issues)
+        let default_diff =
+            analyze_chapter_diff("ch5", "ch5.html", src, tr, &glossary, &QaScanOptions::default());
+        assert!(
+            default_diff.issues.is_empty(),
+            "default mode should not nag on soft concepts, got: {:?}",
+            default_diff.issues
+        );
+
+        // Strict Terms mode: "entering the Dao" and "entered the Dao" STILL pass via morphology,
+        // while paraphrased "先天道种" surfaces as an advisory issue.
+        let strict_opts = QaScanOptions {
+            strict_terms: true,
+            ..Default::default()
+        };
+        let strict_diff =
+            analyze_chapter_diff("ch5", "ch5.html", src, tr, &glossary, &strict_opts);
+        assert!(
+            !strict_diff.issues.iter().any(|i| i.token == "入道"),
+            "entering/entered the Dao must match Enter the Dao morphologically, got: {:?}",
+            strict_diff.issues
+        );
+        let concept_issue = strict_diff
+            .issues
+            .iter()
+            .find(|i| i.token == "先天道种")
+            .expect("paraphrased concept should appear when strict_terms is enabled");
+        assert_eq!(concept_issue.severity, "advisory");
+    }
+
+    #[test]
+    fn detects_real_proper_noun_drift_and_allows_established_given_names() {
+        let glossary = vec![
+            make_term("虞弦纤", "Yu Xianxian", "character"),
+            make_term("九莲宗", "Nine Lotus Sect", "organization"),
+        ];
+        let src = concat!(
+            "<p>虞弦纤来到了大殿。</p>",
+            "<p>大家聊了一会儿天气。</p>",
+            "<p>大家又聊了一会儿修炼。</p>",
+            "<p>虞弦纤微微一笑。</p>",
+            "<p>众人准备前往九莲宗。</p>",
+        );
+        // Yu Xianxian is established in ¶1, later referred to as "Xianxian" in ¶4 (allowed!),
+        // while Nine Lotus Sect drifted to "Nine-Petal Order" in ¶5 (must be flagged!).
+        let tr = concat!(
+            "<p>Yu Xianxian arrived at the main hall.</p>",
+            "<p>Everyone chatted about the weather for a while.</p>",
+            "<p>Everyone also chatted about cultivation for a while.</p>",
+            "<p>Xianxian smiled faintly.</p>",
+            "<p>The group prepared to depart for the Nine-Petal Order.</p>",
+        );
+
+        let diff = analyze_chapter_diff("ch7", "ch7.html", src, tr, &glossary, &QaScanOptions::default());
+        assert!(
+            !diff.issues.iter().any(|i| i.token == "虞弦纤"),
+            "chapter-established given name 'Xianxian' should pass silently, got: {:?}",
+            diff.issues
+        );
+        let sect_issue = diff
+            .issues
+            .iter()
+            .find(|i| i.token == "九莲宗")
+            .expect("drifted sect name must be flagged");
+        assert_eq!(sect_issue.severity, "high");
+        assert!(sect_issue.reason.contains("never appears"));
+    }
+
+    #[test]
+    fn apply_paragraph_fix_range_updates_split_rows_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ch1.html");
+        std::fs::write(
+            &path,
+            "<html><body><h1>Title</h1><p>First half.</p><p>Second half.</p><p>Tail.</p></body></html>",
+        )
+        .unwrap();
+        // Replace paragraphs 2..=3 (the two split paragraphs) with two edited lines
+        let updated = apply_paragraph_fix_range(&path, 2, 3, "Edited first.\nEdited second.").unwrap();
+        assert!(updated.contains("<h1>Title</h1>"));
+        assert!(updated.contains("<p>Edited first.</p>"));
+        assert!(updated.contains("<p>Edited second.</p>"));
+        assert!(updated.contains("<p>Tail.</p>"));
+
+        // Now merge paragraphs 2..=3 into a single paragraph
+        let merged = apply_paragraph_fix_range(&path, 2, 3, "Combined paragraph.").unwrap();
+        assert!(merged.contains("<p>Combined paragraph.</p>"));
+        assert!(!merged.contains("Edited second."));
+        assert!(merged.contains("<p>Tail.</p>"));
+    }
+
+    #[test]
+    fn dp_aligner_avoids_spurious_split_then_merge_jig_on_short_sentences() {
+        // Reproduces Chapter 3 ¶93–¶98 where short 1-sentence paragraphs are actually 1:1
+        let src = concat!(
+            "<p>只留下一座摇摇欲坠的庙观，还有那倾倒在地的神像以及被弹飞撞倒在偏殿石墙上蜷缩在墙角一动不动的那道黑影。</p>",
+            "<p>日起月落，朝阳暮雨。</p>",
+            "<p>也不知道过了多久。</p>",
+            "<p>雨又淅淅沥沥地开始下了起来。</p>",
+            "<p>一行人出现在了山径上，几点火把影影绰绰，朝着小庙而来。</p>",
+            "<p>那蜷缩在墙角的黑影似乎也被山径上踢踏作响的马蹄声惊醒过来，终于动了一动。</p>",
+        );
+        let tr = concat!(
+            "<p>Only a tottering temple remained, along with the fallen statue and the black shadow that had been flung against the stone wall of the side hall and now lay curled motionlessly in the corner.</p>",
+            "<p>The sun rose and the moon fell; mornings passed into evenings.</p>",
+            "<p>No one knew how much time had passed.</p>",
+            "<p>Rain began to fall again, soft and drizzling.</p>",
+            "<p>A group of people appeared on the mountain path. Several torch flames flickered in the distance as they made their way toward the small temple.</p>",
+            "<p>The black shadow curled at the foot of the wall seemed to be awakened by the clattering sound of horse hooves on the mountain path. At last, it moved.</p>",
+        );
+        let diff = analyze_chapter_diff("ch3", "ch3.html", src, tr, &[], &QaScanOptions::default());
+        assert_eq!(diff.paragraphs.len(), 6, "1:1 chapter must stay 1:1 without a 1:2+2:1 jig");
+        for (idx, p) in diff.paragraphs.iter().enumerate() {
+            assert_eq!(p.source_label, (idx + 1).to_string());
+            assert_eq!(p.tr_index, idx + 1);
+            assert_eq!(p.tr_end, idx + 1);
+        }
+    }
+
+    #[test]
+    fn classifies_cover_image_only_and_empty_pages_ignoring_head_title_and_style() {
+        let svg_cover = r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Cover</title><style>body { margin: 0; padding: 0; }</style></head>
+  <body><div><svg xmlns="http://www.w3.org/2000/svg"><image xlink:href="../Images/cover.jpg"/></svg></div></body>
+</html>"#;
+        assert_eq!(classify_non_text_html(svg_cover), Some("image_only"));
+        assert!(split_paragraphs(svg_cover).is_empty());
+
+        let img_with_placeholder = r#"<html><head><title>cover</title></head><body><p>Cover</p><img src="../Images/cover.png"/></body></html>"#;
+        assert_eq!(classify_non_text_html(img_with_placeholder), Some("image_only"));
+
+        let blank_spacer = r#"<html><head><title>Spacer</title></head><body><p>&nbsp;  </p><!-- comment --></body></html>"#;
+        assert_eq!(classify_non_text_html(blank_spacer), Some("empty"));
+
+        let real_chapter = r#"<html><head><title>Chapter 1</title></head><body><img src="art.jpg"/><p>陈淮生踏入山门。</p></body></html>"#;
+        assert_eq!(classify_non_text_html(real_chapter), None);
+        assert_eq!(split_paragraphs(real_chapter), vec!["陈淮生踏入山门。"]);
+    }
+}

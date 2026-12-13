@@ -1,0 +1,1908 @@
+use crate::chunker::{count_tokens, split_html_chunks};
+use crate::dispatch::{
+    build_context_rotators, dispatch_completion, resolve_thinking_params, DispatchContext,
+};
+use crate::events::EventBus;
+use anyhow::Result;
+use chrono::Utc;
+use glossarion_core::config::ConfigStore;
+use glossarion_core::db::BookRecord;
+use glossarion_core::epub::read_epub_chapter_html;
+use glossarion_core::glossary::{
+    compute_refinement_chunk_hash, compute_refinement_identity_hash, parse_extraction_response,
+    strip_html_to_text, GlossaryRefinementProgress, GlossaryStore, NewGlossaryTerm, UpsertOutcome,
+};
+use glossarion_core::glossary_history;
+use glossarion_core::profiles;
+use glossarion_core::progress::ChapterProgress;
+use glossarion_providers::{ChatMessage, CompletionRequest, KeyContext, ProviderRegistry};
+use serde_json::json;
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
+
+fn read_source_html(source_path: &Path, source_href: &str) -> Result<String> {
+    let direct = Path::new(source_href);
+    if direct.is_file() {
+        return Ok(std::fs::read_to_string(direct)?);
+    }
+    read_epub_chapter_html(source_path, source_href)
+}
+
+/// Build a Single-Pass translation system prompt combining translation + inline `<glossary>` extraction.
+pub fn build_single_pass_system_prompt(base_system_prompt: &str, target_lang: &str) -> String {
+    format!(
+        "{base_system_prompt}\n\n\
+        === SINGLE-PASS GLOSSARY EXTRACTION ===\n\
+        Before outputting the translated HTML, extract any newly introduced proper nouns \
+        (characters, locations, organizations, titles, unique skills/items) from this chapter \
+        into a `<glossary>` block as a JSON array:\n\
+        <glossary>\n\
+        [{{\"source\": \"...\", \"translation\": \"...\", \"category\": \"Character|Location|Organization|Title|Item|Skill|Concept\", \"gender\": \"Male|Female|\", \"note\": \"\"}}]\n\
+        </glossary>\n\
+        Translate terms into {target_lang}. Immediately after `</glossary>`, output ONLY the complete translated HTML."
+    )
+}
+
+/// Split a Single-Pass response into `(optional_glossary_block, translated_html)`.
+/// Handles `<glossary>...</glossary>` as well as HTML-escaped `&lt;glossary&gt;...&lt;/glossary&gt;`.
+pub fn split_single_pass_response(raw: &str) -> (Option<String>, String) {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?is)(?:<glossary>|&lt;glossary&gt;)(.*?)(?:</glossary>|&lt;/glossary&gt;)",
+        )
+        .unwrap()
+    });
+    if let Some(cap) = re.captures(raw) {
+        let g_block = cap[1].trim().to_string();
+        let remainder = re.replace(raw, "").trim().to_string();
+        return (Some(g_block), remainder);
+    }
+    (None, raw.to_string())
+}
+
+/// Harvest a glossary text block (from Single Pass or extraction), upsert with fuzzy dedup,
+/// export `<output_folder>/glossary.{csv,json}`, and push live `glossary_updated` WS frame.
+pub fn harvest_and_sync_glossary(
+    glossary: &GlossaryStore,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapter_label: &str,
+    raw_block: &str,
+    fuzzy_threshold: f64,
+) -> (usize, usize, usize, String) {
+    let parsed = parse_extraction_response(raw_block);
+    let mut added = 0usize;
+    let mut merged = 0usize;
+    let mut skipped = parsed.skipped;
+    let mut preview = Vec::new();
+
+    for term in &parsed.terms {
+        match glossary.upsert_or_merge(&book.id, term, chapter_label, fuzzy_threshold) {
+            Ok(UpsertOutcome::Added(_)) => {
+                added += 1;
+                if preview.len() < 8 {
+                    preview.push(format!("{} → {}", term.source, term.translation));
+                }
+            }
+            Ok(UpsertOutcome::Merged(_)) => {
+                merged += 1;
+            }
+            Ok(UpsertOutcome::Skipped) | Err(_) => {
+                skipped += 1;
+            }
+        }
+    }
+
+    let total = glossary
+        .export_book_files(&book.id, Path::new(&book.output_folder))
+        .map(|(n, _, _)| n)
+        .unwrap_or_else(|_| glossary.list(&book.id).map(|v| v.len()).unwrap_or(0));
+
+    for warn in &parsed.warnings {
+        bus.log_stage(
+            job_id,
+            &book.id,
+            "glossary",
+            "warn",
+            "glossary_parse_warn",
+            format!("⚠️ [Glossary {chapter_label}] {warn}"),
+            Some(json!({ "raw_preview": raw_block.chars().take(500).collect::<String>() })),
+        );
+    }
+
+    if added > 0 || merged > 0 {
+        bus.emit_glossary_updated(job_id, &book.id, added, merged, total, preview.clone());
+    }
+
+    let preview_str = if preview.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", preview.join(", "))
+    };
+    bus.log_stage(
+        job_id,
+        &book.id,
+        "glossary",
+        "info",
+        "glossary_harvest",
+        format!(
+            "📚 [Glossary {chapter_label}] Parsed {} ({} terms) → +{added} added, {merged} merged, {skipped} skipped (total: {total}){preview_str}",
+            parsed.format,
+            parsed.terms.len()
+        ),
+        Some(json!({
+            "chapter": chapter_label,
+            "format": parsed.format,
+            "parsed": parsed.terms.len(),
+            "added": added,
+            "merged": merged,
+            "skipped": skipped,
+            "total": total,
+            "new_terms": preview,
+        })),
+    );
+
+    (added, merged, total, parsed.format)
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractionSummary {
+    pub chapters_processed: usize,
+    pub chapters_total: usize,
+    pub terms_added: usize,
+    pub terms_merged: usize,
+    pub total_terms: usize,
+}
+
+/// Full-featured, resumable, real-time Glossary Extraction engine supporting `minimal`, `balanced`,
+/// and `full` modes, chapter chunking, rolling existing glossary context, dedicated `glossary` key
+/// pool, atomic disk export (`glossary.csv` + `glossary.json`), and live WS `glossary_updated` pushes.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_glossary_extraction<F>(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapters: &[ChapterProgress],
+    mode: &str,
+    cancel: &CancellationToken,
+    soft_stop: &AtomicBool,
+    mut on_progress: F,
+) -> Result<ExtractionSummary>
+where
+    F: FnMut(usize, usize),
+{
+    let mode_lc = mode.trim().to_ascii_lowercase();
+    let model_spec = config
+        .get_str_any(&["glossary_model", "model"])
+        .unwrap_or_else(|| "gpt-4o".into());
+    let g_provider_id = {
+        let reg = providers.lock().unwrap();
+        reg.resolve_model(&model_spec).0.id.clone()
+    };
+    let (g_reasoning_effort, g_thinking_budget) = if config
+        .get_bool_any(&["disable_glossary_thinking", "glossary_disable_thinking"], false)
+    {
+        (None, None)
+    } else {
+        resolve_thinking_params(config, &g_provider_id)
+    };
+    let rotators = build_context_rotators(
+        config,
+        providers,
+        KeyContext::GlossaryExtraction,
+        &model_spec,
+    );
+    let g_temp = config
+        .get_f64_any(
+            &["manual_glossary_temperature", "glossary_temperature"],
+            0.1,
+        )
+        .clamp(0.0, 2.0) as f32;
+    let g_max_tokens = config
+        .get_u64_any(&["glossary_max_output_tokens"], 4096)
+        .max(512) as u32;
+    let target_lang = config
+        .get_str("output_language")
+        .unwrap_or_else(|| "English".into());
+    let fuzzy_threshold = config
+        .get_f64_any(&["glossary_fuzzy_threshold"], 0.90)
+        .clamp(0.70, 1.0);
+
+    // 0 means ALL chapters (matching Legacy); user can optionally cap via `glossary_extract_chapters`
+    let max_chapters_cfg = config.get_u64_any(&["glossary_extract_chapters"], 0) as usize;
+    let merge_count = if mode_lc == "balanced" {
+        config
+            .get_u64_any(&["glossary_request_merge_count"], 5)
+            .clamp(1, 20) as usize
+    } else if mode_lc == "minimal" {
+        config
+            .get_u64_any(&["glossary_request_merge_count"], 10)
+            .clamp(1, 30) as usize
+    } else {
+        config
+            .get_u64_any(&["glossary_request_merge_count"], 1)
+            .clamp(1, 20) as usize
+    };
+    let chunk_token_budget = config
+        .get_u64_any(&["manual_context_limit", "manual_chunk_size"], 12_000)
+        .clamp(2_000, 60_000) as usize;
+
+    let active_gprof = profiles::list_glossary_profiles(config).ok();
+    let target_bucket_key = if mode_lc == "minimal" {
+        "minimal"
+    } else {
+        "balanced_full"
+    };
+    let resolved_gprof: Option<(String, String)> = active_gprof.as_ref().and_then(|p| {
+        if let Some(b) = p.buckets.get(target_bucket_key) {
+            let prompt = b
+                .items
+                .iter()
+                .find(|i| i.name == b.active)
+                .map(|i| i.content.clone())
+                .unwrap_or_else(|| p.prompt.clone());
+            Some((format!("{} ({target_bucket_key})", b.active), prompt))
+        } else {
+            Some((format!("{} ({})", p.active, p.active_bucket), p.prompt.clone()))
+        }
+    });
+    let profile_label = resolved_gprof
+        .as_ref()
+        .map(|(lbl, _)| lbl.clone())
+        .unwrap_or_else(|| "Default".into());
+    let mut g_system_prompt = resolved_gprof
+        .map(|(_, pr)| pr.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            "Extract key proper nouns (characters, locations, organizations, titles, unique items, skills) as a strict JSON array of objects: [{\"source\": \"...\", \"translation\": \"...\", \"category\": \"Character|Location|Organization|Title|Item|Skill|Concept\", \"gender\": \"\", \"note\": \"\"}]. Output ONLY valid JSON.".into()
+        });
+    g_system_prompt = g_system_prompt.replace("{language}", &target_lang);
+    if !g_system_prompt.to_ascii_lowercase().contains("json") {
+        g_system_prompt.push_str("\n\nReturn ONLY a strict JSON array: [{\"source\": \"...\", \"translation\": \"...\", \"category\": \"Character|Location|Organization|Title|Item|Skill|Concept\", \"gender\": \"\", \"note\": \"\"}].");
+    }
+
+    let batch_enabled =
+        config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let concurrency = if batch_enabled {
+        config
+            .get_u64_any(&["glossary_batch_size", "batch_size"], 5)
+            .clamp(1, 32) as usize
+    } else {
+        1
+    };
+
+    let already_done: HashSet<String> = glossary
+        .completed_extraction_keys(&book.id)
+        .unwrap_or_default();
+
+    let mut target_chapters: Vec<&ChapterProgress> = chapters.iter().collect();
+    if max_chapters_cfg > 0 && target_chapters.len() > max_chapters_cfg {
+        target_chapters.truncate(max_chapters_cfg);
+    }
+    let pending_chapters: Vec<&ChapterProgress> = target_chapters
+        .iter()
+        .copied()
+        .filter(|ch| !already_done.contains(&ch.key))
+        .collect();
+
+    let total_selected = target_chapters.len();
+    let mut processed = total_selected.saturating_sub(pending_chapters.len());
+    let mut total_added = 0usize;
+    let mut total_merged = 0usize;
+
+    on_progress(processed, total_selected);
+
+    bus.log_stage(
+        job_id,
+        &book.id,
+        "glossary",
+        "info",
+        "glossary_start",
+        format!(
+            "📚 Starting Glossary Extraction (mode={mode_lc}, profile={profile_label}, pool={}, model={model_spec}, temp={g_temp:.2}, max_tok={g_max_tokens}, merge={merge_count} ch/req, batch={concurrency} parallel reqs, pending={}/{total_selected}, resumed={})",
+            rotators.primary_pool_name,
+            pending_chapters.len(),
+            processed,
+        ),
+        None,
+    );
+
+    if pending_chapters.is_empty() {
+        let existing_total = glossary.list(&book.id).map(|v| v.len()).unwrap_or(0);
+        bus.log_stage(
+            job_id,
+            &book.id,
+            "glossary",
+            "info",
+            "glossary_done",
+            format!("✅ Glossary extraction already 100% complete ({existing_total} terms)."),
+            None,
+        );
+        on_progress(total_selected, total_selected);
+        return Ok(ExtractionSummary {
+            chapters_processed: total_selected,
+            chapters_total: total_selected,
+            terms_added: 0,
+            terms_merged: 0,
+            total_terms: existing_total,
+        });
+    }
+
+    let source_epub = Path::new(&book.source_path);
+    let merged_groups: Vec<(usize, Vec<&ChapterProgress>)> = pending_chapters
+        .chunks(merge_count)
+        .enumerate()
+        .map(|(idx, slice)| (idx, slice.to_vec()))
+        .collect();
+    let total_batches = merged_groups.len();
+    let max_retries = config.get_u64_any(&["max_retries"], 3).clamp(1, 8) as usize;
+
+    let processed_atomic = std::sync::atomic::AtomicUsize::new(processed);
+    let progress_cb = Mutex::new(&mut on_progress);
+
+    for wave in merged_groups.chunks(concurrency) {
+        if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+            let cur_done = processed_atomic.load(Ordering::SeqCst);
+            bus.log_stage(
+                job_id,
+                &book.id,
+                "glossary",
+                "warn",
+                "glossary_stopped",
+                format!(
+                    "🛑 Glossary extraction stopped cleanly at {cur_done}/{total_selected} chapters (all extracted terms saved)."
+                ),
+                None,
+            );
+            break;
+        }
+
+        // Snapshot rolling glossary once at the start of the wave so all parallel requests in
+        // this wave share consistent existing translations, while the next wave sees everything
+        // harvested in this wave!
+        let existing_terms = glossary.list(&book.id).unwrap_or_default();
+        let mut wave_prompt = g_system_prompt.clone();
+        if !existing_terms.is_empty() {
+            wave_prompt.push_str("\n\nExisting Glossary (keep these translations consistent; only output new or updated terms):\n");
+            for t in existing_terms.iter().rev().take(80) {
+                wave_prompt.push_str(&format!("- {} => {}\n", t.source, t.translation));
+            }
+        }
+
+        let wave_futures = wave.iter().map(|(b_idx, batch)| {
+            let b_idx = *b_idx;
+            let batch = batch.clone();
+            let wave_prompt = wave_prompt.clone();
+            let model_spec = model_spec.clone();
+            let g_reasoning_effort = g_reasoning_effort.clone();
+            let processed_ref = &processed_atomic;
+            let progress_cb_ref = &progress_cb;
+            let rotators_ref = &rotators;
+
+            async move {
+                if cancel.is_cancelled() {
+                    return Ok::<(usize, usize), anyhow::Error>((0, 0));
+                }
+
+                // Build full text for this merged group (chunked properly if huge, never truncated!)
+                let mut combined_html = String::new();
+                for ch in &batch {
+                    let html = read_source_html(source_epub, &ch.source_href).unwrap_or_default();
+                    let plain = strip_html_to_text(&html);
+                    if plain.trim().is_empty() {
+                        let _ = glossary.mark_chapter_extracted(
+                            &book.id,
+                            &ch.key,
+                            "completed",
+                            &model_spec,
+                            "",
+                            0,
+                            &[],
+                        );
+                        continue;
+                    }
+                    if !combined_html.is_empty() {
+                        combined_html.push_str("\n\n---\n\n");
+                    }
+                    combined_html.push_str(&format!("<p>[{}]</p>\n{}", ch.title, html));
+                }
+
+                if combined_html.trim().is_empty() {
+                    let done_now = processed_ref.fetch_add(batch.len(), Ordering::SeqCst) + batch.len();
+                    if let Ok(mut cb) = progress_cb_ref.lock() {
+                        (*cb)(done_now, total_selected);
+                    }
+                    return Ok((0, 0));
+                }
+
+                let chunks = split_html_chunks(&combined_html, chunk_token_budget);
+                let batch_tag = if batch.len() == 1 {
+                    batch[0].title.clone()
+                } else {
+                    format!("Batch {}/{total_batches} ({} ch)", b_idx + 1, batch.len())
+                };
+
+                let mut batch_added = 0usize;
+                let mut batch_merged = 0usize;
+                let mut batch_key_used = String::new();
+                let mut batch_model_used = model_spec.clone();
+
+                for (c_idx, chunk_html) in chunks.iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let plain_chunk = strip_html_to_text(chunk_html);
+                    if plain_chunk.trim().is_empty() {
+                        continue;
+                    }
+
+                    let tag = if chunks.len() > 1 {
+                        format!("{batch_tag} part {}/{}", c_idx + 1, chunks.len())
+                    } else {
+                        batch_tag.clone()
+                    };
+
+                    let req = CompletionRequest {
+                        model: model_spec.clone(),
+                        system_prompt: wave_prompt.clone(),
+                        messages: vec![ChatMessage {
+                            role: "user".into(),
+                            content: plain_chunk,
+                        }],
+                        temperature: Some(g_temp),
+                        max_tokens: Some(g_max_tokens),
+                        reasoning_effort: g_reasoning_effort.clone(),
+                        thinking_budget: g_thinking_budget,
+                        ..Default::default()
+                    };
+
+                    let res = match dispatch_completion(DispatchContext {
+                        config,
+                        providers,
+                        rotators: rotators_ref,
+                        default_model_spec: &model_spec,
+                        base_req: &req,
+                        max_retries,
+                        cancel,
+                        bus: Some(bus),
+                        job_id,
+                        book_id: &book.id,
+                        stage: "glossary",
+                        tag: &tag,
+                        chapter_key: &batch[0].key,
+                        allow_streaming: false,
+                        check_refusals: true,
+                        retry_truncated: false,
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if cancel.is_cancelled() {
+                                return Err(e);
+                            }
+                            let err_s = e.to_string();
+                            for ch in &batch {
+                                let _ = glossary.mark_chapter_extracted(
+                                    &book.id,
+                                    &ch.key,
+                                    "failed",
+                                    &model_spec,
+                                    "",
+                                    0,
+                                    std::slice::from_ref(&err_s),
+                                );
+                            }
+                            bus.log_stage(
+                                job_id,
+                                &book.id,
+                                "glossary",
+                                "error",
+                                "glossary_batch_failed",
+                                format!("❌ [Glossary {tag}] Failed after retries ({err_s}) — marked chapters failed so re-running Extract Glossary retries them."),
+                                None,
+                            );
+                            return Ok((batch_added, batch_merged));
+                        }
+                    };
+
+                    batch_key_used = res.key_label.clone();
+                    batch_model_used = if res.model_id.contains('/') || res.provider_id.is_empty() {
+                        res.model_id.clone()
+                    } else {
+                        format!("{}/{}", res.provider_id, res.model_id)
+                    };
+
+                    let (added, merged, _, _) = harvest_and_sync_glossary(
+                        glossary,
+                        bus,
+                        job_id,
+                        book,
+                        &tag,
+                        &res.response.text,
+                        fuzzy_threshold,
+                    );
+                    batch_added += added;
+                    batch_merged += merged;
+                }
+
+                if !cancel.is_cancelled() {
+                    for ch in &batch {
+                        let _ = glossary.mark_chapter_extracted(
+                            &book.id,
+                            &ch.key,
+                            "completed",
+                            &batch_model_used,
+                            &batch_key_used,
+                            batch_added,
+                            &[],
+                        );
+                    }
+                    let done_now = processed_ref.fetch_add(batch.len(), Ordering::SeqCst) + batch.len();
+                    if let Ok(mut cb) = progress_cb_ref.lock() {
+                        (*cb)(done_now, total_selected);
+                    }
+                }
+                Ok((batch_added, batch_merged))
+            }
+        });
+
+        let results = futures::future::join_all(wave_futures).await;
+        for r in results {
+            let (added, merged) = r?;
+            total_added += added;
+            total_merged += merged;
+        }
+    }
+
+    processed = processed_atomic.load(Ordering::SeqCst);
+
+    let final_total = glossary
+        .export_book_files(&book.id, Path::new(&book.output_folder))
+        .map(|(n, _, _)| n)
+        .unwrap_or_else(|_| glossary.list(&book.id).map(|v| v.len()).unwrap_or(0));
+
+    if let Ok(all_terms) = glossary.list(&book.id) {
+        let gpath = Path::new(&book.output_folder).join("glossary.csv");
+        let _ = glossary_history::record(&gpath, "extraction", &all_terms, config, false, "");
+    }
+
+    bus.log_stage(
+        job_id,
+        &book.id,
+        "glossary",
+        "info",
+        "glossary_done",
+        format!(
+            "✅ Glossary extraction finished: {processed}/{total_selected} chapters processed, +{total_added} added, {total_merged} merged ({final_total} total terms exported to glossary.csv & glossary.json)."
+        ),
+        None,
+    );
+
+    Ok(ExtractionSummary {
+        chapters_processed: processed,
+        chapters_total: total_selected,
+        terms_added: total_added,
+        terms_merged: total_merged,
+        total_terms: final_total,
+    })
+}
+
+const DEFAULT_REFINEMENT_SYSTEM_PROMPT: &str = "\
+You are refining an already extracted translation glossary.
+
+Your job is cleanup, not broad re-extraction. Preserve useful entries and return only the refined glossary entries for the provided entry type or entry types.
+
+Glossary schema:
+{fields}
+
+Active refinement entry types:
+{entries}
+
+Critical refinement rules:
+- Keep the existing glossary schema and fields. Return refined glossary CSV data rows only, using the columns and delimiter shown in the glossary schema above. Do not include a header row.
+- Keep the exact same column order, do not rearrange it.
+- Remove duplicate entries, near-duplicates, and entries that only differ by trivial spacing, casing, honorifics, or punctuation.
+- Remove generic or unnecessary entries that are not useful for translation consistency.
+- Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character with only a given name is an error. Preserve shared surname entries; they do NOT replace the required full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the source-language full name in raw_name and its target-language equivalent in translated_name, respecting each language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before returning the glossary, verify that no resolved character remains in a given-name-only entry.
+- Reject useless entries where raw_name and translated_name are essentially the same word or duplicate text.
+- Do not invent entries, translations, genders, descriptions, aliases, or facts that are not present in the provided glossary content.
+- If two entries conflict, keep the more specific and translation-useful one.
+- Keep active custom entry types separate; do not move entries into another type unless the current entry type is plainly wrong.
+
+Return only the refined glossary content. Do not include markdown, explanations, comments, or surrounding prose.";
+
+fn refinement_type_key(value: &str) -> String {
+    let key = value.trim().to_lowercase();
+    if key == "term" || key == "terms" {
+        return "terms".into();
+    }
+    if key.len() > 3 && key.ends_with("ies") {
+        return format!("{}y", &key[..key.len() - 3]);
+    }
+    if key.ends_with("sses")
+        || key.ends_with("xes")
+        || key.ends_with("ches")
+        || key.ends_with("shes")
+        || key.ends_with("zes")
+    {
+        return key[..key.len() - 2].to_string();
+    }
+    if key.len() > 1
+        && key.ends_with('s')
+        && !key.ends_with("ss")
+        && !key.ends_with("us")
+        && !key.ends_with("is")
+    {
+        return key[..key.len() - 1].to_string();
+    }
+    key
+}
+
+fn refinement_type_priority(entry_type: &str) -> u8 {
+    match refinement_type_key(entry_type).as_str() {
+        "character" => 0,
+        "surname" => 1,
+        "title" | "nickname" | "epithet" => 2,
+        _ => 3,
+    }
+}
+
+fn prompt_requests_unit_separator(system_prompt: &str, user_prompt: &str) -> bool {
+    let combined = format!("{system_prompt}\n{user_prompt}");
+    combined.contains("{fields1}")
+        || combined.contains("{{fields1}}")
+        || combined.contains("Unit Separator")
+        || combined.contains("\\x1F")
+        || combined.contains("\\x1f")
+        || combined.contains('\u{001F}')
+}
+
+fn format_csv_cell(val: &str, delimiter: char) -> String {
+    if delimiter == '\u{001F}' {
+        return val.replace(['\r', '\n', '\u{001F}'], " ");
+    }
+    let clean = val.replace('\r', " ").replace('\n', " ");
+    if clean.contains(delimiter) || clean.contains('"') {
+        format!("\"{}\"", clean.replace('"', "\"\""))
+    } else {
+        clean
+    }
+}
+
+fn refinement_columns(entries: &[glossarion_core::glossary::GlossaryTerm]) -> Vec<&'static str> {
+    let mut cols = vec!["type", "raw_name", "translated_name"];
+    if entries.iter().any(|t| !t.gender.trim().is_empty()) {
+        cols.push("gender");
+    }
+    if entries.iter().any(|t| !t.note.trim().is_empty()) {
+        cols.push("description");
+    }
+    cols
+}
+
+fn serialize_refinement_rows(
+    entries: &[glossarion_core::glossary::GlossaryTerm],
+    columns: &[&str],
+    delimiter: char,
+) -> String {
+    let mut lines = Vec::with_capacity(entries.len());
+    for t in entries {
+        let mut cells = Vec::with_capacity(columns.len());
+        for &col in columns {
+            let val = match col {
+                "type" => t.category.as_str(),
+                "raw_name" => t.source.as_str(),
+                "translated_name" => t.translation.as_str(),
+                "gender" => t.gender.as_str(),
+                "description" => t.note.as_str(),
+                _ => "",
+            };
+            cells.push(format_csv_cell(val, delimiter));
+        }
+        lines.push(cells.join(&delimiter.to_string()));
+    }
+    lines.join("\n")
+}
+
+/// Partition entries greedily on row boundaries within a strict BPE token budget.
+fn partition_entries_for_budget(
+    entries: &[glossarion_core::glossary::GlossaryTerm],
+    columns: &[&str],
+    delimiter: char,
+    budget: usize,
+) -> Vec<Vec<glossarion_core::glossary::GlossaryTerm>> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let budget = budget.max(1);
+    let mut parts: Vec<Vec<glossarion_core::glossary::GlossaryTerm>> = Vec::new();
+    let mut current: Vec<glossarion_core::glossary::GlossaryTerm> = Vec::new();
+    let mut current_tokens = 0usize;
+
+    for entry in entries {
+        let row_payload = serialize_refinement_rows(std::slice::from_ref(entry), columns, delimiter);
+        let row_tokens = count_tokens(&row_payload).max(1);
+        let sep = usize::from(!current.is_empty());
+        if !current.is_empty() && current_tokens + sep + row_tokens > budget {
+            parts.push(std::mem::take(&mut current));
+            current.push(entry.clone());
+            current_tokens = row_tokens;
+        } else {
+            current.push(entry.clone());
+            current_tokens += sep + row_tokens;
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+/// Binary-split any partition whose serialized payload still slightly exceeds `budget`
+/// due to BPE boundary non-additivity (matches Legacy `fit_rows`).
+fn fit_rows_to_budget(
+    entries: Vec<glossarion_core::glossary::GlossaryTerm>,
+    columns: &[&str],
+    delimiter: char,
+    budget: usize,
+) -> Vec<Vec<glossarion_core::glossary::GlossaryTerm>> {
+    if entries.len() <= 1 {
+        return if entries.is_empty() {
+            Vec::new()
+        } else {
+            vec![entries]
+        };
+    }
+    let payload = serialize_refinement_rows(&entries, columns, delimiter);
+    if count_tokens(&payload) <= budget {
+        return vec![entries];
+    }
+    let mid = entries.len() / 2;
+    let right = entries[mid..].to_vec();
+    let left = entries[..mid].to_vec();
+    let mut out = fit_rows_to_budget(left, columns, delimiter, budget);
+    out.extend(fit_rows_to_budget(right, columns, delimiter, budget));
+    out
+}
+
+/// Priority-aware first-fit bin packing matching Legacy `_partition_prioritized_types`:
+/// packs Characters + Surnames + gendered types together first, splitting a type only when
+/// it exceeds `budget`, and packing smaller types into remaining headroom.
+fn partition_prioritized_types(
+    entries_by_type: &[(String, Vec<glossarion_core::glossary::GlossaryTerm>)],
+    columns: &[&str],
+    delimiter: char,
+    budget: usize,
+) -> Vec<Vec<glossarion_core::glossary::GlossaryTerm>> {
+    let budget = budget.max(1);
+    let mut ordered: Vec<&(String, Vec<glossarion_core::glossary::GlossaryTerm>)> =
+        entries_by_type.iter().collect();
+    ordered.sort_by_key(|(cat, _)| refinement_type_priority(cat));
+
+    let mut partitions: Vec<Vec<glossarion_core::glossary::GlossaryTerm>> = Vec::new();
+    for (_cat, items) in ordered {
+        if items.is_empty() {
+            continue;
+        }
+        let whole_tokens = count_tokens(&serialize_refinement_rows(items, columns, delimiter));
+        let groups: Vec<Vec<glossarion_core::glossary::GlossaryTerm>> = if whole_tokens <= budget {
+            vec![items.clone()]
+        } else {
+            partition_entries_for_budget(items, columns, delimiter, budget)
+                .into_iter()
+                .flat_map(|p| fit_rows_to_budget(p, columns, delimiter, budget))
+                .collect()
+        };
+        for group in groups {
+            let mut placed = false;
+            for part in &mut partitions {
+                let mut candidate = part.clone();
+                candidate.extend(group.iter().cloned());
+                if count_tokens(&serialize_refinement_rows(&candidate, columns, delimiter)) <= budget
+                {
+                    part.extend(group.iter().cloned());
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                partitions.push(group);
+            }
+        }
+    }
+    partitions
+}
+
+fn parse_csv_line_rfc4180(line: &str, delimiter: char) -> Vec<String> {
+    if delimiter == '\u{001F}' {
+        return line.split('\u{001F}').map(|s| s.trim().to_string()).collect();
+    }
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' && cur.trim().is_empty() {
+            cur.clear();
+            in_quotes = true;
+        } else if ch == delimiter {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+fn strip_refinement_wrapper(raw: &str) -> String {
+    static THINK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = THINK_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?is)<(?:think|thinking|thought|reasoning)\b[^>]*>.*?</(?:think|thinking|thought|reasoning)>",
+        )
+        .unwrap()
+    });
+    let cleaned = re.replace_all(raw, "");
+    let trimmed = cleaned.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some(nl) = rest.find('\n') {
+            let body = &rest[nl + 1..];
+            if let Some(stripped) = body.trim_end().strip_suffix("```") {
+                return stripped.trim().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Schema-aware parser for refinement CSV/Unit-Separator output, falling back to the
+/// general multi-format `parse_extraction_response` when the LLM returns JSON or bullets.
+fn parse_refinement_response(
+    raw: &str,
+    columns: &[&str],
+    delimiter: char,
+) -> (Vec<NewGlossaryTerm>, &'static str) {
+    let cleaned = strip_refinement_wrapper(raw);
+    if cleaned.is_empty() {
+        return (Vec::new(), "empty");
+    }
+
+    // If the model returned JSON despite CSV instructions, delegate to the JSON-capable parser.
+    if cleaned.starts_with('[') || cleaned.starts_with('{') {
+        let parsed = parse_extraction_response(&cleaned);
+        if !parsed.terms.is_empty() {
+            return (parsed.terms, "json_fallback");
+        }
+    }
+
+    let type_idx = columns.iter().position(|&c| c == "type").unwrap_or(0);
+    let raw_idx = columns.iter().position(|&c| c == "raw_name").unwrap_or(1);
+    let trans_idx = columns
+        .iter()
+        .position(|&c| c == "translated_name")
+        .unwrap_or(2);
+    let gender_idx = columns.iter().position(|&c| c == "gender");
+    let desc_idx = columns.iter().position(|&c| c == "description");
+
+    let mut out = Vec::new();
+    let normalized = if delimiter == '\u{001F}' {
+        cleaned.replace("\\x1F", "\u{001F}").replace("\\x1f", "\u{001F}")
+    } else {
+        cleaned.clone()
+    };
+
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        let cells = parse_csv_line_rfc4180(trimmed, delimiter);
+        if cells.len() < 3 {
+            continue;
+        }
+        let cat = cells.get(type_idx).map(String::as_str).unwrap_or("").trim();
+        let src = cells.get(raw_idx).map(String::as_str).unwrap_or("").trim();
+        let tr = cells.get(trans_idx).map(String::as_str).unwrap_or("").trim();
+        if src.is_empty() || tr.is_empty() {
+            continue;
+        }
+        // Skip echoed CSV header row
+        if matches!(
+            cat.to_ascii_lowercase().as_str(),
+            "type" | "category"
+        ) && matches!(
+            src.to_ascii_lowercase().as_str(),
+            "raw_name" | "source" | "original" | "raw"
+        ) {
+            continue;
+        }
+        let gender = gender_idx
+            .and_then(|i| cells.get(i))
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let note = desc_idx
+            .and_then(|i| cells.get(i))
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        out.push(NewGlossaryTerm {
+            source: src.to_string(),
+            translation: tr.to_string(),
+            category: if cat.is_empty() {
+                "Character".into()
+            } else {
+                cat.to_string()
+            },
+            gender,
+            aliases: Vec::new(),
+            note,
+            auto_inject: true,
+        });
+    }
+
+    if !out.is_empty() {
+        return (
+            out,
+            if delimiter == '\u{001F}' {
+                "unit_separator"
+            } else {
+                "csv"
+            },
+        );
+    }
+
+    let fallback = parse_extraction_response(&cleaned);
+    (fallback.terms, "fallback")
+}
+
+fn is_truncated_finish(finish_reason: Option<&str>) -> bool {
+    matches!(
+        finish_reason.unwrap_or("").trim().to_ascii_lowercase().as_str(),
+        "length" | "max_tokens" | "max_output_tokens"
+    )
+}
+
+/// Real LLM-driven Glossary Refinement pass matching Legacy `glossary_refinement.py`:
+/// - Pre-refinement safety backup
+/// - Compact CSV (or Unit Separator) payloads (3-4x smaller than pretty JSON)
+/// - Exact BPE token-budget planning derived from `glossary_max_output_tokens` and compression factor
+/// - Priority-aware first-fit bin packing (Characters & Surnames first) in `all` mode
+/// - Per-type row-safe token-budgeted chunking in `by_type` / `separate` mode
+/// - Truncation detection, retry, and non-destructive fallback so entries are never wiped out
+pub async fn run_glossary_refinement(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    cancel: &CancellationToken,
+    force: bool,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Result<(usize, usize)> {
+    let existing = glossary.list(&book.id)?;
+    let before_count = existing.len();
+    if before_count == 0 {
+        bus.log_stage(
+            job_id,
+            &book.id,
+            "glossary",
+            "warn",
+            "glossary_refine_empty",
+            "ℹ️ Glossary is empty — nothing to refine.",
+            None,
+        );
+        return Ok((0, 0));
+    }
+    if force {
+        let _ = glossary.clear_refinement_chunks(&book.id);
+    }
+
+    // 1. Pre-refinement safety backup
+    let backup_dir = Path::new(&book.output_folder).join("glossary_backups");
+    let _ = std::fs::create_dir_all(&backup_dir);
+    let backup_path = backup_dir.join(format!(
+        "glossary_pre_refine_{}.json",
+        Utc::now().format("%Y%m%d_%H%M%S")
+    ));
+    if let Ok(pretty) = serde_json::to_string_pretty(&existing) {
+        let _ = std::fs::write(&backup_path, pretty);
+    }
+
+    let model_spec = config
+        .get_str_any(&["glossary_refinement_model", "glossary_model", "model"])
+        .unwrap_or_else(|| "gpt-4o".into());
+    let rotators = build_context_rotators(
+        config,
+        providers,
+        KeyContext::GlossaryRefinement,
+        &model_spec,
+    );
+    let target_lang = config
+        .get_str("output_language")
+        .unwrap_or_else(|| "English".into());
+    let g_temp = config
+        .get_f64_any(
+            &["manual_glossary_temperature", "glossary_temperature"],
+            0.1,
+        )
+        .clamp(0.0, 2.0) as f32;
+    let g_max_tokens = config
+        .get_u64_any(&["glossary_max_output_tokens"], 8192)
+        .max(1024) as u32;
+    let compression_factor = config
+        .get_f64_any(
+            &[
+                "glossary_refinement_compression_factor",
+                "compression_factor",
+                "glossary_compression_factor",
+            ],
+            1.3,
+        )
+        .clamp(0.5, 4.0);
+    let context_limit = config
+        .get_u64_any(&["manual_context_limit", "manual_chunk_size"], 12_000)
+        .max(2_000) as usize;
+    let available_tokens = (((g_max_tokens.saturating_sub(500)) as f64 / compression_factor).floor()
+        as usize)
+        .clamp(1_000, context_limit.saturating_sub(2_000).max(1_000));
+
+    let raw_system_prompt = config
+        .get_str_any(&["glossary_refinement_system_prompt", "glossary_refinement_prompt"])
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_REFINEMENT_SYSTEM_PROMPT.to_string());
+    let user_prompt_template = config
+        .get_str("glossary_refinement_user_prompt")
+        .unwrap_or_default();
+    let delimiter = if prompt_requests_unit_separator(&raw_system_prompt, &user_prompt_template) {
+        '\u{001F}'
+    } else {
+        ','
+    };
+
+    let type_mode = config
+        .get_str("glossary_refinement_type_mode")
+        .unwrap_or_else(|| "all".into())
+        .to_ascii_lowercase();
+    let selected_types: HashSet<String> = config
+        .get("glossary_refinement_selected_types")
+        .ok()
+        .flatten()
+        .map(|v| match v {
+            serde_json::Value::Array(arr) => arr
+                .into_iter()
+                .filter_map(|x| x.as_str().map(refinement_type_key))
+                .filter(|s| !s.is_empty())
+                .collect(),
+            serde_json::Value::String(s) => s
+                .split([',', ';', '\n'])
+                .map(refinement_type_key)
+                .filter(|p| !p.is_empty())
+                .collect(),
+            _ => HashSet::new(),
+        })
+        .unwrap_or_default();
+    let chunking_mode = config
+        .get_str("glossary_refinement_chunking_mode")
+        .unwrap_or_else(|| "all".into())
+        .trim()
+        .to_ascii_lowercase();
+    let skip_dedupe = config.get_bool_any(&["glossary_refinement_skip_dedupe"], false);
+    let max_retries = config.get_u64_any(&["max_retries"], 3).clamp(1, 6) as usize;
+
+    // Preserve user aliases & auto_inject flags by normalized source name
+    let mut meta_by_source: std::collections::HashMap<String, (Vec<String>, bool)> =
+        std::collections::HashMap::with_capacity(existing.len());
+    for t in &existing {
+        meta_by_source.insert(
+            t.source.trim().to_lowercase(),
+            (t.aliases.clone(), t.auto_inject),
+        );
+    }
+
+    // Split into entries to refine vs untouched entries (when `type_mode == "selected"`)
+    let mut to_refine = Vec::new();
+    let mut untouched: Vec<NewGlossaryTerm> = Vec::new();
+    for t in &existing {
+        if type_mode == "selected"
+            && !selected_types.is_empty()
+            && !selected_types.contains(&refinement_type_key(&t.category))
+        {
+            untouched.push(NewGlossaryTerm {
+                source: t.source.clone(),
+                translation: t.translation.clone(),
+                category: t.category.clone(),
+                gender: t.gender.clone(),
+                aliases: t.aliases.clone(),
+                note: t.note.clone(),
+                auto_inject: t.auto_inject,
+            });
+        } else {
+            to_refine.push(t.clone());
+        }
+    }
+
+    if to_refine.is_empty() {
+        bus.log_stage(
+            job_id,
+            &book.id,
+            "glossary",
+            "info",
+            "glossary_refine_noop",
+            "ℹ️ No glossary entries matched the selected refinement types.",
+            None,
+        );
+        return Ok((before_count, before_count));
+    }
+
+    // Group entries by canonical category key while preserving display label
+    let mut by_cat_map: std::collections::BTreeMap<
+        String,
+        (String, Vec<glossarion_core::glossary::GlossaryTerm>),
+    > = std::collections::BTreeMap::new();
+    for t in &to_refine {
+        let display = if t.category.trim().is_empty() {
+            "Other".to_string()
+        } else {
+            t.category.trim().to_string()
+        };
+        let key = refinement_type_key(&display);
+        by_cat_map
+            .entry(key)
+            .or_insert_with(|| (display, Vec::new()))
+            .1
+            .push(t.clone());
+    }
+
+    // Per-type resumable refinement progress with Legacy `raw-name-v2` identity hashing:
+    // skip types that are already completed (unless `force` or source terms changed when reopen is enabled).
+    let saved_progress: std::collections::HashMap<String, GlossaryRefinementProgress> = glossary
+        .list_refinement_progress(&book.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.type_key.clone(), r))
+        .collect();
+    let reopen_on_source_change =
+        config.get_bool_any(&["glossary_refinement_reopen_on_source_change"], true);
+
+    let mut entries_by_type: Vec<(String, Vec<glossarion_core::glossary::GlossaryTerm>)> =
+        Vec::new();
+    let mut input_hashes: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut input_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut display_by_key: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut skipped_completed: Vec<String> = Vec::new();
+
+    for (t_key, (display, items)) in by_cat_map {
+        let src_refs: Vec<&str> = items.iter().map(|t| t.source.as_str()).collect();
+        let id_hash = compute_refinement_identity_hash(&t_key, &src_refs);
+        if !force {
+            if let Some(prev) = saved_progress.get(&t_key) {
+                if prev.status == "completed" {
+                    let hash_matches = id_hash == prev.input_identity_hash
+                        || id_hash == prev.output_identity_hash;
+                    if !reopen_on_source_change || hash_matches {
+                        skipped_completed.push(format!("{} ({})", display, items.len()));
+                        for t in items {
+                            untouched.push(NewGlossaryTerm {
+                                source: t.source,
+                                translation: t.translation,
+                                category: t.category,
+                                gender: t.gender,
+                                aliases: t.aliases,
+                                note: t.note,
+                                auto_inject: t.auto_inject,
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        input_hashes.insert(t_key.clone(), id_hash);
+        input_counts.insert(t_key.clone(), items.len());
+        display_by_key.insert(t_key, display.clone());
+        entries_by_type.push((display, items));
+    }
+
+    if !skipped_completed.is_empty() {
+        bus.log_stage(
+            job_id,
+            &book.id,
+            "glossary",
+            "info",
+            "glossary_refine_skip_completed",
+            format!(
+                "⏭️ Skipping already-refined glossary types: {}",
+                skipped_completed.join(", ")
+            ),
+            None,
+        );
+    }
+
+    if entries_by_type.is_empty() {
+        bus.log_stage(
+            job_id,
+            &book.id,
+            "glossary",
+            "info",
+            "glossary_refine_already_done",
+            "✅ All selected glossary entry types are already refined (enable Force to re-refine).",
+            None,
+        );
+        return Ok((before_count, before_count));
+    }
+
+    // Recompute `to_refine` from only pending types so chunk planning excludes already-refined types
+    to_refine = entries_by_type
+        .iter()
+        .flat_map(|(_, items)| items.iter().cloned())
+        .collect();
+    entries_by_type.sort_by_key(|(cat, _)| refinement_type_priority(cat));
+    let active_type_names: Vec<String> = entries_by_type.iter().map(|(c, _)| c.clone()).collect();
+
+    // Plan row-safe, BPE-token-budgeted chunks matching Legacy `plan_refinement`
+    struct PlannedChunk {
+        idx: usize,
+        label: String,
+        columns: Vec<&'static str>,
+        entries: Vec<glossarion_core::glossary::GlossaryTerm>,
+        payload: String,
+        tokens: usize,
+        chunk_hash: String,
+    }
+
+    let mut planned: Vec<PlannedChunk> = Vec::new();
+    match chunking_mode.as_str() {
+        "by_type" | "separate" => {
+            for (cat, items) in &entries_by_type {
+                let cols = refinement_columns(items);
+                let parts: Vec<Vec<glossarion_core::glossary::GlossaryTerm>> =
+                    partition_entries_for_budget(items, &cols, delimiter, available_tokens)
+                        .into_iter()
+                        .flat_map(|p| fit_rows_to_budget(p, &cols, delimiter, available_tokens))
+                        .collect();
+                for part in parts {
+                    let payload = serialize_refinement_rows(&part, &cols, delimiter);
+                    let tokens = count_tokens(&payload);
+                    let chunk_hash = compute_refinement_chunk_hash(&cols, delimiter, &payload);
+                    planned.push(PlannedChunk {
+                        idx: planned.len(),
+                        label: cat.clone(),
+                        columns: cols.clone(),
+                        entries: part,
+                        payload,
+                        tokens,
+                        chunk_hash,
+                    });
+                }
+            }
+        }
+        "chunked" => {
+            let cols = refinement_columns(&to_refine);
+            let mut sorted = to_refine.clone();
+            sorted.sort_by_key(|t| refinement_type_priority(&t.category));
+            let parts: Vec<Vec<glossarion_core::glossary::GlossaryTerm>> =
+                partition_entries_for_budget(&sorted, &cols, delimiter, available_tokens)
+                    .into_iter()
+                    .flat_map(|p| fit_rows_to_budget(p, &cols, delimiter, available_tokens))
+                    .collect();
+            for part in parts {
+                let payload = serialize_refinement_rows(&part, &cols, delimiter);
+                let tokens = count_tokens(&payload);
+                let chunk_hash = compute_refinement_chunk_hash(&cols, delimiter, &payload);
+                planned.push(PlannedChunk {
+                    idx: planned.len(),
+                    label: "selected entries".into(),
+                    columns: cols.clone(),
+                    entries: part,
+                    payload,
+                    tokens,
+                    chunk_hash,
+                });
+            }
+        }
+        _ => {
+            // "all" (default): single request if it fits in `available_tokens`,
+            // otherwise priority-aware first-fit bin packing (Characters -> Surnames -> gendered -> rest).
+            let cols = refinement_columns(&to_refine);
+            let combined: Vec<glossarion_core::glossary::GlossaryTerm> = entries_by_type
+                .iter()
+                .flat_map(|(_, items)| items.iter().cloned())
+                .collect();
+            let combined_payload = serialize_refinement_rows(&combined, &cols, delimiter);
+            let combined_tokens = count_tokens(&combined_payload);
+            let parts = if combined_tokens <= available_tokens {
+                vec![combined]
+            } else {
+                partition_prioritized_types(&entries_by_type, &cols, delimiter, available_tokens)
+            };
+            for part in parts {
+                let payload = serialize_refinement_rows(&part, &cols, delimiter);
+                let tokens = count_tokens(&payload);
+                let chunk_hash = compute_refinement_chunk_hash(&cols, delimiter, &payload);
+                planned.push(PlannedChunk {
+                    idx: planned.len(),
+                    label: "selected entries".into(),
+                    columns: cols.clone(),
+                    entries: part,
+                    payload,
+                    tokens,
+                    chunk_hash,
+                });
+            }
+        }
+    }
+
+    let total_batches = planned.len();
+    let total_payload_tokens: usize = planned.iter().map(|c| c.tokens).sum();
+
+    bus.log_stage(
+        job_id,
+        &book.id,
+        "glossary",
+        "info",
+        "glossary_refine_start",
+        format!(
+            "✨ Starting LLM Glossary Refinement on {} terms ({} chunk(s), ~{} payload tok, budget {} tok from max_out={g_max_tokens} / {compression_factor:.2}x, mode={chunking_mode}, pool={}, model={model_spec}, backup={})",
+            to_refine.len(),
+            total_batches,
+            total_payload_tokens,
+            available_tokens,
+            rotators.primary_pool_name,
+            backup_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
+        None,
+    );
+
+    let batch_enabled =
+        config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let concurrency = if batch_enabled {
+        config
+            .get_u64_any(&["glossary_batch_size", "batch_size"], 5)
+            .clamp(1, 16) as usize
+    } else {
+        1
+    };
+
+    let refine_provider_id = {
+        let reg = providers.lock().unwrap();
+        reg.resolve_model(&model_spec).0.id.clone()
+    };
+    let (refine_reasoning_effort, refine_thinking_budget) = if config
+        .get_bool_any(&["disable_glossary_thinking", "glossary_disable_thinking"], false)
+    {
+        (None, None)
+    } else {
+        resolve_thinking_params(config, &refine_provider_id)
+    };
+
+    let mut refined_terms: Vec<NewGlossaryTerm> = untouched;
+    let active_entries_str = active_type_names.join(", ");
+
+    // Count how many chunks touch each canonical type key and mark them `in_progress`
+    let mut type_total_chunks: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let chunk_type_keys: Vec<HashSet<String>> = planned
+        .iter()
+        .map(|chunk| {
+            let mut set = HashSet::new();
+            for e in &chunk.entries {
+                set.insert(refinement_type_key(&e.category));
+            }
+            for k in &set {
+                *type_total_chunks.entry(k.clone()).or_insert(0) += 1;
+            }
+            set
+        })
+        .collect();
+
+    for (t_key, display) in &display_by_key {
+        let _ = glossary.upsert_refinement_progress(&GlossaryRefinementProgress {
+            book_id: book.id.clone(),
+            type_key: t_key.clone(),
+            entry_type: display.clone(),
+            status: "in_progress".into(),
+            input_identity_hash: input_hashes.get(t_key).cloned().unwrap_or_default(),
+            output_identity_hash: String::new(),
+            model_name: model_spec.clone(),
+            entry_count_before: *input_counts.get(t_key).unwrap_or(&0),
+            entry_count_after: 0,
+            completed_chunks: 0,
+            total_chunks: *type_total_chunks.get(t_key).unwrap_or(&0),
+            error: String::new(),
+            updated_at: Utc::now().timestamp(),
+        });
+    }
+
+    let mut type_completed_chunks: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut type_failed_error: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut type_model_used: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut chunk_results: Vec<Option<Vec<NewGlossaryTerm>>> = vec![None; total_batches];
+    let mut chunks_done = 0usize;
+    let mut pending_indices: Vec<usize> = Vec::new();
+
+    // Reuse any already-completed chunk checkpoints saved in SQLite from a previous stopped/partial run
+    for chunk in &planned {
+        if !force {
+            if let Ok(Some((saved_terms, saved_model))) =
+                glossary.get_refinement_chunk(&book.id, &chunk.chunk_hash)
+            {
+                chunks_done += 1;
+                if let Some(t_keys) = chunk_type_keys.get(chunk.idx) {
+                    for tk in t_keys {
+                        *type_completed_chunks.entry(tk.clone()).or_insert(0) += 1;
+                        if !saved_model.is_empty() {
+                            type_model_used.insert(tk.clone(), saved_model.clone());
+                        }
+                    }
+                }
+                bus.log_stage(
+                    job_id,
+                    &book.id,
+                    "glossary",
+                    "info",
+                    "glossary_refine_chunk_cached",
+                    format!(
+                        "⏭️ [Glossary Refine {}/{total_batches} ({})] Reusing saved refined chunk ({} entries)",
+                        chunk.idx + 1,
+                        chunk.label,
+                        saved_terms.len()
+                    ),
+                    None,
+                );
+                chunk_results[chunk.idx] = Some(saved_terms);
+                continue;
+            }
+        }
+        pending_indices.push(chunk.idx);
+    }
+
+    on_progress(chunks_done, total_batches);
+
+    for wave_indices in pending_indices.chunks(concurrency) {
+        if cancel.is_cancelled() {
+            for (t_key, display) in &display_by_key {
+                let done_c = *type_completed_chunks.get(t_key).unwrap_or(&0);
+                let tot_c = *type_total_chunks.get(t_key).unwrap_or(&0);
+                if done_c < tot_c {
+                    let _ = glossary.upsert_refinement_progress(&GlossaryRefinementProgress {
+                        book_id: book.id.clone(),
+                        type_key: t_key.clone(),
+                        entry_type: display.clone(),
+                        status: "not_refined".into(),
+                        input_identity_hash: input_hashes.get(t_key).cloned().unwrap_or_default(),
+                        output_identity_hash: String::new(),
+                        model_name: type_model_used
+                            .get(t_key)
+                            .cloned()
+                            .unwrap_or_else(|| model_spec.clone()),
+                        entry_count_before: *input_counts.get(t_key).unwrap_or(&0),
+                        entry_count_after: 0,
+                        completed_chunks: done_c,
+                        total_chunks: tot_c,
+                        error: String::new(),
+                        updated_at: Utc::now().timestamp(),
+                    });
+                }
+            }
+            anyhow::bail!("Cancelled");
+        }
+        let wave_futures = wave_indices.iter().map(|&ci| {
+            let chunk = &planned[ci];
+            let model_spec = model_spec.clone();
+            let raw_system_prompt = raw_system_prompt.clone();
+            let user_prompt_template = user_prompt_template.clone();
+            let refine_reasoning_effort = refine_reasoning_effort.clone();
+            let target_lang = target_lang.clone();
+            let active_entries_str = active_entries_str.clone();
+            let rotators_ref = &rotators;
+
+            async move {
+                let delim_str = if delimiter == '\u{001F}' { "\\x1F" } else { "," };
+                let fields_schema = chunk.columns.join(delim_str);
+                let system_prompt = raw_system_prompt
+                    .replace("{fields1}", &fields_schema)
+                    .replace("{{fields1}}", &fields_schema)
+                    .replace("{fields}", &fields_schema)
+                    .replace("{{fields}}", &fields_schema)
+                    .replace("{columns}", &fields_schema)
+                    .replace("{{columns}}", &fields_schema)
+                    .replace("{entries}", &active_entries_str)
+                    .replace("{language}", &target_lang)
+                    .replace("{target_lang}", &target_lang);
+
+                let user_content = if user_prompt_template.trim().is_empty() {
+                    format!(
+                        "Refine the following glossary rows ({} entries, chunk {}/{total_batches}). Return ONLY the refined CSV data rows using columns `{fields_schema}` (no header, no markdown):\n\n{}",
+                        chunk.entries.len(),
+                        chunk.idx + 1,
+                        chunk.payload
+                    )
+                } else if user_prompt_template.contains("{glossary}") {
+                    user_prompt_template.replace("{glossary}", &chunk.payload)
+                } else {
+                    format!("{user_prompt_template}\n\n{}", chunk.payload)
+                };
+
+                let tag = format!(
+                    "Glossary Refine {}/{total_batches} ({}, {} rows, ~{} tok)",
+                    chunk.idx + 1,
+                    chunk.label,
+                    chunk.entries.len(),
+                    chunk.tokens
+                );
+
+                let fallback_original = || -> Vec<NewGlossaryTerm> {
+                    chunk
+                        .entries
+                        .iter()
+                        .map(|t| NewGlossaryTerm {
+                            source: t.source.clone(),
+                            translation: t.translation.clone(),
+                            category: t.category.clone(),
+                            gender: t.gender.clone(),
+                            aliases: t.aliases.clone(),
+                            note: t.note.clone(),
+                            auto_inject: t.auto_inject,
+                        })
+                        .collect()
+                };
+
+                let req = CompletionRequest {
+                    model: model_spec.clone(),
+                    system_prompt,
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: user_content,
+                    }],
+                    temperature: Some(g_temp),
+                    max_tokens: Some(g_max_tokens),
+                    reasoning_effort: refine_reasoning_effort,
+                    thinking_budget: refine_thinking_budget,
+                    ..Default::default()
+                };
+
+                let res = match dispatch_completion(DispatchContext {
+                    config,
+                    providers,
+                    rotators: rotators_ref,
+                    default_model_spec: &model_spec,
+                    base_req: &req,
+                    max_retries,
+                    cancel,
+                    bus: Some(bus),
+                    job_id,
+                    book_id: &book.id,
+                    stage: "glossary",
+                    tag: &tag,
+                    chapter_key: "glossary_refine",
+                    allow_streaming: false,
+                    check_refusals: false,
+                    retry_truncated: true,
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if cancel.is_cancelled() {
+                            return Err(e);
+                        }
+                        let err_s = e.to_string();
+                        bus.log_stage(
+                            job_id,
+                            &book.id,
+                            "glossary",
+                            "warn",
+                            "glossary_refine_chunk_error",
+                            format!(
+                                "⚠️ [{tag}] Refinement request failed ({err_s}) — keeping original {} entries intact.",
+                                chunk.entries.len()
+                            ),
+                            None,
+                        );
+                        return Ok::<(usize, Vec<NewGlossaryTerm>, String, Option<String>), anyhow::Error>((
+                            chunk.idx,
+                            fallback_original(),
+                            model_spec,
+                            Some(err_s),
+                        ));
+                    }
+                };
+
+                let used_model = if res.model_id.contains('/') || res.provider_id.is_empty() {
+                    res.model_id.clone()
+                } else {
+                    format!("{}/{}", res.provider_id, res.model_id)
+                };
+
+                if is_truncated_finish(res.response.finish_reason.as_deref()) {
+                    bus.log_stage(
+                        job_id,
+                        &book.id,
+                        "glossary",
+                        "warn",
+                        "glossary_refine_truncated",
+                        format!(
+                            "⚠️ [{tag}] Refinement response was truncated (finish_reason={:?}) — keeping original {} entries intact.",
+                            res.response.finish_reason,
+                            chunk.entries.len()
+                        ),
+                        None,
+                    );
+                    return Ok((
+                        chunk.idx,
+                        fallback_original(),
+                        used_model,
+                        Some("TRUNCATED".into()),
+                    ));
+                }
+
+                let (parsed_terms, fmt) =
+                    parse_refinement_response(&res.response.text, &chunk.columns, delimiter);
+                if parsed_terms.is_empty() {
+                    bus.log_stage(
+                        job_id,
+                        &book.id,
+                        "glossary",
+                        "warn",
+                        "glossary_refine_fallback",
+                        format!(
+                            "⚠️ [{tag}] Refinement returned 0 valid entries — keeping original {} entries intact.",
+                            chunk.entries.len()
+                        ),
+                        None,
+                    );
+                    Ok((
+                        chunk.idx,
+                        fallback_original(),
+                        used_model,
+                        Some("empty_or_invalid_response".into()),
+                    ))
+                } else {
+                    bus.log_stage(
+                        job_id,
+                        &book.id,
+                        "glossary",
+                        "info",
+                        "glossary_refine_batch",
+                        format!(
+                            "✨ [{tag}] Refined {} → {} entries ({fmt})",
+                            chunk.entries.len(),
+                            parsed_terms.len()
+                        ),
+                        None,
+                    );
+                    Ok((chunk.idx, parsed_terms, used_model, None))
+                }
+            }
+        });
+
+        let results = futures::future::join_all(wave_futures).await;
+        for r in results {
+            let (chunk_idx, mut batch_terms, used_model, chunk_err) = r?;
+            for term in &mut batch_terms {
+                if let Some((orig_aliases, orig_auto_inject)) =
+                    meta_by_source.get(&term.source.trim().to_lowercase())
+                {
+                    if term.aliases.is_empty() && !orig_aliases.is_empty() {
+                        term.aliases = orig_aliases.clone();
+                    }
+                    term.auto_inject = *orig_auto_inject;
+                }
+            }
+            if let Some(t_keys) = chunk_type_keys.get(chunk_idx) {
+                if chunk_err.is_none() {
+                    let tk_vec: Vec<String> = t_keys.iter().cloned().collect();
+                    let _ = glossary.save_refinement_chunk(
+                        &book.id,
+                        &planned[chunk_idx].chunk_hash,
+                        &tk_vec,
+                        &planned[chunk_idx].label,
+                        &used_model,
+                        &batch_terms,
+                    );
+                }
+                for tk in t_keys {
+                    type_model_used.insert(tk.clone(), used_model.clone());
+                    if let Some(ref err) = chunk_err {
+                        type_failed_error.entry(tk.clone()).or_insert_with(|| err.clone());
+                    } else {
+                        let done_c = type_completed_chunks.entry(tk.clone()).or_insert(0);
+                        *done_c += 1;
+                        if let Some(display) = display_by_key.get(tk) {
+                            let tot_c = *type_total_chunks.get(tk).unwrap_or(&0);
+                            let _ = glossary.upsert_refinement_progress(&GlossaryRefinementProgress {
+                                book_id: book.id.clone(),
+                                type_key: tk.clone(),
+                                entry_type: display.clone(),
+                                status: "in_progress".into(),
+                                input_identity_hash: input_hashes.get(tk).cloned().unwrap_or_default(),
+                                output_identity_hash: String::new(),
+                                model_name: used_model.clone(),
+                                entry_count_before: *input_counts.get(tk).unwrap_or(&0),
+                                entry_count_after: 0,
+                                completed_chunks: *done_c,
+                                total_chunks: tot_c,
+                                error: String::new(),
+                                updated_at: Utc::now().timestamp(),
+                            });
+                        }
+                    }
+                }
+            }
+            chunk_results[chunk_idx] = Some(batch_terms);
+            chunks_done += 1;
+            on_progress(chunks_done, total_batches);
+        }
+    }
+
+    let refined_only_terms: Vec<NewGlossaryTerm> = chunk_results
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    refined_terms.extend(refined_only_terms.iter().cloned());
+
+    // Persist per-type refinement completion/failure records with output identity hashes
+    for (t_key, display) in &display_by_key {
+        let done_c = *type_completed_chunks.get(t_key).unwrap_or(&0);
+        let tot_c = *type_total_chunks.get(t_key).unwrap_or(&0);
+        let after_sources: Vec<&str> = refined_only_terms
+            .iter()
+            .filter(|t| refinement_type_key(&t.category) == *t_key)
+            .map(|t| t.source.as_str())
+            .collect();
+        let out_hash = compute_refinement_identity_hash(t_key, &after_sources);
+        let (status, err_msg) = if let Some(err) = type_failed_error.get(t_key) {
+            ("failed".to_string(), err.clone())
+        } else {
+            ("completed".to_string(), String::new())
+        };
+        let _ = glossary.upsert_refinement_progress(&GlossaryRefinementProgress {
+            book_id: book.id.clone(),
+            type_key: t_key.clone(),
+            entry_type: display.clone(),
+            status,
+            input_identity_hash: input_hashes.get(t_key).cloned().unwrap_or_default(),
+            output_identity_hash: out_hash,
+            model_name: type_model_used
+                .get(t_key)
+                .cloned()
+                .unwrap_or_else(|| model_spec.clone()),
+            entry_count_before: *input_counts.get(t_key).unwrap_or(&0),
+            entry_count_after: after_sources.len(),
+            completed_chunks: done_c,
+            total_chunks: tot_c,
+            error: err_msg,
+            updated_at: Utc::now().timestamp(),
+        });
+    }
+
+    let after_count = glossary.replace_all(&book.id, &refined_terms)?;
+    let dupes_removed = if skip_dedupe {
+        0
+    } else {
+        glossary.deduplicate(&book.id).unwrap_or(0)
+    };
+    let final_count = after_count.saturating_sub(dupes_removed);
+    if type_failed_error.is_empty() {
+        let _ = glossary.clear_refinement_chunks(&book.id);
+    }
+    let _ = glossary.export_book_files(&book.id, Path::new(&book.output_folder));
+    if let Ok(all_terms) = glossary.list(&book.id) {
+        let gpath = Path::new(&book.output_folder).join("glossary.csv");
+        let _ = glossary_history::record(&gpath, "refinement", &all_terms, config, false, "");
+    }
+    bus.emit_glossary_updated(job_id, &book.id, 0, dupes_removed, final_count, vec![]);
+
+    bus.log_stage(
+        job_id,
+        &book.id,
+        "glossary",
+        "info",
+        "glossary_refine_done",
+        format!(
+            "✅ LLM Glossary Refinement complete: {before_count} → {final_count} canonical terms (backup saved)."
+        ),
+        None,
+    );
+
+    Ok((before_count, final_count))
+}
+
+#[cfg(test)]
+mod refinement_tests {
+    use super::*;
+    use glossarion_core::glossary::GlossaryTerm;
+
+    fn sample_term(cat: &str, src: &str, tr: &str, gender: &str, note: &str) -> GlossaryTerm {
+        GlossaryTerm {
+            id: 0,
+            book_id: "b1".into(),
+            source: src.into(),
+            translation: tr.into(),
+            category: cat.into(),
+            gender: gender.into(),
+            aliases: vec![],
+            note: note.into(),
+            auto_inject: true,
+            occurrences: 1,
+            first_chapter: String::new(),
+        }
+    }
+
+    #[test]
+    fn refinement_csv_roundtrip_preserves_custom_categories_and_commas() {
+        let terms = vec![
+            sample_term("Species", "火鬃野猪", "Fire-Mane Wild Boar", "", "Fierce beast, tier 2"),
+            sample_term("Character", "陈淮生", "Chen Huaisheng", "Male", "Protagonist"),
+        ];
+        let cols = refinement_columns(&terms);
+        assert_eq!(cols, vec!["type", "raw_name", "translated_name", "gender", "description"]);
+        let csv_text = serialize_refinement_rows(&terms, &cols, ',');
+        let (parsed, fmt) = parse_refinement_response(&csv_text, &cols, ',');
+        assert_eq!(fmt, "csv");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].category, "Species");
+        assert_eq!(parsed[0].source, "火鬃野猪");
+        assert_eq!(parsed[0].note, "Fierce beast, tier 2");
+        assert_eq!(parsed[1].gender, "Male");
+    }
+
+    #[test]
+    fn prioritized_partitioning_splits_large_glossaries_within_budget() {
+        let mut by_type = Vec::new();
+        let chars: Vec<GlossaryTerm> = (0..60)
+            .map(|i| sample_term("Character", &format!("角色{i}"), &format!("Character Name {i}"), "Male", "Desc"))
+            .collect();
+        let locs: Vec<GlossaryTerm> = (0..40)
+            .map(|i| sample_term("Location", &format!("地点{i}"), &format!("Location Place {i}"), "", "Place"))
+            .collect();
+        by_type.push(("Location".into(), locs));
+        by_type.push(("Character".into(), chars));
+
+        let cols = vec!["type", "raw_name", "translated_name", "gender", "description"];
+        let budget = 250;
+        let parts = partition_prioritized_types(&by_type, &cols, ',', budget);
+        assert!(parts.len() > 2, "should split into multiple token-safe chunks");
+        assert_eq!(parts[0][0].category, "Character", "Characters must be prioritized first");
+        for part in &parts {
+            let toks = count_tokens(&serialize_refinement_rows(part, &cols, ','));
+            assert!(toks <= budget, "chunk exceeded token budget: {toks} > {budget}");
+        }
+    }
+}

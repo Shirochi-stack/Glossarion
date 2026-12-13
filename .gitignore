@@ -333,3 +333,10 @@ warp.md
 !tests/test_gitlab_auto_release.py
 
 !tests/test_gitlab_release_event.py
+
+# Glossarion Rust (experimental): Tauri v2 + React desktop app and its Rust engine. Placed last so the
+# *.json / *.txt / config rules above don't drop its sources; rust/.gitignore keeps its build outputs out.
+!rust/
+!rust/**
+!run_rust_experimental.bat
+!run_rust_experimental.sh

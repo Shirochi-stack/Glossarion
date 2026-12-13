@@ -1,0 +1,32 @@
+id = "authcd"
+name = "AuthCD"
+adapter = "authcd"
+base_url = "https://api.anthropic.com/v1"
+models_endpoint = "/models"
+api_key_header = "Authorization"
+api_key_prefix = "Bearer "
+supports_streaming = true
+supports_reasoning = true
+default_models = ["claude-sonnet-5", "claude-fable-5", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-haiku-4-5"]
+route_prefixes = ["authcd"]
+requires_api_key = false
+enabled = true
+
+[auth]
+kind = "oauth"
+client_id = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+auth_url = "https://claude.ai/oauth/authorize"
+manual_auth_url = "https://claude.ai/oauth/authorize"
+token_url = "https://platform.claude.com/v1/oauth/token"
+scopes = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+manual_redirect_uri = "https://platform.claude.com/oauth/code/callback"
+callback_path = "/callback"
+token_format = "json"
+token_user_agent = "axios/1.15.2"
+refresh_scope = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+refresh_margin_seconds = 300
+auto_login = true
+token_file = "authcd_tokens.json"
+
+[auth.extra_auth_params]
+code = "true"

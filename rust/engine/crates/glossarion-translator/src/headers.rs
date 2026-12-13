@@ -1,0 +1,1042 @@
+//! Legacy-parity Batch Chapter Header Translation & Cache (`translated_headers.txt` / `TOC.txt`).
+//!
+//! Matches Legacy Glossarion's `translate_headers_standalone.py` and `metadata_batch_translator.py`:
+//! - Strict OPF spine ordering with filename-stem alignment (`rekey_header_cache`) so adding or
+//!   removing chapters in a source EPUB never shifts later chapter titles.
+//! - Legacy-compatible `translated_headers.txt` / `TOC.txt` persistence with `Status: ... translation failed`
+//!   tracking so failed entries are retried on the next run instead of overwriting good headings.
+//! - Glossary-aware batching (injects matching glossary terms for each header batch).
+//! - Optional `batch_header_prepend_number_pattern` applied only at HTML/TOC sinks (keeping caches clean).
+//! - Safe HTML `<title>` and `<h1>`–`<h3>` header rewriting without mangling chapter body markup.
+
+use crate::dispatch::{dispatch_completion, ContextRotators, DispatchContext};
+use crate::events::EventBus;
+use anyhow::Result;
+use glossarion_core::config::ConfigStore;
+use glossarion_core::epub::{extract_html_heading, is_generic_chapter_stem};
+use glossarion_core::glossary::GlossaryTerm;
+use glossarion_providers::{ChatMessage, CompletionRequest, ProviderRegistry};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio_util::sync::CancellationToken;
+
+pub const TRANSLATED_HEADERS_FILE: &str = "translated_headers.txt";
+pub const TOC_FILE: &str = "TOC.txt";
+
+pub const DEFAULT_BATCH_HEADER_SYSTEM_PROMPT: &str =
+    "You are a professional translator specializing in novel chapter titles. You must translate the chapter titles to {target_lang}. Respond with only the translated JSON, nothing else. Maintain the original tone and style while making titles natural in the target language.";
+
+pub const DEFAULT_BATCH_HEADER_PROMPT: &str =
+    "Translate these chapter titles to {target_lang}.\n\
+- For titles with parenthetical text, translate both the main title and the parenthetical content.\n\
+- Translate the meaning accurately - don't use overly dramatic words unless the original implies them.\n\
+- Preserve the chapter number format exactly as shown.\n\
+Return ONLY a JSON object with chapter numbers as keys.\n\
+Format: {\"1\": \"translated title\", \"2\": \"translated title\"}";
+
+/// Parsed `translated_headers.txt` or `TOC.txt` cache.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeaderCache {
+    /// 1-based chapter number -> original source title.
+    pub source_headers: BTreeMap<usize, String>,
+    /// 1-based chapter number -> successfully translated title (failed entries excluded).
+    pub translated_headers: BTreeMap<usize, String>,
+    /// 1-based chapter number -> output filename / normalized stem.
+    pub output_files: BTreeMap<usize, String>,
+    /// Count of explicitly failed entries skipped when loading.
+    pub failed_count: usize,
+}
+
+/// Canonical spine chapter descriptor used to align, translate, and apply chapter headers.
+#[derive(Debug, Clone)]
+pub struct SpineHeaderInfo {
+    /// 1-based chapter number in spine order.
+    pub number: usize,
+    /// Stable chapter key from `ProgressStore`.
+    pub chapter_key: String,
+    /// Source title (from EPUB heading / TOC / DB).
+    pub source_title: String,
+    /// Normalized stem (without `response_` prefix or `.html`/`.xhtml` extensions).
+    pub stem: String,
+    /// Output HTML filename inside `output_dir` (e.g. `response_0001_ch1.html`).
+    pub output_file: String,
+}
+
+/// Normalize a filename to its clean stem (matching Legacy `_output_stem`).
+pub fn normalize_output_stem(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string());
+    let mut stem = base;
+    loop {
+        let lower = stem.to_ascii_lowercase();
+        let stripped = [".xhtml", ".html", ".htm", ".xml"]
+            .iter()
+            .find_map(|ext| lower.ends_with(ext).then(|| stem[..stem.len() - ext.len()].to_string()));
+        match stripped {
+            Some(next) => stem = next,
+            None => break,
+        }
+    }
+    if let Some(rest) = stem.strip_prefix("response_") {
+        rest.to_string()
+    } else {
+        stem
+    }
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Parse a Legacy-format `translated_headers.txt` or `TOC.txt` file.
+pub fn load_header_cache(path: &Path) -> HeaderCache {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return HeaderCache::default();
+    };
+    parse_header_cache_text(&content)
+}
+
+pub fn parse_header_cache_text(content: &str) -> HeaderCache {
+    static SEP_RE: OnceLock<Regex> = OnceLock::new();
+    static CH_RE: OnceLock<Regex> = OnceLock::new();
+    static ORIG_RE: OnceLock<Regex> = OnceLock::new();
+    static TRANS_RE: OnceLock<Regex> = OnceLock::new();
+    static OUT_RE: OnceLock<Regex> = OnceLock::new();
+    static STATUS_RE: OnceLock<Regex> = OnceLock::new();
+
+    let sep_re = SEP_RE.get_or_init(|| Regex::new(r"(?m)^-{3,}\s*$").unwrap());
+    let ch_re = CH_RE.get_or_init(|| Regex::new(r"Chapter\s+(\d+):").unwrap());
+    let orig_re = ORIG_RE.get_or_init(|| Regex::new(r"(?m)^\s*Original:\s*(.+?)\s*$").unwrap());
+    let trans_re = TRANS_RE.get_or_init(|| Regex::new(r"(?m)^\s*Translated:\s*(.+?)\s*$").unwrap());
+    let out_re = OUT_RE
+        .get_or_init(|| Regex::new(r"(?m)^\s*(?:Output File|Target URI):\s*(.+?)\s*$").unwrap());
+    let status_re = STATUS_RE.get_or_init(|| Regex::new(r"(?im)^\s*Status:\s*(.*?)\s*$").unwrap());
+
+    let mut cache = HeaderCache::default();
+    for block in sep_re.split(content) {
+        if block.trim().is_empty() {
+            continue;
+        }
+        let Some(num) = ch_re
+            .captures(block)
+            .and_then(|c| c[1].parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if let Some(c) = orig_re.captures(block) {
+            let orig = c[1].trim();
+            if !orig.is_empty() {
+                cache.source_headers.insert(num, orig.to_string());
+            }
+        }
+        let failed = status_re
+            .captures(block)
+            .map(|c| c[1].to_ascii_lowercase().contains("translation failed"))
+            .unwrap_or(false);
+        if let Some(c) = trans_re.captures(block) {
+            let tr = c[1].trim();
+            if !tr.is_empty() {
+                if failed {
+                    cache.failed_count += 1;
+                } else {
+                    cache.translated_headers.insert(num, tr.to_string());
+                }
+            }
+        }
+        if let Some(c) = out_re.captures(block) {
+            let out = c[1].trim();
+            if !out.is_empty() {
+                cache.output_files.insert(num, out.to_string());
+            }
+        }
+    }
+    cache
+}
+
+/// Write `translated_headers.txt` in exact Legacy format (sorted by chapter number;
+/// entries missing a translation are marked `Status: ⚠️ Using original (translation failed)`).
+pub fn write_header_cache(path: &Path, cache: &HeaderCache) -> Result<()> {
+    let mut out = String::new();
+    out.push_str("Chapter Header Translations\n");
+    out.push_str(&"=".repeat(50));
+    out.push_str("\n\n");
+    if cache.source_headers.contains_key(&0) {
+        out.push_str("Note: This novel uses 0-based chapter numbering (starts with Chapter 0)\n");
+        out.push_str(&"-".repeat(50));
+        out.push_str("\n\n");
+    }
+    for (&num, orig) in &cache.source_headers {
+        let translated = cache.translated_headers.get(&num).unwrap_or(orig);
+        out.push_str(&format!("Chapter {num}:\n"));
+        out.push_str(&format!("  Original:   {orig}\n"));
+        out.push_str(&format!("  Translated: {translated}\n"));
+        if let Some(file) = cache.output_files.get(&num) {
+            if !file.is_empty() {
+                out.push_str(&format!("  Output File: {file}\n"));
+            }
+        }
+        if !cache.translated_headers.contains_key(&num) {
+            out.push_str("  Status:     ⚠️ Using original (translation failed)\n");
+        }
+        out.push_str(&"-".repeat(40));
+        out.push('\n');
+    }
+    out.push_str("\nSummary:\n");
+    out.push_str(&format!("Total chapters: {}\n", cache.source_headers.len()));
+    out.push_str(&format!(
+        "Successfully translated: {}\n",
+        cache.translated_headers.len()
+    ));
+
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Align an existing `HeaderCache` to the current spine order (`SpineHeaderInfo` list),
+/// matching first by normalized output stem and then by unique original title.
+/// Entries whose source title changed or whose chapter disappeared are dropped safely.
+pub fn rekey_header_cache(existing: &HeaderCache, current: &[SpineHeaderInfo]) -> HeaderCache {
+    let mut by_stem: HashMap<String, usize> = HashMap::new();
+    let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut info_by_num: HashMap<usize, &SpineHeaderInfo> = HashMap::new();
+
+    for info in current {
+        info_by_num.insert(info.number, info);
+        if !info.stem.is_empty() {
+            by_stem.entry(info.stem.clone()).or_insert(info.number);
+        }
+        let norm = normalize_ws(&info.source_title);
+        if !norm.is_empty() {
+            by_title.entry(norm).or_default().push(info.number);
+        }
+    }
+
+    let mut aligned = HeaderCache::default();
+    for (&old_num, orig) in &existing.source_headers {
+        let out_name = existing.output_files.get(&old_num).map(String::as_str);
+        let mut target = out_name
+            .map(normalize_output_stem)
+            .and_then(|st| by_stem.get(&st).copied());
+        if target.is_none() {
+            let norm = normalize_ws(orig);
+            if let Some(matches) = by_title.get(&norm) {
+                if matches.len() == 1 {
+                    target = Some(matches[0]);
+                }
+            }
+        }
+        if target.is_none() && out_name.is_none() {
+            if let Some(cur) = info_by_num.get(&old_num) {
+                if normalize_ws(&cur.source_title) == normalize_ws(orig) {
+                    target = Some(old_num);
+                }
+            }
+        }
+        let Some(new_num) = target else {
+            continue;
+        };
+        if aligned.source_headers.contains_key(&new_num) {
+            continue;
+        }
+        let Some(cur) = info_by_num.get(&new_num) else {
+            continue;
+        };
+        if normalize_ws(&cur.source_title) != normalize_ws(orig) {
+            continue;
+        }
+        aligned
+            .source_headers
+            .insert(new_num, cur.source_title.clone());
+        if let Some(tr) = existing.translated_headers.get(&old_num) {
+            aligned.translated_headers.insert(new_num, tr.clone());
+        }
+        aligned.output_files.insert(
+            new_num,
+            if cur.output_file.is_empty() {
+                cur.stem.clone()
+            } else {
+                cur.output_file.clone()
+            },
+        );
+    }
+    aligned
+}
+
+/// Apply Legacy's `batch_header_prepend_number_pattern` to a single translated label at 0-based `offset`.
+///
+/// The LAST integer in `pattern` is the starting value and keeps its zero-padding:
+/// - `"Chapter 1"` + offset 0 -> `"Chapter 1 <title>"`, offset 1 -> `"Chapter 2 <title>"`
+/// - `"01"` + offset 0 -> `"01 <title>"`, offset 1 -> `"02 <title>"`
+/// - `"Part"` (no digits) + offset 0 -> `"Part 0 <title>"`
+/// Idempotent: if `label` already begins with the computed prefix, it is not duplicated.
+pub fn prepend_number_pattern(pattern: &str, label: &str, offset: usize) -> String {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return label.to_string();
+    }
+    static NUM_RE: OnceLock<Regex> = OnceLock::new();
+    let re = NUM_RE.get_or_init(|| Regex::new(r"\d+").unwrap());
+    let prefix = if let Some(last) = re.find_iter(pat).last() {
+        let start_val = last.as_str().parse::<usize>().unwrap_or(0);
+        let width = last.as_str().len();
+        let val = start_val + offset;
+        let formatted = format!("{val:0width$}");
+        format!("{}{}{}", &pat[..last.start()], formatted, &pat[last.end()..])
+    } else {
+        format!("{pat} {offset}")
+    };
+    let clean_label = label.trim();
+    if clean_label
+        .to_ascii_lowercase()
+        .starts_with(&prefix.to_ascii_lowercase())
+    {
+        clean_label.to_string()
+    } else if clean_label.is_empty() {
+        prefix
+    } else {
+        format!("{prefix} {clean_label}")
+    }
+}
+
+/// Parse an LLM JSON response mapping chapter numbers (string or int keys) to translated titles.
+pub fn parse_batch_header_response(raw: &str) -> BTreeMap<usize, String> {
+    let trimmed = raw.trim();
+    // Strip markdown ```json ... ``` fences if present
+    let candidate = if let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}') {
+            if end >= start {
+                &trimmed[start..=end]
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    let mut out = BTreeMap::new();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(candidate) {
+        for (k, v) in map {
+            let num_opt = k
+                .trim()
+                .trim_start_matches("Chapter")
+                .trim_start_matches("chapter")
+                .trim()
+                .parse::<usize>()
+                .ok();
+            if let (Some(num), Some(val)) = (num_opt, v.as_str()) {
+                let cleaned = normalize_ws(val);
+                if !cleaned.is_empty() {
+                    out.insert(num, cleaned);
+                }
+            }
+        }
+        return out;
+    }
+
+    // Line-by-line fallback (`"1": "Title"` or `1: Title`)
+    static LINE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = LINE_RE
+        .get_or_init(|| Regex::new(r#"(?m)^\s*"?(\d+)"?\s*[:=]\s*"?(.+?)"?\s*,?\s*$"#).unwrap());
+    for cap in re.captures_iter(candidate) {
+        if let Ok(num) = cap[1].parse::<usize>() {
+            let val = cap[2].trim().trim_end_matches(',').trim_matches('"').trim();
+            let cleaned = normalize_ws(val);
+            if !cleaned.is_empty() {
+                out.insert(num, cleaned);
+            }
+        }
+    }
+    out
+}
+
+fn escape_html_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Update `<title>` and the first `<h1>`/`<h2>`/`<h3>` inside a chapter HTML string
+/// with `new_title` without disturbing the chapter body. If no `<h1>`–`<h6>` exists,
+/// prepends `<h1>{new_title}</h1>` inside `<body>` (or at top of fragment).
+pub fn rewrite_html_header(html: &str, new_title: &str) -> (String, bool) {
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static ANY_H_RE: OnceLock<Regex> = OnceLock::new();
+    static FIRST_H_RE: OnceLock<Regex> = OnceLock::new();
+    static BODY_OPEN_RE: OnceLock<Regex> = OnceLock::new();
+
+    let escaped = escape_html_text(new_title.trim());
+    if escaped.is_empty() {
+        return (html.to_string(), false);
+    }
+
+    let title_re =
+        TITLE_RE.get_or_init(|| Regex::new(r"(?is)(<title\b[^>]*>)(.*?)(</title>)").unwrap());
+    let any_h_re = ANY_H_RE.get_or_init(|| Regex::new(r"(?is)<h[1-6]\b").unwrap());
+    let first_h_re = FIRST_H_RE
+        .get_or_init(|| Regex::new(r"(?is)(<h[1-3]\b[^>]*>)(.*?)(</h[1-3]>)").unwrap());
+    let body_open_re = BODY_OPEN_RE.get_or_init(|| Regex::new(r"(?is)<body\b[^>]*>").unwrap());
+
+    let mut content = html.to_string();
+    let mut changed = false;
+
+    if let Some(m) = title_re.captures(&content) {
+        if normalize_ws(&m[2]) != normalize_ws(&escaped) {
+            let mut next = String::with_capacity(content.len() + escaped.len());
+            let full = m.get(0).unwrap();
+            next.push_str(&content[..full.start()]);
+            next.push_str(&m[1]);
+            next.push_str(&escaped);
+            next.push_str(&m[3]);
+            next.push_str(&content[full.end()..]);
+            content = next;
+            changed = true;
+        }
+    }
+
+    if !any_h_re.is_match(&content) {
+        let heading = format!("<h1>{escaped}</h1>\n");
+        if let Some(bm) = body_open_re.find(&content) {
+            let mut next = String::with_capacity(content.len() + heading.len() + 1);
+            next.push_str(&content[..bm.end()]);
+            next.push('\n');
+            next.push_str(&heading);
+            next.push_str(&content[bm.end()..]);
+            content = next;
+        } else {
+            content = format!("{heading}{content}");
+        }
+        changed = true;
+    } else if let Some(cap) = first_h_re.captures(&content) {
+        if normalize_ws(&cap[2]) != normalize_ws(&escaped) {
+            let full = cap.get(0).unwrap();
+            let mut next = String::with_capacity(content.len() + escaped.len());
+            next.push_str(&content[..full.start()]);
+            next.push_str(&cap[1]);
+            next.push_str(&escaped);
+            next.push_str(&cap[3]);
+            next.push_str(&content[full.end()..]);
+            content = next;
+            changed = true;
+        }
+    }
+
+    (content, changed)
+}
+
+/// Apply translated headers (with optional `batch_header_prepend_number_pattern`) directly to
+/// translated HTML files on disk in `output_dir`. Returns `(updated_count, skipped_count)`.
+pub fn apply_headers_to_html_dir(
+    output_dir: &Path,
+    spine: &[SpineHeaderInfo],
+    translated: &BTreeMap<usize, String>,
+    prepend_pattern: &str,
+) -> (usize, usize) {
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+    let mut seq_offset = 0usize;
+
+    for info in spine {
+        let Some(raw_title) = translated.get(&info.number) else {
+            continue;
+        };
+        let final_title = prepend_number_pattern(prepend_pattern, raw_title, seq_offset);
+        seq_offset += 1;
+
+        if info.output_file.is_empty() {
+            continue;
+        }
+        let html_path = {
+            let p = Path::new(&info.output_file);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                output_dir.join(p)
+            }
+        };
+        if !html_path.is_file() {
+            continue;
+        }
+        if let Ok(html) = std::fs::read_to_string(&html_path) {
+            let (rewritten, changed) = rewrite_html_header(&html, &final_title);
+            if changed {
+                let tmp = html_path.with_extension("html.tmp");
+                if std::fs::write(&tmp, &rewritten).is_ok()
+                    && std::fs::rename(&tmp, &html_path).is_ok()
+                {
+                    updated += 1;
+                }
+            } else {
+                skipped += 1;
+            }
+        }
+    }
+    (updated, skipped)
+}
+
+/// Build a concise glossary reference snippet containing only terms whose source text appears
+/// in any of the chapter titles in `batch`.
+fn build_batch_glossary_hint(batch: &[(usize, String)], glossary: &[GlossaryTerm]) -> String {
+    if glossary.is_empty() {
+        return String::new();
+    }
+    let combined: String = batch
+        .iter()
+        .map(|(_, t)| t.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut lines = Vec::new();
+    let mut seen = HashSet::new();
+    for term in glossary {
+        let src = term.source.trim();
+        let tr = term.translation.trim();
+        if src.is_empty() || tr.is_empty() || !seen.insert(src) {
+            continue;
+        }
+        if combined.contains(src) {
+            lines.push(format!("- {src} => {tr}"));
+            if lines.len() >= 120 {
+                break;
+            }
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nGlossary terms to keep consistent in titles:\n{}",
+            lines.join("\n")
+        )
+    }
+}
+
+/// Split headers into batches honoring `headers_per_batch` (when `> 0`) or Legacy's auto-sizing
+/// (`<= 0`, packing up to 80 headers / ~6,000 chars per request).
+fn partition_header_batches(
+    pending: Vec<(usize, String)>,
+    headers_per_batch: i64,
+) -> Vec<Vec<(usize, String)>> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    if headers_per_batch > 0 {
+        let size = (headers_per_batch as usize).clamp(1, 200);
+        return pending.chunks(size).map(|c| c.to_vec()).collect();
+    }
+    // Auto mode (-1): up to 80 titles or ~6,000 chars per batch
+    let mut batches = Vec::new();
+    let mut cur = Vec::new();
+    let mut cur_chars = 0usize;
+    for (num, title) in pending {
+        let cost = title.chars().count() + 16;
+        if !cur.is_empty() && (cur.len() >= 80 || cur_chars + cost > 6000) {
+            batches.push(cur);
+            cur = Vec::new();
+            cur_chars = 0;
+        }
+        cur_chars += cost;
+        cur.push((num, title));
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    batches
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchHeaderOutcome {
+    pub cache: HeaderCache,
+    pub newly_translated: usize,
+    pub reused_from_cache: usize,
+    pub unresolved: usize,
+    pub html_updated: usize,
+}
+
+/// Run Legacy-parity batch header translation for a book:
+/// 1. Loads `translated_headers.txt` and cross-references `TOC.txt`, aligning by filename stem.
+/// 2. Identifies missing / previously-failed headers (skipping generic filename stems with no real title).
+/// 3. Translates missing headers in glossary-aware JSON batches using `KeyContext::Metadata`.
+/// 4. Retries unresolved entries up to `failed_translation_retry_attempts`.
+/// 5. Persists `translated_headers.txt` and optionally updates translated HTML files on disk.
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_book_headers(
+    config: &ConfigStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    bus: &EventBus,
+    rotators: &ContextRotators,
+    job_id: &str,
+    book_id: &str,
+    output_dir: &Path,
+    spine: &[SpineHeaderInfo],
+    glossary: &[GlossaryTerm],
+    model_spec: &str,
+    force_retranslate: bool,
+    update_html_files: bool,
+    cancel: &CancellationToken,
+) -> Result<BatchHeaderOutcome> {
+    std::fs::create_dir_all(output_dir)?;
+    let headers_path = output_dir.join(TRANSLATED_HEADERS_FILE);
+    let toc_path = output_dir.join(TOC_FILE);
+
+    // 1. Load & align existing caches (`translated_headers.txt` + two-way `TOC.txt` reuse)
+    let mut cache = if force_retranslate {
+        HeaderCache::default()
+    } else {
+        let existing = load_header_cache(&headers_path);
+        let mut aligned = rekey_header_cache(&existing, spine);
+        if toc_path.is_file() {
+            let toc_existing = load_header_cache(&toc_path);
+            let toc_aligned = rekey_header_cache(&toc_existing, spine);
+            for (num, tr) in toc_aligned.translated_headers {
+                aligned.translated_headers.entry(num).or_insert(tr);
+            }
+        }
+        aligned
+    };
+
+    // Populate current spine entries into cache.source_headers / output_files
+    for info in spine {
+        if info.source_title.trim().is_empty()
+            || is_generic_chapter_stem(&info.source_title, &info.stem, &info.chapter_key)
+        {
+            continue;
+        }
+        cache
+            .source_headers
+            .insert(info.number, info.source_title.clone());
+        cache.output_files.insert(
+            info.number,
+            if info.output_file.is_empty() {
+                info.stem.clone()
+            } else {
+                info.output_file.clone()
+            },
+        );
+    }
+
+    let total_headers = cache.source_headers.len();
+    let reused_from_cache = cache.translated_headers.len();
+    let mut newly_translated = 0usize;
+
+    let missing_initial: Vec<(usize, String)> = cache
+        .source_headers
+        .iter()
+        .filter(|(num, _)| !cache.translated_headers.contains_key(num))
+        .map(|(&num, orig)| (num, orig.clone()))
+        .collect();
+
+    if total_headers == 0 {
+        bus.log_stage(
+            job_id,
+            book_id,
+            "headers",
+            "info",
+            "headers_empty",
+            "ℹ️ No chapter headers found to translate.",
+            None,
+        );
+        return Ok(BatchHeaderOutcome {
+            cache,
+            newly_translated: 0,
+            reused_from_cache: 0,
+            unresolved: 0,
+            html_updated: 0,
+        });
+    }
+
+    if missing_initial.is_empty() {
+        bus.log_stage(
+            job_id,
+            book_id,
+            "headers",
+            "info",
+            "headers_cached",
+            format!("📋 Reusing all {reused_from_cache} cached chapter header translations from {TRANSLATED_HEADERS_FILE}"),
+            None,
+        );
+    } else {
+        let output_lang = config
+            .get_str("output_language")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "English".into());
+        let sys_tmpl = config
+            .get_str("batch_header_system_prompt")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BATCH_HEADER_SYSTEM_PROMPT.into());
+        let user_tmpl = config
+            .get_str("batch_header_prompt")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BATCH_HEADER_PROMPT.into());
+        let system_prompt = sys_tmpl.replace("{target_lang}", &output_lang);
+        let user_prompt_base = user_tmpl.replace("{target_lang}", &output_lang);
+        let headers_per_batch = config
+            .get("headers_per_batch")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_i64())
+            .unwrap_or(-1);
+        let max_retry_rounds = config
+            .get_u64_any(&["failed_translation_retry_attempts"], 3)
+            .min(10) as usize;
+
+        bus.log_stage(
+            job_id,
+            book_id,
+            "headers",
+            "info",
+            "headers_start",
+            format!(
+                "🏷️ Batch translating {} chapter header(s) ({reused_from_cache} cached, {} total)…",
+                missing_initial.len(),
+                total_headers
+            ),
+            None,
+        );
+        bus.publish(
+            "progress",
+            job_id,
+            json!({
+                "job_id": job_id,
+                "completed": reused_from_cache,
+                "total": total_headers,
+                "current_chapter": "Translating chapter headers…",
+            }),
+        );
+
+        let mut remaining = missing_initial;
+        for round in 0..=max_retry_rounds {
+            if remaining.is_empty() || cancel.is_cancelled() {
+                break;
+            }
+            if round > 0 {
+                bus.log_stage(
+                    job_id,
+                    book_id,
+                    "headers",
+                    "warn",
+                    "headers_retry",
+                    format!(
+                        "🔁 Retrying {} unresolved chapter header(s) (pass {round}/{max_retry_rounds})…",
+                        remaining.len()
+                    ),
+                    None,
+                );
+            }
+
+            let batches = partition_header_batches(remaining.clone(), headers_per_batch);
+            let total_batches = batches.len();
+
+            for (b_idx, batch) in batches.into_iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let mut payload_map = serde_json::Map::new();
+                for (num, title) in &batch {
+                    payload_map.insert(num.to_string(), Value::String(title.clone()));
+                }
+                let glossary_hint = build_batch_glossary_hint(&batch, glossary);
+                let user_msg = format!(
+                    "{user_prompt_base}{glossary_hint}\n\n{}",
+                    serde_json::to_string_pretty(&Value::Object(payload_map))
+                        .unwrap_or_default()
+                );
+
+                let req = CompletionRequest {
+                    model: model_spec.to_string(),
+                    system_prompt: system_prompt.clone(),
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: user_msg,
+                    }],
+                    temperature: Some(0.2),
+                    max_tokens: Some(4096),
+                    stream: false,
+                    ..Default::default()
+                };
+
+                let tag = format!("Headers {}/{}", b_idx + 1, total_batches);
+                let ctx = DispatchContext {
+                    config,
+                    providers,
+                    rotators,
+                    default_model_spec: model_spec,
+                    base_req: &req,
+                    max_retries: 2,
+                    cancel,
+                    bus: Some(bus),
+                    job_id,
+                    book_id,
+                    stage: "headers",
+                    tag: &tag,
+                    chapter_key: TRANSLATED_HEADERS_FILE,
+                    allow_streaming: false,
+                    check_refusals: false,
+                    retry_truncated: false,
+                };
+
+                match dispatch_completion(ctx).await {
+                    Ok(out) => {
+                        let parsed = parse_batch_header_response(&out.response.text);
+                        let mut got = 0usize;
+                        for (num, _) in &batch {
+                            if let Some(tr) = parsed.get(num) {
+                                cache.translated_headers.insert(*num, tr.clone());
+                                newly_translated += 1;
+                                got += 1;
+                            }
+                        }
+                        bus.log_stage(
+                            job_id,
+                            book_id,
+                            "headers",
+                            "info",
+                            "headers_batch_done",
+                            format!(
+                                "✅ {tag}: translated {got}/{} headers ({})",
+                                batch.len(),
+                                out.model_id
+                            ),
+                            None,
+                        );
+                        bus.publish(
+                            "progress",
+                            job_id,
+                            json!({
+                                "job_id": job_id,
+                                "completed": cache.translated_headers.len(),
+                                "total": total_headers,
+                                "current_chapter": format!("Chapter headers ({}/{total_headers})", cache.translated_headers.len()),
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        bus.log_stage(
+                            job_id,
+                            book_id,
+                            "headers",
+                            "warn",
+                            "headers_batch_err",
+                            format!("⚠️ {tag} failed: {e}"),
+                            None,
+                        );
+                    }
+                }
+            }
+
+            // Persist incrementally after every round so Stop/Resume never loses work!
+            let _ = write_header_cache(&headers_path, &cache);
+
+            remaining = cache
+                .source_headers
+                .iter()
+                .filter(|(num, _)| !cache.translated_headers.contains_key(num))
+                .map(|(&num, orig)| (num, orig.clone()))
+                .collect();
+        }
+    }
+
+    let save_enabled = config.get_bool_any(&["save_header_translations"], true);
+    if save_enabled || headers_path.is_file() {
+        write_header_cache(&headers_path, &cache)?;
+    }
+
+    let prepend_pattern = config
+        .get_str("batch_header_prepend_number_pattern")
+        .unwrap_or_default();
+    let html_updated = if update_html_files && !cache.translated_headers.is_empty() {
+        let (upd, _skip) =
+            apply_headers_to_html_dir(output_dir, spine, &cache.translated_headers, &prepend_pattern);
+        if upd > 0 {
+            bus.log_stage(
+                job_id,
+                book_id,
+                "headers",
+                "info",
+                "headers_applied",
+                format!("📝 Applied translated headers to {upd} chapter HTML file(s)"),
+                None,
+            );
+        }
+        upd
+    } else {
+        0
+    };
+
+    let unresolved = cache
+        .source_headers
+        .len()
+        .saturating_sub(cache.translated_headers.len());
+
+    Ok(BatchHeaderOutcome {
+        cache,
+        newly_translated,
+        reused_from_cache,
+        unresolved,
+        html_updated,
+    })
+}
+
+/// Fast mtime-cached lookup of `translated_headers.txt` for EPUB Studio preview & compile.
+/// Maps both normalized output stem AND 1-based chapter number to the translated title.
+pub fn load_translated_headers_by_stem(
+    output_dir: &Path,
+) -> (HashMap<String, String>, BTreeMap<usize, String>) {
+    let headers_path = output_dir.join(TRANSLATED_HEADERS_FILE);
+    let toc_path = output_dir.join(TOC_FILE);
+    let mut by_stem = HashMap::new();
+    let mut by_num = BTreeMap::new();
+
+    for path in [&toc_path, &headers_path] {
+        if !path.is_file() {
+            continue;
+        }
+        let cache = load_header_cache(path);
+        for (num, tr) in cache.translated_headers {
+            by_num.insert(num, tr.clone());
+            if let Some(out) = cache.output_files.get(&num) {
+                let stem = normalize_output_stem(out);
+                if !stem.is_empty() {
+                    by_stem.insert(stem, tr);
+                }
+            }
+        }
+    }
+    (by_stem, by_num)
+}
+
+/// Convenience helper for compile-time fallback: resolves a translated title from
+/// `translated_headers.txt` -> `extract_html_heading(html)` -> `fallback_title`,
+/// then applies `batch_header_prepend_number_pattern` if configured.
+pub fn resolve_compile_chapter_title(
+    chapter_num: usize,
+    output_file: &str,
+    html: &str,
+    fallback_title: &str,
+    by_stem: &HashMap<String, String>,
+    by_num: &BTreeMap<usize, String>,
+    prepend_pattern: &str,
+    toc_offset: usize,
+) -> String {
+    let stem = normalize_output_stem(output_file);
+    let base = by_stem
+        .get(&stem)
+        .or_else(|| by_num.get(&chapter_num))
+        .cloned()
+        .or_else(|| extract_html_heading(html))
+        .unwrap_or_else(|| fallback_title.to_string());
+    prepend_number_pattern(prepend_pattern, &base, toc_offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_legacy_translated_headers_txt_and_excludes_failed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TRANSLATED_HEADERS_FILE);
+        let mut cache = HeaderCache::default();
+        cache.source_headers.insert(1, "甲卷 第一节 奇遇".into());
+        cache.translated_headers.insert(1, "Book One, Section 1: Strange Encounter".into());
+        cache.output_files.insert(1, "response_0001_ch1.html".into());
+
+        cache.source_headers.insert(2, "甲卷 第二节 迷雾".into());
+        cache.output_files.insert(2, "response_0002_ch2.html".into());
+
+        write_header_cache(&path, &cache).unwrap();
+        let loaded = load_header_cache(&path);
+        assert_eq!(loaded.source_headers.len(), 2);
+        assert_eq!(loaded.translated_headers.len(), 1);
+        assert_eq!(loaded.failed_count, 1);
+        assert_eq!(
+            loaded.translated_headers.get(&1).map(String::as_str),
+            Some("Book One, Section 1: Strange Encounter")
+        );
+        assert!(!loaded.translated_headers.contains_key(&2));
+    }
+
+    #[test]
+    fn rekeys_cache_by_output_stem_when_chapters_shift() {
+        let mut existing = HeaderCache::default();
+        existing.source_headers.insert(1, "第一章 开端".into());
+        existing.translated_headers.insert(1, "Chapter 1: Beginning".into());
+        existing.output_files.insert(1, "chapter0001".into());
+
+        let spine = vec![
+            SpineHeaderInfo {
+                number: 1,
+                chapter_key: "prologue.xhtml".into(),
+                source_title: "序章".into(),
+                stem: "prologue".into(),
+                output_file: "response_0001_prologue.html".into(),
+            },
+            SpineHeaderInfo {
+                number: 2,
+                chapter_key: "chapter0001.xhtml".into(),
+                source_title: "第一章 开端".into(),
+                stem: "chapter0001".into(),
+                output_file: "response_chapter0001.html".into(),
+            },
+        ];
+        let aligned = rekey_header_cache(&existing, &spine);
+        assert!(!aligned.translated_headers.contains_key(&1));
+        assert_eq!(
+            aligned.translated_headers.get(&2).map(String::as_str),
+            Some("Chapter 1: Beginning")
+        );
+    }
+
+    #[test]
+    fn prepends_number_pattern_preserving_padding_and_idempotency() {
+        assert_eq!(
+            prepend_number_pattern("Chapter 01:", "The Beginning", 0),
+            "Chapter 01: The Beginning"
+        );
+        assert_eq!(
+            prepend_number_pattern("Chapter 01:", "The Beginning", 4),
+            "Chapter 05: The Beginning"
+        );
+        assert_eq!(
+            prepend_number_pattern("Chapter 01:", "Chapter 01: The Beginning", 0),
+            "Chapter 01: The Beginning"
+        );
+        assert_eq!(
+            prepend_number_pattern("Part", "Dawn", 0),
+            "Part 0 Dawn"
+        );
+        assert_eq!(prepend_number_pattern("", "Dawn", 0), "Dawn");
+    }
+
+    #[test]
+    fn rewrites_html_title_and_heading_or_inserts_when_missing() {
+        let html = "<html><head><title>第一章</title></head><body><h1>第一章</h1><p>Body</p></body></html>";
+        let (out, changed) = rewrite_html_header(html, "Chapter 1: Dawn & Dusk");
+        assert!(changed);
+        assert!(out.contains("<title>Chapter 1: Dawn &amp; Dusk</title>"));
+        assert!(out.contains("<h1>Chapter 1: Dawn &amp; Dusk</h1>"));
+        assert!(out.contains("<p>Body</p>"));
+
+        let no_h = "<html><body><p>Only paragraph</p></body></html>";
+        let (out2, changed2) = rewrite_html_header(no_h, "Prologue");
+        assert!(changed2);
+        assert!(out2.contains("<h1>Prologue</h1>"));
+        assert!(out2.contains("<p>Only paragraph</p>"));
+    }
+
+    #[test]
+    fn parses_fenced_and_plain_json_batch_header_responses() {
+        let raw = "```json\n{\"1\": \"Chapter 1: Awakening\", \"2\": \"Chapter 2: The Road\"}\n```";
+        let parsed = parse_batch_header_response(raw);
+        assert_eq!(parsed.get(&1).map(String::as_str), Some("Chapter 1: Awakening"));
+        assert_eq!(parsed.get(&2).map(String::as_str), Some("Chapter 2: The Road"));
+    }
+}
