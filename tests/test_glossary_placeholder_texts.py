@@ -303,8 +303,8 @@ def isolated(tmp_path, monkeypatch):
     # entry type exists (owner: "i literally clicked reset to default on all my prompt. it still uses the old
     # surname prompts. i even removed surname as an active entry type"). The digests pin the prompts as before,
     # with the split examples in; test_name_split_lines_are_the_only_change_without_surnames covers the removal.
-    import glossary_refinement
-    monkeypatch.setattr(glossary_refinement, "surname_type_enabled", lambda entry_types=None: True)
+    import extract_glossary_from_epub
+    monkeypatch.setattr(extract_glossary_from_epub, "_entry_type_enabled", lambda type_name, entry_types: True)
     yield
 
 
@@ -331,8 +331,7 @@ def test_default_prompts_are_byte_identical_to_before(extra_env):
 
 def test_name_split_lines_are_the_only_change_without_surnames(eg, monkeypatch):
     with_split = capture_prompts()
-    import glossary_refinement
-    monkeypatch.setattr(glossary_refinement, "surname_type_enabled", lambda entry_types=None: False)
+    monkeypatch.setattr(eg, "_entry_type_enabled", lambda type_name, entry_types: False)
     without = capture_prompts()
     for name, text in with_split.items():
         split = eg._DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT if "_desc1_" in name else eg._NAME_SPLIT_EXAMPLE_TEXT

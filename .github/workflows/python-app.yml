@@ -212,6 +212,7 @@ jobs:
           tests/test_relations_translation.py \
           tests/test_relations_desktop_ui.py \
           tests/test_glossary_placeholder_texts.py \
+          tests/test_placeholder_conditions.py \
           tests/test_placeholder_links.py \
           tests/test_custom_endpoint_discovery.py \
           tests/test_custom_image_references.py \

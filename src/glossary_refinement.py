@@ -1049,19 +1049,20 @@ def surname_type_enabled(entry_types=None) -> bool:
         entry_types = _extractor.get_custom_entry_types()
     if not isinstance(entry_types, dict) or not entry_types:
         entry_types = _extractor.DEFAULT_CUSTOM_ENTRY_TYPES
-    return any(
-        _refinement_type_key(name) == "surname" and (not isinstance(cfg, dict) or cfg.get("enabled", True))
-        for name, cfg in entry_types.items()
-    )
+    return _extractor._entry_type_enabled("surnames", entry_types)
 
 
 def surname_tracking_instruction_text(entry_types=None, placeholder_texts=None) -> str:
     """What {surname_tracking_instruction} expands to: the stored ("Edit placeholder text…") or built-in text
-    while an enabled Surnames entry type exists (``surname_type_enabled``), else '' (its line is removed).
-    ``placeholder_texts``: {name: text} used instead of the stored texts (the editor's unsaved ones)."""
-    if not surname_type_enabled(entry_types):
-        return ""
+    while its conditions hold (built in: an enabled Surnames entry type exists), else '' (its line is removed).
+    ``placeholder_texts``: {name: text} used instead of the stored texts and conditions (the editor's unsaved ones)."""
     import extract_glossary_from_epub as _extractor
+    conditions = (_extractor.placeholder_conditions(
+        "surname_tracking_instruction", _extractor.stored_placeholder_conditions(placeholder_texts))
+        if placeholder_texts is not None else None)
+    if not _extractor.placeholder_conditions_met("surname_tracking_instruction", conditions=conditions,
+                                                 entry_types=entry_types):
+        return ""
     if placeholder_texts is not None:
         stored = _extractor.placeholder_text_overrides(json.dumps(placeholder_texts, ensure_ascii=False))
         text = stored.get("surname_tracking_instruction")

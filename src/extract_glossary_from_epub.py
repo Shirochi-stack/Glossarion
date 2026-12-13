@@ -5149,12 +5149,204 @@ PLACEHOLDER_TEXTS_ENV = 'GLOSSARY_PLACEHOLDER_TEXTS'
 PLACEHOLDER_TEXTS_CONFIG_KEY = 'glossary_placeholder_texts'
 _placeholder_overrides_cache = (None, {})
 
-_DESCRIPTION_ON_NOTE = ("Active when the description column is on (Balanced/Full: 'description' in Custom Fields; "
-                        "Minimal: Include Description Column)")
-_DESCRIPTION_OFF_NOTE = ("Active when the description column is off (Balanced/Full: no 'description' in Custom Fields; "
-                         "Minimal: Include Description Column off)")
-_LINE_NOTE = "; its line is removed otherwise. An empty text removes the line. No tokens."
-_INLINE_NOTE = "; empty otherwise (the sentence stays). No tokens."
+# (what is said when the conditions do not hold, the rest of the note) per kind of placeholder
+_LINE_NOTE = ("; its line is removed otherwise.", " An empty text removes the line. No tokens.")
+_INLINE_NOTE = ("; empty otherwise (the sentence stays).", " No tokens. Inline: keep the leading space.")
+
+
+# ── Placeholder conditions ──────────────────────────────────────────
+# Owner 2026-12-13: each editable placeholder is active only while all of its conditions hold; the
+# Placeholder Text dialog edits them. They are stored with the texts, in the same config key, as
+# {PLACEHOLDER_CONDITIONS_KEY: {name: [condition, ...]}} (absent: the built-in conditions below).
+# A condition is a flag or "entry_type:<type>" (an enabled entry type of that name); "!" in front negates it.
+PLACEHOLDER_CONDITIONS_KEY = '@conditions'
+PLACEHOLDER_CONDITION_FLAGS = ('description', 'gender_types', 'gender_context', 'relations')
+ENTRY_TYPE_CONDITION = 'entry_type:'
+DEFAULT_PLACEHOLDER_CONDITIONS = {
+    'description_mandatory': ('description',),
+    'description_detailed': ('description',),
+    'description_in_language': ('description',),
+    'description_excluded_note': ('description',),
+    'description_example': ('description',),
+    'example': ('!description',),
+    'description_name_split_example': ('description', 'entry_type:surnames'),
+    'name_split_example': ('!description', 'entry_type:surnames'),
+    'gender_instruction': ('gender_types',),
+    'subject_tracking_instruction': ('gender_context',),
+    'relations_instruction': ('relations',),
+    'surname_tracking_instruction': ('entry_type:surnames',),
+}
+#: Conditions a placeholder always has: the relations column is only read with the tracker on.
+LOCKED_PLACEHOLDER_CONDITIONS = {'relations_instruction': ('relations',)}
+_CONDITION_PHRASES = {
+    'description': "the description column is on (Balanced/Full: 'description' in Custom Fields; "
+                   "Minimal: Include Description Column)",
+    '!description': "the description column is off (Balanced/Full: no 'description' in Custom Fields; "
+                    "Minimal: Include Description Column off)",
+    'gender_types': "at least one enabled entry type has gender",
+    '!gender_types': "no enabled entry type has gender",
+    'gender_context': "Include Gender Context is on",
+    '!gender_context': "Include Gender Context is off",
+    'relations': "the Relations Tracker is on (Minimal: and its Include Relations Column)",
+    '!relations': "the Relations Tracker is off (Minimal: or its Include Relations Column)",
+}
+#: Short labels for the condition pickers.
+CONDITION_LABELS = {
+    'description': "Description column is on",
+    '!description': "Description column is off",
+    'gender_types': "An enabled entry type has gender",
+    '!gender_types': "No enabled entry type has gender",
+    'gender_context': "Include Gender Context is on",
+    '!gender_context': "Include Gender Context is off",
+    'relations': "Relations Tracker is on",
+    '!relations': "Relations Tracker is off",
+}
+
+
+def normalize_placeholder_condition(value):
+    """``value`` as a stored condition ("description", "!entry_type:surnames", ...), or None when it is not one."""
+    text = str(value or '').strip()
+    negated = text.startswith('!')
+    body = text[1:].strip() if negated else text
+    if body.startswith(ENTRY_TYPE_CONDITION):
+        type_name = body[len(ENTRY_TYPE_CONDITION):].strip()
+        if not type_name:
+            return None
+        body = ENTRY_TYPE_CONDITION + type_name
+    elif body not in PLACEHOLDER_CONDITION_FLAGS:
+        return None
+    return ('!' if negated else '') + body
+
+
+def stored_placeholder_conditions(raw=None):
+    """{name: [condition, ...]} as stored (``raw``: the placeholder texts JSON or dict; None reads
+    GLOSSARY_PLACEHOLDER_TEXTS). Unknown names and conditions are left out."""
+    if raw is None:
+        raw = _prompt_env(PLACEHOLDER_TEXTS_ENV, '') or ''
+    data = raw
+    if not isinstance(raw, dict):
+        try:
+            data = json.loads(raw) if str(raw).strip() else {}
+        except Exception:
+            data = {}
+    stored = data.get(PLACEHOLDER_CONDITIONS_KEY) if isinstance(data, dict) else None
+    result = {}
+    for name, conditions in (stored.items() if isinstance(stored, dict) else ()):
+        if name not in DEFAULT_PLACEHOLDER_CONDITIONS or not isinstance(conditions, (list, tuple)):
+            continue
+        cleaned = []
+        for condition in conditions:
+            condition = normalize_placeholder_condition(condition)
+            if condition and condition not in cleaned:
+                cleaned.append(condition)
+        result[name] = cleaned
+    return result
+
+
+def placeholder_conditions(name, stored=None):
+    """The conditions of placeholder ``name`` now: stored ones (``stored``: {name: [...]}, None reads them),
+    else the built-in ones; a locked condition is always there."""
+    if stored is None:
+        stored = stored_placeholder_conditions()
+    conditions = list(stored[name]) if name in stored else list(DEFAULT_PLACEHOLDER_CONDITIONS.get(name, ()))
+    for locked in reversed(LOCKED_PLACEHOLDER_CONDITIONS.get(name, ())):
+        if locked not in conditions:
+            conditions.insert(0, locked)
+    return conditions
+
+
+def _entry_type_label(type_name):
+    label = str(type_name).replace('_', ' ').strip()
+    return label[:1].upper() + label[1:]
+
+
+def describe_placeholder_condition(condition, label=False):
+    """A condition in words: a sentence part, or (``label``) the picker's short label."""
+    if condition in _CONDITION_PHRASES:
+        return CONDITION_LABELS[condition] if label else _CONDITION_PHRASES[condition]
+    negated = condition.startswith('!')
+    type_name = _entry_type_label(condition.lstrip('!')[len(ENTRY_TYPE_CONDITION):])
+    if label:
+        return f"{type_name} entry type is {'not ' if negated else ''}enabled"
+    return f"{'no' if negated else 'an'} enabled {type_name} entry type exists"
+
+
+def describe_placeholder_conditions(conditions):
+    """"Active when A and B", or "Always active" with no conditions."""
+    if not conditions:
+        return "Always active"
+    return "Active when " + " and ".join(describe_placeholder_condition(c) for c in conditions)
+
+
+def _entry_type_enabled(type_name, entry_types):
+    """An enabled entry type named ``type_name`` (singular/plural and case ignored) is in ``entry_types``."""
+    from glossary_refinement import _refinement_type_key
+    key = _refinement_type_key(type_name)
+    return any(_refinement_type_key(name) == key and (not isinstance(cfg, dict) or cfg.get('enabled', True))
+               for name, cfg in (entry_types or {}).items())
+
+
+class PlaceholderConditionFacts:
+    """What the conditions are checked against, read when first needed: ``mode`` 'balanced' (Balanced/Full and
+    Glossary Refinement) or 'minimal'; a value given here is used instead of the settings'."""
+
+    def __init__(self, mode='balanced', description=None, gender_context=None, relations=None, entry_types=None):
+        self.mode = _preview_mode(mode)
+        self._values = {'description': description, 'gender_context': gender_context, 'relations': relations}
+        self._entry_types = entry_types
+
+    def entry_types(self):
+        if self._entry_types is None:
+            self._entry_types = get_custom_entry_types()
+        if not isinstance(self._entry_types, dict) or not self._entry_types:
+            self._entry_types = {name: dict(cfg) for name, cfg in DEFAULT_CUSTOM_ENTRY_TYPES.items()}
+        return self._entry_types
+
+    def value(self, flag):
+        if self._values.get(flag) is None:
+            if flag == 'description':
+                value = _preview_description_on(self.mode)
+            elif flag == 'gender_types':
+                value = bool(gender_entry_type_names(self.entry_types()))
+            elif flag == 'gender_context':
+                value = _prompt_env('GLOSSARY_INCLUDE_GENDER_CONTEXT', '0') == '1'
+            else:
+                value = _preview_relations_on(self.mode)
+            self._values[flag] = bool(value)
+        return bool(self._values[flag])
+
+    def holds(self, condition):
+        negated = condition.startswith('!')
+        body = condition[1:] if negated else condition
+        if body.startswith(ENTRY_TYPE_CONDITION):
+            value = _entry_type_enabled(body[len(ENTRY_TYPE_CONDITION):], self.entry_types())
+        else:
+            value = self.value(body)
+        return value != negated
+
+
+def unmet_placeholder_conditions(name, facts=None, conditions=None, **facts_kwargs):
+    """The conditions of ``name`` that do not hold (``conditions``: instead of its own)."""
+    facts = facts if facts is not None else PlaceholderConditionFacts(**facts_kwargs)
+    if conditions is None:
+        conditions = placeholder_conditions(name)
+    return [condition for condition in conditions if not facts.holds(condition)]
+
+
+def placeholder_conditions_met(name, facts=None, conditions=None, **facts_kwargs):
+    """All conditions of placeholder ``name`` hold (see PlaceholderConditionFacts for ``facts_kwargs``)."""
+    return not unmet_placeholder_conditions(name, facts, conditions, **facts_kwargs)
+
+
+def placeholder_condition_status(name, *, mode='balanced', settings=None, conditions=None):
+    """``(active, unmet)`` for ``name`` in ``mode`` with ``settings`` (by ENV name, as in placeholder_preview):
+    whether its conditions hold, and the ones that do not."""
+    token = _PROMPT_SETTINGS.set(dict(settings or {}))
+    try:
+        unmet = unmet_placeholder_conditions(name, PlaceholderConditionFacts(mode), conditions)
+    finally:
+        _PROMPT_SETTINGS.reset(token)
+    return not unmet, unmet
 
 
 def placeholder_text_overrides(raw=None):
@@ -5181,43 +5373,59 @@ def placeholder_text(name, default):
     return default if text is None else text
 
 
+#: (name, default text, note parts) of the editable placeholders, in the order of the placeholder line.
+_EDITABLE_PLACEHOLDERS = (
+    ('description_mandatory', lambda: _DESCRIPTION_MANDATORY_TEXT, _LINE_NOTE),
+    ('description_detailed', lambda: _DESCRIPTION_DETAILED_TEXT, _LINE_NOTE),
+    ('description_in_language', lambda: _DESCRIPTION_IN_LANGUAGE_TEXT, _INLINE_NOTE),
+    ('description_excluded_note', lambda: _DESCRIPTION_EXCLUDED_NOTE_TEXT, _INLINE_NOTE),
+    ('description_example', lambda: _DESCRIPTION_EXAMPLE_TEXT, _LINE_NOTE),
+    ('example', lambda: _EXAMPLE_TEXT, _LINE_NOTE),
+    ('description_name_split_example', lambda: _DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT, _LINE_NOTE),
+    ('name_split_example', lambda: _NAME_SPLIT_EXAMPLE_TEXT, _LINE_NOTE),
+    ('gender_instruction', lambda: _GENDER_INSTRUCTION_TEXT,
+     ("; empty otherwise.", " Token: {gender_types} (the entry types with gender, comma-separated).")),
+    ('subject_tracking_instruction', lambda: _SUBJECT_TRACKING_INSTRUCTION_TEXT, _LINE_NOTE),
+    ('relations_instruction', lambda: relations_tracking._INSTRUCTION_TEMPLATE,
+     ("; its line is removed otherwise.",
+      " Tokens (all optional): "
+      "{field} (the relations column name), {language} (target language), {gender_types} (the entry "
+      "types with gender, comma-separated; \"character\" when none has gender), {column_rule} (the sentence "
+      "that says which column the relations go in), {example_row_1} and "
+      "{example_row_2} (two example rows in the prompt's column layout). Minimal: when the prompt's "
+      "own column list does not include the relations column, \"Add a `{field}` column as one extra "
+      "LAST column of every row. \" is put in front.")),
+    # Glossary Refinement prompts only (glossary_refinement._render_prompt_placeholders)
+    ('surname_tracking_instruction', lambda: _SURNAME_TRACKING_INSTRUCTION_TEXT, _LINE_NOTE),
+)
+#: Placeholders of the Glossary Refinement prompts only (their note says so).
+REFINEMENT_ONLY_PLACEHOLDERS = ('surname_tracking_instruction',)
+
+
+def placeholder_note(name, conditions=None):
+    """The editor's note for ``name``: when it is active (``conditions``, default its own) and what it takes."""
+    parts = next(item[2] for item in _EDITABLE_PLACEHOLDERS if item[0] == name)
+    if conditions is None:
+        conditions = placeholder_conditions(name)
+    when = describe_placeholder_conditions(conditions)
+    note = when + parts[0] + parts[1] if conditions else when + "." + parts[1]
+    if name in REFINEMENT_ONLY_PLACEHOLDERS:
+        note = "Glossary Refinement prompts: " + note[:1].lower() + note[1:]
+    return note
+
+
 def editable_placeholders():
-    """[{name, default, note}] for the placeholder text editor, in the order of the placeholder line."""
-    return [
-        {'name': 'description_mandatory', 'default': _DESCRIPTION_MANDATORY_TEXT,
-         'note': _DESCRIPTION_ON_NOTE + _LINE_NOTE},
-        {'name': 'description_detailed', 'default': _DESCRIPTION_DETAILED_TEXT,
-         'note': _DESCRIPTION_ON_NOTE + _LINE_NOTE},
-        {'name': 'description_in_language', 'default': _DESCRIPTION_IN_LANGUAGE_TEXT,
-         'note': _DESCRIPTION_ON_NOTE + _INLINE_NOTE + " Inline: keep the leading space."},
-        {'name': 'description_excluded_note', 'default': _DESCRIPTION_EXCLUDED_NOTE_TEXT,
-         'note': _DESCRIPTION_ON_NOTE + _INLINE_NOTE + " Inline: keep the leading space."},
-        {'name': 'description_example', 'default': _DESCRIPTION_EXAMPLE_TEXT,
-         'note': _DESCRIPTION_ON_NOTE + _LINE_NOTE},
-        {'name': 'example', 'default': _EXAMPLE_TEXT,
-         'note': _DESCRIPTION_OFF_NOTE + _LINE_NOTE},
-        {'name': 'description_name_split_example', 'default': _DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT,
-         'note': _DESCRIPTION_ON_NOTE + " and an enabled Surnames entry type exists" + _LINE_NOTE},
-        {'name': 'name_split_example', 'default': _NAME_SPLIT_EXAMPLE_TEXT,
-         'note': _DESCRIPTION_OFF_NOTE + " and an enabled Surnames entry type exists" + _LINE_NOTE},
-        {'name': 'gender_instruction', 'default': _GENDER_INSTRUCTION_TEXT,
-         'note': "Active when at least one enabled entry type has gender; empty otherwise. "
-                 "Token: {gender_types} (the entry types with gender, comma-separated)."},
-        {'name': 'subject_tracking_instruction', 'default': _SUBJECT_TRACKING_INSTRUCTION_TEXT,
-         'note': "Active when Include Gender Context is on" + _LINE_NOTE},
-        {'name': 'relations_instruction', 'default': relations_tracking._INSTRUCTION_TEMPLATE,
-         'note': "Active when the Relations Tracker is on (Minimal: and its Include Relations Column); its line "
-                 "is removed otherwise. Tokens (all optional): "
-                 "{field} (the relations column name), {language} (target language), {gender_types} (the entry "
-                 "types with gender, comma-separated; \"character\" when none has gender), {column_rule} (the sentence "
-                 "that says which column the relations go in), {example_row_1} and "
-                 "{example_row_2} (two example rows in the prompt's column layout). Minimal: when the prompt's "
-                 "own column list does not include the relations column, \"Add a `{field}` column as one extra "
-                 "LAST column of every row. \" is put in front."},
-        # Glossary Refinement prompts only (glossary_refinement._render_prompt_placeholders)
-        {'name': 'surname_tracking_instruction', 'default': _SURNAME_TRACKING_INSTRUCTION_TEXT,
-         'note': "Glossary Refinement prompts: active when an enabled Surnames entry type exists" + _LINE_NOTE},
-    ]
+    """[{name, default, note, conditions, default_conditions, locked}] for the placeholder text editor, in the
+    order of the placeholder line."""
+    stored = stored_placeholder_conditions()
+    items = []
+    for name, default, _parts in _EDITABLE_PLACEHOLDERS:
+        conditions = placeholder_conditions(name, stored)
+        items.append({'name': name, 'default': default(), 'note': placeholder_note(name, conditions),
+                      'conditions': conditions,
+                      'default_conditions': placeholder_conditions(name, {}),
+                      'locked': list(LOCKED_PLACEHOLDER_CONDITIONS.get(name, ()))})
+    return items
 
 
 def gender_entry_type_names(custom_types=None):
@@ -5229,11 +5437,12 @@ def gender_entry_type_names(custom_types=None):
             if (cfg or {}).get('enabled', True) and (cfg or {}).get('has_gender', False)]
 
 
-def gender_instruction_text(custom_types=None):
+def gender_instruction_text(custom_types=None, mode='balanced'):
     """The ``{gender_instruction}`` expansion (Balanced/Full and Minimal): the stored or built-in text with
-    ``{gender_types}`` = the enabled entry types with gender; empty when no entry type has gender."""
+    ``{gender_types}`` = the enabled entry types with gender; empty unless its conditions hold (built in: an
+    entry type has gender)."""
     gender_types = gender_entry_type_names(custom_types)
-    if not gender_types:
+    if not placeholder_conditions_met('gender_instruction', mode=mode, entry_types=custom_types):
         return ""
     return placeholder_text('gender_instruction', _GENDER_INSTRUCTION_TEXT).replace(
         '{gender_types}', ', '.join(gender_types))
@@ -5310,20 +5519,8 @@ def _preview_relations_on(mode):
 
 def _preview_active(name, mode):
     """Whether the builder puts ``{name}`` in the prompt now (False: its line is removed / it is emptied)."""
-    if name in ('description_name_split_example', 'name_split_example'):
-        from glossary_refinement import surname_type_enabled
-        if not surname_type_enabled():
-            return False
-    if name in _DESCRIPTION_ON_PLACEHOLDERS:
-        return _preview_description_on(mode)
-    if name in ('example', 'name_split_example'):
-        return not _preview_description_on(mode)
-    if name == 'gender_instruction':
-        return bool(gender_entry_type_names())
-    if name == 'subject_tracking_instruction':
-        return _prompt_env('GLOSSARY_INCLUDE_GENDER_CONTEXT', '0') == '1'
-    if name == 'relations_instruction':
-        return _preview_relations_on(mode)
+    if name in DEFAULT_PLACEHOLDER_CONDITIONS:
+        return placeholder_conditions_met(name, mode=mode)
     return True
 
 
@@ -5646,20 +5843,24 @@ _NO_DESCRIPTION_LINE_PLACEHOLDERS = (
 )
 
 
-def _apply_subject_tracking_placeholder(prompt_text, include_gender_context=None):
-    """Expand subject-tracking guidance only when gender context is enabled."""
+def _apply_subject_tracking_placeholder(prompt_text, include_gender_context=None, mode='balanced'):
+    """Expand subject-tracking guidance only while its conditions hold (built in: gender context is enabled)."""
     if not isinstance(prompt_text, str) or '{subject_tracking_instruction}' not in prompt_text:
         return prompt_text
-    if include_gender_context is None:
-        include_gender_context = _prompt_env("GLOSSARY_INCLUDE_GENDER_CONTEXT", "0") == "1"
-    if include_gender_context:
+    if placeholder_conditions_met('subject_tracking_instruction', mode=mode, gender_context=include_gender_context):
         return _expand_line_placeholder(
             prompt_text, '{subject_tracking_instruction}',
             placeholder_text('subject_tracking_instruction', _SUBJECT_TRACKING_INSTRUCTION_TEXT))
     return _strip_placeholder_line(prompt_text, '{subject_tracking_instruction}')
 
 
-def _apply_relations_placeholder(prompt_text, enabled=None, declare_column=False, columns=None):
+def relations_instruction_active(enabled=None, mode='balanced'):
+    """``{relations_instruction}`` is expanded: the tracker (``enabled``: whether this prompt is asked for
+    relations, None reads the toggle) and the placeholder's other conditions."""
+    return placeholder_conditions_met('relations_instruction', mode=mode, relations=enabled)
+
+
+def _apply_relations_placeholder(prompt_text, enabled=None, declare_column=False, columns=None, mode='balanced'):
     """Expand ``{relations_instruction}`` when the Relations Tracker is on; drop its line when off.
 
     The instruction is written for the glossary target language. ``declare_column``
@@ -5672,6 +5873,9 @@ def _apply_relations_placeholder(prompt_text, enabled=None, declare_column=False
     settings = _prompt_settings()
     if enabled is None:
         enabled = relations_tracking.tracking_enabled(settings)
+    if (isinstance(prompt_text, str) and relations_tracking.RELATIONS_PLACEHOLDER in prompt_text
+            and enabled and not relations_instruction_active(enabled, mode)):
+        enabled = False  # one of the placeholder's own conditions does not hold
     return relations_tracking.apply_relations_placeholder(
         prompt_text,
         enabled=enabled,
@@ -5702,7 +5906,7 @@ def warn_missing_relations_placeholder(prompt_text, enabled=None) -> bool:
     return True
 
 
-def _apply_description_rule_placeholders(prompt_text, custom_fields=None, description_active=None):
+def _apply_description_rule_placeholders(prompt_text, custom_fields=None, description_active=None, mode=None):
     """Replace description-rule placeholders in glossary prompts.
 
     Line-owning placeholders (`{description_mandatory}`, `{description_detailed}`,
@@ -5737,53 +5941,36 @@ def _apply_description_rule_placeholders(prompt_text, custom_fields=None, descri
         active = bool(description_active)
     else:
         active = _glossary_description_active(custom_fields)
+    if mode is None:
+        mode = 'minimal' if description_active is not None else 'balanced'
     import re as _re_dr
-    # Owner 2026-12-13: the name-split examples tell the model to make separate "Surname of ..." entries, so,
-    # like {surname_tracking_instruction}, they only apply while an enabled Surnames entry type exists; otherwise
-    # their line is removed.
-    from glossary_refinement import surname_type_enabled
-    surnames_on = surname_type_enabled()
-    if active:
-        result = prompt_text
-        if not surnames_on:
-            result = _strip_placeholder_line(result, '{description_name_split_example}')
-        result = _expand_line_placeholder(
-            result, '{description_mandatory}',
-            placeholder_text('description_mandatory', _DESCRIPTION_MANDATORY_TEXT))
-        result = _expand_line_placeholder(
-            result, '{description_detailed}',
-            placeholder_text('description_detailed', _DESCRIPTION_DETAILED_TEXT))
-        result = result.replace(
-            '{description_in_language}',
-            placeholder_text('description_in_language', _DESCRIPTION_IN_LANGUAGE_TEXT))
-        result = result.replace(
-            '{description_excluded_note}',
-            placeholder_text('description_excluded_note', _DESCRIPTION_EXCLUDED_NOTE_TEXT))
-        result = _expand_line_placeholder(
-            result, '{description_example}',
-            placeholder_text('description_example', _DESCRIPTION_EXAMPLE_TEXT))
-        result = _expand_line_placeholder(
-            result, '{description_name_split_example}',
-            placeholder_text('description_name_split_example', _DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT))
-        # Strip the no-description placeholders (they are the inverse)
-        for placeholder in _NO_DESCRIPTION_LINE_PLACEHOLDERS:
-            result = _strip_placeholder_line(result, placeholder)
-        result = _re_dr.sub(r'\n{3,}', '\n\n', result)
-        return result
-    # Inactive path: strip description line-owners, expand no-description ones.
-    cleaned = prompt_text
-    for placeholder in _DESCRIPTION_LINE_PLACEHOLDERS:
-        cleaned = _strip_placeholder_line(cleaned, placeholder)
-    for placeholder in _DESCRIPTION_INLINE_PLACEHOLDERS:
-        cleaned = cleaned.replace(placeholder, '')
-    # Expand the no-description placeholders
-    cleaned = _expand_line_placeholder(cleaned, '{example}', placeholder_text('example', _EXAMPLE_TEXT))
-    if not surnames_on:
-        cleaned = _strip_placeholder_line(cleaned, '{name_split_example}')
-    cleaned = _expand_line_placeholder(
-        cleaned, '{name_split_example}', placeholder_text('name_split_example', _NAME_SPLIT_EXAMPLE_TEXT))
-    cleaned = _re_dr.sub(r'\n{3,}', '\n\n', cleaned)
-    return cleaned
+    # Each one is expanded while its conditions hold (Placeholder Text dialog; built in: the description column,
+    # and for the name-split examples an enabled Surnames entry type too, owner 2026-12-13) and removed otherwise:
+    # its whole line, or just itself when it sits inside a sentence.
+    facts = PlaceholderConditionFacts(mode, description=active)
+    defaults = {
+        '{description_mandatory}': _DESCRIPTION_MANDATORY_TEXT,
+        '{description_detailed}': _DESCRIPTION_DETAILED_TEXT,
+        '{description_in_language}': _DESCRIPTION_IN_LANGUAGE_TEXT,
+        '{description_excluded_note}': _DESCRIPTION_EXCLUDED_NOTE_TEXT,
+        '{description_example}': _DESCRIPTION_EXAMPLE_TEXT,
+        '{description_name_split_example}': _DESCRIPTION_NAME_SPLIT_EXAMPLE_TEXT,
+        '{example}': _EXAMPLE_TEXT,
+        '{name_split_example}': _NAME_SPLIT_EXAMPLE_TEXT,
+    }
+    result = prompt_text
+    for placeholder in all_placeholders:
+        if placeholder not in result:
+            continue
+        name = placeholder[1:-1]
+        inline = placeholder in _DESCRIPTION_INLINE_PLACEHOLDERS
+        if placeholder_conditions_met(name, facts):
+            text = placeholder_text(name, defaults[placeholder])
+            result = result.replace(placeholder, text) if inline else _expand_line_placeholder(
+                result, placeholder, text)
+        else:
+            result = result.replace(placeholder, '') if inline else _strip_placeholder_line(result, placeholder)
+    return _re_dr.sub(r'\n{3,}', '\n\n', result)
 
 
 def build_prompt(chapter_text: str) -> tuple:
