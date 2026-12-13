@@ -1082,7 +1082,7 @@ class GlossaryManagerMixin:
                                 lambda: list(self.config.get('glossary_refinement_selected_types', []) or []))
         return glossary_refinement.refinement_placeholder_value(
             name, entry_types=settings['GLOSSARY_CUSTOM_ENTRY_TYPES'], chunking_mode='all' if sends_all else 'separate',
-            type_mode=type_mode, selected=selected)
+            type_mode=type_mode, selected=selected, placeholder_texts=settings['GLOSSARY_PLACEHOLDER_TEXTS'])
 
     def _single_pass_header_placeholder_value(self, name):
         """What a Single Pass Header placeholder says now (build_single_pass_translation_system_prompt;
@@ -1146,6 +1146,11 @@ class GlossaryManagerMixin:
             return per_mode(value_of)
 
         def selected_value(name):
+            from glossary_refinement import REFINEMENT_PROMPT_PLACEHOLDERS, refinement_placeholder_value
+            if name in REFINEMENT_PROMPT_PLACEHOLDERS:  # a Refinement prompt placeholder (not in Balanced/Minimal)
+                settings = live()
+                return refinement_placeholder_value(name, entry_types=settings['GLOSSARY_CUSTOM_ENTRY_TYPES'],
+                                                    placeholder_texts=settings['GLOSSARY_PLACEHOLDER_TEXTS'])
             return per_mode(lambda mode: self._glossary_placeholder_value(name, mode, live()))
 
         link_placeholders(editor, token_names, token_value)
@@ -8007,7 +8012,7 @@ Do not stop after the glossary."""
         prompt_layout = QVBoxLayout(prompt_box)
         layout.addWidget(prompt_box)
 
-        placeholder_line = QLineEdit("Available placeholders: {fields}, {columns}, {fields1}, {entries}, {chunk_index}, {total_chunks}")
+        placeholder_line = QLineEdit("Available placeholders: {fields}, {columns}, {fields1}, {entries}, {chunk_index}, {total_chunks}, {surname_tracking_instruction}")
         placeholder_line.setReadOnly(True)
         placeholder_line.setFrame(False)
         placeholder_line.setCursorPosition(0)
@@ -8020,6 +8025,8 @@ Do not stop after the glossary."""
             "<tr><td><b>{entries}</b></td><td>comma-separated active refinement entry types.</td></tr>"
             "<tr><td><b>{chunk_index}</b></td><td>current refinement chunk number.</td></tr>"
             "<tr><td><b>{total_chunks}</b></td><td>total chunks for this entry type.</td></tr>"
+            "<tr><td><b>{surname_tracking_instruction}</b></td><td>the Character &amp; Surname Tracking rule, while an "
+            "enabled Surnames entry type exists; its line is removed otherwise.</td></tr>"
             "</table></qt>"
         )
         self._link_glossary_refinement_placeholders(placeholder_line)

@@ -22,6 +22,26 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field as dataclass_field
 from typing import Callable, Dict, Iterable, List, Optional
 
+#: What {surname_tracking_instruction} expands to while an enabled Surnames entry type exists (word for word the
+#: rule the built-in Refinement system prompt had inline until 2026-12-13); without one its line is removed.
+#: Owner 2026-12-13: "for new users remove the surname active entry type, and update the balanced / minimal /
+#: glossary refinement to not mention it. do not change anything for current users".
+_SURNAME_TRACKING_INSTRUCTION_TEXT = (
+    "Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, "
+    "check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, "
+    "descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing "
+    "full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved "
+    "match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the "
+    "given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character "
+    "with only a given name is an error. Preserve shared surname entries; they do NOT replace the required "
+    "full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the "
+    "source-language full name in raw_name and its target-language equivalent in translated_name, respecting each "
+    "language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full "
+    "name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before "
+    "returning the glossary, verify that no resolved character remains in a given-name-only entry."
+)
+SURNAME_TRACKING_PLACEHOLDER = "{surname_tracking_instruction}"
+
 DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT = """You are refining an already extracted translation glossary.
 
 Your job is cleanup, not broad re-extraction. Preserve useful entries and return only the refined glossary entries for the provided entry type or entry types.
@@ -37,7 +57,7 @@ Critical refinement rules:
 - Keep the exact same column order, do not rearrange it.
 - Remove duplicate entries, near-duplicates, and entries that only differ by trivial spacing, casing, honorifics, or punctuation.
 - Remove generic or unnecessary entries that are not useful for translation consistency.
-- Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character with only a given name is an error. Preserve shared surname entries; they do NOT replace the required full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the source-language full name in raw_name and its target-language equivalent in translated_name, respecting each language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before returning the glossary, verify that no resolved character remains in a given-name-only entry.
+- {surname_tracking_instruction}
 - Reject useless entries where raw_name and translated_name are essentially the same word or duplicate text.
 - Do not invent entries, translations, genders, descriptions, aliases, or facts that are not present in the provided glossary content.
 - If two entries conflict, keep the more specific and translation-useful one.
@@ -1021,9 +1041,49 @@ def remove_refinement_progress(
             _atomic_replace_file(temp_path, progress_file, atomic_replace_fn)
 
 
-def _render_prompt_placeholders(prompt_text: str, columns: List[str], entry_type: str, chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None) -> str:
+def surname_type_enabled(entry_types=None) -> bool:
+    """An enabled Surnames entry type is configured. ``entry_types``: {type: {'enabled': ...}}; None reads the
+    run's (``get_custom_entry_types``: GLOSSARY_CUSTOM_ENTRY_TYPES, else its default); empty means that default."""
+    import extract_glossary_from_epub as _extractor
+    if entry_types is None:
+        entry_types = _extractor.get_custom_entry_types()
+    if not isinstance(entry_types, dict) or not entry_types:
+        entry_types = _extractor.DEFAULT_CUSTOM_ENTRY_TYPES
+    return any(
+        _refinement_type_key(name) == "surname" and (not isinstance(cfg, dict) or cfg.get("enabled", True))
+        for name, cfg in entry_types.items()
+    )
+
+
+def surname_tracking_instruction_text(entry_types=None, placeholder_texts=None) -> str:
+    """What {surname_tracking_instruction} expands to: the stored ("Edit placeholder text…") or built-in text
+    while an enabled Surnames entry type exists (``surname_type_enabled``), else '' (its line is removed).
+    ``placeholder_texts``: {name: text} used instead of the stored texts (the editor's unsaved ones)."""
+    if not surname_type_enabled(entry_types):
+        return ""
+    import extract_glossary_from_epub as _extractor
+    if placeholder_texts is not None:
+        stored = _extractor.placeholder_text_overrides(json.dumps(placeholder_texts, ensure_ascii=False))
+        text = stored.get("surname_tracking_instruction")
+        return _SURNAME_TRACKING_INSTRUCTION_TEXT if text is None else text
+    return _extractor.placeholder_text("surname_tracking_instruction", _SURNAME_TRACKING_INSTRUCTION_TEXT)
+
+
+def _apply_surname_tracking_placeholder(prompt_text: str, entry_types=None) -> str:
+    """Expand {surname_tracking_instruction} (and {{...}}); an empty expansion removes its line."""
+    double = "{" + SURNAME_TRACKING_PLACEHOLDER + "}"
+    if SURNAME_TRACKING_PLACEHOLDER not in prompt_text:
+        return prompt_text
+    from extract_glossary_from_epub import _expand_line_placeholder
+    text = surname_tracking_instruction_text(entry_types)
+    prompt_text = _expand_line_placeholder(prompt_text, double, text)
+    return _expand_line_placeholder(prompt_text, SURNAME_TRACKING_PLACEHOLDER, text)
+
+
+def _render_prompt_placeholders(prompt_text: str, columns: List[str], entry_type: str, chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None, entry_types=None) -> str:
     if not prompt_text:
         return ""
+    prompt_text = _apply_surname_tracking_placeholder(str(prompt_text), entry_types)
     sep = "\x1F"
     fields1 = f"Columns (separated by Unit Separator character \\x1F):\n{sep.join(columns)}"
     fields = f"Columns:\n{', '.join(columns)}"
@@ -1060,19 +1120,28 @@ REFINEMENT_PROMPT_PLACEHOLDERS = {
     'entry_type': "the entry type of the refinement chunk.",
     'chunk_index': "current refinement chunk number.",
     'total_chunks': "total chunks for this entry type.",
+    'surname_tracking_instruction': "the Character & Surname Tracking rule, while an enabled Surnames entry type "
+                                    "exists; its line is removed otherwise.",
 }
 
 
 def refinement_placeholder_value(name, *, custom_fields=None, entry_types=None, chunking_mode=None,
-                                 type_mode=None, selected=None):
+                                 type_mode=None, selected=None, placeholder_texts=None):
     """What a refinement prompt placeholder says now (_render_prompt_placeholders with the live settings).
 
     ``custom_fields``: the configured custom columns; ``entry_types``: {type: {'enabled': ...}};
     ``chunking_mode``: the request mode ('all' sends every entry type in one request); ``type_mode`` /
-    ``selected``: "Selected Entry Types". Returns a str or a value dict (prompt_defaults.placeholder_value_parts).
+    ``selected``: "Selected Entry Types"; ``placeholder_texts``: the edited placeholder texts to use instead of
+    the stored ones. Returns a str or a value dict (prompt_defaults.placeholder_value_parts).
     """
     if name in ('entry_type', 'chunk_index', 'total_chunks'):
         return {'per_request': True, 'text': REFINEMENT_PROMPT_PLACEHOLDERS[name]}
+    if name == 'surname_tracking_instruction':
+        text = surname_tracking_instruction_text(entry_types, placeholder_texts)
+        if text:
+            return text
+        return {'active': False, 'text': '',
+                'inactive': "Inactive right now: no enabled Surnames entry type, so its line is removed."}
     if name in ('fields', 'columns', 'fields1'):
         columns = _entry_columns([], custom_fields=list(custom_fields or []))
         text = _render_prompt_placeholders('{' + name + '}', columns, '')
@@ -1086,10 +1155,10 @@ def refinement_placeholder_value(name, *, custom_fields=None, entry_types=None, 
     return ", ".join(selected_refinement_types(active, type_mode or 'all', list(selected or [])))
 
 
-def _build_messages(system_prompt: str, user_prompt: str, entry_type: str, chunk_text: str, columns: List[str], chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None) -> List[Dict]:
+def _build_messages(system_prompt: str, user_prompt: str, entry_type: str, chunk_text: str, columns: List[str], chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None, entry_types=None) -> List[Dict]:
     messages = []
-    system_prompt = _render_prompt_placeholders(system_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types)
-    user_prompt = _render_prompt_placeholders(user_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types)
+    system_prompt = _render_prompt_placeholders(system_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types, entry_types)
+    user_prompt = _render_prompt_placeholders(user_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types, entry_types)
     if system_prompt and system_prompt.strip():
         messages.append({"role": "system", "content": system_prompt.strip()})
     user_parts = []
@@ -1641,7 +1710,8 @@ def refine_glossary_entries(
                 log(f"✨ Refining {chunk_entry_type} entries ({chunk_idx}/{total_chunks})...")
             else:
                 log(f"✨ Refining glossary chunks ({chunk_idx}/{total_chunks})...")
-            msgs = _build_messages(system_prompt, user_prompt, chunk_entry_type, chunk_text, payload_columns, chunk_idx, total_chunks, selected_types)
+            msgs = _build_messages(system_prompt, user_prompt, chunk_entry_type, chunk_text, payload_columns, chunk_idx, total_chunks, selected_types,
+                                  custom_types)
             msgs = _sanitize_messages_for_api(msgs, chunk_text)
             context_label = "glossary_refinement"
             def record_dispatched_model():

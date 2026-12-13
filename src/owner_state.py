@@ -212,8 +212,9 @@ class ConfigStateMixin:
         # A fresh config (no config.json at all, or one Reset Settings to Defaults wrote) starts with the
         # Relations Tracker toggles on; an existing config (or a restored / set-aside one) is never touched.
         import relations_tracking
-        if (not self.config and not getattr(self, '_config_recovery_notice', None)
-                and not os.path.exists(self.config_file_path)):
+        fresh_config = (not self.config and not getattr(self, '_config_recovery_notice', None)
+                        and not os.path.exists(self.config_file_path))
+        if fresh_config:
             self.config[relations_tracking.FRESH_DEFAULTS_KEY] = list(relations_tracking.FRESH_DEFAULT_KEYS)
         relations_tracking.apply_fresh_defaults(self.config)
 
@@ -587,6 +588,13 @@ class ConfigStateMixin:
             'locations': {'enabled': True, 'has_gender': False},
             'nicknames': {'enabled': True, 'has_gender': True}
         })
+        if fresh_config and 'custom_entry_types' not in self.config:
+            # A fresh config starts with the Surnames entry type off (owner 2026-12-13: "for new users remove
+            # the surname active entry type"); an existing config without custom_entry_types keeps it on.
+            from extract_glossary_from_epub import fresh_custom_entry_types
+            self.custom_entry_types = fresh_custom_entry_types()
+            # in the config too: Entry Type Configuration reloads config['custom_entry_types'] before a save
+            self.config['custom_entry_types'] = self.custom_entry_types
         
         # Initialize default prompts BEFORE using them
         self._init_default_prompts()

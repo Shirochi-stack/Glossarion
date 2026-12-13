@@ -1882,7 +1882,9 @@ def test_settings_feature_wires_screens_lifecycle_and_job_banner(app_env, monkey
                 "batch_size": 42, "glossary_enable_relations_tracker": True,
                 "glossary_minimal_include_relations": True, "custom_glossary_fields": ["description", "relations"],
                 "glossary_relations_fresh_defaults": ["glossary_enable_relations_tracker",
-                                                      "glossary_minimal_include_relations"]}
+                                                      "glossary_minimal_include_relations"],
+                # 2026-12-13 owner: "for new users remove the surname active entry type" (apply_fresh_entry_types)
+                "custom_entry_types": __import__("extract_glossary_from_epub").fresh_custom_entry_types()}
             assert app.lifecycle and app.lifecycle[-1].endswith("hide")  # the app's own handler still ran
 
             # JobStrip -> "Changes apply to the next run"; the model key -> chat header context
