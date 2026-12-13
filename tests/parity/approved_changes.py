@@ -4446,6 +4446,8 @@ _FRESH_SURNAMES_TYPES = (
     "            # the surname active entry type\"); an existing config without custom_entry_types keeps it on.\n"
     "            from extract_glossary_from_epub import fresh_custom_entry_types\n"
     "            self.custom_entry_types = fresh_custom_entry_types()\n"
+    "            # in the config too: Entry Type Configuration reloads config['custom_entry_types'] before a save\n"
+    "            self.config['custom_entry_types'] = self.custom_entry_types\n"
     "        \n"
     "        # Initialize default prompts BEFORE using them\n",
 )

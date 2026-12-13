@@ -593,6 +593,8 @@ class ConfigStateMixin:
             # the surname active entry type"); an existing config without custom_entry_types keeps it on.
             from extract_glossary_from_epub import fresh_custom_entry_types
             self.custom_entry_types = fresh_custom_entry_types()
+            # in the config too: Entry Type Configuration reloads config['custom_entry_types'] before a save
+            self.config['custom_entry_types'] = self.custom_entry_types
         
         # Initialize default prompts BEFORE using them
         self._init_default_prompts()

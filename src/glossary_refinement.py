@@ -1155,10 +1155,10 @@ def refinement_placeholder_value(name, *, custom_fields=None, entry_types=None, 
     return ", ".join(selected_refinement_types(active, type_mode or 'all', list(selected or [])))
 
 
-def _build_messages(system_prompt: str, user_prompt: str, entry_type: str, chunk_text: str, columns: List[str], chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None) -> List[Dict]:
+def _build_messages(system_prompt: str, user_prompt: str, entry_type: str, chunk_text: str, columns: List[str], chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None, entry_types=None) -> List[Dict]:
     messages = []
-    system_prompt = _render_prompt_placeholders(system_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types)
-    user_prompt = _render_prompt_placeholders(user_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types)
+    system_prompt = _render_prompt_placeholders(system_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types, entry_types)
+    user_prompt = _render_prompt_placeholders(user_prompt, columns, entry_type, chunk_idx, total_chunks, active_entry_types, entry_types)
     if system_prompt and system_prompt.strip():
         messages.append({"role": "system", "content": system_prompt.strip()})
     user_parts = []
@@ -1710,7 +1710,8 @@ def refine_glossary_entries(
                 log(f"✨ Refining {chunk_entry_type} entries ({chunk_idx}/{total_chunks})...")
             else:
                 log(f"✨ Refining glossary chunks ({chunk_idx}/{total_chunks})...")
-            msgs = _build_messages(system_prompt, user_prompt, chunk_entry_type, chunk_text, payload_columns, chunk_idx, total_chunks, selected_types)
+            msgs = _build_messages(system_prompt, user_prompt, chunk_entry_type, chunk_text, payload_columns, chunk_idx, total_chunks, selected_types,
+                                  custom_types)
             msgs = _sanitize_messages_for_api(msgs, chunk_text)
             context_label = "glossary_refinement"
             def record_dispatched_model():

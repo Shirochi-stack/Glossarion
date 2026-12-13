@@ -130,6 +130,19 @@ def test_the_env_entry_types_decide_when_none_are_given(monkeypatch):
     assert "Surname" not in render(gr.DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT)
 
 
+def test_the_run_entry_types_decide_the_request(monkeypatch):
+    # refine_glossary_entries passes its own entry types (custom_entry_types_fn) to _build_messages; they win
+    # over the environment's
+    monkeypatch.setenv("GLOSSARY_CUSTOM_ENTRY_TYPES", json.dumps(LEGACY_TYPES))
+    off = gr._build_messages(gr.DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT, "", "character", "x", COLUMNS,
+                             entry_types=eg.fresh_custom_entry_types())
+    assert "urname" not in off[0]["content"]
+    monkeypatch.setenv("GLOSSARY_CUSTOM_ENTRY_TYPES", json.dumps(eg.fresh_custom_entry_types()))
+    on = gr._build_messages(gr.DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT, "", "character", "x", COLUMNS,
+                            entry_types=LEGACY_TYPES)
+    assert OLD_SURNAME_LINE in on[0]["content"]
+
+
 @pytest.mark.parametrize("entry_types", [
     {name: cfg for name, cfg in LEGACY_TYPES.items() if name != "surnames"},
     dict(LEGACY_TYPES, surnames={"enabled": False, "has_gender": False}),
