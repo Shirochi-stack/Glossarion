@@ -1,0 +1,1370 @@
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::Engine as _;
+use glossarion_core::epub_compiler::{compile_epub, CompileChapter, CompileEpubRequest};
+use glossarion_server::start_server;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpListener;
+
+#[derive(Debug, Clone)]
+struct RecordedCall {
+    auth: String,
+    _model: String,
+    stream: bool,
+    system_prompt: String,
+    user_prompt: String,
+}
+
+type MockHandler = Arc<
+    dyn Fn(&RecordedCall, usize) -> (StatusCode, Vec<(String, String)>, String, bool) + Send + Sync,
+>;
+
+#[derive(Clone)]
+struct MockState {
+    calls: Arc<Mutex<Vec<RecordedCall>>>,
+    handler: MockHandler,
+}
+
+async fn mock_chat_completions(
+    State(st): State<MockState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let stream = body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let msgs = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let system_prompt = msgs
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+        .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let user_prompt = msgs
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let rec = RecordedCall {
+        auth,
+        _model: model,
+        stream,
+        system_prompt,
+        user_prompt,
+    };
+    let idx = {
+        let mut g = st.calls.lock().unwrap();
+        let i = g.len();
+        g.push(rec.clone());
+        i
+    };
+
+    let (status, extra_headers, reply_body, is_sse) = (st.handler)(&rec, idx);
+    let mut builder = Response::builder().status(status);
+    if is_sse {
+        builder = builder.header("content-type", "text/event-stream");
+    } else {
+        builder = builder.header("content-type", "application/json");
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(k, v);
+    }
+    builder
+        .body(axum::body::Body::from(reply_body))
+        .unwrap()
+        .into_response()
+}
+
+async fn start_mock_llm(
+    handler: MockHandler,
+) -> (
+    String,
+    Arc<Mutex<Vec<RecordedCall>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let state = MockState {
+        calls: calls.clone(),
+        handler,
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_chat_completions))
+        .with_state(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/v1"), calls, handle)
+}
+
+fn json_chat_reply(content: &str) -> String {
+    json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "model": "mock-model",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 120,
+            "completion_tokens": 60,
+            "total_tokens": 180
+        }
+    })
+    .to_string()
+}
+
+fn sse_chat_reply(thinking: Option<&str>, content_chunks: &[&str]) -> String {
+    let mut out = String::new();
+    if let Some(th) = thinking {
+        let ev = json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "reasoning_content": th },
+                "finish_reason": null
+            }]
+        });
+        out.push_str(&format!("data: {ev}\n\n"));
+    }
+    for chunk in content_chunks {
+        let ev = json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "content": chunk },
+                "finish_reason": null
+            }]
+        });
+        out.push_str(&format!("data: {ev}\n\n"));
+    }
+    let fin = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 140,
+            "completion_tokens": 75
+        }
+    });
+    out.push_str(&format!("data: {fin}\n\n"));
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
+fn build_sample_epub(dir: &Path, filename: &str, chapters: Vec<(&str, &str)>) -> PathBuf {
+    let out = dir.join(filename);
+    let req = CompileEpubRequest {
+        title: "Chronicles of Mist".into(),
+        author: "Author Lin".into(),
+        language: "zh".into(),
+        chapters: chapters
+            .into_iter()
+            .enumerate()
+            .map(|(i, (title, body))| CompileChapter {
+                id: format!("ch{}", i + 1),
+                title: title.into(),
+                html: format!("<html><body><h1>{title}</h1>{body}</body></html>"),
+            })
+            .collect(),
+        output_path: out.clone(),
+        ..Default::default()
+    };
+    compile_epub(&req).expect("compile sample epub");
+    out
+}
+
+async fn register_mock_provider(client: &reqwest::Client, base: &str, token: &str, mock_url: &str) {
+    let resp = client
+        .post(format!("{base}/api/providers"))
+        .bearer_auth(token)
+        .json(&json!({
+            "id": "mockllm",
+            "name": "Mock LLM",
+            "adapter": "openai_compatible",
+            "base_url": mock_url,
+            "default_models": ["mockllm/test-1"],
+            "route_prefixes": ["mockllm/"],
+            "supports_streaming": true,
+            "supports_reasoning": true,
+            "requires_api_key": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "register provider failed");
+}
+
+async fn wait_for_job_state(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    job_id: &str,
+    target_states: &[&str],
+) -> Value {
+    for _ in 0..200 {
+        let snap: Value = client
+            .get(format!("{base}/api/jobs"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(cur) = snap.get("current").filter(|v| !v.is_null()) {
+            if cur["id"].as_str() == Some(job_id) {
+                let st = cur["state"].as_str().unwrap_or("");
+                if target_states.contains(&st) {
+                    return cur.clone();
+                }
+            }
+        }
+        if let Some(hist) = snap.get("history").and_then(|v| v.as_array()) {
+            if let Some(found) = hist.iter().find(|j| j["id"].as_str() == Some(job_id)) {
+                let st = found["state"].as_str().unwrap_or("");
+                if target_states.contains(&st) || matches!(st, "done" | "failed" | "stopped") {
+                    return found.clone();
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!(
+        "Timed out waiting for job {job_id} to reach {:?}",
+        target_states
+    );
+}
+
+#[tokio::test]
+async fn flow1_full_pipeline_extract_gate_stream_refine_qa_compile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|call, _idx| {
+        let sp = call.system_prompt.to_lowercase();
+        let is_refine = sp.contains("editor")
+            || sp.contains("refine")
+            || call.user_prompt.contains("[ORIGINAL SOURCE TEXT]");
+        let is_extract = !is_refine
+            && (sp.contains("glossary")
+                || sp.contains("proper nouns")
+                || sp.contains("json array")
+                || call.user_prompt.contains("Extract"));
+
+        if is_extract && !is_refine {
+            let reply = r#"[{"source":"林风","translation":"Lin Feng","category":"Character","gender":"male","note":"Protagonist"},{"source":"天剑宗","translation":"Heavenly Sword Sect","category":"Organization"}]"#;
+            return (StatusCode::OK, vec![], json_chat_reply(reply), false);
+        }
+        if is_refine {
+            let refined = if call.user_prompt.contains("Chapter 1")
+                || call.user_prompt.contains("林风来到")
+            {
+                "<p>Refined: Lin Feng stepped boldly into the Heavenly Sword Sect.</p>"
+            } else {
+                "<p>Refined: The elders of the Heavenly Sword Sect welcomed Lin Feng.</p>"
+            };
+            if call.stream {
+                return (
+                    StatusCode::OK,
+                    vec![],
+                    sse_chat_reply(Some("Polishing prose cleanly."), &[refined]),
+                    true,
+                );
+            }
+            return (StatusCode::OK, vec![], json_chat_reply(refined), false);
+        }
+        // Translation call (SSE streaming with thinking + content chunks)
+        let html = if call.user_prompt.contains("林风来到") {
+            "<p>Lin Feng arrived at the Heavenly Sword Sect.</p>"
+        } else {
+            "<p>The elders of the Heavenly Sword Sect greeted Lin Feng.</p>"
+        };
+        if call.stream {
+            (
+                StatusCode::OK,
+                vec![],
+                sse_chat_reply(
+                    Some("Checking glossary terms for Lin Feng."),
+                    &[&html[..html.len() / 2], &html[html.len() / 2..]],
+                ),
+                true,
+            )
+        } else {
+            (StatusCode::OK, vec![], json_chat_reply(html), false)
+        }
+    });
+    let (mock_url, calls, mock_task) = start_mock_llm(handler).await;
+
+    let token = "e2e-flow1".to_string();
+    let (addr, server_task) =
+        start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone())
+            .await
+            .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+
+    // Configure full pipeline: extract -> review gate -> streaming translate -> multipass refine -> QA -> auto-compile
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1",
+            "api_key": "sk-flow1-secret",
+            "auto_glossary_mode": "balanced",
+            "glossary_review_gate": true,
+            "enable_streaming": true,
+            "stream_thinking_logs": true,
+            "batch_translation": false,
+            "multipass_mode": true,
+            "multipass_refinement_mode": "full_with_raw",
+            "post_qa_scan": true,
+            "auto_compile_output": true,
+            "debug_payload_logging": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let epub = build_sample_epub(
+        tmp.path(),
+        "mist.epub",
+        vec![
+            ("第一章", "<p>林风来到天剑宗。</p>"),
+            ("第二章", "<p>天剑宗的长老迎接了林风。</p>"),
+        ],
+    );
+    let imp: Value = client
+        .post(format!("{base}/api/library/import"))
+        .bearer_auth(&token)
+        .json(&json!({ "paths": [epub.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imp["imported"].as_array().unwrap().len(), 1);
+
+    let lib: Value = client
+        .get(format!("{base}/api/library"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let book = &lib["books"][0];
+    let out_folder = PathBuf::from(book["output_folder"].as_str().unwrap());
+
+    // Submit full pipeline
+    let job: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({ "kind": "translate", "inputs": [epub.to_string_lossy()], "params": { "mode": "auto" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = job["id"].as_str().unwrap().to_string();
+
+    // Wait for Glossary Review Gate pause
+    let waiting = wait_for_job_state(&client, &base, &token, &job_id, &["waiting"]).await;
+    assert_eq!(waiting["state"], "waiting");
+
+    // Verify glossary is already live in DB AND on disk BEFORE translation starts!
+    let gl: Value = client
+        .get(format!(
+            "{base}/api/glossary?book={}",
+            book["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gl["rows"].as_array().unwrap().len(), 2);
+    assert!(out_folder.join("glossary.csv").is_file());
+    assert!(out_folder.join("glossary.json").is_file());
+
+    // Approve Review Gate
+    let ans: Value = client
+        .post(format!("{base}/api/jobs/{job_id}/answer"))
+        .bearer_auth(&token)
+        .json(&json!({ "answer": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ans["ok"], true);
+
+    // Wait for full pipeline completion
+    let done = wait_for_job_state(&client, &base, &token, &job_id, &["done", "failed"]).await;
+    assert_eq!(done["state"], "done", "pipeline failed: {:?}", done);
+
+    // Verify pre-refinement unrefined_backup/ was created and refined prose saved
+    let backup_dir = out_folder.join("unrefined_backup");
+    assert!(backup_dir.is_dir(), "unrefined_backup/ should exist");
+    assert!(std::fs::read_dir(&backup_dir).unwrap().count() >= 2);
+
+    // Verify progress shows both chapters completed and refined
+    let prog: Value = client
+        .get(format!(
+            "{base}/api/progress?folder={}",
+            out_folder.to_string_lossy()
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // 2 chapters + 1 metadata.json = 3 completed in progress summary
+    assert!(prog["summary"]["completed"].as_u64().unwrap() >= 2);
+    for ch in prog["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["key"].as_str() != Some("metadata.json"))
+    {
+        assert_eq!(ch["refinement_status"], "refined");
+    }
+
+    // Verify auto-compile produced an EPUB output
+    let has_compiled_epub = std::fs::read_dir(&out_folder)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("epub"));
+    assert!(
+        has_compiled_epub,
+        "auto-compiled EPUB should exist in output folder"
+    );
+
+    // Verify debug payloads were written
+    let payload_files = std::fs::read_dir(tmp.path().join("payloads"))
+        .unwrap()
+        .count();
+    assert!(
+        payload_files > 0,
+        "debug payload snapshots should be written"
+    );
+
+    // Verify streaming was actually used on translation calls
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|c| c.stream),
+        "expected SSE stream=true calls"
+    );
+
+    // Verify persistent verbose logs in SQLite and logs/run.log
+    let logs_resp: Value = client
+        .get(format!("{base}/api/logs?limit=1000"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(logs_resp["logs"].as_array().unwrap().len() >= 10);
+    assert!(tmp.path().join("logs").join("run.log").is_file());
+
+    server_task.abort();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn flow2_translate_only_no_glossary_skips_extract_and_refine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|_call, _idx| {
+        (
+            StatusCode::OK,
+            vec![],
+            json_chat_reply("<p>Plain direct translation without glossary.</p>"),
+            false,
+        )
+    });
+    let (mock_url, calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-flow2".to_string();
+    let (addr, server_task) =
+        start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone())
+            .await
+            .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1",
+            "api_key": "sk-flow2",
+            "auto_glossary_mode": "no_glossary",
+            "multipass_mode": true,
+            "enable_streaming": false,
+            "batch_translation": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let epub = build_sample_epub(tmp.path(), "plain.epub", vec![("Ch1", "<p>林风走了。</p>")]);
+    client
+        .post(format!("{base}/api/library/import"))
+        .bearer_auth(&token)
+        .json(&json!({ "paths": [epub.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap();
+
+    // Also add a global glossary term to prove no_glossary suppresses injection
+    client
+        .post(format!("{base}/api/glossary/entry"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "book_id": "global",
+            "entry": { "source": "林风", "translation": "SHOULD_NOT_APPEAR", "category": "Character" }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let job: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "kind": "translate",
+            "inputs": [epub.to_string_lossy()],
+            "params": { "mode": "translate_only" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done = wait_for_job_state(
+        &client,
+        &base,
+        &token,
+        job["id"].as_str().unwrap(),
+        &["done", "failed"],
+    )
+    .await;
+    assert_eq!(done["state"], "done");
+
+    // Exactly 1 LLM call (translation only — 0 extraction, 0 refinement, 0 glossary injection!)
+    let rec = calls.lock().unwrap().clone();
+    assert_eq!(rec.len(), 1, "expected exactly 1 call, got {}", rec.len());
+    assert!(!rec[0].system_prompt.contains("SHOULD_NOT_APPEAR"));
+    assert!(!rec[0].user_prompt.contains("SHOULD_NOT_APPEAR"));
+
+    server_task.abort();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn flow3_single_pass_inline_glossary_updates_realtime_between_chapters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|call, _idx| {
+        if call.user_prompt.contains("青云城初见") {
+            let reply = "<p>First sight of Azure Cloud City.</p>\n<glossary>\n青云城 = Azure Cloud City\n</glossary>";
+            (StatusCode::OK, vec![], json_chat_reply(reply), false)
+        } else {
+            let reply = "<p>Returning to Azure Cloud City at dusk.</p>";
+            (StatusCode::OK, vec![], json_chat_reply(reply), false)
+        }
+    });
+    let (mock_url, calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-flow3".to_string();
+    let (addr, server_task) =
+        start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone())
+            .await
+            .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1",
+            "api_key": "sk-flow3",
+            "auto_glossary_mode": "single_pass",
+            "enable_streaming": false,
+            "batch_translation": false,
+            "multipass_mode": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let epub = build_sample_epub(
+        tmp.path(),
+        "single_pass.epub",
+        vec![
+            ("Ch1", "<p>青云城初见。</p>"),
+            ("Ch2", "<p>黄昏再回青云城。</p>"),
+        ],
+    );
+    client
+        .post(format!("{base}/api/library/import"))
+        .bearer_auth(&token)
+        .json(&json!({ "paths": [epub.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap();
+    let lib: Value = client
+        .get(format!("{base}/api/library"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let book_id = lib["books"][0]["id"].as_str().unwrap().to_string();
+    let out_folder = PathBuf::from(lib["books"][0]["output_folder"].as_str().unwrap());
+
+    let job: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({ "kind": "translate", "inputs": [epub.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done = wait_for_job_state(
+        &client,
+        &base,
+        &token,
+        job["id"].as_str().unwrap(),
+        &["done", "failed"],
+    )
+    .await;
+    assert_eq!(done["state"], "done");
+
+    // 1. Glossary harvested from chapter 1 is in SQLite + CSV/JSON
+    let gl: Value = client
+        .get(format!("{base}/api/glossary?book={book_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = gl["rows"].as_array().unwrap();
+    assert!(rows
+        .iter()
+        .any(|r| r["source"] == "青云城" && r["translation"] == "Azure Cloud City"));
+    assert!(out_folder.join("glossary.csv").is_file());
+
+    // 2. Chapter 1 output file does NOT contain raw `<glossary>` tags
+    let prog: Value = client
+        .get(format!(
+            "{base}/api/progress?folder={}",
+            out_folder.to_string_lossy()
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ch1_row = prog["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["key"].as_str() != Some("metadata.json"))
+        .expect("chapter 1 row");
+    let ch1_file = out_folder.join(ch1_row["output_file"].as_str().unwrap());
+    let ch1_html = std::fs::read_to_string(&ch1_file).unwrap();
+    assert!(
+        !ch1_html.contains("<glossary>"),
+        "inline glossary block must be stripped from HTML"
+    );
+
+    // 3. Chapter 2 prompt IMMEDIATELY received Chapter 1's harvested term!
+    let rec = calls.lock().unwrap().clone();
+    assert_eq!(rec.len(), 2);
+    assert!(
+        rec[1].system_prompt.contains("Azure Cloud City")
+            || rec[1].user_prompt.contains("Azure Cloud City"),
+        "Chapter 2 must receive Chapter 1's harvested glossary term in real time"
+    );
+
+    server_task.abort();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn flow4_and_5_standalone_glossary_extract_refine_and_standalone_multipass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|call, _idx| {
+        let sp = call.system_prompt.to_lowercase();
+        if (sp.contains("refine") && call.user_prompt.contains("glossary"))
+            || sp.contains("deduplicate")
+            || call.user_prompt.contains("Existing glossary")
+            || call.system_prompt.contains("Glossary Refiner")
+        {
+            let refined_gl = r#"[{"source":"叶尘","translation":"Ye Chen","category":"Character","gender":"male","note":"Main lead"}]"#;
+            return (StatusCode::OK, vec![], json_chat_reply(refined_gl), false);
+        }
+        if sp.contains("literary editor")
+            || sp.contains("full literary refinement")
+            || call.user_prompt.contains("[ORIGINAL SOURCE TEXT]")
+        {
+            return (
+                StatusCode::OK,
+                vec![],
+                json_chat_reply("<p>Standalone refined prose for Ye Chen.</p>"),
+                false,
+            );
+        }
+        if sp.contains("glossary") || sp.contains("proper nouns") || sp.contains("json array") {
+            let extracted = r#"[{"source":"叶尘","translation":"Ye Chen","category":"Character"},{"source":"叶尘 ","translation":"Ye Chen","category":"Character"}]"#;
+            return (StatusCode::OK, vec![], json_chat_reply(extracted), false);
+        }
+        (
+            StatusCode::OK,
+            vec![],
+            json_chat_reply("<p>Initial draft prose for Ye Chen.</p>"),
+            false,
+        )
+    });
+    let (mock_url, _calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-flow45".to_string();
+    let (addr, server_task) =
+        start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone())
+            .await
+            .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1",
+            "api_key": "sk-flow45",
+            "auto_glossary_mode": "off",
+            "enable_streaming": false,
+            "multipass_mode": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let epub = build_sample_epub(
+        tmp.path(),
+        "standalone.epub",
+        vec![("Ch1", "<p>叶尘拔剑。</p>")],
+    );
+    client
+        .post(format!("{base}/api/library/import"))
+        .bearer_auth(&token)
+        .json(&json!({ "paths": [epub.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap();
+    let lib: Value = client
+        .get(format!("{base}/api/library"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let out_folder = PathBuf::from(lib["books"][0]["output_folder"].as_str().unwrap());
+
+    // Standalone Extract Glossary Only
+    let j_ext: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({ "kind": "glossary", "inputs": [epub.to_string_lossy()], "params": { "action": "extract" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_for_job_state(
+            &client,
+            &base,
+            &token,
+            j_ext["id"].as_str().unwrap(),
+            &["done", "failed"]
+        )
+        .await["state"],
+        "done"
+    );
+    assert!(out_folder.join("glossary.json").is_file());
+
+    // Standalone LLM Glossary Refinement Only
+    let j_gref: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "kind": "glossary",
+            "inputs": [epub.to_string_lossy()],
+            "params": { "action": "refine", "enable_refinement": true }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_for_job_state(
+            &client,
+            &base,
+            &token,
+            j_gref["id"].as_str().unwrap(),
+            &["done", "failed"]
+        )
+        .await["state"],
+        "done"
+    );
+
+    // Translate Only
+    let j_tl: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({ "kind": "translate", "inputs": [epub.to_string_lossy()], "params": { "mode": "translate_only" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_for_job_state(
+            &client,
+            &base,
+            &token,
+            j_tl["id"].as_str().unwrap(),
+            &["done", "failed"]
+        )
+        .await["state"],
+        "done"
+    );
+
+    // Standalone Multipass Refinement Only (`kind: "refine"`)
+    let j_ref: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "kind": "refine",
+            "inputs": [epub.to_string_lossy()],
+            "params": { "mode": "full", "force": true }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ref_done = wait_for_job_state(
+        &client,
+        &base,
+        &token,
+        j_ref["id"].as_str().unwrap(),
+        &["done", "failed"],
+    )
+    .await;
+    assert_eq!(ref_done["state"], "done");
+    assert!(out_folder.join("unrefined_backup").is_dir());
+
+    let prog: Value = client
+        .get(format!(
+            "{base}/api/progress?folder={}",
+            out_folder.to_string_lossy()
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ch1 = prog["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["key"].as_str() != Some("metadata.json"))
+        .expect("chapter 1 row");
+    assert_eq!(ch1["refinement_status"], "refined");
+    let out_file = out_folder.join(ch1["output_file"].as_str().unwrap());
+    assert!(std::fs::read_to_string(out_file)
+        .unwrap()
+        .contains("Standalone refined prose"));
+
+    server_task.abort();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn flow6_key_pools_masking_429_rotation_and_refusal_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|call, _idx| {
+        // Probe call
+        if call.user_prompt.trim() == "ping" {
+            return (StatusCode::OK, vec![], json_chat_reply("OK"), false);
+        }
+        // Key 1 always returns 429 with Retry-After: 30
+        if call.auth.contains("sk-rate-limited-1") {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                vec![("retry-after".into(), "30".into())],
+                json!({ "error": { "message": "Rate limit exceeded" } }).to_string(),
+                false,
+            );
+        }
+        // Key 2 succeeds on Chapter 1, refuses on Chapter 2
+        if call.auth.contains("sk-healthy-2") {
+            if call.user_prompt.contains("敏感测试") {
+                return (
+                    StatusCode::OK,
+                    vec![],
+                    json_chat_reply("I'm sorry, I cannot fulfill this request as an AI."),
+                    false,
+                );
+            }
+            return (
+                StatusCode::OK,
+                vec![],
+                json_chat_reply("<p>Translated by healthy pool key #2.</p>"),
+                false,
+            );
+        }
+        // Fallback pool key rescues Chapter 2!
+        if call.auth.contains("sk-fallback-rescue") {
+            return (
+                StatusCode::OK,
+                vec![],
+                json_chat_reply("<p>Rescued cleanly by fallback pool key.</p>"),
+                false,
+            );
+        }
+        (
+            StatusCode::UNAUTHORIZED,
+            vec![],
+            json!({ "error": "unexpected key" }).to_string(),
+            false,
+        )
+    });
+    let (mock_url, calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-flow6".to_string();
+    let (addr, server_task) =
+        start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone())
+            .await
+            .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+
+    // Configure pools via API
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1",
+            "auto_glossary_mode": "no_glossary",
+            "enable_streaming": false,
+            "batch_translation": false,
+            "multipass_mode": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    client
+        .patch(format!("{base}/api/keys/pools/multi/toggle"))
+        .bearer_auth(&token)
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    client
+        .post(format!("{base}/api/keys/pools/multi/entry"))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "Key1-429", "provider": "mockllm", "model": "mockllm/test-1", "api_key": "sk-rate-limited-1" }))
+        .send()
+        .await
+        .unwrap();
+    client
+        .post(format!("{base}/api/keys/pools/multi/entry"))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "Key2-OK", "provider": "mockllm", "model": "mockllm/test-1", "api_key": "sk-healthy-2" }))
+        .send()
+        .await
+        .unwrap();
+
+    client
+        .patch(format!("{base}/api/keys/pools/fallback/toggle"))
+        .bearer_auth(&token)
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    client
+        .post(format!("{base}/api/keys/pools/fallback/entry"))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "Fallback-Rescue", "provider": "mockllm", "model": "mockllm/test-1", "api_key": "sk-fallback-rescue" }))
+        .send()
+        .await
+        .unwrap();
+
+    // 1. Verify recursive secret masking on GET /api/config & redacted export
+    let cfg_view: Value = client
+        .get(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cfg_str = cfg_view.to_string();
+    assert!(!cfg_str.contains("sk-rate-limited-1"));
+    assert!(!cfg_str.contains("sk-healthy-2"));
+    assert!(!cfg_str.contains("sk-fallback-rescue"));
+
+    let redacted_export: Value = client
+        .get(format!("{base}/api/config/export?redact=1"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!redacted_export.to_string().contains("sk-fallback-rescue"));
+
+    // 2. Real completion-probe test on healthy key #2 persists last_test_ok=true
+    let test_res: Value = client
+        .post(format!("{base}/api/keys/test"))
+        .bearer_auth(&token)
+        .json(&json!({ "pool_id": "multi", "index": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(test_res["ok"], true);
+    let pools_after: Value = client
+        .get(format!("{base}/api/keys/pools"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let multi_pool = pools_after["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "multi")
+        .unwrap();
+    assert_eq!(multi_pool["entries"][1]["last_test_ok"], true);
+
+    // 3. Run translation: Key 1 gets 429 -> instant zero-sleep rotation to Key 2 -> Ch2 refusal -> Fallback rescue!
+    let epub = build_sample_epub(
+        tmp.path(),
+        "failover.epub",
+        vec![
+            ("Ch1", "<p>普通章节内容。</p>"),
+            ("Ch2", "<p>敏感测试段落。</p>"),
+        ],
+    );
+    client
+        .post(format!("{base}/api/library/import"))
+        .bearer_auth(&token)
+        .json(&json!({ "paths": [epub.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let job: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({ "kind": "translate", "inputs": [epub.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done = wait_for_job_state(
+        &client,
+        &base,
+        &token,
+        job["id"].as_str().unwrap(),
+        &["done", "failed"],
+    )
+    .await;
+    assert_eq!(
+        done["state"], "done",
+        "failover job should succeed: {:?}",
+        done
+    );
+    // Must NOT have slept for Key 1's 30s Retry-After because Key 2 was healthy!
+    assert!(
+        started.elapsed().as_secs() < 10,
+        "zero-sleep rotation failed; elapsed {:?}",
+        started.elapsed()
+    );
+
+    let rec = calls.lock().unwrap().clone();
+    assert!(rec.iter().any(|c| c.auth.contains("sk-rate-limited-1")));
+    assert!(rec.iter().any(|c| c.auth.contains("sk-healthy-2")));
+    assert!(rec.iter().any(|c| c.auth.contains("sk-fallback-rescue")));
+
+    server_task.abort();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn flow7_and_8_unbounded_logs_backups_dotted_keys_and_srt_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handler: MockHandler = Arc::new(|_call, _idx| {
+        (
+            StatusCode::OK,
+            vec![],
+            json_chat_reply(
+                "<p data-cue-index=\"0\">Hello world!</p><p data-cue-index=\"1\">Goodbye!</p>",
+            ),
+            false,
+        )
+    });
+    let (mock_url, _calls, mock_task) = start_mock_llm(handler).await;
+    let token = "e2e-flow78".to_string();
+    let (addr, server_task) =
+        start_server(tmp.path(), "127.0.0.1:0".parse().unwrap(), token.clone())
+            .await
+            .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    register_mock_provider(&client, &base, &token, &mock_url).await;
+
+    // 1. Dotted key persistence + auto-backup + latest restore (empty body)
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model": "mockllm/test-1",
+            "api_key": "sk-srt",
+            "qa_scanner_settings.foreign_char_threshold": 7,
+            "auto_glossary_mode": "no_glossary",
+            "enable_streaming": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cfg1: Value = client
+        .get(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cfg1["config"]["qa_scanner_settings.foreign_char_threshold"],
+        7
+    );
+
+    // Second patch creates a backup capturing the previous state (=7)
+    client
+        .patch(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .json(&json!({ "qa_scanner_settings.foreign_char_threshold": 42 }))
+        .send()
+        .await
+        .unwrap();
+
+    // Restore latest backup with empty JSON body `{}`
+    let restored: Value = client
+        .post(format!("{base}/api/config/backups/restore"))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(restored["restored"].as_str().is_some());
+    let cfg2: Value = client
+        .get(format!("{base}/api/config"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cfg2["config"]["qa_scanner_settings.foreign_char_threshold"],
+        7
+    );
+
+    // 2. Unbounded SQLite log storage & pagination (>2,500 lines)
+    {
+        let db = glossarion_core::db::Db::open(&tmp.path().join("glossarion.db")).unwrap();
+        for i in 1..=2600i64 {
+            db.insert_log(
+                i as u64,
+                "bulk-job",
+                "",
+                "translate",
+                "info",
+                "log",
+                &format!("Bulk persistent log entry #{i}"),
+                "",
+                1700000000.0 + i as f64,
+            )
+            .unwrap();
+        }
+    }
+    let page1: Value = client
+        .get(format!("{base}/api/logs?job_id=bulk-job&limit=1000"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page1["total"], 2600);
+    assert_eq!(page1["has_more"], true);
+    assert_eq!(page1["logs"].as_array().unwrap().len(), 1000);
+    let earliest_id = page1["logs"][0]["id"].as_i64().unwrap();
+
+    let page2: Value = client
+        .get(format!(
+            "{base}/api/logs?job_id=bulk-job&before_id={earliest_id}&limit=2000"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page2["logs"].as_array().unwrap().len(), 1600);
+    assert_eq!(page2["logs"][0]["text"], "Bulk persistent log entry #1");
+
+    // 3. Browser base64 upload + SRT import + translate + SRT compile roundtrip
+    let srt_src = "1\n00:00:01,000 --> 00:00:03,500\n你好世界！\n\n2\n00:00:04,000 --> 00:00:06,250\n再见！\n";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(srt_src.as_bytes());
+    let imp: Value = client
+        .post(format!("{base}/api/library/import"))
+        .bearer_auth(&token)
+        .json(&json!({ "files": [{ "name": "episode01.srt", "data_base64": b64 }] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imp["imported"].as_array().unwrap().len(), 1);
+    let srt_path = imp["selected_path"].as_str().unwrap().to_string();
+
+    let j_tl: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({ "kind": "translate", "inputs": [srt_path.clone()] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_for_job_state(
+            &client,
+            &base,
+            &token,
+            j_tl["id"].as_str().unwrap(),
+            &["done", "failed"]
+        )
+        .await["state"],
+        "done"
+    );
+
+    let j_cmp: Value = client
+        .post(format!("{base}/api/jobs"))
+        .bearer_auth(&token)
+        .json(&json!({ "kind": "compile", "inputs": [srt_path.clone()] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cmp_done = wait_for_job_state(
+        &client,
+        &base,
+        &token,
+        j_cmp["id"].as_str().unwrap(),
+        &["done", "failed"],
+    )
+    .await;
+    assert_eq!(cmp_done["state"], "done");
+    let compiled_srt_path = cmp_done["outputs"][0].as_str().unwrap();
+    assert!(compiled_srt_path.ends_with(".srt"));
+    let compiled_srt = std::fs::read_to_string(compiled_srt_path).unwrap();
+    assert!(compiled_srt.contains("00:00:01,000 --> 00:00:03,500"));
+    assert!(compiled_srt.contains("Hello world!"));
+    assert!(compiled_srt.contains("Goodbye!"));
+
+    server_task.abort();
+    mock_task.abort();
+}

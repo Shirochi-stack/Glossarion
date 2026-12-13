@@ -1,0 +1,1052 @@
+import type { Connection } from "./platform";
+
+export interface SettingMeta {
+  key: string;
+  label: string;
+  tooltip: string;
+  type: string;
+  widget?: string;
+  managed_by?: string;
+  default: unknown;
+  choices: unknown[] | null;
+  min: number | null;
+  max: number | null;
+  category: string;
+  subtab: string;
+  section: string;
+  group: string;
+  hidden: boolean;
+  readonly: string;
+  secret: boolean;
+}
+
+export interface SubTab {
+  title: string;
+  settings: SettingMeta[];
+}
+export interface Category {
+  id: string;
+  title: string;
+  icon: string;
+  subtabs: SubTab[];
+}
+export interface Taxonomy {
+  categories: Category[];
+  hidden: SettingMeta[];
+  total: number;
+}
+export interface SettingState {
+  locked: string;
+  visible: boolean;
+}
+export type StateMap = Record<string, SettingState>;
+export interface ConfigView {
+  config: Record<string, unknown>;
+  state: StateMap;
+  path: string;
+}
+export interface BackupInfo {
+  name: string;
+  mtime: number | null;
+  size: number | null;
+}
+export interface PatchResult {
+  applied: Record<string, unknown>;
+  state: StateMap;
+  backup: BackupInfo | null;
+}
+
+export interface BookCard {
+  id: string;
+  name: string;
+  title: string;
+  author?: string;
+  path: string;
+  source_path?: string;
+  output_folder: string;
+  format: string;
+  status: "translating" | "completed" | "ready" | "manga";
+  is_in_progress: boolean;
+  total_chapters: number;
+  completed_chapters: number;
+  failed_chapters: number;
+  pending_chapters: number;
+  percent: number;
+  size: number;
+  mtime: number;
+  target_lang: string;
+  cover_url: string | null;
+  accent: string;
+}
+
+export interface JobInfo {
+  id: string;
+  kind: "translate" | "glossary" | "qa" | "compile" | string;
+  inputs: string[];
+  state: "queued" | "running" | "waiting" | "stopping" | "done" | "failed" | "stopped";
+  phase: string;
+  error: string | null;
+  outputs: string[];
+  progress: { total?: number; completed?: number; in_progress?: number; failed?: number; path?: string };
+  created: number;
+  started: number | null;
+  finished: number | null;
+  question: { type?: string; path?: string } | null;
+}
+
+export interface JobsSnapshot {
+  current: JobInfo | null;
+  queue: JobInfo[];
+  history: JobInfo[];
+}
+
+export interface ProfileItem {
+  name: string;
+  content: string;
+  protected: boolean;
+}
+
+export interface ProfilesView {
+  profiles: string[];
+  items?: ProfileItem[];
+  active: string;
+  prompt: string;
+}
+
+export interface ModelItem {
+  id: string;
+  provider: string;
+  polled: boolean;
+  custom: boolean;
+}
+
+export interface ProviderSummary {
+  id: string;
+  label: string;
+  total: number;
+  polled: number;
+  polled_at?: number | null;
+  status: string;
+  requires_api_key?: boolean;
+}
+
+export interface RouteReadiness {
+  provider: string;
+  needs_api_key: boolean;
+  has_key: boolean;
+  needs_google_creds: boolean;
+  google_creds_text: string;
+  logins: string[];
+}
+
+export interface ProviderManifest {
+  id: string;
+  name: string;
+  adapter:
+    | "openai_compatible"
+    | "anthropic"
+    | "gemini"
+    | "authcd"
+    | "authgem"
+    | "authgpt"
+    | "authnd"
+    | "opera"
+    | "google_translate_free";
+  base_url: string;
+  models_endpoint?: string;
+  api_key_header?: string;
+  api_key_prefix?: string;
+  supports_streaming?: boolean;
+  supports_reasoning?: boolean;
+  default_models: string[];
+  aliases?: string[];
+  route_prefixes?: string[];
+  model_prefix?: string | null;
+  poll_models?: boolean;
+  requires_api_key?: boolean;
+  enabled?: boolean;
+  builtin?: boolean;
+}
+
+export interface AuthStatus {
+  ok: boolean;
+  provider?: string;
+  kind?: string;
+  logged_in?: boolean;
+  needs_login?: boolean;
+  account?: string | null;
+  expires_at?: number | null;
+  has_refresh_token?: boolean;
+  token_path?: string;
+  error?: string;
+}
+
+export interface AuthStart {
+  ok: boolean;
+  provider?: string;
+  auth_url?: string;
+  manual_url?: string | null;
+  state?: string;
+  redirect_uri?: string;
+  token?: string;
+  status?: AuthStatus;
+  error?: string;
+}
+
+export interface ModelsView {
+  models: ModelItem[] | string[];
+  active: string;
+  providers?: ProviderSummary[];
+  route?: RouteReadiness;
+  removed?: string[];
+  polled_total?: number;
+  last_poll_ts?: number | null;
+  cache_ttl_secs?: number;
+  poll_summary?: string;
+}
+
+export interface PoolKeyEntry {
+  index: number;
+  uid?: string;
+  name: string;
+  provider?: string;
+  model: string;
+  api_key_masked: string;
+  has_key: boolean;
+  enabled: boolean;
+  custom_endpoint: string;
+  use_individual_endpoint: boolean;
+  temperature?: number | null;
+  reasoning_effort?: string;
+  thinking_budget?: number | null;
+  max_output_tokens?: number | null;
+  cooldown_secs?: number | null;
+  api_call_delay_ms?: number | null;
+  api_call_delay_max_ms?: number | null;
+  disabled_contexts?: string[];
+  times_used?: number;
+  last_test_ok?: boolean | null;
+  last_test_message?: string;
+  last_test_at?: number | null;
+}
+
+export interface KeyPoolInfo {
+  id: string;
+  title: string;
+  description: string;
+  config_key: string;
+  toggle_key: string;
+  enabled: boolean;
+  entries: PoolKeyEntry[];
+}
+
+export interface KeyPoolsView {
+  main_api_key_masked: string;
+  has_main_api_key: boolean;
+  force_key_rotation: boolean;
+  rotation_frequency: number;
+  pools: KeyPoolInfo[];
+}
+
+export interface ProgressChapter {
+  key: string;
+  title: string;
+  subtitle?: string;
+  status: string;
+  qa_failed: boolean;
+  qa_issues: string[];
+  model: string;
+  chunks: number;
+  output_file: string;
+  refinement_status?: string;
+  refinement_model?: string;
+  refined_at?: number | null;
+  refinement_error?: string;
+  unrefined_backup_file?: string;
+  glossary_extracted?: boolean;
+  glossary_terms?: number;
+  glossary_model?: string;
+}
+
+export interface LogEntry {
+  id?: number;
+  seq: number;
+  job_id?: string | null;
+  book_id?: string | null;
+  stage?: string;
+  level?: string;
+  category?: string;
+  text: string;
+  detail?: unknown;
+  ts: number;
+}
+
+export interface LogsResponse {
+  logs: LogEntry[];
+  total: number;
+  has_more: boolean;
+  boot_id: string;
+  latest_seq?: number;
+}
+
+export interface DirectTextResult {
+  ok: boolean;
+  text: string;
+  thinking_text?: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  cached_tokens: number;
+  finish_reason: string;
+  ttft_ms?: number | null;
+}
+
+export interface SdlxliffSegment {
+  id: string;
+  source: string;
+  target: string;
+}
+
+export interface SdlxliffPieceSummary {
+  index: number;
+  label: string;
+  header: string;
+  output_name: string;
+  progress_key: string;
+  status_color: "green" | "yellow" | "purple" | "red";
+  red_count: number;
+  yellow_count: number;
+  purple_count: number;
+  source_count: number;
+  target_count: number;
+  completed: boolean;
+}
+
+export interface SdlxliffRowIssue {
+  id: string;
+  category: string;
+  label: string;
+  token: string;
+  expected: string;
+}
+
+export interface SdlxliffReviewRow {
+  row_index: number;
+  tag_label: string;
+  source: string;
+  target: string;
+  target_original: string;
+  status: "green" | "yellow" | "purple" | "red" | string;
+  reason: string;
+  issues?: SdlxliffRowIssue[];
+  mt_preview: string;
+  mt_error: string;
+}
+
+export interface SdlxliffPieceDetail extends SdlxliffPieceSummary {
+  output_path: string;
+  notepad_html: string;
+  notepad_text: string;
+  rows: SdlxliffReviewRow[];
+}
+
+export interface SdlxliffOpenResponse {
+  folder: string;
+  status: string;
+  provider: string;
+  inaccuracy_threshold: number;
+  pieces: SdlxliffPieceSummary[];
+  active_index: number;
+  piece: SdlxliffPieceDetail | null;
+}
+
+export interface ProgressFileData {
+  folder: string;
+  key: string;
+  path: string;
+  name: string;
+  content: string;
+  notepad_text?: string;
+  sdlxliff_path?: string;
+  has_sdlxliff?: boolean;
+  segments?: SdlxliffSegment[];
+}
+
+export interface ProgressView {
+  folder: string;
+  summary: {
+    total: number;
+    completed: number;
+    failed: number;
+    in_progress: number;
+    pending: number;
+    qa_failed: number;
+    refined?: number;
+    glossary_extracted?: number;
+  };
+  chapters: ProgressChapter[];
+  reset?: number;
+  deleted_files?: number;
+}
+
+export interface GlossaryHistoryVersion {
+  id: string;
+  time: number;
+  operation: string;
+  label: string;
+  sha: string;
+  size: number;
+  entries: number;
+  added: number;
+  removed: number;
+  modified: number;
+  note?: string;
+}
+
+export interface GlossaryHistoryView {
+  book_id: string;
+  name: string;
+  glossary_path: string;
+  history_dir: string;
+  enabled: boolean;
+  max_versions: number;
+  text_wrap: boolean;
+  versions: GlossaryHistoryVersion[];
+}
+
+export interface GlossaryFieldDiff {
+  field: string;
+  old: string;
+  new: string;
+}
+
+export interface GlossaryEntryChange {
+  kind: "added" | "removed" | "modified";
+  key: string;
+  raw: string;
+  type: string;
+  translated: string;
+  old_translated: string;
+  fields: GlossaryFieldDiff[];
+}
+
+export interface GlossaryLineDiffRow {
+  kind: "hunk" | "context" | "added" | "removed";
+  old: number | null;
+  new: number | null;
+  text: string;
+}
+
+export interface GlossaryCompareResult {
+  changes: GlossaryEntryChange[];
+  lines: GlossaryLineDiffRow[];
+  newer: string;
+  older: string | null;
+  counts: { added: number; removed: number; modified: number; [k: string]: number };
+  entry_types: string[];
+  changed_fields: string[];
+}
+
+export interface GlossaryProfilesResponse {
+  active_bucket: "balanced_full" | "minimal";
+  active: string;
+  profiles: string[];
+  items?: ProfileItem[];
+  prompt?: string;
+  buckets: Record<string, { active: string; profiles: string[]; items?: ProfileItem[] }>;
+}
+
+export interface GlossarySummary {
+  path: string;
+  name: string;
+  terms: number;
+  mode: string;
+}
+
+export interface GlossaryRow {
+  ref: number | string;
+  source: string;
+  translation: string;
+  category: string;
+  gender: string;
+  count: number;
+  aliases: string[];
+  note: string;
+  auto_inject: boolean;
+}
+
+export interface GlossaryRefinementProgress {
+  type_key: string;
+  entry_type: string;
+  status: string;
+  model_name: string;
+  entry_count_before: number;
+  entry_count_after: number;
+  completed_chunks: number;
+  total_chunks: number;
+  error: string;
+  updated_at: number;
+}
+
+export interface GlossaryData {
+  path: string;
+  name?: string;
+  format: string;
+  rows: GlossaryRow[];
+  duplicates: number;
+  extracted_chapters?: number;
+  categories: string[];
+  refinement_progress?: GlossaryRefinementProgress[];
+}
+
+export interface QaChapter {
+  id: string;
+  title: string;
+  status: string;
+  qa_failed: boolean;
+  issue_count: number;
+  issues: string[];
+  issue_classes?: string[];
+  issue_previews?: string[];
+  output_file: string;
+}
+
+export interface QaChaptersResponse {
+  folder: string;
+  latest_report?: string;
+  flagged_count?: number;
+  issue_counts?: Record<string, number>;
+  chapters: QaChapter[];
+}
+
+export interface QaIssue {
+  id: string;
+  paragraph: number;
+  category: string;
+  label: string;
+  token: string;
+  expected: string;
+  severity?: "high" | "advisory" | string;
+  reason?: string;
+}
+
+export interface QaParagraph {
+  index: number;
+  source_label?: string;
+  tr_index?: number;
+  tr_end?: number;
+  source: string;
+  translation: string;
+  issues: QaIssue[];
+}
+
+export interface QaDiffData {
+  chapter_id: string;
+  trans_path?: string;
+  paragraphs: QaParagraph[];
+  issues: QaIssue[];
+}
+
+export interface EpubPreviewData {
+  folder: string;
+  title: string;
+  chapters: Array<{ index: number; spine_index?: number; name: string; title: string; translated?: boolean; status?: string }>;
+  illustrations: string[];
+  html: string;
+  source_mode?: "translated" | "original";
+  has_translation?: boolean;
+  valid: boolean;
+}
+
+export interface MangaBubble {
+  box?: [number, number, number, number];
+  speaker?: string;
+  source?: string;
+  translation: string;
+}
+
+export interface MangaPageItem {
+  name: string;
+  path: string;
+  translation?: string;
+  bubbles?: MangaBubble[];
+  translated?: boolean;
+}
+
+export interface MangaPagesData {
+  folder: string;
+  pages: MangaPageItem[];
+}
+
+export interface MangaModelInfo {
+  id: string;
+  name: string;
+  role: string;
+  description: string;
+  filename: string;
+  approx_mb: number;
+  url: string;
+  installed: boolean;
+  size_bytes: number;
+  path: string;
+}
+
+export interface MangaModelsView {
+  models_dir: string;
+  installed_mb: number;
+  models: MangaModelInfo[];
+}
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+export class Api {
+  constructor(public readonly conn: Connection) {}
+
+  assetUrl = (path: string | null): string | null => {
+    if (!path) return null;
+    if (path.startsWith("http")) return path;
+    const sep = path.includes("?") ? "&" : "?";
+    return `${this.conn.baseUrl}${path}${sep}token=${encodeURIComponent(this.conn.token)}`;
+  };
+
+  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const res = await fetch(this.conn.baseUrl + path, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${this.conn.token}`,
+        ...(init.body ? { "Content-Type": "application/json" } : {}),
+        ...init.headers,
+      },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new ApiError(res.status, (data as { error?: string }).error ?? res.statusText);
+    return data as T;
+  }
+
+  taxonomy = () => this.request<Taxonomy>("/api/taxonomy");
+  config = () => this.request<ConfigView>("/api/config");
+  patch = (values: Record<string, unknown>) =>
+    this.request<PatchResult>("/api/config", { method: "PATCH", body: JSON.stringify({ values }) });
+  resetCategory = (category: string) =>
+    this.request<{ reset: number; state: StateMap }>("/api/config/reset-category", {
+      method: "POST",
+      body: JSON.stringify({ category }),
+    });
+  backups = () => this.request<{ backups: BackupInfo[] }>("/api/config/backups");
+  restore = (name?: string) =>
+    this.request<{ restored: string }>("/api/config/backups/restore", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  exportConfig = (redact = false) =>
+    this.request<{
+      schema_version: number;
+      app: string;
+      exported_at: string;
+      redacted: boolean;
+      count: number;
+      settings: Record<string, unknown>;
+    }>(`/api/config/export${redact ? "?redact=1" : ""}`);
+  importConfig = (bundle: Record<string, unknown>) =>
+    this.request<{ imported: number; backup: string }>("/api/config/import", {
+      method: "POST",
+      body: JSON.stringify(bundle),
+    });
+  health = () => this.request<{ ok: boolean; version: string; engine?: string }>("/api/health");
+
+  providers = () => this.request<{ providers: ProviderManifest[] }>("/api/providers");
+  saveProvider = (manifest: ProviderManifest) =>
+    this.request<{ providers: ProviderManifest[] }>("/api/providers", {
+      method: "POST",
+      body: JSON.stringify(manifest),
+    });
+  deleteProvider = (id: string) =>
+    this.request<{ providers: ProviderManifest[] }>(`/api/providers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  authStatus = (id: string) =>
+    this.request<AuthStatus>(`/api/auth/${encodeURIComponent(id)}`);
+  authLogin = (id: string, openBrowser = false) =>
+    this.request<AuthStart>(`/api/auth/${encodeURIComponent(id)}/login`, {
+      method: "POST",
+      body: JSON.stringify({ open_browser: openBrowser }),
+    });
+  authComplete = (id: string, code: string) =>
+    this.request<AuthStart>(`/api/auth/${encodeURIComponent(id)}/complete`, {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    });
+  authRefresh = (id: string) =>
+    this.request<AuthStart>(`/api/auth/${encodeURIComponent(id)}/refresh`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  authLogout = (id: string) =>
+    this.request<AuthStart>(`/api/auth/${encodeURIComponent(id)}/logout`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+
+  profiles = () => this.request<ProfilesView>("/api/profiles");
+  saveProfile = (name: string, content: string, source_name?: string) =>
+    this.request<ProfilesView>("/api/profiles", { method: "POST", body: JSON.stringify({ name, content, source_name }) });
+  deleteProfile = (name: string) =>
+    this.request<ProfilesView>(`/api/profiles/${encodeURIComponent(name)}`, { method: "DELETE" });
+  switchProfile = (name: string) =>
+    this.request<{ active: string; prompt: string }>("/api/profiles/switch", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  models = () => this.request<ModelsView>("/api/models");
+  pollModels = (provider?: string, apiKey?: string) =>
+    this.request<ModelsView>("/api/models/poll", {
+      method: "POST",
+      body: JSON.stringify({ provider, ...(apiKey ? { api_key: apiKey } : {}) }),
+    });
+  addCustomModel = (model: string, select = true) =>
+    this.request<ModelsView>("/api/models/custom", { method: "POST", body: JSON.stringify({ model, select }) });
+  removeModel = (model: string) =>
+    this.request<ModelsView>("/api/models/remove", { method: "POST", body: JSON.stringify({ model }) });
+  restoreModels = () =>
+    this.request<ModelsView>("/api/models/restore", { method: "POST", body: JSON.stringify({}) });
+
+  keyPools = () => this.request<KeyPoolsView>("/api/keys/pools");
+  toggleKeyPool = (poolId: string, enabled: boolean) =>
+    this.request<KeyPoolsView>(`/api/keys/pools/${encodeURIComponent(poolId)}/toggle`, { method: "PATCH", body: JSON.stringify({ enabled }) });
+  addPoolKey = (poolId: string, payload: Record<string, unknown>) =>
+    this.request<KeyPoolsView>(`/api/keys/pools/${encodeURIComponent(poolId)}/entry`, { method: "POST", body: JSON.stringify(payload) });
+  updatePoolKey = (poolId: string, index: number, payload: Record<string, unknown>) =>
+    this.request<KeyPoolsView>(`/api/keys/pools/${encodeURIComponent(poolId)}/entry/${index}`, { method: "PATCH", body: JSON.stringify(payload) });
+  deletePoolKey = (poolId: string, index: number) =>
+    this.request<KeyPoolsView>(`/api/keys/pools/${encodeURIComponent(poolId)}/entry/${index}`, { method: "DELETE" });
+  reorderPoolKey = (poolId: string, from: number, to: number) =>
+    this.request<KeyPoolsView>(`/api/keys/pools/${encodeURIComponent(poolId)}/reorder`, {
+      method: "POST",
+      body: JSON.stringify({ from, to }),
+    });
+  exportKeyPools = (redact = true) =>
+    this.request<Record<string, unknown>>(`/api/keys/pools/export${redact ? "?redact=1" : ""}`);
+  importKeyPools = (payload: Record<string, unknown>) =>
+    this.request<KeyPoolsView>("/api/keys/pools/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  testApiKey = (poolId = "main", index?: number) =>
+    this.request<{ ok: boolean; message: string; latency_ms: number }>("/api/keys/test", {
+      method: "POST",
+      body: JSON.stringify({ pool_id: poolId, index }),
+    });
+
+  progress = (folder?: string) =>
+    this.request<ProgressView>(`/api/progress${folder ? `?folder=${encodeURIComponent(folder)}` : ""}`);
+  resetProgress = (folder: string, keys: string[], deleteFiles = true) =>
+    this.request<ProgressView>("/api/progress/reset", {
+      method: "POST",
+      body: JSON.stringify({ folder, keys, delete_files: deleteFiles }),
+    });
+  replaceProgressChapters = (payload: {
+    folder: string;
+    keys?: string[];
+    find: string;
+    replace: string;
+    is_regex?: boolean;
+    case_sensitive?: boolean;
+    dry_run?: boolean;
+  }) =>
+    this.request<{ ok: boolean; dry_run: boolean; chapters_matched: number; total_replacements: number }>(
+      "/api/progress/replace",
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+  getProgressFile = (folder: string, key: string) =>
+    this.request<ProgressFileData>(
+      `/api/progress/file?folder=${encodeURIComponent(folder)}&key=${encodeURIComponent(key)}`,
+    );
+  saveProgressFile = (
+    folder: string,
+    key: string,
+    content: string,
+    opts?: { mode?: "raw" | "notepad" | "bilingual"; notepad_text?: string; segments?: SdlxliffSegment[] },
+  ) =>
+    this.request<{ ok: boolean; path: string; bytes: number; content?: string }>("/api/progress/file", {
+      method: "PUT",
+      body: JSON.stringify({ folder, key, content, ...(opts ?? {}) }),
+    });
+  payloadsInfo = () =>
+    this.request<{ payloads_dir: string; summary_path: string; summary_exists: boolean; file_count: number; total_mb: number }>(
+      "/api/tools/payloads/info",
+    );
+  buildPayloadSummary = () =>
+    this.request<{ ok: boolean; index_path: string; payloads_dir: string }>("/api/tools/payloads/summary", {
+      method: "POST",
+    });
+
+  sdlxliffOpen = (folder: string, chapter_key?: string, force_refresh = false) =>
+    this.request<SdlxliffOpenResponse>("/api/sdlxliff/open", {
+      method: "POST",
+      body: JSON.stringify({ folder, chapter_key, force_refresh }),
+    });
+  sdlxliffPiece = (folder: string, index: number) =>
+    this.request<{ status: string; piece: SdlxliffPieceDetail }>(
+      `/api/sdlxliff/piece?folder=${encodeURIComponent(folder)}&index=${index}`,
+    );
+  sdlxliffSaveRow = (folder: string, piece_index: number, row_index: number, text: string) =>
+    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/save-row", {
+      method: "POST",
+      body: JSON.stringify({ folder, piece_index, row_index, text }),
+    });
+  sdlxliffUndoRow = (folder: string, piece_index: number, row_index: number) =>
+    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/undo-row", {
+      method: "POST",
+      body: JSON.stringify({ folder, piece_index, row_index }),
+    });
+  sdlxliffSaveNotepad = (folder: string, piece_index: number, notepad_text: string) =>
+    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/save-notepad", {
+      method: "POST",
+      body: JSON.stringify({ folder, piece_index, notepad_text }),
+    });
+  sdlxliffMtPreview = (folder: string, piece_index: number, row_index?: number) =>
+    this.request<{ result: { translated: number; error: string; message: string }; status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>(
+      "/api/sdlxliff/mt-preview",
+      { method: "POST", body: JSON.stringify({ folder, piece_index, row_index }) },
+    );
+  sdlxliffMtInject = (folder: string, piece_index: number, row_index: number) =>
+    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/mt-inject", {
+      method: "POST",
+      body: JSON.stringify({ folder, piece_index, row_index }),
+    });
+  sdlxliffFlagInaccurate = (folder: string, piece_index: number) =>
+    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/flag-inaccurate", {
+      method: "POST",
+      body: JSON.stringify({ folder, piece_index }),
+    });
+  glossarySummary = (book?: string) =>
+    this.request<GlossarySummary>(`/api/glossary/summary${book ? `?book=${encodeURIComponent(book)}` : ""}`);
+  glossaryProfiles = () => this.request<GlossaryProfilesResponse>("/api/glossary/profiles");
+  saveGlossaryProfile = (name: string, content: string, bucket?: string, source_name?: string) =>
+    this.request<GlossaryProfilesResponse>("/api/glossary/profiles", {
+      method: "POST",
+      body: JSON.stringify({ name, content, bucket, source_name }),
+    });
+  deleteGlossaryProfile = (name: string, bucket?: string) =>
+    this.request<GlossaryProfilesResponse>(
+      `/api/glossary/profiles/${encodeURIComponent(name)}${bucket ? `?bucket=${encodeURIComponent(bucket)}` : ""}`,
+      { method: "DELETE" },
+    );
+  switchGlossaryProfile = (name: string, bucket?: string) =>
+    this.request<GlossaryProfilesResponse>("/api/glossary/profiles/switch", {
+      method: "POST",
+      body: JSON.stringify({ name, bucket }),
+    });
+  syncBookGlossary = (book: string) =>
+    this.request<GlossarySummary>("/api/glossary/sync-book", { method: "POST", body: JSON.stringify({ book }) });
+  attachBookGlossary = (book: string, path: string) =>
+    this.request<GlossarySummary>("/api/glossary/attach", { method: "POST", body: JSON.stringify({ book, path }) });
+
+  glossaryHistory = (book?: string, catchUp = true) =>
+    this.request<GlossaryHistoryView>(
+      `/api/glossary/history?${new URLSearchParams({
+        ...(book ? { book } : {}),
+        catch_up: catchUp ? "1" : "0",
+      }).toString()}`,
+    );
+  toggleGlossaryHistory = (enabled: boolean, book?: string) =>
+    this.request<GlossaryHistoryView>("/api/glossary/history/toggle", {
+      method: "POST",
+      body: JSON.stringify({ enabled, ...(book ? { book } : {}) }),
+    });
+  saveGlossaryHistorySettings = (opts: { max_versions?: number; text_wrap?: boolean; book?: string }) =>
+    this.request<GlossaryHistoryView>("/api/glossary/history/settings", {
+      method: "POST",
+      body: JSON.stringify(opts),
+    });
+  compareGlossaryHistory = (payload: { book?: string; newer_id: string; older_id?: string | null; context?: number }) =>
+    this.request<GlossaryCompareResult>("/api/glossary/history/compare", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  restoreGlossaryHistory = (version_id: string, book?: string) =>
+    this.request<{ ok: boolean; restored_version: string; history: GlossaryHistoryView; glossary: GlossaryData }>(
+      "/api/glossary/history/restore",
+      { method: "POST", body: JSON.stringify({ version_id, ...(book ? { book } : {}) }) },
+    );
+  clearGlossaryHistory = (book?: string) =>
+    this.request<GlossaryHistoryView>("/api/glossary/history/clear", {
+      method: "POST",
+      body: JSON.stringify({ ...(book ? { book } : {}) }),
+    });
+
+  library = () => this.request<{ books: BookCard[]; library_dir: string }>("/api/library");
+  deleteBook = (bookId: string) =>
+    this.request<{ deleted: string; removed: string[]; books: BookCard[]; library_dir: string }>(
+      `/api/library/book/${encodeURIComponent(bookId)}`,
+      { method: "DELETE" },
+    );
+  importPaths = (paths: string[], bookId?: string) =>
+    this.request<{ imported: string[]; skipped: string[]; errors: string[]; selected_path?: string }>("/api/library/import", {
+      method: "POST",
+      body: JSON.stringify({ paths, ...(bookId ? { book_id: bookId } : {}) }),
+    });
+  importFiles = (files: Array<{ name: string; data_base64: string }>, bookId?: string) =>
+    this.request<{ imported: string[]; skipped: string[]; errors: string[]; selected_path?: string }>("/api/library/import", {
+      method: "POST",
+      body: JSON.stringify({ files, ...(bookId ? { book_id: bookId } : {}) }),
+    });
+
+  jobs = () => this.request<JobsSnapshot>("/api/jobs");
+  submitJob = (kind: string, inputs: string[], params: Record<string, unknown> = {}) =>
+    this.request<JobInfo>("/api/jobs", { method: "POST", body: JSON.stringify({ kind, inputs, params }) });
+  stopJob = (jobId?: string, force = false) =>
+    this.request<JobInfo>("/api/jobs/stop", { method: "POST", body: JSON.stringify({ job_id: jobId, force }) });
+  answerJob = (jobId: string, answer: unknown) =>
+    this.request<{ ok: boolean }>(`/api/jobs/${jobId}/answer`, { method: "POST", body: JSON.stringify({ answer }) });
+
+  logs = (params?: {
+    job_id?: string;
+    book?: string;
+    stage?: string;
+    level?: string;
+    search?: string;
+    before_id?: number;
+    after_id?: number;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.job_id) qs.set("job_id", params.job_id);
+    if (params?.book) qs.set("book", params.book);
+    if (params?.stage) qs.set("stage", params.stage);
+    if (params?.level) qs.set("level", params.level);
+    if (params?.search) qs.set("search", params.search);
+    if (params?.before_id != null) qs.set("before_id", String(params.before_id));
+    if (params?.after_id != null) qs.set("after_id", String(params.after_id));
+    if (params?.limit != null) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return this.request<LogsResponse>(`/api/logs${q ? `?${q}` : ""}`);
+  };
+  exportLogsUrl = (params?: { job_id?: string; stage?: string; level?: string; search?: string }) => {
+    const qs = new URLSearchParams({ token: this.conn.token });
+    if (params?.job_id) qs.set("job_id", params.job_id);
+    if (params?.stage) qs.set("stage", params.stage);
+    if (params?.level) qs.set("level", params.level);
+    if (params?.search) qs.set("search", params.search);
+    return `${this.conn.baseUrl}/api/logs/export?${qs.toString()}`;
+  };
+  clearLogs = (jobId?: string) =>
+    this.request<{ ok: boolean; deleted: number }>("/api/logs/clear", {
+      method: "POST",
+      body: JSON.stringify(jobId ? { job_id: jobId } : {}),
+    });
+  directText = (text: string, systemPrompt?: string) =>
+    this.request<DirectTextResult>("/api/translate/text", {
+      method: "POST",
+      body: JSON.stringify({ text, ...(systemPrompt ? { system_prompt: systemPrompt } : {}) }),
+    });
+
+  glossary = (path?: string, book?: string) => {
+    const qs = new URLSearchParams();
+    if (path) qs.set("path", path);
+    if (book) qs.set("book", book);
+    const q = qs.toString();
+    return this.request<GlossaryData>(`/api/glossary${q ? `?${q}` : ""}`);
+  };
+  patchGlossaryEntry = (ref: number | string, fields: Record<string, unknown>, path?: string) =>
+    this.request<GlossaryData>("/api/glossary/entry", { method: "PATCH", body: JSON.stringify({ ref, fields, path }) });
+  addGlossaryEntry = (entry: Record<string, unknown>, path?: string) =>
+    this.request<GlossaryData>("/api/glossary/entry", { method: "POST", body: JSON.stringify({ entry, path }) });
+  deleteGlossaryEntries = (refs: Array<number | string>, path?: string) =>
+    this.request<GlossaryData>("/api/glossary/delete", { method: "POST", body: JSON.stringify({ refs, path }) });
+  deduplicateGlossary = (path?: string) =>
+    this.request<GlossaryData>("/api/glossary/deduplicate", { method: "POST", body: JSON.stringify({ path }) });
+  replaceGlossary = (payload: {
+    path?: string;
+    find: string;
+    replace: string;
+    field?: "translation" | "source" | "category" | "note" | "all";
+    is_regex?: boolean;
+    case_sensitive?: boolean;
+  }) =>
+    this.request<GlossaryData & { replaced?: number }>("/api/glossary/replace", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  resetGlossary = (path?: string, progressOnly = false) =>
+    this.request<GlossaryData>("/api/glossary/reset", {
+      method: "POST",
+      body: JSON.stringify({ path, progress_only: progressOnly }),
+    });
+
+  qaChapters = (folder?: string) =>
+    this.request<QaChaptersResponse>(`/api/qa/chapters${folder ? `?folder=${encodeURIComponent(folder)}` : ""}`);
+  qaDiff = (chapter: string, folder?: string, strictTerms = false) => {
+    const qs = new URLSearchParams({ chapter });
+    if (folder) qs.set("folder", folder);
+    if (strictTerms) qs.set("strict_terms", "1");
+    return this.request<QaDiffData>(`/api/qa/diff?${qs.toString()}`);
+  };
+  qaFix = (
+    chapter: string,
+    paragraph: number,
+    newText: string,
+    folder?: string,
+    trEnd?: number,
+    strictTerms = false,
+  ) =>
+    this.request<QaDiffData>("/api/qa/fix", {
+      method: "POST",
+      body: JSON.stringify({
+        chapter,
+        paragraph,
+        tr_end: trEnd ?? paragraph,
+        new_text: newText,
+        folder,
+        strict_terms: strictTerms,
+      }),
+    });
+  qaAllowAlias = (
+    chapter: string,
+    source: string,
+    alias: string,
+    folder?: string,
+    strictTerms = false,
+  ) =>
+    this.request<QaDiffData>("/api/qa/allow_alias", {
+      method: "POST",
+      body: JSON.stringify({ chapter, source, alias, folder, strict_terms: strictTerms }),
+    });
+
+  epubPreview = (chapter = 0, folder?: string, source?: "translated" | "original") => {
+    const qs = new URLSearchParams({ chapter: String(chapter) });
+    if (folder) qs.set("folder", folder);
+    if (source) qs.set("source", source);
+    return this.request<EpubPreviewData>(`/api/epub/preview?${qs.toString()}`);
+  };
+  epubValidate = (folder?: string) =>
+    this.request<{ valid: boolean; results: string[] }>("/api/epub/validate", { method: "POST", body: JSON.stringify({ folder }) });
+
+  mangaPages = (folder?: string) =>
+    this.request<MangaPagesData>(`/api/manga/pages${folder ? `?folder=${encodeURIComponent(folder)}` : ""}`);
+  saveMangaTranslation = (pagePath: string, translation: string) =>
+    this.request<{ ok: boolean; translation: string }>("/api/manga/save_translation", {
+      method: "POST",
+      body: JSON.stringify({ path: pagePath, translation }),
+    });
+  translateMangaPage = (pagePath: string, folder?: string) =>
+    this.request<{ ok: boolean; translation: string; bubbles?: MangaBubble[] }>("/api/manga/translate_page", {
+      method: "POST",
+      body: JSON.stringify({ path: pagePath, folder }),
+    });
+  mangaModels = () => this.request<MangaModelsView>("/api/manga/models");
+  downloadMangaModel = (id: string) =>
+    this.request<MangaModelsView>("/api/manga/models/download", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    });
+  deleteMangaModel = (id: string) =>
+    this.request<MangaModelsView>(`/api/manga/models/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+}

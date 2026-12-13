@@ -163,6 +163,9 @@ class UpdateCoreMixin:
     #: The Flet app's desktop builds (X_Glossarion_Flet_Mini_v<ver>_<platform>, build-flet-mini.yml) update
     #: through the Flet app's own updater (mobile services/updates.py), never through the PySide one.
     FLET_MINI_MARKER = 'flet_mini'
+    #: Glossarion Rust (experimental, rust/ + build-rust.yml: R_Glossarion_Rust_v<ver>_<platform>) updates
+    #: through its own in-app updater, never through the PySide one.
+    RUST_MARKER = 'glossarion_rust'
 
     @classmethod
     def _is_flet_mini_asset(cls, asset_name: str) -> bool:
@@ -170,11 +173,18 @@ class UpdateCoreMixin:
         return cls.FLET_MINI_MARKER in normalised
 
     @classmethod
+    def _is_rust_asset(cls, asset_name: str) -> bool:
+        normalised = re.sub(r'[\s.\-]+', '_', os.path.basename(str(asset_name or '')).lower())
+        return cls.RUST_MARKER in normalised or normalised.startswith('r_glossarion')
+
+    @classmethod
     def _installable_asset_name(cls, asset_name: str) -> bool:
-        """A PySide desktop installer or package: an installable suffix, never a Flet Mini file, and a
-        .zip only for Linux (the Windows Structured zip and other zips are not installers)."""
+        """A PySide desktop installer or package: an installable suffix, never a Flet Mini or Glossarion Rust
+        file, and a .zip only for Linux (the Windows Structured zip and other zips are not installers)."""
         name_lower = str(asset_name or '').lower()
         if not name_lower.endswith(cls.INSTALLABLE_SUFFIXES) or cls._is_flet_mini_asset(asset_name):
+            return False
+        if cls._is_rust_asset(asset_name):
             return False
         if name_lower.endswith('.zip') and cls._asset_platform(asset_name) != 'linux':
             return False

@@ -1,0 +1,52 @@
+pub mod config;
+pub mod db;
+pub mod epub;
+pub mod epub_compiler;
+pub mod glossary;
+pub mod glossary_history;
+pub mod profiles;
+pub mod progress;
+pub mod sdlxliff;
+pub mod srt;
+pub mod taxonomy;
+pub mod txt;
+
+use std::path::{Path, PathBuf};
+
+/// Canonical filesystem layout for a Glossarion engine instance.
+#[derive(Debug, Clone)]
+pub struct EnginePaths {
+    pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub providers_dir: PathBuf,
+    pub library_dir: PathBuf,
+    pub backups_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub payloads_dir: PathBuf,
+}
+
+impl EnginePaths {
+    pub fn new(data_dir: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let root = data_dir.as_ref().to_path_buf();
+        let providers_dir = root.join("providers");
+        let library_dir = root.join("library");
+        let backups_dir = root.join("backups");
+        let logs_dir = root.join("logs");
+        let payloads_dir = root.join("payloads");
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(&providers_dir)?;
+        std::fs::create_dir_all(&library_dir)?;
+        std::fs::create_dir_all(&backups_dir)?;
+        std::fs::create_dir_all(&logs_dir)?;
+        std::fs::create_dir_all(&payloads_dir)?;
+        Ok(Self {
+            db_path: root.join("glossarion.db"),
+            data_dir: root,
+            providers_dir,
+            library_dir,
+            backups_dir,
+            logs_dir,
+            payloads_dir,
+        })
+    }
+}

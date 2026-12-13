@@ -1,0 +1,21 @@
+id = "opera"
+name = "Opera (Aria)"
+adapter = "opera"
+base_url = "https://composer.opera-api.com/api/v2/a-chat"
+models_endpoint = ""
+api_key_header = "Authorization"
+api_key_prefix = "Bearer "
+supports_streaming = true
+supports_reasoning = true
+default_models = ["opera", "opera-think"]
+route_prefixes = ["search/opera-think", "search/opera"]
+model_prefix = "search"
+poll_models = false
+requires_api_key = false
+enabled = true
+
+[auth]
+kind = "opera_cdp"
+opera_extension_id = "jifbgnmbgbdiedhdecealmlgmekpagde"
+opera_binary_env = "OPERA_ARIA_BINARY"
+token_file = "opera_tokens.json"

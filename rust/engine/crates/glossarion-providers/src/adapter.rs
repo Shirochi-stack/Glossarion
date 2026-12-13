@@ -1,0 +1,1594 @@
+use crate::manifest::{AdapterKind, ProviderManifest};
+use crate::stream_guards::{
+    extract_thinking_and_content, parse_retry_after, InlineThinkParser, RepetitionWatch,
+};
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use futures::StreamExt;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum StreamDelta {
+    Content(String),
+    Thinking(String),
+    Status(String),
+}
+
+pub type StreamCallback = Arc<dyn Fn(StreamDelta) + Send + Sync>;
+
+#[derive(Debug, Clone, Default)]
+pub struct CompletionRequest {
+    pub model: String,
+    pub api_key: String,
+    pub base_url_override: Option<String>,
+    pub system_prompt: String,
+    pub messages: Vec<ChatMessage>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub max_tokens: Option<u32>,
+    pub reasoning_effort: Option<String>,
+    pub thinking_budget: Option<u32>,
+    pub logit_bias: Option<Map<String, Value>>,
+    pub assistant_prefill: Option<String>,
+    pub stream: bool,
+    pub stop_sequences: Option<Vec<String>>,
+    pub frequency_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub extra_params: Option<Map<String, Value>>,
+    pub read_timeout_secs: Option<u64>,
+    pub enable_repetition_watch: bool,
+}
+
+/// Reserved top-level keys that per-key `request_parameters` must never overwrite.
+const RESERVED_REQUEST_PARAMS: &[&str] = &[
+    "model",
+    "messages",
+    "contents",
+    "system",
+    "systemInstruction",
+    "stream",
+    "stream_options",
+    "api_key",
+    "authorization",
+];
+
+fn merge_extra_params(body: &mut Value, extra: Option<&Map<String, Value>>) {
+    let Some(extra_map) = extra else {
+        return;
+    };
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    for (k, v) in extra_map {
+        if RESERVED_REQUEST_PARAMS
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(k))
+        {
+            continue;
+        }
+        obj.insert(k.clone(), v.clone());
+    }
+}
+
+/// Safe, case-insensitive thinking tag + markdown fence stripper (never truncates unclosed tags).
+pub fn strip_thinking_tags(raw: &str) -> String {
+    extract_thinking_and_content(raw).0
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompletionResponse {
+    pub text: String,
+    #[serde(default)]
+    pub thinking_text: String,
+    #[serde(default)]
+    pub raw_text: String,
+    pub model: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+    pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub ttft_ms: Option<u64>,
+    #[serde(default)]
+    pub was_streamed: bool,
+    #[serde(default)]
+    pub forced_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelEntry {
+    pub id: String,
+    pub provider: String,
+    pub polled: bool,
+}
+
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse>;
+
+    async fn complete_stream(
+        &self,
+        req: CompletionRequest,
+        _on_delta: Option<StreamCallback>,
+    ) -> Result<CompletionResponse> {
+        self.complete(req).await
+    }
+
+    async fn list_models(
+        &self,
+        api_key: &str,
+        base_url_override: Option<&str>,
+    ) -> Result<Vec<ModelEntry>>;
+}
+
+static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+static SHARED_AUTH_CLIENT: OnceLock<Client> = OnceLock::new();
+static TEMP_REJECTED_MODELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn temp_rejected_cache() -> &'static Mutex<HashSet<String>> {
+    TEMP_REJECTED_MODELS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_temp_rejected(model: &str) -> bool {
+    let lc = model.to_ascii_lowercase();
+    // Known models that reject temperature/top_p (Legacy temperature_compatibility.py)
+    if lc.starts_with("o1")
+        || lc.starts_with("o3")
+        || lc.starts_with("o4")
+        || lc.starts_with("gpt-5")
+        || lc.contains("claude-opus-4-7")
+        || lc.contains("claude-opus-4.7")
+        || lc.contains("claude-opus-4-8")
+        || lc.contains("claude-sonnet-5")
+        || lc.contains("claude-haiku-5")
+        || lc.contains("claude-fable-5")
+        || lc.contains("claude-mythos")
+    {
+        return true;
+    }
+    temp_rejected_cache()
+        .lock()
+        .map(|s| s.contains(&lc))
+        .unwrap_or(false)
+}
+
+fn mark_temp_rejected(model: &str) {
+    if let Ok(mut s) = temp_rejected_cache().lock() {
+        s.insert(model.to_ascii_lowercase());
+    }
+}
+
+fn claude_uses_adaptive_thinking(model: &str) -> bool {
+    let lc = model.to_ascii_lowercase();
+    lc.contains("opus-4-7")
+        || lc.contains("opus-4.7")
+        || lc.contains("opus-4-8")
+        || lc.contains("sonnet-5")
+        || lc.contains("fable-5")
+        || lc.contains("mythos")
+}
+
+/// Shared connection-pooled HTTP client for LLM completions (generous timeout for long streaming).
+pub fn shared_http_client() -> Client {
+    SHARED_HTTP_CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(600))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .build()
+                .expect("Failed to build shared reqwest client")
+        })
+        .clone()
+}
+
+/// Shared connection-pooled HTTP client for OAuth / CDP / control requests (60s timeout).
+pub fn shared_auth_client() -> Client {
+    SHARED_AUTH_CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(60))
+                .pool_idle_timeout(Duration::from_secs(60))
+                .build()
+                .expect("Failed to build shared auth reqwest client")
+        })
+        .clone()
+}
+
+pub fn build_adapter(manifest: ProviderManifest) -> Box<dyn ModelProvider> {
+    let client = shared_http_client();
+    match manifest.adapter {
+        AdapterKind::OpenaiCompatible => Box::new(OpenAiCompatibleAdapter { manifest, client }),
+        AdapterKind::Anthropic => Box::new(AnthropicNativeAdapter { manifest, client }),
+        AdapterKind::Gemini => Box::new(GeminiNativeAdapter { manifest, client }),
+        AdapterKind::AuthClaude => {
+            Box::new(crate::adapter_authcd::AuthClaudeAdapter { manifest, client })
+        }
+        AdapterKind::AuthGem => {
+            Box::new(crate::adapter_authgem::AuthGemAdapter { manifest })
+        }
+        AdapterKind::AuthGpt => {
+            Box::new(crate::adapter_authgpt::AuthGptAdapter { manifest, client })
+        }
+        AdapterKind::AuthNd => Box::new(crate::adapter_authnd::AuthNdAdapter { manifest, client }),
+        AdapterKind::Opera => {
+            Box::new(crate::adapter_search_opera::OperaAdapter { manifest, client })
+        }
+        AdapterKind::GoogleTranslateFree => Box::new(
+            crate::adapter_google_translate_free::GoogleTranslateFreeAdapter { manifest, client },
+        ),
+    }
+}
+
+fn format_http_error(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    raw_body: &str,
+) -> anyhow::Error {
+    let val: Value = serde_json::from_str(raw_body).unwrap_or(Value::Null);
+    let msg = val
+        .pointer("/error/message")
+        .or_else(|| val.pointer("/message"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| raw_body.chars().take(600).collect());
+    let ra = parse_retry_after(headers, raw_body)
+        .map(|s| format!(" (retry_after={s}s)"))
+        .unwrap_or_default();
+    anyhow!("HTTP {status}: {msg}{ra}")
+}
+
+// ---------------------------------------------------------------------------
+// 1. OpenAI-Compatible Adapter (OpenAI, OpenRouter, LiteRouter, DeepSeek, NVIDIA, Ollama, Custom)
+// ---------------------------------------------------------------------------
+pub struct OpenAiCompatibleAdapter {
+    manifest: ProviderManifest,
+    client: Client,
+}
+
+impl OpenAiCompatibleAdapter {
+    fn build_request_body(&self, req: &CompletionRequest, stream: bool, allow_temp: bool) -> Value {
+        let mut msgs = Vec::new();
+        if !req.system_prompt.trim().is_empty() {
+            msgs.push(json!({ "role": "system", "content": req.system_prompt }));
+        }
+        for m in &req.messages {
+            msgs.push(json!({ "role": m.role, "content": m.content }));
+        }
+        if let Some(prefill) = req
+            .assistant_prefill
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            msgs.push(json!({ "role": "assistant", "content": prefill }));
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "messages": msgs,
+        });
+        if stream {
+            body["stream"] = json!(true);
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+
+        let model_lc = req.model.to_ascii_lowercase();
+        let is_reasoning_family = model_lc.starts_with("o1")
+            || model_lc.starts_with("o3")
+            || model_lc.starts_with("o4")
+            || model_lc.starts_with("gpt-5");
+
+        if allow_temp && !is_temp_rejected(&req.model) {
+            if let Some(t) = req.temperature {
+                body["temperature"] = json!(t);
+            }
+            if let Some(tp) = req.top_p {
+                body["top_p"] = json!(tp);
+            }
+            if let Some(ref lb) = req.logit_bias {
+                if !lb.is_empty() {
+                    body["logit_bias"] = Value::Object(lb.clone());
+                }
+            }
+        }
+        if let Some(fp) = req.frequency_penalty {
+            body["frequency_penalty"] = json!(fp);
+        }
+        if let Some(pp) = req.presence_penalty {
+            body["presence_penalty"] = json!(pp);
+        }
+        if let Some(ref stops) = req.stop_sequences {
+            if !stops.is_empty() {
+                body["stop"] = json!(stops);
+            }
+        }
+        if let Some(max) = req.max_tokens {
+            if is_reasoning_family && self.manifest.id == "openai" {
+                body["max_completion_tokens"] = json!(max);
+            } else {
+                body["max_tokens"] = json!(max);
+            }
+        }
+        if let Some(budget) = req.thinking_budget.filter(|&b| b > 0) {
+            if self.manifest.id == "openrouter" {
+                body["reasoning"] = json!({ "max_tokens": budget });
+            }
+        }
+        if let Some(effort) = req.reasoning_effort.as_deref().map(str::trim) {
+            if !effort.is_empty() && !effort.eq_ignore_ascii_case("off") {
+                if self.manifest.id == "openrouter" && body.get("reasoning").is_none() {
+                    body["reasoning"] = json!({ "effort": effort });
+                } else if !effort.eq_ignore_ascii_case("none") || is_reasoning_family {
+                    body["reasoning_effort"] = json!(effort);
+                }
+            }
+        }
+        merge_extra_params(&mut body, req.extra_params.as_ref());
+        body
+    }
+
+    async fn send_once(
+        &self,
+        req: &CompletionRequest,
+        stream: bool,
+        allow_temp: bool,
+        on_delta: Option<&StreamCallback>,
+    ) -> Result<CompletionResponse> {
+        let base = req
+            .base_url_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.manifest.base_url)
+            .trim_end_matches('/');
+        let url = format!("{base}/chat/completions");
+        let body = self.build_request_body(req, stream, allow_temp);
+
+        let mut builder = self.client.post(&url).json(&body);
+        if let Some(timeout_s) = req.read_timeout_secs.filter(|&s| s > 0) {
+            builder = builder.timeout(Duration::from_secs(timeout_s));
+        }
+        if !req.api_key.is_empty() {
+            builder = builder.header(
+                &self.manifest.api_key_header,
+                format!("{}{}", self.manifest.api_key_prefix, req.api_key),
+            );
+        }
+        for (k, v) in &self.manifest.extra_headers {
+            builder = builder.header(k, v);
+        }
+
+        let t0 = Instant::now();
+        let resp = builder.send().await?;
+        let header_wait = t0.elapsed().as_secs_f64();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if let Some(ref cb) = on_delta {
+            cb(StreamDelta::Status(format!(
+                "🌐 HTTP Request: POST {url} \"HTTP/1.1 {} {}\"",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("")
+            )));
+            if status.is_success() && req.stream {
+                cb(StreamDelta::Status(format!(
+                    "⏳ Response headers received in {header_wait:.1}s; waiting for first token"
+                )));
+            }
+        }
+
+        if !status.is_success() {
+            let raw_body = resp.text().await.unwrap_or_default();
+            return Err(format_http_error(status, &headers, &raw_body));
+        }
+
+        // Check if server actually returned SSE (some proxies return JSON even when stream=true)
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !stream || content_type.contains("application/json") {
+            let raw_body = resp.text().await?;
+            let val: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+            let raw_text = val
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let reasoning_field = val
+                .pointer("/choices/0/message/reasoning_content")
+                .or_else(|| val.pointer("/choices/0/message/reasoning"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let (text, inline_think) = extract_thinking_and_content(raw_text);
+            let thinking_text = if !reasoning_field.is_empty() {
+                reasoning_field.to_string()
+            } else {
+                inline_think
+            };
+            if let Some(cb) = on_delta {
+                if !thinking_text.is_empty() {
+                    cb(StreamDelta::Thinking(thinking_text.clone()));
+                }
+                if !text.is_empty() {
+                    cb(StreamDelta::Content(text.clone()));
+                }
+            }
+            return Ok(CompletionResponse {
+                text,
+                thinking_text,
+                raw_text: raw_text.to_string(),
+                model: val
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.model)
+                    .to_string(),
+                input_tokens: val.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()),
+                output_tokens: val
+                    .pointer("/usage/completion_tokens")
+                    .and_then(|v| v.as_u64()),
+                reasoning_tokens: val
+                    .pointer("/usage/completion_tokens_details/reasoning_tokens")
+                    .or_else(|| val.pointer("/usage/reasoning_tokens"))
+                    .and_then(|v| v.as_u64()),
+                cached_tokens: val
+                    .pointer("/usage/prompt_tokens_details/cached_tokens")
+                    .or_else(|| val.pointer("/usage/prompt_cache_hit_tokens"))
+                    .and_then(|v| v.as_u64()),
+                finish_reason: val
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                ttft_ms: Some(t0.elapsed().as_millis() as u64),
+                was_streamed: false,
+                forced_truncated: false,
+            });
+        }
+
+        // True incremental SSE streaming
+        let mut byte_stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut content_acc = String::new();
+        let mut thinking_acc = String::new();
+        let mut raw_acc = String::new();
+        let mut model_out = req.model.clone();
+        let mut finish_reason: Option<String> = None;
+        let mut input_tokens = None;
+        let mut output_tokens = None;
+        let mut reasoning_tokens = None;
+        let mut cached_tokens = None;
+        let mut ttft_ms: Option<u64> = None;
+        let mut forced_truncated = false;
+        let mut think_parser = InlineThinkParser::default();
+        let mut rep_watch = req
+            .enable_repetition_watch
+            .then(|| RepetitionWatch::new(3, 3.0));
+        let chunk_timeout =
+            Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
+
+        'outer: loop {
+            let next_chunk = tokio::time::timeout(chunk_timeout, byte_stream.next()).await;
+            let chunk_opt = match next_chunk {
+                Ok(opt) => opt,
+                Err(_) => {
+                    return Err(anyhow!(
+                        "Stream stalled (no data received for {}s)",
+                        chunk_timeout.as_secs()
+                    ));
+                }
+            };
+            let Some(chunk_res) = chunk_opt else {
+                break;
+            };
+            let bytes = chunk_res?;
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(nl) = line_buf.find('\n') {
+                let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
+                line_buf.drain(..=nl);
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() || trimmed.starts_with(':') {
+                    continue;
+                }
+                let Some(data) = trimmed.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if data == "[DONE]" {
+                    break 'outer;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
+                    if !m.is_empty() {
+                        model_out = m.to_string();
+                    }
+                }
+                if let Some(u) = val.get("usage").filter(|v| v.is_object()) {
+                    input_tokens = u
+                        .get("prompt_tokens")
+                        .and_then(|v| v.as_u64())
+                        .or(input_tokens);
+                    output_tokens = u
+                        .get("completion_tokens")
+                        .and_then(|v| v.as_u64())
+                        .or(output_tokens);
+                    reasoning_tokens = u
+                        .pointer("/completion_tokens_details/reasoning_tokens")
+                        .or_else(|| u.get("reasoning_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .or(reasoning_tokens);
+                    cached_tokens = u
+                        .pointer("/prompt_tokens_details/cached_tokens")
+                        .or_else(|| u.get("prompt_cache_hit_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .or(cached_tokens);
+                }
+                if let Some(choice) = val.pointer("/choices/0") {
+                    if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                        if !fr.is_empty() {
+                            finish_reason = Some(fr.to_string());
+                        }
+                    }
+                    if let Some(delta) = choice.get("delta") {
+                        // Explicit reasoning field (DeepSeek / OpenRouter / vLLM)
+                        if let Some(r) = delta
+                            .get("reasoning_content")
+                            .or_else(|| delta.get("reasoning"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if !r.is_empty() {
+                                if ttft_ms.is_none() {
+                                    let ms = t0.elapsed().as_millis() as u64;
+                                    ttft_ms = Some(ms);
+                                    if let Some(cb) = on_delta {
+                                        cb(StreamDelta::Status(format!(
+                                            "📡 First token received in {:.1}s, streaming…",
+                                            ms as f64 / 1000.0
+                                        )));
+                                    }
+                                }
+                                thinking_acc.push_str(r);
+                                if let Some(cb) = on_delta {
+                                    cb(StreamDelta::Thinking(r.to_string()));
+                                }
+                            }
+                        }
+                        if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                            if !c.is_empty() {
+                                if ttft_ms.is_none() {
+                                    let ms = t0.elapsed().as_millis() as u64;
+                                    ttft_ms = Some(ms);
+                                    if let Some(cb) = on_delta {
+                                        cb(StreamDelta::Status(format!(
+                                            "📡 First token received in {:.1}s, streaming…",
+                                            ms as f64 / 1000.0
+                                        )));
+                                    }
+                                }
+                                raw_acc.push_str(c);
+                                let (c_part, t_part) = think_parser.push(c);
+                                if !t_part.is_empty() {
+                                    thinking_acc.push_str(&t_part);
+                                    if let Some(cb) = on_delta {
+                                        cb(StreamDelta::Thinking(t_part));
+                                    }
+                                }
+                                if !c_part.is_empty() {
+                                    content_acc.push_str(&c_part);
+                                    if let Some(cb) = on_delta {
+                                        cb(StreamDelta::Content(c_part.clone()));
+                                    }
+                                    if let Some(ref mut rw) = rep_watch {
+                                        if rw.observe(&c_part).is_some() {
+                                            forced_truncated = true;
+                                            finish_reason = Some("length".into());
+                                            break 'outer;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (rem_c, rem_t) = think_parser.flush();
+        if !rem_t.is_empty() {
+            thinking_acc.push_str(&rem_t);
+            if let Some(cb) = on_delta {
+                cb(StreamDelta::Thinking(rem_t));
+            }
+        }
+        if !rem_c.is_empty() {
+            content_acc.push_str(&rem_c);
+            if let Some(cb) = on_delta {
+                cb(StreamDelta::Content(rem_c));
+            }
+        }
+
+        let text = extract_thinking_and_content(&content_acc).0;
+        Ok(CompletionResponse {
+            text,
+            thinking_text: thinking_acc,
+            raw_text: raw_acc,
+            model: model_out,
+            input_tokens,
+            output_tokens,
+            reasoning_tokens,
+            cached_tokens,
+            finish_reason,
+            ttft_ms,
+            was_streamed: true,
+            forced_truncated,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAiCompatibleAdapter {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
+        self.complete_stream(req, None).await
+    }
+
+    async fn complete_stream(
+        &self,
+        req: CompletionRequest,
+        on_delta: Option<StreamCallback>,
+    ) -> Result<CompletionResponse> {
+        let want_stream = req.stream;
+        match self
+            .send_once(&req, want_stream, true, on_delta.as_ref())
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(e) => {
+                let msg = e.to_string().to_ascii_lowercase();
+                if msg.contains("http 400")
+                    && (msg.contains("temperature") || msg.contains("top_p"))
+                {
+                    mark_temp_rejected(&req.model);
+                    if let Some(cb) = on_delta.as_ref() {
+                        cb(StreamDelta::Status(format!(
+                            "⚠️ Provider rejected temperature/top_p for {}; caching and retrying without sampling controls",
+                            req.model
+                        )));
+                    }
+                    return self
+                        .send_once(&req, want_stream, false, on_delta.as_ref())
+                        .await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn list_models(
+        &self,
+        api_key: &str,
+        base_url_override: Option<&str>,
+    ) -> Result<Vec<ModelEntry>> {
+        let base = base_url_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.manifest.base_url)
+            .trim_end_matches('/');
+        let url = format!("{base}{}", self.manifest.models_endpoint);
+
+        let mut builder = self.client.get(&url);
+        if !api_key.is_empty() {
+            builder = builder.header(
+                &self.manifest.api_key_header,
+                format!("{}{}", self.manifest.api_key_prefix, api_key),
+            );
+        }
+        for (k, v) in &self.manifest.extra_headers {
+            builder = builder.header(k, v);
+        }
+
+        let resp = builder.send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "HTTP {} polling {}",
+                resp.status(),
+                self.manifest.id
+            ));
+        }
+        let val: Value = resp.json().await?;
+        let arr = val
+            .get("data")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                out.push(ModelEntry {
+                    id: format!("{}/{}", self.manifest.id, id),
+                    provider: self.manifest.id.clone(),
+                    polled: true,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Anthropic Native Adapter (/v1/messages) — True SSE + Claude 4.7+/5+ Compat
+// ---------------------------------------------------------------------------
+pub struct AnthropicNativeAdapter {
+    manifest: ProviderManifest,
+    client: Client,
+}
+
+impl AnthropicNativeAdapter {
+    fn build_request_body(&self, req: &CompletionRequest, stream: bool, allow_temp: bool) -> Value {
+        // Merge consecutive same-role messages so Anthropic never rejects role alternation
+        let mut msgs: Vec<Value> = Vec::new();
+        for m in &req.messages {
+            let role = if m.role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            if let Some(last) = msgs.last_mut() {
+                if last.get("role").and_then(|r| r.as_str()) == Some(role) {
+                    if let Some(prev) = last.get("content").and_then(|c| c.as_str()) {
+                        let merged = format!("{prev}\n\n{}", m.content);
+                        last["content"] = json!(merged);
+                        continue;
+                    }
+                }
+            }
+            msgs.push(json!({ "role": role, "content": m.content }));
+        }
+        if let Some(prefill) = req
+            .assistant_prefill
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            msgs.push(json!({ "role": "assistant", "content": prefill }));
+        }
+
+        let mut max_tok = req.max_tokens.unwrap_or(8192);
+        let adaptive = claude_uses_adaptive_thinking(&req.model);
+        let has_thinking = req.thinking_budget.filter(|&b| b >= 1024).is_some()
+            || (adaptive
+                && req
+                    .reasoning_effort
+                    .as_deref()
+                    .map(|e| !matches!(e.trim().to_ascii_lowercase().as_str(), "" | "off" | "none"))
+                    .unwrap_or(false));
+
+        if let Some(budget) = req.thinking_budget.filter(|&b| b >= 1024) {
+            if max_tok <= budget {
+                max_tok = budget + 4096;
+            }
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "max_tokens": max_tok,
+            "messages": msgs,
+        });
+        if stream {
+            body["stream"] = json!(true);
+        }
+        if !req.system_prompt.trim().is_empty() {
+            body["system"] = json!(req.system_prompt);
+        }
+        if let Some(ref stops) = req.stop_sequences {
+            if !stops.is_empty() {
+                body["stop_sequences"] = json!(stops);
+            }
+        }
+        if has_thinking {
+            if adaptive {
+                body["thinking"] = json!({ "type": "adaptive" });
+                if let Some(effort) = req.reasoning_effort.as_deref().map(str::trim).filter(|s| {
+                    !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "off" | "none")
+                }) {
+                    body["output_config"] = json!({ "effort": effort });
+                }
+            } else if let Some(budget) = req.thinking_budget.filter(|&b| b >= 1024) {
+                body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+            }
+        } else if allow_temp && !is_temp_rejected(&req.model) {
+            if let Some(t) = req.temperature {
+                body["temperature"] = json!(t);
+            }
+            if let Some(tp) = req.top_p {
+                body["top_p"] = json!(tp);
+            }
+            if let Some(tk) = req.top_k {
+                body["top_k"] = json!(tk);
+            }
+        }
+        merge_extra_params(&mut body, req.extra_params.as_ref());
+        body
+    }
+
+    async fn send_once(
+        &self,
+        req: &CompletionRequest,
+        stream: bool,
+        allow_temp: bool,
+        on_delta: Option<&StreamCallback>,
+    ) -> Result<CompletionResponse> {
+        let base = req
+            .base_url_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.manifest.base_url)
+            .trim_end_matches('/');
+        let url = format!("{base}/messages");
+        let body = self.build_request_body(req, stream, allow_temp);
+
+        let mut builder = self
+            .client
+            .post(&url)
+            .header("x-api-key", &req.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if let Some(timeout_s) = req.read_timeout_secs.filter(|&s| s > 0) {
+            builder = builder.timeout(Duration::from_secs(timeout_s));
+        }
+        for (k, v) in &self.manifest.extra_headers {
+            builder = builder.header(k, v);
+        }
+
+        let t0 = Instant::now();
+        let resp = builder.send().await?;
+        let header_wait = t0.elapsed().as_secs_f64();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if let Some(ref cb) = on_delta {
+            cb(StreamDelta::Status(format!(
+                "🌐 HTTP Request: POST {url} \"HTTP/1.1 {} {}\"",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("")
+            )));
+            if status.is_success() && req.stream {
+                cb(StreamDelta::Status(format!(
+                    "⏳ Response headers received in {header_wait:.1}s; waiting for first token"
+                )));
+            }
+        }
+
+        if !status.is_success() {
+            let raw_body = resp.text().await.unwrap_or_default();
+            return Err(format_http_error(status, &headers, &raw_body));
+        }
+
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !stream || content_type.contains("application/json") {
+            let raw_body = resp.text().await?;
+            let val: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+            let raw_text = val
+                .get("content")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|blk| blk.get("type").and_then(|t| t.as_str()) != Some("thinking"))
+                        .filter_map(|blk| blk.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("")
+                })
+                .unwrap_or_default();
+            let thinking_text = val
+                .get("content")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|blk| blk.get("type").and_then(|t| t.as_str()) == Some("thinking"))
+                        .filter_map(|blk| blk.get("thinking").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            let (text, inline_think) = extract_thinking_and_content(&raw_text);
+            let final_think = if !thinking_text.is_empty() {
+                thinking_text
+            } else {
+                inline_think
+            };
+            if let Some(cb) = on_delta {
+                if !final_think.is_empty() {
+                    cb(StreamDelta::Thinking(final_think.clone()));
+                }
+                if !text.is_empty() {
+                    cb(StreamDelta::Content(text.clone()));
+                }
+            }
+            let reasoning_tokens = val
+                .pointer("/usage/thinking_tokens")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    (!final_think.is_empty())
+                        .then_some((final_think.chars().count() / 4).max(1) as u64)
+                });
+            return Ok(CompletionResponse {
+                text,
+                thinking_text: final_think,
+                raw_text,
+                model: val
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.model)
+                    .to_string(),
+                input_tokens: val.pointer("/usage/input_tokens").and_then(|v| v.as_u64()),
+                output_tokens: val.pointer("/usage/output_tokens").and_then(|v| v.as_u64()),
+                reasoning_tokens,
+                cached_tokens: val
+                    .pointer("/usage/cache_read_input_tokens")
+                    .and_then(|v| v.as_u64()),
+                finish_reason: val
+                    .get("stop_reason")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                ttft_ms: Some(t0.elapsed().as_millis() as u64),
+                was_streamed: false,
+                forced_truncated: false,
+            });
+        }
+
+        // True Anthropic SSE streaming
+        let mut byte_stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut content_acc = String::new();
+        let mut thinking_acc = String::new();
+        let mut model_out = req.model.clone();
+        let mut finish_reason: Option<String> = None;
+        let mut input_tokens = None;
+        let mut output_tokens = None;
+        let mut cached_tokens = None;
+        let mut ttft_ms: Option<u64> = None;
+        let mut forced_truncated = false;
+        let mut rep_watch = req
+            .enable_repetition_watch
+            .then(|| RepetitionWatch::new(3, 3.0));
+        let chunk_timeout =
+            Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
+
+        'outer: loop {
+            let next_chunk = tokio::time::timeout(chunk_timeout, byte_stream.next()).await;
+            let chunk_opt = match next_chunk {
+                Ok(opt) => opt,
+                Err(_) => {
+                    return Err(anyhow!(
+                        "Anthropic stream stalled for {}s",
+                        chunk_timeout.as_secs()
+                    ));
+                }
+            };
+            let Some(chunk_res) = chunk_opt else {
+                break;
+            };
+            let bytes = chunk_res?;
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(nl) = line_buf.find('\n') {
+                let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
+                line_buf.drain(..=nl);
+                let trimmed = raw_line.trim();
+                let Some(data) = trimmed.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if data == "[DONE]" {
+                    break 'outer;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "message_start" => {
+                        if let Some(m) = val.pointer("/message/model").and_then(|v| v.as_str()) {
+                            model_out = m.to_string();
+                        }
+                        input_tokens = val
+                            .pointer("/message/usage/input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .or(input_tokens);
+                        cached_tokens = val
+                            .pointer("/message/usage/cache_read_input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .or(cached_tokens);
+                    }
+                    "content_block_delta" => {
+                        if let Some(delta) = val.get("delta") {
+                            let dtype = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            if dtype == "thinking_delta" {
+                                if let Some(t) = delta.get("thinking").and_then(|v| v.as_str()) {
+                                    if !t.is_empty() {
+                                        if ttft_ms.is_none() {
+                                            let ms = t0.elapsed().as_millis() as u64;
+                                            ttft_ms = Some(ms);
+                                            if let Some(cb) = on_delta {
+                                                cb(StreamDelta::Status(format!(
+                                                    "📡 First token received in {:.1}s, streaming…",
+                                                    ms as f64 / 1000.0
+                                                )));
+                                            }
+                                        }
+                                        thinking_acc.push_str(t);
+                                        if let Some(cb) = on_delta {
+                                            cb(StreamDelta::Thinking(t.to_string()));
+                                        }
+                                    }
+                                }
+                            } else if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
+                                if !t.is_empty() {
+                                    if ttft_ms.is_none() {
+                                        let ms = t0.elapsed().as_millis() as u64;
+                                        ttft_ms = Some(ms);
+                                        if let Some(cb) = on_delta {
+                                            cb(StreamDelta::Status(format!(
+                                                "📡 First token received in {:.1}s, streaming…",
+                                                ms as f64 / 1000.0
+                                            )));
+                                        }
+                                    }
+                                    content_acc.push_str(t);
+                                    if let Some(cb) = on_delta {
+                                        cb(StreamDelta::Content(t.to_string()));
+                                    }
+                                    if let Some(ref mut rw) = rep_watch {
+                                        if rw.observe(t).is_some() {
+                                            forced_truncated = true;
+                                            finish_reason = Some("max_tokens".into());
+                                            break 'outer;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "message_delta" => {
+                        if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str())
+                        {
+                            finish_reason = Some(sr.to_string());
+                        }
+                        output_tokens = val
+                            .pointer("/usage/output_tokens")
+                            .and_then(|v| v.as_u64())
+                            .or(output_tokens);
+                    }
+                    "message_stop" => break 'outer,
+                    "error" => {
+                        let emsg = val
+                            .pointer("/error/message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Anthropic SSE error");
+                        return Err(anyhow!("Anthropic stream error: {emsg}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let reasoning_tokens =
+            (!thinking_acc.is_empty()).then_some((thinking_acc.chars().count() / 4).max(1) as u64);
+        let text = extract_thinking_and_content(&content_acc).0;
+        Ok(CompletionResponse {
+            text,
+            thinking_text: thinking_acc,
+            raw_text: content_acc,
+            model: model_out,
+            input_tokens,
+            output_tokens,
+            reasoning_tokens,
+            cached_tokens,
+            finish_reason,
+            ttft_ms,
+            was_streamed: true,
+            forced_truncated,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for AnthropicNativeAdapter {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
+        self.complete_stream(req, None).await
+    }
+
+    async fn complete_stream(
+        &self,
+        req: CompletionRequest,
+        on_delta: Option<StreamCallback>,
+    ) -> Result<CompletionResponse> {
+        let want_stream = req.stream;
+        match self
+            .send_once(&req, want_stream, true, on_delta.as_ref())
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(e) => {
+                let msg = e.to_string().to_ascii_lowercase();
+                if msg.contains("http 400")
+                    && (msg.contains("temperature") || msg.contains("top_p"))
+                {
+                    mark_temp_rejected(&req.model);
+                    if let Some(cb) = on_delta.as_ref() {
+                        cb(StreamDelta::Status(format!(
+                            "⚠️ Provider rejected temperature/top_p for {}; caching and retrying without sampling controls",
+                            req.model
+                        )));
+                    }
+                    return self
+                        .send_once(&req, want_stream, false, on_delta.as_ref())
+                        .await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn list_models(
+        &self,
+        api_key: &str,
+        base_url_override: Option<&str>,
+    ) -> Result<Vec<ModelEntry>> {
+        let base = base_url_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.manifest.base_url)
+            .trim_end_matches('/');
+        let url = format!("{base}/models");
+        let resp = self
+            .client
+            .get(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {} polling anthropic", resp.status()));
+        }
+        let val: Value = resp.json().await?;
+        let arr = val
+            .get("data")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(arr
+            .into_iter()
+            .filter_map(|item| {
+                item.get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .map(|id| ModelEntry {
+                id: format!("anthropic/{id}"),
+                provider: "anthropic".into(),
+                polled: true,
+            })
+            .collect())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Gemini Native Adapter (:generateContent / :streamGenerateContent?alt=sse)
+// ---------------------------------------------------------------------------
+pub struct GeminiNativeAdapter {
+    manifest: ProviderManifest,
+    client: Client,
+}
+
+impl GeminiNativeAdapter {
+    fn build_request_body(&self, req: &CompletionRequest) -> Value {
+        let mut contents: Vec<Value> = Vec::new();
+        for m in &req.messages {
+            let role = if m.role == "assistant" {
+                "model"
+            } else {
+                "user"
+            };
+            contents.push(json!({ "role": role, "parts": [{ "text": m.content }] }));
+        }
+        if let Some(prefill) = req
+            .assistant_prefill
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            contents.push(json!({ "role": "model", "parts": [{ "text": prefill }] }));
+        }
+
+        let mut body = json!({ "contents": contents });
+        if !req.system_prompt.trim().is_empty() {
+            body["systemInstruction"] = json!({ "parts": [{ "text": req.system_prompt }] });
+        }
+        let mut gen_cfg = json!({});
+        if let Some(t) = req.temperature {
+            gen_cfg["temperature"] = json!(t);
+        }
+        if let Some(tp) = req.top_p {
+            gen_cfg["topP"] = json!(tp);
+        }
+        if let Some(tk) = req.top_k {
+            gen_cfg["topK"] = json!(tk);
+        }
+        if let Some(max) = req.max_tokens {
+            gen_cfg["maxOutputTokens"] = json!(max);
+        }
+        if let Some(ref stops) = req.stop_sequences {
+            if !stops.is_empty() {
+                gen_cfg["stopSequences"] = json!(stops);
+            }
+        }
+        let mut think_cfg = Map::new();
+        let model_lc = req.model.to_ascii_lowercase();
+        let is_gemini_3 = model_lc.contains("gemini-3");
+        let level_opt = req
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "off" | "none"))
+            .map(|s| {
+                if s.eq_ignore_ascii_case("xhigh") {
+                    "HIGH".to_string()
+                } else {
+                    s.to_ascii_uppercase()
+                }
+            });
+        if is_gemini_3 {
+            // Gemini 3 uses `thinkingLevel` (sending both `thinkingLevel` and `thinkingBudget` is rejected).
+            if let Some(level) = level_opt {
+                think_cfg.insert("thinkingLevel".into(), json!(level));
+            } else if let Some(budget) = req.thinking_budget {
+                think_cfg.insert("thinkingBudget".into(), json!(budget));
+            }
+        } else {
+            if let Some(budget) = req.thinking_budget {
+                think_cfg.insert("thinkingBudget".into(), json!(budget));
+            }
+            if let Some(level) = level_opt {
+                if !think_cfg.contains_key("thinkingBudget") {
+                    think_cfg.insert("thinkingLevel".into(), json!(level));
+                }
+            }
+        }
+        if !think_cfg.is_empty() {
+            think_cfg.insert("includeThoughts".into(), json!(true));
+            gen_cfg["thinkingConfig"] = Value::Object(think_cfg);
+        }
+
+        body["generationConfig"] = gen_cfg;
+        body["safetySettings"] = json!([
+            { "category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE" },
+            { "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" },
+            { "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE" },
+            { "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE" },
+            { "category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "BLOCK_NONE" }
+        ]);
+        merge_extra_params(&mut body, req.extra_params.as_ref());
+        body
+    }
+}
+
+#[async_trait]
+impl ModelProvider for GeminiNativeAdapter {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
+        self.complete_stream(req, None).await
+    }
+
+    async fn complete_stream(
+        &self,
+        req: CompletionRequest,
+        on_delta: Option<StreamCallback>,
+    ) -> Result<CompletionResponse> {
+        let want_stream = req.stream;
+        let base = req
+            .base_url_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.manifest.base_url)
+            .trim_end_matches('/');
+        let model_clean = req.model.trim_start_matches("models/");
+        let url = if want_stream {
+            format!("{base}/models/{model_clean}:streamGenerateContent?alt=sse")
+        } else {
+            format!("{base}/models/{model_clean}:generateContent")
+        };
+        let body = self.build_request_body(&req);
+
+        let mut builder = self
+            .client
+            .post(&url)
+            .header("x-goog-api-key", &req.api_key)
+            .json(&body);
+        if let Some(timeout_s) = req.read_timeout_secs.filter(|&s| s > 0) {
+            builder = builder.timeout(Duration::from_secs(timeout_s));
+        }
+
+        let t0 = Instant::now();
+        let resp = builder.send().await?;
+        let header_wait = t0.elapsed().as_secs_f64();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if let Some(ref cb) = on_delta {
+            cb(StreamDelta::Status(format!(
+                "🌐 HTTP Request: POST {url} \"HTTP/1.1 {} {}\"",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("")
+            )));
+            if status.is_success() && req.stream {
+                cb(StreamDelta::Status(format!(
+                    "⏳ Response headers received in {header_wait:.1}s; waiting for first token"
+                )));
+            }
+        }
+
+        if !status.is_success() {
+            let raw_body = resp.text().await.unwrap_or_default();
+            return Err(format_http_error(status, &headers, &raw_body));
+        }
+
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !want_stream || content_type.contains("application/json") {
+            let raw_body = resp.text().await?;
+            let val: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+            let mut raw_text = String::new();
+            let mut thinking_text = String::new();
+            if let Some(parts) = val
+                .pointer("/candidates/0/content/parts")
+                .and_then(|v| v.as_array())
+            {
+                for p in parts {
+                    let t = p.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                    if p.get("thought").and_then(|b| b.as_bool()) == Some(true) {
+                        thinking_text.push_str(t);
+                    } else {
+                        raw_text.push_str(t);
+                    }
+                }
+            }
+            let (text, inline_think) = extract_thinking_and_content(&raw_text);
+            let final_think = if !thinking_text.is_empty() {
+                thinking_text
+            } else {
+                inline_think
+            };
+            if let Some(cb) = on_delta {
+                if !final_think.is_empty() {
+                    cb(StreamDelta::Thinking(final_think.clone()));
+                }
+                if !text.is_empty() {
+                    cb(StreamDelta::Content(text.clone()));
+                }
+            }
+            return Ok(CompletionResponse {
+                text,
+                thinking_text: final_think,
+                raw_text,
+                model: req.model,
+                input_tokens: val
+                    .pointer("/usageMetadata/promptTokenCount")
+                    .and_then(|v| v.as_u64()),
+                output_tokens: val
+                    .pointer("/usageMetadata/candidatesTokenCount")
+                    .and_then(|v| v.as_u64()),
+                reasoning_tokens: val
+                    .pointer("/usageMetadata/thoughtsTokenCount")
+                    .and_then(|v| v.as_u64()),
+                cached_tokens: val
+                    .pointer("/usageMetadata/cachedContentTokenCount")
+                    .and_then(|v| v.as_u64()),
+                finish_reason: val
+                    .pointer("/candidates/0/finishReason")
+                    .or_else(|| val.pointer("/promptFeedback/blockReason"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                ttft_ms: Some(t0.elapsed().as_millis() as u64),
+                was_streamed: false,
+                forced_truncated: false,
+            });
+        }
+
+        // True Gemini SSE streaming
+        let mut byte_stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut content_acc = String::new();
+        let mut thinking_acc = String::new();
+        let mut finish_reason: Option<String> = None;
+        let mut input_tokens = None;
+        let mut output_tokens = None;
+        let mut reasoning_tokens = None;
+        let mut cached_tokens = None;
+        let mut ttft_ms: Option<u64> = None;
+        let mut forced_truncated = false;
+        let mut rep_watch = req
+            .enable_repetition_watch
+            .then(|| RepetitionWatch::new(3, 3.0));
+        let chunk_timeout =
+            Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
+
+        'outer: loop {
+            let next_chunk = tokio::time::timeout(chunk_timeout, byte_stream.next()).await;
+            let chunk_opt = match next_chunk {
+                Ok(opt) => opt,
+                Err(_) => {
+                    return Err(anyhow!(
+                        "Gemini stream stalled for {}s",
+                        chunk_timeout.as_secs()
+                    ));
+                }
+            };
+            let Some(chunk_res) = chunk_opt else {
+                break;
+            };
+            let bytes = chunk_res?;
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(nl) = line_buf.find('\n') {
+                let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
+                line_buf.drain(..=nl);
+                let trimmed = raw_line.trim();
+                let Some(data) = trimmed.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if data == "[DONE]" {
+                    break 'outer;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                if let Some(parts) = val
+                    .pointer("/candidates/0/content/parts")
+                    .and_then(|v| v.as_array())
+                {
+                    for p in parts {
+                        let t = p.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if ttft_ms.is_none() {
+                            let ms = t0.elapsed().as_millis() as u64;
+                            ttft_ms = Some(ms);
+                            if let Some(ref cb) = on_delta {
+                                cb(StreamDelta::Status(format!(
+                                    "📡 First token received in {:.1}s, streaming…",
+                                    ms as f64 / 1000.0
+                                )));
+                            }
+                        }
+                        if p.get("thought").and_then(|b| b.as_bool()) == Some(true) {
+                            thinking_acc.push_str(t);
+                            if let Some(ref cb) = on_delta {
+                                cb(StreamDelta::Thinking(t.to_string()));
+                            }
+                        } else {
+                            content_acc.push_str(t);
+                            if let Some(ref cb) = on_delta {
+                                cb(StreamDelta::Content(t.to_string()));
+                            }
+                            if let Some(ref mut rw) = rep_watch {
+                                if rw.observe(t).is_some() {
+                                    forced_truncated = true;
+                                    finish_reason = Some("MAX_TOKENS".into());
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(fr) = val
+                    .pointer("/candidates/0/finishReason")
+                    .or_else(|| val.pointer("/promptFeedback/blockReason"))
+                    .and_then(|v| v.as_str())
+                {
+                    finish_reason = Some(fr.to_string());
+                }
+                input_tokens = val
+                    .pointer("/usageMetadata/promptTokenCount")
+                    .and_then(|v| v.as_u64())
+                    .or(input_tokens);
+                output_tokens = val
+                    .pointer("/usageMetadata/candidatesTokenCount")
+                    .and_then(|v| v.as_u64())
+                    .or(output_tokens);
+                reasoning_tokens = val
+                    .pointer("/usageMetadata/thoughtsTokenCount")
+                    .and_then(|v| v.as_u64())
+                    .or(reasoning_tokens);
+                cached_tokens = val
+                    .pointer("/usageMetadata/cachedContentTokenCount")
+                    .and_then(|v| v.as_u64())
+                    .or(cached_tokens);
+            }
+        }
+
+        let text = extract_thinking_and_content(&content_acc).0;
+        Ok(CompletionResponse {
+            text,
+            thinking_text: thinking_acc,
+            raw_text: content_acc,
+            model: req.model,
+            input_tokens,
+            output_tokens,
+            reasoning_tokens,
+            cached_tokens,
+            finish_reason,
+            ttft_ms,
+            was_streamed: true,
+            forced_truncated,
+        })
+    }
+
+    async fn list_models(
+        &self,
+        api_key: &str,
+        base_url_override: Option<&str>,
+    ) -> Result<Vec<ModelEntry>> {
+        let base = base_url_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.manifest.base_url)
+            .trim_end_matches('/');
+        let url = format!("{base}/models");
+        let resp = self
+            .client
+            .get(&url)
+            .header("x-goog-api-key", api_key)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {} polling gemini", resp.status()));
+        }
+        let val: Value = resp.json().await?;
+        let arr = val
+            .get("models")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(arr
+            .into_iter()
+            .filter_map(|item| {
+                item.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim_start_matches("models/").to_string())
+            })
+            .map(|id| ModelEntry {
+                id: format!("gemini/{id}"),
+                provider: "gemini".into(),
+                polled: true,
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_think_tags_and_code_fences() {
+        let raw =
+            "<think>Let me translate this carefully...</think>\n```html\n<p>Hello world.</p>\n```";
+        assert_eq!(strip_thinking_tags(raw), "<p>Hello world.</p>");
+    }
+}

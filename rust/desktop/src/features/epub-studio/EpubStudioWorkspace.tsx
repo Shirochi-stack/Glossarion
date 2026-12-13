@@ -1,0 +1,595 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
+import {
+  BookOpen, CheckCircle2, ChevronLeft, ChevronRight, FileDown, FileText, PanelRightClose, PanelRightOpen, X,
+} from "lucide-react";
+import { Segmented, SelectDropdown, Toggle } from "../../components/controls";
+import type { EpubPreviewData } from "../../lib/api";
+import { useSettings } from "../../state/settings";
+import { useWorkspace } from "../../state/workspace";
+
+type StudioMode = "reader" | "toc" | "illustrations";
+type ReaderTheme = "classic" | "modern" | "night";
+type ReaderWidth = "comfortable" | "wide" | "full";
+type ReaderAlign = "left" | "justify";
+
+const READER_WIDTH_CLS: Record<ReaderWidth, string> = {
+  comfortable: "max-w-[780px]",
+  wide: "max-w-[1040px]",
+  full: "max-w-none",
+};
+
+const READER_THEME_STYLES: Record<ReaderTheme, { bg: string; fg: string; muted: string }> = {
+  classic: { bg: "#F4ECD8", fg: "#2C2416", muted: "#786B53" },
+  modern: { bg: "#FFFFFF", fg: "#18181B", muted: "#71717A" },
+  night: { bg: "#141519", fg: "#E4E4E7", muted: "#8E94A4" },
+};
+
+function loadPref<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw !== null ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function savePref(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch { /* ignore */ }
+}
+
+export function EpubStudioWorkspace() {
+  const { api, books, activeBookPath, epubBookPath, runJob, setWorkspace } = useWorkspace(
+    useShallow((s) => ({
+      api: s.api,
+      books: s.books,
+      activeBookPath: s.activeBookPath,
+      epubBookPath: s.epubBookPath,
+      runJob: s.runJob,
+      setWorkspace: s.setWorkspace,
+    })),
+  );
+  const { config, setValue, goTo } = useSettings();
+  const [mode, setMode] = useState<StudioMode>("reader");
+  const [chapterIdx, setChapterIdx] = useState(0);
+  const [sourceMode, setSourceMode] = useState<"translated" | "original">("translated");
+  const [data, setData] = useState<EpubPreviewData | null>(null);
+  const [validating, setValidating] = useState(false);
+  const [validationMsg, setValidationMsg] = useState<string | null>(null);
+  const [lightboxImg, setLightboxImg] = useState<string | null>(null);
+
+  // Persisted Styling Inspector preferences (survive tab switches and app restarts)
+  const [readerTheme, setReaderTheme] = useState<ReaderTheme>(() => loadPref<ReaderTheme>("gl-reader-theme", "classic"));
+  const [fontFamily, setFontFamily] = useState<string>(() => loadPref<string>("gl-reader-font", "Georgia, 'Literata', serif"));
+  const [fontSize, setFontSize] = useState<number>(() => loadPref<number>("gl-reader-size", 17));
+  const [lineHeight, setLineHeight] = useState<number>(() => loadPref<number>("gl-reader-lh", 1.75));
+  const [dropCaps, setDropCaps] = useState<boolean>(() => loadPref<boolean>("gl-reader-dropcaps", true));
+  const [readerWidth, setReaderWidth] = useState<ReaderWidth>(() => loadPref<ReaderWidth>("gl-reader-width", "wide"));
+  const [textAlign, setTextAlign] = useState<ReaderAlign>(() => loadPref<ReaderAlign>("gl-reader-align", "left"));
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => loadPref<boolean>("gl-reader-inspector", true));
+  const [scrollPct, setScrollPct] = useState(0);
+  const readerScrollRef = useRef<HTMLDivElement>(null);
+
+  const updateTheme = (v: ReaderTheme) => { setReaderTheme(v); savePref("gl-reader-theme", v); };
+  const updateFont = (v: string) => { setFontFamily(v); savePref("gl-reader-font", v); };
+  const updateSize = (v: number) => { setFontSize(v); savePref("gl-reader-size", v); };
+  const updateLineHeight = (v: number) => { setLineHeight(v); savePref("gl-reader-lh", v); };
+  const updateDropCaps = (v: boolean) => { setDropCaps(v); savePref("gl-reader-dropcaps", v); };
+  const updateWidth = (v: ReaderWidth) => { setReaderWidth(v); savePref("gl-reader-width", v); };
+  const updateAlign = (v: ReaderAlign) => { setTextAlign(v); savePref("gl-reader-align", v); };
+  const toggleInspector = () => {
+    setInspectorOpen((prev) => {
+      savePref("gl-reader-inspector", !prev);
+      return !prev;
+    });
+  };
+
+  const studioTarget = epubBookPath || activeBookPath;
+  const activeFolder = useMemo(
+    () =>
+      books.find(
+        (b) => b.path === studioTarget || b.source_path === studioTarget || b.output_folder === studioTarget,
+      )?.output_folder,
+    [books, studioTarget],
+  );
+
+  useEffect(() => {
+    setChapterIdx(0);
+  }, [activeFolder]);
+
+  const safeChapterIdx = Number.isFinite(chapterIdx) && chapterIdx >= 0 ? chapterIdx : 0;
+
+  useEffect(() => {
+    if (!api) return;
+    void api.epubPreview(safeChapterIdx, activeFolder, sourceMode).then(setData);
+    readerScrollRef.current?.scrollTo?.({ top: 0 });
+    setScrollPct(0);
+  }, [api, safeChapterIdx, activeFolder, sourceMode]);
+
+  const totalChapters = data?.chapters.length ?? 0;
+
+  // E-reader keyboard navigation (Left/Right arrows in Reader mode, Escape for lightbox)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.key === "Escape" && lightboxImg) {
+        setLightboxImg(null);
+        return;
+      }
+      if (mode !== "reader" || totalChapters <= 1) return;
+      if (e.key === "ArrowLeft" && chapterIdx > 0) {
+        setChapterIdx((i) => Math.max(0, i - 1));
+      } else if (e.key === "ArrowRight" && chapterIdx < totalChapters - 1) {
+        setChapterIdx((i) => Math.min(totalChapters - 1, i + 1));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mode, chapterIdx, totalChapters, lightboxImg]);
+
+  const handleValidate = async () => {
+    if (!api) return;
+    setValidating(true);
+    try {
+      const res = await api.epubValidate(activeFolder);
+      setValidationMsg(res.results[0] || (res.valid ? "Valid EPUB 3.0" : "Validation warning"));
+    } finally {
+      setValidating(false);
+    }
+  };
+
+  const ncxOnly = Boolean(config.force_ncx_only ?? false);
+  const interactiveImages = Boolean(config.interactive_css_enabled ?? true);
+  const themeStyle = READER_THEME_STYLES[readerTheme];
+
+  const assetUrl = (name: string) => {
+    if (!api) return "";
+    const qs = `name=${encodeURIComponent(name)}${data?.folder ? `&folder=${encodeURIComponent(data.folder)}` : ""}`;
+    return api.assetUrl(`/api/epub/asset?${qs}`) ?? "";
+  };
+
+  const cleanBlocks = useMemo(() => {
+    if (!data?.html) return [];
+    const doc = new DOMParser().parseFromString(data.html, "text/html");
+    const blocks: Array<{ kind: "heading" | "para" | "img"; text?: string; src?: string }> = [];
+    for (const el of Array.from(doc.querySelectorAll("p, h1, h2, h3, img, image"))) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "img" || tag === "image") {
+        const rawSrc =
+          el.getAttribute("src") ||
+          el.getAttribute("xlink:href") ||
+          el.getAttribute("href") ||
+          "";
+        const base = rawSrc.split("/").pop() || "";
+        if (base) blocks.push({ kind: "img", src: base });
+      } else {
+        const text = el.textContent?.trim() ?? "";
+        if (text) blocks.push({ kind: tag.startsWith("h") ? "heading" : "para", text });
+      }
+    }
+    return blocks;
+  }, [data?.html]);
+
+  const currentChapter = data?.chapters[safeChapterIdx];
+
+  return (
+    <div className="flex h-full flex-col bg-canvas">
+      {/* Top Bar */}
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-6 py-3.5">
+        <div className="flex items-center gap-3">
+          <div className="flex h-8 w-8 items-center justify-center rounded-[7px] border border-hairline bg-card text-muted">
+            <BookOpen size={15} />
+          </div>
+          <div className="flex items-center gap-2">
+            <h1 className="text-[14.5px] font-semibold tracking-[-0.015em] text-fg">{data?.title || "EPUB Studio"}</h1>
+            <button
+              onClick={() => void handleValidate()}
+              className="inline-flex items-center gap-1 rounded-full bg-ok/15 px-2 py-0.5 text-[11px] font-medium text-ok"
+            >
+              <CheckCircle2 size={11} />
+              {validating ? "Checking…" : validationMsg || (data?.valid ? "Valid EPUB 3.0" : "Ready")}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <Segmented
+            label="Studio view"
+            value={mode}
+            onChange={(v) => setMode(v as StudioMode)}
+            options={[
+              { value: "reader", label: "Reader" },
+              { value: "toc", label: `TOC & Spine (${totalChapters})` },
+              { value: "illustrations", label: `Illustrations (${data?.illustrations.length ?? 0})` },
+            ]}
+          />
+          <button
+            type="button"
+            onClick={toggleInspector}
+            title={inspectorOpen ? "Hide reader styling panel" : "Show reader styling panel"}
+            className="inline-flex items-center gap-1.5 rounded-[8px] border border-hairline bg-card px-2.5 py-1.5 text-[12px] font-medium text-fg hover:bg-card-hover"
+          >
+            {inspectorOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
+            <span>Aa</span>
+          </button>
+          <button
+            disabled={!activeBookPath}
+            onClick={() => void runJob("compile")}
+            className="flex items-center gap-1.5 rounded-[8px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40"
+          >
+            <span>Compile EPUB</span>
+            <kbd className="rounded bg-black/20 px-1 py-0.5 text-[10.5px]">⌘B</kbd>
+          </button>
+        </div>
+      </header>
+
+      {/* Center Preview + Right Styling Inspector */}
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-field/40">
+          {/* E-reader inline chapter navigation bar */}
+          {mode === "reader" && totalChapters > 0 && (
+            <div className="flex items-center justify-between gap-3 border-b border-hairline bg-card/60 px-6 py-2">
+              <button
+                type="button"
+                disabled={chapterIdx <= 0}
+                onClick={() => setChapterIdx((i) => Math.max(0, i - 1))}
+                className="inline-flex items-center gap-1 rounded-[6px] border border-hairline bg-field px-2.5 py-1 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+              >
+                <ChevronLeft size={13} /> Prev
+              </button>
+              <div className="flex items-center gap-2.5">
+                <SelectDropdown
+                  label="Jump to chapter"
+                  value={String(safeChapterIdx)}
+                  onChange={(v) => {
+                    const n = Number(v);
+                    if (Number.isFinite(n)) setChapterIdx(n);
+                  }}
+                  options={(data?.chapters ?? []).map((ch, i) => {
+                    const idx = typeof ch.index === "number" && Number.isFinite(ch.index) ? ch.index : i;
+                    return {
+                      value: String(idx),
+                      label: `${idx + 1}. ${ch.title}${ch.translated ? " ✓" : ""}`,
+                    };
+                  })}
+                  className="w-72"
+                />
+                <span className="text-[11.5px] text-muted tabular-nums">
+                  {safeChapterIdx + 1} / {totalChapters}
+                </span>
+                {data?.has_translation ? (
+                  <Segmented
+                    label="Chapter language"
+                    value={data.source_mode === "original" ? "original" : "translated"}
+                    onChange={(v) => setSourceMode(v as "translated" | "original")}
+                    options={[
+                      { value: "translated", label: "Translated" },
+                      { value: "original", label: "Original" },
+                    ]}
+                  />
+                ) : (
+                  <span className="rounded-full border border-hairline bg-field px-2 py-0.5 text-[11px] font-medium text-muted">
+                    Source (untranslated)
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={chapterIdx >= totalChapters - 1}
+                onClick={() => setChapterIdx((i) => Math.min(totalChapters - 1, i + 1))}
+                className="inline-flex items-center gap-1 rounded-[6px] border border-hairline bg-field px-2.5 py-1 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+              >
+                Next <ChevronRight size={13} />
+              </button>
+            </div>
+          )}
+
+          {mode === "reader" && totalChapters > 0 && (
+            <div className="h-[2px] w-full bg-hairline">
+              <div
+                className="h-full bg-accent transition-all duration-150"
+                style={{ width: `${Math.min(100, Math.max(2, scrollPct || ((chapterIdx + 1) / totalChapters) * 100))}%` }}
+              />
+            </div>
+          )}
+
+          <div
+            ref={readerScrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              const max = el.scrollHeight - el.clientHeight;
+              setScrollPct(max > 0 ? Math.round((el.scrollTop / max) * 100) : 100);
+            }}
+            style={mode === "reader" ? { background: themeStyle.bg, color: themeStyle.fg, fontFamily } : undefined}
+            className={`flex-1 overflow-y-auto transition-colors ${mode === "reader" ? "px-8 py-10 sm:px-14 lg:px-20" : "p-6"}`}
+          >
+            {mode === "reader" ? (
+              <div className={`mx-auto min-h-full w-full ${READER_WIDTH_CLS[readerWidth]}`}>
+                {cleanBlocks.length === 0 ? (
+                  <div style={{ color: themeStyle.muted }} className="py-24 text-center font-sans text-[13.5px]">
+                    No compiled or translated chapter HTML found in this workspace yet.
+                  </div>
+                ) : (
+                  <article style={{ lineHeight, fontSize: `${fontSize}px`, textAlign }}>
+                    {cleanBlocks.map((b, idx) =>
+                      b.kind === "heading" ? (
+                        <h2 key={idx} className="mb-7 text-center text-[1.4em] font-semibold tracking-tight">
+                          {b.text}
+                        </h2>
+                      ) : b.kind === "img" && b.src ? (
+                        <figure key={idx} className="my-6 flex justify-center">
+                          <img
+                            src={assetUrl(b.src)}
+                            alt={b.src}
+                            onClick={() => setLightboxImg(assetUrl(b.src!))}
+                            className="max-h-[560px] cursor-zoom-in rounded-[8px] object-contain shadow-md"
+                          />
+                        </figure>
+                      ) : (
+                        <p
+                          key={idx}
+                          className={`mb-5 ${
+                            dropCaps && idx === 1
+                              ? "first-letter:float-left first-letter:mr-2.5 first-letter:text-[2.8em] first-letter:font-bold first-letter:leading-none"
+                              : ""
+                          }`}
+                        >
+                          {b.text}
+                        </p>
+                      ),
+                    )}
+                    {totalChapters > 1 && (
+                      <div
+                        style={{ borderColor: `${themeStyle.muted}33`, color: themeStyle.muted }}
+                        className="mt-14 flex items-center justify-between border-t pt-6 font-sans text-[13px]"
+                      >
+                        <button
+                          type="button"
+                          disabled={chapterIdx <= 0}
+                          onClick={() => setChapterIdx((i) => Math.max(0, i - 1))}
+                          className="inline-flex items-center gap-1.5 rounded-[7px] px-3 py-1.5 hover:bg-black/5 disabled:opacity-35"
+                        >
+                          <ChevronLeft size={15} /> Previous Chapter
+                        </button>
+                        <span className="truncate px-3 text-[12px] opacity-80">{currentChapter?.title}</span>
+                        <button
+                          type="button"
+                          disabled={chapterIdx >= totalChapters - 1}
+                          onClick={() => setChapterIdx((i) => Math.min(totalChapters - 1, i + 1))}
+                          className="inline-flex items-center gap-1.5 rounded-[7px] px-3 py-1.5 hover:bg-black/5 disabled:opacity-35"
+                        >
+                          Next Chapter <ChevronRight size={15} />
+                        </button>
+                      </div>
+                    )}
+                  </article>
+                )}
+              </div>
+            ) : mode === "toc" ? (
+              <div className="mx-auto max-w-[780px] overflow-hidden rounded-[12px] border border-hairline bg-card">
+                <div className="border-b border-hairline px-5 py-2.5 text-[12px] font-semibold uppercase tracking-wider text-muted">
+                  Spine Chapters ({totalChapters})
+                </div>
+                <div className="divide-y divide-[var(--hairline)]">
+                  {(data?.chapters ?? []).map((ch, i) => {
+                    const idx = typeof ch.index === "number" && Number.isFinite(ch.index) ? ch.index : i;
+                    return (
+                      <button
+                        key={idx}
+                        onClick={() => { setChapterIdx(idx); setMode("reader"); }}
+                        className={`flex w-full items-center justify-between px-5 py-3 text-left text-[13px] transition-colors ${
+                          idx === safeChapterIdx ? "bg-accent-soft text-fg" : "hover:bg-card-hover"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 font-medium text-fg">
+                          <FileText size={14} className="text-muted" /> {idx + 1}. {ch.title}
+                          {ch.translated && (
+                            <span className="rounded-full bg-ok/15 px-1.5 py-0.5 text-[10px] font-semibold text-ok">
+                              Translated
+                            </span>
+                          )}
+                        </span>
+                        <span className="font-mono text-[11.5px] text-muted">{ch.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="grid w-full grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
+                {(data?.illustrations ?? []).length === 0 ? (
+                  <div className="col-span-full py-16 text-center text-[13px] text-muted">
+                    No illustrations found in workspace.
+                  </div>
+                ) : (
+                  data!.illustrations.map((name) => {
+                    const url = assetUrl(name);
+                    return (
+                      <button
+                        key={name}
+                        type="button"
+                        onClick={() => setLightboxImg(url)}
+                        className="group flex flex-col overflow-hidden rounded-[10px] border border-hairline bg-card text-left transition-colors hover:border-hairline-strong hover:bg-card-hover"
+                      >
+                        <div className="flex aspect-[3/4] w-full items-center justify-center overflow-hidden bg-field p-2">
+                          <img
+                            src={url}
+                            alt={name}
+                            loading="lazy"
+                            className="h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.03]"
+                          />
+                        </div>
+                        <div className="truncate border-t border-hairline px-3 py-2 font-mono text-[11.5px] text-muted">
+                          {name}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right Styling Inspector (Collapsible & Persisted) */}
+        {inspectorOpen && (
+        <aside className="flex w-[276px] shrink-0 flex-col gap-5 overflow-y-auto border-l border-hairline bg-card p-5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-[14px] font-semibold tracking-[-0.015em] text-fg">Reader Settings</h2>
+            <button type="button" onClick={toggleInspector} className="text-muted hover:text-fg" title="Collapse panel">
+              <X size={14} />
+            </button>
+          </div>
+
+          <div>
+            <div className="mb-2 text-[12px] font-medium text-muted">Theme</div>
+            <Segmented
+              label="Reader theme"
+              value={readerTheme}
+              onChange={(v) => updateTheme(v as ReaderTheme)}
+              options={[
+                { value: "classic", label: "Classic" },
+                { value: "modern", label: "Modern" },
+                { value: "night", label: "Night" },
+              ]}
+            />
+          </div>
+
+          <div>
+            <div className="mb-2 text-[12px] font-medium text-muted">Page Width</div>
+            <Segmented
+              label="Page width"
+              value={readerWidth}
+              onChange={(v) => updateWidth(v as ReaderWidth)}
+              options={[
+                { value: "comfortable", label: "Cozy" },
+                { value: "wide", label: "Wide" },
+                { value: "full", label: "Full" },
+              ]}
+            />
+          </div>
+
+          <div>
+            <div className="mb-2 text-[12px] font-medium text-muted">Alignment</div>
+            <Segmented
+              label="Text alignment"
+              value={textAlign}
+              onChange={(v) => updateAlign(v as ReaderAlign)}
+              options={[
+                { value: "left", label: "Left" },
+                { value: "justify", label: "Justify" },
+              ]}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-[12px] font-medium text-muted">Font Family</div>
+            <SelectDropdown
+              label="Font Family"
+              value={fontFamily}
+              onChange={updateFont}
+              options={[
+                { value: "Georgia, 'Literata', serif", label: "Literata / Serif" },
+                { value: "'Inter Variable', sans-serif", label: "Inter Sans" },
+                { value: "'JetBrains Mono Variable', monospace", label: "JetBrains Mono" },
+              ]}
+            />
+          </div>
+
+          <div>
+            <div className="mb-1.5 flex justify-between text-[12px]">
+              <span className="font-medium text-muted">Font Size</span>
+              <span className="font-mono text-fg tabular-nums">{fontSize}px</span>
+            </div>
+            <input
+              type="range"
+              min={13}
+              max={24}
+              step={1}
+              value={fontSize}
+              onChange={(e) => updateSize(Number(e.target.value))}
+              className="gl-range w-full"
+            />
+          </div>
+
+          <div>
+            <div className="mb-1.5 flex justify-between text-[12px]">
+              <span className="font-medium text-muted">Line Height</span>
+              <span className="font-mono text-fg tabular-nums">{lineHeight.toFixed(2)}</span>
+            </div>
+            <input
+              type="range"
+              min={1.2}
+              max={2.2}
+              step={0.05}
+              value={lineHeight}
+              onChange={(e) => updateLineHeight(Number(e.target.value))}
+              className="gl-range w-full"
+            />
+          </div>
+
+          <div className="space-y-3 border-t border-hairline pt-4">
+            <div className="flex items-center justify-between text-[12.5px]">
+              <span>Drop Caps</span>
+              <Toggle checked={dropCaps} label="Drop Caps" onChange={updateDropCaps} />
+            </div>
+            <div className="flex items-center justify-between text-[12.5px]">
+              <span>NCX Compatibility</span>
+              <Toggle checked={ncxOnly} label="NCX Compatibility" onChange={(v) => setValue("force_ncx_only", v)} />
+            </div>
+            <div className="flex items-center justify-between text-[12.5px]">
+              <span>Interactive Images</span>
+              <Toggle checked={interactiveImages} label="Interactive Images" onChange={(v) => setValue("interactive_css_enabled", v)} />
+            </div>
+          </div>
+
+          <div className="mt-auto grid grid-cols-2 gap-2 border-t border-hairline pt-4">
+            <button
+              onClick={() => { setWorkspace("settings"); goTo("epub_css_override_path"); }}
+              className="rounded-[7px] border border-hairline bg-field py-1.5 text-[12px] font-medium text-fg hover:bg-card-hover"
+            >
+              Load CSS…
+            </button>
+            <button
+              disabled={!activeBookPath}
+              onClick={() => void runJob("compile", undefined, { pdf_after_epub: true })}
+              className="flex items-center justify-center gap-1 rounded-[7px] border border-hairline bg-field py-1.5 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+            >
+              <FileDown size={13} /> Export PDF
+            </button>
+          </div>
+        </aside>
+        )}
+      </div>
+
+      <footer className="border-t border-hairline px-6 py-2 text-[12px] text-muted tabular-nums">
+        {data?.folder || "Select a book in Library to preview compiled chapters"} · {totalChapters} chapters
+      </footer>
+
+      {/* Lightbox Modal for Illustrations */}
+      {lightboxImg && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-8 backdrop-blur-sm"
+          onMouseDown={(e) => e.target === e.currentTarget && setLightboxImg(null)}
+        >
+          <button
+            type="button"
+            aria-label="Close image preview"
+            onClick={() => setLightboxImg(null)}
+            className="absolute right-6 top-6 rounded-full bg-white/10 p-2 text-white hover:bg-white/20"
+          >
+            <X size={18} />
+          </button>
+          <img
+            src={lightboxImg}
+            alt="Illustration preview"
+            className="max-h-[88vh] max-w-[90vw] rounded-[10px] object-contain shadow-2xl"
+          />
+        </div>
+      )}
+    </div>
+  );
+}

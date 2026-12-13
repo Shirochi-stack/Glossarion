@@ -1,0 +1,1352 @@
+use crate::events::EventBus;
+use anyhow::{anyhow, Result};
+use glossarion_core::config::ConfigStore;
+use glossarion_core::profiles;
+use glossarion_providers::{
+    build_adapter, detect_refusal, CompletionRequest, CompletionResponse, KeyContext, KeyPoolEntry,
+    KeyRotator, PoolPick, ProviderRegistry, StreamCallback, StreamDelta,
+};
+use serde_json::json;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Resolve a fallback single API key for a provider from `provider_keys`, env vars, or global `api_key`.
+pub fn resolve_api_key_for_provider(cfg: &ConfigStore, provider_id: &str) -> String {
+    if let Ok(all) = cfg.get_all() {
+        if let Some(pk) = all
+            .get("provider_keys")
+            .and_then(|v| v.as_object())
+            .and_then(|m| m.get(provider_id))
+            .and_then(|v| v.as_str())
+        {
+            if !pk.trim().is_empty() {
+                return pk.trim().to_string();
+            }
+        }
+    }
+    let env_keys: &[&str] = match provider_id {
+        "openai" => &["OPENAI_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "literouter" => &["LITEROUTER_API_KEY"],
+        "deepseek" => &["DEEPSEEK_API_KEY"],
+        "nvidia" => &["NVIDIA_API_KEY"],
+        _ => &[],
+    };
+    for ek in env_keys {
+        if let Ok(v) = std::env::var(ek) {
+            if !v.trim().is_empty() {
+                return v.trim().to_string();
+            }
+        }
+    }
+    cfg.get_str("api_key").unwrap_or_default()
+}
+
+fn raw_entries_to_pool(
+    raw: Vec<profiles::RawPoolEntry>,
+    start_id: &mut i64,
+    context: Option<KeyContext>,
+) -> Vec<KeyPoolEntry> {
+    let mut out = Vec::new();
+    for item in raw {
+        let p_lc = item.provider.to_ascii_lowercase();
+        let keyless = matches!(
+            p_lc.as_str(),
+            "ollama" | "authcd" | "authgem" | "authgpt" | "authnd" | "opera"
+        );
+        let entry = KeyPoolEntry {
+            id: *start_id,
+            name: item.name,
+            provider: item.provider,
+            api_key: item.api_key,
+            model: item.model,
+            custom_endpoint: item.custom_endpoint,
+            enabled: item.enabled,
+            cooldown_until: 0,
+            temperature: item.temperature,
+            reasoning_effort: item.reasoning_effort,
+            thinking_budget: item.thinking_budget,
+            max_output_tokens: item.max_output_tokens,
+            cooldown_secs: item.cooldown_secs,
+            api_call_delay_ms: item.api_call_delay_ms,
+            api_call_delay_max_ms: item.api_call_delay_max_ms,
+            disabled_contexts: item.disabled_contexts,
+            request_parameters: item.request_parameters,
+            keyless,
+            ..Default::default()
+        };
+        if entry.is_eligible_for(context) {
+            out.push(entry);
+            *start_id += 1;
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+pub struct ContextRotators {
+    pub primary_pool_name: String,
+    pub primary: KeyRotator,
+    pub fallback: KeyRotator,
+    pub truncation: KeyRotator,
+    pub context: KeyContext,
+}
+
+/// Build context-aware primary, fallback, and truncation key rotators honoring every pool's
+/// `use_*` enable toggle, `force_key_rotation`, `rotation_frequency`, and `disabled_contexts`.
+pub fn build_context_rotators(
+    cfg: &ConfigStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    context: KeyContext,
+    default_model_spec: &str,
+) -> ContextRotators {
+    let force_rot = cfg.get_bool_any(&["force_key_rotation"], false);
+    let rot_freq = cfg.get_u64_any(&["rotation_frequency"], 1).max(1) as usize;
+    let mut next_id = 1i64;
+
+    // 1. Check dedicated pool for this context (with glossary_refinement -> glossary fallback)
+    let mut primary_entries = Vec::new();
+    let mut primary_pool_name = "default".to_string();
+
+    let candidate_pools: Vec<&str> = match context {
+        KeyContext::GlossaryRefinement => vec!["glossary_refinement", "glossary", "multi"],
+        KeyContext::GlossaryExtraction => vec!["glossary", "multi"],
+        KeyContext::MultipassRefinement => vec!["refinement", "multi"],
+        KeyContext::QaScan => vec!["qa_scan", "multi"],
+        KeyContext::Metadata => vec!["metadata", "multi"],
+        KeyContext::RollingSummary => vec!["rolling_summary", "multi"],
+        KeyContext::TruncationRetry => vec!["truncation_retry", "multi"],
+        KeyContext::Translation | KeyContext::DirectText => vec!["multi"],
+        KeyContext::Fallback => vec!["fallback"],
+    };
+
+    for pid in candidate_pools {
+        if let Ok((enabled, raw)) = profiles::list_raw_pool_entries(cfg, pid) {
+            if enabled && !raw.is_empty() {
+                let eligible = raw_entries_to_pool(raw, &mut next_id, Some(context));
+                if !eligible.is_empty() {
+                    primary_entries = eligible;
+                    primary_pool_name = pid.to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    // If no pool is enabled/populated, synthesize a single entry from provider_keys / env / api_key
+    if primary_entries.is_empty() {
+        let (manifest_id, requires_key) = {
+            let reg = providers.lock().unwrap();
+            let (m, _) = reg.resolve_model(default_model_spec);
+            (m.id.clone(), m.requires_api_key)
+        };
+        let single_key = resolve_api_key_for_provider(cfg, &manifest_id);
+        let custom_ep = if cfg.get_bool_any(&["use_custom_openai_endpoint"], false) {
+            cfg.get_str_any(&["openai_base_url", "custom_endpoint"])
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        primary_entries.push(KeyPoolEntry {
+            id: next_id,
+            name: format!("Main({manifest_id})"),
+            provider: manifest_id,
+            api_key: single_key,
+            model: String::new(),
+            custom_endpoint: custom_ep,
+            enabled: true,
+            cooldown_secs: 30,
+            keyless: !requires_key,
+            ..Default::default()
+        });
+        next_id += 1;
+        primary_pool_name = "main".into();
+    }
+
+    // 2. Fallback pool (only when `use_fallback_keys` is enabled!)
+    let mut fallback_entries = Vec::new();
+    if let Ok((fb_enabled, raw)) = profiles::list_raw_pool_entries(cfg, "fallback") {
+        if fb_enabled && !raw.is_empty() {
+            fallback_entries = raw_entries_to_pool(raw, &mut next_id, Some(context));
+        }
+    }
+    // Optional main-key fallback if `use_main_key_fallback` is true and primary is a multi-key pool
+    if cfg.get_bool_any(&["use_main_key_fallback"], false) && primary_pool_name != "main" {
+        let (manifest_id, requires_key) = {
+            let reg = providers.lock().unwrap();
+            let (m, _) = reg.resolve_model(default_model_spec);
+            (m.id.clone(), m.requires_api_key)
+        };
+        let main_k = resolve_api_key_for_provider(cfg, &manifest_id);
+        if !main_k.is_empty() || !requires_key {
+            fallback_entries.push(KeyPoolEntry {
+                id: next_id,
+                name: format!("MainFallback({manifest_id})"),
+                provider: manifest_id,
+                api_key: main_k,
+                enabled: true,
+                cooldown_secs: 30,
+                keyless: !requires_key,
+                ..Default::default()
+            });
+            next_id += 1;
+        }
+    }
+
+    // 3. Dedicated truncation retry pool (only when `use_truncation_retry_keys` is enabled)
+    let mut trunc_entries = Vec::new();
+    if let Ok((tr_enabled, raw)) = profiles::list_raw_pool_entries(cfg, "truncation_retry") {
+        if tr_enabled && !raw.is_empty() {
+            trunc_entries =
+                raw_entries_to_pool(raw, &mut next_id, Some(KeyContext::TruncationRetry));
+        }
+    }
+
+    ContextRotators {
+        primary_pool_name,
+        primary: KeyRotator::with_rotation(primary_entries, force_rot, rot_freq),
+        fallback: KeyRotator::with_rotation(fallback_entries, true, 1),
+        truncation: KeyRotator::with_rotation(trunc_entries, true, 1),
+        context,
+    }
+}
+
+pub fn is_fatal_auth_error(msg: &str) -> bool {
+    let lc = msg.to_ascii_lowercase();
+    lc.contains("401")
+        || lc.contains("unauthorized")
+        || lc.contains("invalid api key")
+        || lc.contains("sign in required")
+        || lc.contains("not signed in")
+        || lc.contains("did not return an access token")
+        || lc.contains("authentication failed")
+        || lc.contains("session ended")
+        || lc.contains("needs a google sign-in")
+}
+
+pub fn is_rate_limit_error(msg: &str) -> bool {
+    let lc = msg.to_ascii_lowercase();
+    lc.contains("429")
+        || lc.contains("too many requests")
+        || lc.contains("rate limit")
+        || lc.contains("rate_limit")
+        || lc.contains("quota")
+        || lc.contains("resource_exhausted")
+}
+
+pub fn is_retryable_error(msg: &str) -> bool {
+    let lc = msg.to_ascii_lowercase();
+    is_rate_limit_error(&lc)
+        || lc.contains("500")
+        || lc.contains("502")
+        || lc.contains("503")
+        || lc.contains("504")
+        || lc.contains("timeout")
+        || lc.contains("timed out")
+        || lc.contains("stalled")
+        || lc.contains("connection")
+        || lc.contains("overloaded")
+        || lc.contains("empty response")
+        || lc.contains("error reply instead of a translation")
+        || lc.contains("part way with an error")
+        || lc.contains("sent no answer")
+}
+
+/// Legacy-parity exponential backoff with jitter: `min(base * 2^attempt + uniform(0..1), cap)`.
+fn compute_exponential_backoff_ms(attempt: usize, base_secs: f64, cap_secs: f64) -> u64 {
+    let exp = base_secs * (1u64 << attempt.min(6)) as f64;
+    let jitter: f64 = rand::random::<f64>(); // [0.0, 1.0)
+    let secs = (exp + jitter).min(cap_secs).max(0.5);
+    (secs * 1000.0) as u64
+}
+
+pub fn is_safety_finish_reason(fr: Option<&str>) -> bool {
+    let Some(raw) = fr else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "content_filter" | "safety" | "prohibited_content" | "recitation" | "refusal" | "blocklist"
+    )
+}
+
+pub fn is_truncated_finish_reason(fr: Option<&str>) -> bool {
+    let Some(raw) = fr else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "length" | "max_tokens" | "max_output_tokens"
+    )
+}
+
+pub fn parse_retry_after_secs(msg: &str) -> Option<u64> {
+    let idx = msg.find("retry_after=")?;
+    let rest = &msg[idx + "retry_after=".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let secs = digits.parse::<u64>().ok()?;
+    Some(secs.clamp(1, 300))
+}
+
+/// Resolve provider-appropriate `(reasoning_effort, thinking_budget)` from `ConfigStore`,
+/// honoring `taxonomy.json` UI defaults when a key has not yet been written to SQLite,
+/// while treating explicit `"off"` / `"none"` values as intentionally disabled.
+pub fn resolve_thinking_params(
+    cfg: &ConfigStore,
+    provider_id: &str,
+) -> (Option<String>, Option<u32>) {
+    let cfg_effort_or = |k: &str, default_val: &str| -> Option<String> {
+        let raw = cfg.get_str(k).unwrap_or_else(|| default_val.to_string());
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "off" | "none") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    let cfg_effort_opt = |k: &str| -> Option<String> {
+        cfg.get_str(k).and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() || matches!(t.to_ascii_lowercase().as_str(), "off" | "none") {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+    };
+    let cfg_u32_or = |k: &str, default_val: u64| -> Option<u32> {
+        let v = cfg.get_u64_any(&[k], default_val);
+        (v > 0).then_some(v as u32)
+    };
+    let cfg_i64_budget = |k: &str| -> Option<u32> {
+        match cfg.get(k).ok().flatten() {
+            Some(serde_json::Value::Number(n)) => n
+                .as_i64()
+                .filter(|&v| v > 0)
+                .map(|v| v as u32),
+            Some(serde_json::Value::String(s)) => s
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|&v| v > 0)
+                .map(|v| v as u32),
+            _ => None,
+        }
+    };
+
+    match provider_id {
+        "anthropic" | "authcd" => {
+            if cfg.get_bool_any(&["enable_anthropic_thinking"], false) {
+                (
+                    cfg_effort_or("anthropic_effort", "medium"),
+                    cfg_u32_or("anthropic_thinking_budget", 10_000),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        "gemini" | "authgem" => {
+            if cfg.get_bool_any(&["enable_gemini_thinking"], true) {
+                (
+                    cfg_effort_or("thinking_level", "high"),
+                    cfg_i64_budget("thinking_budget"),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        "deepseek" => {
+            if cfg.get_bool_any(&["enable_deepseek_thinking"], true) {
+                (cfg_effort_or("deepseek_effort", "high"), None)
+            } else {
+                (None, None)
+            }
+        }
+        "openai" | "openrouter" | "nvidia" | "authnd" | "literouter" | "authgpt" => {
+            if cfg.get_bool_any(&["enable_gpt_thinking"], true) {
+                let eff = if cfg.get_str("gpt_effort").is_some() {
+                    cfg_effort_opt("gpt_effort")
+                } else {
+                    cfg_effort_opt("reasoning_effort").or_else(|| Some("medium".to_string()))
+                };
+                let bud = if provider_id == "openrouter"
+                    && cfg.get_bool_any(&["openrouter_use_reasoning_tokens"], false)
+                {
+                    cfg_u32_or("gpt_reasoning_tokens", 2_000)
+                } else {
+                    None
+                };
+                (eff, bud)
+            } else {
+                (None, None)
+            }
+        }
+        _ => {
+            if cfg.get_bool_any(&["pass_thinking_all_openai"], false)
+                && cfg.get_bool_any(&["enable_gpt_thinking"], true)
+            {
+                let eff = if cfg.get_str("gpt_effort").is_some() {
+                    cfg_effort_opt("gpt_effort")
+                } else {
+                    cfg_effort_opt("reasoning_effort").or_else(|| Some("medium".to_string()))
+                };
+                (eff, None)
+            } else {
+                (cfg_effort_opt("reasoning_effort"), cfg_i64_budget("thinking_budget"))
+            }
+        }
+    }
+}
+
+pub struct DispatchContext<'a> {
+    pub config: &'a ConfigStore,
+    pub providers: &'a Arc<Mutex<ProviderRegistry>>,
+    pub rotators: &'a ContextRotators,
+    pub default_model_spec: &'a str,
+    pub base_req: &'a CompletionRequest,
+    pub max_retries: usize,
+    pub cancel: &'a CancellationToken,
+    pub bus: Option<&'a EventBus>,
+    pub job_id: &'a str,
+    pub book_id: &'a str,
+    pub stage: &'a str,
+    pub tag: &'a str,
+    pub chapter_key: &'a str,
+    pub allow_streaming: bool,
+    pub check_refusals: bool,
+    pub retry_truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DispatchResult {
+    pub response: CompletionResponse,
+    pub key_label: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub elapsed_secs: f64,
+    pub used_fallback: bool,
+}
+
+/// Unified, zero-leakage, cross-provider-aware completion dispatcher with:
+/// - Fresh `CompletionRequest` clone per attempt (never leaks Key #1 overrides onto Key #2)
+/// - Dynamic provider adapter resolution per key (supports cross-provider fallback & multi-provider pools)
+/// - True SSE streaming with live `content`/`thinking` WebSocket deltas & `RepetitionWatch`
+/// - Zero-sleep rotation when healthy keys are available; shortest-cooldown wait when all keys are cooling
+/// - Immediate escalation to `fallback` pool on safety blocks & AI refusal patterns
+/// - Automatic `truncation_retry` recovery on `finish_reason = length/max_tokens`
+/// - Full verbose stage logging + optional debug payload dumps
+pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchResult> {
+    let attempts = ctx.max_retries.max(1);
+    let mut last_err = anyhow!("No attempts executed");
+    let mut escalate_to_fallback = false;
+    let mut escalate_to_truncation = false;
+    let mut tried_fallback_ids: HashSet<i64> = HashSet::new();
+    let mut tried_trunc_ids: HashSet<i64> = HashSet::new();
+    let mut trunc_retries_used = 0usize;
+    let max_trunc_retries = ctx
+        .config
+        .get_u64_any(&["truncation_retry_attempts"], 1)
+        .clamp(0, 3) as usize;
+    let enable_streaming =
+        ctx.allow_streaming && ctx.config.get_bool_any(&["enable_streaming"], true);
+    let stream_thinking_logs = ctx.config.get_bool_any(&["stream_thinking_logs"], true);
+    let save_payloads = ctx
+        .config
+        .get_bool_any(&["debug_payload_logging", "save_payloads"], false);
+    let disable_refusal_checks = ctx.config.get_bool_any(&["disable_refusal_checks"], false);
+    let custom_refusal_patterns: Vec<String> = ctx
+        .config
+        .get("refusal_patterns")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let total_budget_attempts = attempts + ctx.rotators.fallback.len() + max_trunc_retries + 2;
+
+    for attempt in 0..total_budget_attempts {
+        if ctx.cancel.is_cancelled() {
+            return Err(anyhow!("Cancelled"));
+        }
+
+        // Select pool & entry
+        let (pool_tag, is_fallback, is_trunc, chosen_entry): (&str, bool, bool, KeyPoolEntry) =
+            if escalate_to_truncation && !ctx.rotators.truncation.is_empty() {
+                match ctx
+                    .rotators
+                    .truncation
+                    .pick_for(Some(KeyContext::TruncationRetry), &tried_trunc_ids)
+                {
+                    PoolPick::Ready(e) => ("truncation_retry", false, true, e),
+                    _ => {
+                        escalate_to_truncation = false;
+                        match ctx
+                            .rotators
+                            .primary
+                            .pick_for(Some(ctx.rotators.context), &HashSet::new())
+                        {
+                            PoolPick::Ready(e) => (&ctx.rotators.primary_pool_name, false, true, e),
+                            _ => return Err(last_err),
+                        }
+                    }
+                }
+            } else if escalate_to_fallback {
+                match ctx
+                    .rotators
+                    .fallback
+                    .pick_for(Some(ctx.rotators.context), &tried_fallback_ids)
+                {
+                    PoolPick::Ready(e) => ("fallback", true, false, e),
+                    PoolPick::AllCoolingDown { wait_secs, soonest } => {
+                        let w = wait_secs.min(60);
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                "api",
+                                "warn",
+                                "cooldown",
+                                format!(
+                                    "⏳ [{}] All fallback keys cooling down — waiting {w}s for {}…",
+                                    ctx.tag, soonest.name
+                                ),
+                                None,
+                            );
+                        }
+                        tokio::select! {
+                            _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
+                            _ = tokio::time::sleep(Duration::from_secs(w)) => {}
+                        }
+                        continue;
+                    }
+                    PoolPick::Empty => return Err(last_err),
+                }
+            } else {
+                // Normal primary pool pick, with immediate fallback if primary is cooling/empty
+                match ctx
+                    .rotators
+                    .primary
+                    .pick_for(Some(ctx.rotators.context), &HashSet::new())
+                {
+                    PoolPick::Ready(e) => (&ctx.rotators.primary_pool_name, false, false, e),
+                    PoolPick::AllCoolingDown { wait_secs, soonest } => {
+                        // Try fallback pool immediately if ready!
+                        if let PoolPick::Ready(fb) = ctx
+                            .rotators
+                            .fallback
+                            .pick_for(Some(ctx.rotators.context), &tried_fallback_ids)
+                        {
+                            ("fallback", true, false, fb)
+                        } else {
+                            let w = wait_secs.min(120);
+                            if let Some(eb) = ctx.bus {
+                                eb.log_stage(
+                                    ctx.job_id,
+                                    ctx.book_id,
+                                    "api",
+                                    "warn",
+                                    "cooldown",
+                                    format!(
+                                        "⏳ [{}] All {} pool keys cooling down — waiting {w}s for '{}'…",
+                                        ctx.tag, ctx.rotators.primary_pool_name, soonest.name
+                                    ),
+                                    None,
+                                );
+                            }
+                            tokio::select! {
+                                _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
+                                _ = tokio::time::sleep(Duration::from_secs(w)) => {}
+                            }
+                            continue;
+                        }
+                    }
+                    PoolPick::Empty => {
+                        if let PoolPick::Ready(fb) = ctx
+                            .rotators
+                            .fallback
+                            .pick_for(Some(ctx.rotators.context), &tried_fallback_ids)
+                        {
+                            ("fallback", true, false, fb)
+                        } else {
+                            return Err(last_err);
+                        }
+                    }
+                }
+            };
+
+        // Optional per-key pacing delay
+        if chosen_entry.api_call_delay_ms > 0 {
+            let delay_ms = if chosen_entry.api_call_delay_max_ms > chosen_entry.api_call_delay_ms {
+                let span = chosen_entry.api_call_delay_max_ms - chosen_entry.api_call_delay_ms;
+                chosen_entry.api_call_delay_ms + (rand::random::<u64>() % (span + 1))
+            } else {
+                chosen_entry.api_call_delay_ms
+            };
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
+        }
+
+        // Resolve manifest + model cleanly for THIS key (cross-provider safe!)
+        let (manifest, model_id) = {
+            let reg = ctx.providers.lock().unwrap();
+            reg.resolve_for_key(
+                &chosen_entry.provider,
+                &chosen_entry.model,
+                ctx.default_model_spec,
+            )
+        };
+        let adapter = build_adapter(manifest.clone());
+
+        // Clone a clean request from base_req (ZERO override leakage across attempts!)
+        let mut req = ctx.base_req.clone();
+        req.model = model_id.clone();
+        req.api_key = chosen_entry.api_key.clone();
+        req.stream = enable_streaming && manifest.supports_streaming;
+        req.enable_repetition_watch = ctx.config.get_bool_any(
+            &["forced_truncation_enabled", "enable_repetition_watch"],
+            true,
+        );
+
+        if !chosen_entry.custom_endpoint.trim().is_empty() {
+            req.base_url_override = Some(chosen_entry.custom_endpoint.trim().to_string());
+        }
+        // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
+        // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
+        // unless this stage explicitly disabled thinking in Settings.
+        let stage_thinking_disabled = (ctx.stage == "direct_text"
+            && ctx
+                .config
+                .get_bool_any(&["direct_text_disable_thinking"], false))
+            || (ctx.stage == "glossary"
+                && ctx.config.get_bool_any(
+                    &["disable_glossary_thinking", "glossary_disable_thinking"],
+                    false,
+                ));
+        if !stage_thinking_disabled {
+            let (resolved_eff, resolved_bud) = resolve_thinking_params(ctx.config, &manifest.id);
+            req.reasoning_effort = resolved_eff;
+            req.thinking_budget = resolved_bud;
+        }
+        if let Some(t) = chosen_entry.temperature {
+            req.temperature = Some(t);
+        }
+        if let Some(ref re) = chosen_entry.reasoning_effort {
+            if matches!(re.to_ascii_lowercase().as_str(), "off" | "none") {
+                req.reasoning_effort = None;
+            } else {
+                req.reasoning_effort = Some(re.clone());
+            }
+        }
+        if let Some(tb) = chosen_entry.thinking_budget {
+            req.thinking_budget = if tb == 0 { None } else { Some(tb) };
+        }
+        if let Some(mt) = chosen_entry.max_output_tokens {
+            req.max_tokens = Some(mt);
+        }
+        if let Some(ref extra) = chosen_entry.request_parameters {
+            req.extra_params = Some(extra.clone());
+        }
+        if is_trunc {
+            // Bump max_tokens on truncation retry if configured
+            let bump = ctx.config.get_u64_any(&["max_retry_tokens"], 0) as u32;
+            if bump > 0 {
+                req.max_tokens = Some(bump);
+            } else if let Some(cur) = req.max_tokens {
+                req.max_tokens = Some((cur.saturating_mul(3) / 2).min(65_536));
+            }
+        }
+
+        // Apply Anti-Duplicate sampling parameters (`frequency_penalty`, `presence_penalty`,
+        // `repetition_penalty`) from Settings, honoring glossary-specific overrides on glossary stage.
+        let anti_dup_enabled = if ctx.stage == "glossary" {
+            ctx.config.get_bool_any(
+                &["glossary_enable_anti_duplicate", "enable_anti_duplicate"],
+                false,
+            )
+        } else {
+            ctx.config.get_bool_any(&["enable_anti_duplicate"], false)
+        };
+        if anti_dup_enabled {
+            let fp_keys: &[&str] = if ctx.stage == "glossary" {
+                &["glossary_frequency_penalty", "frequency_penalty"]
+            } else {
+                &["frequency_penalty"]
+            };
+            let pp_keys: &[&str] = if ctx.stage == "glossary" {
+                &["glossary_presence_penalty", "presence_penalty"]
+            } else {
+                &["presence_penalty"]
+            };
+            let rp_keys: &[&str] = if ctx.stage == "glossary" {
+                &["glossary_repetition_penalty", "repetition_penalty"]
+            } else {
+                &["repetition_penalty"]
+            };
+            if req.frequency_penalty.is_none() {
+                let fp = ctx.config.get_f64_any(fp_keys, 0.0);
+                if fp.abs() > f64::EPSILON {
+                    req.frequency_penalty = Some(fp as f32);
+                }
+            }
+            if req.presence_penalty.is_none() {
+                let pp = ctx.config.get_f64_any(pp_keys, 0.0);
+                if pp.abs() > f64::EPSILON {
+                    req.presence_penalty = Some(pp as f32);
+                }
+            }
+            let has_rp = req
+                .extra_params
+                .as_ref()
+                .map(|m| m.contains_key("repetition_penalty"))
+                .unwrap_or(false);
+            if !has_rp {
+                let rp = ctx.config.get_f64_any(rp_keys, 1.0);
+                if (rp - 1.0).abs() > f64::EPSILON && rp > 0.0 {
+                    req.extra_params
+                        .get_or_insert_with(serde_json::Map::new)
+                        .insert("repetition_penalty".into(), json!(rp));
+                }
+            }
+        }
+        if req.top_k.is_none() {
+            let tk = ctx.config.get_u64_any(&["top_k"], 0);
+            if tk > 0 {
+                req.top_k = Some(tk as u32);
+            }
+        }
+
+        let key_label = if is_fallback {
+            format!("fallback:{}", chosen_entry.name)
+        } else if is_trunc {
+            format!("trunc:{}", chosen_entry.name)
+        } else {
+            format!("{pool_tag}:{}", chosen_entry.name)
+        };
+
+        // Verbose dispatch log
+        let ep_hint = req
+            .base_url_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!(", endpoint={s}"))
+            .unwrap_or_default();
+        let temp_hint = req
+            .temperature
+            .map(|t| format!(", temp={t:.2}"))
+            .unwrap_or_default();
+        let max_hint = req
+            .max_tokens
+            .map(|m| format!(", max_tok={m}"))
+            .unwrap_or_default();
+        let effort_hint = req
+            .reasoning_effort
+            .as_deref()
+            .map(|e| format!(", effort={e}"))
+            .unwrap_or_default();
+        let budget_hint = req
+            .thinking_budget
+            .map(|b| format!(", think_budget={b}"))
+            .unwrap_or_default();
+        let stream_hint = if req.stream {
+            ", stream=on"
+        } else {
+            ", stream=off"
+        };
+
+        let thinking_label = if let Some(b) = req.thinking_budget {
+            if b > 0 {
+                format!("thinking budget={b}")
+            } else {
+                "thinking disabled".into()
+            }
+        } else if let Some(ref e) = req.reasoning_effort {
+            if matches!(e.trim().to_ascii_lowercase().as_str(), "off" | "none" | "") {
+                "thinking disabled".into()
+            } else {
+                format!("reasoning={e}")
+            }
+        } else {
+            "thinking disabled".into()
+        };
+
+        if let Some(eb) = ctx.bus {
+            eb.log_stage(
+                ctx.job_id,
+                ctx.book_id,
+                ctx.stage,
+                "info",
+                "api_dispatch",
+                format!(
+                    "📤 [{}] API call in progress ({thinking_label} · attempt {}, pool={pool_tag}, key={key_label}, provider={}, model={model_id}{temp_hint}{max_hint}{effort_hint}{budget_hint}{stream_hint}{ep_hint})",
+                    ctx.tag,
+                    attempt + 1,
+                    manifest.id,
+                ),
+                Some(json!({
+                    "attempt": attempt + 1,
+                    "pool": pool_tag,
+                    "key": key_label,
+                    "provider": manifest.id,
+                    "model": model_id,
+                    "stream": req.stream,
+                    "system_chars": req.system_prompt.chars().count(),
+                    "message_count": req.messages.len(),
+                    "user_chars": req.messages.last().map(|m| m.content.chars().count()).unwrap_or(0),
+                    "temperature": req.temperature,
+                    "max_tokens": req.max_tokens,
+                    "reasoning_effort": req.reasoning_effort,
+                    "thinking_budget": req.thinking_budget,
+                    "endpoint": req.base_url_override.as_deref().unwrap_or(&manifest.base_url),
+                })),
+            );
+            if req.stream {
+                eb.emit_stream_delta(ctx.job_id, ctx.chapter_key, "content", "", true);
+            }
+        }
+
+        // Always build callback when EventBus is present so adapter status telemetry
+        // (route resolution, captcha flow, HTTP status, queue/prefill wait, first token)
+        // streams live into the UI log even when token streaming is disabled!
+        let stream_cb: Option<StreamCallback> = ctx.bus.map(|eb| {
+            let bus_c = eb.clone();
+            let jid = ctx.job_id.to_string();
+            let bid = ctx.book_id.to_string();
+            let stg = ctx.stage.to_string();
+            let ckey = ctx.chapter_key.to_string();
+            let emit_tokens = req.stream;
+            let send_think = stream_thinking_logs;
+            Arc::new(move |delta: StreamDelta| match delta {
+                StreamDelta::Content(s) => {
+                    if emit_tokens {
+                        bus_c.emit_stream_delta(&jid, &ckey, "content", &s, false);
+                    }
+                }
+                StreamDelta::Thinking(s) => {
+                    if emit_tokens && send_think {
+                        bus_c.emit_stream_delta(&jid, &ckey, "thinking", &s, false);
+                    }
+                }
+                StreamDelta::Status(msg) => {
+                    bus_c.log_stage(&jid, &bid, &stg, "info", "adapter_status", msg, None);
+                }
+            }) as StreamCallback
+        });
+
+        let call_t0 = std::time::Instant::now();
+        let fut = adapter.complete_stream(req.clone(), stream_cb);
+        tokio::pin!(fut);
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(90),
+            Duration::from_secs(90),
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let res = loop {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => break Err(anyhow!("Cancelled")),
+                r = &mut fut => break r,
+                _ = heartbeat.tick() => {
+                    if let Some(eb) = ctx.bus {
+                        let secs = call_t0.elapsed().as_secs();
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            ctx.stage,
+                            "info",
+                            "heartbeat",
+                            format!(
+                                "⏳ [{}] Still waiting on {}/{}… {secs}s elapsed (key={key_label})",
+                                ctx.tag, manifest.id, model_id
+                            ),
+                            None,
+                        );
+                    }
+                }
+            }
+        };
+        let elapsed = call_t0.elapsed().as_secs_f64();
+
+        if save_payloads {
+            if let Some(eb) = ctx.bus {
+                let resp_val = match &res {
+                    Ok(r) => json!({
+                        "ok": true,
+                        "model": r.model,
+                        "finish_reason": r.finish_reason,
+                        "input_tokens": r.input_tokens,
+                        "output_tokens": r.output_tokens,
+                        "reasoning_tokens": r.reasoning_tokens,
+                        "cached_tokens": r.cached_tokens,
+                        "ttft_ms": r.ttft_ms,
+                        "was_streamed": r.was_streamed,
+                        "forced_truncated": r.forced_truncated,
+                        "thinking_text": r.thinking_text,
+                        "text": r.text,
+                    }),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                };
+                eb.record_payload(
+                    ctx.stage,
+                    ctx.tag,
+                    &json!({
+                        "stage": ctx.stage,
+                        "tag": ctx.tag,
+                        "provider": manifest.id,
+                        "model": model_id,
+                        "key": key_label,
+                        "elapsed_secs": elapsed,
+                        "system_prompt": req.system_prompt,
+                        "messages": req.messages,
+                        "response": resp_val,
+                    }),
+                );
+            }
+        }
+
+        match res {
+            Ok(resp) => {
+                // 1. Check safety block or AI refusal -> escalate to fallback pool!
+                let safety_block = is_safety_finish_reason(resp.finish_reason.as_deref());
+                let refusal_hit = if ctx.check_refusals && !disable_refusal_checks {
+                    detect_refusal(&resp.text, &custom_refusal_patterns, 1000)
+                } else {
+                    None
+                };
+
+                if safety_block || refusal_hit.is_some() {
+                    let reason = if safety_block {
+                        format!(
+                            "Provider blocked output (finish_reason={})",
+                            resp.finish_reason.as_deref().unwrap_or("safety")
+                        )
+                    } else {
+                        format!(
+                            "AI safety refusal detected (matched '{}')",
+                            refusal_hit.unwrap_or_default()
+                        )
+                    };
+                    last_err = anyhow!("{reason}");
+                    if is_fallback {
+                        tried_fallback_ids.insert(chosen_entry.id);
+                    }
+                    if !ctx.rotators.fallback.is_empty() {
+                        escalate_to_fallback = true;
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                "api",
+                                "warn",
+                                "fallback_escalation",
+                                format!("🛡️ [{}] {reason} on {key_label} — escalating to Fallback Key Pool…", ctx.tag),
+                                Some(json!({ "response_preview": resp.text.chars().take(400).collect::<String>() })),
+                            );
+                        }
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+
+                // 2. Empty response -> treat as retryable
+                if resp.text.trim().is_empty() {
+                    let msg = format!(
+                        "Provider returned an empty response (finish_reason={})",
+                        resp.finish_reason.as_deref().unwrap_or("unknown")
+                    );
+                    last_err = anyhow!("{msg}");
+                    if is_fallback {
+                        tried_fallback_ids.insert(chosen_entry.id);
+                    }
+                    if let Some(eb) = ctx.bus {
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            "api",
+                            "warn",
+                            "empty_response",
+                            format!(
+                                "⚠️ [{}] {msg} in {elapsed:.2}s (key={key_label}) — retrying…",
+                                ctx.tag
+                            ),
+                            None,
+                        );
+                    }
+                    if attempt + 1 >= attempts && ctx.rotators.fallback.is_empty() {
+                        return Err(last_err);
+                    }
+                    continue;
+                }
+
+                // 3. Truncation auto-retry (`length`/`max_tokens`/`forced_truncated`)
+                let truncated = resp.forced_truncated
+                    || is_truncated_finish_reason(resp.finish_reason.as_deref());
+                if truncated && ctx.retry_truncated && trunc_retries_used < max_trunc_retries {
+                    trunc_retries_used += 1;
+                    if is_trunc {
+                        tried_trunc_ids.insert(chosen_entry.id);
+                    }
+                    escalate_to_truncation = true;
+                    if let Some(eb) = ctx.bus {
+                        let why = if resp.forced_truncated {
+                            "repetition loop (forced truncation)"
+                        } else {
+                            resp.finish_reason.as_deref().unwrap_or("length")
+                        };
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            ctx.stage,
+                            "warn",
+                            "truncation_retry",
+                            format!(
+                                "⚠️ [{}] Output truncated ({why}) in {elapsed:.2}s — triggering truncation retry {trunc_retries_used}/{max_trunc_retries}…",
+                                ctx.tag
+                            ),
+                            None,
+                        );
+                    }
+                    continue;
+                }
+
+                // Success!
+                if is_fallback {
+                    ctx.rotators.fallback.record_success(chosen_entry.id);
+                } else if is_trunc {
+                    ctx.rotators.truncation.record_success(chosen_entry.id);
+                } else {
+                    ctx.rotators.primary.record_success(chosen_entry.id);
+                }
+
+                if let Some(eb) = ctx.bus {
+                    if !resp.thinking_text.is_empty() && stream_thinking_logs {
+                        let think_preview: String = resp.thinking_text.chars().take(500).collect();
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            ctx.stage,
+                            "info",
+                            "thinking",
+                            format!(
+                                "🧠 [{}] Thinking complete ({} chars{})",
+                                ctx.tag,
+                                resp.thinking_text.chars().count(),
+                                resp.reasoning_tokens
+                                    .map(|r| format!(", {r} tok"))
+                                    .unwrap_or_default()
+                            ),
+                            Some(json!({
+                                "thinking_chars": resp.thinking_text.chars().count(),
+                                "thinking_preview": think_preview,
+                                "thinking_full": resp.thinking_text,
+                            })),
+                        );
+                    }
+                    let chars_count = resp.text.chars().count();
+                    let ttft_hint = resp
+                        .ttft_ms
+                        .map(|ms| format!(", TTFT {ms}ms"))
+                        .unwrap_or_default();
+                    let fr_raw = resp.finish_reason.as_deref().unwrap_or("stop");
+                    eb.log_stage(
+                        ctx.job_id,
+                        ctx.book_id,
+                        ctx.stage,
+                        "info",
+                        "api_response",
+                        format!(
+                            "✅ Received {} response ({chars_count} chars, finish_reason: {fr_raw}, {elapsed:.1}s{ttft_hint}, key={key_label}, model={model_id})",
+                            ctx.tag,
+                        ),
+                        Some(json!({
+                            "provider": manifest.id,
+                            "model": resp.model,
+                            "key": key_label,
+                            "elapsed_secs": elapsed,
+                            "ttft_ms": resp.ttft_ms,
+                            "input_tokens": resp.input_tokens,
+                            "output_tokens": resp.output_tokens,
+                            "reasoning_tokens": resp.reasoning_tokens,
+                            "cached_tokens": resp.cached_tokens,
+                            "finish_reason": fr_raw,
+                            "chars": resp.text.chars().count(),
+                            "response_preview": resp.text.chars().take(600).collect::<String>(),
+                        })),
+                    );
+                }
+
+                return Ok(DispatchResult {
+                    response: resp,
+                    key_label,
+                    provider_id: manifest.id,
+                    model_id,
+                    elapsed_secs: elapsed,
+                    used_fallback: is_fallback,
+                });
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                last_err = e;
+                if ctx.cancel.is_cancelled() {
+                    return Err(anyhow!("Cancelled"));
+                }
+                if is_fallback {
+                    ctx.rotators.fallback.record_error(chosen_entry.id, &msg);
+                    tried_fallback_ids.insert(chosen_entry.id);
+                } else if is_trunc {
+                    ctx.rotators.truncation.record_error(chosen_entry.id, &msg);
+                    tried_trunc_ids.insert(chosen_entry.id);
+                } else {
+                    ctx.rotators.primary.record_error(chosen_entry.id, &msg);
+                }
+
+                if is_fatal_auth_error(&msg) {
+                    // Try fallback pool if primary key is unauthorized and fallback pool exists
+                    if !is_fallback && !ctx.rotators.fallback.is_empty() {
+                        escalate_to_fallback = true;
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                "api",
+                                "warn",
+                                "auth_failover",
+                                format!("🔑 [{}] Auth failure on {key_label} ({msg}) — trying Fallback Pool…", ctx.tag),
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+
+                if !is_retryable_error(&msg) {
+                    if !is_fallback && !ctx.rotators.fallback.is_empty() {
+                        escalate_to_fallback = true;
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                "api",
+                                "warn",
+                                "error_failover",
+                                format!("⚠️ [{}] Non-retryable error on {key_label} ({msg}) — trying Fallback Pool…", ctx.tag),
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+
+                let rate_limited = is_rate_limit_error(&msg);
+                let retry_after = parse_retry_after_secs(&msg);
+                let pool_has_multiple_keys = !is_fallback && ctx.rotators.primary.len() > 1;
+
+                // ONLY rate-limit (429/quota) errors cool down a key — NEVER cool down on a
+                // single transient empty response or 5xx! And in single-key mode, only cool down
+                // when the server sent an explicit Retry-After (otherwise use progressive backoff).
+                if rate_limited && (pool_has_multiple_keys || retry_after.is_some()) {
+                    let cooldown_secs =
+                        retry_after.unwrap_or(chosen_entry.cooldown_secs.max(15)) as i64;
+                    if is_fallback {
+                        ctx.rotators
+                            .fallback
+                            .mark_cooldown(chosen_entry.id, cooldown_secs);
+                    } else if is_trunc {
+                        ctx.rotators
+                            .truncation
+                            .mark_cooldown(chosen_entry.id, cooldown_secs);
+                    } else {
+                        ctx.rotators
+                            .primary
+                            .mark_cooldown(chosen_entry.id, cooldown_secs);
+                    }
+                }
+
+                // Check if another healthy key is immediately ready -> ZERO SLEEP!
+                let another_key_ready = !is_fallback
+                    && matches!(
+                        ctx.rotators.primary.pick_for(
+                            Some(ctx.rotators.context),
+                            &HashSet::from([chosen_entry.id])
+                        ),
+                        PoolPick::Ready(_)
+                    );
+
+                if another_key_ready {
+                    if let Some(eb) = ctx.bus {
+                        let cd_note = if rate_limited {
+                            format!(
+                                "cooled {}s, ",
+                                retry_after.unwrap_or(chosen_entry.cooldown_secs.max(15))
+                            )
+                        } else {
+                            String::new()
+                        };
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            "api",
+                            "warn",
+                            "key_rotate",
+                            format!(
+                                "🔄 [{}] Key {key_label} failed in {elapsed:.2}s ({msg}) — {cd_note}rotating immediately to next healthy key…",
+                                ctx.tag
+                            ),
+                            None,
+                        );
+                    }
+                    continue;
+                }
+
+                let indefinite_rl = rate_limited
+                    && ctx
+                        .config
+                        .get_bool_any(&["indefinite_rate_limit_retry"], false);
+                if attempt + 1 >= attempts && !indefinite_rl {
+                    if !is_fallback && !ctx.rotators.fallback.is_empty() {
+                        escalate_to_fallback = true;
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                "api",
+                                "warn",
+                                "fallback_escalation",
+                                format!("🔄 [{}] Primary pool retries exhausted ({msg}) — escalating to Fallback Pool…", ctx.tag),
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+
+                // Progressive exponential backoff + jitter (Legacy `_compute_backoff`):
+                // - 429 with Retry-After -> exact server wait
+                // - 429 without Retry-After -> base 2s * 2^attempt + jitter, capped at 60s
+                // - Transient (empty response / 5xx / timeout) -> base 1s * 2^attempt + jitter, capped at 16s
+                let backoff_ms = if let Some(ra) = retry_after {
+                    ra * 1000
+                } else if rate_limited {
+                    compute_exponential_backoff_ms(attempt, 2.0, 60.0)
+                } else {
+                    compute_exponential_backoff_ms(attempt, 1.0, 16.0)
+                };
+                if let Some(eb) = ctx.bus {
+                    let hint = if retry_after.is_some() {
+                        " (Retry-After)"
+                    } else if rate_limited {
+                        " (rate-limit backoff)"
+                    } else {
+                        " (transient backoff)"
+                    };
+                    eb.log_stage(
+                        ctx.job_id,
+                        ctx.book_id,
+                        "api",
+                        "warn",
+                        "retry_backoff",
+                        format!(
+                            "⚠️ [{}] Attempt {} failed in {elapsed:.2}s ({msg}) — retrying in {:.1}s{hint}…",
+                            ctx.tag,
+                            attempt + 1,
+                            backoff_ms as f64 / 1000.0,
+                        ),
+                        None,
+                    );
+                }
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glossarion_core::db::Db;
+    use serde_json::Map;
+
+    #[test]
+    fn resolve_thinking_params_honors_taxonomy_defaults_and_explicit_disable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("cfg.db")).unwrap();
+        let cfg = ConfigStore::new(db);
+
+        // Fresh DB (no user edits yet) MUST match taxonomy.json defaults!
+        assert_eq!(
+            resolve_thinking_params(&cfg, "gemini"),
+            (Some("high".into()), None)
+        );
+        assert_eq!(
+            resolve_thinking_params(&cfg, "authnd"),
+            (Some("medium".into()), None)
+        );
+        assert_eq!(
+            resolve_thinking_params(&cfg, "openai"),
+            (Some("medium".into()), None)
+        );
+        assert_eq!(
+            resolve_thinking_params(&cfg, "deepseek"),
+            (Some("high".into()), None)
+        );
+        // Anthropic thinking defaults to off
+        assert_eq!(resolve_thinking_params(&cfg, "anthropic"), (None, None));
+
+        // Explicit "none" / "off" MUST disable instead of falling back to default
+        let mut updates = Map::new();
+        updates.insert("gpt_effort".into(), json!("none"));
+        updates.insert("thinking_level".into(), json!("off"));
+        updates.insert("enable_anthropic_thinking".into(), json!(true));
+        cfg.patch(&updates).unwrap();
+
+        assert_eq!(resolve_thinking_params(&cfg, "authnd"), (None, None));
+        assert_eq!(resolve_thinking_params(&cfg, "gemini"), (None, None));
+        assert_eq!(resolve_thinking_params(&cfg, "authgem"), (None, None));
+        assert_eq!(
+            resolve_thinking_params(&cfg, "anthropic"),
+            (Some("medium".into()), Some(10_000))
+        );
+    }
+
+    #[test]
+    fn authgem_error_classification_and_thinking_level() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("cfg2.db")).unwrap();
+        let cfg = ConfigStore::new(db);
+
+        assert_eq!(
+            resolve_thinking_params(&cfg, "authgem"),
+            (Some("high".into()), None)
+        );
+        assert!(is_retryable_error(
+            "The Gemini app answered 4 Neon with its error reply instead of a translation: \"I seem to be encountering an error.\""
+        ));
+        assert!(is_retryable_error(
+            "The Gemini app stopped 4 Neon's answer part way with an error; the partial translation was not kept."
+        ));
+        assert!(is_retryable_error("The Gemini app sent no answer."));
+        assert!(is_fatal_auth_error(
+            "The saved Google session ended. Sign in again under Settings → Providers → AuthGem (Gemini Web)."
+        ));
+        assert!(is_fatal_auth_error(
+            "AuthGem needs a Google sign-in. Sign in under Settings → Providers → AuthGem (Gemini Web)."
+        ));
+    }
+}

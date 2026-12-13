@@ -1,0 +1,38 @@
+[package]
+name = "glossarion-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "glossarion_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "glossarion-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures.workspace = true
+rand.workspace = true
+glossarion-core = { path = "../glossarion-core" }
+glossarion-providers = { path = "../glossarion-providers" }
+glossarion-qa = { path = "../glossarion-qa" }
+glossarion-translator = { path = "../glossarion-translator" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile = "3"

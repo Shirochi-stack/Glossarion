@@ -292,6 +292,7 @@ tests/**
 !tests/test_update_core.py
 !tests/test_update_linux_install.py
 !tests/test_update_e2e.py
+!tests/test_update_rust_assets.py
 !tests/test_schema_p5b.py
 # Device fixes part 2 (2026-10-08): Other Settings' streaming notes come from settings_rules (owner-approved
 # text move; the constants, an AST pin and an offscreen render of Response Handling).
@@ -333,3 +334,10 @@ warp.md
 !tests/test_gitlab_auto_release.py
 
 !tests/test_gitlab_release_event.py
+
+# Glossarion Rust (experimental): Tauri v2 + React desktop app and its Rust engine. Placed last so the
+# *.json / *.txt / config rules above don't drop its sources; rust/.gitignore keeps its build outputs out.
+!rust/
+!rust/**
+!run_rust_experimental.bat
+!run_rust_experimental.sh

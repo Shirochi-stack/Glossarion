@@ -1,0 +1,547 @@
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, Info, Lock, Moon, RefreshCw, Search, Sun, Upload, X } from "lucide-react";
+import { ConfirmModal, SelectDropdown, SettingControl, Segmented } from "../../components/controls";
+import { CategoryIcon } from "../../components/icons";
+import type { SettingMeta } from "../../lib/api";
+import { isMacTauri, openFile, revealPath } from "../../lib/platform";
+import { filterSettings, groupSettings, relativeTime, type FlatSetting } from "../../lib/settings";
+import { useSettings } from "../../state/settings";
+import { useWorkspace } from "../../state/workspace";
+import { KeyPoolsPanel } from "../tools/KeyPoolsPanel";
+import { ModelPickerPanel } from "../tools/ModelPickerPanel";
+import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
+import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
+
+const WIDE_TYPES = new Set(["list", "dict", "json"]);
+
+function isWide(meta: SettingMeta, value: unknown): boolean {
+  if (meta.widget === "tags" || meta.widget === "kv" || WIDE_TYPES.has(meta.type)) return true;
+  if (meta.type === "bool" || meta.type === "int" || meta.type === "float" || meta.type === "choice") return false;
+  return /prompt|template|pattern/i.test(meta.key) || (typeof value === "string" && (value.length > 72 || value.includes("\n")));
+}
+
+const SettingRow = memo(function SettingRow({ meta, crumb }: { meta: SettingMeta; crumb?: string }) {
+  const value = useSettings((s) => s.valueOf(meta));
+  const info = useSettings((s) => s.state[meta.key]);
+  const focused = useSettings((s) => s.focusKey === meta.key);
+  const setValue = useSettings((s) => s.setValue);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focused) return;
+    const id = requestAnimationFrame(() => {
+      ref.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+    return () => cancelAnimationFrame(id);
+  }, [focused]);
+
+  if (info && info.visible === false) return null;
+  const locked = !!info?.locked;
+  const wide = isWide(meta, value);
+  return (
+    <div
+      ref={ref}
+      data-setting={meta.key}
+      className={`${focused ? "hl" : "row-cv"} px-5 py-3.5 transition-colors ${
+        wide ? "flex flex-col gap-2.5" : "grid grid-cols-[minmax(240px,420px)_minmax(0,1fr)] items-center gap-x-6 gap-y-2"
+      }`}
+    >
+      <div className="min-w-0 flex-1">
+        <div className="flex items-start gap-1.5 text-[13.5px] font-medium leading-snug tracking-[-0.01em] text-fg">
+          <span className="break-words">{meta.label}</span>
+          {locked && <Lock size={12} className="mt-1 shrink-0 text-warn" aria-label="Locked" />}
+        </div>
+        {crumb && <div className="mt-0.5 text-[11.5px] font-medium text-accent">{crumb}</div>}
+        {(locked || meta.readonly || meta.tooltip) && (
+          <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted" title={meta.tooltip}>
+            {locked ? info!.locked : meta.readonly || meta.tooltip}
+          </div>
+        )}
+      </div>
+      <div className={wide ? "w-full" : "min-w-0 justify-self-start"}>
+        <SettingControl meta={meta} value={value} locked={locked} onChange={(v) => setValue(meta.key, v)} />
+      </div>
+    </div>
+  );
+});
+
+function Card({
+  title,
+  count,
+  collapsible = false,
+  defaultOpen = true,
+  forceOpen = false,
+  children,
+}: {
+  title?: string;
+  count?: number;
+  collapsible?: boolean;
+  defaultOpen?: boolean;
+  forceOpen?: boolean;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const isOpen = forceOpen || !collapsible || open;
+
+  return (
+    <section className="surface-card mb-4 overflow-hidden rounded-[12px]">
+      {title && (
+        collapsible ? (
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={isOpen}
+            className={`flex w-full items-center justify-between gap-2 px-5 py-2.5 text-left text-[12.5px] font-semibold tracking-[-0.01em] text-fg/85 transition-colors hover:bg-card-hover ${
+              isOpen ? "border-b border-hairline" : ""
+            }`}
+          >
+            <span className="flex items-center gap-1.5">
+              {isOpen ? <ChevronDown size={14} className="text-muted" /> : <ChevronRight size={14} className="text-muted" />}
+              <span>{title}</span>
+            </span>
+            {typeof count === "number" && (
+              <span className="rounded-full bg-[var(--hairline)] px-2 py-0.5 text-[11px] font-medium text-muted tabular-nums">
+                {count}
+              </span>
+            )}
+          </button>
+        ) : (
+          <h3 className="border-b border-hairline px-5 py-2.5 text-[12.5px] font-semibold tracking-[-0.01em] text-fg/85">
+            {title}
+          </h3>
+        )
+      )}
+      {isOpen && <div className="divide-y divide-[var(--hairline)]">{children}</div>}
+    </section>
+  );
+}
+
+function SearchResults({ results }: { results: FlatSetting[] }) {
+  const goTo = useSettings((s) => s.goTo);
+  if (!results.length) return <div className="py-16 text-center text-[13.5px] text-muted">No settings match.</div>;
+  return (
+    <div className="space-y-2.5">
+      <div className="px-1 text-[12px] font-medium text-muted tabular-nums">
+        {results.length} result{results.length === 1 ? "" : "s"}
+      </div>
+      <Card>
+        {results.map((m) => (
+          <button key={m.key} onClick={() => goTo(m.key)} className="block w-full text-left transition-colors hover:bg-card-hover">
+            <div className="px-5 py-3">
+              <div className="text-[13.5px] font-medium tracking-[-0.01em] text-fg">{m.label}</div>
+              <div className="mt-0.5 text-[11.5px] font-medium text-accent">{m.categoryTitle} › {m.subtab}</div>
+              {m.tooltip && <div className="mt-0.5 line-clamp-1 text-[12.5px] text-muted">{m.tooltip}</div>}
+            </div>
+          </button>
+        ))}
+      </Card>
+    </div>
+  );
+}
+
+function Footer() {
+  const { api, init, saveStatus, saveError, backup, category, resetCategory, restoreBackup } = useSettings();
+  const [now, setNow] = useState(Date.now());
+  const [confirmKind, setConfirmKind] = useState<"restore" | "reset" | null>(null);
+  const [transferMsg, setTransferMsg] = useState<string>("");
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const tick = () => { if (!document.hidden) setNow(Date.now()); };
+    const t = setInterval(tick, 30_000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, []);
+
+  const handleExport = async () => {
+    if (!api) return;
+    try {
+      const bundle = await api.exportConfig(false);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `glossarion-rust-config-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setTransferMsg(`Exported ${bundle.count} settings, profiles & key pools`);
+      setTimeout(() => setTransferMsg(""), 5000);
+    } catch (err) {
+      setTransferMsg(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !api) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
+      const res = await api.importConfig(parsed);
+      await init(api);
+      setTransferMsg(`Imported ${res.imported} settings (safety backup: ${res.backup})`);
+      setTimeout(() => setTransferMsg(""), 6000);
+    } catch (err) {
+      setTransferMsg(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const text =
+    transferMsg ? transferMsg
+    : saveStatus === "saving" ? "Saving…"
+    : saveStatus === "error" ? `Save failed: ${saveError}`
+    : `Auto-saved${backup ? ` · Backup created ${relativeTime(backup.mtime, now)}` : ""}`;
+  const btn = "inline-flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg transition-colors hover:bg-card-hover disabled:opacity-40";
+
+  return (
+    <>
+      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline px-7 py-3">
+        <span role="status" className={`text-[12.5px] ${saveStatus === "error" || transferMsg.startsWith("Import failed") || transferMsg.startsWith("Export failed") ? "text-danger" : transferMsg ? "text-ok" : "text-muted"}`}>{text}</span>
+        <span className="flex flex-wrap gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={(e) => void handleImportFile(e)}
+            className="hidden"
+          />
+          <button type="button" className={btn} disabled={!api} onClick={() => void handleExport()} title="Export all settings, prompt profiles & key pools to JSON">
+            <Download size={13} /> Export Config
+          </button>
+          <button type="button" className={btn} disabled={!api} onClick={() => fileInputRef.current?.click()} title="Import a Glossarion Rust config bundle or legacy config.json (auto-saves a safety backup first)">
+            <Upload size={13} /> Import Config
+          </button>
+          <button className={btn} disabled={!backup} onClick={() => setConfirmKind("restore")}>
+            Restore Backup
+          </button>
+          <button className={btn} onClick={() => setConfirmKind("reset")}>
+            Reset Category
+          </button>
+        </span>
+      </footer>
+      <ConfirmModal
+        open={confirmKind === "restore"}
+        title="Restore Config Backup?"
+        message="This will replace your current settings with the most recent automatic backup. A safety backup of your current config will be saved first."
+        confirmLabel="Restore Backup"
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={() => { setConfirmKind(null); void restoreBackup(); }}
+      />
+      <ConfirmModal
+        open={confirmKind === "reset"}
+        title="Reset Category to Defaults?"
+        message="Every setting in this category will return to its default value. You can restore your previous config from backups if needed."
+        confirmLabel="Reset Category"
+        danger
+        onCancel={() => setConfirmKind(null)}
+        onConfirm={() => { setConfirmKind(null); void resetCategory(category); }}
+      />
+    </>
+  );
+}
+
+function PayloadsActionsPanel() {
+  const api = useWorkspace((s) => s.api);
+  const [info, setInfo] = useState<{
+    payloads_dir: string;
+    summary_path: string;
+    summary_exists: boolean;
+    file_count: number;
+    total_mb: number;
+  } | null>(null);
+  const [building, setBuilding] = useState(false);
+  const [statusMsg, setStatusMsg] = useState("");
+
+  const loadInfo = () => {
+    if (!api || typeof api.payloadsInfo !== "function") return;
+    void api.payloadsInfo().then(setInfo).catch(() => {});
+  };
+
+  useEffect(() => {
+    loadInfo();
+  }, [api]);
+
+  const handleBuild = async () => {
+    if (!api || typeof api.buildPayloadSummary !== "function") return;
+    setBuilding(true);
+    setStatusMsg("");
+    try {
+      const res = await api.buildPayloadSummary();
+      loadInfo();
+      if (res.ok && res.index_path) {
+        setStatusMsg(`Built ${res.index_path}`);
+        void openFile(res.index_path);
+      } else {
+        setStatusMsg("No saved payloads found to summarize.");
+      }
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Failed to build payload summary.");
+    } finally {
+      setBuilding(false);
+    }
+  };
+
+  return (
+    <section className="surface-card mb-5 rounded-[12px] px-5 py-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="min-w-0 flex-1">
+          <div className="text-[13.5px] font-medium tracking-[-0.01em] text-fg">API Payloads &amp; Readable Summary</div>
+          <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted">
+            {info
+              ? `${info.file_count.toLocaleString()} saved payload file${info.file_count === 1 ? "" : "s"} (${info.total_mb} MB) · ${info.payloads_dir}`
+              : "Inspect saved API request payloads or build the searchable HTML summary (Payload Summary/logistics.html)."}
+          </div>
+          {statusMsg && <div className="mt-1 text-[12px] font-medium text-accent">{statusMsg}</div>}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!info?.payloads_dir}
+            onClick={() => info?.payloads_dir && void revealPath(info.payloads_dir)}
+            className="flex items-center gap-1.5 rounded-[8px] border border-hairline bg-field px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+          >
+            <FolderOpen size={13} /> Open Payloads Folder
+          </button>
+          <button
+            type="button"
+            disabled={building}
+            onClick={() => void handleBuild()}
+            className="flex items-center gap-1.5 rounded-[8px] bg-accent px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40"
+          >
+            {building ? <RefreshCw size={13} className="animate-spin" /> : <FileText size={13} />}
+            {building ? "Building Summary…" : "Create Readable Payload Summary"}
+          </button>
+          {info?.summary_exists && (
+            <button
+              type="button"
+              onClick={() => void openFile(info.summary_path)}
+              className="flex items-center gap-1.5 rounded-[8px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
+            >
+              Open Summary
+            </button>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
+  onBack?: () => void;
+  theme?: string;
+  onToggleTheme?: () => void;
+}) {
+  const { taxonomy, config, category, subtab, query, flat, focusKey, setCategory, setSubtab, setQuery, setValue } = useSettings();
+  const searchRef = useRef<HTMLInputElement>(null);
+  const aboutOpen = useUpdates((s) => s.aboutOpen);
+  const setAboutOpen = useUpdates((s) => s.setAboutOpen);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const cat = taxonomy?.categories.find((c) => c.id === category);
+  const sub = cat?.subtabs.find((s) => s.title === subtab) ?? cat?.subtabs[0];
+  const visibleFlat = useMemo(() => flat.filter((s) => !s.managed_by), [flat]);
+  const results = useMemo(() => (query.trim() ? filterSettings(visibleFlat, query) : null), [visibleFlat, query]);
+  const groups = useMemo(() => {
+    if (!sub) return [];
+    const cleanSettings = sub.settings.filter((s) => !s.managed_by);
+    return groupSettings(cleanSettings);
+  }, [sub]);
+
+  if (!taxonomy || !cat) return null;
+  const showAbout = aboutOpen && !results;
+
+  const showModelPanel = !results && ((cat.id === "models" && sub?.title === "Model & Run") || (cat.id === "model" && sub?.title === "Model & API"));
+  const showProvidersPanel = !results && (cat.id === "model" || cat.id === "models") && (sub?.title === "Model & API" || sub?.title === "Model & Run");
+  const showKeyPoolsPanel = !results && ((cat.id === "network" && sub?.title === "Keys & Endpoints") || (cat.id === "model" && sub?.title === "Generation"));
+  const showPayloadsPanel = !results && ((cat.id === "network" && sub?.title === "Payloads & Debug") || (cat.id === "output" && sub?.title === "EPUB & Diagnostics"));
+  const showContextModePanel = !results && cat.id === "context" && sub?.title === "Rolling Summary";
+  const currentContextMode =
+    typeof config.context_mode === "string" && config.context_mode
+      ? config.context_mode
+      : config.use_rolling_summary
+        ? config.rolling_summary_mode === "append"
+          ? "rolling_summary_append"
+          : "rolling_summary_replace"
+        : config.contextual
+          ? "contextual_history"
+          : "off";
+
+  return (
+    <div className="flex h-full min-w-0">
+      <nav
+        aria-label="Settings categories"
+        className={`flex w-[244px] shrink-0 flex-col border-r border-hairline bg-sidebar p-3.5 ${isMacTauri() ? "pt-9" : ""}`}
+      >
+        <div className="mb-3 flex items-center justify-between gap-1">
+          {onBack ? (
+            <button
+              onClick={() => { setAboutOpen(false); onBack(); }}
+              className="flex items-center gap-2 rounded-[8px] px-2 py-1.5 text-[13px] font-medium text-muted transition-colors hover:bg-[var(--hairline)] hover:text-fg"
+            >
+              <ArrowLeft size={14} strokeWidth={2} />
+              <span>Back to Workspace</span>
+            </button>
+          ) : (
+            <span />
+          )}
+          {onToggleTheme && (
+            <button
+              onClick={onToggleTheme}
+              title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] text-muted transition-colors hover:bg-[var(--hairline)] hover:text-fg"
+            >
+              {theme === "dark" ? <Sun size={15} strokeWidth={1.75} /> : <Moon size={15} strokeWidth={1.75} />}
+            </button>
+          )}
+        </div>
+        <div className="relative mb-3">
+          <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
+          <input
+            ref={searchRef}
+            aria-label="Search settings"
+            placeholder="Search settings…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+            className="h-8.5 w-full rounded-[8px] border border-hairline bg-field pl-8 pr-12 text-[13px] outline-none transition-colors focus:border-accent"
+          />
+          {query ? (
+            <button aria-label="Clear search" onClick={() => setQuery("")} className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-fg"><X size={14} /></button>
+          ) : (
+            <kbd className="absolute right-2.5 top-1/2 -translate-y-1/2 font-sans text-[11px] font-medium text-muted">⌘F</kbd>
+          )}
+        </div>
+        <ul className="space-y-0.5">
+          {taxonomy.categories.map((c) => (
+            <li key={c.id}>
+              <button
+                onClick={() => { setAboutOpen(false); setCategory(c.id); }}
+                aria-current={c.id === category && !results && !showAbout ? "page" : undefined}
+                className={`flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left text-[13.5px] font-medium tracking-[-0.01em] transition-colors ${
+                  c.id === category && !results && !showAbout ? "bg-accent-soft text-fg" : "text-fg/80 hover:bg-[var(--hairline)] hover:text-fg"
+                }`}
+              >
+                <CategoryIcon name={c.icon} size={16} className={c.id === category && !results && !showAbout ? "text-accent" : "text-muted"} />
+                {c.title}
+              </button>
+            </li>
+          ))}
+        </ul>
+        <div className="mt-auto border-t border-hairline pt-2.5">
+          <button
+            onClick={() => { setQuery(""); setAboutOpen(true); }}
+            aria-current={showAbout ? "page" : undefined}
+            className={`flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left text-[13.5px] font-medium tracking-[-0.01em] transition-colors ${
+              showAbout ? "bg-accent-soft text-fg" : "text-fg/80 hover:bg-[var(--hairline)] hover:text-fg"
+            }`}
+          >
+            <Info size={16} className={showAbout ? "text-accent" : "text-muted"} />
+            About &amp; Updates
+          </button>
+        </div>
+      </nav>
+
+      <main className="flex min-w-0 flex-1 flex-col bg-canvas">
+        <header className="px-7 pt-6">
+          <div className="w-full">
+            <h1 className="text-[24px] font-semibold tracking-[-0.025em] text-fg">
+              {results ? "Search results" : showAbout ? "About & Updates" : cat.title}
+            </h1>
+            {!results && !showAbout && cat.subtabs.length > 1 && (
+              <div className="mt-3.5 overflow-x-auto pb-1">
+                <Segmented label="Sub-sections" value={sub?.title ?? ""} onChange={setSubtab}
+                  options={cat.subtabs.map((s) => ({ value: s.title, label: s.title }))} />
+              </div>
+            )}
+          </div>
+        </header>
+        <div className="flex-1 overflow-y-auto px-7 py-5" data-testid="settings-scroll">
+          <div className="w-full">
+            {showAbout ? <AboutPanel /> : <>
+            {showModelPanel && (
+              <section className="surface-card mb-5 rounded-[12px] p-5">
+                <ModelPickerPanel onOpenKeys={() => setCategory(cat.id === "model" ? "model" : "network", cat.id === "model" ? "Generation" : "Keys & Endpoints")} />
+              </section>
+            )}
+            {showProvidersPanel && (
+              <div className="mb-5">
+                <ProvidersRemotePanel />
+              </div>
+            )}
+            {showKeyPoolsPanel && (
+              <section className="surface-card mb-5 rounded-[12px] p-5">
+                <KeyPoolsPanel />
+              </section>
+            )}
+            {showPayloadsPanel && <PayloadsActionsPanel />}
+            {showContextModePanel && (
+              <section className="surface-card mb-5 rounded-[12px] px-5 py-4">
+                <div className="flex flex-wrap items-center justify-between gap-4 sm:flex-nowrap">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13.5px] font-medium tracking-[-0.01em] text-fg">Context Mode</div>
+                    <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted">
+                      Controls Contextual translation, Rolling summary, and summary update mode together. Default is Off.
+                    </div>
+                  </div>
+                  <div className="shrink-0">
+                    <SelectDropdown
+                      label="Context Mode"
+                      value={currentContextMode}
+                      onChange={(v) => setValue("context_mode", v)}
+                      options={[
+                        { value: "off", label: "Off" },
+                        { value: "contextual_history", label: "Contextual History" },
+                        { value: "rolling_summary_replace", label: "Rolling Summary (Replace)" },
+                        { value: "rolling_summary_append", label: "Rolling Summary (Append)" },
+                      ]}
+                      className="w-56"
+                    />
+                  </div>
+                </div>
+              </section>
+            )}
+            {results ? (
+              <SearchResults results={results} />
+            ) : (
+              <div className="2xl:columns-2 2xl:gap-4 [&>section]:break-inside-avoid">
+              {groups.map((g, idx) => {
+                const hasFocused = !!focusKey && g.items.some((m) => m.key === focusKey);
+                return (
+                  <Card
+                    key={`${category}:${sub?.title ?? ""}:${g.title || "_"}`}
+                    title={groups.length > 1 ? g.title : undefined}
+                    count={g.items.length}
+                    collapsible={groups.length > 1 && Boolean(g.title)}
+                    defaultOpen={idx < 2 || g.items.length <= 6}
+                    forceOpen={hasFocused}
+                  >
+                    {g.items.map((m) => <SettingRow key={m.key} meta={m} />)}
+                  </Card>
+                );
+              })}
+              </div>
+            )}
+            </>}
+          </div>
+        </div>
+        {!showAbout && <Footer />}
+      </main>
+    </div>
+  );
+}

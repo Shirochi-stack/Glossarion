@@ -1,0 +1,20 @@
+id = "authgem"
+name = "AuthGem (Gemini Web)"
+adapter = "authgem"
+base_url = "https://gemini.google.com"
+models_endpoint = ""
+api_key_header = ""
+api_key_prefix = ""
+supports_streaming = true
+supports_reasoning = true
+default_models = ["auto", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]
+route_prefixes = ["authgem"]
+model_prefix = "authgem"
+poll_models = true
+requires_api_key = false
+enabled = true
+
+[auth]
+kind = "gemini_web"
+token_file = "authgem_session.json"
+browser_env = "AUTHGEM_BROWSER"

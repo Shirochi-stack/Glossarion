@@ -1,0 +1,15 @@
+[package]
+name = "glossarion-qa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+glossarion-core = { path = "../glossarion-core" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
