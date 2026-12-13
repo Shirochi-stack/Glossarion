@@ -300,8 +300,10 @@ jobs:
           if [ "${#dmgs[@]}" -ne 1 ]; then echo "::error::expected one dmg, found ${#dmgs[@]}"; exit 1; fi
           mkdir -p dist-rust
           cp "${dmgs[0]}" "dist-rust/$ASSET"
-          app=(rust/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app)
-          lipo -info "${app[0]}/Contents/MacOS/"*
+          # both architectures in the binary the dmg's .app carries
+          lipo -info rust/desktop/src-tauri/target/universal-apple-darwin/release/glossarion-rust
+          lipo -archs rust/desktop/src-tauri/target/universal-apple-darwin/release/glossarion-rust | grep -q arm64
+          lipo -archs rust/desktop/src-tauri/target/universal-apple-darwin/release/glossarion-rust | grep -q x86_64
           ls -la dist-rust
 
       - name: Upload artifact
@@ -381,8 +383,8 @@ jobs:
         run: |
           set -uo pipefail
           export APPIMAGE_EXTRACT_AND_RUN=1
-          xvfb-run -a dbus-run-session -- timeout 25 dist-rust/stage/Glossarion_Rust-x86_64.AppImage > smoke.log 2>&1
-          code=$?
+          code=0
+          xvfb-run -a dbus-run-session -- timeout 25 dist-rust/stage/Glossarion_Rust-x86_64.AppImage > smoke.log 2>&1 || code=$?
           cat smoke.log
           if [ "$code" -ne 124 ]; then echo "::error::the app exited with $code before the timeout"; exit 1; fi
           grep -q "glossarion-engine\] ready on http://127.0.0.1:" smoke.log || { echo "::error::the engine did not report ready"; exit 1; }
