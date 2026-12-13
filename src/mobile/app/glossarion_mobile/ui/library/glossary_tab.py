@@ -247,6 +247,13 @@ class GlossaryTab:
             button.disabled = disabled
             button.tooltip = reason
             self.ctx.push(button)
+        # Mark as Completed / Remove are disabled while a job runs (``_reason``): rebuild an open bulk bar when
+        # that changes, or they stay disabled after the job ends (or enabled after one starts)
+        running = pm.jobs_running(self.page.service)
+        if running != getattr(self, "_jobs_were_running", None):
+            self._jobs_were_running = running
+            if self.selecting and self.selected:
+                self._sync_selection()
         return reason
 
     # ---- data -------------------------------------------------------------------------------------
@@ -505,6 +512,11 @@ class GlossaryTab:
             return "No glossary progress file"
         if self.view.deleted:
             return "The glossary progress file was deleted"
+        if action in ("mark_completed", "remove"):
+            # a running job would undo the change: the shared refusal (owner 2026-12-13)
+            refusal = pm.write_refusal(self.page.service)
+            if refusal is not None:
+                return str(refusal[2])
         if action in ("mark_completed", "remove") and rows and all(r.kind == "special" for r in rows):
             return SPECIAL_ROW_REASON
         if action == "mark_completed" and rows and all(r.status == "completed" for r in rows):
@@ -585,6 +597,10 @@ class GlossaryTab:
                 self.ctx.say(f"Could not update the glossary progress: {exc}")
                 return None
             self.last_result = result
+            refusal = first_value(result, "refusal")
+            if refusal:  # a job started after the tap: nothing was written
+                self.ctx.say(str(refusal[2] if isinstance(refusal, (tuple, list)) and len(refusal) > 2 else refusal))
+                return result
             changed = bool(first_value(result, "changed", default=True))
             self.exit_selection()
             try:  # the rows and the stats at once (a poll reload in flight is waited for, then read again)

@@ -1097,6 +1097,49 @@ def mutate_progress(path, fn, *, authoritative_chunk_resets=None):
         return result
 
 
+# ---------------------------------------------------------------------------
+# Progress Manager writes while a job runs (owner 2026-12-13)
+#
+# A running translation keeps translation_progress.json in memory and saves it
+# whole every few seconds, so a Progress Manager write made during the run is
+# overwritten ("the progress file undos my change").  Owner: "tie it to the
+# entire PySide6 stop logic, and the FletUI job process": every action that
+# writes a progress file is refused while any job runs.  The view's automatic
+# cleanup merges (``_commit_view_progress``) and read-only actions are not.
+# ---------------------------------------------------------------------------
+
+PROCESS_RUNNING_TITLE = "Process Running"
+PROCESS_RUNNING_MESSAGE = (
+    "Wait for the running job to finish (or stop it) first. "
+    "It saves its own copy of the progress and would undo this change."
+)
+
+
+def any_job_running(owner):
+    """True while the owner runs any job.
+
+    Desktop: the main window's ``_is_any_process_running`` (what makes its Stop
+    buttons active: translation, glossary extraction, QA scan, EPUB / PDF, every
+    instance of a multi-instance run, Interactive Images).  Flet: the Book page's
+    ``ProgressOwner`` answers from the job service (``job_running``, a job of any
+    instance runs).  An owner without either never refuses.
+    """
+    check = getattr(owner, '_is_any_process_running', None)
+    if not callable(check):
+        return False
+    try:
+        return bool(check())
+    except Exception:
+        return False
+
+
+def progress_write_refusal(owner):
+    """``(kind, title, message)`` refusing a Progress Manager write while a job runs, else None."""
+    if any_job_running(owner):
+        return ('info', PROCESS_RUNNING_TITLE, PROCESS_RUNNING_MESSAGE)
+    return None
+
+
 #: Retry budget of a view commit: the 20 attempts / backoff of the former
 #: ``_write_progress_json_safely`` (RG 31394-31421), also bounded in wall time (checked
 #: before every retry).  An error the atomic writer already retried is not retried again
@@ -6328,12 +6371,16 @@ class ProgressOwner(ProgressViewMixin):
     applies on the next refresh, like desktop).  The special-file rules are the
     translation pipeline's (``GlossaryPipelineMixin._is_special_file``) on attributes
     seeded through ``settings_rules`` (the values desktop start-up gives them);
-    ``save_config`` persists through the caller's callback.
+    ``save_config`` persists through the caller's callback.  ``job_running`` (a
+    callable, e.g. the Flet job service's "a job of any instance runs") is what
+    ``_is_any_process_running`` reports, so ``progress_write_refusal`` refuses the
+    Progress Manager writes while a job runs; without it the owner is idle.
     """
 
-    def __init__(self, config, *, save_config=None, **attrs):
+    def __init__(self, config, *, save_config=None, job_running=None, **attrs):
         self.config = config if isinstance(config, dict) else {}
         self._save_config_cb = save_config
+        self.job_running = job_running
         self._progress_notices = []
         self.reseed()
         for name, value in attrs.items():
@@ -6370,6 +6417,10 @@ class ProgressOwner(ProgressViewMixin):
     def _get_output_mode(self):
         from run_env import RunEnvMixin
         return RunEnvMixin._get_output_mode(self)
+
+    def _is_any_process_running(self):
+        """The desktop main window's contract (its Stop buttons): ``job_running()``."""
+        return bool(self.job_running()) if callable(self.job_running) else False
 
     def save_config(self, show_message=False):
         if callable(self._save_config_cb):
@@ -7701,6 +7752,8 @@ __all__ = [
     'BookProgress',
     'BookSummary',
     'METADATA_PROGRESS_KEY',
+    'PROCESS_RUNNING_MESSAGE',
+    'PROCESS_RUNNING_TITLE',
     'PM_STATUS_COLORS',
     'PM_STATUS_ICONS',
     'PM_STATUS_LABELS',
@@ -7711,6 +7764,7 @@ __all__ = [
     'RowPresentation',
     'STATUS_GROUPS',
     'STATUS_VOCAB',
+    'any_job_running',
     'append_aux_rows',
     'build_book_progress',
     'build_fallback_rows',
@@ -7737,6 +7791,7 @@ __all__ = [
     'progress_lock',
     'progress_stats_labels',
     'progress_status_color',
+    'progress_write_refusal',
     'read_spine',
     'reconcile_workspace',
     'refresh_book_progress',

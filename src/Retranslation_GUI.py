@@ -148,6 +148,7 @@ from progress_core import (  # noqa: F401 -- moved in U5; re-exported for deskto
     progress_entry_has_qa_mark,
     progress_stats_labels,
     progress_status_color,
+    progress_write_refusal,
 )
 from progress_actions import (  # noqa: F401 -- moved in U5; re-exported for desktop code and tests
     _bulk_retranslation_sidecar_updates,
@@ -7779,7 +7780,20 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         
         # Fallback to reasonable defaults if screen info unavailable
         return int(1920 * width_ratio), int(1080 * height_ratio)
-    
+
+    def _refuse_progress_write_while_job_runs(self, parent=None):
+        """Show the "Process Running" refusal and return True while any job runs.
+
+        A running job keeps its progress in memory and saves it whole, so a Progress
+        Manager write made now would be undone (owner 2026-12-13).  The state is the
+        Stop buttons' (``progress_core.progress_write_refusal``)."""
+        refusal = progress_write_refusal(self)
+        if refusal is None:
+            return False
+        kind, title, message = refusal
+        self._show_message(kind, title, message, parent=parent if parent is not None else self)
+        return True
+
     def _show_message(self, msg_type, title, message, parent=None):
         """Show message using PySide6 QMessageBox with Halgakos icon"""
         try:
@@ -11598,6 +11612,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     )
                     return
                 if mark_action is not None and chosen == mark_action:
+                    if self._refuse_progress_write_while_job_runs(gp_listbox):
+                        return
                     _gp_mark_targets_completed(mark_completed_targets)
                     return
                 if footnote_action is not None and chosen == footnote_action:
@@ -11611,7 +11627,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     return
                 if remove_action is None or chosen != remove_action:
                     return
-                
+                if self._refuse_progress_write_while_job_runs(gp_listbox):
+                    return
+
                 # Remove from progress JSON
                 try:
                     _rp = _find_gp_for_file(fp)
@@ -13178,6 +13196,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
 
 
         def restore_in_progress_marks():
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
             selected_items = data['listbox'].selectedItems()
             if not selected_items:
                 self._styled_msgbox(QMessageBox.Warning, data.get('dialog', self), "No Selection", "Please select at least one chapter.")
@@ -13215,6 +13235,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             self._styled_msgbox(QMessageBox.Information, data.get('dialog', self), "In Progress Restored", message)
         
         def remove_pending_marks(selected_infos):
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
             try:
                 result = _remove_pending_marks(
                     data['progress_file'], data['output_dir'], selected_infos
@@ -13235,6 +13257,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             )
 
         def remove_qa_failed_mark():
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
             selected_items = data['listbox'].selectedItems()
             if not selected_items:
                 self._styled_msgbox(QMessageBox.Warning, data.get('dialog', self), "No Selection", "Please select at least one chapter.")
@@ -13275,6 +13299,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             self._styled_msgbox(QMessageBox.Information, data.get('dialog', self), "Success", f"Removed failed mark from {cleared_count} chapters.")
 
         def remove_refinement_status():
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
             selected_items = data['listbox'].selectedItems()
             if not selected_items:
                 self._styled_msgbox(
@@ -13370,6 +13396,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 )
                 if reply != QMessageBox.Yes:
                     return
+                if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                    return
 
                 _tts_result = reset_tts(
                     self, data['progress_file'], data['output_dir'], selected_chapters
@@ -13415,6 +13443,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 )
                 if reply != QMessageBox.Yes:
                     return
+
+            # A job started while the confirmation was open would undo the reset.
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
 
             # Everything above this point reads Qt selection state and displays
             # confirmation UI.  The caller resumes the generator below on a
@@ -14593,6 +14625,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 self._show_message('error', "Open Failed", str(e), parent=data.get('dialog', self))
 
         def _delete_audio_file_for_item(display_info):
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
             audio_path = _find_audio_file_for_item(display_info)
             if not audio_path:
                 self._show_message('info', "Audio Missing", "No generated audio file was found for this HTML entry.", parent=data.get('dialog', self))
@@ -14942,6 +14976,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             elif chosen == act_retranslate:
                 _launch_retranslate_selected()
             elif act_resolve_qa and chosen == act_resolve_qa:
+                if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                    return
                 if has_llm_token_qa:
                     _resolve_llm_token_qa_issue(
                         display_info,
@@ -14979,6 +15015,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                             data, display_info
                         )
             elif act_insert_img and chosen == act_insert_img:
+                if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                    return
                 # IN-PLACE RESTORATION LOGIC using ContentProcessor
                 kind, title, message, refreshed = insert_missing_images(
                     data, display_info
@@ -15083,20 +15121,6 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             btn_image_order.setToolTip("Review or change the reading order of this book's images.")
             btn_image_order.setStyleSheet("QPushButton { background-color: #5a67d8; color: white; padding: 6px 16px; font-weight: bold; font-size: 10pt; }")
 
-            def _image_order_run_active():
-                for thread_name in ('translation_thread', 'glossary_thread'):
-                    thread = getattr(self, thread_name, None)
-                    try:
-                        if thread is not None and thread.is_alive():
-                            return True
-                    except Exception:
-                        pass
-                try:
-                    from instance_runs import run_active
-                    return run_active(self, 'translation') or run_active(self, 'glossary')
-                except Exception:
-                    return False
-
             def _reset_image_order_progress():
                 # The book's chapters go back to pending like Retranslate Selected
                 infos = data.get('chapter_display_info') or []
@@ -15122,10 +15146,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     data['prog'].update(merged)
 
             def _reopen_image_order():
-                if _image_order_run_active():
-                    self._styled_msgbox(
-                        QMessageBox.Information, data.get('dialog', self), "Process Running",
-                        "Wait for the current translation or glossary process to finish first.")
+                # Any running job (the Stop buttons' state): it would undo the reset
+                if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
                     return
                 if reopen_image_order(
                     data.get('dialog') or self, data.get('file_path'),
@@ -16575,6 +16597,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         
         def mark_as_skipped():
             """Move selected images to the images folder to be skipped"""
+            if self._refuse_progress_write_while_job_runs(dialog):
+                return
             selected_items = listbox.selectedItems()
             if not selected_items:
                 self._styled_msgbox(QMessageBox.Warning, dialog, "No Selection", "Please select at least one image to mark as skipped.")
@@ -16626,6 +16650,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 dialog, result_title, result_message)
         
         def retranslate_selected():
+            if self._refuse_progress_write_while_job_runs(dialog):
+                return
             selected_items = listbox.selectedItems()
             if not selected_items:
                 self._styled_msgbox(QMessageBox.Warning, dialog, "No Selection", "Please select at least one file.")

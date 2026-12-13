@@ -97,7 +97,10 @@ __all__ = [
     "run_glossary_action",
     "set_manual_editing",
     "spine_rows",
+    "WRITE_ACTIONS",
+    "jobs_running",
     "workspace_row",
+    "write_refusal",
 ]
 
 #: The Chapters / At a glance text when a book has neither an output workspace nor a raw source to open one.
@@ -390,11 +393,60 @@ def _source_for(service: Any, book: Mapping[str, Any]) -> str:
 
 
 def make_owner(service: Any) -> Any:
-    """A ``ProgressOwner`` over the config snapshot; its config writes are saved back sparsely."""
+    """A ``ProgressOwner`` over the config snapshot; its config writes are saved back sparsely. Its
+    ``job_running`` is the job service's state (``jobs_running``), so the shared actions refuse their progress
+    writes while a job runs (``progress_core.progress_write_refusal``, the desktop Stop buttons' rule)."""
     progress_core = service.core.module("progress_core")
     if progress_core is None or not hasattr(progress_core, "ProgressOwner"):
         raise CoreMissing("progress_core.ProgressOwner")
-    return progress_core.ProgressOwner(service.config_snapshot(), save_config=service.save_owner_config)
+    owner = progress_core.ProgressOwner(service.config_snapshot(), save_config=service.save_owner_config)
+    owner.job_running = lambda: jobs_running(service)
+    return owner
+
+
+def jobs_running(service: Any) -> bool:
+    """A job of any instance runs (the job service's ``any_busy``; a service without it: ``busy``)."""
+    jobs = getattr(service, "jobs", None)
+    if jobs is None:
+        return False
+    for name in ("any_busy", "busy"):
+        value = getattr(jobs, name, None)
+        if value is None:
+            continue
+        try:
+            return bool(value() if callable(value) else value)
+        except Exception:
+            log.debug("reading the job state failed", exc_info=True)
+            return False
+    return False
+
+
+class _JobsOwner:
+    """The job state alone, for the shared refusal where no ``ProgressOwner`` is at hand."""
+
+    def __init__(self, service: Any) -> None:
+        self._service = service
+
+    def _is_any_process_running(self) -> bool:
+        return jobs_running(self._service)
+
+
+def write_refusal(service: Any) -> Optional[tuple]:
+    """``(kind, title, message)`` while a job runs: the shared refusal of every Progress Manager action that
+    writes a progress file (``progress_core.progress_write_refusal``; owner 2026-12-13: a running job keeps its
+    own copy of the progress and would undo the change). None when idle or in a core without it."""
+    core = getattr(service, "core", None)
+    lookup = getattr(core, "fn", None)
+    fn = lookup("progress_core", "progress_write_refusal") if callable(lookup) else None
+    if not callable(fn):
+        return None
+    refusal = fn(_JobsOwner(service))
+    return tuple(refusal) if refusal else None
+
+
+#: ``plan_action`` actions that write the progress file (Do not skip writes the config only).
+WRITE_ACTIONS = frozenset({"remove_qa", "remove_pending", "remove_refinement", "restore_in_progress", "reset_tts",
+                           "delete_audio", "resolve_qa", "insert_image"})
 
 
 def _row_vm(pres: Any) -> RowVM:
@@ -666,6 +718,10 @@ def plan_action(service: Any, view: ProgressView, action: str, rows: Sequence[Ro
     prog = state.data.get("prog") or {}
     if not infos:
         return ActionPlan(action, refusal="Please select at least one chapter.")
+    if action in WRITE_ACTIONS:
+        refusal = write_refusal(service)
+        if refusal is not None:
+            return ActionPlan(action, refusal=str(refusal[2]), extra={"refusal_title": str(refusal[1])})
     if action == "remove_qa":
         targets = pa.plan_remove_qa_marks(prog, infos)
         if not targets:
@@ -1072,6 +1128,9 @@ def image_folder_action(service: Any, view: ImageFolderView, action: str, items:
     data = view.state if isinstance(view.state, dict) else None
     if data is None:
         raise ValueError("The image-folder progress could not be read")
+    refusal = write_refusal(service)
+    if refusal is not None:  # a running job would undo the change (owner 2026-12-13)
+        return str(refusal[1]), str(refusal[2])
     try:
         if action == "mark_skipped":
             mark = service.core.require("progress_core", "mark_image_folder_items_skipped")
@@ -1356,6 +1415,10 @@ def run_glossary_action(service: Any, view: GlossaryView, action: str, rows: Seq
     if model is None:
         raise ValueError("No glossary progress file")
     targets = [r.raw for r in rows]
+    if action in ("mark_completed", "remove"):
+        refusal = write_refusal(service)
+        if refusal is not None:  # a running job would undo the change (owner 2026-12-13)
+            return {"changed": False, "refusal": refusal}
     if action == "mark_completed":
         result = gpc.mark_glossary_completed(model, targets)
         service.mark_dirty()

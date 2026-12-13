@@ -197,8 +197,13 @@ def test_result_message_is_verbatim():
 
 def test_qa_preflight_is_verbatim():
     source = _top_level(_source("progress_actions"))["prepare_single_qa_resolution"]
-    for start, end in ((16651, 16653), (16668, 16669), (16679, 16685), (16694, 16701), (16708, 16713)):
+    for start, end in ((16651, 16653), (16668, 16669), (16694, 16701), (16708, 16713)):
         assert _legacy_lines(start, end, 8, 4) in source, (start, end)
+    # Deliberate change (owner 2026-12-13, "tie it to the entire PySide6 stop logic, and the FletUI job process";
+    # DISCREPANCIES.md "Progress Manager writes refused while a job runs"): the frozen translation / glossary thread
+    # check (RG 16679-16685) became the shared any-job refusal.
+    assert _legacy_lines(16679, 16685, 8, 4) not in source
+    assert "job_refusal = progress_write_refusal(self)" in source
 
 
 def test_desktop_generator_calls_the_shared_plan_and_apply():
@@ -819,12 +824,16 @@ def test_qa_preflight_refusals_and_run_state(fixture_root, tmp_path):
     owner = book.owner
     outcome = pa.prepare_single_qa_resolution(owner, book.data, ch1)
     assert outcome["refusal"][1] == "QA Issue Already Resolved" and outcome["refresh"]
-    owner.translation_thread = _Thread(True)
+    # Owner 2026-12-13 ("tie it to the entire PySide6 stop logic, and the FletUI job process"): the refusal
+    # follows any running job (the owner's _is_any_process_running; a ProgressOwner's job_running), not only a
+    # translation or glossary thread, and says why.
+    owner.job_running = lambda: True
     outcome = pa.prepare_single_qa_resolution(owner, book.data, ch2)
-    assert outcome["refusal"] == ("info", "Process Running",
-                                  "Wait for the current translation or glossary process to finish first.")
+    assert outcome["refusal"] == ("info", "Process Running", pc.PROCESS_RUNNING_MESSAGE)
+    assert pc.PROCESS_RUNNING_MESSAGE == ("Wait for the running job to finish (or stop it) first. "
+                                          "It saves its own copy of the progress and would undo this change.")
     assert getattr(owner, "_single_qa_resolution_request", None) is None
-    owner.translation_thread = _Thread(False)
+    owner.job_running = lambda: False
     owner._metadata_only_run = True
     owner._single_chapter_filter = "x"
     owner._force_stream_all = True
@@ -866,6 +875,9 @@ def _qa_desktop(module, fixture, work, prepare):
 def test_qa_resolution_desktop_matches_frozen(case, fixture_root, tmp_path):
     def prepare(host, data, ch2):
         host.translation_thread = _Thread(case == "busy")
+        # The desktop window's Stop-button state (translator_gui._is_any_process_running) is what the current
+        # preflight asks (owner 2026-12-13); the frozen one reads translation_thread, which says the same here.
+        host._is_any_process_running = lambda: case == "busy"
         host._metadata_only_run = True
         host._single_chapter_filter = "only"
         host._force_stream_all = True
@@ -876,6 +888,13 @@ def test_qa_resolution_desktop_matches_frozen(case, fixture_root, tmp_path):
 
     legacy = _qa_desktop(legacy_rg(), fixture_root["epub"], tmp_path / "legacy", prepare)
     current = _qa_desktop(pl.current_rg(), fixture_root["epub"], tmp_path / "current", prepare)
+    if case == "busy":
+        # Deliberate change (owner 2026-12-13, "tie it to the entire PySide6 stop logic, and the FletUI job
+        # process"; DISCREPANCIES.md "Progress Manager writes refused while a job runs"): the refusal names any
+        # running job and why the change would be undone. Only the message text differs from the frozen one.
+        frozen = ["info", "Process Running", "Wait for the current translation or glossary process to finish first."]
+        assert legacy["messages"] == [frozen]
+        legacy["messages"] = [["info", "Process Running", pc.PROCESS_RUNNING_MESSAGE]]
     assert current == legacy
     if case == "ready":
         assert legacy["captured"]["request"]["output_file"] == "response_chapter0002.html"

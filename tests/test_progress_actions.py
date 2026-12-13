@@ -540,3 +540,110 @@ def test_partial_b_request_matches_the_desktop_request(epub_fixture, tmp_path):
     assert pa.build_partial_b_request(data, ch2) == captured
     assert captured["progress_key"] == "2" and captured["output_file"] == "response_chapter0002.html"
     data["dialog"].hide()
+
+
+# ===========================================================================
+# Owner 2026-12-13: while any job runs, the Progress Manager writes nothing
+# ("tie it to the entire PySide6 stop logic, and the FletUI job process": a running
+# translation saves its in-memory progress whole and would undo the change)
+# ===========================================================================
+
+REFUSED = ["info", "Process Running", pc.PROCESS_RUNNING_MESSAGE]
+
+#: Every progress-writing action of the dialog (Do not skip writes the config only).
+WRITE_ACTIONS = dict(
+    {name: spec for name, spec in ACTIONS.items() if name != "do_not_skip"},
+    retranslate_button=dict(button="Retranslate Selected", predicate=_is("chapter0002.xhtml")),
+    retranslate_menu=dict(label="🔁 Retranslate Selected", predicate=_is("chapter0002.xhtml")),
+)
+
+
+class _Owner:
+    def __init__(self, running):
+        self.running = running
+
+    def _is_any_process_running(self):
+        return self.running
+
+
+def test_progress_write_refusal_follows_the_stop_button_state():
+    assert pc.progress_write_refusal(_Owner(True)) == tuple(REFUSED)
+    assert pc.progress_write_refusal(_Owner(False)) is None
+    assert pc.progress_write_refusal(object()) is None          # an owner with no job state never refuses
+
+    class Broken:
+        def _is_any_process_running(self):
+            raise RuntimeError("window gone")
+
+    assert pc.progress_write_refusal(Broken()) is None
+    # the Flet owner: ProgressOwner answers from its job_running callable
+    owner = pc.ProgressOwner({})
+    assert not pc.any_job_running(owner)
+    owner.job_running = lambda: True
+    assert pc.any_job_running(owner) and pc.progress_write_refusal(owner) == tuple(REFUSED)
+    assert pc.any_job_running(pc.ProgressOwner({}, job_running=lambda: True))
+
+
+@pytest.mark.parametrize("kind", ["translation", "glossary", "qa_scan"])
+def test_plan_retranslation_is_refused_while_a_job_runs(kind):
+    """Translation, glossary extraction or QA scan: the desktop window's _is_any_process_running is True."""
+    import threading
+
+    class Window(_Owner):
+        def __init__(self):
+            super().__init__(False)
+            self.thread = threading.Event()
+
+        def _is_any_process_running(self):   # the shape of translator_gui's (one of its threads is alive)
+            return self.thread.is_set()
+
+    window = Window()
+    window.thread.set()
+    plan = pa.plan_retranslation({"chapter_display_info": [], "prog": {}}, [], owner=window)
+    assert plan.mode == "refused" and plan.refusal == tuple(REFUSED), kind
+    window.thread.clear()
+    plan = pa.plan_retranslation({"chapter_display_info": [], "prog": {}}, [], owner=window)
+    assert plan.refusal == ("warning", "No Selection", "Please select at least one chapter.")   # idle: planned
+
+
+def _run_while(module, fixture, work, running, spec):
+    base, source_name, config = fixture
+    work = pl.copy_workspace(base, work)
+    cfg = dict(config, output_directory=str(work / "out"))
+    attrs = {"output_mode_var": "audio"} if spec.get("audio") else {}
+    host = pl.make_host(module, cfg, **attrs)
+    host._is_any_process_running = lambda: running   # translator_gui's Stop-button state
+    data = pl.open_progress_manager(host, work / source_name)
+    before = pl.tree_snapshot(work / "out", workspace=work)
+    pl.MESSAGES.clear()
+    if spec.get("label") is not None:
+        chosen = pl.context_action(module, data, spec["label"], spec["predicate"])
+        assert chosen, spec["label"]
+    else:
+        pl.select_rows(data, spec["predicate"])
+        pl.click_button(data, spec["button"])
+    pl.pump(20, timeout=0.5)
+    pl.pump(until=lambda: not data.get('_retranslate_selected_active'), timeout=5.0)
+    after = pl.tree_snapshot(work / "out", workspace=work)
+    messages = _normalize_messages(list(pl.MESSAGES), work)
+    data['dialog'].hide()
+    return before, after, messages
+
+
+@pytest.mark.parametrize("action", sorted(WRITE_ACTIONS))
+def test_desktop_actions_write_nothing_while_a_job_runs(action, epub_fixture, tmp_path):
+    spec = WRITE_ACTIONS[action]
+    before, after, messages = _run_while(pl.current_rg(), epub_fixture, tmp_path / "busy", True, spec)
+    # Retranslate Selected shows its plan's refusal in its own box (QMessageBox.Information)
+    assert [[("info" if kind == "Icon.Information" else kind), *rest] for kind, *rest in messages] == [REFUSED], messages
+    assert after == before
+    # idle: the action goes ahead (its own confirmation / result, never the refusal)
+    _before, _after, messages = _run_while(pl.current_rg(), epub_fixture, tmp_path / "idle", False, spec)
+    assert messages and not any(rest == REFUSED[1:] for _kind, *rest in messages), messages
+
+
+def test_image_order_reset_uses_the_shared_refusal():
+    source = _source("Retranslation_GUI")
+    order = source.split("def _reopen_image_order():")[1].split("btn_image_order.clicked.connect")[0]
+    assert "self._refuse_progress_write_while_job_runs(" in order
+    assert "_image_order_run_active" not in source
