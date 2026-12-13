@@ -1,9 +1,9 @@
-# Central application version metadata.
+﻿# Central application version metadata.
 #
 # Bump APP_VERSION here; GUI titles, startup logs, splash text, and PyInstaller
 # spec APP_NAME values read from this module.
 
-APP_VERSION = "9.15.29"
+APP_VERSION = "9.15.30"
 VERSION_TAG = f"v{APP_VERSION}"
 
 
