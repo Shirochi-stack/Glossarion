@@ -8237,10 +8237,12 @@ Do not stop after the glossary."""
             "<tr><td><b>{entries}</b></td><td>comma-separated active refinement entry types.</td></tr>"
             "<tr><td><b>{chunk_index}</b></td><td>current refinement chunk number.</td></tr>"
             "<tr><td><b>{total_chunks}</b></td><td>total chunks for this entry type.</td></tr>"
-            "<tr><td><b>{surname_tracking_instruction}</b></td><td>the Character &amp; Surname Tracking rule, while an "
-            "enabled Surnames entry type exists; its line is removed otherwise.</td></tr>"
+            "<tr><td><b>{surname_tracking_instruction}</b></td><td>the Character &amp; Surname Tracking rule, while its "
+            "conditions hold (built in: an enabled Surnames entry type exists); its line is removed otherwise.</td></tr>"
             "</table></qt>"
         )
+        # right-click: Copy / Select All in readable white and "Edit placeholder text…", as on the other prompts
+        self._attach_placeholder_text_menu(placeholder_line)
         self._link_glossary_refinement_placeholders(placeholder_line)
         prompt_layout.addWidget(placeholder_line)
 

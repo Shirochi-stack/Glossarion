@@ -279,3 +279,22 @@ def test_relations_condition_is_locked_and_texts_keep_conditions(gui):
     assert gui._stored_placeholder_texts() == {"example": "My example", "description_example": "Described example"}
     dialog.placeholder_buttons["reset_all"].click()
     assert gui.config["glossary_placeholder_texts"] == {}
+
+
+def test_refinement_line_has_the_placeholder_text_menu(gui):
+    """Owner 2026-12-14: "my refinement prompt here is lacking the edit placeholder prompt menu, also its context
+    menu text uses a blue font instead of white"."""
+    from PySide6.QtWidgets import QLineEdit, QWidget
+    page = QWidget()
+    gui._setup_glossary_refinement_tab(page)
+    (line,) = [w for w in page.findChildren(QLineEdit) if "{surname_tracking_instruction}" in w.text()]
+    menu = gui._placeholder_line_menu(line)
+    try:
+        texts = [a.text().replace("&", "") for a in menu.actions() if not a.isSeparator()]
+        assert texts[-1] == "Edit placeholder text…"
+        assert "QMenu::item { color: white; }" in menu.styleSheet()
+        menu.actions()[-1].trigger()
+        assert gui._placeholder_text_dialog.windowTitle() == "Placeholder Text"
+    finally:
+        menu.deleteLater()
+        page.deleteLater()

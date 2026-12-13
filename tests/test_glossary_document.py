@@ -694,7 +694,8 @@ REWIRE_SPANS = (
     (7200, 7199, 1), (7249, 7248, 1),
     # owner 2026-12-13 (surnames off for new users): {surname_tracking_instruction} on the refinement line + tooltip
     (7470, 7470, 1), (7483, 7482, 2),
-    (7485, 7484, 1), (7495, 7494, 1), (7503, 7502, 1),
+    # (2026-12-14: the refinement line gets the "Edit placeholder text…" menu, like the other prompt lines)
+    (7485, 7484, 3), (7495, 7494, 1), (7503, 7502, 1),
     (7601, 7632, 9),
     (7818, 7849, 12), (7867, 7879, 7),
     (7889, 7919, 8),
