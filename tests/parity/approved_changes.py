@@ -4419,6 +4419,40 @@ _FRESH_RELATIONS_ROWS = {'src/translator_gui.py': [_FRESH_RELATIONS_PAIR],
                          'src/owner_state.py': [_FRESH_RELATIONS_PAIR]}
 
 
+# 2026-12-13 a fresh config starts with the Surnames entry type off (owner: "for new users remove the surname
+# active entry type ... do not change anything for current users"): the fresh check above is kept in
+# ``fresh_config``, and the startup block's custom_entry_types become extract_glossary_from_epub.
+# fresh_custom_entry_types() for a fresh config that holds none. Applied after _FRESH_RELATIONS_ROWS.
+_FRESH_SURNAMES_CHECK = (
+    "        import relations_tracking\n"
+    "        if (not self.config and not getattr(self, '_config_recovery_notice', None)\n"
+    "                and not os.path.exists(self.config_file_path)):\n"
+    "            self.config[relations_tracking.FRESH_DEFAULTS_KEY] = list(relations_tracking.FRESH_DEFAULT_KEYS)\n",
+    "        import relations_tracking\n"
+    "        fresh_config = (not self.config and not getattr(self, '_config_recovery_notice', None)\n"
+    "                        and not os.path.exists(self.config_file_path))\n"
+    "        if fresh_config:\n"
+    "            self.config[relations_tracking.FRESH_DEFAULTS_KEY] = list(relations_tracking.FRESH_DEFAULT_KEYS)\n",
+)
+_FRESH_SURNAMES_TYPES = (
+    "            'nicknames': {'enabled': True, 'has_gender': True}\n"
+    "        })\n"
+    "        \n"
+    "        # Initialize default prompts BEFORE using them\n",
+    "            'nicknames': {'enabled': True, 'has_gender': True}\n"
+    "        })\n"
+    "        if fresh_config and 'custom_entry_types' not in self.config:\n"
+    "            # A fresh config starts with the Surnames entry type off (owner 2026-12-13: \"for new users remove\n"
+    "            # the surname active entry type\"); an existing config without custom_entry_types keeps it on.\n"
+    "            from extract_glossary_from_epub import fresh_custom_entry_types\n"
+    "            self.custom_entry_types = fresh_custom_entry_types()\n"
+    "        \n"
+    "        # Initialize default prompts BEFORE using them\n",
+)
+_FRESH_SURNAMES_ROWS = {'src/translator_gui.py': [_FRESH_SURNAMES_CHECK, _FRESH_SURNAMES_TYPES],
+                        'src/owner_state.py': [_FRESH_SURNAMES_CHECK, _FRESH_SURNAMES_TYPES]}
+
+
 # 2026-11-13 search/gemini overhaul (google.com AI Mode with attachments): the "Gemini Free Browser
 # Chunking" settings and their env vars are removed. Each row is deleted where a pinned source has it
 # (whole lines: the leading newline keeps a 12-space row from matching inside a 16-space one).
@@ -9060,6 +9094,15 @@ APPROVED = (
         "source": {
             "src/translator_gui.py": [("".join(_PROVIDER_INFO_TAB_OLD), "".join(_PROVIDER_INFO_TAB_NEW))],
         },
+        "values": {},
+    },
+    {
+        "date": "2026-12-13",
+        "what": "A fresh config (no config.json; Reset Settings to Defaults writes the same types itself) starts with "
+                "the Surnames entry type listed but not active (extract_glossary_from_epub.fresh_custom_entry_types). "
+                "Owner: \"for new users remove the surname active entry type ... do not change anything for current "
+                "users\": existing configs are not touched, so only the fresh_install scenario changes",
+        "source": _FRESH_SURNAMES_ROWS,
         "values": {},
     },
 )

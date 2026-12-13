@@ -75,6 +75,8 @@ __all__ = [
     "RELATIONS_FRESH_KEY",
     "RELATIONS_FRESH_DEFAULT_KEYS",
     "apply_relations_fresh_defaults",
+    "ENTRY_TYPES_KEY",
+    "apply_fresh_entry_types",
     "is_sigma_q8_model",
     "RELATIONS_MOBILE_DEFAULT_TEXT",
     "relations_default_for_model",
@@ -174,6 +176,8 @@ MINIMAL_RELATIONS_KEY = "glossary_minimal_include_relations"
 #: (``relations_default_for_model``: on, off for on-device models) until the user sets them
 RELATIONS_FRESH_KEY = "glossary_relations_fresh_defaults"
 RELATIONS_FRESH_DEFAULT_KEYS = (RELATIONS_TRACKER_KEY, MINIMAL_RELATIONS_KEY)
+#: Glossary › Entry Type Configuration (a fresh config's start value: ``apply_fresh_entry_types``)
+ENTRY_TYPES_KEY = "custom_entry_types"
 #: names the relations column can never take (``relations_tracking.RESERVED_FIELD_NAMES``; literals as above)
 RELATIONS_RESERVED_FIELDS = ("type", "raw_name", "translated_name", "gender", "description")
 #: the temperature an on-device model sets (owner 2026-10-21: 0.4; was Qwen's 0.7 until 2026-10-20). Only
@@ -1069,6 +1073,26 @@ def apply_relations_fresh_defaults(store: Any, fresh: bool = False) -> list:
     if not values:
         return []
     if seeding and callable(seed):
+        seed(values)
+        return list(values)
+    return _set_many(store, values)
+
+
+def apply_fresh_entry_types(store: Any, reset: bool = False) -> list:
+    """A fresh config (no config.json; ``reset``: Reset Settings to Defaults) starts with the fresh entry types,
+    the Surnames type listed but not active (``extract_glossary_from_epub.fresh_custom_entry_types``, the desktop
+    startup's own; owner 2026-12-13). Seeded like loaded ones (``store.seed``) at load, written on a reset. A
+    config that holds ``custom_entry_types`` keeps them; an existing one without them is never called with this
+    (it runs on the built-in types, Surnames active, as before). Returns the keys set."""
+    if store is None or _stored_value(store, ENTRY_TYPES_KEY)[0]:
+        return []
+    try:
+        values = {ENTRY_TYPES_KEY: importlib.import_module("extract_glossary_from_epub").fresh_custom_entry_types()}
+    except Exception:
+        log.debug("extract_glossary_from_epub unavailable; entry types left unset", exc_info=True)
+        return []
+    seed = getattr(store, "seed", None)
+    if not reset and callable(seed):
         seed(values)
         return list(values)
     return _set_many(store, values)

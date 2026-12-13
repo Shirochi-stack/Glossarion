@@ -50,6 +50,7 @@ from glossary_paths import (
 )
 from glossary_refinement import (
     DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT,
+    _SURNAME_TRACKING_INSTRUCTION_TEXT,
     locked_progress_file as _locked_glossary_progress_file,
     refine_glossary_entries,
     refinement_enabled as _glossary_refinement_enabled,
@@ -2690,6 +2691,17 @@ DEFAULT_CUSTOM_ENTRY_TYPES = {
 }
 
 
+def fresh_custom_entry_types():
+    """The ``custom_entry_types`` a fresh config starts with (no config.json yet, or Reset Settings to Defaults;
+    desktop and mobile): DEFAULT_CUSTOM_ENTRY_TYPES with Surnames listed but not active, so Entry Type
+    Configuration still offers it to tick back on. Owner 2026-12-13: "for new users remove the surname active
+    entry type ... do not change anything for current users": a config without ``custom_entry_types`` keeps
+    running on DEFAULT_CUSTOM_ENTRY_TYPES (Surnames active), as before."""
+    types = {name: dict(cfg) for name, cfg in DEFAULT_CUSTOM_ENTRY_TYPES.items()}
+    types['surnames']['enabled'] = False
+    return types
+
+
 def get_custom_entry_types():
     """Get custom entry types configuration from environment"""
     try:
@@ -5202,6 +5214,9 @@ def editable_placeholders():
                  "{example_row_2} (two example rows in the prompt's column layout). Minimal: when the prompt's "
                  "own column list does not include the relations column, \"Add a `{field}` column as one extra "
                  "LAST column of every row. \" is put in front."},
+        # Glossary Refinement prompts only (glossary_refinement._render_prompt_placeholders)
+        {'name': 'surname_tracking_instruction', 'default': _SURNAME_TRACKING_INSTRUCTION_TEXT,
+         'note': "Glossary Refinement prompts: active when an enabled Surnames entry type exists" + _LINE_NOTE},
     ]
 
 

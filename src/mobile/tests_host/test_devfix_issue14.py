@@ -395,8 +395,11 @@ def test_fresh_phone_one_streaming_switch_on_by_default(phone):
             seeded = {"glossary_relations_fresh_defaults": ["glossary_enable_relations_tracker",
                                                            "glossary_minimal_include_relations"],
                       "glossary_enable_relations_tracker": True, "glossary_minimal_include_relations": True,
-                      "custom_glossary_fields": ["description", "relations"]}
-            assert disk == {**disk_before, **seeded, **{key: False for key in WRITES}}, disk
+                      "custom_glossary_fields": ["description", "relations"],
+                      # 2026-12-13 owner: "for new users remove the surname active entry type"
+                      # (setting_writes.apply_fresh_entry_types, seeded the same way)
+                      "custom_entry_types": __import__("extract_glossary_from_epub").fresh_custom_entry_types()}
+            assert disk =={**disk_before, **seeded, **{key: False for key in WRITES}}, disk
             env = await _env_preview(app)
             assert {name: env.get(name) for name in STREAM_ENV} == {name: "0" for name in STREAM_ENV}, env
 

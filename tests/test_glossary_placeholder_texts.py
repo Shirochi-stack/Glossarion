@@ -281,7 +281,13 @@ EDITABLE = [
     "description_mandatory", "description_detailed", "description_in_language", "description_excluded_note",
     "description_example", "example", "description_name_split_example", "name_split_example",
     "gender_instruction", "subject_tracking_instruction", "relations_instruction",
+    # 2026-12-13, a Glossary Refinement prompt placeholder (not in Balanced/Full or Minimal; its own tests are in
+    # tests/test_surnames_off_for_new_users.py). Owner: "You can add AI prompt placeholders if necessary that get
+    # conditionally auto removed depending on a surname entry type being present or not."
+    "surname_tracking_instruction",
 ]
+#: The editable placeholders of the Balanced/Full and Minimal prompts (the scenarios below build those two).
+PROMPT_EDITABLE = [name for name in EDITABLE if name != "surname_tracking_instruction"]
 
 
 @pytest.fixture(autouse=True)
@@ -408,7 +414,7 @@ def _prompt(name, stored=None):
     return balanced_prompt(env) if kind == "balanced" else minimal_prompt(env)
 
 
-@pytest.mark.parametrize("placeholder", EDITABLE)
+@pytest.mark.parametrize("placeholder", PROMPT_EDITABLE)
 def test_an_override_replaces_only_its_own_text(eg, placeholder):
     scenario = _ACTIVE_IN[placeholder]
     default = {item["name"]: item["default"] for item in eg.editable_placeholders()}[placeholder]
@@ -429,7 +435,7 @@ def test_an_override_replaces_only_its_own_text(eg, placeholder):
     assert after == before.replace(expected_text, marker, 1)
 
 
-@pytest.mark.parametrize("placeholder", [p for p in EDITABLE if p != "gender_instruction"])
+@pytest.mark.parametrize("placeholder", [p for p in PROMPT_EDITABLE if p != "gender_instruction"])
 def test_an_empty_override_expands_to_nothing(eg, placeholder):
     scenario = _ACTIVE_IN[placeholder]
     default = {item["name"]: item["default"] for item in eg.editable_placeholders()}[placeholder]
@@ -755,7 +761,7 @@ def test_save_and_reset_write_config_and_env(gui, eg, monkeypatch):
     buttons = dialog.placeholder_buttons
     combo.setCurrentIndex(EDITABLE.index("relations_instruction"))
     default = editor.toPlainText()
-    assert default == eg.editable_placeholders()[-1]["default"]
+    assert default == eg.editable_placeholders()[EDITABLE.index("relations_instruction")]["default"]
 
     editor.setPlainText("Relations in {language}.")
     assert dialog.placeholder_status.text() == "Default text (unsaved changes)"

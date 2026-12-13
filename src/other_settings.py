@@ -2674,6 +2674,9 @@ def _create_danger_zone_section(self, parent):
                         import relations_tracking
                         keys_to_preserve[relations_tracking.FRESH_DEFAULTS_KEY] = list(
                             relations_tracking.FRESH_DEFAULT_KEYS)
+                        # ...and the fresh entry types (Surnames off)
+                        from extract_glossary_from_epub import fresh_custom_entry_types
+                        keys_to_preserve['custom_entry_types'] = fresh_custom_entry_types()
                         _atomic_json_write(config_path, keys_to_preserve)
                             
                         # Restart
