@@ -1,0 +1,3749 @@
+//! Interactive Images: pictures drawn into a translated book, as PySide6 does it
+//! (`src/interactive_images_core.py`, `src/interactive_images_runner.py` and
+//! `src/interactive_images_progress_core.py`).
+//!
+//! Per translated chapter: the text model plans where pictures go (the planner prompt with the
+//! numbered paragraphs) -> the plan is placed with placeholder image sources -> the visible text is
+//! checked -> the image model draws each picture (with the characters' reference images) -> the
+//! figures of failed pictures are dropped -> the text is checked again -> the chapter file is
+//! rewritten. A chapter file is only rewritten when its visible text is exactly the same as before;
+//! a rerun first strips Glossarion's earlier insertions, and pictures keep fixed names
+//! (`Interactive_Images/Glossarion_ch012_1.png`).
+//!
+//! Before the chapters, a run writes the profile and draws the reference picture of every selected
+//! character that has none (`interactive_images_reference_auto`).
+//!
+//! Nothing is added to any request beyond what the prompts and their placeholders expand to.
+
+use crate::dispatch::{
+    build_context_rotators, dispatch_completion, resolve_api_key_for_provider, ContextRotators,
+    DispatchContext,
+};
+use crate::events::EventBus;
+use crate::manga_cloud::{find_image, multipart_body, FoundImage};
+use anyhow::{anyhow, Result};
+use base64::Engine as _;
+use futures::StreamExt;
+use glossarion_core::config::ConfigStore;
+use glossarion_core::db::BookRecord;
+use glossarion_core::glossary::{GlossaryStore, GlossaryTerm};
+use glossarion_core::progress::ProgressStore;
+use glossarion_providers::{
+    AdapterKind, ChatMessage, CompletionRequest, ImageAttachment, KeyContext, ProviderRegistry,
+};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio_util::sync::CancellationToken;
+
+// ---------------------------------------------------------------------------------------------
+// Names and paths
+// ---------------------------------------------------------------------------------------------
+
+pub const INTERACTIVE_FOLDER: &str = "Interactive_Images";
+pub const PROGRESS_FILENAME: &str = "interactive_images_progress.json";
+pub const REFERENCES_FILENAME: &str = "references.json";
+pub const REFERENCES_SUBFOLDER: &str = "references";
+pub const IMAGE_PREFIX: &str = "Glossarion_";
+pub const MAX_IMAGES_PER_CHAPTER: usize = 10;
+pub const MAX_REFERENCES: i64 = 14;
+pub const MAX_IMAGE_WORKERS: usize = 16;
+pub const MAX_REFERENCE_CHARACTERS: i64 = 200;
+pub const MAX_PROFILE_PASSAGES: i64 = 60;
+pub const RESOLUTIONS: [&str; 3] = ["1K", "2K", "4K"];
+/// The ratios a picture can have; `auto` picks one of the ticked `interactive_images_aspect_choices`.
+pub const ASPECT_CHOICES: [&str; 8] = ["1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9"];
+pub const DEFAULT_ASPECT_CHOICES: [&str; 4] = ["1:1", "3:4", "4:3", "16:9"];
+pub const SUBJECTS: [&str; 3] = ["characters", "backgrounds", "both"];
+pub const REFERENCE_MODES: [&str; 3] = ["characters", "all", "custom"];
+pub const DEFAULT_ART_STYLE: &str = "Anime illustration, clean line art, cel shading";
+pub const DEFAULT_REFERENCE_LINE: &str = "Image {n}: {name}";
+/// The reference sheet of a character is a portrait (an API parameter, not text).
+pub const REFERENCE_ASPECT: &str = "3:4";
+pub const NO_GLOSSARY_SKIP_REASON: &str = "no glossary character in this chapter";
+pub const NO_AUTO_IMAGE_SKIP_REASON: &str = "Auto found no character to draw in this chapter";
+pub const NO_REFERENCE_WARNING: &str =
+    "This image model takes no reference images; characters are described by name only";
+const STOPPED: &str = "Interactive Images stopped";
+const PENDING_SRC: &str = "glx-pending-";
+
+pub fn interactive_dir(output_dir: &Path) -> PathBuf {
+    output_dir.join(INTERACTIVE_FOLDER)
+}
+
+pub fn progress_path(output_dir: &Path) -> PathBuf {
+    interactive_dir(output_dir).join(PROGRESS_FILENAME)
+}
+
+pub fn references_path(output_dir: &Path) -> PathBuf {
+    interactive_dir(output_dir).join(REFERENCES_FILENAME)
+}
+
+/// `Glossarion_ch012_1.png`: fixed names, so a rerun replaces the earlier pictures.
+pub fn image_filename(chapter_position: usize, k: usize, ext: &str) -> String {
+    let mut ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    if ext.is_empty() {
+        ext = "png".into();
+    }
+    if ext == "jpeg" {
+        ext = "jpg".into();
+    }
+    format!("{IMAGE_PREFIX}ch{chapter_position:03}_{k}.{ext}")
+}
+
+/// The `src` a chapter file (in the output folder) uses for one of Glossarion's pictures.
+pub fn image_src(filename: &str) -> String {
+    format!("{INTERACTIVE_FOLDER}/{filename}")
+}
+
+fn rx(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("valid built-in regex"))
+}
+
+fn generated_image_re() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    rx(&CELL, r"(?i)^Glossarion_ch(\d+)_(\d+)\.(png|jpe?g|webp|gif)$")
+}
+
+/// The picture files of one chapter (by its position in the book) in `Interactive_Images/`.
+pub fn chapter_images_on_disk(output_dir: &Path, position: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(interactive_dir(output_dir)) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(c) = generated_image_re().captures(&name) {
+                if c[1].parse::<usize>().ok() == Some(position) && entry.path().is_file() {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Built-in prompt texts (PySide6 `prompt_defaults.py`, verbatim)
+// ---------------------------------------------------------------------------------------------
+
+pub const DEFAULT_PLANNER_PROMPT: &str = concat!(
+    "You choose where illustrations go in a translated novel chapter.\n",
+    "The chapter is below as numbered paragraphs, one per line: [n] text.\n",
+    "Pick up to {images_per_chapter} moments worth illustrating.\n",
+    "Pick moments that are simple to draw: one or two characters, standing or sitting, hands at rest or out of view; no hand-holding, touching, kneeling or bent-knee poses.\n",
+    "{image_subjects}\n",
+    "Characters in this book:\n",
+    "{character_names}\n",
+    "Style classes you may assign to paragraphs:\n",
+    "{css_classes}\n",
+    "Reply with JSON only, in this shape:\n",
+    "{\"images\":[{\"after_paragraph\":n,\"quote\":\"first words of paragraph n\",\"characters\":[\"name\"],\"prompt\":\"what the picture shows\"}],\"classes\":[{\"paragraph\":n,\"quote\":\"first words of paragraph n\",\"class\":\"class name\"}]}\n",
+    "Use names from the character list. Do not rewrite the chapter.\n",
+    "\n",
+    "Chapter: {chapter_title}\n",
+    "{paragraphs}"
+);
+
+pub const DEFAULT_IMAGE_SYSTEM_PROMPT: &str = "";
+
+pub const DEFAULT_IMAGE_PROMPT: &str = concat!(
+    "Art style: {art_style}\n",
+    "{scene_prompt}\n",
+    "Simple, natural poses: standing or sitting, legs straight, hands relaxed with five fingers each and little detail, or out of frame. No hand-holding.\n",
+    "Characters: {characters}\n",
+    "{glossary_entries}\n",
+    "{character_profiles}\n",
+    "{reference_list}"
+);
+
+pub const DEFAULT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator.\n",
+    "{glossary_entry}\n",
+    "{gender}\n",
+    "Passages from the novel that mention {character_name}:\n",
+    "{passages}\n",
+    "Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything else that identifies them at a glance. Keep to what the passages and the glossary say."
+);
+
+pub const DEFAULT_REFERENCE_PROMPT: &str = concat!(
+    "Art style: {art_style}\n",
+    "Character reference sheet of {character_name}: full body, front view, neutral pose, plain light background, no text.\n",
+    "Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n",
+    "{glossary_entry}\n",
+    "Appearance: {character_profile}\n",
+    "{reference_list}"
+);
+
+/// Earlier defaults: a stored prompt that is exactly one of these becomes the current default
+/// (PySide6 `upgrade_old_*`); any text the user edited stays as it is.
+const OLD_DEFAULT_IMAGE_PROMPT: &str = "{scene_prompt}\nCharacters: {characters}\n{reference_list}";
+const PRIOR_DEFAULT_IMAGE_PROMPT: &str =
+    "Art style: {art_style}\n{scene_prompt}\nCharacters: {characters}\n{reference_list}";
+const PRIOR_DEFAULT_PROFILE_PROMPT: &str = concat!(
+    "Describe how {character_name} looks, for an illustrator.\n{glossary_entry}\n{gender}\n",
+    "Passages from the novel that mention {character_name}:\n{passages}\n",
+    "Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything ",
+    "else that identifies them at a glance. Keep to what the passages and the glossary say; where they say nothing, ",
+    "choose details that fit the character."
+);
+const PRIOR_DEFAULT_REFERENCE_PROMPT: &str = concat!(
+    "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, plain ",
+    "light background, no text.\n{glossary_entry}\nAppearance: {character_profile}"
+);
+
+/// The editable placeholder texts and their defaults (PySide6 `placeholder_text_defs`).
+const PLACEHOLDER_DEFAULTS: [(&str, &str); 11] = [
+    ("character_gender", "{name} ({gender})"),
+    ("gender_male", "male"),
+    ("gender_female", "female"),
+    ("image_subjects_characters", ""),
+    (
+        "image_subjects_backgrounds",
+        "Illustrate scenery and places only, with no characters in the picture: leave the characters list empty.",
+    ),
+    (
+        "image_subjects_both",
+        "You may also pick scenery or establishing moments with no characters in them: leave the characters list empty for those.",
+    ),
+    ("style_reference", "art style"),
+    ("reference_line", DEFAULT_REFERENCE_LINE),
+    ("glossary_entry_line", "{name}: {description}"),
+    ("gender_line", "Gender: {gender}"),
+    ("character_profile_line", "{name}: {profile}"),
+];
+
+/// Placeholders whose template line is removed when they expand to nothing.
+pub const LINE_DROP_PLACEHOLDERS: [&str; 8] = [
+    "image_subjects",
+    "characters",
+    "glossary_entries",
+    "character_profiles",
+    "art_style",
+    "glossary_entry",
+    "gender",
+    "character_profile",
+];
+
+// ---------------------------------------------------------------------------------------------
+// Python value coercion (how PySide6 reads a stored setting)
+// ---------------------------------------------------------------------------------------------
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// `_bool`: a string counts when it is 1 / true / yes / on.
+fn py_bool(v: &Value) -> bool {
+    match v {
+        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        other => truthy(other),
+    }
+}
+
+/// `str(value)`.
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::Null => "None".into(),
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.into(),
+        other => other.to_string(),
+    }
+}
+
+/// `int(value)`.
+fn py_int(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        Value::Bool(b) => Some(*b as i64),
+        _ => None,
+    }
+}
+
+/// `int(str(value).strip())`.
+fn py_int_str(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+pub fn norm_space(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn fold(s: &str) -> String {
+    s.to_lowercase()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings (PySide6 `settings_from_config`)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub text_model: String,
+    pub image_model: String,
+    /// Images per chapter (the Auto limit when `per_chapter_auto`).
+    pub per_chapter: usize,
+    pub per_chapter_auto: bool,
+    pub auto_limit: usize,
+    pub skip_without_glossary: bool,
+    /// Parallel image requests; None = Auto (follows the translation's batch size).
+    pub image_workers: Option<usize>,
+    pub max_references: usize,
+    pub resolution: String,
+    pub aspect_ratio: String,
+    pub planner_max_input_tokens: usize,
+    pub reference_line: String,
+    pub planner_prompt: String,
+    pub image_system_prompt: String,
+    pub image_prompt: String,
+    pub profile_prompt: String,
+    pub reference_prompt: String,
+    pub auto_after_translation: bool,
+    pub recompile_after: bool,
+    pub css_enabled: bool,
+    pub include_gender: bool,
+    pub subjects: String,
+    pub art_style: String,
+    pub aspect_choices: Vec<String>,
+    pub placeholder_texts: HashMap<String, String>,
+    pub reference_mode: String,
+    pub reference_custom_types: Vec<String>,
+    pub reference_min_chars: usize,
+    pub reference_max_characters: usize,
+    pub reference_auto: bool,
+    pub profile_max_passages: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self::from_map(&Map::new())
+    }
+}
+
+/// The ticked ratios in `ASPECT_CHOICES` order (unknown values dropped; a value that is no list =
+/// the default selection; an empty list stays empty: Auto then leaves the ratio to the model).
+pub fn coerce_aspect_choices(v: Option<&Value>) -> Vec<String> {
+    let items: Vec<String> = match v {
+        None => return DEFAULT_ASPECT_CHOICES.iter().map(|s| s.to_string()).collect(),
+        Some(Value::String(s)) => s
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        Some(Value::Array(a)) => a.iter().map(|x| py_str(x).trim().to_string()).collect(),
+        Some(_) => return DEFAULT_ASPECT_CHOICES.iter().map(|s| s.to_string()).collect(),
+    };
+    ASPECT_CHOICES
+        .iter()
+        .filter(|r| items.iter().any(|i| i == *r))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Entry-type names (lower case, no blanks, no repeats) from a list or a comma / JSON string.
+pub fn coerce_type_list(v: Option<&Value>) -> Vec<String> {
+    let items: Vec<Value> = match v {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            let parsed = if t.starts_with('[') {
+                serde_json::from_str::<Value>(t).ok().and_then(|x| x.as_array().cloned())
+            } else {
+                None
+            };
+            parsed.unwrap_or_else(|| t.split(',').map(|p| Value::String(p.to_string())).collect())
+        }
+        Some(Value::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let s = if truthy(&item) { py_str(&item) } else { String::new() };
+        let s = s.trim().to_lowercase();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn upgrade_prompt(key: &str, text: String) -> String {
+    match key {
+        "interactive_images_planner_prompt" => {
+            let legacy = DEFAULT_PLANNER_PROMPT.replacen("{image_subjects}\n", "", 1);
+            if text == legacy {
+                DEFAULT_PLANNER_PROMPT.to_string()
+            } else {
+                text
+            }
+        }
+        "interactive_images_image_prompt"
+            if text == OLD_DEFAULT_IMAGE_PROMPT || text == PRIOR_DEFAULT_IMAGE_PROMPT =>
+        {
+            DEFAULT_IMAGE_PROMPT.to_string()
+        }
+        "interactive_images_reference_prompt" if text == PRIOR_DEFAULT_REFERENCE_PROMPT => {
+            DEFAULT_REFERENCE_PROMPT.to_string()
+        }
+        "interactive_images_profile_prompt" if text == PRIOR_DEFAULT_PROFILE_PROMPT => {
+            DEFAULT_PROFILE_PROMPT.to_string()
+        }
+        _ => text,
+    }
+}
+
+impl Settings {
+    /// The step's settings from the app settings, with PySide6's defaults and clamps.
+    pub fn from_map(m: &Map<String, Value>) -> Self {
+        let get = |k: &str| m.get(k).filter(|v| !v.is_null());
+        let boolean = |k: &str, d: bool| get(k).map(py_bool).unwrap_or(d);
+        // `str(_cfg(config, key) or fallback)`
+        let text_or = |k: &str, d: &str, fallback: &str| {
+            let v = match get(k) {
+                Some(v) if truthy(v) => py_str(v),
+                Some(_) => String::new(),
+                None => d.to_string(),
+            };
+            if v.is_empty() {
+                fallback.to_string()
+            } else {
+                v
+            }
+        };
+        let clamped = |k: &str, d: i64, lo: i64, hi: i64| -> usize {
+            get(k).map(|v| py_int(v).map(|n| n.clamp(lo, hi)).unwrap_or(d)).unwrap_or(d) as usize
+        };
+        let prompt = |k: &str, d: &str| match get(k) {
+            Some(v) => upgrade_prompt(k, py_str(v)),
+            None => d.to_string(),
+        };
+        let nonblank = |k: &str, d: &str| {
+            let v = prompt(k, d);
+            if v.trim().is_empty() {
+                d.to_string()
+            } else {
+                v
+            }
+        };
+
+        let auto_limit = get("interactive_images_auto_limit")
+            .map(|v| py_int_str(v).unwrap_or(3))
+            .unwrap_or(3)
+            .clamp(1, MAX_IMAGES_PER_CHAPTER as i64) as usize;
+        let per_chapter_raw = get("interactive_images_per_chapter").cloned().unwrap_or(Value::String("1".into()));
+        let per_chapter_auto = py_str(&per_chapter_raw).trim().eq_ignore_ascii_case("auto");
+        let per_chapter = if per_chapter_auto {
+            auto_limit
+        } else {
+            py_int_str(&per_chapter_raw).unwrap_or(1).clamp(0, MAX_IMAGES_PER_CHAPTER as i64) as usize
+        };
+        let image_workers = get("interactive_images_image_workers")
+            .and_then(py_int_str)
+            .filter(|n| *n > 0)
+            .map(|n| (n as usize).min(MAX_IMAGE_WORKERS));
+        let budget = match get("interactive_images_planner_max_input_tokens") {
+            Some(v) if truthy(v) => py_int(v).unwrap_or(0).max(0) as usize,
+            _ => 0,
+        };
+        let subjects = get("interactive_images_subjects")
+            .and_then(|v| v.as_str())
+            .filter(|s| SUBJECTS.contains(s))
+            .unwrap_or("characters")
+            .to_string();
+        let reference_mode = match get("interactive_images_reference_mode") {
+            Some(v) if truthy(v) => py_str(v).trim().to_lowercase(),
+            Some(_) => String::new(),
+            None => "characters".into(),
+        };
+        let reference_mode = if REFERENCE_MODES.contains(&reference_mode.as_str()) {
+            reference_mode
+        } else {
+            "characters".into()
+        };
+        let mut placeholder_texts = HashMap::new();
+        if let Some(Value::Object(stored)) = get("interactive_images_placeholder_texts") {
+            for (name, _) in PLACEHOLDER_DEFAULTS.iter() {
+                if *name == "reference_line" {
+                    continue;
+                }
+                if let Some(Value::String(text)) = stored.get(*name) {
+                    placeholder_texts.insert(name.to_string(), text.clone());
+                }
+            }
+        }
+        let art_style = get("interactive_images_art_style")
+            .map(py_str)
+            .unwrap_or_else(|| DEFAULT_ART_STYLE.to_string())
+            .trim()
+            .to_string();
+
+        Self {
+            text_model: text_or("interactive_images_text_model", "", "").trim().to_string(),
+            image_model: text_or("interactive_images_image_model", "", "").trim().to_string(),
+            per_chapter,
+            per_chapter_auto,
+            auto_limit,
+            skip_without_glossary: boolean("interactive_images_skip_without_glossary", true),
+            image_workers,
+            max_references: clamped("interactive_images_max_references", 5, 0, MAX_REFERENCES),
+            resolution: text_or("interactive_images_resolution", "1K", "1K"),
+            aspect_ratio: text_or("interactive_images_aspect_ratio", "3:4", "auto"),
+            planner_max_input_tokens: budget,
+            reference_line: text_or("interactive_images_reference_line", DEFAULT_REFERENCE_LINE, ""),
+            planner_prompt: prompt("interactive_images_planner_prompt", DEFAULT_PLANNER_PROMPT),
+            image_system_prompt: prompt("interactive_images_image_system_prompt", DEFAULT_IMAGE_SYSTEM_PROMPT),
+            image_prompt: prompt("interactive_images_image_prompt", DEFAULT_IMAGE_PROMPT),
+            profile_prompt: nonblank("interactive_images_profile_prompt", DEFAULT_PROFILE_PROMPT),
+            reference_prompt: nonblank("interactive_images_reference_prompt", DEFAULT_REFERENCE_PROMPT),
+            auto_after_translation: boolean("interactive_images_auto_after_translation", false),
+            recompile_after: boolean("interactive_images_recompile_after", true),
+            css_enabled: boolean("interactive_css_enabled", false),
+            include_gender: boolean("interactive_images_include_gender", true),
+            subjects,
+            art_style,
+            aspect_choices: coerce_aspect_choices(get("interactive_images_aspect_choices")),
+            placeholder_texts,
+            reference_mode,
+            reference_custom_types: coerce_type_list(get("interactive_images_reference_custom_types")),
+            reference_min_chars: clamped("interactive_images_reference_min_chars", 3, 0, 10),
+            reference_max_characters: clamped(
+                "interactive_images_reference_max_characters",
+                12,
+                0,
+                MAX_REFERENCE_CHARACTERS,
+            ),
+            reference_auto: boolean("interactive_images_reference_auto", true),
+            profile_max_passages: clamped("interactive_images_profile_max_passages", 12, 1, MAX_PROFILE_PASSAGES),
+        }
+    }
+
+    pub fn from_config(cfg: &ConfigStore) -> Self {
+        Self::from_map(&cfg.get_all().unwrap_or_default())
+    }
+
+    /// Whether a run asks the image model for pictures (Auto may give a chapter pictures).
+    pub fn wants_images(&self) -> bool {
+        self.per_chapter > 0 || self.per_chapter_auto
+    }
+
+    /// The text a placeholder expands to: the stored text, else the built-in default.
+    pub fn placeholder_text(&self, name: &str) -> String {
+        if name == "reference_line" {
+            return self.reference_line.clone();
+        }
+        if let Some(t) = self.placeholder_texts.get(name) {
+            return t.clone();
+        }
+        PLACEHOLDER_DEFAULTS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, d)| d.to_string())
+            .unwrap_or_default()
+    }
+
+    /// `{image_subjects}`: the editable text of the chosen Image subjects value.
+    pub fn subjects_text(&self) -> String {
+        self.placeholder_text(&format!("image_subjects_{}", self.subjects))
+    }
+}
+
+/// `interactive_images_auto_after_translation` of the app settings.
+pub fn auto_after_translation(cfg: &ConfigStore) -> bool {
+    Settings::from_config(cfg).auto_after_translation
+}
+
+// ---------------------------------------------------------------------------------------------
+// Placeholders (by name only; JSON braces in a prompt stay literal)
+// ---------------------------------------------------------------------------------------------
+
+/// `template` with each `{name}` that is a key of `values` replaced; every other brace stays. A
+/// line holding a placeholder named in `drop_empty` whose value is empty is removed with its line
+/// break.
+pub fn fill_placeholders(template: &str, values: &[(&str, String)], drop_empty: &[&str]) -> String {
+    let mut text = template.to_string();
+    for name in drop_empty {
+        let token = format!("{{{name}}}");
+        if values.iter().any(|(k, v)| k == name && v.is_empty()) && text.contains(&token) {
+            text = text.split('\n').filter(|line| !line.contains(&token)).collect::<Vec<_>>().join("\n");
+        }
+    }
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    rx(&CELL, r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+        .replace_all(&text, |c: &regex::Captures| {
+            values
+                .iter()
+                .find(|(k, _)| *k == &c[1])
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| c[0].to_string())
+        })
+        .into_owned()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Visible text
+// ---------------------------------------------------------------------------------------------
+
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some(semi) = tail.as_bytes().iter().take(12).position(|&b| b == b';') {
+            let name = &tail[1..semi];
+            let rep: Option<String> = match name {
+                "amp" => Some("&".into()),
+                "lt" => Some("<".into()),
+                "gt" => Some(">".into()),
+                "quot" => Some("\"".into()),
+                "apos" => Some("'".into()),
+                "nbsp" => Some("\u{a0}".into()),
+                _ if name.starts_with("#x") || name.starts_with("#X") => u32::from_str_radix(&name[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ if name.starts_with('#') => {
+                    name[1..].parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
+                }
+                _ => None,
+            };
+            if let Some(r) = rep {
+                out.push_str(&r);
+                rest = &tail[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &tail[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The text of an HTML fragment: comments, scripts and styles removed, tags as spaces, entities
+/// decoded, whitespace collapsed.
+pub fn tag_text(fragment: &str) -> String {
+    static COMMENT: OnceLock<Regex> = OnceLock::new();
+    static SCRIPT: OnceLock<Regex> = OnceLock::new();
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    let s = rx(&COMMENT, r"(?s)<!--.*?-->").replace_all(fragment, " ");
+    let s = rx(&SCRIPT, r"(?is)<script\b.*?</script\s*>|<style\b.*?</style\s*>").replace_all(&s, " ");
+    let s = rx(&TAG, r"<[^>]*>").replace_all(&s, " ");
+    norm_space(&decode_entities(&s))
+}
+
+/// The chapter's visible text (scripts, styles, meta and link removed, whitespace collapsed).
+pub fn visible_text(html: &str) -> String {
+    tag_text(html)
+}
+
+pub fn visible_text_hash(html: &str) -> String {
+    format!("{:x}", Sha256::digest(visible_text(html).as_bytes()))
+}
+
+/// `Ok` when the visible text of both is the same string; else the first 80 differing characters.
+pub fn check_text_unchanged(original: &str, new_html: &str) -> std::result::Result<(), String> {
+    let before: Vec<char> = visible_text(original).chars().collect();
+    let after: Vec<char> = visible_text(new_html).chars().collect();
+    if before == after {
+        return Ok(());
+    }
+    let mut i = 0;
+    while i < before.len().min(after.len()) && before[i] == after[i] {
+        i += 1;
+    }
+    let a: String = before[i..].iter().take(80).collect();
+    let b: String = after[i..].iter().take(80).collect();
+    Err(format!("text differs at {i}: {a:?} -> {b:?}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blocks: numbered paragraphs with their offsets in the original string
+// ---------------------------------------------------------------------------------------------
+
+const BLOCK_TAGS: [&str; 12] = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre", "table", "div"];
+const ATOMIC_TAGS: [&str; 2] = ["table", "pre"];
+const LIST_TAGS: [&str; 3] = ["ul", "ol", "dl"];
+const VOID_TAGS: [&str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    /// 1-based paragraph number.
+    pub n: usize,
+    pub tag: String,
+    pub text: String,
+    /// Offset of `<tag` in the chapter string.
+    pub start: usize,
+    /// Offset just after `</tag>`.
+    pub end: usize,
+    /// Where a figure after this block goes (after the enclosing list for an `<li>`).
+    pub insert_at: usize,
+    /// Offset just after the start tag's `>`.
+    pub open_end: usize,
+}
+
+/// Offset just after the tag beginning at `start` (quotes respected).
+fn start_tag_end(html: &str, start: usize) -> Option<usize> {
+    let b = html.as_bytes();
+    let mut i = start + 1;
+    let mut quote = 0u8;
+    while i < b.len() {
+        let c = b[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `(whitespace before the name, value start, value end, end after the closing quote)` of a quoted
+/// attribute in a start tag (`name` lower case).
+fn attr_span(tag: &str, name: &str) -> Option<(usize, usize, usize, usize)> {
+    let lower = tag.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut from = 0;
+    while let Some(p) = lower[from..].find(name) {
+        let at = from + p;
+        from = at + name.len();
+        if at == 0 || !lb[at - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let mut k = at + name.len();
+        while k < lb.len() && lb[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k >= lb.len() || lb[k] != b'=' {
+            continue;
+        }
+        k += 1;
+        while k < lb.len() && lb[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k >= lb.len() {
+            return None;
+        }
+        let q = lb[k];
+        if q != b'"' && q != b'\'' {
+            continue;
+        }
+        let len = tag[k + 1..].find(q as char)?;
+        return Some((at - 1, k + 1, k + 1 + len, k + 2 + len));
+    }
+    None
+}
+
+fn get_attr(tag: &str, name: &str) -> Option<String> {
+    attr_span(tag, name).map(|(_, s, e, _)| tag[s..e].to_string())
+}
+
+/// The chapter's text blocks in document order, numbered 1..n: a `p` / `h1-h6` / `li` /
+/// `blockquote` / `pre` / `table` / `div` with text that holds no other such block; tables and
+/// `pre` are numbered whole. Glossarion's own figures are skipped.
+pub fn number_blocks(html: &str) -> Vec<Block> {
+    struct Open {
+        id: usize,
+        name: String,
+        start: usize,
+        open_end: usize,
+        glx_img: bool,
+        has_block_desc: bool,
+    }
+    struct Raw {
+        tag: String,
+        text: String,
+        start: usize,
+        end: usize,
+        open_end: usize,
+        list: Option<usize>,
+    }
+    let b = html.as_bytes();
+    let mut stack: Vec<Open> = Vec::new();
+    let mut raws: Vec<Raw> = Vec::new();
+    let mut list_ends: HashMap<usize, usize> = HashMap::new();
+    let mut next_id = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &html[i..];
+        if rest.starts_with("<!--") {
+            match rest[4..].find("-->") {
+                Some(p) => {
+                    i += 4 + p + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            match rest.find('>') {
+                Some(p) => {
+                    i += p + 1;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let closing = b.get(i + 1) == Some(&b'/');
+        let name_start = if closing { i + 2 } else { i + 1 };
+        let mut j = name_start;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'-' | b':' | b'_')) {
+            j += 1;
+        }
+        if j == name_start || !b[name_start].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let name = html[name_start..j].to_ascii_lowercase();
+        let Some(tag_end) = start_tag_end(html, i) else {
+            break;
+        };
+        if closing {
+            if let Some(pos) = stack.iter().rposition(|e| e.name == name) {
+                stack.truncate(pos + 1);
+                if let Some(el) = stack.pop() {
+                    if LIST_TAGS.contains(&name.as_str()) {
+                        list_ends.insert(el.id, tag_end);
+                    }
+                    if BLOCK_TAGS.contains(&name.as_str()) {
+                        let atomic_parent = stack.iter().any(|e| ATOMIC_TAGS.contains(&e.name.as_str()));
+                        let in_figure = stack.iter().any(|e| e.glx_img);
+                        let nested = !ATOMIC_TAGS.contains(&name.as_str()) && el.has_block_desc;
+                        if !atomic_parent && !in_figure && !nested {
+                            let text = tag_text(&html[el.open_end..i]);
+                            if !text.is_empty() {
+                                let list = if name == "li" {
+                                    stack.iter().find(|e| LIST_TAGS.contains(&e.name.as_str())).map(|e| e.id)
+                                } else {
+                                    None
+                                };
+                                raws.push(Raw {
+                                    tag: name.clone(),
+                                    text,
+                                    start: el.start,
+                                    end: tag_end,
+                                    open_end: el.open_end,
+                                    list,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            i = tag_end;
+            continue;
+        }
+        let tag_src = &html[i..tag_end];
+        if BLOCK_TAGS.contains(&name.as_str()) {
+            for e in stack.iter_mut() {
+                e.has_block_desc = true;
+            }
+        }
+        if VOID_TAGS.contains(&name.as_str()) || tag_src.ends_with("/>") {
+            i = tag_end;
+            continue;
+        }
+        if name == "script" || name == "style" {
+            let close = format!("</{name}");
+            match html[tag_end..].to_ascii_lowercase().find(&close) {
+                Some(p) => {
+                    i = start_tag_end(html, tag_end + p).unwrap_or(b.len());
+                }
+                None => break,
+            }
+            continue;
+        }
+        stack.push(Open {
+            id: next_id,
+            glx_img: get_attr(tag_src, "data-glx").as_deref() == Some("img"),
+            name,
+            start: i,
+            open_end: tag_end,
+            has_block_desc: false,
+        });
+        next_id += 1;
+        i = tag_end;
+    }
+    raws.sort_by_key(|r| r.start);
+    raws.into_iter()
+        .enumerate()
+        .map(|(n, r)| Block {
+            n: n + 1,
+            insert_at: r.list.and_then(|id| list_ends.get(&id).copied()).unwrap_or(r.end),
+            tag: r.tag,
+            text: r.text,
+            start: r.start,
+            end: r.end,
+            open_end: r.open_end,
+        })
+        .collect()
+}
+
+/// `[n] text` lines (the `{paragraphs}` placeholder).
+pub fn format_paragraphs(blocks: &[Block]) -> String {
+    blocks.iter().map(|b| format!("[{}] {}", b.n, b.text)).collect::<Vec<_>>().join("\n")
+}
+
+pub fn chapter_title(html: &str, fallback: &str) -> String {
+    static TITLE: OnceLock<Regex> = OnceLock::new();
+    static HEADING: OnceLock<Regex> = OnceLock::new();
+    let mut title = rx(&TITLE, r"(?is)<title[^>]*>(.*?)</title>")
+        .captures(html)
+        .map(|c| tag_text(&c[1]))
+        .unwrap_or_default();
+    if title.is_empty() {
+        title = rx(&HEADING, r"(?is)<h[1-3][^>]*>(.*?)</h[1-3]>")
+            .captures(html)
+            .map(|c| tag_text(&c[1]))
+            .unwrap_or_default();
+    }
+    if title.is_empty() {
+        fallback.to_string()
+    } else {
+        title
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Injection and strip (string level)
+// ---------------------------------------------------------------------------------------------
+
+pub const BOOK_WRAPPER_OPEN: &str = "<div class=\"glx-book\" data-glx=\"book\">";
+const BOOK_WRAPPER_CLOSE: &str = "</div>";
+
+fn figure_re() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    rx(&CELL, r#"(?is)<figure\b[^>]*\bdata-glx\s*=\s*["']img["'][^>]*>.*?</figure>"#)
+}
+
+fn audio_re() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    rx(&CELL, r#"(?is)<audio\b[^>]*\bdata-glx\s*=\s*["']audio["'][^>]*>.*?</audio>"#)
+}
+
+fn body_close_re() -> &'static Regex {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    rx(&CELL, r"(?i)</body\s*>")
+}
+
+pub fn figure_html(src: &str) -> String {
+    format!(
+        "<figure class=\"glx-figure\" data-glx=\"img\"><img class=\"glx-illustration\" src=\"{}\" alt=\"\"/></figure>",
+        src.replace('"', "%22")
+    )
+}
+
+fn strip_book_wrapper(text: &str) -> String {
+    let Some(start) = text.find(BOOK_WRAPPER_OPEN) else {
+        return text.to_string();
+    };
+    let mut t = text.to_string();
+    if let Some(last) = body_close_re().find_iter(&t[start..]).last() {
+        let end = start + last.start();
+        if end >= BOOK_WRAPPER_CLOSE.len() && t[..end].ends_with(BOOK_WRAPPER_CLOSE) {
+            t.replace_range(end - BOOK_WRAPPER_CLOSE.len()..end, "");
+        }
+    }
+    t.replace_range(start..start + BOOK_WRAPPER_OPEN.len(), "");
+    t
+}
+
+fn strip_start_tag(tag: &str) -> String {
+    let marked: Vec<String> = get_attr(tag, "data-glx-cls")
+        .map(|v| v.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+    let mut text = tag.to_string();
+    if let Some((ws, _, _, end)) = attr_span(&text, "data-glx-cls") {
+        text.replace_range(ws..end, "");
+    }
+    if marked.is_empty() {
+        return text;
+    }
+    if let Some((ws, vs, ve, end)) = attr_span(&text, "class") {
+        let kept: Vec<&str> = text[vs..ve].split_whitespace().filter(|c| !marked.iter().any(|m| m == c)).collect();
+        if kept.is_empty() {
+            text.replace_range(ws..end, "");
+        } else {
+            let joined = kept.join(" ");
+            text.replace_range(vs..ve, &joined);
+        }
+    }
+    text
+}
+
+/// `html` without anything Glossarion inserted: every `[data-glx="img"]` figure, the narration
+/// player, the `glx-book` wrapper, and each class named in a `data-glx-cls` attribute.
+pub fn strip_injections(html: &str) -> String {
+    static MARKED: OnceLock<Regex> = OnceLock::new();
+    let text = figure_re().replace_all(html, "");
+    let text = audio_re().replace_all(&text, "");
+    let text = strip_book_wrapper(&text);
+    rx(&MARKED, r"(?s)<[A-Za-z][A-Za-z0-9]*\b[^>]*\sdata-glx-cls\s*=[^>]*>")
+        .replace_all(&text, |c: &regex::Captures| strip_start_tag(&c[0]))
+        .into_owned()
+}
+
+pub fn has_injections(html: &str) -> bool {
+    figure_re().is_match(html) || audio_re().is_match(html) || html.contains("data-glx-cls") || html.contains(BOOK_WRAPPER_OPEN)
+}
+
+/// `html` with its body content inside the `glx-book` wrapper.
+pub fn wrap_book_body(html: &str) -> String {
+    if html.contains(BOOK_WRAPPER_OPEN) {
+        return html.to_string();
+    }
+    static BODY: OnceLock<Regex> = OnceLock::new();
+    let body = rx(&BODY, r"(?i)<body\b[^>]*>").find(html);
+    let close = body_close_re().find_iter(html).last();
+    match (body, close) {
+        (Some(b), Some(c)) if c.start() >= b.end() => format!(
+            "{}{BOOK_WRAPPER_OPEN}{}{BOOK_WRAPPER_CLOSE}{}",
+            &html[..b.end()],
+            &html[b.end()..c.start()],
+            &html[c.start()..]
+        ),
+        _ => html.to_string(),
+    }
+}
+
+/// Insert the figures (`(offset, src)`, in order) into `html` (already stripped).
+pub fn apply_plan(html: &str, images: &[(usize, String)], book_class: bool) -> String {
+    let mut by_offset: Vec<(usize, String)> = Vec::new();
+    for (offset, src) in images {
+        match by_offset.iter_mut().find(|(o, _)| o == offset) {
+            Some((_, figs)) => figs.push_str(&figure_html(src)),
+            None => by_offset.push((*offset, figure_html(src))),
+        }
+    }
+    by_offset.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = html.to_string();
+    for (offset, figs) in by_offset {
+        out.insert_str(offset.min(out.len()), &figs);
+    }
+    if book_class {
+        out = wrap_book_body(&out);
+    }
+    out
+}
+
+pub fn replace_image_src(html: &str, old_src: &str, new_src: &str) -> String {
+    html.replace(&format!("src=\"{old_src}\""), &format!("src=\"{new_src}\""))
+}
+
+pub fn remove_figure(html: &str, src: &str) -> String {
+    let pattern = format!(
+        r#"(?is)<figure\b[^>]*\bdata-glx\s*=\s*["']img["'][^>]*>\s*<img\b[^>]*src="{}"[^>]*>\s*</figure>"#,
+        regex::escape(src)
+    );
+    match Regex::new(&pattern) {
+        Ok(re) => re.replacen(html, 1, "").into_owned(),
+        Err(_) => html.to_string(),
+    }
+}
+
+/// `html` (rebuilt from the stripped original) with the original's narration player put back.
+pub fn carry_audio(original: &str, html: &str) -> String {
+    let Some(m) = audio_re().find(original) else {
+        return html.to_string();
+    };
+    let tag = m.as_str().to_string();
+    if get_attr(&tag, "src").is_none() {
+        return html.to_string();
+    }
+    let text = audio_re().replace_all(html, "").into_owned();
+    let at = match text.find(BOOK_WRAPPER_OPEN) {
+        Some(w) => w + BOOK_WRAPPER_OPEN.len(),
+        None => {
+            static BODY: OnceLock<Regex> = OnceLock::new();
+            rx(&BODY, r"(?i)<body\b[^>]*>").find(&text).map(|b| b.end()).unwrap_or(0)
+        }
+    };
+    format!("{}{}{}", &text[..at], tag, &text[at..])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plans
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlannedImage {
+    pub after_paragraph: i64,
+    pub quote: String,
+    pub characters: Vec<String>,
+    pub prompt: String,
+    /// name in the plan -> glossary display name
+    pub matched: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Plan {
+    pub images: Vec<PlannedImage>,
+    pub warnings: Vec<String>,
+}
+
+/// The first JSON object in a model reply (code fences and leading prose tolerated).
+pub fn extract_json_object(text: &str) -> Result<Map<String, Value>> {
+    static FENCE: OnceLock<Regex> = OnceLock::new();
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(c) = rx(&FENCE, r"(?is)```(?:json)?\s*\n?(.*?)```").captures(text) {
+        candidates.push(c.get(1).map(|m| m.as_str()).unwrap_or(""));
+    }
+    candidates.push(text);
+    for candidate in candidates {
+        let mut from = 0;
+        while let Some(p) = candidate[from..].find('{') {
+            let pos = from + p;
+            let mut stream = serde_json::Deserializer::from_str(&candidate[pos..]).into_iter::<Value>();
+            if let Some(Ok(Value::Object(m))) = stream.next() {
+                return Ok(m);
+            }
+            from = pos + 1;
+        }
+    }
+    Err(anyhow!("plan was not JSON"))
+}
+
+fn plan_int(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().trim_matches(|c: char| c == '[' || c == ']').parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn value_text(v: Option<&Value>) -> String {
+    match v {
+        Some(v) if truthy(v) => norm_space(&py_str(v)),
+        _ => String::new(),
+    }
+}
+
+/// The glossary name of a planned character: exact, then case-insensitive.
+pub fn match_name(name: &str, glossary_names: &[(String, String)]) -> Option<String> {
+    let name = norm_space(name);
+    if name.is_empty() || glossary_names.is_empty() {
+        return None;
+    }
+    if let Some((_, d)) = glossary_names.iter().find(|(k, _)| *k == name) {
+        return Some(d.clone());
+    }
+    let folded = fold(&name);
+    glossary_names.iter().find(|(k, _)| fold(k) == folded).map(|(_, d)| d.clone())
+}
+
+/// A planner reply as a [`Plan`]: images capped at `max_images`, entries without a prompt dropped.
+/// Style classes are dropped (no class is offered: `{css_classes}` is empty).
+pub fn parse_plan(text: &str, max_images: usize, glossary_names: &[(String, String)]) -> Result<Plan> {
+    let data = extract_json_object(text)?;
+    let mut plan = Plan::default();
+    if let Some(Value::Array(items)) = data.get("images") {
+        for item in items {
+            let Some(obj) = item.as_object() else { continue };
+            let prompt = value_text(obj.get("prompt"));
+            if prompt.is_empty() {
+                plan.warnings.push("dropped an image without a prompt".into());
+                continue;
+            }
+            let number = plan_int(obj.get("after_paragraph")).unwrap_or(0);
+            let raw: Vec<String> = match obj.get("characters") {
+                Some(Value::String(s)) => s.split(|c: char| c == ',' || c == ';').map(String::from).collect(),
+                Some(Value::Array(a)) => a.iter().map(|x| if truthy(x) { py_str(x) } else { String::new() }).collect(),
+                _ => Vec::new(),
+            };
+            let mut chars: Vec<String> = Vec::new();
+            for name in raw {
+                let name = norm_space(&name);
+                if !name.is_empty() && !chars.contains(&name) {
+                    chars.push(name);
+                }
+            }
+            let matched = chars
+                .iter()
+                .filter_map(|n| match_name(n, glossary_names).map(|hit| (n.clone(), hit)))
+                .collect();
+            plan.images.push(PlannedImage {
+                after_paragraph: number,
+                quote: value_text(obj.get("quote")),
+                characters: chars,
+                prompt,
+                matched,
+            });
+        }
+    }
+    if plan.images.len() > max_images {
+        plan.warnings.push(format!("kept {max_images} of {} images", plan.images.len()));
+        plan.images.truncate(max_images);
+    }
+    if let Some(Value::Array(items)) = data.get("classes") {
+        for item in items {
+            let Some(obj) = item.as_object() else { continue };
+            let name = obj.get("class").map(py_str).unwrap_or_default();
+            let name = name.trim().trim_start_matches('.').to_string();
+            if name.is_empty() || plan_int(obj.get("paragraph")).is_none() {
+                continue;
+            }
+            plan.warnings.push(format!("dropped unknown class '{name}'"));
+        }
+    }
+    Ok(plan)
+}
+
+/// One plan from per-chunk plans: images sorted by paragraph, capped.
+pub fn merge_plans(plans: Vec<Plan>, max_images: usize) -> Plan {
+    let mut merged = Plan::default();
+    for p in plans {
+        merged.images.extend(p.images);
+        merged.warnings.extend(p.warnings);
+    }
+    merged.images.sort_by_key(|i| i.after_paragraph);
+    merged.images.truncate(max_images);
+    merged
+}
+
+/// Consecutive runs of blocks whose `[n] text` lines fit `budget` tokens (minus `overhead`); a
+/// block is never split. `budget` 0 = one chunk.
+pub fn chunk_blocks(blocks: &[Block], budget: usize, overhead: usize) -> Vec<Vec<Block>> {
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    if budget == 0 {
+        return vec![blocks.to_vec()];
+    }
+    let room = budget.saturating_sub(overhead).max(1);
+    let mut chunks = Vec::new();
+    let mut current: Vec<Block> = Vec::new();
+    let mut used = 0usize;
+    for b in blocks {
+        let cost = crate::chunker::count_tokens(&format!("[{}] {}\n", b.n, b.text)).max(1);
+        if !current.is_empty() && used + cost > room {
+            chunks.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.push(b.clone());
+        used += cost;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// `{images_per_chapter}` of one chunk: its share of the chapter's images (rounded up).
+pub fn chunk_image_share(max_images: usize, chunk_len: usize, total_len: usize) -> usize {
+    if total_len == 0 || max_images == 0 {
+        return 0;
+    }
+    max_images.min((max_images * chunk_len).div_ceil(total_len))
+}
+
+/// `[(prompt, chunk, images for the chunk)]`: the whole chapter when it fits `budget` tokens, else
+/// block-aligned chunks (global paragraph numbers, each with its share of the pictures).
+pub fn build_planner_prompts(
+    s: &Settings,
+    blocks: &[Block],
+    title: &str,
+    names: &[String],
+    budget: usize,
+    per_chapter: usize,
+) -> Vec<(String, Vec<Block>, usize)> {
+    let fill = |count: usize, paragraphs: String| {
+        fill_placeholders(
+            &s.planner_prompt,
+            &[
+                ("images_per_chapter", count.to_string()),
+                ("character_names", names.join("\n")),
+                ("image_subjects", s.subjects_text()),
+                ("css_classes", String::new()),
+                ("chapter_title", title.to_string()),
+                ("paragraphs", paragraphs),
+            ],
+            &LINE_DROP_PLACEHOLDERS,
+        )
+    };
+    let overhead = crate::chunker::count_tokens(&fill(per_chapter, String::new()));
+    let chunks = chunk_blocks(blocks, budget, overhead);
+    let single = chunks.len() == 1;
+    chunks
+        .into_iter()
+        .map(|chunk| {
+            let share = if single {
+                per_chapter
+            } else {
+                chunk_image_share(per_chapter, chunk.len(), blocks.len())
+            };
+            (fill(share, format_paragraphs(&chunk)), chunk, share)
+        })
+        .collect()
+}
+
+fn norm_match(text: &str) -> String {
+    let mapped: String = text
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    norm_space(&mapped)
+}
+
+/// Python `difflib.SequenceMatcher(None, a, b).ratio()`.
+pub fn seq_ratio(a: &str, b: &str) -> f64 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let total = a.len() + b.len();
+    if total == 0 {
+        return 1.0;
+    }
+    fn longest(a: &[char], b: &[char], alo: usize, ahi: usize, blo: usize, bhi: usize) -> (usize, usize, usize) {
+        let (mut bi, mut bj, mut bk) = (alo, blo, 0usize);
+        let mut prev = vec![0usize; bhi - blo + 1];
+        for i in alo..ahi {
+            let mut cur = vec![0usize; bhi - blo + 1];
+            for j in blo..bhi {
+                if a[i] == b[j] {
+                    let k = prev[j - blo] + 1;
+                    cur[j - blo + 1] = k;
+                    if k > bk {
+                        bi = i + 1 - k;
+                        bj = j + 1 - k;
+                        bk = k;
+                    }
+                }
+            }
+            prev = cur;
+        }
+        (bi, bj, bk)
+    }
+    let mut matches = 0usize;
+    let mut queue = vec![(0usize, a.len(), 0usize, b.len())];
+    while let Some((alo, ahi, blo, bhi)) = queue.pop() {
+        if alo >= ahi || blo >= bhi {
+            continue;
+        }
+        let (i, j, k) = longest(&a, &b, alo, ahi, blo, bhi);
+        if k == 0 {
+            continue;
+        }
+        matches += k;
+        queue.push((alo, i, blo, j));
+        queue.push((i + k, ahi, j + k, bhi));
+    }
+    2.0 * matches as f64 / total as f64
+}
+
+/// The block a plan item means: block `number` when its text starts with `quote` (or nearly),
+/// else the block whose start best matches `quote`; None if none reaches the threshold.
+pub fn locate_block<'a>(blocks: &'a [Block], number: i64, quote: &str) -> Option<&'a Block> {
+    const THRESHOLD: f64 = 0.8;
+    let by_number = |n: i64| blocks.iter().find(|b| b.n as i64 == n);
+    let wanted = norm_match(quote);
+    if wanted.is_empty() {
+        return by_number(number);
+    }
+    let wanted_len = wanted.chars().count();
+    let score = |b: &Block| -> f64 {
+        let text = norm_match(&b.text);
+        if text.starts_with(&wanted) {
+            return 1.0;
+        }
+        let head: String = text.chars().take(wanted_len).collect();
+        let mut ratio = if head.is_empty() { 0.0 } else { seq_ratio(&head, &wanted) };
+        if ratio < THRESHOLD && text.contains(&wanted) {
+            ratio = ratio.max(THRESHOLD);
+        }
+        ratio
+    };
+    if let Some(b) = by_number(number) {
+        if score(b) >= THRESHOLD {
+            return Some(b);
+        }
+    }
+    let mut best: Option<&Block> = None;
+    let mut best_score = 0.0;
+    for c in blocks {
+        let v = score(c);
+        let closer = best
+            .map(|b| (c.n as i64 - number).abs() < (b.n as i64 - number).abs())
+            .unwrap_or(false);
+        if v > best_score || (v == best_score && closer) {
+            best = Some(c);
+            best_score = v;
+        }
+    }
+    if best_score >= THRESHOLD {
+        best
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Glossary characters
+// ---------------------------------------------------------------------------------------------
+
+/// A glossary row as Interactive Images reads it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GEntry {
+    pub kind: String,
+    pub translated: String,
+    pub raw: String,
+    pub aliases: Vec<String>,
+    pub gender: String,
+    pub description: String,
+}
+
+impl GEntry {
+    pub fn from_term(t: &GlossaryTerm) -> Self {
+        Self {
+            kind: t.category.trim().to_lowercase(),
+            translated: t.translation.clone(),
+            raw: t.source.clone(),
+            aliases: t.aliases.clone(),
+            gender: t.gender.clone(),
+            description: t.note.clone(),
+        }
+    }
+
+    fn display(&self) -> String {
+        let t = norm_space(&self.translated);
+        if t.is_empty() {
+            norm_space(&self.raw)
+        } else {
+            t
+        }
+    }
+
+    fn is_character_row(&self) -> bool {
+        self.kind.is_empty() || self.kind.starts_with("char")
+    }
+}
+
+fn type_names(types: &[String]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for t in types {
+        let t = t.trim().to_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        names.insert(t.clone());
+        names.insert(match t.strip_suffix('s') {
+            Some(s) => s.to_string(),
+            None => format!("{t}s"),
+        });
+    }
+    names
+}
+
+/// The Emergency Glossary Compliance entry-type filter (Characters / All / Custom).
+pub fn entry_type_allowed(kind: &str, mode: &str, custom_types: &[String]) -> bool {
+    let kind = kind.trim().to_lowercase();
+    match mode.trim().to_lowercase().as_str() {
+        "all" => true,
+        "custom" if !custom_types.is_empty() => type_names(custom_types).contains(&kind),
+        _ => kind == "character",
+    }
+}
+
+/// The number of letters in `text`.
+pub fn entry_letters(text: &str) -> usize {
+    text.chars().filter(|c| c.is_alphabetic()).count()
+}
+
+pub fn character_entries<'a>(entries: &'a [GEntry], name: &str) -> Vec<&'a GEntry> {
+    let folded = fold(&norm_space(name));
+    entries
+        .iter()
+        .filter(|e| {
+            std::iter::once(&e.translated)
+                .chain(std::iter::once(&e.raw))
+                .chain(e.aliases.iter())
+                .map(|s| norm_space(s))
+                .any(|s| !s.is_empty() && fold(&s) == folded)
+        })
+        .collect()
+}
+
+/// The characters of `references.json` that the glossary does not have under any spelling.
+pub fn hand_added_names(refs: &References, entries: &[GEntry]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (name, _) in &refs.characters {
+        let name = norm_space(name);
+        if !name.is_empty()
+            && character_entries(entries, &name).is_empty()
+            && out.iter().all(|o| fold(o) != fold(&name))
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// `{spelling: display name}` (ordered): the translated name is the display name; the raw name and
+/// aliases point at it. Character rows first; hand-added characters map to themselves.
+pub fn glossary_name_map(entries: &[GEntry], refs: &References) -> Vec<(String, String)> {
+    let mut names: Vec<(String, String)> = Vec::new();
+    let add = |k: String, v: String, names: &mut Vec<(String, String)>| {
+        if !k.is_empty() && !names.iter().any(|(x, _)| *x == k) {
+            names.push((k, v));
+        }
+    };
+    for n in hand_added_names(refs, entries) {
+        add(n.clone(), n, &mut names);
+    }
+    let mut ordered: Vec<&GEntry> = entries.iter().collect();
+    ordered.sort_by_key(|e| if e.kind.starts_with("char") { 0 } else { 1 });
+    for e in ordered {
+        let display = e.display();
+        if display.is_empty() {
+            continue;
+        }
+        for spelling in std::iter::once(&e.translated).chain(std::iter::once(&e.raw)).chain(e.aliases.iter()) {
+            add(norm_space(spelling), display.clone(), &mut names);
+        }
+    }
+    names
+}
+
+/// Display names of the glossary's characters (`{character_names}`), then the hand-added ones.
+pub fn character_names(entries: &[GEntry], refs: &References) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in entries {
+        if !e.is_character_row() {
+            continue;
+        }
+        let n = e.display();
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    for n in hand_added_names(refs, entries) {
+        if !out.iter().any(|o| fold(o) == fold(&n)) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The glossary entries the Which Characters filter selects (entry types, minimum letters), in
+/// glossary order, each once, no cap.
+pub fn filtered_glossary_characters(entries: &[GEntry], s: &Settings) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for e in entries {
+        let kind = if e.kind.trim().is_empty() { "character".to_string() } else { e.kind.trim().to_lowercase() };
+        if !entry_type_allowed(&kind, &s.reference_mode, &s.reference_custom_types) {
+            continue;
+        }
+        let name = e.display();
+        if name.is_empty() || seen.contains(&fold(&name)) || entry_letters(&name) < s.reference_min_chars {
+            continue;
+        }
+        seen.insert(fold(&name));
+        names.push(name);
+    }
+    names
+}
+
+/// The characters a chapter can mention: the filter's glossary characters, then the hand-added ones.
+pub fn selected_characters(entries: &[GEntry], s: &Settings, refs: &References) -> Vec<String> {
+    let mut names = filtered_glossary_characters(entries, s);
+    let folded: HashSet<String> = names.iter().map(|n| fold(n)).collect();
+    for n in hand_added_names(refs, entries) {
+        if !folded.contains(&fold(&n)) {
+            names.push(n);
+        }
+    }
+    names
+}
+
+/// The characters that get a profile and a reference picture: at most
+/// `interactive_images_reference_max_characters` of them (0 = no cap).
+pub fn selected_reference_characters(entries: &[GEntry], s: &Settings, refs: &References) -> Vec<String> {
+    let mut names = selected_characters(entries, s, refs);
+    if s.reference_max_characters > 0 {
+        names.truncate(s.reference_max_characters);
+    }
+    names
+}
+
+/// How the translated text mentions `name`: its full name, the glossary's aliases, and each name
+/// part of at least three letters that no other glossary entry shares.
+pub fn character_spellings(entries: &[GEntry], name: &str) -> Vec<String> {
+    let found = character_entries(entries, name);
+    let full = norm_space(name);
+    let mut spellings = vec![full.clone()];
+    for e in &found {
+        for alias in &e.aliases {
+            let alias = norm_space(alias);
+            if !alias.is_empty() && entry_letters(&alias) >= 1 && !spellings.contains(&alias) {
+                spellings.push(alias);
+            }
+        }
+    }
+    let split = |t: &str| -> Vec<String> {
+        norm_space(t).split(|c: char| c.is_whitespace() || c == '-').filter(|p| !p.is_empty()).map(String::from).collect()
+    };
+    let mut taken: HashSet<String> = HashSet::new();
+    for e in entries {
+        if found.iter().any(|f| std::ptr::eq(*f, e)) {
+            continue;
+        }
+        for t in std::iter::once(&e.translated).chain(e.aliases.iter()) {
+            for p in split(t) {
+                if entry_letters(&p) >= 3 {
+                    taken.insert(fold(&p));
+                }
+            }
+        }
+    }
+    let parts = split(&full);
+    if parts.len() > 1 {
+        for p in parts {
+            if entry_letters(&p) >= 3 && !taken.contains(&fold(&p)) && !spellings.contains(&p) {
+                spellings.push(p);
+            }
+        }
+    }
+    spellings.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Finds any of a character's spellings in text, case-insensitively: a spelling with Latin letters
+/// must be a whole word ("Mira" is not in "Mirage"); one in another script matches anywhere.
+pub struct NamePattern {
+    spellings: Vec<(Regex, bool)>,
+}
+
+impl NamePattern {
+    pub fn new(spellings: &[String]) -> Option<Self> {
+        let mut uniq: Vec<&String> = spellings.iter().filter(|s| !s.is_empty()).collect();
+        uniq.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
+        uniq.dedup();
+        let list: Vec<(Regex, bool)> = uniq
+            .into_iter()
+            .filter_map(|s| {
+                let latin = s.chars().any(|c| c.is_alphabetic() && (c as u32) < 0x250);
+                Regex::new(&format!("(?i){}", regex::escape(s))).ok().map(|r| (r, latin))
+            })
+            .collect();
+        (!list.is_empty()).then_some(Self { spellings: list })
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        self.spellings.iter().any(|(re, whole)| {
+            if !whole {
+                return re.is_match(text);
+            }
+            let mut start = 0;
+            while start <= text.len() {
+                let Some(m) = re.find_at(text, start) else { return false };
+                let before = text[..m.start()].chars().next_back().map_or(true, |c| !is_word_char(c));
+                let after = text[m.end()..].chars().next().map_or(true, |c| !is_word_char(c));
+                if before && after {
+                    return true;
+                }
+                start = m.start() + text[m.start()..].chars().next().map_or(1, |c| c.len_utf8());
+            }
+            false
+        })
+    }
+}
+
+/// Which of a set of characters a text mentions.
+pub struct MentionMatcher {
+    names: Vec<String>,
+    patterns: Vec<Option<NamePattern>>,
+}
+
+impl MentionMatcher {
+    pub fn new(entries: &[GEntry], names: &[String]) -> Self {
+        Self {
+            names: names.to_vec(),
+            patterns: names.iter().map(|n| NamePattern::new(&character_spellings(entries, n))).collect(),
+        }
+    }
+
+    pub fn mentioned(&self, text: &str) -> Vec<String> {
+        self.names
+            .iter()
+            .zip(self.patterns.iter())
+            .filter(|(_, p)| p.as_ref().map(|p| p.is_match(text)).unwrap_or(false))
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+}
+
+/// Auto pictures per chapter: the number of distinct characters mentioned, at most `limit`.
+pub fn auto_image_count(mentioned: &[String], limit: usize) -> usize {
+    mentioned.len().min(limit)
+}
+
+/// `{name: [paragraph]}`: each character's first `max_passages` paragraphs (reading order) that
+/// mention one of its spellings; with a token `budget` a character stops taking paragraphs once
+/// their tokens reach it (it keeps at least one).
+pub fn find_passages<I: IntoIterator<Item = String>>(
+    chapter_htmls: I,
+    spellings_by_name: &[(String, Vec<String>)],
+    max_passages: usize,
+    budget: usize,
+) -> HashMap<String, Vec<String>> {
+    let patterns: Vec<(String, NamePattern)> = spellings_by_name
+        .iter()
+        .filter_map(|(n, sp)| NamePattern::new(sp).map(|p| (n.clone(), p)))
+        .collect();
+    let mut found: HashMap<String, Vec<String>> =
+        spellings_by_name.iter().map(|(n, _)| (n.clone(), Vec::new())).collect();
+    let mut used: HashMap<String, usize> = HashMap::new();
+    let mut full: HashSet<String> = HashSet::new();
+    let limit = max_passages.max(1);
+    'chapters: for html in chapter_htmls {
+        if full.len() >= patterns.len() {
+            break;
+        }
+        for block in number_blocks(&strip_injections(&html)) {
+            for (name, pattern) in &patterns {
+                if full.contains(name) || !pattern.is_match(&block.text) {
+                    continue;
+                }
+                let list = found.entry(name.clone()).or_default();
+                let cost = if budget > 0 { crate::chunker::count_tokens(&block.text) } else { 0 };
+                let spent = used.entry(name.clone()).or_insert(0);
+                if !list.is_empty() && budget > 0 && *spent + cost > budget {
+                    full.insert(name.clone());
+                    continue;
+                }
+                list.push(block.text.clone());
+                *spent += cost;
+                if list.len() >= limit {
+                    full.insert(name.clone());
+                }
+            }
+            if full.len() >= patterns.len() {
+                break 'chapters;
+            }
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gender (the glossary's gender column, only when it is confident)
+// ---------------------------------------------------------------------------------------------
+
+fn gender_class(value: &str) -> &'static str {
+    let g = value.trim().to_lowercase();
+    let g = match g.as_str() {
+        "m" | "man" | "boy" | "masc" | "masculine" => "male",
+        "f" | "woman" | "girl" | "fem" | "feminine" => "female",
+        other => other,
+    };
+    match g {
+        "" | "unknown" | "n/a" | "na" | "none" | "-" | "empty" => "",
+        "male" => "male",
+        "female" => "female",
+        _ => "other",
+    }
+}
+
+/// `{display name: male | female}` for the glossary's characters whose gender is confident: the
+/// gender cells of every row of that character agree on one binary gender.
+pub fn character_genders(entries: &[GEntry]) -> HashMap<String, String> {
+    let mut rows: Vec<(String, HashSet<&'static str>)> = Vec::new();
+    for e in entries {
+        if !e.is_character_row() {
+            continue;
+        }
+        let name = e.display();
+        if name.is_empty() {
+            continue;
+        }
+        let class = gender_class(&e.gender);
+        match rows.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, set)) => {
+                if !class.is_empty() {
+                    set.insert(class);
+                }
+            }
+            None => {
+                let mut set = HashSet::new();
+                if !class.is_empty() {
+                    set.insert(class);
+                }
+                rows.push((name, set));
+            }
+        }
+    }
+    rows.into_iter()
+        .filter_map(|(name, set)| {
+            if set.len() == 1 && !set.contains("other") {
+                set.into_iter().next().map(|g| (name, g.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The character as the planner / image prompt lists it: the `character_gender` placeholder text
+/// when a gender is known and Include gender is on, else just the name.
+pub fn format_character(name: &str, gender: Option<&String>, s: &Settings) -> String {
+    let Some(gender) = gender.filter(|g| !g.is_empty()) else {
+        return name.to_string();
+    };
+    if !s.include_gender {
+        return name.to_string();
+    }
+    let fmt = s.placeholder_text("character_gender");
+    let label = s.placeholder_text(&format!("gender_{gender}"));
+    if fmt.trim().is_empty() || label.trim().is_empty() {
+        return name.to_string();
+    }
+    fill_placeholders(&fmt, &[("name", name.to_string()), ("gender", label)], &[])
+}
+
+/// One glossary line: the `glossary_entry_line` text; an entry without a description is its name.
+pub fn glossary_entry_line(name: &str, description: &str, s: &Settings) -> String {
+    let template = s.placeholder_text("glossary_entry_line");
+    if template.trim().is_empty() {
+        return String::new();
+    }
+    let description = norm_space(description);
+    if description.is_empty() {
+        name.to_string()
+    } else {
+        fill_placeholders(&template, &[("name", name.to_string()), ("description", description)], &[])
+    }
+}
+
+/// `{glossary_entries}`: one line per glossary entry this picture needs (a pictured character, or
+/// a translated name that appears as a whole word in the scene prompt).
+pub fn relevant_glossary_entries_text(entries: &[GEntry], scene: &[String], scene_prompt: &str, s: &Settings) -> String {
+    if s.placeholder_text("glossary_entry_line").trim().is_empty() {
+        return String::new();
+    }
+    let wanted: HashSet<String> = scene.iter().map(|n| fold(&norm_space(n))).filter(|n| !n.is_empty()).collect();
+    let mut lines = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for e in entries {
+        let translated = norm_space(&e.translated);
+        let raw = norm_space(&e.raw);
+        let display = if translated.is_empty() { raw.clone() } else { translated.clone() };
+        if display.is_empty() || seen.contains(&fold(&display)) {
+            continue;
+        }
+        let mut relevant = [&translated, &raw].iter().any(|x| !x.is_empty() && wanted.contains(&fold(x)));
+        if !relevant && !translated.is_empty() {
+            relevant = NamePattern { spellings: Regex::new(&format!("(?i){}", regex::escape(&translated)))
+                .map(|r| vec![(r, true)])
+                .unwrap_or_default() }
+            .is_match(scene_prompt);
+        }
+        if !relevant {
+            continue;
+        }
+        seen.insert(fold(&display));
+        lines.push(glossary_entry_line(&display, &e.description, s));
+    }
+    lines.join("\n")
+}
+
+/// `{glossary_entry}`: the character's glossary line (the entry with a description wins).
+pub fn character_entry_text(entries: &[GEntry], name: &str, s: &Settings) -> String {
+    let found = character_entries(entries, name);
+    let Some(first) = found.first() else {
+        return String::new();
+    };
+    let entry = found.iter().find(|e| !norm_space(&e.description).is_empty()).unwrap_or(first);
+    glossary_entry_line(name, &entry.description, s)
+}
+
+/// `{gender}` of the profile prompt: the `gender_line` text for a confident gender, else ''.
+pub fn gender_line_text(gender: Option<&String>, s: &Settings) -> String {
+    let Some(gender) = gender.filter(|g| !g.is_empty()) else {
+        return String::new();
+    };
+    if !s.include_gender {
+        return String::new();
+    }
+    let template = s.placeholder_text("gender_line");
+    let word = s.placeholder_text(&format!("gender_{gender}"));
+    if template.trim().is_empty() || word.trim().is_empty() {
+        return String::new();
+    }
+    fill_placeholders(&template, &[("gender", word)], &[])
+}
+
+pub fn profile_request_text(s: &Settings, name: &str, entry_text: &str, gender_text: &str, passages: &[String]) -> String {
+    fill_placeholders(
+        &s.profile_prompt,
+        &[
+            ("character_name", name.to_string()),
+            ("glossary_entry", entry_text.to_string()),
+            ("gender", gender_text.to_string()),
+            ("passages", passages.join("\n")),
+        ],
+        &LINE_DROP_PLACEHOLDERS,
+    )
+}
+
+/// `{reference_list}`: one line per attached reference from the reference line text.
+pub fn reference_list_text(picked: &[(Option<String>, String)], line_template: &str, style_label: &str) -> String {
+    picked
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            fill_placeholders(
+                line_template,
+                &[("n", (i + 1).to_string()), ("name", name.clone().unwrap_or_else(|| style_label.to_string()))],
+                &[],
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn reference_request_text(
+    s: &Settings,
+    name: &str,
+    entry_text: &str,
+    profile: &str,
+    picked: &[(Option<String>, String)],
+) -> String {
+    let mut drop: Vec<&str> = LINE_DROP_PLACEHOLDERS.to_vec();
+    drop.push("reference_list");
+    fill_placeholders(
+        &s.reference_prompt,
+        &[
+            ("art_style", s.art_style.clone()),
+            ("character_name", name.to_string()),
+            ("glossary_entry", entry_text.to_string()),
+            ("character_profile", profile.trim().to_string()),
+            (
+                "reference_list",
+                reference_list_text(picked, &s.reference_line, &s.placeholder_text("style_reference")),
+            ),
+        ],
+        &drop,
+    )
+}
+
+/// `{character_profiles}`: one line per pictured character that has a profile.
+pub fn character_profiles_text(refs: &References, scene: &[String], s: &Settings) -> String {
+    let template = s.placeholder_text("character_profile_line");
+    if template.trim().is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    let mut seen = HashSet::new();
+    for name in scene {
+        let key = fold(&norm_space(name));
+        let text = refs.profile_text(name);
+        if key.is_empty() || seen.contains(&key) || text.is_empty() {
+            continue;
+        }
+        seen.insert(key);
+        lines.push(fill_placeholders(&template, &[("name", norm_space(name)), ("profile", text)], &[]));
+    }
+    lines.join("\n")
+}
+
+/// The ratio of picture `index` (1-based) of the chapter at `position`: the fixed ratio, or with
+/// Auto one of the ticked ratios picked from a hash of `position:index` ('' = send no ratio).
+pub fn pick_aspect_ratio(s: &Settings, position: usize, index: usize) -> String {
+    if s.aspect_ratio != "auto" {
+        return if ASPECT_CHOICES.contains(&s.aspect_ratio.as_str()) { s.aspect_ratio.clone() } else { String::new() };
+    }
+    if s.aspect_choices.is_empty() {
+        return String::new();
+    }
+    let digest = Sha256::digest(format!("{position}:{index}").as_bytes());
+    let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize;
+    s.aspect_choices[n % s.aspect_choices.len()].clone()
+}
+
+/// How many reference images `model` takes (None = no known limit).
+pub fn reference_limit(model: &str) -> Option<usize> {
+    let m = model.to_lowercase();
+    static DALLE3: OnceLock<Regex> = OnceLock::new();
+    static DALLE2: OnceLock<Regex> = OnceLock::new();
+    static GEMINI: OnceLock<Regex> = OnceLock::new();
+    if rx(&DALLE3, r"dall-?e-?3").is_match(&m) {
+        Some(0)
+    } else if rx(&DALLE2, r"dall-?e-?2").is_match(&m) || m.contains("gpt-image") {
+        Some(1)
+    } else if m.contains("imagen") {
+        Some(0)
+    } else if rx(&GEMINI, r"gemini.*image|nano-?banana").is_match(&m) {
+        Some(14)
+    } else {
+        None
+    }
+}
+
+pub fn effective_reference_count(model: &str, max_refs: usize) -> usize {
+    match reference_limit(model) {
+        Some(limit) => max_refs.min(limit),
+        None => max_refs,
+    }
+}
+
+/// `image` (the model draws pictures), `text_only` (a family known to answer in text only) or
+/// `unknown` (the run tries it with one real picture request).
+pub fn image_capability(model: &str) -> &'static str {
+    let v = model.trim().to_lowercase();
+    if v.is_empty() {
+        return "unknown";
+    }
+    if v.contains("image") || v.contains("nano-banana") || v.starts_with("authgpt/") || v.starts_with("authgem/") {
+        return "image";
+    }
+    static TEXT_ONLY: OnceLock<Regex> = OnceLock::new();
+    if rx(&TEXT_ONLY, r"(?:^|[/:])(?:deepseek|claude|llama|mistral|mixtral|codestral|qwen|kimi|glm|command|sonar|yi-)")
+        .is_match(&v)
+    {
+        return "text_only";
+    }
+    "unknown"
+}
+
+// ---------------------------------------------------------------------------------------------
+// References (`Interactive_Images/references.json`)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Profile {
+    pub text: String,
+    pub source: String,
+    pub updated: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct References {
+    pub characters: Vec<(String, Vec<String>)>,
+    pub style: Vec<String>,
+    pub profiles: Vec<(String, Profile)>,
+    pub generated: Vec<String>,
+    pub style_book: Option<String>,
+}
+
+fn string_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+fn lookup<'a, T>(list: &'a [(String, T)], name: &str) -> Option<usize> {
+    list.iter().position(|(k, _)| k == name).or_else(|| {
+        let f = fold(name);
+        list.iter().position(|(k, _)| fold(k) == f)
+    })
+}
+
+impl References {
+    pub fn load(output_dir: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(references_path(output_dir)) else {
+            return Self::default();
+        };
+        let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&text) else {
+            return Self::default();
+        };
+        let mut refs = Self::default();
+        if let Some(Value::Object(chars)) = data.get("characters") {
+            for (k, v) in chars {
+                if v.is_array() {
+                    refs.characters.push((k.clone(), string_list(Some(v))));
+                }
+            }
+        }
+        refs.style = string_list(data.get("style"));
+        refs.generated = string_list(data.get("generated"));
+        if let Some(Value::Object(profiles)) = data.get("profiles") {
+            for (k, v) in profiles {
+                let (text, source, updated) = match v {
+                    Value::String(s) => (s.clone(), String::new(), String::new()),
+                    Value::Object(o) => match o.get("text").and_then(|t| t.as_str()) {
+                        Some(t) => (
+                            t.to_string(),
+                            o.get("source").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            o.get("updated").map(|x| if truthy(x) { py_str(x) } else { String::new() }).unwrap_or_default(),
+                        ),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                let source = if source == "edited" { "edited" } else { "auto" }.to_string();
+                refs.profiles.push((k.clone(), Profile { text, source, updated }));
+            }
+        }
+        refs.style_book = data.get("style_book").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+        refs
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut chars = Map::new();
+        for (k, v) in &self.characters {
+            chars.insert(k.clone(), json!(v));
+        }
+        let mut profiles = Map::new();
+        for (k, p) in &self.profiles {
+            profiles.insert(k.clone(), json!({ "text": p.text, "source": p.source, "updated": p.updated }));
+        }
+        let mut out = json!({
+            "version": 1,
+            "characters": chars,
+            "style": self.style,
+            "profiles": profiles,
+            "generated": self.generated,
+        });
+        if let Some(sb) = &self.style_book {
+            out["style_book"] = json!(sb);
+        }
+        out
+    }
+
+    pub fn save(&self, output_dir: &Path) -> Result<()> {
+        write_json_atomic(&references_path(output_dir), &self.to_json())
+    }
+
+    pub fn profile_text(&self, name: &str) -> String {
+        lookup(&self.profiles, name).map(|i| self.profiles[i].1.text.trim().to_string()).unwrap_or_default()
+    }
+
+    pub fn set_profile(&mut self, name: &str, text: &str) {
+        let text = text.trim().to_string();
+        let updated = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let profile = Profile { text: text.clone(), source: "auto".into(), updated };
+        match lookup(&self.profiles, name) {
+            Some(i) if text.is_empty() => {
+                self.profiles.remove(i);
+            }
+            Some(i) => self.profiles[i].1 = profile,
+            None if !text.is_empty() => self.profiles.push((name.to_string(), profile)),
+            None => {}
+        }
+    }
+
+    /// `(user images, drawn images)` of a character.
+    pub fn character_images(&self, name: &str) -> (Vec<String>, Vec<String>) {
+        let paths = lookup(&self.characters, name).map(|i| self.characters[i].1.clone()).unwrap_or_default();
+        let (drawn, user): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| self.generated.contains(p));
+        (user, drawn)
+    }
+
+    /// File a picture Glossarion drew as one of `character`'s reference images.
+    pub fn add_generated_image(&mut self, output_dir: &Path, character: &str, data: &[u8], ext: &str) -> Result<String> {
+        let folder = interactive_dir(output_dir).join(REFERENCES_SUBFOLDER);
+        std::fs::create_dir_all(&folder)?;
+        let ext = format!(".{}", ext.trim_start_matches('.').to_lowercase());
+        let stem = safe_stem(character);
+        let mut k = 1;
+        while folder.join(format!("{stem}_{k}{ext}")).exists() {
+            k += 1;
+        }
+        let file = format!("{stem}_{k}{ext}");
+        std::fs::write(folder.join(&file), data)?;
+        let rel = format!("{REFERENCES_SUBFOLDER}/{file}");
+        match lookup(&self.characters, character) {
+            Some(i) => self.characters[i].1.push(rel.clone()),
+            None => self.characters.push((character.to_string(), vec![rel.clone()])),
+        }
+        self.generated.push(rel.clone());
+        Ok(rel)
+    }
+}
+
+fn safe_stem(text: &str) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    for c in text.trim().to_lowercase().chars() {
+        if c.is_alphanumeric() || c == '_' || c == '-' {
+            if gap {
+                out.push('_');
+                gap = false;
+            }
+            out.push(c);
+        } else {
+            gap = true;
+        }
+    }
+    if gap {
+        out.push('_');
+    }
+    let stem: String = out.trim_matches('_').chars().take(40).collect();
+    if stem.is_empty() {
+        "ref".into()
+    } else {
+        stem
+    }
+}
+
+/// `[(name, relative path)]` for one picture: the first image of each scene character, then each
+/// one's second image, and so on up to `max_refs`; the remaining slots take the style references.
+pub fn select_references(refs: &References, scene: &[String], max_refs: usize) -> Vec<(Option<String>, String)> {
+    let lists: Vec<(String, Vec<String>)> = scene
+        .iter()
+        .filter_map(|n| lookup(&refs.characters, n).map(|i| (n.clone(), refs.characters[i].1.clone())))
+        .filter(|(_, p)| !p.is_empty())
+        .collect();
+    let mut picked: Vec<(Option<String>, String)> = Vec::new();
+    let mut depth = 0;
+    while picked.len() < max_refs && lists.iter().any(|(_, p)| depth < p.len()) {
+        for (n, p) in &lists {
+            if depth < p.len() && picked.len() < max_refs {
+                picked.push((Some(n.clone()), p[depth].clone()));
+            }
+        }
+        depth += 1;
+    }
+    for p in &refs.style {
+        if picked.len() >= max_refs {
+            break;
+        }
+        picked.push((None, p.clone()));
+    }
+    picked
+}
+
+/// `[(name, relative path)]` attached to the reference-art request of `name`: the art-style images
+/// first, then the user's own images of the other characters, up to `max_refs`. Pictures
+/// Glossarion drew are never attached.
+pub fn own_art_references(refs: &References, name: &str, max_refs: usize) -> Vec<(Option<String>, String)> {
+    let own = lookup(&refs.characters, name).map(|i| refs.characters[i].0.clone());
+    let mut picked: Vec<(Option<String>, String)> =
+        refs.style.iter().take(max_refs).map(|p| (None, p.clone())).collect();
+    let lists: Vec<(String, Vec<String>)> = refs
+        .characters
+        .iter()
+        .filter(|(other, _)| Some(other) != own.as_ref())
+        .map(|(other, _)| (other.clone(), refs.character_images(other).0))
+        .filter(|(_, user)| !user.is_empty())
+        .collect();
+    let mut depth = 0;
+    while picked.len() < max_refs && lists.iter().any(|(_, p)| depth < p.len()) {
+        for (n, p) in &lists {
+            if depth < p.len() && picked.len() < max_refs {
+                picked.push((Some(n.clone()), p[depth].clone()));
+            }
+        }
+        depth += 1;
+    }
+    picked
+}
+
+// ---------------------------------------------------------------------------------------------
+// Progress (`Interactive_Images/interactive_images_progress.json`)
+// ---------------------------------------------------------------------------------------------
+
+fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(value)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn read_progress(output_dir: &Path) -> Value {
+    let data = std::fs::read_to_string(progress_path(output_dir))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(|v| v.is_object());
+    let mut data = data.unwrap_or_else(|| json!({ "version": 1, "profile": "", "stylesheet": {}, "chapters": {} }));
+    if !data.get("chapters").map(|c| c.is_object()).unwrap_or(false) {
+        data["chapters"] = json!({});
+    }
+    data
+}
+
+/// Whether a chapter needs a build: not built, stale (its text changed, or its pictures are gone),
+/// failed, partial, rejected or pending. A stored skip is final, except the two whose reason can
+/// stop being true (Skip chapters with no glossary, Auto with nothing to draw).
+pub fn needs_build(entry: Option<&Value>, current_html: &str) -> bool {
+    let Some(e) = entry.and_then(|v| v.as_object()) else {
+        return true;
+    };
+    let status = match e.get("status") {
+        Some(v) if truthy(v) => py_str(v),
+        _ => "pending".into(),
+    };
+    let hash = e.get("source_hash").and_then(|v| v.as_str()).unwrap_or("");
+    if matches!(status.as_str(), "completed" | "css_only" | "partial" | "qa_failed") && !hash.is_empty() {
+        if visible_text_hash(current_html) != hash {
+            return true;
+        }
+        let built = e
+            .get("images")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|i| i.get("status").and_then(|s| s.as_str()) == Some("completed")))
+            .unwrap_or(false)
+            || e.get("classes").map(truthy).unwrap_or(false);
+        if built && !has_injections(current_html) {
+            return true;
+        }
+    }
+    match status.as_str() {
+        "completed" | "css_only" => false,
+        "skipped" => {
+            let error = e.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            error == NO_GLOSSARY_SKIP_REASON || error == NO_AUTO_IMAGE_SKIP_REASON
+        }
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image requests
+// ---------------------------------------------------------------------------------------------
+
+/// Where a picture request goes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageRoute {
+    /// Gemini `models/{model}:generateContent` with image output.
+    Gemini { base: String, api_key: String, model: String },
+    /// OpenAI-compatible `/chat/completions` with image output.
+    OpenAiChat { base: String, api_key: String, model: String },
+    /// Official OpenAI image models (`/images/generations`, `/images/edits`).
+    OpenAiImages { base: String, api_key: String, model: String },
+}
+
+fn is_official_openai_base(base: &str) -> bool {
+    let host = base
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    host == "api.openai.com" || host.ends_with(".openai.azure.com") || host.ends_with(".cognitiveservices.azure.com")
+}
+
+/// The model that draws and why: 1) the Interactive Images image model, 2) the Image Gen / Edit
+/// pool model, 3) the text model when it is not known to be text-only. `(model, source, probe)`:
+/// `probe` = the text model of unknown capability draws, so its first picture request decides.
+pub fn resolve_image_model(s: &Settings, pool_model: &str, text_model: &str) -> (String, &'static str, bool) {
+    if !s.image_model.is_empty() {
+        return (s.image_model.clone(), "the Interactive Images image model", false);
+    }
+    if !pool_model.trim().is_empty() {
+        return (pool_model.trim().to_string(), "the Image Gen / Edit pool", false);
+    }
+    match image_capability(text_model) {
+        "text_only" => (String::new(), "the text model", false),
+        "unknown" => (text_model.to_string(), "the text model", true),
+        _ => (text_model.to_string(), "the text model", false),
+    }
+}
+
+fn pool_model(cfg: &ConfigStore, providers: &Arc<Mutex<ProviderRegistry>>, text_model: &str) -> String {
+    let r = build_context_rotators(cfg, providers, KeyContext::Inpainter, text_model);
+    if r.primary_pool_name != "inpainter" {
+        return String::new();
+    }
+    r.primary.next_available().map(|e| e.model.trim().to_string()).unwrap_or_default()
+}
+
+/// The route of `model_spec`: the Image Gen / Edit pool key when that pool is on (as the image
+/// request's key context), else the provider's own key.
+fn resolve_image_route(cfg: &ConfigStore, providers: &Arc<Mutex<ProviderRegistry>>, model_spec: &str) -> Result<ImageRoute> {
+    let rotators = build_context_rotators(cfg, providers, KeyContext::Inpainter, model_spec);
+    let entry = if rotators.primary_pool_name == "inpainter" { rotators.primary.next_available() } else { None };
+    let mut spec = model_spec.trim().to_string();
+    if let Some(e) = &entry {
+        if !e.provider.is_empty()
+            && e.model.trim() == spec
+            && !spec.to_ascii_lowercase().starts_with(&format!("{}/", e.provider.to_ascii_lowercase()))
+        {
+            spec = format!("{}/{}", e.provider, spec);
+        }
+    }
+    let reg = providers.lock().map_err(|_| anyhow!("provider registry poisoned"))?;
+    let (manifest, wire_model) = reg.resolve_model(&spec);
+    let pool_entry = entry.filter(|e| e.provider.is_empty() || e.provider.eq_ignore_ascii_case(&manifest.id));
+    let api_key = pool_entry
+        .as_ref()
+        .map(|e| e.api_key.clone())
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| resolve_api_key_for_provider(cfg, &manifest.id));
+    let base = pool_entry
+        .as_ref()
+        .map(|e| crate::manga_cloud::edit_base(&e.custom_endpoint))
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| manifest.effective_base_url().trim_end_matches('/').to_string());
+    let model = manifest.wire_model(&wire_model);
+    Ok(match manifest.adapter {
+        AdapterKind::Gemini => ImageRoute::Gemini { base, api_key, model },
+        AdapterKind::OpenaiCompatible | AdapterKind::Xai | AdapterKind::Antigravity => {
+            let lm = model.to_lowercase();
+            if is_official_openai_base(&base) && (lm.contains("gpt-image") || lm.starts_with("dall-e")) {
+                ImageRoute::OpenAiImages { base, api_key, model }
+            } else {
+                ImageRoute::OpenAiChat { base, api_key, model }
+            }
+        }
+        other => {
+            return Err(anyhow!(
+                "the image model '{spec}' uses the {other:?} provider, which has no picture route here; choose a Gemini or OpenAI-compatible image model"
+            ))
+        }
+    })
+}
+
+/// One picture request: the attached reference images as `(mime, bytes)`.
+#[derive(Debug, Clone, Default)]
+pub struct ImageJob {
+    pub prompt: String,
+    pub images: Vec<(String, Vec<u8>)>,
+    pub aspect: String,
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "image/png",
+    }
+}
+
+/// The extension of the picture bytes a model returned.
+pub fn sniff_ext(data: &[u8]) -> Result<&'static str> {
+    if data.starts_with(b"\x89PNG") {
+        Ok("png")
+    } else if data.starts_with(b"\xff\xd8") {
+        Ok("jpg")
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Ok("webp")
+    } else {
+        Err(anyhow!("the image model returned data that is not a PNG, JPEG or WebP image"))
+    }
+}
+
+async fn reply_json(resp: reqwest::Response, what: &str) -> Result<Value> {
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!("{what} error {status}: {}", text.chars().take(400).collect::<String>()));
+    }
+    serde_json::from_str(&text).map_err(|e| anyhow!("{what} reply is not JSON: {e}"))
+}
+
+async fn request_image(
+    http: &reqwest::Client,
+    route: &ImageRoute,
+    system: &str,
+    job: &ImageJob,
+    resolution: &str,
+    temperature: f32,
+) -> Result<(Vec<u8>, &'static str)> {
+    let resolution = if RESOLUTIONS.contains(&resolution) { resolution } else { "1K" };
+    let v = match route {
+        ImageRoute::Gemini { base, api_key, model } => {
+            let mut parts = vec![json!({ "text": job.prompt })];
+            for (mime, data) in &job.images {
+                parts.push(json!({ "inline_data": { "mime_type": mime, "data": b64(data) } }));
+            }
+            let mut image_config = json!({ "imageSize": resolution });
+            if !job.aspect.is_empty() {
+                image_config["aspectRatio"] = json!(job.aspect);
+            }
+            let mut body = json!({
+                "contents": [{ "role": "user", "parts": parts }],
+                "generationConfig": {
+                    "temperature": temperature,
+                    "responseModalities": ["IMAGE", "TEXT"],
+                    "imageConfig": image_config,
+                },
+            });
+            if !system.trim().is_empty() {
+                body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+            }
+            let model = model.trim_start_matches("models/");
+            let resp = http
+                .post(format!("{base}/models/{model}:generateContent"))
+                .header("x-goog-api-key", api_key)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| anyhow!("image request failed: {e}"))?;
+            reply_json(resp, "image request").await?
+        }
+        ImageRoute::OpenAiChat { base, api_key, model } => {
+            let mut content = vec![json!({ "type": "text", "text": job.prompt })];
+            for (mime, data) in &job.images {
+                content.push(json!({ "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{}", b64(data)) } }));
+            }
+            let mut messages = Vec::new();
+            if !system.trim().is_empty() {
+                messages.push(json!({ "role": "system", "content": system }));
+            }
+            messages.push(json!({ "role": "user", "content": content }));
+            let mut image_config = json!({ "image_size": resolution });
+            if !job.aspect.is_empty() {
+                image_config["aspect_ratio"] = json!(job.aspect);
+            }
+            let body = json!({
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "response_modalities": ["IMAGE", "TEXT"],
+                "image_generation_config": image_config,
+            });
+            let mut req = http.post(format!("{base}/chat/completions")).json(&body);
+            if !api_key.trim().is_empty() {
+                req = req.bearer_auth(api_key);
+            }
+            let resp = req.send().await.map_err(|e| anyhow!("image request failed: {e}"))?;
+            reply_json(resp, "image request").await?
+        }
+        ImageRoute::OpenAiImages { base, api_key, model } => {
+            let resp = if job.images.is_empty() {
+                let mut req = http
+                    .post(format!("{base}/images/generations"))
+                    .json(&json!({ "model": model, "prompt": job.prompt, "n": 1 }));
+                if !api_key.trim().is_empty() {
+                    req = req.bearer_auth(api_key);
+                }
+                req.send().await
+            } else {
+                let boundary = format!("glossarion{}", uuid::Uuid::new_v4().simple());
+                let files: Vec<(&str, String, &[u8])> = job
+                    .images
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, d))| ("image[]", format!("reference_{}.png", i + 1), d.as_slice()))
+                    .collect();
+                let file_refs: Vec<(&str, &str, &[u8])> = files.iter().map(|(n, f, d)| (*n, f.as_str(), *d)).collect();
+                let body = multipart_body(
+                    &boundary,
+                    &[("model", model.as_str()), ("prompt", job.prompt.as_str()), ("n", "1")],
+                    &file_refs,
+                );
+                let mut req = http
+                    .post(format!("{base}/images/edits"))
+                    .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(body);
+                if !api_key.trim().is_empty() {
+                    req = req.bearer_auth(api_key);
+                }
+                req.send().await
+            }
+            .map_err(|e| anyhow!("image request failed: {e}"))?;
+            reply_json(resp, "image request").await?
+        }
+    };
+    let found = find_image(&v).ok_or_else(|| anyhow!("the image model returned no image"))?;
+    let bytes = match found {
+        FoundImage::Bytes(b) => b,
+        FoundImage::Url(u) => http
+            .get(&u)
+            .send()
+            .await
+            .map_err(|e| anyhow!("downloading the picture failed: {e}"))?
+            .bytes()
+            .await
+            .map_err(|e| anyhow!("downloading the picture failed: {e}"))?
+            .to_vec(),
+    };
+    let ext = sniff_ext(&bytes)?;
+    Ok((bytes, ext))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------------------------
+
+/// Everything a run needs from the job engine.
+pub struct RunEnv<'a> {
+    pub config: &'a ConfigStore,
+    pub providers: &'a Arc<Mutex<ProviderRegistry>>,
+    pub bus: &'a EventBus,
+    pub glossary: &'a GlossaryStore,
+    pub progress: &'a ProgressStore,
+    pub book: &'a BookRecord,
+    pub job_id: &'a str,
+    pub cancel: &'a CancellationToken,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunResult {
+    pub processed: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub rejected: usize,
+    pub skipped: usize,
+    pub images: usize,
+    pub stopped: bool,
+    pub no_image_model: String,
+    pub changed_files: Vec<String>,
+    pub errors: Vec<String>,
+    /// The book should be recompiled: something changed, `interactive_images_recompile_after` is
+    /// on, the run was not stopped and the output folder has a compiled EPUB / PDF.
+    pub recompile: bool,
+}
+
+/// A translated chapter of the book.
+#[derive(Debug, Clone)]
+pub struct BookChapter {
+    pub key: String,
+    pub position: usize,
+    pub path: PathBuf,
+    pub status: String,
+    pub title: String,
+}
+
+impl BookChapter {
+    fn translation_completed(&self) -> bool {
+        self.status.starts_with("completed")
+            && !matches!(self.status.as_str(), "completed_image_only" | "completed_empty")
+            && self.path.is_file()
+    }
+}
+
+/// Whether the output folder has a compiled EPUB or PDF.
+pub fn book_compiled(output_dir: &Path) -> bool {
+    std::fs::read_dir(output_dir)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                n.ends_with(".epub") || n.ends_with(".pdf")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Parallel picture requests: the setting, or with Auto the translation's batch size when Batch
+/// Translation is on (else one at a time).
+pub fn image_workers(s: &Settings, batch_on: bool, batch_size: usize) -> usize {
+    match s.image_workers {
+        Some(n) => n.clamp(1, MAX_IMAGE_WORKERS),
+        None if batch_on => batch_size.clamp(1, MAX_IMAGE_WORKERS),
+        None => 1,
+    }
+}
+
+struct Ctx<'a> {
+    env: &'a RunEnv<'a>,
+    s: Settings,
+    out_dir: PathBuf,
+    text_model: String,
+    image_model: String,
+    rotators: ContextRotators,
+    temperature: f32,
+    max_tokens: u32,
+    http: reqwest::Client,
+    route: Option<ImageRoute>,
+    probe_pending: bool,
+    workers: usize,
+    entries: Vec<GEntry>,
+    refs: References,
+    names: Vec<String>,
+    name_map: Vec<(String, String)>,
+    genders: HashMap<String, String>,
+    matcher: MentionMatcher,
+    skip_unmentioned: bool,
+    max_refs: usize,
+    budget: usize,
+    progress: Value,
+    result: RunResult,
+}
+
+impl Ctx<'_> {
+    fn log(&self, level: &str, text: impl Into<String>) {
+        self.env
+            .bus
+            .log_stage(self.env.job_id, &self.env.book.id, "interactive_images", level, "interactive_images", text, None);
+    }
+
+    fn save_progress(&self) {
+        if let Err(e) = write_json_atomic(&progress_path(&self.out_dir), &self.progress) {
+            self.log("warn", format!("⚠️ Interactive Images: could not save the progress file: {e}"));
+        }
+    }
+
+    fn set_entry(&mut self, key: &str, entry: Value) {
+        self.progress["chapters"][key] = entry;
+        self.save_progress();
+    }
+
+    fn set_status(&mut self, key: &str, status: &str, error: &str) {
+        let chapters = &mut self.progress["chapters"];
+        if !chapters.get(key).map(|v| v.is_object()).unwrap_or(false) {
+            chapters[key] = json!({});
+        }
+        chapters[key]["status"] = json!(status);
+        chapters[key]["error"] = json!(error);
+        self.save_progress();
+    }
+
+    fn entry(&self, ch: &BookChapter, status: &str, html: &str, images: Vec<Value>, error: &str) -> Value {
+        json!({
+            "chapter": ch.position,
+            "status": status,
+            "source_hash": visible_text_hash(html),
+            "built_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "text_model": self.text_model,
+            "image_model": self.image_model,
+            "images": images,
+            "classes": [],
+            "error": error,
+        })
+    }
+
+    fn stopped(&self) -> bool {
+        self.env.cancel.is_cancelled()
+    }
+
+    /// One text request through the shared dispatcher (every provider, key pool and retry).
+    async fn ask(&self, prompt: &str, images: Vec<ImageAttachment>, tag: &str) -> Result<String> {
+        let req = CompletionRequest {
+            model: self.text_model.clone(),
+            messages: vec![ChatMessage { role: "user".into(), content: prompt.to_string() }],
+            temperature: Some(self.temperature),
+            max_tokens: Some(self.max_tokens),
+            images,
+            ..Default::default()
+        };
+        let res = dispatch_completion(DispatchContext {
+            config: self.env.config,
+            providers: self.env.providers,
+            rotators: &self.rotators,
+            default_model_spec: &self.text_model,
+            base_req: &req,
+            max_retries: 3,
+            cancel: self.env.cancel,
+            bus: Some(self.env.bus),
+            job_id: self.env.job_id,
+            book_id: &self.env.book.id,
+            stage: "interactive_images",
+            tag,
+            chapter_key: tag,
+            allow_streaming: false,
+            check_refusals: false,
+            retry_truncated: false,
+        })
+        .await?;
+        Ok(res.response.text)
+    }
+
+    /// The picture requests of `jobs`, at most `workers` at once. `Err` = the run stops (Stop, or
+    /// the text model tried for pictures returned none on its first request).
+    async fn draw(&mut self, jobs: &[ImageJob]) -> Result<Vec<Result<(Vec<u8>, &'static str)>>> {
+        let Some(route) = self.route.clone() else {
+            return Ok(jobs.iter().map(|_| Err(anyhow!("no image model"))).collect());
+        };
+        let mut out = Vec::with_capacity(jobs.len());
+        let mut rest = jobs;
+        if self.probe_pending && !jobs.is_empty() {
+            let first = tokio::select! {
+                _ = self.env.cancel.cancelled() => Err(anyhow!(STOPPED)),
+                r = request_image(&self.http, &route, &self.s.image_system_prompt, &jobs[0], &self.s.resolution, self.temperature) => r,
+            };
+            if self.stopped() {
+                return Err(anyhow!(STOPPED));
+            }
+            match first {
+                Ok(v) => {
+                    self.probe_pending = false;
+                    self.log("info", format!("ℹ️ Interactive Images: {} returned a picture; it keeps drawing", self.image_model));
+                    out.push(Ok(v));
+                }
+                Err(e) => {
+                    let message = format!(
+                        "the text model {} was tried for pictures (it is not known to draw them) and its first image request returned no image ({e}). Set an Image model (Interactive Images settings or the Image Gen / Edit pool), or set images per chapter to 0.",
+                        self.image_model
+                    );
+                    self.log("error", format!("❌ Interactive Images: {message}"));
+                    self.result.errors.push("no image model".into());
+                    self.result.no_image_model = message;
+                    return Err(anyhow!(STOPPED));
+                }
+            }
+            rest = &jobs[1..];
+        }
+        let http = &self.http;
+        let route = &route;
+        let system = self.s.image_system_prompt.as_str();
+        let resolution = self.s.resolution.as_str();
+        let temperature = self.temperature;
+        let cancel = self.env.cancel;
+        let results: Vec<Result<(Vec<u8>, &'static str)>> = futures::stream::iter(rest.iter().map(|job| async move {
+            tokio::select! {
+                _ = cancel.cancelled() => Err(anyhow!(STOPPED)),
+                r = request_image(http, route, system, job, resolution, temperature) => r,
+            }
+        }))
+        .buffered(self.workers.max(1))
+        .collect()
+        .await;
+        if self.stopped() {
+            return Err(anyhow!(STOPPED));
+        }
+        out.extend(results);
+        Ok(out)
+    }
+
+    fn read_images(&self, picked: &[(Option<String>, String)]) -> Vec<(String, Vec<u8>)> {
+        let folder = interactive_dir(&self.out_dir);
+        picked
+            .iter()
+            .filter_map(|(_, rel)| {
+                let full = folder.join(rel);
+                std::fs::read(&full).ok().map(|b| (mime_for(&full).to_string(), b))
+            })
+            .collect()
+    }
+
+    /// The characters first: a selected character without a profile / reference picture gets them
+    /// now, so this run's pictures already use them. A failure is that character's.
+    async fn build_references(&mut self, chapters: &[BookChapter]) -> Result<()> {
+        let names = selected_reference_characters(&self.entries, &self.s, &self.refs);
+        let mut plan: Vec<(String, bool, bool)> = Vec::new();
+        for name in names {
+            let (user, drawn) = self.refs.character_images(&name);
+            let need_profile = self.refs.profile_text(&name).is_empty();
+            let need_art = user.is_empty() && drawn.is_empty() && self.route.is_some();
+            if need_profile || need_art {
+                plan.push((name, need_profile, need_art));
+            }
+        }
+        if plan.is_empty() {
+            return Ok(());
+        }
+        self.log(
+            "info",
+            format!(
+                "👤 Interactive Images: {} character(s) to do ({} profile(s), {} reference image(s))",
+                plan.len(),
+                plan.iter().filter(|p| p.1).count(),
+                plan.iter().filter(|p| p.2).count()
+            ),
+        );
+        let genders = if self.s.include_gender { character_genders(&self.entries) } else { HashMap::new() };
+
+        // profiles: the text model writes each from the paragraphs that mention the character
+        let wanted: Vec<String> = plan.iter().filter(|p| p.1).map(|p| p.0.clone()).collect();
+        if !wanted.is_empty() {
+            let spellings: Vec<(String, Vec<String>)> =
+                wanted.iter().map(|n| (n.clone(), character_spellings(&self.entries, n))).collect();
+            let texts = chapters
+                .iter()
+                .filter(|c| c.translation_completed())
+                .filter_map(|c| std::fs::read_to_string(&c.path).ok());
+            let passages = find_passages(texts, &spellings, self.s.profile_max_passages, self.budget / 2);
+            let requests: Vec<(String, String, Vec<ImageAttachment>)> = wanted
+                .iter()
+                .map(|name| {
+                    let entry_text = character_entry_text(&self.entries, name, &self.s);
+                    let prompt = profile_request_text(
+                        &self.s,
+                        name,
+                        &entry_text,
+                        &gender_line_text(genders.get(name), &self.s),
+                        passages.get(name).map(|v| v.as_slice()).unwrap_or(&[]),
+                    );
+                    // the user's own pictures of the character go with the same prompt
+                    let (user, _) = self.refs.character_images(name);
+                    let picked: Vec<(Option<String>, String)> =
+                        user.into_iter().take(self.s.max_references).map(|p| (None, p)).collect();
+                    let images = self
+                        .read_images(&picked)
+                        .into_iter()
+                        .map(|(mime, b)| ImageAttachment { mime, data_b64: b64(&b) })
+                        .collect();
+                    (name.clone(), prompt, images)
+                })
+                .collect();
+            let this = &*self;
+            let replies: Vec<(String, Result<String>)> = futures::stream::iter(requests.into_iter().map(
+                |(name, prompt, images)| async move {
+                    let tag = format!("profile:{name}");
+                    let reply = if images.is_empty() {
+                        this.ask(&prompt, Vec::new(), &tag).await
+                    } else {
+                        match this.ask(&prompt, images, &tag).await {
+                            Ok(r) => Ok(r),
+                            Err(_) if this.stopped() => Err(anyhow!(STOPPED)),
+                            Err(e) => {
+                                this.log("warn", format!("⚠️ Interactive Images: the text model did not take the pictures of {name} ({e}); asking for the profile without them"));
+                                this.ask(&prompt, Vec::new(), &tag).await
+                            }
+                        }
+                    };
+                    (name, reply)
+                },
+            ))
+            .buffered(self.workers.max(1))
+            .collect()
+            .await;
+            if self.stopped() {
+                return Err(anyhow!(STOPPED));
+            }
+            for (name, reply) in replies {
+                match reply.map(|r| r.trim().to_string()) {
+                    Ok(text) if !text.is_empty() => {
+                        self.refs.set_profile(&name, &text);
+                        let n = passages.get(&name).map(|v| v.len()).unwrap_or(0);
+                        self.log("info", format!("👤 Interactive Images: profile of {name} written ({n} passage(s))"));
+                    }
+                    Ok(_) => self.log("warn", format!("⚠️ Interactive Images: profile of {name} failed: the text model returned no profile")),
+                    Err(e) => self.log("warn", format!("⚠️ Interactive Images: profile of {name} failed: {e}")),
+                }
+            }
+            if let Err(e) = self.refs.save(&self.out_dir) {
+                self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            }
+        }
+
+        // reference pictures: the image model draws each from the reference prompt
+        let art: Vec<String> = plan.iter().filter(|p| p.2).map(|p| p.0.clone()).collect();
+        if !art.is_empty() {
+            let limit = effective_reference_count(&self.image_model, self.s.max_references);
+            let jobs: Vec<ImageJob> = art
+                .iter()
+                .map(|name| {
+                    let picked = own_art_references(&self.refs, name, limit);
+                    let prompt = reference_request_text(
+                        &self.s,
+                        name,
+                        &character_entry_text(&self.entries, name, &self.s),
+                        &self.refs.profile_text(name),
+                        &picked,
+                    );
+                    ImageJob { prompt, images: self.read_images(&picked), aspect: REFERENCE_ASPECT.into() }
+                })
+                .collect();
+            let results = self.draw(&jobs).await?;
+            for (name, r) in art.iter().zip(results) {
+                match r {
+                    Ok((data, ext)) => match self.refs.add_generated_image(&self.out_dir, name, &data, ext) {
+                        Ok(rel) => self.log("info", format!("🎨 Interactive Images: reference image of {name} saved as {rel}")),
+                        Err(e) => self.log("warn", format!("⚠️ Interactive Images: reference image of {name} failed: {e}")),
+                    },
+                    Err(e) => self.log("warn", format!("⚠️ Interactive Images: reference image of {name} failed: {e}")),
+                }
+            }
+            if let Err(e) = self.refs.save(&self.out_dir) {
+                self.log("warn", format!("⚠️ Interactive Images: could not save references.json: {e}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// One chapter, start to finish. Returns its status; `Err` = a failure of this chapter (or the
+    /// stop, when the run was stopped).
+    async fn run_chapter(&mut self, ch: &BookChapter) -> Result<String> {
+        let original = std::fs::read_to_string(&ch.path)?;
+        let base = strip_injections(&original);
+        if let Err(hint) = check_text_unchanged(&original, &base) {
+            return Err(anyhow!("could not remove the earlier insertions cleanly ({hint})"));
+        }
+        let blocks = number_blocks(&base);
+        if blocks.is_empty() {
+            self.set_status(&ch.key, "skipped", "no text paragraphs");
+            return Ok("skipped".into());
+        }
+        let joined = blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join("\n");
+        let mentioned = self.matcher.mentioned(&joined);
+        if self.skip_unmentioned && mentioned.is_empty() {
+            self.set_status(&ch.key, "skipped", NO_GLOSSARY_SKIP_REASON);
+            self.log("info", format!("⏭️ Interactive Images {} skipped: {NO_GLOSSARY_SKIP_REASON}", ch.key));
+            return Ok("skipped".into());
+        }
+        let mut per_chapter = self.s.per_chapter;
+        if self.s.per_chapter_auto {
+            per_chapter = auto_image_count(&mentioned, self.s.auto_limit);
+            let shown = if mentioned.is_empty() {
+                "no character mentioned".to_string()
+            } else {
+                mentioned.iter().take(self.s.auto_limit).cloned().collect::<Vec<_>>().join(", ")
+            };
+            self.log("info", format!("🖼 {}: auto: {per_chapter} image(s) ({shown})", ch.key));
+            if per_chapter == 0 && !self.s.css_enabled {
+                self.set_status(&ch.key, "skipped", NO_AUTO_IMAGE_SKIP_REASON);
+                self.log("info", format!("⏭️ Interactive Images {} skipped: {NO_AUTO_IMAGE_SKIP_REASON}", ch.key));
+                return Ok("skipped".into());
+            }
+        }
+        self.set_status(&ch.key, "in_progress", "");
+
+        // 1. plan
+        let genders = if self.s.include_gender { self.genders.clone() } else { HashMap::new() };
+        let planner_names: Vec<String> =
+            self.names.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect();
+        let title = chapter_title(&base, if ch.title.is_empty() { &ch.key } else { &ch.title });
+        let mut plans = Vec::new();
+        for (prompt, _chunk, share) in build_planner_prompts(&self.s, &blocks, &title, &planner_names, self.budget, per_chapter) {
+            if self.stopped() {
+                return Err(anyhow!(STOPPED));
+            }
+            let reply = self.ask(&prompt, Vec::new(), &ch.key).await?;
+            plans.push(parse_plan(&reply, share, &self.name_map)?);
+        }
+        if self.s.subjects == "backgrounds" {
+            for p in plans.iter_mut() {
+                for item in p.images.iter_mut() {
+                    item.characters.clear();
+                    item.matched.clear();
+                }
+            }
+        }
+        let plan = merge_plans(plans, per_chapter);
+        for w in &plan.warnings {
+            self.log("info", format!("ℹ️ {}: {w}", ch.key));
+        }
+
+        // 2. place it (placeholder picture sources)
+        let mut placed: Vec<(Block, PlannedImage)> = Vec::new();
+        let mut unplaced: Vec<PlannedImage> = Vec::new();
+        for item in plan.images.iter() {
+            match locate_block(&blocks, item.after_paragraph, &item.quote) {
+                Some(b) => {
+                    let mut item = item.clone();
+                    item.after_paragraph = b.n as i64;
+                    placed.push((b.clone(), item));
+                }
+                None => unplaced.push(item.clone()),
+            }
+        }
+        placed.sort_by_key(|(b, _)| b.n);
+        let pending: Vec<(usize, String)> =
+            placed.iter().enumerate().map(|(k, (b, _))| (b.insert_at, format!("{PENDING_SRC}{}", k + 1))).collect();
+        let draft = apply_plan(&base, &pending, self.s.css_enabled);
+        if let Err(hint) = check_text_unchanged(&original, &draft) {
+            let entry = self.entry(ch, "rejected", &original, Vec::new(), &format!("plan would change the text: {hint}"));
+            self.set_entry(&ch.key, entry);
+            self.log("warn", format!("🚫 {}: rejected, the plan would change the chapter text ({hint})", ch.key));
+            return Ok("rejected".into());
+        }
+
+        // 3. pictures
+        let mut jobs = Vec::new();
+        let mut records: Vec<Map<String, Value>> = Vec::new();
+        for (k, (block, item)) in placed.iter().enumerate() {
+            let k = k + 1;
+            let scene: Vec<String> = item
+                .characters
+                .iter()
+                .map(|n| item.matched.iter().find(|(p, _)| p == n).map(|(_, g)| g.clone()).unwrap_or_else(|| n.clone()))
+                .collect();
+            let picked = select_references(&self.refs, &scene, self.max_refs);
+            let ratio = pick_aspect_ratio(&self.s, ch.position, k);
+            let characters = scene.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect::<Vec<_>>().join(", ");
+            let prompt = fill_placeholders(
+                &self.s.image_prompt,
+                &[
+                    ("scene_prompt", item.prompt.clone()),
+                    ("characters", characters),
+                    ("art_style", self.s.art_style.clone()),
+                    ("glossary_entries", relevant_glossary_entries_text(&self.entries, &scene, &item.prompt, &self.s)),
+                    ("character_profiles", character_profiles_text(&self.refs, &scene, &self.s)),
+                    (
+                        "reference_list",
+                        reference_list_text(&picked, &self.s.reference_line, &self.s.placeholder_text("style_reference")),
+                    ),
+                ],
+                &LINE_DROP_PLACEHOLDERS,
+            );
+            let mut record = Map::new();
+            record.insert("file".into(), json!(""));
+            record.insert("after_paragraph".into(), json!(block.n));
+            record.insert("quote".into(), json!(item.quote));
+            record.insert("characters".into(), json!(item.characters));
+            record.insert("prompt".into(), json!(item.prompt));
+            record.insert("refs".into(), json!(picked.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()));
+            record.insert("status".into(), json!("failed"));
+            record.insert("error".into(), json!(""));
+            record.insert("scene".into(), json!(scene));
+            record.insert("aspect_ratio".into(), json!(ratio));
+            records.push(record);
+            jobs.push(ImageJob { prompt, images: self.read_images(&picked), aspect: ratio });
+        }
+        let outcomes = self.draw(&jobs).await?;
+        let folder = interactive_dir(&self.out_dir);
+        std::fs::create_dir_all(&folder)?;
+        let mut final_html = draft;
+        let mut kept: HashSet<String> = HashSet::new();
+        for (idx, outcome) in outcomes.into_iter().enumerate() {
+            let k = idx + 1;
+            let placeholder = format!("{PENDING_SRC}{k}");
+            let saved = match outcome {
+                Ok((data, ext)) => {
+                    let name = image_filename(ch.position, k, ext);
+                    write_bytes_atomic(&folder.join(&name), &data).map(|_| name)
+                }
+                Err(e) => Err(e),
+            };
+            match saved {
+                Ok(name) => {
+                    let stem = name.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_default();
+                    for other in chapter_images_on_disk(&self.out_dir, ch.position) {
+                        if other != name && other.rsplit_once('.').map(|(s, _)| s) == Some(stem.as_str()) {
+                            let _ = std::fs::remove_file(folder.join(&other));
+                        }
+                    }
+                    final_html = replace_image_src(&final_html, &placeholder, &image_src(&name));
+                    records[idx].insert("file".into(), json!(name));
+                    records[idx].insert("status".into(), json!("completed"));
+                    self.log("info", format!("🖼 {}: image {k} saved as {name}", ch.key));
+                    kept.insert(name);
+                }
+                Err(e) => {
+                    records[idx].insert("error".into(), json!(e.to_string()));
+                    final_html = remove_figure(&final_html, &placeholder);
+                    self.log("warn", format!("⚠️ {}: image {k} failed: {e}", ch.key));
+                }
+            }
+        }
+        for item in &unplaced {
+            let mut r = Map::new();
+            r.insert("file".into(), json!(""));
+            r.insert("after_paragraph".into(), json!(item.after_paragraph));
+            r.insert("quote".into(), json!(item.quote));
+            r.insert("characters".into(), json!(item.characters));
+            r.insert("prompt".into(), json!(item.prompt));
+            r.insert("refs".into(), json!([]));
+            r.insert("status".into(), json!("unplaced"));
+            r.insert("error".into(), json!("paragraph not found"));
+            records.push(r);
+        }
+        let done = kept.len();
+        let images: Vec<Value> = records.into_iter().map(Value::Object).collect();
+        if !placed.is_empty() && done == 0 {
+            // nothing to show: the chapter file and an earlier build stay as they were
+            let error: String = images
+                .iter()
+                .filter_map(|r| r.get("error").and_then(|e| e.as_str()).filter(|e| !e.is_empty()))
+                .collect::<Vec<_>>()
+                .join("; ")
+                .chars()
+                .take(500)
+                .collect();
+            let error = if error.is_empty() { "no image was generated".to_string() } else { error };
+            self.set_status(&ch.key, "failed", &error);
+            self.log("warn", format!("❌ {}: no image was generated; the chapter is unchanged", ch.key));
+            return Ok("failed".into());
+        }
+        // pictures of an earlier run that this run does not have any more
+        for other in chapter_images_on_disk(&self.out_dir, ch.position) {
+            if !kept.contains(&other) {
+                let _ = std::fs::remove_file(folder.join(&other));
+            }
+        }
+        let (status, error) = if !placed.is_empty() && done < placed.len() {
+            ("partial", "")
+        } else if placed.is_empty() && plan.images.is_empty() {
+            ("css_only", "")
+        } else if placed.is_empty() {
+            ("partial", "no image could be placed")
+        } else {
+            ("completed", "")
+        };
+        let final_html = carry_audio(&original, &final_html);
+        if let Err(hint) = check_text_unchanged(&original, &final_html) {
+            for name in &kept {
+                let _ = std::fs::remove_file(folder.join(name));
+            }
+            let entry = self.entry(ch, "rejected", &original, images, &format!("text changed: {hint}"));
+            self.set_entry(&ch.key, entry);
+            self.log("warn", format!("🚫 {}: rejected ({hint})", ch.key));
+            return Ok("rejected".into());
+        }
+        if final_html != original {
+            write_text_atomic(&ch.path, &final_html)?;
+        }
+        let entry = self.entry(ch, status, &final_html, images, error);
+        self.set_entry(&ch.key, entry);
+        self.result.images += done;
+        self.log("info", format!("✅ {}: {done} image(s), 0 class(es) ({status})", ch.key));
+        Ok(status.into())
+    }
+}
+
+fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// The book's translated chapters in book order.
+pub fn book_chapters(progress: &ProgressStore, book: &BookRecord) -> Result<Vec<BookChapter>> {
+    let out_dir = Path::new(&book.output_folder);
+    let (_, mut chapters) = progress.list_chapters(&book.id)?;
+    chapters.sort_by_key(|c| c.spine_index);
+    Ok(chapters
+        .into_iter()
+        .filter(|c| !c.output_file.trim().is_empty())
+        .map(|c| {
+            let p = PathBuf::from(&c.output_file);
+            let path = if p.is_absolute() { p } else { out_dir.join(p) };
+            let key = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.output_file.clone());
+            BookChapter { key, position: c.spine_index.max(0) as usize + 1, path, status: c.status, title: c.title }
+        })
+        .collect())
+}
+
+/// Run Interactive Images on one book's output folder (PySide6 `run_interactive_images`).
+/// `on_progress(done, total, failed)` after each chapter.
+pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize, usize)) -> Result<RunResult> {
+    let cfg_map = env.config.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let mut result = RunResult::default();
+    let log = |level: &str, text: String| {
+        env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
+    };
+    let main_model = cfg_map.get("model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let text_model = if s.text_model.is_empty() { main_model } else { s.text_model.clone() };
+    if text_model.is_empty() {
+        log("error", "❌ Interactive Images: no text model (set one, or the main translation model)".into());
+        result.errors.push("no text model".into());
+        return Ok(result);
+    }
+    let wants_images = s.wants_images();
+    let (image_model, source, probe) = resolve_image_model(&s, &pool_model(env.config, env.providers, &text_model), &text_model);
+    if wants_images && image_model.is_empty() {
+        result.no_image_model = format!(
+            "no image-capable model found: no Interactive Images image model, no Image Gen / Edit pool model, and the text model {text_model} is text-only. Set an image model, or set images per chapter to 0"
+        );
+        log("error", format!("❌ Interactive Images: {}", result.no_image_model));
+        result.errors.push("no image model".into());
+        return Ok(result);
+    }
+    let route = if wants_images {
+        match resolve_image_route(env.config, env.providers, &image_model) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                log("error", format!("❌ Interactive Images: {e}"));
+                result.errors.push(e.to_string());
+                return Ok(result);
+            }
+        }
+    } else {
+        None
+    };
+
+    let out_dir = PathBuf::from(&env.book.output_folder);
+    std::fs::create_dir_all(interactive_dir(&out_dir))?;
+    let entries: Vec<GEntry> = env.glossary.list(&env.book.id).unwrap_or_default().iter().map(GEntry::from_term).collect();
+    let refs = References::load(&out_dir);
+    let name_map = glossary_name_map(&entries, &refs);
+    let names = character_names(&entries, &refs);
+    let genders = if s.include_gender { character_genders(&entries) } else { HashMap::new() };
+    let mention_names = selected_characters(&entries, &s, &refs);
+    let matcher = MentionMatcher::new(&entries, &mention_names);
+    let mut skip_unmentioned = s.skip_without_glossary;
+    if skip_unmentioned && mention_names.is_empty() {
+        log("info", "ℹ️ Skip chapters with no glossary: no characters to match, so no chapter is skipped".into());
+        skip_unmentioned = false;
+    }
+    let max_refs = effective_reference_count(&image_model, s.max_references);
+    if wants_images && reference_limit(&image_model) == Some(0) {
+        log("info", format!("ℹ️ Interactive Images: {NO_REFERENCE_WARNING}"));
+    }
+    let budget = if s.planner_max_input_tokens > 0 {
+        s.planner_max_input_tokens
+    } else {
+        ["max_input_tokens", "input_token_limit", "token_limit"]
+            .iter()
+            .filter_map(|k| cfg_map.get(*k).and_then(py_int))
+            .find(|v| *v > 0)
+            .unwrap_or(0) as usize
+    };
+    let batch_on = env.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+    let batch_size = env.config.get_u64_any(&["batch_size"], 5) as usize;
+    let workers = image_workers(&s, batch_on, batch_size);
+
+    let chapters = book_chapters(env.progress, env.book)?;
+    let progress = read_progress(&out_dir);
+    let work: Vec<BookChapter> = chapters
+        .iter()
+        .filter(|c| c.translation_completed())
+        .filter(|c| {
+            let html = std::fs::read_to_string(&c.path).unwrap_or_default();
+            needs_build(progress["chapters"].get(&c.key), &html)
+        })
+        .cloned()
+        .collect();
+    let per_chapter_text = if s.per_chapter_auto {
+        format!("Auto (one per character mentioned, up to {})", s.auto_limit)
+    } else {
+        s.per_chapter.to_string()
+    };
+    log(
+        "info",
+        format!(
+            "🖼 Interactive Images: {} chapter(s), {per_chapter_text} image(s) per chapter, text model {text_model}{}",
+            work.len(),
+            if wants_images { format!(", image model {image_model} ({source})") } else { String::new() }
+        ),
+    );
+    if probe && wants_images {
+        log("info", format!("ℹ️ Interactive Images: the text model {image_model} draws the pictures; it is not known whether it can, so its first image request is the test"));
+    }
+    if s.image_workers.is_some() && wants_images {
+        log("info", format!("⚡ Interactive Images: up to {workers} image request(s) in parallel"));
+    }
+
+    let temperature = env.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+    let max_tokens = env.config.get_u64_any(&["max_output_tokens", "max_tokens"], 8192).max(1) as u32;
+    let rotators = build_context_rotators(env.config, env.providers, KeyContext::Translation, &text_model);
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut ctx = Ctx {
+        env,
+        s: s.clone(),
+        out_dir: out_dir.clone(),
+        text_model: text_model.clone(),
+        image_model: image_model.clone(),
+        rotators,
+        temperature,
+        max_tokens,
+        http,
+        route,
+        probe_pending: probe,
+        workers,
+        entries,
+        refs,
+        names,
+        name_map,
+        genders,
+        matcher,
+        skip_unmentioned,
+        max_refs,
+        budget,
+        progress,
+        result,
+    };
+
+    // the characters first, so this run's pictures already use their profiles and pictures
+    if wants_images && s.reference_auto && (!ctx.entries.is_empty() || !mention_names.is_empty()) && !ctx.stopped() {
+        match ctx.build_references(&chapters).await {
+            Ok(()) => {}
+            Err(_) if ctx.stopped() || !ctx.result.no_image_model.is_empty() => ctx.result.stopped = true,
+            Err(e) => ctx.log("warn", format!("⚠️ Interactive Images: the character step failed: {e}")),
+        }
+    }
+
+    let total = work.len();
+    for (i, ch) in work.iter().enumerate() {
+        if ctx.result.stopped || ctx.stopped() {
+            ctx.result.stopped = true;
+            break;
+        }
+        ctx.result.processed += 1;
+        match ctx.run_chapter(ch).await {
+            Ok(status) => match status.as_str() {
+                "completed" | "css_only" | "partial" => {
+                    ctx.result.completed += 1;
+                    ctx.result.changed_files.push(ch.key.clone());
+                }
+                "rejected" => ctx.result.rejected += 1,
+                "skipped" => ctx.result.skipped += 1,
+                _ => ctx.result.failed += 1,
+            },
+            Err(e) => {
+                if ctx.stopped() || !ctx.result.no_image_model.is_empty() {
+                    ctx.set_status(&ch.key, "pending", "stopped");
+                    ctx.result.stopped = true;
+                    break;
+                }
+                ctx.log("error", format!("❌ Interactive Images {}: {e}", ch.key));
+                ctx.set_status(&ch.key, "failed", &e.to_string());
+                ctx.result.failed += 1;
+                ctx.result.errors.push(format!("{}: {e}", ch.key));
+            }
+        }
+        on_progress(i + 1, total, ctx.result.failed);
+    }
+    let mut result = ctx.result;
+    log(
+        "info",
+        format!(
+            "🖼 Interactive Images done: {} built, {} failed, {} rejected, {} skipped{}",
+            result.completed,
+            result.failed,
+            result.rejected,
+            result.skipped,
+            if result.stopped { " (stopped)" } else { "" }
+        ),
+    );
+    result.recompile = !result.changed_files.is_empty() && s.recompile_after && !result.stopped && book_compiled(&out_dir);
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(pairs: Value) -> Settings {
+        Settings::from_map(pairs.as_object().unwrap())
+    }
+
+    fn entry(kind: &str, translated: &str, raw: &str, gender: &str, description: &str) -> GEntry {
+        GEntry {
+            kind: kind.into(),
+            translated: translated.into(),
+            raw: raw.into(),
+            aliases: Vec::new(),
+            gender: gender.into(),
+            description: description.into(),
+        }
+    }
+
+    #[test]
+    fn settings_use_pyside6_defaults_and_clamps() {
+        let s = Settings::default();
+        assert_eq!(s.text_model, "");
+        assert_eq!(s.image_model, "");
+        assert_eq!(s.max_references, 5);
+        assert_eq!(s.resolution, "1K");
+        assert_eq!(s.aspect_ratio, "3:4");
+        assert_eq!(s.aspect_choices, vec!["1:1", "3:4", "4:3", "16:9"]);
+        assert_eq!(s.subjects, "characters");
+        assert!(s.include_gender && s.reference_auto && s.skip_without_glossary && s.recompile_after);
+        assert!(!s.auto_after_translation);
+        assert_eq!(s.reference_mode, "characters");
+        assert!(s.reference_custom_types.is_empty());
+        assert_eq!((s.reference_min_chars, s.reference_max_characters, s.profile_max_passages), (3, 12, 12));
+        assert_eq!(s.image_workers, None);
+        assert_eq!(s.per_chapter, 1);
+        assert_eq!(s.planner_prompt, DEFAULT_PLANNER_PROMPT);
+
+        let s = settings(json!({
+            "interactive_images_max_references": 99,
+            "interactive_images_reference_min_chars": "-4",
+            "interactive_images_reference_max_characters": "500",
+            "interactive_images_profile_max_passages": 0,
+            "interactive_images_image_workers": "40",
+            "interactive_images_subjects": "dragons",
+            "interactive_images_reference_mode": " Custom ",
+            "interactive_images_reference_custom_types": "Character, Place ,character",
+            "interactive_images_aspect_choices": ["16:9", "nope", "1:1"],
+            "interactive_images_auto_after_translation": "yes",
+            "interactive_images_recompile_after": false,
+            "interactive_images_include_gender": "off",
+            "interactive_images_skip_without_glossary": 0,
+            "interactive_images_reference_auto": "0",
+            "interactive_images_resolution": "",
+            "interactive_images_aspect_ratio": "",
+            "interactive_images_text_model": "  gemini-2.5-flash ",
+            "interactive_images_image_model": "gemini-3-pro-image-preview",
+        }));
+        assert_eq!(s.max_references, 14);
+        assert_eq!(s.reference_min_chars, 0);
+        assert_eq!(s.reference_max_characters, 200);
+        assert_eq!(s.profile_max_passages, 1);
+        assert_eq!(s.image_workers, Some(16));
+        assert_eq!(s.subjects, "characters");
+        assert_eq!(s.reference_mode, "custom");
+        assert_eq!(s.reference_custom_types, vec!["character", "place"]);
+        assert_eq!(s.aspect_choices, vec!["1:1", "16:9"]);
+        assert!(s.auto_after_translation);
+        assert!(!s.recompile_after && !s.include_gender && !s.skip_without_glossary && !s.reference_auto);
+        assert_eq!(s.resolution, "1K");
+        assert_eq!(s.aspect_ratio, "auto");
+        assert_eq!(s.text_model, "gemini-2.5-flash");
+        assert_eq!(s.image_model, "gemini-3-pro-image-preview");
+        assert_eq!(settings(json!({"interactive_images_image_workers": "auto"})).image_workers, None);
+        assert_eq!(settings(json!({"interactive_images_image_workers": 3})).image_workers, Some(3));
+    }
+
+    #[test]
+    fn image_workers_follow_the_setting_or_the_batch_size() {
+        let auto = Settings::default();
+        assert_eq!(image_workers(&auto, false, 8), 1);
+        assert_eq!(image_workers(&auto, true, 8), 8);
+        assert_eq!(image_workers(&auto, true, 99), 16);
+        let three = settings(json!({"interactive_images_image_workers": "3"}));
+        assert_eq!(image_workers(&three, false, 8), 3);
+    }
+
+    #[test]
+    fn placeholders_fill_by_name_and_drop_empty_lines() {
+        let out = fill_placeholders(
+            "A {x}\n{gone}\n{\"json\": 1} {unknown}",
+            &[("x", "1".into()), ("gone", String::new())],
+            &["gone"],
+        );
+        assert_eq!(out, "A 1\n{\"json\": 1} {unknown}");
+    }
+
+    #[test]
+    fn blocks_number_leaf_paragraphs_and_skip_figures() {
+        let html = "<html><head><title>T</title></head><body><h1>Chapter 1</h1><div><p>One &amp; <b>two</b>.</p><p></p></div>\
+<ul><li>Item a</li><li>Item b</li></ul><figure class=\"glx-figure\" data-glx=\"img\"><div>x</div></figure><table><tr><td><p>cell</p></td></tr></table></body></html>";
+        let blocks = number_blocks(html);
+        let texts: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, vec!["Chapter 1", "One & two .", "Item a", "Item b", "cell"]);
+        let ul_end = html.find("</ul>").unwrap() + 5;
+        assert_eq!(blocks[2].insert_at, ul_end);
+        assert_eq!(blocks[3].insert_at, ul_end);
+        assert_eq!(&html[blocks[1].start..blocks[1].start + 2], "<p");
+        assert_eq!(blocks[1].n, 2);
+    }
+
+    #[test]
+    fn apply_strip_and_text_check_round_trip() {
+        let html = "<html><body><p>Hello.</p><p>World.</p></body></html>";
+        let blocks = number_blocks(html);
+        let placed = apply_plan(html, &[(blocks[0].insert_at, image_src("Glossarion_ch001_1.png"))], true);
+        assert!(placed.contains("<figure class=\"glx-figure\" data-glx=\"img\"><img class=\"glx-illustration\" src=\"Interactive_Images/Glossarion_ch001_1.png\" alt=\"\"/></figure><p>World.</p>"));
+        assert!(placed.contains(BOOK_WRAPPER_OPEN));
+        assert!(check_text_unchanged(html, &placed).is_ok());
+        assert!(has_injections(&placed));
+        assert_eq!(strip_injections(&placed), html);
+        assert!(check_text_unchanged(html, "<p>Hello.</p><p>Changed.</p>").is_err());
+        let removed = remove_figure(&placed, "Interactive_Images/Glossarion_ch001_1.png");
+        assert!(!removed.contains("<figure"));
+        let marked = "<p class=\"mine glx-x\" data-glx-cls=\"glx-x\">a</p>";
+        assert_eq!(strip_injections(marked), "<p class=\"mine\">a</p>");
+    }
+
+    #[test]
+    fn plans_parse_cap_and_match_glossary_names() {
+        let reply = "Here you go:\n```json\n{\"images\":[{\"after_paragraph\":\"[2]\",\"quote\":\"World\",\"characters\":\"mira, Bob\",\"prompt\":\"Mira waves\"},{\"after_paragraph\":1,\"prompt\":\"\"},{\"after_paragraph\":1,\"prompt\":\"second\"}],\"classes\":[{\"paragraph\":1,\"class\":\"glx-x\"}]}\n```";
+        let map = vec![("Mira".to_string(), "Mira Valen".to_string())];
+        let plan = parse_plan(reply, 1, &map).unwrap();
+        assert_eq!(plan.images.len(), 1);
+        assert_eq!(plan.images[0].after_paragraph, 2);
+        assert_eq!(plan.images[0].characters, vec!["mira", "Bob"]);
+        assert_eq!(plan.images[0].matched, vec![("mira".to_string(), "Mira Valen".to_string())]);
+        assert!(plan.warnings.iter().any(|w| w == "kept 1 of 2 images"));
+        assert!(plan.warnings.iter().any(|w| w.contains("dropped unknown class")));
+        assert!(parse_plan("no json here", 1, &map).is_err());
+    }
+
+    #[test]
+    fn blocks_are_located_by_number_or_quote() {
+        let blocks = number_blocks("<p>The first paragraph.</p><p>Second one here.</p><p>Third and last.</p>");
+        assert_eq!(locate_block(&blocks, 2, "Second one").unwrap().n, 2);
+        assert_eq!(locate_block(&blocks, 1, "Third and").unwrap().n, 3);
+        assert_eq!(locate_block(&blocks, 3, "").unwrap().n, 3);
+        assert!(locate_block(&blocks, 1, "Completely different words").is_none());
+        assert!((seq_ratio("abcd", "abcf") - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn character_selection_follows_type_mode_letters_and_cap() {
+        let entries = vec![
+            entry("character", "Mira Valen", "미라", "female", "A knight"),
+            entry("character", "Al", "알", "male", ""),
+            entry("place", "Castle Dorn", "성", "", ""),
+            entry("term", "Mana", "마나", "", ""),
+        ];
+        let refs = References::default();
+        let s = Settings::default();
+        assert_eq!(selected_characters(&entries, &s, &refs), vec!["Mira Valen"]);
+        let s = settings(json!({"interactive_images_reference_min_chars": 0}));
+        assert_eq!(selected_characters(&entries, &s, &refs), vec!["Mira Valen", "Al"]);
+        let s = settings(json!({"interactive_images_reference_mode": "custom", "interactive_images_reference_custom_types": ["places"]}));
+        assert_eq!(selected_characters(&entries, &s, &refs), vec!["Castle Dorn"]);
+        let s = settings(json!({"interactive_images_reference_mode": "all", "interactive_images_reference_max_characters": 2}));
+        assert_eq!(selected_reference_characters(&entries, &s, &refs), vec!["Mira Valen", "Castle Dorn"]);
+        let s = settings(json!({"interactive_images_reference_mode": "all", "interactive_images_reference_max_characters": 0}));
+        assert_eq!(selected_reference_characters(&entries, &s, &refs).len(), 3);
+    }
+
+    #[test]
+    fn mentions_use_whole_words_and_unique_name_parts() {
+        let entries = vec![entry("character", "Mira Valen", "미라", "", ""), entry("character", "Bob", "밥", "", "")];
+        let m = MentionMatcher::new(&entries, &["Mira Valen".to_string(), "Bob".to_string()]);
+        assert_eq!(m.mentioned("Then Mira smiled."), vec!["Mira Valen"]);
+        assert!(m.mentioned("A Mirage and Bobby.").is_empty());
+        assert_eq!(m.mentioned("bob left"), vec!["Bob"]);
+    }
+
+    #[test]
+    fn passages_and_profile_request() {
+        let entries = vec![entry("character", "Mira", "미라", "female", "A knight")];
+        let htmls = vec![
+            "<p>Mira drew her sword.</p><p>Nothing here.</p>".to_string(),
+            "<p>Mira laughed.</p><p>Mira slept.</p>".to_string(),
+        ];
+        let spellings = vec![("Mira".to_string(), character_spellings(&entries, "Mira"))];
+        let found = find_passages(htmls, &spellings, 2, 0);
+        assert_eq!(found["Mira"], vec!["Mira drew her sword.", "Mira laughed."]);
+        let s = Settings::default();
+        let genders = character_genders(&entries);
+        let text = profile_request_text(
+            &s,
+            "Mira",
+            &character_entry_text(&entries, "Mira", &s),
+            &gender_line_text(genders.get("Mira"), &s),
+            &found["Mira"],
+        );
+        assert!(text.starts_with("Describe how Mira looks, for an illustrator.\nMira: A knight\nGender: female\n"));
+        let off = settings(json!({"interactive_images_include_gender": false}));
+        let text = profile_request_text(&off, "Mira", "", &gender_line_text(genders.get("Mira"), &off), &[]);
+        assert!(!text.contains("Gender"));
+        assert_eq!(format_character("Mira", genders.get("Mira"), &s), "Mira (female)");
+        assert_eq!(format_character("Mira", genders.get("Mira"), &off), "Mira");
+    }
+
+    #[test]
+    fn conflicting_or_unknown_genders_are_not_sent() {
+        let entries = vec![
+            entry("character", "A", "a", "male", ""),
+            entry("character", "A", "a2", "female", ""),
+            entry("character", "B", "b", "unknown", ""),
+            entry("character", "C", "c", "girl", ""),
+            entry("character", "D", "d", "nonbinary", ""),
+        ];
+        let g = character_genders(&entries);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g["C"], "female");
+    }
+
+    #[test]
+    fn aspect_ratio_is_fixed_or_picked_from_the_ticked_ratios() {
+        let fixed = settings(json!({"interactive_images_aspect_ratio": "16:9"}));
+        assert_eq!(pick_aspect_ratio(&fixed, 3, 1), "16:9");
+        let auto = settings(json!({"interactive_images_aspect_ratio": "auto", "interactive_images_aspect_choices": ["1:1", "21:9"]}));
+        let a = pick_aspect_ratio(&auto, 3, 1);
+        assert!(a == "1:1" || a == "21:9");
+        assert_eq!(a, pick_aspect_ratio(&auto, 3, 1));
+        let none = settings(json!({"interactive_images_aspect_ratio": "auto", "interactive_images_aspect_choices": []}));
+        assert_eq!(pick_aspect_ratio(&none, 3, 1), "");
+    }
+
+    #[test]
+    fn references_are_picked_round_robin_up_to_the_limit() {
+        let refs = References {
+            characters: vec![
+                ("Mira".into(), vec!["references/mira_1.png".into(), "references/mira_2.png".into()]),
+                ("Bob".into(), vec!["references/bob_1.png".into()]),
+            ],
+            style: vec!["references/style_1.png".into()],
+            generated: vec!["references/bob_1.png".into()],
+            ..Default::default()
+        };
+        let picked = select_references(&refs, &["Bob".into(), "mira".into()], 3);
+        assert_eq!(
+            picked,
+            vec![
+                (Some("Bob".into()), "references/bob_1.png".into()),
+                (Some("mira".into()), "references/mira_1.png".into()),
+                (Some("mira".into()), "references/mira_2.png".into()),
+            ]
+        );
+        let own = own_art_references(&refs, "Bob", 5);
+        assert_eq!(own[0], (None, "references/style_1.png".to_string()));
+        assert_eq!(own.len(), 3);
+        assert!(own_art_references(&refs, "Mira", 5).iter().all(|(_, p)| p != "references/bob_1.png"));
+        assert_eq!(effective_reference_count("gpt-image-1", 5), 1);
+        assert_eq!(effective_reference_count("dall-e-3", 5), 0);
+        assert_eq!(effective_reference_count("gemini-3-pro-image-preview", 20), 20.min(14));
+        assert_eq!(effective_reference_count("custom-model", 5), 5);
+        let list = reference_list_text(&own, DEFAULT_REFERENCE_LINE, "art style");
+        assert!(list.starts_with("Image 1: art style\nImage 2: "));
+    }
+
+    #[test]
+    fn references_json_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut refs = References::default();
+        refs.set_profile("Mira", "  Tall, silver hair.  ");
+        let rel = refs.add_generated_image(tmp.path(), "Mira Valen!", b"\x89PNGdata", "png").unwrap();
+        assert_eq!(rel, "references/mira_valen_1.png");
+        refs.save(tmp.path()).unwrap();
+        let back = References::load(tmp.path());
+        assert_eq!(back.profile_text("mira"), "Tall, silver hair.");
+        assert_eq!(back.character_images("Mira Valen!"), (Vec::new(), vec![rel]));
+    }
+
+    #[test]
+    fn image_model_resolution_order() {
+        let s = settings(json!({"interactive_images_image_model": "gemini-3-pro-image-preview"}));
+        assert_eq!(resolve_image_model(&s, "pool-model", "deepseek-chat").0, "gemini-3-pro-image-preview");
+        let d = Settings::default();
+        assert_eq!(resolve_image_model(&d, "pool-model", "deepseek-chat").0, "pool-model");
+        assert_eq!(resolve_image_model(&d, "", "deepseek/deepseek-chat").0, "");
+        let (m, _, probe) = resolve_image_model(&d, "", "some-new-model");
+        assert_eq!(m, "some-new-model");
+        assert!(probe);
+        assert!(!resolve_image_model(&d, "", "gemini-2.5-flash-image").2);
+    }
+
+    #[test]
+    fn builds_need_a_rebuild_when_stale_failed_or_rechecked() {
+        let html = "<p>Hi.</p><figure data-glx=\"img\"><img src=\"x\"/></figure>";
+        let done = json!({"status": "completed", "source_hash": visible_text_hash(html), "images": [{"status": "completed"}]});
+        assert!(!needs_build(Some(&done), html));
+        assert!(needs_build(Some(&done), "<p>Hi there.</p>"));
+        assert!(needs_build(Some(&done), "<p>Hi.</p>"));
+        assert!(needs_build(None, html));
+        assert!(needs_build(Some(&json!({"status": "failed"})), html));
+        assert!(needs_build(Some(&json!({"status": "skipped", "error": NO_GLOSSARY_SKIP_REASON})), html));
+        assert!(!needs_build(Some(&json!({"status": "skipped", "error": "no text paragraphs"})), html));
+    }
+
+    #[test]
+    fn planner_prompt_lists_characters_and_paragraphs() {
+        let s = Settings::default();
+        let blocks = number_blocks("<p>One.</p><p>Two.</p>");
+        let prompts = build_planner_prompts(&s, &blocks, "Ch 1", &["Mira (female)".into()], 0, 2);
+        assert_eq!(prompts.len(), 1);
+        let p = &prompts[0].0;
+        assert!(p.contains("Pick up to 2 moments worth illustrating.\nPick moments"));
+        assert!(p.contains("Characters in this book:\nMira (female)\n"));
+        assert!(p.ends_with("Chapter: Ch 1\n[1] One.\n[2] Two."));
+        let bg = settings(json!({"interactive_images_subjects": "backgrounds"}));
+        let p = &build_planner_prompts(&bg, &blocks, "Ch 1", &[], 0, 1)[0].0;
+        assert!(p.contains("Illustrate scenery and places only"));
+        assert_eq!(chunk_image_share(3, 1, 4), 1);
+        assert_eq!(chunk_image_share(3, 3, 4), 3);
+    }
+
+    #[test]
+    fn image_filenames_and_sniffing() {
+        assert_eq!(image_filename(12, 1, "jpeg"), "Glossarion_ch012_1.jpg");
+        assert_eq!(sniff_ext(b"\x89PNG....").unwrap(), "png");
+        assert_eq!(sniff_ext(b"\xff\xd8\xff").unwrap(), "jpg");
+        assert_eq!(sniff_ext(b"RIFF\0\0\0\0WEBPVP8 ").unwrap(), "webp");
+        assert!(sniff_ext(b"GIF89a").is_err());
+    }
+}

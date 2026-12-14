@@ -349,7 +349,9 @@ export function TranslateWorkspace() {
                 ? "QA Scanning"
                 : jobKind === "compile"
                   ? "Compiling Output"
-                  : "Translating";
+                  : jobKind === "interactive_images"
+                    ? "Interactive Images"
+                    : "Translating";
   const jobUnitLabel = isGlossaryRefineJob ? "Chunk" : jobKind === "metadata" ? "Step" : "Chapter";
 
   const jobMatchesActive =
@@ -732,6 +734,14 @@ export function TranslateWorkspace() {
                     >
                       <span>Translate Chapter Headers</span>
                       <span className="text-[11px] text-muted">Batch TOC</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setOpenPill(null); void runJob("interactive_images"); }}
+                      className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
+                    >
+                      <span>Interactive Images</span>
+                      <span className="text-[11px] text-muted">Pictures</span>
                     </button>
                     <div className="my-1 border-t border-hairline" />
                     <button

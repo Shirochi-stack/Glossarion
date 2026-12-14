@@ -127,7 +127,8 @@ interface WorkspaceStore {
       | "metadata"
       | "translate_headers"
       | "async_batch"
-      | "rpgmaker",
+      | "rpgmaker"
+      | "interactive_images",
     inputs?: string[],
     params?: Record<string, unknown>,
   ) => Promise<void>;

@@ -19857,7 +19857,7 @@
               "group": "",
               "sort_rank": 100,
               "hidden": false,
-              "readonly": "Edited in Tools › Interactive Images › Models (the ratios Auto picks from)",
+              "readonly": "",
               "secret": false,
               "lock_rule": null,
               "visible_rule": null
