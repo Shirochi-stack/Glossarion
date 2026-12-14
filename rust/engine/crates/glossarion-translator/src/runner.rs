@@ -1479,10 +1479,8 @@ impl JobEngine {
             .and_then(|v| v.as_f64())
             .or(Some(0.3))
             .map(|f| f as f32);
-        let max_tokens = {
-            let v = self.config.get_u64_any(&["max_output_tokens"], 0);
-            (v > 0).then_some(v as u32)
-        };
+        // Output Token Limit (PySide6 default 128000); a provider that rejects it is retried with its own.
+        let max_tokens = Some(crate::tsettings::max_output_tokens(&self.config));
         let ts = Arc::new(crate::tsettings::TranslateSettings::load(&self.config));
         let batch_enabled = ts.batch_enabled;
         let concurrency = if batch_enabled && !is_single_pass {
@@ -3001,10 +2999,7 @@ impl JobEngine {
                 temperature: Some(
                     crate::tsettings::Settings::new(&self.config).float("translation_temperature", 0.3) as f32,
                 ),
-                max_tokens: {
-                    let v = crate::tsettings::Settings::new(&self.config).int("max_output_tokens", 0);
-                    (v > 0).then_some(v.min(u32::MAX as i64) as u32)
-                },
+                max_tokens: Some(crate::tsettings::max_output_tokens(&self.config)),
                 reasoning_effort: meta_reasoning_effort,
                 thinking_budget: meta_thinking_budget,
                 ..Default::default()
@@ -4870,10 +4865,7 @@ impl JobEngine {
                     .and_then(|v| v.as_f64())
                     .or(Some(0.3))
                     .map(|f| f as f32);
-                let max_tok = {
-                    let v = engine.config.get_u64_any(&["max_output_tokens"], 0);
-                    (v > 0).then_some(v as u32)
-                };
+                let max_tok = Some(crate::tsettings::max_output_tokens(&engine.config));
                 let mut items = Vec::new();
                 for ch in &pending {
                     if let Ok(raw) =
@@ -5319,9 +5311,13 @@ impl JobEngine {
                 )
                 .replace("{language}", &language);
                 let temperature = engine.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
-                let max_out = engine.config.get_u64_any(&["max_output_tokens"], 8192) as usize;
-                let compression = engine.config.get_f64_any(&["compression_factor"], 1.0).max(0.1);
-                let budget = ((max_out as f64 / compression) as usize).clamp(500, 60_000);
+                // `rpgmaker_job`: the Output Token Limit (default 128000) on every request, chunks of
+                // max(500, (limit - 200) / compression factor) tokens (factor 3.0 when not positive).
+                let max_out = crate::tsettings::max_output_tokens(&engine.config) as usize;
+                let compression = Some(engine.config.get_f64_any(&["compression_factor"], 3.0))
+                    .filter(|f| *f > 0.0)
+                    .unwrap_or(3.0);
+                let budget = (((max_out as f64 - 200.0) / compression) as usize).max(500);
                 let glossary_book = engine
                     .db
                     .get_book(&folder)

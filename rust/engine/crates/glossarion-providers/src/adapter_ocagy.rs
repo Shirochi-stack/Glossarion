@@ -244,6 +244,29 @@ fn static_google_models() -> Value {
     Value::Object(models)
 }
 
+/// `_model_output_limit`: the output limit `opencode.json` declares for an OpenCode model.
+fn model_output_limit(model_id: &str) -> Option<u32> {
+    let (provider, model) = model_id.split_once('/')?;
+    if provider != "google" {
+        return None;
+    }
+    static_google_models()
+        .get(model)?
+        .pointer("/limit/output")?
+        .as_u64()
+        .filter(|n| *n > 0)
+        .map(|n| n.min(u32::MAX as u64) as u32)
+}
+
+/// `_effective_output_limit`: the requested limit, capped at the model's declared limit.
+pub fn effective_output_limit(model_id: &str, requested: u32) -> u32 {
+    let requested = requested.max(1);
+    match model_output_limit(model_id) {
+        Some(limit) => requested.min(limit),
+        None => requested,
+    }
+}
+
 pub fn workspace_config(temperature: Option<f32>) -> Value {
     let mut config = json!({
         "$schema": "https://opencode.ai/config.json",
@@ -737,6 +760,18 @@ async fn run_request(
             "OpenCode Antigravity: opencode run --model {model_id}{}",
             variant.as_ref().map(|v| format!(" --variant {v}")).unwrap_or_default()
         ));
+        // `_log_generation_controls`: OpenCode caps the limit at the model's declared output limit.
+        let effective = effective_output_limit(&model_id, max_tokens);
+        let temperature = req.temperature.unwrap_or(0.3);
+        if effective < max_tokens {
+            log(&format!(
+                "🎛️ Glossarion controls OpenCode generation: temperature={temperature}, max_tokens={effective} (requested {max_tokens}; model cap {effective})."
+            ));
+        } else {
+            log(&format!(
+                "🎛️ Glossarion controls OpenCode generation: temperature={temperature}, max_tokens={effective}."
+            ));
+        }
         let prompt = build_prompt(&req.system_prompt, &req.messages);
         let timeout = Duration::from_secs(req.read_timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1));
         let cwd = request_dir.clone();
@@ -845,6 +880,14 @@ impl ModelProvider for OcagyAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_limit_is_capped_at_the_declared_model_limit() {
+        assert_eq!(effective_output_limit("google/antigravity-claude-sonnet-4-6", 128_000), 64_000);
+        assert_eq!(effective_output_limit("google/antigravity-gemini-3.1-pro", 128_000), 65_535);
+        assert_eq!(effective_output_limit("google/antigravity-gemini-3.1-pro", 8_000), 8_000);
+        assert_eq!(effective_output_limit("google/unknown-model", 128_000), 128_000);
+    }
 
     #[test]
     fn route_numbers_follow_python() {

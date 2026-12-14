@@ -33,7 +33,6 @@ The script does not search the desktop frontend, so 20 of its 98 shown keys do w
 **Read, but not working like PySide6:**
 - 24 Python-only manga keys (`PYTHON_ONLY_KEYS` in `glossarion-translator/src/manga_settings.rs`): tiling, preprocessing thresholds, cloud OCR confidence, Azure merge multiplier, fallback OCR, ROI locality, RT-DETR concurrency, `font_scale`, the debug and log flags, parallel render, inpainting batch size, auto/bubble dilation iterations. The engine only reads them to say in the job log that Rust ignores them.
 - `qa_scanner_settings.truncation_embed_threshold`: Rust has no embedding model and uses Python's no-embedding fallback.
-- `max_output_tokens`: Rust has no "limit too large, retry with the provider's limit" step, so an unsaved limit is not sent.
 - `manual_context_limit`, `compression_factor`: the glossary engine uses its own token budgets when they are unsaved.
 - `partial_b2_entries_per_request`: a fixed 20, not PySide6's automatic -1.
 - `custom_entry_types` / `custom_glossary_fields`: used for export columns and the entry-type filter; the extraction prompt placeholders keep PySide6's default texts.
@@ -52,7 +51,7 @@ What the 80 are, in short:
 - The book review generator (6 keys), `manual_custom_fields`, the image/video/audio/refinement output modes, the NanoGPT video and GTool prompts, `vision_ocr_source_prepass`.
 - QA: AI image review (5 keys), `check_glossary_names`, `auto_repair_image_links`, and two cache keys PySide6 doesn't use either.
 - Settings PySide6 also ignores (`glossary_max_text_size`, `process_webnovel_images`, `target_image_tokens`, `lang_prompt_behavior`, `forced_source_lang`, `synthetic_merge_headers`, four manga keys).
-- `use_sorted_fallback`, `skip_non_spine_special_files`, `epub_details_show_special_files`, `skip_image_title_translation`, `allow_ai_markdown_headers`, `gemini_long_decode` (needs google-genai's client-side continuation), `preserve_asterisk_separator_lines`.
+- `use_sorted_fallback`, `skip_non_spine_special_files`, `epub_details_show_special_files`, `skip_image_title_translation`, `allow_ai_markdown_headers`, `preserve_asterisk_separator_lines`.
 
 ### Dead settings by Settings section
 
@@ -74,12 +73,6 @@ What the 80 are, in short:
 |---|---|---|---|
 | Auto-Mapping (Auto-Fill) | `append_glossary_auto_load` | When Append Glossary is enabled, automatically Auto-Fill glossary mapping based on filename matching. | `glossary_document.py`, `settings_rules.py` |
 | Manual Glossary Map (not shown) | `manual_glossary_map` | * Manual Glossary Map; env `GLOSSARY_MAPPING_SOURCE`, `MANUAL_GLOSSARY` | `headless_owner.py`, `input_preparation.py` |
-
-#### Models & Thinking > Service Tier (1)
-
-| Setting | Key | What it does in Python Glossarion | Python use |
-|---|---|---|---|
-| Long Decode (Gemini 4) | `gemini_long_decode` | Gemini 4 models write at most 65,536 output tokens per decode hop. | `run_env.py`, `other_settings.py` |
 
 #### Extraction & Parsing > Engine & Filtering (14)
 

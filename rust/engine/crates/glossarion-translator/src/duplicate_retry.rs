@@ -33,15 +33,15 @@ impl DuplicateCheck {
             return None;
         }
         let get = |k: &str| -> Option<Value> { cfg.get(k).ok().flatten() };
+        let hunter = AiHunterConfig::from_lookup(&get);
         Some(Self {
             mode,
             lookback: cfg.get_u64_any(&["duplicate_lookback_chapters"], 5).max(1) as usize,
-            max_retries: cfg
-                .get_u64_any(&["ai_hunter_config.retry_attempts"], 6)
-                .clamp(1, 10) as usize,
-            disable_temperature_change: cfg
-                .get_bool_any(&["ai_hunter_config.disable_temperature_change"], false),
-            hunter: AiHunterConfig::from_lookup(&get),
+            // AI Hunter's Retry Attempts (spin box 1-10, default 6) is the duplicate retry count
+            // in every detection mode (`max_duplicate_retries`).
+            max_retries: hunter.retry_attempts.clamp(1, 10),
+            disable_temperature_change: hunter.disable_temperature_change,
+            hunter,
         })
     }
 
@@ -224,6 +224,33 @@ mod tests {
         assert_eq!(dc.retry_temperature(Some(0.3), 3), Some(0.3));
         assert!((dc.retry_temperature(Some(0.3), 5).unwrap() - 0.5).abs() < 1e-6);
         assert_eq!(dc.retry_temperature(None, 2), None);
+    }
+
+    #[test]
+    fn ai_hunter_retry_settings_drive_the_duplicate_loop() {
+        // saved as Glossarion saves them: inside the ai_hunter_config object
+        let (_t, cfg) = cfg_with(&[
+            ("retry_duplicate_bodies", json!(true)),
+            (
+                "ai_hunter_config",
+                json!({"retry_attempts": 2, "disable_temperature_change": true}),
+            ),
+        ]);
+        let dc = DuplicateCheck::load(&cfg).unwrap();
+        assert_eq!(dc.max_retries, 2);
+        // the configured temperature on every retry
+        for attempt in 1..=5 {
+            assert_eq!(dc.retry_temperature(Some(0.7), attempt), Some(0.7));
+        }
+        let (_t, cfg) = cfg_with(&[
+            ("retry_duplicate_bodies", json!(true)),
+            ("ai_hunter_config.retry_attempts", json!(4)),
+        ]);
+        let dc = DuplicateCheck::load(&cfg).unwrap();
+        assert_eq!(dc.max_retries, 4);
+        assert!(!dc.disable_temperature_change);
+        // steps start from the configured temperature, capped at 1.0
+        assert!((dc.retry_temperature(Some(0.95), 2).unwrap() - 1.0).abs() < 1e-6);
     }
 
     #[test]

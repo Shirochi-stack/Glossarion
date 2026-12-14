@@ -447,7 +447,14 @@ pub fn shared_auth_client() -> Client {
         .clone()
 }
 
+/// The adapter of a provider, with the "output limit too large -> retry with the provider's limit"
+/// step around it (`output_limits::OutputLimitRetry`).
 pub fn build_adapter(manifest: ProviderManifest) -> Box<dyn ModelProvider> {
+    let kind = manifest.adapter;
+    Box::new(crate::output_limits::OutputLimitRetry { inner: build_raw_adapter(manifest), kind })
+}
+
+fn build_raw_adapter(manifest: ProviderManifest) -> Box<dyn ModelProvider> {
     let client = shared_http_client();
     match manifest.adapter {
         AdapterKind::OpenaiCompatible => Box::new(OpenAiCompatibleAdapter { manifest, client }),
@@ -1838,6 +1845,91 @@ impl ModelProvider for GeminiNativeAdapter {
         req: CompletionRequest,
         on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
+        let mut body = self.build_request_body(&req);
+        // `automatic_continuation` is an SDK option, not a request field.
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("automatic_continuation");
+        }
+        // Long Decode (Gemini 4): follow the continuation token across decode hops.
+        let (long_decode, reason) = crate::long_decode::for_request(&req);
+        if let (true, Some(reason), Some(cb)) = (long_decode, reason.as_ref(), on_delta.as_ref()) {
+            cb(StreamDelta::Status(format!(
+                "🧵 Gemini Long Decode on for {}: {reason}; continuing past {} output tokens (max_output_tokens={})",
+                req.model,
+                crate::long_decode::HOP_TOKENS,
+                req.max_tokens.map(|m| m.to_string()).unwrap_or_else(|| "None".into())
+            )));
+        }
+        let (mut resp, mut token) = self.send_hop(&req, &body, on_delta.as_ref(), None).await?;
+        while long_decode {
+            let Some(next) = token.take() else {
+                break;
+            };
+            if let Some(cb) = on_delta.as_ref() {
+                cb(StreamDelta::Status(
+                    "🧵 Gemini Long Decode: decode hop ended at its output limit; continuing".into(),
+                ));
+            }
+            body["continuationToken"] = json!(next);
+            let (hop, hop_token) = self
+                .send_hop(&req, &body, on_delta.as_ref(), Some(next.as_str()))
+                .await?;
+            crate::long_decode::merge_hop(&mut resp, hop, true);
+            token = hop_token;
+        }
+        Ok(resp)
+    }
+
+    async fn list_models(
+        &self,
+        api_key: &str,
+        base_url_override: Option<&str>,
+    ) -> Result<Vec<ModelEntry>> {
+        let base = base_url_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.manifest.base_url)
+            .trim_end_matches('/');
+        let url = format!("{base}/models");
+        let resp = self
+            .client
+            .get(&url)
+            .header("x-goog-api-key", api_key)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {} polling gemini", resp.status()));
+        }
+        let val: Value = resp.json().await?;
+        let arr = val
+            .get("models")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(arr
+            .into_iter()
+            .filter_map(|item| {
+                item.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim_start_matches("models/").to_string())
+            })
+            .map(|id| ModelEntry {
+                id: format!("gemini/{id}"),
+                provider: "gemini".into(),
+                polled: true,
+            })
+            .collect())
+    }
+}
+
+impl GeminiNativeAdapter {
+    /// One request (one decode hop): the answer and the hop's resumable continuation token.
+    async fn send_hop(
+        &self,
+        req: &CompletionRequest,
+        body: &Value,
+        on_delta: Option<&StreamCallback>,
+        start_token: Option<&str>,
+    ) -> Result<(CompletionResponse, Option<String>)> {
         let want_stream = req.stream;
         let base = req
             .base_url_override
@@ -1851,9 +1943,8 @@ impl ModelProvider for GeminiNativeAdapter {
         } else {
             format!("{base}/models/{model_clean}:generateContent")
         };
-        let body = self.build_request_body(&req);
 
-        let mut builder = self.client.post(&url).json(&body);
+        let mut builder = self.client.post(&url).json(body);
         // OAuth routes (authgem-vertex/) send no API key and bring an Authorization header
         // through the manifest's extra headers instead.
         if !req.api_key.trim().is_empty() {
@@ -1927,11 +2018,21 @@ impl ModelProvider for GeminiNativeAdapter {
                     cb(StreamDelta::Content(text.clone()));
                 }
             }
-            return Ok(CompletionResponse {
+            let finish_reason = val
+                .pointer("/candidates/0/finishReason")
+                .or_else(|| val.pointer("/promptFeedback/blockReason"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let token = crate::long_decode::next_token(
+                finish_reason.as_deref(),
+                val.pointer("/candidates/0/continuationToken").and_then(|v| v.as_str()),
+                start_token,
+            );
+            let resp = CompletionResponse {
                 text,
                 thinking_text: final_think,
                 raw_text,
-                model: req.model,
+                model: req.model.clone(),
                 input_tokens: val
                     .pointer("/usageMetadata/promptTokenCount")
                     .and_then(|v| v.as_u64()),
@@ -1944,15 +2045,12 @@ impl ModelProvider for GeminiNativeAdapter {
                 cached_tokens: val
                     .pointer("/usageMetadata/cachedContentTokenCount")
                     .and_then(|v| v.as_u64()),
-                finish_reason: val
-                    .pointer("/candidates/0/finishReason")
-                    .or_else(|| val.pointer("/promptFeedback/blockReason"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
+                finish_reason,
                 ttft_ms: Some(t0.elapsed().as_millis() as u64),
                 was_streamed: false,
                 forced_truncated: false,
-            });
+            };
+            return Ok((resp, token));
         }
 
         // True Gemini SSE streaming
@@ -1967,6 +2065,8 @@ impl ModelProvider for GeminiNativeAdapter {
         let mut cached_tokens = None;
         let mut ttft_ms: Option<u64> = None;
         let mut forced_truncated = false;
+        // the latest continuation token of this hop (`StreamContinuation.observe`)
+        let mut hop_token: Option<String> = None;
         let mut rep_watch = req
             .enable_repetition_watch
             .then(|| RepetitionWatch::new(3, req.forced_truncation_secs()));
@@ -2048,6 +2148,18 @@ impl ModelProvider for GeminiNativeAdapter {
                 {
                     finish_reason = Some(fr.to_string());
                 }
+                if let Some(t) = val
+                    .pointer("/candidates/0/continuationToken")
+                    .and_then(|v| v.as_str())
+                    .filter(|t| !t.is_empty())
+                {
+                    hop_token = Some(t.to_string());
+                } else if finish_reason
+                    .as_deref()
+                    .is_some_and(|fr| !fr.eq_ignore_ascii_case("CONTINUATION"))
+                {
+                    hop_token = None;
+                }
                 input_tokens = val
                     .pointer("/usageMetadata/promptTokenCount")
                     .and_then(|v| v.as_u64())
@@ -2068,11 +2180,16 @@ impl ModelProvider for GeminiNativeAdapter {
         }
 
         let text = extract_thinking_and_content(&content_acc).0;
-        Ok(CompletionResponse {
+        let token = if forced_truncated {
+            None
+        } else {
+            crate::long_decode::next_token(finish_reason.as_deref(), hop_token.as_deref(), start_token)
+        };
+        let resp = CompletionResponse {
             text,
             thinking_text: thinking_acc,
             raw_text: content_acc,
-            model: req.model,
+            model: req.model.clone(),
             input_tokens,
             output_tokens,
             reasoning_tokens,
@@ -2081,47 +2198,8 @@ impl ModelProvider for GeminiNativeAdapter {
             ttft_ms,
             was_streamed: true,
             forced_truncated,
-        })
-    }
-
-    async fn list_models(
-        &self,
-        api_key: &str,
-        base_url_override: Option<&str>,
-    ) -> Result<Vec<ModelEntry>> {
-        let base = base_url_override
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&self.manifest.base_url)
-            .trim_end_matches('/');
-        let url = format!("{base}/models");
-        let resp = self
-            .client
-            .get(&url)
-            .header("x-goog-api-key", api_key)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("HTTP {} polling gemini", resp.status()));
-        }
-        let val: Value = resp.json().await?;
-        let arr = val
-            .get("models")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        Ok(arr
-            .into_iter()
-            .filter_map(|item| {
-                item.get("name")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim_start_matches("models/").to_string())
-            })
-            .map(|id| ModelEntry {
-                id: format!("gemini/{id}"),
-                provider: "gemini".into(),
-                polled: true,
-            })
-            .collect())
+        };
+        Ok((resp, token))
     }
 }
 
