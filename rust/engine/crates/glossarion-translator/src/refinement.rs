@@ -666,6 +666,7 @@ where
                 let batch = batch.clone();
                 let model_spec = model_spec.clone();
                 let sys_prompt = sys_prompt.clone();
+                let target_lang = target_lang.clone();
                 let rotators_ref = &rotators;
 
                 async move {
