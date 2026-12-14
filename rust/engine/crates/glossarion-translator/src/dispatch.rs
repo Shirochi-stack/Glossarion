@@ -56,7 +56,16 @@ fn raw_entries_to_pool(
         let p_lc = item.provider.to_ascii_lowercase();
         let keyless = matches!(
             p_lc.as_str(),
-            "ollama" | "authcd" | "authgem" | "authgpt" | "authnd" | "opera"
+            "ollama"
+                | "authcd"
+                | "authgem"
+                | "authgpt"
+                | "authnd"
+                | "opera"
+                | "authds"
+                | "authchatgpt"
+                | "authgrok"
+                | "authnan"
         );
         let entry = KeyPoolEntry {
             id: *start_id,
@@ -362,6 +371,15 @@ pub fn resolve_thinking_params(
         "deepseek" => {
             if cfg.get_bool_any(&["enable_deepseek_thinking"], true) {
                 (cfg_effort_or("deepseek_effort", "high"), None)
+            } else {
+                (None, None)
+            }
+        }
+        // Grok reasoning cannot be switched off: thinking off is its lowest effort (the adapter
+        // sends `low` when no effort is given), thinking on defaults to `high`.
+        "authgrok" => {
+            if cfg.get_bool_any(&["enable_gpt_thinking"], true) {
+                (cfg_effort_or("gpt_effort", "high"), None)
             } else {
                 (None, None)
             }

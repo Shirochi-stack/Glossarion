@@ -22,7 +22,7 @@ import type { KeyPoolsView, PoolKeyEntry, ProviderManifest } from "../../lib/api
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 
-const KEYLESS_PROVIDERS = new Set(["ollama", "authcd", "authgem", "authgpt", "authnd", "opera"]);
+const KEYLESS_PROVIDERS = new Set(["ollama", "authcd", "authgem", "authgpt", "authnd", "opera", "authds", "authchatgpt", "authgrok", "authnan"]);
 
 /** Custom themed autocomplete combobox replacing native <datalist> (avoids dark OS popups on light theme). */
 function ModelOverrideCombobox({

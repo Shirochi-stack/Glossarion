@@ -205,7 +205,10 @@ pub async fn start_login(manifest: &ProviderManifest) -> Result<AuthUrl> {
     })
 }
 
-async fn accept_callback(listener: TcpListener, timeout: Duration) -> Result<(String, String)> {
+pub(crate) async fn accept_callback(
+    listener: TcpListener,
+    timeout: Duration,
+) -> Result<(String, String)> {
     let (mut socket, _) = tokio::time::timeout(timeout, listener.accept())
         .await
         .context("Timed out waiting for OAuth callback")??;

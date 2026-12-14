@@ -50,7 +50,11 @@ export function ProvidersRemotePanel() {
     p.adapter === "authgem" ||
     p.adapter === "authgpt" ||
     p.adapter === "authnd" ||
-    p.adapter === "opera";
+    p.adapter === "opera" ||
+    p.adapter === "authds" ||
+    p.adapter === "authchatgpt" ||
+    p.adapter === "authgrok" ||
+    p.adapter === "authnan";
 
   const refreshAuthStatus = async (id: string) => {
     if (!api) return;
@@ -175,15 +179,53 @@ export function ProvidersRemotePanel() {
     if (!status) return "Checking…";
     if (status.error) return status.error;
     if (p.adapter === "authnd") return "Browser CAPTCHA";
+    if (p.adapter === "authgrok" && status.pending && !status.logged_in) {
+      return "Waiting for approval…";
+    }
     if (status.logged_in) {
       return status.account ? `Signed in as ${status.account}` : "Signed in";
     }
+    // Logged-out chatgpt.com still answers as a guest.
+    if (p.adapter === "authchatgpt") return "Guest (logged out)";
     return "Sign in required";
   };
 
   useEffect(() => {
     void loadProviders();
   }, [api]);
+
+  // Grok's device login finishes in the background once the code is approved: poll its status.
+  const grokPending = authStatuses["authgrok"]?.pending === true || authStart?.pending === true;
+  useEffect(() => {
+    if (!api || !grokPending) return;
+    let stopped = false;
+    const started = Date.now();
+    const timer = setInterval(async () => {
+      if (stopped) return;
+      if (Date.now() - started > 5 * 60 * 1000) {
+        clearInterval(timer);
+        setAuthStart((cur) => (cur?.provider === "authgrok" ? null : cur));
+        return;
+      }
+      try {
+        const status = await api.authStatus("authgrok");
+        if (stopped) return;
+        setAuthStatuses((prev) => ({ ...prev, authgrok: status }));
+        if (!status.pending) {
+          clearInterval(timer);
+          setAuthStart((cur) => (cur?.provider === "authgrok" ? null : cur));
+          if (status.logged_in) void refreshModels();
+          else if (status.login_error) setError(status.login_error);
+        }
+      } catch {
+        // Keep polling; a dropped request is not a failed login.
+      }
+    }, 3000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [api, grokPending]);
 
   const handleSaveProvider = async () => {
     if (!api || !pid.trim() || !baseUrl.trim()) return;
@@ -381,10 +423,23 @@ export function ProvidersRemotePanel() {
                                 ? authBusy === p.id
                                   ? "Signing in…"
                                   : "Google Login"
-                                : "Login"}
+                                : p.adapter === "authds"
+                                  ? authBusy === p.id
+                                    ? "Waiting for sign-in…"
+                                    : "DeepSeek Login"
+                                  : p.adapter === "authgrok"
+                                    ? "Grok Login"
+                                    : p.adapter === "authnan"
+                                      ? "NanoGPT Login"
+                                      : p.adapter === "authchatgpt"
+                                        ? "ChatGPT Login"
+                                        : "Login"}
                           </button>
                         )}
-                        {(p.adapter === "authcd" || p.adapter === "authgpt") && (
+                        {(p.adapter === "authcd" ||
+                          p.adapter === "authgpt" ||
+                          p.adapter === "authchatgpt" ||
+                          p.adapter === "authgrok") && (
                           <button
                             className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:bg-card-hover hover:text-fg disabled:opacity-40"
                             disabled={authBusy === p.id}
@@ -426,24 +481,32 @@ export function ProvidersRemotePanel() {
                             </a>
                           )}
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            className="h-7 min-w-0 flex-1 rounded-[5px] border border-hairline bg-canvas px-2 font-mono text-[11px] text-fg outline-none focus:border-accent"
-                            placeholder="Paste redirect URL or authorization code"
-                            value={authCode}
-                            onChange={(e) => setAuthCode(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") void handleAuthComplete();
-                            }}
-                          />
-                          <button
-                            className="rounded bg-accent px-2 py-1 text-[10.5px] font-medium text-white disabled:opacity-40"
-                            disabled={!authCode.trim() || authBusy === p.id}
-                            onClick={() => void handleAuthComplete()}
-                          >
-                            Complete
-                          </button>
-                        </div>
+                        {p.adapter === "authgrok" ? (
+                          <div className="text-[11px] text-muted">
+                            Enter code{" "}
+                            <span className="font-mono font-semibold text-fg">{authStart.user_code}</span>{" "}
+                            on the page; this finishes by itself once approved.
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              className="h-7 min-w-0 flex-1 rounded-[5px] border border-hairline bg-canvas px-2 font-mono text-[11px] text-fg outline-none focus:border-accent"
+                              placeholder="Paste redirect URL or authorization code"
+                              value={authCode}
+                              onChange={(e) => setAuthCode(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") void handleAuthComplete();
+                              }}
+                            />
+                            <button
+                              className="rounded bg-accent px-2 py-1 text-[10.5px] font-medium text-white disabled:opacity-40"
+                              disabled={!authCode.trim() || authBusy === p.id}
+                              onClick={() => void handleAuthComplete()}
+                            >
+                              Complete
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

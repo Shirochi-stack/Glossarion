@@ -151,6 +151,10 @@ export interface ProviderManifest {
     | "authgpt"
     | "authnd"
     | "opera"
+    | "authds"
+    | "authchatgpt"
+    | "authgrok"
+    | "authnan"
     | "google_translate_free";
   base_url: string;
   models_endpoint?: string;
@@ -179,6 +183,13 @@ export interface AuthStatus {
   has_refresh_token?: boolean;
   token_path?: string;
   error?: string;
+  /** Grok device login: a code is waiting for approval. */
+  pending?: boolean;
+  login_error?: string | null;
+  user_code?: string;
+  verification_uri?: string;
+  auth_url?: string;
+  expires_in?: number;
 }
 
 export interface AuthStart {
@@ -188,6 +199,10 @@ export interface AuthStart {
   manual_url?: string | null;
   state?: string;
   redirect_uri?: string;
+  user_code?: string;
+  verification_uri?: string;
+  expires_in?: number;
+  pending?: boolean;
   token?: string;
   status?: AuthStatus;
   error?: string;

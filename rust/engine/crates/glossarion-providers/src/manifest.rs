@@ -20,6 +20,18 @@ pub enum AdapterKind {
     #[serde(rename = "opera")]
     Opera,
     GoogleTranslateFree,
+    /// DeepSeek web chat in a browser profile.
+    #[serde(rename = "authds")]
+    AuthDs,
+    /// ChatGPT web chat in a headless browser tab (the `authgpt/` login is optional).
+    #[serde(rename = "authchatgpt")]
+    AuthChatGpt,
+    /// Grok through xAI's device login and the Grok CLI Responses proxy.
+    #[serde(rename = "authgrok")]
+    AuthGrok,
+    /// NanoGPT through a browser-approved API key.
+    #[serde(rename = "authnan")]
+    AuthNan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -30,6 +42,12 @@ pub enum AuthKind {
     GeminiWeb,
     OperaCdp,
     NvidiaHcaptcha,
+    /// DeepSeek web login in a browser profile (`authds/`).
+    DeepseekWeb,
+    /// xAI device login (RFC 8628) with a shown code (`authgrok/`).
+    GrokDevice,
+    /// NanoGPT PKCE approval that returns an API key (`authnan/`).
+    NanoKey,
 }
 
 /// Authentication configuration for a provider. Only the fields relevant to the
@@ -572,6 +590,129 @@ pub fn builtin_manifests() -> Vec<ProviderManifest> {
             builtin: true,
             ..Default::default()
         },
+        ProviderManifest {
+            id: "authds".into(),
+            name: "DeepSeek Web (AuthDS)".into(),
+            adapter: AdapterKind::AuthDs,
+            base_url: "https://chat.deepseek.com".into(),
+            models_endpoint: String::new(),
+            supports_streaming: true,
+            supports_reasoning: true,
+            default_models: strings(&["flash", "pro", "flash-thinking", "pro-thinking"]),
+            route_prefixes: strings(&["authds"]),
+            poll_models: false,
+            requires_api_key: false,
+            auth: Some(AuthConfig {
+                kind: AuthKind::DeepseekWeb,
+                browser_env: "AUTHDS_BROWSER_BINARY".into(),
+                ..Default::default()
+            }),
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        },
+        ProviderManifest {
+            id: "authchatgpt".into(),
+            name: "ChatGPT Web (AuthChatGPT)".into(),
+            adapter: AdapterKind::AuthChatGpt,
+            base_url: "https://chatgpt.com".into(),
+            models_endpoint: String::new(),
+            supports_streaming: true,
+            supports_reasoning: true,
+            default_models: strings(&[
+                "auto",
+                "gpt-6-instant",
+                "gpt-6-medium",
+                "gpt-6-high",
+                "gpt-6-extra-high",
+                "gpt-6-pro",
+                "gpt-5.6-sol-instant",
+                "gpt-5.6-sol-medium",
+                "gpt-5.6-sol-high",
+                "gpt-5.6-sol-extra-high",
+                "gpt-5.6-sol-pro",
+                "gpt-5.5-instant",
+                "gpt-5.5-medium",
+                "gpt-5.5-high",
+                "gpt-5.5-extra-high",
+                "gpt-5.5-pro",
+            ]),
+            route_prefixes: strings(&["authchatgpt"]),
+            requires_api_key: false,
+            // The login is the optional `authgpt/` one: same OAuth app and the same token file.
+            // The chat never opens a sign-in itself (`auto_login` off).
+            auth: Some(AuthConfig {
+                kind: AuthKind::Oauth,
+                client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
+                auth_url: "https://auth.openai.com/oauth/authorize".into(),
+                token_url: "https://auth.openai.com/oauth/token".into(),
+                scopes: "openid profile email offline_access".into(),
+                redirect_uri: "http://localhost:1455/auth/callback".into(),
+                callback_path: "/auth/callback".into(),
+                callback_port: Some(1455),
+                audience: "https://api.openai.com/v1".into(),
+                refresh_margin_seconds: 300,
+                auto_login: false,
+                token_file: "authgpt_tokens.json".into(),
+                browser_env: "AUTHCHATGPT_BROWSER_BINARY".into(),
+                ..Default::default()
+            }),
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        },
+        ProviderManifest {
+            id: "authgrok".into(),
+            name: "Grok (AuthGrok)".into(),
+            adapter: AdapterKind::AuthGrok,
+            base_url: "https://cli-chat-proxy.grok.com/v1".into(),
+            models_endpoint: "/models-v2".into(),
+            supports_streaming: true,
+            supports_reasoning: true,
+            default_models: strings(&[
+                "grok-4.5",
+                "grok-4.3",
+                "grok-build",
+                "grok-composer-2.5-fast",
+                "grok-4.20-0309-reasoning",
+                "grok-4.20-0309-non-reasoning",
+                "grok-4.20-multi-agent-0309",
+            ]),
+            route_prefixes: strings(&["authgrok"]),
+            requires_api_key: false,
+            auth: Some(AuthConfig {
+                kind: AuthKind::GrokDevice,
+                client_id: "b1a00492-073a-47ea-816f-4c329264a828".into(),
+                token_url: "https://auth.x.ai/oauth2/token".into(),
+                refresh_margin_seconds: 120,
+                token_file: "authgrok_tokens.json".into(),
+                ..Default::default()
+            }),
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        },
+        ProviderManifest {
+            id: "authnan".into(),
+            name: "NanoGPT (AuthNan)".into(),
+            adapter: AdapterKind::AuthNan,
+            base_url: "https://nano-gpt.com/api/subscription/v1".into(),
+            models_endpoint: "/models".into(),
+            supports_streaming: true,
+            supports_reasoning: true,
+            route_prefixes: strings(&["authnan"]),
+            requires_api_key: false,
+            auth: Some(AuthConfig {
+                kind: AuthKind::NanoKey,
+                scopes: "api.use models.read".into(),
+                auto_login: true,
+                token_file: "authnan_tokens.json".into(),
+                ..Default::default()
+            }),
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        },
     ]
 }
 
@@ -842,5 +983,29 @@ mod tests {
         let (google_free, google_model) = reloaded.resolve_model("google-translate-free");
         assert_eq!(google_free.adapter, AdapterKind::GoogleTranslateFree);
         assert_eq!(google_model, "google-translate-free");
+
+        for (route, id, kind, model) in [
+            ("authds/pro-thinking", "authds", AdapterKind::AuthDs, "pro-thinking"),
+            ("authchatgpt/gpt-6-medium", "authchatgpt", AdapterKind::AuthChatGpt, "gpt-6-medium"),
+            ("authgpt/gpt-5.5", "authgpt", AdapterKind::AuthGpt, "gpt-5.5"),
+            ("authgrok/grok-4.5", "authgrok", AdapterKind::AuthGrok, "grok-4.5"),
+            ("authnan/openai/gpt-4o", "authnan", AdapterKind::AuthNan, "openai/gpt-4o"),
+        ] {
+            let (m, name) = reloaded.resolve_model(route);
+            assert_eq!(m.id, id, "{route}");
+            assert_eq!(m.adapter, kind, "{route}");
+            assert_eq!(name, model, "{route}");
+            assert!(!m.requires_api_key, "{route}");
+        }
+        // The ChatGPT web route shares the authgpt login but never opens a sign-in itself.
+        let chatgpt = reloaded.get("authchatgpt").unwrap();
+        let chatgpt_auth = chatgpt.auth.as_ref().unwrap();
+        let gpt_auth = reloaded.get("authgpt").unwrap().auth.as_ref().unwrap();
+        assert_eq!(chatgpt_auth.token_file, gpt_auth.token_file);
+        assert_eq!(chatgpt_auth.client_id, gpt_auth.client_id);
+        assert!(!chatgpt_auth.auto_login && gpt_auth.auto_login);
+        assert_eq!(reloaded.get("authgrok").unwrap().auth.as_ref().unwrap().kind, AuthKind::GrokDevice);
+        assert_eq!(reloaded.get("authnan").unwrap().auth.as_ref().unwrap().kind, AuthKind::NanoKey);
+        assert_eq!(reloaded.get("authds").unwrap().auth.as_ref().unwrap().kind, AuthKind::DeepseekWeb);
     }
 }

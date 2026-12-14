@@ -102,11 +102,21 @@ impl KeyPoolEntry {
             return false;
         }
         if !self.keyless && self.api_key.trim().is_empty() {
-            // Allow entries for keyless providers (ollama, authcd, authgem, authgpt, authnd, opera)
+            // Allow entries for keyless providers (ollama, authcd, authgem, authgpt, authnd, opera,
+            // authds, authchatgpt, authgrok, authnan)
             let p = self.provider.to_ascii_lowercase();
             let is_local_or_auth = matches!(
                 p.as_str(),
-                "ollama" | "authcd" | "authgem" | "authgpt" | "authnd" | "opera"
+                "ollama"
+                    | "authcd"
+                    | "authgem"
+                    | "authgpt"
+                    | "authnd"
+                    | "opera"
+                    | "authds"
+                    | "authchatgpt"
+                    | "authgrok"
+                    | "authnan"
             );
             if !is_local_or_auth {
                 return false;

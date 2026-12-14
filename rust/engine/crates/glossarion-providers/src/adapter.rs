@@ -233,6 +233,12 @@ pub fn build_adapter(manifest: ProviderManifest) -> Box<dyn ModelProvider> {
         AdapterKind::GoogleTranslateFree => Box::new(
             crate::adapter_google_translate_free::GoogleTranslateFreeAdapter { manifest, client },
         ),
+        AdapterKind::AuthDs => Box::new(crate::adapter_authds::AuthDsAdapter { manifest }),
+        AdapterKind::AuthChatGpt => {
+            Box::new(crate::adapter_authchatgpt::AuthChatGptAdapter { manifest })
+        }
+        AdapterKind::AuthGrok => Box::new(crate::adapter_authgrok::AuthGrokAdapter { manifest }),
+        AdapterKind::AuthNan => Box::new(crate::adapter_authnan::AuthNanAdapter { manifest }),
     }
 }
 

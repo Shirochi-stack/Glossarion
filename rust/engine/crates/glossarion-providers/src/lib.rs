@@ -1,7 +1,11 @@
 pub mod adapter;
 pub mod adapter_authcd;
+pub mod adapter_authchatgpt;
+pub mod adapter_authds;
 pub mod adapter_authgem;
 pub mod adapter_authgpt;
+pub mod adapter_authgrok;
+pub mod adapter_authnan;
 pub mod adapter_authnd;
 pub mod adapter_google_translate_free;
 pub mod adapter_search_opera;
@@ -15,7 +19,16 @@ pub use adapter::{
     build_adapter, ChatMessage, CompletionRequest, CompletionResponse, ModelEntry, ModelProvider,
     StreamCallback, StreamDelta,
 };
+pub use adapter_authchatgpt::authchatgpt_has_login;
+pub use adapter_authds::{authds_has_session, authds_login, authds_logout};
 pub use adapter_authgem::{authgem_has_session, authgem_login, authgem_logout};
+pub use adapter_authgrok::{
+    authgrok_begin_login, authgrok_has_login, authgrok_login_state, authgrok_logout,
+    authgrok_refresh, GrokLogin, GrokLoginState,
+};
+pub use adapter_authnan::{
+    authnan_begin_login, authnan_complete, authnan_has_login, authnan_logout,
+};
 pub use keys::{KeyContext, KeyPoolEntry, KeyRotator, PoolPick};
 pub use manifest::{AdapterKind, ProviderManifest, ProviderRegistry};
 pub use stream_guards::{
