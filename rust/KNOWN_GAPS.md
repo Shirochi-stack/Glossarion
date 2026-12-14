@@ -39,19 +39,18 @@ The script does not search the desktop frontend, so 20 of its 98 shown keys do w
 - `glossary_placeholder_texts`: only the Glossary Refinement's `{surname_tracking_instruction}` text and conditions are read; the extraction prompt overrides are not.
 - `interactive_images_include_gender`: uses glossary genders only.
 - `epub_reader_layout`: `single_page` looks like scroll.
-- `pdf_fast_rendering`: only converts images the PDF writer cannot embed.
 
-**Hidden, with reasons.** The 34 hidden settings that nothing reads have their reason in the taxonomy's `hidden` list (`readonly` field). In short: Rust has no PyTorch, Python worker processes or Qt event loop (Qwen2-VL OCR, torch precision, ONNX conversion, worker RAM caps, model-pool cleanup, YOLO limits, the GUI yield, the thread-executor switch), pdf-extract reads a PDF in one pass (`pdf_extraction_workers`, `pdf_async_page_threshold`, `pdf_render_mode`), reqwest has no host-pool count (`http_pool_connections`), PySide6 never reads them either (`glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling`, the five `*_trim_count` fields, `glossary_translation_prompt`, `use_thread_pool_extraction`, `context_window_size`, `use_header_as_output`), or Rust keeps them elsewhere (`active_glossary_prompt_profiles`, `enabled`).
+**Hidden, with reasons.** The 34 hidden settings that nothing reads have their reason in the taxonomy's `hidden` list (`readonly` field). In short: Rust has no PyTorch, Python worker processes or Qt event loop (Qwen2-VL OCR, torch precision, ONNX conversion, worker RAM caps, model-pool cleanup, YOLO limits, the GUI yield, the thread-executor switch), pdf-extract reads a PDF in one pass (`pdf_extraction_workers`, `pdf_async_page_threshold`, `pdf_render_mode`), reqwest has no host-pool count (`http_pool_connections`), PySide6 never reads them either (`glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling`, the five `*_trim_count` fields, `glossary_translation_prompt`, `use_thread_pool_extraction`, `context_window_size`, `use_header_as_output`, `lang_prompt_behavior`, `forced_source_lang`, `synthetic_merge_headers`), have no Rust counterpart (`use_sorted_fallback`: Rust's header translation has no failing OPF match to fall back from; `skip_non_spine_special_files`: Rust compiles only spine chapters), or Rust keeps them elsewhere (`active_glossary_prompt_profiles`, `enabled`).
 
 The descriptions come from the setting's tooltip, or else Glossarion's tooltip in `src/settings_schema_data.py`. A `*` means neither app has a tooltip, so the description is the label and group. "Python use" names the `src/` module(s) that read the setting.
 
 What the 80 are, in short:
 - Glossary: the unified cross-book glossary, fuzzy auto mapping, the Minimal smart sentence filter, the gender tracker, manual editor backups, `include_description` (needs prompt texts that don't exist yet), `manual_glossary_path`, the legacy `manual_glossary_prompt`, `save_glossary_in_output`, the Parallel EPUB Glossary tool, `append_glossary_auto_load` and `manual_glossary_map`.
-- Chapter numbering (`chapter_number_offset`, `disable_zero_detection`, `enable_decimal_chapters`; Rust numbers by spine position), `never_consider_in_between_files_as_special`, and the Glossary Name Check (10 keys, not ported).
+- The Glossary Name Check (10 keys, not ported).
 - The book review generator (6 keys), `manual_custom_fields`, the image/video/audio/refinement output modes, the NanoGPT video and GTool prompts, `vision_ocr_source_prepass`.
 - QA: AI image review (5 keys), `check_glossary_names`, `auto_repair_image_links`, and two cache keys PySide6 doesn't use either.
-- Settings PySide6 also ignores (`glossary_max_text_size`, `process_webnovel_images`, `target_image_tokens`, `lang_prompt_behavior`, `forced_source_lang`, `synthetic_merge_headers`, four manga keys).
-- `use_sorted_fallback`, `skip_non_spine_special_files`, `epub_details_show_special_files`, `skip_image_title_translation`, `allow_ai_markdown_headers`, `preserve_asterisk_separator_lines`.
+- Settings PySide6 also ignores (`glossary_max_text_size`, `process_webnovel_images`, `target_image_tokens`, four manga keys).
+- `skip_image_title_translation`.
 
 ### Dead settings by Settings section
 
@@ -74,22 +73,18 @@ What the 80 are, in short:
 | Auto-Mapping (Auto-Fill) | `append_glossary_auto_load` | When Append Glossary is enabled, automatically Auto-Fill glossary mapping based on filename matching. | `glossary_document.py`, `settings_rules.py` |
 | Manual Glossary Map (not shown) | `manual_glossary_map` | * Manual Glossary Map; env `GLOSSARY_MAPPING_SOURCE`, `MANUAL_GLOSSARY` | `headless_owner.py`, `input_preparation.py` |
 
-#### Extraction & Parsing > Engine & Filtering (14)
+#### Extraction & Parsing > Engine & Filtering (10)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
 | Auto-fix Strength | `glossary_name_check_autofix_level` | Which findings Auto-fix replaces (and the review pre-checks). | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
-| Chapter Number Offset | `chapter_number_offset` | * Chapter Extraction Settings: Chapter Number Offset; env `CHAPTER_NUMBER_OFFSET` | `other_settings.py` |
 | Chapters Checked at Once | `glossary_name_check_workers` | How many chapters the named-entity model (NER) checks at the same time in the QA scan and the glossary name review, up to this device's cores (they... | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
-| Disable 0-based Chapter Detection | `disable_zero_detection` | * Chapter Extraction Settings: Disable 0-based Chapter Detection; env `DISABLE_ZERO_DETECTION` | `settings_schema_data.py` |
-| Enable Decimal Chapter Detection (EPUBs) | `enable_decimal_chapters` | * Processing Options: Enable Decimal Chapter Detection (EPUBs); env `ENABLE_DECIMAL_CHAPTERS` | `settings_schema_data.py` |
 | Glossary Name Check After Translation (Experimental) | `glossary_name_check` | After each chapter, finds glossary names the model spelled differently (e.g. | `glossary_name_check.py`, `other_settings.py` |
 | Glossary Name Check Mode | `glossary_name_check_mode` | Auto-fix replaces one close spelling of a character name; Review first only logs what it finds. | `other_settings.py` |
 | Name Check Minimum Raw Entry Length | `glossary_name_check_min_chars` | Glossary names shorter than this are not checked (default 2: a 1-character raw name such as 강 also occurs inside ordinary words; 0 = every length). | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
 | Names Keep Their Numbers | `glossary_name_check_match_numbers` | A spelling with another number, or none, is never taken for a glossary name ('Demon Kings' is not '72 Demon Kings'), and a name whose number is glu... | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
 | NER Plural Exclusion | `glossary_name_check_plural_exclusion` | A glossary name in its plural (or singular) is the same name, word by word: 'Heroes of the Sword' for 'Hero of the Sword', 'Beastmen' for 'Beastman... | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
 | NER Tense Exclusion (Not Recommended) | `glossary_name_check_tense_exclusion` | Not recommended: a glossary name in another verb form is the same name ('Fallen Angel' / 'Falling Angel', and 'will' + verb inside a title). | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
-| Never Consider in Between Files as Special | `never_consider_in_between_files_as_special` | For EPUB glossary extraction and parallel EPUB pairing, apply special-file keywords only to files before the first non-special document or after th... | `epub_special_files.py`, `interactive_images_progress_core.py` |
 | Skip Plural / Tense Exclusion for | `glossary_name_check_inflection_skip_types` | Entry types whose names never count in another plural or verb form: personal names, where 'Luca' is not 'Lucas'. | `glossary_name_check.py`, `run_env.py` |
 | Use Named Entity Recognition Model (NER) | `glossary_name_check_use_ner` | Finds the names in each translated chapter with an English named-entity model (person / place / organization; 104 MB, downloaded on first use). | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
 
@@ -160,39 +155,11 @@ What the 80 are, in short:
 | RapidOCR Detection Mode | `rapidocr_detection_mode` | * RapidOCR Detection Mode; env `MANGA_RAPIDOCR_DETECTION_MODE` | `manga_env.py`, `manga_settings_defaults.py` |
 | RapidOCR Use Recognition | `rapidocr_use_recognition` | * RapidOCR Use Recognition; env `MANGA_RAPIDOCR_USE_RECOGNITION` | `manga_env.py`, `manga_settings_defaults.py` |
 
-#### Metadata & TOC > Book Metadata (3)
+#### Metadata & TOC > Chapter Headers (1)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
-| Language to Use (Always Specify) | `forced_source_lang` | * Language to Use (Always Specify); env `FORCED_SOURCE_LANG` | `TransateKRtoEN.py`, `metadata_batch_translator.py` |
-| Source Language in Prompts | `lang_prompt_behavior` | * Source Language in Prompts; env `LANG_PROMPT_BEHAVIOR` | `TransateKRtoEN.py`, `metadata_batch_translator.py` |
-| Use Sorted Fallback | `use_sorted_fallback` | If standalone OPF-based matching fails, fall back to sorted index matching. | `translation_pipeline.py` |
-
-#### Metadata & TOC > Table of Contents (1)
-
-| Setting | Key | What it does in Python Glossarion | Python use |
-|---|---|---|---|
-| Skip Non-Spine Special Files in EPUB | `skip_non_spine_special_files` | Restores the legacy compiler filter. | `other_settings.py` |
-
-#### Metadata & TOC > Chapter Headers (3)
-
-| Setting | Key | What it does in Python Glossarion | Python use |
-|---|---|---|---|
-| Allow AI-created Markdown Headers | `allow_ai_markdown_headers` | Allow Markdown headings returned by the AI to become HTML heading tags, even when those headings did not come from source h1-h6 tags. | `translation_pipeline.py`, `other_settings.py` |
 | Skip Image Title Translation (Use Original Filename) | `skip_image_title_translation` | When enabled, image title/filename translation is skipped. | `image_job.py`, `other_settings.py` |
-| Synthetic Merge Headers | `synthetic_merge_headers` | Automatically merge split header fragments into clean chapter headings when compiling EPUBs. | `owner_state.py`, `settings_schema_data.py` |
-
-#### EPUB & PDF Output > EPUB Build (1)
-
-| Setting | Key | What it does in Python Glossarion | Python use |
-|---|---|---|---|
-| Show Special Files in Book Details | `epub_details_show_special_files` | * Show Special Files in Book Details | `epub_library.py`, `library_core.py` |
-
-#### Network & Debug > HTTP & Proxy (1)
-
-| Setting | Key | What it does in Python Glossarion | Python use |
-|---|---|---|---|
-| Keep Asterisk-only Lines as Text (Prevent <hr>) | `preserve_asterisk_separator_lines` | When enabled, standalone lines containing three or more consecutive asterisks—such as *****—remain literal text instead of becoming an HTML &lt;hr&... | `async_batch_core.py`, `run_env.py` |
 
 ## 2. Dead or partial features
 
@@ -239,7 +206,7 @@ Status: **partial**: some of it works; **missing**: not in the Rust app at all; 
 | 15 | `tts_core.py`, `reader_tts_ui.py` | partial | Text-to-speech uses Inworld, Gemini TTS and OpenAI-compatible `/audio/speech`. The local Halgakos voice, KoboldCpp voices and Google Cloud TTS are not in Rust. |
 | 16 | `ollamapull.py`, `koboldpull.py` | partial | `ollamapull/<model>` and `koboldpull/hf.co/<user>/<repo>/<file.gguf>` are ported (`glossarion-providers/src/local_models.rs`). Not ported: installing or updating Ollama itself, the split-GGUF pull into Ollama, Ollama's token-ban llama.cpp server, a download confirmation dialog, and KoboldCpp voice and image models. |
 | 17 | `google_drive_core.py` | different | Drive sync uses the `drive.file` scope, so the app only sees files and folders it created. Nothing is ever deleted on Drive. |
-| 18 | `epub_compiler.rs`, `pdf_writer.rs` | partial | PDF output is a hand-built PDF 1.5 with no system libraries: standard Times fonts (a system TrueType font is embedded only when the book needs other characters; override with `GLOSSARION_PDF_FONT`), no CSS layout, tables flattened to text, WebP/GIF images skipped. Sidecars (MD/TXT) are written when the book is compiled, not after each chapter. Image compression settings, `pdf_render_*` and `pdf_fast_rendering` are ignored. |
+| 18 | `epub_compiler.rs`, `pdf_writer.rs` | partial | PDF output is a hand-built PDF 1.5 with no system libraries: standard Times fonts (a system TrueType font is embedded only when the book needs other characters; override with `GLOSSARION_PDF_FONT`), no CSS layout, tables flattened to text, WebP/GIF images skipped. Sidecars (MD/TXT) are written when the book is compiled, not after each chapter. `pdf_render_*` is ignored; with `pdf_fast_rendering` and image compression on, every image goes in as JPEG at the compression quality. |
 
 ### Providers
 

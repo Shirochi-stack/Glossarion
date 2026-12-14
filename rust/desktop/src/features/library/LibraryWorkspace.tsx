@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  Activity, BookOpen, FilePlus2, FolderOpen, Languages, MoreVertical, Pause,
+  Activity, BookOpen, FilePlus2, Info, FolderOpen, Languages, MoreVertical, Pause,
   PictureInPicture2, Play, Trash2, UploadCloud,
 } from "lucide-react";
 import { ConfirmModal } from "../../components/controls";
+import { BookDetailsModal } from "./BookDetailsModal";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
 import type { BookCard } from "../../lib/api";
 import { libraryGridClass, normalizeSort, sortBooks, type LibrarySort } from "../../lib/librarySettings";
@@ -43,6 +44,7 @@ export function LibraryWorkspace() {
   const [dragging, setDragging] = useState(false);
   const [menuState, setMenuState] = useState<{ book: BookCard; x: number; y: number } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<BookCard | null>(null);
+  const [detailsBook, setDetailsBook] = useState<BookCard | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -462,6 +464,17 @@ export function LibraryWorkspace() {
           >
             <Activity size={13} className="text-muted" /> Chapter Progress
           </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setDetailsBook(menuState.book);
+              setMenuState(null);
+            }}
+            className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-fg hover:bg-[var(--hairline)]"
+          >
+            <Info size={13} className="text-muted" /> Book Details
+          </button>
           {(menuState.book.output_folder || menuState.book.path) && (
             <button
               type="button"
@@ -489,6 +502,10 @@ export function LibraryWorkspace() {
           </button>
         </div>,
         document.body,
+      )}
+
+      {detailsBook && api && (
+        <BookDetailsModal api={api} book={detailsBook} onClose={() => setDetailsBook(null)} />
       )}
 
       <ConfirmModal

@@ -1859,11 +1859,13 @@ async fn import_library(
                     }
                     // `retain_source_extension`: outputs keep the source file names
                     let retain_names = st.config.get_bool_any(&["retain_source_extension"], false);
+                    // `enable_decimal_chapters` (PySide6 default on): `Chapter_1.5` keeps its number as `Chapter_1_5`
+                    let decimal_names = st.config.get_bool_any(&["enable_decimal_chapters"], true);
                     let mut used_names = std::collections::HashSet::new();
                     for ch in &meta.spine {
                         let key = format!("{}", ch.spine_index + 1);
                         let safe_out = retain_names
-                            .then(|| glossarion_core::epub::retained_chapter_filename(&ch.href, &mut used_names))
+                            .then(|| glossarion_core::epub::retained_chapter_filename(&ch.href, &mut used_names, decimal_names))
                             .flatten()
                             .unwrap_or_else(|| sanitize_chapter_filename(ch.spine_index, &ch.title));
                         let _ = st.progress.upsert_chapter(&make_chapter_row(
@@ -2226,6 +2228,18 @@ async fn epub_preview(
     let reader = reader_settings_json(&st.config);
     // "Use the Book's Own Table of Contents": the chapter list shows the book's TOC labels.
     let native_toc = reader["native_toc"].as_bool().unwrap_or(false);
+    // Book Details' special files (`library_core._is_configured_special_file`): the configured special
+    // names, except numbered ones while "Translate All Numbered HTML" is on; shown with "Show special
+    // files" (`epub_details_show_special_files`) or "Translate Special Files".
+    let special_rule = glossarion_translator::chapter_rules::SpecialFileRule::load(&st.config);
+    let show_special_files =
+        st.config.get_bool_any(&["epub_details_show_special_files"], false) || special_rule.translate_special;
+    let is_special_file = |href: &str| -> bool {
+        let base = href.replace('\\', "/");
+        let base = base.rsplit('/').next().unwrap_or("").to_string();
+        let numbered = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base.as_str()).chars().any(|c| c.is_ascii_digit());
+        special_rule.is_special(&base) && !(special_rule.translate_all_numbered && numbered)
+    };
     let mut chapters_json = Vec::new();
     let mut active_html = String::new();
     let mut active_source_mode = "original";
@@ -2285,6 +2299,7 @@ async fn epub_preview(
                 "title": display_title,
                 "translated": has_trans,
                 "status": ch.status,
+                "special": is_special_file(&ch.source_href),
             }));
 
             if idx == chapter_idx {
@@ -2321,6 +2336,7 @@ async fn epub_preview(
                 "title": sp.title,
                 "translated": false,
                 "status": "pending",
+                "special": is_special_file(&sp.href),
             }));
         }
         active_html = meta
@@ -2340,6 +2356,7 @@ async fn epub_preview(
         "folder": book.output_folder,
         "title": book.translated_title.unwrap_or(book.title),
         "chapters": chapters_json,
+        "show_special_files": show_special_files,
         "illustrations": illustrations,
         "html": active_html,
         "source_mode": active_source_mode,

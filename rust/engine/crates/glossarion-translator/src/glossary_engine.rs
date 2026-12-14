@@ -633,6 +633,39 @@ where
         .unwrap_or_default();
 
     let mut target_chapters: Vec<&ChapterProgress> = chapters.iter().collect();
+    // An EPUB's special files are left out (`extract_glossary_from_epub`), decided over the book's
+    // whole reading order so "Never Consider in Between Files as Special" sees its real boundaries.
+    if book.source_path.to_ascii_lowercase().ends_with(".epub") {
+        let mut reading_order: Vec<String> = glossarion_core::epub::inspect_epub(Path::new(&book.source_path))
+            .map(|m| m.spine.into_iter().map(|s| s.full_path).collect())
+            .unwrap_or_default();
+        if reading_order.is_empty() {
+            let mut ordered: Vec<&ChapterProgress> = chapters.iter().collect();
+            ordered.sort_by_key(|c| c.spine_index);
+            reading_order = ordered.iter().map(|c| c.source_href.clone()).collect();
+        }
+        let flags = crate::chapter_rules::glossary_special_file_flags(config, &reading_order);
+        let special: HashSet<&str> = reading_order
+            .iter()
+            .zip(flags)
+            .filter(|(_, special)| *special)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let before = target_chapters.len();
+        target_chapters.retain(|c| !special.contains(c.source_href.as_str()));
+        let skipped = before - target_chapters.len();
+        if skipped > 0 {
+            bus.log_stage(
+                job_id,
+                &book.id,
+                "glossary",
+                "info",
+                "glossary_special_files",
+                format!("⏭️ Skipped {skipped} special file(s) (enable 'Translate Special Files' to include them)"),
+                None,
+            );
+        }
+    }
     if max_chapters_cfg > 0 && target_chapters.len() > max_chapters_cfg {
         target_chapters.truncate(max_chapters_cfg);
     }
