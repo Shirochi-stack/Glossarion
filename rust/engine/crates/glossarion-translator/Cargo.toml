@@ -14,7 +14,7 @@ glossarion-core = { path = "../glossarion-core" }
 glossarion-providers = { path = "../glossarion-providers" }
 glossarion-qa = { path = "../glossarion-qa" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-ort = "=2.0.0-rc.10"
+# Prebuilt static ONNX Runtime, downloaded at build time; no copy-dylibs (the DLL copy step fails inside the Tauri target dir)`nort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "download-binaries", "tls-rustls"] }
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
