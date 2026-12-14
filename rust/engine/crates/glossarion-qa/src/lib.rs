@@ -15,8 +15,6 @@ pub enum QaScanMode {
     Quick,
     Full,
     AiHunter,
-    /// Custom Mode: every Full Scan check; the thresholds come from `qa_scanner_settings.*`.
-    Custom,
     GlossaryOnly,
     /// Custom scan mode: the user's thresholds from the Custom Mode dialog.
     Custom,
