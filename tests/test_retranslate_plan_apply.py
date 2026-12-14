@@ -1108,13 +1108,50 @@ def test_manual_refinement_code_is_verbatim():
     run_body = _apply_edits(_legacy_lines(15100, 15196, 4, 0), [  # 2026-10-31: the refinement key pool's limit
         ("    effective_output_tokens = extractor._effective_glossary_output_limit(config, model)\n",
          "    effective_output_tokens = extractor._refinement_pool_output_limit(\n"
-         "        config, extractor._effective_glossary_output_limit(config, model))\n", 1),
+         "        config, extractor._effective_glossary_output_limit(config, model, from_config=live), from_config=live)\n", 1),
+        # 2026-12-15: the current Output Token Limit / compression factor / key pools, not the previous run's env
+        ("    os.environ.update({key: str(value or '') for key, value in env_updates.items()})\n",
+         "    # The current Output Token Limit / compression factor, set at run start as a glossary\n"
+         "    # extraction run does (run_env._build_glossary_extraction_env), not the previous run's.\n"
+         "    live_output_tokens, live_compression = _live_refinement_limits(self, config)\n"
+         "    if live_output_tokens is not None:\n"
+         "        env_updates['MAX_OUTPUT_TOKENS'] = str(live_output_tokens)\n"
+         "        env_updates['GLOSSARY_MAX_OUTPUT_TOKENS'] = str(live_output_tokens)\n"
+         "    if live_compression is not None:\n"
+         "        env_updates['GLOSSARY_REFINEMENT_COMPRESSION_FACTOR'] = str(live_compression)\n"
+         "    live = live_output_tokens is not None  # a GUI owner: its config holds the key pools as shown now\n"
+         "    if live:\n"
+         "        # the key pools as the Multi API Key Manager shows them now (the client reads these first)\n"
+         "        env_updates['USE_MULTI_API_KEYS'] = '1' if config.get('use_multi_api_keys', False) else '0'\n"
+         "        env_updates['GLOSSARY_API_KEYS'] = json.dumps(config.get('glossary_keys', []) or [])\n"
+         "    os.environ.update({key: str(value or '') for key, value in env_updates.items()})\n"
+         "    if live:\n"
+         "        import key_pools\n"
+         "        key_pools.export_key_pool_env(config)\n", 1),
     ])
     assert run_body in funcs["run_manual_glossary_refinement"]
     prepare = _apply_edits(_legacy_lines(18239, 18324, 8, 0), [
-        ("        effective_output_tokens = extractor._effective_glossary_output_limit(config, model)\n",
+        # the refinement key pool's limit; 2026-12-15: the preview reads the current Output Token
+        # Limit / compression factor (_live_refinement_limits), not the previous run's env
+        ("        effective_output_tokens = extractor._effective_glossary_output_limit(config, model)\n"
+         "        compression_factor = float(os.getenv(\n"
+         "            'GLOSSARY_REFINEMENT_COMPRESSION_FACTOR',\n"
+         "            os.getenv('COMPRESSION_FACTOR', str(config.get('compression_factor', 1.0))),\n"
+         "        ))\n",
+         "        live_output_tokens, live_compression = _live_refinement_limits(self, config)\n"
+         "        live = live_output_tokens is not None  # a GUI owner: its config holds the key pools as shown now\n"
          "        effective_output_tokens = extractor._refinement_pool_output_limit(\n"
-         "            config, extractor._effective_glossary_output_limit(config, model))\n", 1),
+         "            config,\n"
+         "            extractor._effective_glossary_output_limit(\n"
+         "                config, model, output_tokens=live_output_tokens, from_config=live),\n"
+         "            from_config=live)\n"
+         "        if live_compression is not None:\n"
+         "            compression_factor = live_compression\n"
+         "        else:\n"
+         "            compression_factor = float(os.getenv(\n"
+         "                'GLOSSARY_REFINEMENT_COMPRESSION_FACTOR',\n"
+         "                os.getenv('COMPRESSION_FACTOR', str(config.get('compression_factor', 1.0))),\n"
+         "            ))\n", 1),
         ("        self._show_message(\n"
          "            'warning',\n"
          "            'Glossary Not Found',\n"
@@ -1254,6 +1291,81 @@ def test_manual_refinement_plan_matches_the_frozen_closure(case, tmp_path, monke
     _options, forced = gpc.finish_manual_glossary_refinement(preview, preview.selected_types, 2)
     assert _options.target_chunk_count == 2
     assert _plan_view(forced) == _plan_view(preview.plan_for(preview.selected_types, 2))
+
+
+@pytest.mark.parametrize("glossary_limit", [-1, 300000])
+def test_refinement_preview_uses_the_current_output_limit(glossary_limit, tmp_path, monkeypatch):
+    """Owner 2026-12-15: raising the Output Token Limit from 128k to 512k left the refine preview at
+    the old split until a restart. The env still held the previous run's / startup's values."""
+    import extract_glossary_from_epub as extractor
+
+    glossary, progress = _refine_workspace(tmp_path)
+    config = {"output_directory": str(tmp_path / "out"), "glossary_max_output_tokens": glossary_limit}
+    source = str(tmp_path / "Book.epub")
+    locator = gpc.glossary_progress_locator(_RefineOwner(config), source, None)
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "128000")
+    monkeypatch.setenv("GLOSSARY_MAX_OUTPUT_TOKENS", "128000")
+    monkeypatch.setenv("GLOSSARY_REFINEMENT_COMPRESSION_FACTOR", "3.0")
+    monkeypatch.setattr(extractor, "_peek_live_pool_output_limit", lambda: None)
+    owner = _RefineOwner(config)
+    owner.max_output_tokens = 512000
+    owner.compression_factor_var = "2.0"
+    preview = gpc.prepare_manual_glossary_refinement(
+        owner, source, str(progress), ["character"], "gpt-x",
+        find_glossary=locator._find_glossary_for_refinement,
+        active_types_fn=locator._active_glossary_refinement_types)
+    wanted = 512000 if glossary_limit == -1 else glossary_limit
+    assert preview.safe_budget == extractor._compute_safe_input_tokens(wanted, 2.0)
+
+    # no GUI values (e.g. a headless owner): the environment as before
+    bare = _RefineOwner(config)
+    preview = gpc.prepare_manual_glossary_refinement(
+        bare, source, str(progress), ["character"], "gpt-x",
+        find_glossary=locator._find_glossary_for_refinement,
+        active_types_fn=locator._active_glossary_refinement_types)
+    wanted = 128000 if glossary_limit == -1 else glossary_limit
+    assert preview.safe_budget == extractor._compute_safe_input_tokens(wanted, 3.0)
+
+
+@pytest.mark.parametrize("pool", ["translation", "glossary", "refinement", "refinement_without_limits"])
+def test_refinement_preview_uses_the_current_key_pools(pool, tmp_path, monkeypatch):
+    """Owner 2026-12-15: the preview must also take the per-key output limits of the key pools as the
+    Multi API Key Manager holds them now (translation, glossary, refinement keys), not the environment
+    or the live pool a previous run left behind."""
+    import extract_glossary_from_epub as extractor
+
+    glossary, progress = _refine_workspace(tmp_path)
+    config = {
+        "output_directory": str(tmp_path / "out"),
+        "use_multi_api_keys": pool == "translation",
+        "multi_api_keys": [{"api_key": "t", "individual_output_token_limit": 200000},
+                           {"api_key": "t2", "enabled": False, "individual_output_token_limit": 1000}],
+        "use_glossary_keys": pool == "glossary",
+        "glossary_keys": [{"api_key": "g", "individual_output_token_limit": 300000}],
+        "use_glossary_refinement_keys": pool.startswith("refinement"),
+        "glossary_refinement_keys": (
+            [{"api_key": "r"}] if pool == "refinement_without_limits"
+            else [{"api_key": "r", "individual_output_token_limit": 400000}]),
+    }
+    source = str(tmp_path / "Book.epub")
+    locator = gpc.glossary_progress_locator(_RefineOwner(config), source, None)
+    # what an earlier run left behind: other pools, other limits
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "128000")
+    monkeypatch.setenv("GLOSSARY_MAX_OUTPUT_TOKENS", "128000")
+    monkeypatch.setenv("USE_GLOSSARY_KEYS", "1")
+    monkeypatch.setenv("GLOSSARY_API_KEYS", '[{"api_key": "old", "individual_output_token_limit": 9000}]')
+    monkeypatch.setenv("USE_GLOSSARY_REFINEMENT_KEYS", "0")
+    monkeypatch.setattr(extractor, "_peek_live_pool_output_limit", lambda: 7000)
+    owner = _RefineOwner(config)
+    owner.max_output_tokens = 512000
+    owner.compression_factor_var = "1.0"
+    preview = gpc.prepare_manual_glossary_refinement(
+        owner, source, str(progress), ["character"], "gpt-x",
+        find_glossary=locator._find_glossary_for_refinement,
+        active_types_fn=locator._active_glossary_refinement_types)
+    wanted = {"translation": 200000, "glossary": 300000, "refinement": 400000,
+              "refinement_without_limits": 512000}[pool]
+    assert preview.safe_budget == extractor._compute_safe_input_tokens(wanted, 1.0)
 
 
 def test_mobile_plan_manual_refinement(tmp_path):
