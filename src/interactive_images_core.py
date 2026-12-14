@@ -2560,7 +2560,8 @@ def tracker_gender(entry, chapter_number=None):
     """``(gender, conflict)`` of one gender-tracker entry: the user's decision when it is male / female; the
     one gender seen when only one was; the gender at ``chapter_number`` when exactly one dated change is
     recorded and the data is unambiguous; otherwise ``('', True)`` (both seen without a clear dated change,
-    or a non-binary value mixed with a binary one). No entry / nothing seen = ``('', False)``."""
+    or a non-binary value mixed with a binary one, or the "Exclude Gender Column" decision). No entry /
+    nothing seen = ``('', False)``."""
     import gender_tracking as gt
 
     if not isinstance(entry, dict):
@@ -2568,6 +2569,8 @@ def tracker_gender(entry, chapter_number=None):
     decision = gt.normalized_decision(entry)
     if decision in gt.BINARY_GENDERS:
         return decision, False
+    if decision == gt.EXCLUDE_DECISION:
+        return '', True  # "Exclude Gender Column": several people, never one gender
     counts = gt.gender_counts(entry)
     male, female = counts.get('male', 0), counts.get('female', 0)
     other = sum(count for gender, count in counts.items() if gender not in gt.BINARY_GENDERS)

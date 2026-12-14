@@ -2967,7 +2967,8 @@ def gender_history(gender_tracker: Optional[Mapping[str, Any]], raw_name: Any, u
                    glossary_gender: Any = "") -> Dict[str, Any]:
     """A character's gender as the diagram shows it, up to ``up_to_chapter`` (None: all).
 
-    ``{"raw_name", "decision": "auto"|"male"|"female" (set for every chapter), "current": the
+    ``{"raw_name", "decision": "auto"|"male"|"female"|"exclude" (set for every chapter; "exclude":
+    no gender), "current": the
     gender known at that chapter ("" unknown), "source": "decision" | "tracker" | "glossary" | "",
     "timeline": [{"gender", "from_chapter", "to_chapter", "from_file", "to_file", "count",
     "manual"}]}`` -- runs like ``character_history``'s. The decision wins, then the tracker's
@@ -2992,6 +2993,8 @@ def gender_history(gender_tracker: Optional[Mapping[str, Any]], raw_name: Any, u
                          "to_file": point["chapter_file"], "count": 1, "manual": point["manual"]})
     if decision in _gender.BINARY_GENDERS:
         current, source = decision, "decision"
+    elif decision == _gender.EXCLUDE_DECISION:
+        current, source = "", "decision"  # "Exclude Gender Column": no gender in any chapter
     elif timeline:
         current, source = timeline[-1]["gender"], "tracker"
     else:
@@ -3014,6 +3017,8 @@ def gender_history_text(history: Optional[Mapping[str, Any]]) -> str:
     if not isinstance(history, Mapping):
         return ""
     if history.get("source") == "decision":
+        if history.get("decision") == _gender.EXCLUDE_DECISION:
+            return "Gender column excluded (all chapters)"
         return f"{_gender.display_gender(history.get('current'))} (all chapters)"
     runs = []
     for run in history.get("timeline") or []:

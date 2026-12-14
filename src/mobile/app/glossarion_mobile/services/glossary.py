@@ -973,11 +973,11 @@ class GlossaryService:
 
     def can_resolve_gender(self, status: Any) -> bool:
         """The row offers "Resolve Gender…" (the desktop context menu): ``glossary_document.can_resolve_gender``
-        (a tracked conflict)."""
+        (a tracked conflict, or an excluded gender column)."""
         shared = self.core.fn("glossary_document", "can_resolve_gender")
         if shared is not None:
             return bool(shared(status))
-        return isinstance(status, dict) and bool(status.get("conflict"))
+        return isinstance(status, dict) and bool(status.get("conflict") or status.get("excluded"))
 
     @staticmethod
     def gender_pending(doc: Any, entry: Mapping[str, Any]) -> bool:
