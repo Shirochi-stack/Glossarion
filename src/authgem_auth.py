@@ -1861,6 +1861,20 @@ def _resolve_web_model(models: Dict[str, Tuple[str, str]], model: str) -> Tuple[
     raise GeminiWebError(f"The Gemini app has no model '{model}'. Available: {available}.", "config_error")
 
 
+def served_web_model(models: Dict[str, Tuple[str, str]], served_id: str, served_label: str) -> str:
+    """The ``authgem/<name>`` model that answered (its id and label from the answer frame): the
+    picker's (or the known list's) name for that id, else the label as a name (``3.5 Flash-Lite`` ->
+    ``authgem/gemini-3.5-flash-lite``); "" when neither is known."""
+    served_id = str(served_id or "").strip()
+    if served_id:
+        for table in (models or {}, GEMINI_WEB_KNOWN_MODELS):
+            for name, entry in table.items():
+                if entry and entry[0] == served_id:
+                    return f"authgem/{name}"
+    name = web_model_name(served_label)
+    return f"authgem/{name}" if name else ""
+
+
 def _upload_web_image(page: _WebPage, image: Dict[str, Any], timeout: float) -> list:
     """Uploads one prompt image from the page; the file part of the Gemini app's request."""
     file_id = page.post(_GEMINI_WEB_UPLOAD_URL, timeout=timeout,
@@ -2000,10 +2014,15 @@ class _WebAnswer:
     """Reads the answer frames of a StreamGenerate response as they arrive (``stream_log``: the live log).
     ``feed`` takes any piece of the response; whole lines are parsed."""
 
-    def __init__(self, stream_log: Optional[_WebStreamLog] = None, expect: str = "", log=None) -> None:
+    def __init__(self, stream_log: Optional[_WebStreamLog] = None, expect: str = "", log=None,
+                 on_served=None) -> None:
         self.text = ""
         self.chat_id = ""
         self.served = ""
+        self.served_id = ""
+        #: ``on_served(model id, label)``: called once, on the first frame that names the model answering.
+        self.on_served = on_served
+        self.served_reported = False
         self.codes: List[int] = []
         self.stream_log = stream_log
         #: The model label asked for ("" = any, for Auto): another one answering is logged on its first frame.
@@ -2047,6 +2066,7 @@ class _WebAnswer:
                     self.codes.extend(_web_error_codes(item[5:] if len(item) > 5 else []))
                     continue
                 for match in _SERVED_MODEL_RE.finditer(item[2]):
+                    self.served_id = match.group(1)
                     self.served = match.group(2)
                 if (self.expect and self.served and not self.swap_logged
                         and self.served.casefold() != self.expect.casefold()):
@@ -2054,6 +2074,12 @@ class _WebAnswer:
                     self.log(f"⚠️ AuthGem: the Gemini app swapped {self.expect} for {self.served} "
                              f"(this Google account cannot use {self.expect} right now); "
                              f"the answer comes from {self.served}")
+                if self.served and not self.served_reported and self.on_served is not None:
+                    self.served_reported = True
+                    try:
+                        self.on_served(self.served_id, self.served)
+                    except Exception as exc:
+                        logger.debug("AuthGem: served model callback failed: %s", exc)
                 try:
                     inner = json.loads(item[2])
                 except ValueError:
@@ -2112,8 +2138,8 @@ def web_thinking_level() -> str:
 
 
 def _web_generate(page: _WebPage, prompt, images, model_id, timeout, _log, thinking: str = "high",
-                  expect: str = "") -> _WebAnswer:
-    """One StreamGenerate request. ``expect``: the model label asked for (see ``_WebAnswer``)."""
+                  expect: str = "", on_served=None) -> _WebAnswer:
+    """One StreamGenerate request. ``expect``, ``on_served``: see ``_WebAnswer``."""
     files = [_upload_web_image(page, image, 120) for image in images]
     inner = [[prompt, 0, None, files or None, None, None, 0], ["en"],
              ["", "", "", None, None, None, None, None, None, ""]]
@@ -2122,7 +2148,7 @@ def _web_generate(page: _WebPage, prompt, images, model_id, timeout, _log, think
     headers = dict(_GEMINI_WEB_FORM_HEADERS)
     headers[_GEMINI_WEB_MODEL_HEADER] = json.dumps([1, None, None, None, model_id, None, None, 0, [4]])
     stream_log = _web_stream_log(_log)
-    answer = _WebAnswer(stream_log, expect=expect, log=_log)
+    answer = _WebAnswer(stream_log, expect=expect, log=_log, on_served=on_served)
     body = urlencode({"at": page.at, "f.req": json.dumps([None, json.dumps(inner)])})
     stream_log.waiting()
     page.post(f"{GEMINI_WEB_ORIGIN}{_GEMINI_WEB_STREAM_PATH}?{page.query()}", body=body, headers=headers,
@@ -2137,14 +2163,19 @@ def send_chat_completion_web(
     timeout: int = 300,
     log_fn=None,
     connect_timeout: Optional[float] = None,
+    on_served_model=None,
 ) -> Dict:
-    """One authgem/ request on gemini.google.com; ``{content, finish_reason, usage, model}``.
+    """One authgem/ request on gemini.google.com; ``{content, finish_reason, usage, model, served_model}``.
 
     The chat messages become one prompt (``authds_auth.build_prompt``: a ``[role]`` header per
     message when there are several); prompt images are uploaded the way the Gemini app uploads
     them. The answer streams into the log; when the app answers with another model than the one asked
     for (it does that silently when the account cannot use one) the log says so on the first frame.
     The chat is deleted afterwards.
+
+    ``served_model``: the ``authgem/<name>`` model that answered ("" when the answer did not say).
+    ``on_served_model(served_model)`` is called once, as soon as the first frame names it, when it is
+    not the model asked for (for ``auto``: the model Auto picked).
     """
     import authds_auth
     del connect_timeout  # the page's own connection
@@ -2154,15 +2185,24 @@ def send_chat_completion_web(
     images: List[Dict[str, Any]] = []
     prompt = authds_auth.build_prompt(messages, error=GeminiWebError, label="AuthGem", images=images)
     started = time.time()
+    served_model = {"model": ""}
     with _open_web_page(cancel_check=is_cancelled) as page:
-        name, model_id, label = _resolve_web_model(_web_models(page), model)
+        models = _web_models(page)
+        name, model_id, label = _resolve_web_model(models, model)
         thinking = web_thinking_level()
         if name == DEFAULT_WEB_MODEL:
             _log(f"🧠 AuthGem: {label} · thinking level {thinking.capitalize()} (when Auto picks a thinking model)")
         else:
             _log(f"🧠 AuthGem: {label} · thinking level {thinking.capitalize()}")
+
+        def _served(served_id: str, served_label: str) -> None:
+            served_model["model"] = served_web_model(models, served_id, served_label)
+            if (on_served_model is not None and served_model["model"]
+                    and served_model["model"] != f"authgem/{name}"):
+                on_served_model(served_model["model"])
+
         answer = _web_generate(page, prompt, images, model_id, timeout, _log, thinking,
-                               expect="" if name == DEFAULT_WEB_MODEL else label)
+                               expect="" if name == DEFAULT_WEB_MODEL else label, on_served=_served)
         _delete_web_chat(page, answer.chat_id)
     elapsed = time.time() - started
     if not answer.text:
@@ -2182,7 +2222,8 @@ def send_chat_completion_web(
     served = answer.served
     content = _strip_placeholder_links(_CITE_MARKER_RE.sub("", answer.text))
     _log(f"📡 AuthGem: {served or label} answered in {elapsed:.1f}s ({len(content)} chars)")
-    return {"content": content, "finish_reason": "stop", "usage": None, "model": served or label}
+    return {"content": content, "finish_reason": "stop", "usage": None, "model": served or label,
+            "served_model": served_model["model"]}
 
 
 def _close_web_streams() -> None:

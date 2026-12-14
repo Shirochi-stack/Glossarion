@@ -366,10 +366,10 @@ def fake_app(monkeypatch):
     def open_page(cancel_check=None):
         yield page
 
-    def generate(pg, prompt, images, model_id, timeout, log, thinking="high", expect=""):
+    def generate(pg, prompt, images, model_id, timeout, log, thinking="high", expect="", on_served=None):
         state["sent"].append({"prompt": prompt, "model_id": model_id, "images": images, "thinking": thinking,
                               "expect": expect})
-        reader = auth._WebAnswer()
+        reader = auth._WebAnswer(on_served=on_served)
         for frame in state["frames"]:
             reader.feed(frame + "\n")
         reader.close()

@@ -729,6 +729,39 @@ def _glossary_watchdog_request_label(context, chunk_idx=None, total_chunks=None)
     return label
 
 
+def _actual_model_refresh_scope():
+    """unified_api_client.actual_model_refresh_scope for one API request on this thread."""
+    try:
+        from unified_api_client import actual_model_refresh_scope
+    except Exception:
+        return contextlib.nullcontext()
+    return actual_model_refresh_scope()
+
+
+def _register_actual_model_refresher(refresher):
+    """Refresh a row this request marked in progress if another model serves it (see
+    unified_api_client.register_actual_model_refresher)."""
+    try:
+        from unified_api_client import register_actual_model_refresher
+    except Exception:
+        return False
+    return register_actual_model_refresher(refresher)
+
+
+def _register_glossary_model_refresh(indices, in_progress, completed, save_fn):
+    """If another model answers this request, ``save_fn(rows)`` again for the rows of *indices*
+    still in progress: the save reads the request's actual model, by then the served one. No
+    list changes, no dispatch."""
+    indices = tuple(indices)
+
+    def _refresh(_model, _key):
+        live = [idx for idx in indices if idx in in_progress and idx not in completed]
+        if live:
+            save_fn(live)
+
+    return _register_actual_model_refresher(_refresh)
+
+
 def send_with_interrupt(messages, client, temperature, max_tokens, stop_check_fn, chunk_timeout=None, chapter_idx=None, chapter_num=None, chunk_idx=None, total_chunks=None, merged_chapters=None, before_send_callback=None, context='glossary'):
     """Send API request with interrupt capability and optional timeout retry
     
@@ -976,7 +1009,9 @@ def send_with_interrupt(messages, client, temperature, max_tokens, stop_check_fn
                         chapter_label,
                         threading.current_thread().name,
                     )
-                    result = client.send(messages, temperature=temperature, max_tokens=max_tokens, context=context or 'glossary')
+                    # Rows marked in progress during this send follow the model that really answers.
+                    with _actual_model_refresh_scope():
+                        result = client.send(messages, temperature=temperature, max_tokens=max_tokens, context=context or 'glossary')
                 finally:
                     if tls_for_callback is not None:
                         try:
@@ -9524,6 +9559,21 @@ def main(log_callback=None, stop_callback=None):
                 in_progress=in_progress,
                 context=progress_context,
                 model_update_indices=model_update_indices,
+            )
+        if model_update_indices:
+            _register_glossary_model_refresh(
+                model_update_indices,
+                in_progress,
+                completed,
+                lambda live: save_progress(
+                    completed,
+                    glossary,
+                    merged_indices,
+                    failed=failed,
+                    in_progress=in_progress,
+                    context=progress_context,
+                    model_update_indices=live,
+                ),
             )
 
     def _clear_glossary_in_progress(indices):

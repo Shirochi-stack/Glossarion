@@ -1544,7 +1544,10 @@ impl JobEngine {
                         Ok(res) => {
                             let resp = res.response;
                             last_key_used = res.key_label.clone();
-                            last_model_used = format!("{}/{}", res.provider_id, res.model_id);
+                            last_model_used = crate::dispatch::served_model_spec(
+                                &resp.model,
+                                format!("{}/{}", res.provider_id, res.model_id),
+                            );
                             if resp.forced_truncated || is_truncated_finish_reason(resp.finish_reason.as_deref()) {
                                 truncated_reason = Some(format!(
                                     "Output truncated (finish_reason={})",

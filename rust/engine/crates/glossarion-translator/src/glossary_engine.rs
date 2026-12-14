@@ -1,6 +1,7 @@
 use crate::chunker::{count_tokens, split_html_chunks};
 use crate::dispatch::{
-    build_context_rotators, dispatch_completion, resolve_thinking_params, DispatchContext,
+    build_context_rotators, dispatch_completion, resolve_thinking_params, served_model_spec,
+    DispatchContext,
 };
 use crate::events::EventBus;
 use anyhow::Result;
@@ -515,11 +516,14 @@ where
                     };
 
                     batch_key_used = res.key_label.clone();
-                    batch_model_used = if res.model_id.contains('/') || res.provider_id.is_empty() {
-                        res.model_id.clone()
-                    } else {
-                        format!("{}/{}", res.provider_id, res.model_id)
-                    };
+                    batch_model_used = served_model_spec(
+                        &res.response.model,
+                        if res.model_id.contains('/') || res.provider_id.is_empty() {
+                            res.model_id.clone()
+                        } else {
+                            format!("{}/{}", res.provider_id, res.model_id)
+                        },
+                    );
 
                     let (added, merged, _, _) = harvest_and_sync_glossary(
                         glossary,
@@ -1643,11 +1647,14 @@ pub async fn run_glossary_refinement(
                     }
                 };
 
-                let used_model = if res.model_id.contains('/') || res.provider_id.is_empty() {
-                    res.model_id.clone()
-                } else {
-                    format!("{}/{}", res.provider_id, res.model_id)
-                };
+                let used_model = served_model_spec(
+                    &res.response.model,
+                    if res.model_id.contains('/') || res.provider_id.is_empty() {
+                        res.model_id.clone()
+                    } else {
+                        format!("{}/{}", res.provider_id, res.model_id)
+                    },
+                );
 
                 if is_truncated_finish(res.response.finish_reason.as_deref()) {
                     bus.log_stage(
