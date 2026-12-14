@@ -1639,6 +1639,38 @@ async fn import_library(
     }
 
     for raw_path in all_paths {
+        let mut raw_path = raw_path;
+        // HTML files, HTML / image ZIP archives and CBZ are wrapped into an EPUB first (as Glossarion
+        // does) and then imported like any EPUB; the results stay in the original file's output folder.
+        let mut out_override: Option<std::path::PathBuf> = None;
+        {
+            let orig = std::path::PathBuf::from(&raw_path);
+            let orig_ext = glossarion_core::book_formats::ext_of(&orig);
+            if orig.is_file() && glossarion_core::book_formats::is_packaged_epub_ext(&orig_ext) {
+                let folder = extras::output_folder_for(&st, &orig);
+                let epub_out = glossarion_core::book_formats::packaged_epub_path(&orig, &folder);
+                if !epub_out.is_file() {
+                    let (o, e) = (orig.clone(), epub_out.clone());
+                    let packed = tokio::task::spawn_blocking(move || {
+                        glossarion_core::book_formats::package_as_epub(&o, &e)
+                    })
+                    .await;
+                    match packed {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            errors.push(format!("{raw_path}: {e}"));
+                            continue;
+                        }
+                        Err(e) => {
+                            errors.push(format!("{raw_path}: {e}"));
+                            continue;
+                        }
+                    }
+                }
+                raw_path = epub_out.to_string_lossy().into_owned();
+                out_override = Some(folder);
+            }
+        }
         let p = Path::new(&raw_path);
         if !p.is_file() {
             errors.push(format!("File not found: {raw_path}"));
@@ -1657,7 +1689,9 @@ async fn import_library(
             match inspect_epub(p) {
                 Ok(meta) => {
                     let book_id = Uuid::new_v4().to_string();
-                    let out_folder = extras::output_folder_for(&st, p);
+                    let out_folder = out_override
+                        .clone()
+                        .unwrap_or_else(|| extras::output_folder_for(&st, p));
                     let record = BookRecord {
                         id: book_id.clone(),
                         title: meta.title.clone(),
@@ -1695,16 +1729,14 @@ async fn import_library(
                 }
                 Err(e) => errors.push(format!("{raw_path}: {e}")),
             }
-        } else if matches!(ext.as_str(), "srt" | "vtt") {
+        } else if glossarion_core::book_formats::is_cue_book_ext(&ext) {
             if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
                 selected_path = Some(existing.source_path);
                 skipped.push(raw_path);
                 continue;
             }
-            match std::fs::read_to_string(p) {
-                Ok(raw_sub) => {
-                    let doc = glossarion_core::srt::parse_subtitles(&raw_sub);
-                    let batches = glossarion_core::srt::cues_to_html_batches(&doc, 40);
+            match glossarion_core::book_formats::cue_batches(p) {
+                Ok(batches) => {
                     let book_id = Uuid::new_v4().to_string();
                     let out_folder = extras::output_folder_for(&st, p);
                     let src_cache_dir = out_folder.join(".source_chapters");
@@ -1749,6 +1781,67 @@ async fn import_library(
                     selected_path = Some(raw_path.clone());
                     imported.push(raw_path);
                 }
+                Err(e) => errors.push(format!("{raw_path}: {e}")),
+            }
+        } else if ext == "pdf" {
+            if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
+                selected_path = Some(existing.source_path);
+                skipped.push(raw_path);
+                continue;
+            }
+            let use_sections = st.config.get_bool_any(&["pdf_use_toc_sections"], true);
+            let pdf_path = p.to_path_buf();
+            let extracted = tokio::task::spawn_blocking(move || {
+                glossarion_core::book_formats::pdf_chapters(&pdf_path, use_sections)
+            })
+            .await;
+            match extracted {
+                Ok(Ok(chs)) => {
+                    let book_id = Uuid::new_v4().to_string();
+                    let out_folder = extras::output_folder_for(&st, p);
+                    let src_cache_dir = out_folder.join(".source_chapters");
+                    let _ = std::fs::create_dir_all(&src_cache_dir);
+                    let title = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Untitled".into());
+                    let record = BookRecord {
+                        id: book_id.clone(),
+                        title,
+                        translated_title: None,
+                        author: String::new(),
+                        source_path: raw_path.clone(),
+                        output_folder: out_folder.to_string_lossy().to_string(),
+                        cover_href: None,
+                        accent: "#ef4444".into(),
+                        total_chapters: chs.len() as i64,
+                        completed_chapters: 0,
+                        status: "ready".into(),
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    if let Err(e) = st.db.upsert_book(&record) {
+                        errors.push(e.to_string());
+                        continue;
+                    }
+                    for (i, (ch_title, ch_html)) in chs.iter().enumerate() {
+                        let key = format!("{}", i + 1);
+                        let src_file = src_cache_dir.join(format!("ch_{:04}.html", i + 1));
+                        let _ = std::fs::write(&src_file, ch_html);
+                        let _ = st.progress.upsert_chapter(&make_chapter_row(
+                            book_id.clone(),
+                            key,
+                            i as i64,
+                            ch_title.clone(),
+                            format!("ch_{:04}.html", i + 1),
+                            src_file.to_string_lossy().to_string(),
+                            format!("chapter_{:04}.html", i + 1),
+                        ));
+                    }
+                    selected_path = Some(raw_path.clone());
+                    imported.push(raw_path);
+                }
+                Ok(Err(e)) => errors.push(format!("{raw_path}: {e}")),
                 Err(e) => errors.push(format!("{raw_path}: {e}")),
             }
         } else if matches!(ext.as_str(), "txt" | "md") {
@@ -3201,7 +3294,14 @@ async fn submit_job(
                 .to_string();
             st.jobs.submit_qa_scan(target, mode)
         }
-        "compile" => st.jobs.submit_compile_epub(target),
+        "compile" => {
+            let pdf_after_epub = body
+                .params
+                .get("pdf_after_epub")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            st.jobs.submit_compile_epub(target, pdf_after_epub)
+        }
         "metadata" => st.jobs.submit_metadata_job(target),
         "translate_headers" => {
             let force = body

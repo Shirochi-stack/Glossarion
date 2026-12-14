@@ -1025,11 +1025,11 @@ Status: **broken**: the button errors or runs something else; **stub**: there is
 
 | # | Where | Status | Effect for the user |
 |---|---|---|---|
-| 9 | `EpubStudioWorkspace.tsx:558` sends `pdf_after_epub`; `glossarion-server/src/lib.rs:2892` ignores the parameters | stub | Export PDF only compiles the EPUB. The engine has no PDF code. |
+| 9 | `EpubStudioWorkspace.tsx:558` sends `pdf_after_epub`; server `compile` job | done | Export PDF now compiles the EPUB and writes a PDF next to it (`pdf_writer.rs`, hand-built PDF 1.5, no system libraries). Text is laid out with the standard Times fonts; a system TrueType font is embedded only when the book needs other characters (CJK etc., override with `GLOSSARION_PDF_FONT`). Limits: no CSS layout, tables are flattened to text, WebP/GIF images are skipped (JPEG and PNG are embedded). |
 | 10 | `EpubStudioWorkspace.tsx:541` (`force_ncx_only`) | stub | The NCX Compatibility toggle does nothing. |
-| 11 | `EpubStudioWorkspace.tsx:545` (`interactive_css_enabled`) | stub | The Interactive Images toggle does nothing. Interactive Images (`src/interactive_images_*.py`) are not in the Rust app. |
-| 12 | `glossarion-core/src/epub_compiler.rs` | partial | Output is EPUB 3, or TXT/SRT/VTT for those inputs. Glossarion also writes PDF (`pdf_workspace_compiler.py`), Markdown/TXT sidecars (`md_txt_sidecar_writer.py`), EPUBs built from HTML or ZIP folders (`html_archive_epub.py`) and EPUBs built from image ZIP/CBZ files (`image_archive_epub.py`). |
-| 13 | settings `epub_*`, `pdf_*`, styling and fonts (section 1) | partial | Most EPUB build, styling, font, compression and PDF settings are ignored. Only `epub_css_override_path` is read. |
+| 11 | `EpubStudioWorkspace.tsx:545` (`interactive_css_enabled`) | partial | The toggle now works for the build: when on and the book has `Interactive_Images/glossarion_interactive.css`, the compiled EPUB links it and wraps chapter bodies in `glx-book`. Generating the pictures themselves is still missing (see 36). The toggle default is now off, as in Python. |
+| 12 | `glossarion-core/src/epub_compiler.rs` | done | PDF output (`pdf_writer.rs`), MD/TXT sidecars (`sidecar.rs`, `output_md` / `output_txt`, written into `MD/` and `TXT/` at compile time), EPUBs from HTML files and HTML ZIP folders (`html_book.rs`) and from image ZIP/CBZ files (`image_archive.rs`). Limit: sidecars are made when the book is compiled, not after each chapter. |
+| 13 | settings `epub_*`, `pdf_*`, styling and fonts (section 1) | partial | Now read by the build (`EpubBuildOptions`, `PdfOptions`): `force_ncx_only`, `epub_layout_mode`, `attach_css_to_chapters` (+ `epub_css_override_path`), `epub_use_html_method`, `disable_epub_gallery`, `disable_automatic_cover_creation`, `skip_unreferenced_epub_images`, `fix_empty_attr_tags_epub`, `fix_stray_p_gt_epub`, `deduplicate_toc`, `interactive_css_enabled`, `enable_pdf_output`, `pdf_output_format`, `pdf_page_numbers`, `pdf_page_number_alignment`, `pdf_generate_toc`, `pdf_toc_page_numbers`, `pdf_header_alignment`, `pdf_paragraph_alignment`, `pdf_paragraph_justification`, `pdf_rtl_paragraph_layout`, `pdf_use_toc_sections`, `output_md`, `output_txt`. Still ignored: image compression and format settings, `pdf_render_*`, `pdf_fast_rendering`, `pdf_extraction_workers`, `pdf_use_rapid_workspace_compiler` (no WeasyPrint here), reader and font styling settings. |
 
 ### QA Scan
 
@@ -1085,15 +1085,15 @@ Status: **broken**: the button errors or runs something else; **stub**: there is
 
 | # | Where | Status | Effect for the user |
 |---|---|---|---|
-| 34 | `glossarion-server/src/lib.rs:1339-1541` (anything else: "Unsupported file type") | missing | Library import takes `.epub`, `.txt`, `.md`, `.srt`, `.vtt`, and `.csv`/`.json` glossaries. Manga takes image folders and archives, RPG Maker takes a project folder. Glossarion also takes `.pdf`, `.html`/`.htm`/`.xhtml`, `.cbz`/`.zip` as books, `.sdlxliff`, `.ass`, `.ssa`, `.sbv`, `.lrc`, single images and `.mp4` (`src/translator_gui.py:27342`, `src/subtitle_processor.py:26`). |
+| 34 | `glossarion-server/src/lib.rs` import | partial | Import now takes `.pdf`, `.html`/`.htm`/`.xhtml`, `.zip`/`.cbz` (HTML or image archives, wrapped into an EPUB under `<output>/source_epub/`), `.sdlxliff`, `.ass`, `.ssa`, `.sbv` and `.lrc` (via `book_formats.rs`). Still missing: single images and `.mp4` (needs ffmpeg; not feasible without a system library). Scanned PDFs have no text layer and need OCR. |
 
 ### Glossarion features with no Rust counterpart
 
 | # | Glossarion module | Status | Effect for the user |
 |---|---|---|---|
 | 35 | `image_translator.py`, `image_job.py`, `vision_ocr_source_epub.py` | missing | Images in EPUB chapters are not translated, and there is no vision OCR of image-only books. |
-| 36 | `interactive_images_*.py` | missing | No Interactive Images. |
-| 37 | `pdf_extractor.py`, `pdf_workspace_compiler.py` | missing | No PDF input or output. |
+| 36 | `interactive_images_*.py` | missing | Only the build side of Interactive Images is wired (see 11). Picture generation, character profiles and reference pictures are not in the Rust app. |
+| 37 | `pdf_extractor.py`, `pdf_workspace_compiler.py` | partial | PDF input (`pdf_book.rs`: text per page, bookmark sections) and PDF output (`pdf_writer.rs`) exist. Not ported: OCR, image extraction from PDFs, the rapid parallel compiler. |
 | 38 | `script_ban_core.py` (`block_other_scripts`) | missing | There is no script ban, so the model can still write in other scripts. |
 | 39 | `tts_core.py`, `reader_tts_ui.py` | missing | No text-to-speech reader. |
 | 40 | `drive_sync_core.py`, `library_cloud.py` | missing | No Google Drive or library cloud sync. |
