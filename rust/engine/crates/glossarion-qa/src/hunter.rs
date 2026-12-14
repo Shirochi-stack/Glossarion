@@ -739,7 +739,8 @@ fn word_set(text: &str) -> HashSet<String> {
 
 /// Custom scan mode duplicate pass: user thresholds from the Custom Mode dialog.
 /// A pair is a candidate when its text similarity, word overlap or MinHash threshold passes (MinHash
-/// is approximated by exact word-set Jaccard) and is confirmed when semantic and structural pass.
+/// is approximated by exact word-set Jaccard) and is confirmed by a strong text match or by semantic and
+/// structural similarity both passing.
 pub fn custom_pass(texts: &[String], custom: &CustomModeSettings, base: &AiHunterConfig) -> Vec<DuplicateHit> {
     if texts.len() < 2 {
         return Vec::new();
@@ -774,8 +775,8 @@ pub fn custom_pass(texts: &[String], custom: &CustomModeSettings, base: &AiHunte
             }
             let sem = semantic_similarity(&feats[j], &feats[i]);
             let st = structural_similarity(&feats[j], &feats[i]);
-            // Semantic and structural thresholds confirm a candidate pair.
-            if !methods.is_empty() && sem >= custom.semantic && st >= custom.structural {
+            // A strong text match, or semantic and structural similarity together, confirm a candidate pair.
+            if !methods.is_empty() && (text >= custom.similarity || (sem >= custom.semantic && st >= custom.structural)) {
                 let conf = text.max(overlap);
                 return Some(DuplicateHit { index: j, earlier: i, confidence: conf, methods });
             }

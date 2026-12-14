@@ -11,19 +11,23 @@ use crate::split_paragraphs;
 
 /// Look up the default value of a setting in the embedded settings taxonomy.
 pub fn taxonomy_default(key: &str) -> Option<Value> {
-    let tax: Value = serde_json::from_str(glossarion_core::taxonomy::TAXONOMY_JSON).ok()?;
-    for cat in tax.get("categories")?.as_array()? {
-        for sub in cat.get("subcategories").and_then(|v| v.as_array()).into_iter().flatten() {
-            for item in sub.get("settings").and_then(|v| v.as_array()).into_iter().flatten() {
-                if item.get("key").and_then(|v| v.as_str()) == Some(key) {
-                    return item.get("default").cloned();
+    fn find(v: &Value, key: &str) -> Option<Value> {
+        match v {
+            Value::Object(m) => {
+                if m.get("key").and_then(|k| k.as_str()) == Some(key) {
+                    if let Some(d) = m.get("default") {
+                        return Some(d.clone());
+                    }
                 }
+                m.values().find_map(|c| find(c, key))
             }
+            Value::Array(a) => a.iter().find_map(|c| find(c, key)),
+            _ => None,
         }
     }
-    None
+    let tax: Value = serde_json::from_str(glossarion_core::taxonomy::TAXONOMY_JSON).ok()?;
+    find(&tax, key)
 }
-
 /// The trailing paragraphs of a chapter, at least `target` characters (a soft floor; the
 /// paragraph that crosses it is kept whole). A single huge paragraph keeps only its last
 /// `target` characters.
