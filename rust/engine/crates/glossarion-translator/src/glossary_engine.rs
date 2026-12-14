@@ -448,7 +448,18 @@ pub fn glossary_output_limit(config: &ConfigStore) -> i64 {
 /// "Auto" table for that limit when `glossary_auto_compression` is on (default), otherwise
 /// `glossary_compression_factor`.
 pub fn glossary_input_budget(config: &ConfigStore) -> usize {
-    let limit = glossary_output_limit(config);
+    glossary_input_budget_for_limit(config, glossary_output_limit(config))
+}
+
+/// [`glossary_output_limit`] for a model: lowered to the output limit a provider said this model
+/// accepts this session (`_effective_glossary_output_limit`'s `UnifiedClient._model_token_limits`).
+pub fn glossary_output_limit_for_model(config: &ConfigStore, model_id: &str) -> i64 {
+    let limit = glossary_output_limit(config).clamp(1, u32::MAX as i64) as u32;
+    glossarion_providers::output_limits::capped_output_limit(model_id, limit) as i64
+}
+
+/// [`glossary_input_budget`] for a given output limit.
+pub fn glossary_input_budget_for_limit(config: &ConfigStore, limit: i64) -> usize {
     let factor = if config.get_bool_any(&["glossary_auto_compression"], true) {
         glossary_auto_compression_factor(limit)
     } else {
@@ -800,6 +811,10 @@ where
         let reg = providers.lock().unwrap();
         reg.resolve_model(&model_spec).0.id.clone()
     };
+    let g_model_id = {
+        let reg = providers.lock().unwrap();
+        reg.resolve_model(&model_spec).1
+    };
     let (g_reasoning_effort, g_thinking_budget) = if config
         .get_bool_any(&["disable_glossary_thinking", "glossary_disable_thinking"], false)
     {
@@ -820,7 +835,8 @@ where
             0.3,
         )
         .clamp(0.0, 2.0) as f32;
-    let g_max_tokens = glossary_output_limit(config).clamp(1, u32::MAX as i64) as u32;
+    let g_output_limit = glossary_output_limit_for_model(config, &g_model_id);
+    let g_max_tokens = g_output_limit.clamp(1, u32::MAX as i64) as u32;
     let target_lang = crate::glossary_settings::glossary_target_language(config);
     let fuzzy_threshold = config
         .get_f64_any(&["glossary_fuzzy_threshold"], 0.90)
@@ -850,7 +866,7 @@ where
     // "Dynamic request splitting" (`glossary_enable_chapter_split`, default on): a request larger
     // than the extraction input budget is split; off, each merged group is sent whole.
     let chapter_split = config.get_bool_any(&["glossary_enable_chapter_split"], true);
-    let chunk_token_budget = glossary_input_budget(config);
+    let chunk_token_budget = glossary_input_budget_for_limit(config, g_output_limit);
     // Minimal mode's "Chapter Split Threshold": split at this many characters (0 = by tokens).
     let minimal_split_chars = if mode_lc == "minimal" {
         config.get_u64_any(&["glossary_chapter_split_threshold"], 0) as usize
@@ -3031,6 +3047,19 @@ mod settings_tests {
         assert_eq!(glossary_input_budget(&cfg), 7_750);
         assert_eq!(glossary_auto_compression_factor(20_000), 1.2);
         assert_eq!(glossary_auto_compression_factor(40_000), 1.4);
+    }
+
+    #[test]
+    fn glossary_limit_follows_the_limit_a_provider_reported() {
+        // `_effective_glossary_output_limit`: lowered to the model's cached limit, and the chunk
+        // budget follows it.
+        let cfg = cfg_with(&[("max_output_tokens", serde_json::json!(40_000))]);
+        let model = "glossary-limit-test-model";
+        assert_eq!(glossary_output_limit_for_model(&cfg, model), 40_000);
+        glossarion_providers::output_limits::remember_output_limit(model, 16_000);
+        assert_eq!(glossary_output_limit_for_model(&cfg, model), 16_000);
+        assert_eq!(glossary_input_budget_for_limit(&cfg, 16_000), 15_500);
+        assert_eq!(glossary_output_limit_for_model(&cfg, "glossary-limit-other-model"), 40_000);
     }
 
     #[test]
