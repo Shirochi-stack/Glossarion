@@ -5186,7 +5186,7 @@ impl JobEngine {
                 if workers > 1 && models.inpainter.is_some() && settings.preload_local_inpainting_for_panels {
                     log("info", "manga_models", format!("🧰 Preloading {workers} local inpainting instance(s) for panel workers..."));
                     let t0 = std::time::Instant::now();
-                    let loads = (1..workers).map(|_| extra_inpainter(engine.data_dir.clone(), settings.clone()));
+                    let loads = (1..workers).map(|_| extra_inpainter(engine.data_dir.as_path().to_path_buf(), settings.clone()));
                     for (slot, inp) in futures::future::join_all(loads).await.into_iter().enumerate() {
                         let mut m = models.clone();
                         m.inpainter = inp.or_else(|| models.inpainter.clone());
@@ -5220,7 +5220,7 @@ impl JobEngine {
                                 // lazy: this worker loads its own inpainter on its first page
                                 let mut m = models.clone();
                                 if m.inpainter.is_some() {
-                                    if let Some(inp) = extra_inpainter(engine.data_dir.clone(), settings.clone()).await {
+                                    if let Some(inp) = extra_inpainter(engine.data_dir.as_path().to_path_buf(), settings.clone()).await {
                                         m.inpainter = Some(inp);
                                     }
                                 }
