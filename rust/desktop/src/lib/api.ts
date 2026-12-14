@@ -360,6 +360,54 @@ export interface SdlxliffPieceResponse {
   result?: { translated: number; error: string; message: string };
 }
 
+export interface RelationsNode {
+  id: string;
+  raw_name: string;
+  label: string;
+  gender: string;
+  degree: number;
+  listed: boolean;
+  gender_only: boolean;
+}
+
+export interface RelationsEdge {
+  a: string;
+  b: string;
+  label_ab: string;
+  label_ba: string;
+  former_ab: string[];
+  former_ba: string[];
+  changed: boolean;
+  since: number | string | null;
+}
+
+export interface RelationsGraph {
+  found: boolean;
+  message?: string;
+  nodes: RelationsNode[];
+  edges: RelationsEdge[];
+  chapters: [number | null, number | null];
+  mode?: string;
+  has_gender_tracker?: boolean;
+}
+
+export interface RelationsHistory {
+  found: boolean;
+  raw_name?: string;
+  relations: Array<{
+    target: string;
+    target_raw: string;
+    target_translated: string;
+    runs: Array<{ label: string; from_chapter: number | null; to_chapter: number | null; count: number }>;
+  }>;
+  descriptions: Array<{ chapter_num: number | null; chapter_file: string; text: string }>;
+  gender: {
+    current: string;
+    source: string;
+    timeline: Array<{ gender: string; span: string; count: number }>;
+  } | null;
+}
+
 export interface SdlxliffMtSettings {
   provider: string;
   providers: Array<{ id: string; label: string }>;
@@ -860,6 +908,22 @@ export class Api {
     this.request<SdlxliffMtSettings>("/api/sdlxliff/mt-settings", {
       method: "POST",
       body: JSON.stringify(patch),
+    });
+  relationsGraph = (body: {
+    folder: string;
+    up_to_chapter?: number | null;
+    show_unlisted?: boolean;
+    show_gender?: boolean;
+    mode?: "previous" | "full" | "current";
+  }) =>
+    this.request<RelationsGraph>("/api/relations/graph", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  relationsHistory = (body: { folder: string; raw_name: string; up_to_chapter?: number | null }) =>
+    this.request<RelationsHistory>("/api/relations/history", {
+      method: "POST",
+      body: JSON.stringify(body),
     });
   glossarySummary = (book?: string) =>
     this.request<GlossarySummary>(`/api/glossary/summary${book ? `?book=${encodeURIComponent(book)}` : ""}`);
