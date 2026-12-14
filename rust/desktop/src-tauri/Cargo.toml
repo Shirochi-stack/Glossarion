@@ -1,6 +1,6 @@
 [package]
 name = "glossarion-rust"
-version = "9.15.30"
+version = "9.15.31"
 description = "Glossarion Rust (experimental) desktop shell"
 license = "AGPL-3.0-only"
 edition = "2021"
