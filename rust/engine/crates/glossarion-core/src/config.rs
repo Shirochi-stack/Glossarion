@@ -150,6 +150,9 @@ fn preserve_masked_secrets(key: &str, incoming: &Value, existing: Option<&Value>
 
 /// Canonical alias pairs kept synchronized whenever either key is written.
 const ALIAS_PAIRS: &[(&str, &str)] = &[
+    // PySide6 saves the Balanced/Full glossary prompt under both keys (store_glossary_prompt_current);
+    // a run sends `manual_glossary_prompt` (run_env GLOSSARY_SYSTEM_PROMPT).
+    ("manual_glossary_prompt3", "manual_glossary_prompt"),
     ("batch_translation", "enable_batch_translation"),
     ("manual_chunk_size", "chunk_size"),
     ("fallback_keys", "fallback_api_keys"),
@@ -201,6 +204,42 @@ fn expand_aliases(updates: &Map<String, Value>) -> Map<String, Value> {
         }
     }
     expanded
+}
+
+fn field_list(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        Some(Value::String(s)) => serde_json::from_str::<Vec<String>>(s).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// `glossary_document.custom_fields_flag_updates`: an edit of the Custom Fields list that removes the
+/// description column sets `custom_field_description_removed` (start-up then no longer adds it back),
+/// one that adds it clears the flag; None when the list keeps or lacks it as before. The old list is
+/// the one in effect (PySide6 start-up seeds ['description'] while it is empty and not removed).
+fn description_removed_update(existing: &Map<String, Value>, new_fields: &Value) -> Option<bool> {
+    let mut old = field_list(existing.get("custom_glossary_fields"));
+    let removed = existing
+        .get("custom_field_description_removed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if old.is_empty() && !removed {
+        old.push("description".into());
+    }
+    let new = field_list(Some(new_fields));
+    let mut flag = None;
+    for f in &old {
+        if !new.contains(f) && f.to_lowercase() == "description" {
+            flag = Some(true);
+        }
+    }
+    for f in &new {
+        if !old.contains(f) && f.to_lowercase() == "description" {
+            flag = Some(false);
+        }
+    }
+    flag
 }
 
 /// Takes the `ENC:` values out of a Glossarion `config.json` (or a bundle's `settings`).
@@ -521,8 +560,15 @@ impl ConfigStore {
         } else {
             None
         };
-        let expanded = expand_aliases(updates);
+        let mut expanded = expand_aliases(updates);
         let existing = self.get_all().unwrap_or_default();
+        if !updates.contains_key("custom_field_description_removed") {
+            if let Some(new_fields) = updates.get("custom_glossary_fields") {
+                if let Some(flag) = description_removed_update(&existing, new_fields) {
+                    expanded.insert("custom_field_description_removed".into(), Value::Bool(flag));
+                }
+            }
+        }
         let now = Utc::now().timestamp();
         self.db.with_conn(|c| {
             let tx = c.unchecked_transaction()?;
@@ -675,6 +721,35 @@ impl ConfigStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn custom_fields_edits_keep_the_description_removed_flag() {
+        let cfg = ConfigStore::new(Db::open_in_memory().unwrap());
+        let set = |v: Value| {
+            let mut m = Map::new();
+            m.insert("custom_glossary_fields".into(), v);
+            cfg.patch(&m).unwrap();
+        };
+        let flag = || cfg.get("custom_field_description_removed").unwrap();
+        // Nothing saved: the list in effect is ['description'], so adding a column changes no flag.
+        set(json!(["description", "power"]));
+        assert_eq!(flag(), None);
+        set(json!(["power"]));
+        assert_eq!(flag(), Some(json!(true)));
+        set(json!(["power", "rank"]));
+        assert_eq!(flag(), Some(json!(true)));
+        set(json!(["Description", "power"]));
+        assert_eq!(flag(), Some(json!(false)));
+    }
+
+    #[test]
+    fn balanced_glossary_prompt_is_saved_under_both_pyside6_keys() {
+        let cfg = ConfigStore::new(Db::open_in_memory().unwrap());
+        let mut m = Map::new();
+        m.insert("manual_glossary_prompt3".into(), json!("Extract {entries}"));
+        cfg.patch(&m).unwrap();
+        assert_eq!(cfg.get_str("manual_glossary_prompt").as_deref(), Some("Extract {entries}"));
+    }
 
     #[test]
     fn masks_nested_pool_and_provider_keys_and_preserves_on_patch() {

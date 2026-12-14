@@ -314,26 +314,41 @@ impl Default for ExportOptions {
     }
 }
 
+/// The custom columns written to the glossary and shown in the editor (`_persisted_custom_fields`): the
+/// configured ones without the Relations Tracker's column while the tracker records it.
+pub fn persisted_custom_fields(config: &ConfigStore) -> Vec<String> {
+    let mut settings = crate::glossary_prompt::GlossaryPromptSettings::from_lookup(|key| {
+        config.get(key).ok().flatten()
+    });
+    settings.custom_fields = configured_custom_fields(config);
+    crate::glossary_prompt::persisted_custom_fields(&settings)
+}
+
+/// `custom_glossary_fields`, the glossary's extra columns. PySide6 start-up (_init_config_state) seeds
+/// ['description'] while the list is empty, unless the user removed that column
+/// (`custom_field_description_removed`).
+pub fn configured_custom_fields(config: &ConfigStore) -> Vec<String> {
+    let mut custom_fields: Vec<String> = match config.get("custom_glossary_fields").ok().flatten() {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+            .collect(),
+        Some(Value::String(s)) => serde_json::from_str::<Vec<String>>(&s).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if custom_fields.is_empty() && !config.get_bool_any(&["custom_field_description_removed"], false) {
+        custom_fields.push("description".into());
+    }
+    custom_fields
+}
+
 impl ExportOptions {
     pub fn from_config(config: &ConfigStore) -> Self {
-        let mut custom_fields: Vec<String> = match config.get("custom_glossary_fields").ok().flatten() {
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .filter(|s| !s.trim().is_empty())
-                .collect(),
-            Some(Value::String(s)) => serde_json::from_str::<Vec<String>>(&s).unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        // PySide6 start-up (_init_config_state) seeds ['description'] while the list is empty,
-        // unless the user removed that column (`custom_field_description_removed`).
-        if custom_fields.is_empty() && !config.get_bool_any(&["custom_field_description_removed"], false) {
-            custom_fields.push("description".into());
-        }
         Self {
             legacy_csv: config.get_bool_any(&["glossary_use_legacy_csv"], false),
             legacy_json: config.get_bool_any(&["glossary_output_legacy_json"], false),
-            custom_fields,
+            custom_fields: persisted_custom_fields(config),
             entry_types: custom_entry_types(config),
         }
     }
@@ -436,8 +451,7 @@ impl ExportOptions {
                     if desc == Some(f.as_str()) {
                         row.push(t.note.clone());
                     } else {
-                        // Glossarion Rust keeps no other custom field values.
-                        row.push(String::new());
+                        row.push(t.extra.get(f).cloned().unwrap_or_default());
                     }
                 }
                 wtr.write_record(&row)?;
@@ -481,8 +495,23 @@ impl ExportOptions {
                 if gendered && !t.gender.is_empty() && t.gender != "Unknown" {
                     line.push_str(&format!(" [{}]", t.gender));
                 }
+                // The other custom columns follow in brackets: `: description (power: x, rank: y)`.
+                let parts: Vec<String> = self
+                    .custom_fields
+                    .iter()
+                    .filter(|f| !f.trim().eq_ignore_ascii_case("description"))
+                    .filter_map(|f| {
+                        let value = t.extra.get(f).map(|v| v.trim()).unwrap_or("");
+                        (!value.is_empty()).then(|| format!("{f}: {value}"))
+                    })
+                    .collect();
                 if desc.is_some() && !t.note.trim().is_empty() {
                     line.push_str(&format!(": {}", t.note.trim()));
+                    if !parts.is_empty() {
+                        line.push_str(&format!(" ({})", parts.join(", ")));
+                    }
+                } else if !parts.is_empty() {
+                    line.push_str(&format!(" ({})", parts.join(", ")));
                 }
                 out.push_str(&line);
                 out.push('\n');
@@ -510,6 +539,7 @@ mod tests {
             auto_inject: true,
             occurrences: 1,
             first_chapter: String::new(),
+            extra: Default::default(),
         }
     }
 
@@ -557,6 +587,30 @@ mod tests {
         let text = opts.render(&[term("character", "린", "Lin", "Unknown", "hero")]).unwrap();
         assert!(text.starts_with("Glossary Columns: raw_name, translated_name, gender, Description\n"));
         assert!(text.contains("* 린 = Lin: hero\n"));
+    }
+
+    #[test]
+    fn custom_columns_are_written_in_both_formats() {
+        let mut lin = term("character", "린", "Lin", "Female", "hero");
+        lin.extra.insert("power".into(), "Fire".into());
+        let mut sword = term("term", "검", "Sword", "", "");
+        sword.extra.insert("rank".into(), "S".into());
+        let token = ExportOptions {
+            custom_fields: vec!["description".into(), "power".into(), "rank".into()],
+            ..ExportOptions::default()
+        };
+        let text = token.render(&[lin.clone(), sword.clone()]).unwrap();
+        assert!(text.starts_with("Glossary Columns: raw_name, translated_name, gender, description, power, rank\n"));
+        assert!(text.contains("* 린 = Lin [Female]: hero (power: Fire)\n"));
+        assert!(text.contains("* 검 = Sword (rank: S)\n"));
+        let csv = ExportOptions {
+            legacy_csv: true,
+            ..token
+        };
+        assert_eq!(
+            csv.render(&[lin, sword]).unwrap(),
+            "type,raw_name,translated_name,gender,description,power,rank\ncharacter,린,Lin,Female,hero,Fire,\nterm,검,Sword,,,,S\n"
+        );
     }
 
     #[test]

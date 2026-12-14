@@ -226,7 +226,8 @@ impl Db {
                     auto_inject INTEGER NOT NULL DEFAULT 1,
                     occurrences INTEGER NOT NULL DEFAULT 1,
                     first_chapter TEXT NOT NULL DEFAULT '',
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    extra_json TEXT NOT NULL DEFAULT '{}'
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_glossary_book
@@ -411,6 +412,13 @@ impl Db {
                 "glossary_terms",
                 "first_chapter",
                 "TEXT NOT NULL DEFAULT ''",
+            )?;
+            // The custom column values (`custom_glossary_fields` other than description).
+            ensure_column(
+                c,
+                "glossary_terms",
+                "extra_json",
+                "TEXT NOT NULL DEFAULT '{}'",
             )?;
 
             Ok(())

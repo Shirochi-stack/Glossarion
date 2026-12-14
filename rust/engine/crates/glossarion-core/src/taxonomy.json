@@ -20905,7 +20905,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "Glossarion Rust keeps the active glossary prompt profile per bucket in glossary_profile_balanced and glossary_profile_minimal",
+      "readonly": "Kept by the glossary prompt profile bar: switching or saving a profile writes it (with glossary_profile_balanced / glossary_profile_minimal), and a PySide6 config's value picks the active profile",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -20993,7 +20993,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "Set when description is removed from Custom Glossary Fields and cleared when it is added back (PySide6 then stops adding the column at start-up)",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21138,7 +21138,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "The prompt builders read it (placeholder texts and their conditions); it is edited in PySide6's placeholder text dialog, which Glossarion Rust has not got",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21160,7 +21160,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "The Relations Tracker's column name, read by the prompt builders; PySide6 renames it with the column in Custom Glossary Fields",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null

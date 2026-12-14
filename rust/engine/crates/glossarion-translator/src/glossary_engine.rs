@@ -11,6 +11,7 @@ use glossarion_core::db::BookRecord;
 use glossarion_core::epub::read_epub_chapter_html;
 use glossarion_core::glossary::{
     compute_refinement_chunk_hash, compute_refinement_identity_hash, parse_extraction_response,
+    parse_extraction_response_for,
     strip_html_to_text, GlossaryRefinementProgress, GlossaryStore, NewGlossaryTerm, UpsertOutcome,
 };
 use glossarion_core::glossary_history;
@@ -62,13 +63,27 @@ pub fn build_single_pass_system_prompt(
     };
     // {glossary_prompt} of the Single Pass Header is the Balanced/Full prompt as its builder makes it.
     let glossary_prompt = profiles::fill_glossary_request_placeholders(
-        &profiles::fill_glossary_prompt(&glossary_prompt, "balanced_full", target_lang),
+        &glossarion_core::glossary_prompt::build_balanced_prompt(
+            &glossary_prompt,
+            &prompt_settings_for(config, target_lang),
+        ),
         "",
     );
     let header = config.get_str("single_pass_glossary_header_prompt").unwrap_or_default();
     crate::tsettings::build_single_pass_prompt(&header, glossary_prompt.trim(), base_system_prompt)
 }
 
+/// The glossary prompt settings (`glossary_settings::prompt_settings`) with `{language}` as given.
+fn prompt_settings_for(
+    config: &glossarion_core::config::ConfigStore,
+    target_lang: &str,
+) -> glossarion_core::glossary_prompt::GlossaryPromptSettings {
+    let mut settings = crate::glossary_settings::prompt_settings(config);
+    if !target_lang.trim().is_empty() {
+        settings.language = target_lang.trim().to_string();
+    }
+    settings
+}
 /// Split a Single-Pass response into `(optional_glossary_block, translated_html)`.
 /// Handles `<glossary>...</glossary>` as well as HTML-escaped `&lt;glossary&gt;...&lt;/glossary&gt;`.
 pub fn split_single_pass_response(raw: &str) -> (Option<String>, String) {
@@ -123,7 +138,17 @@ pub fn harvest_and_sync_glossary_for_mode(
     fuzzy_threshold: f64,
     minimal: bool,
 ) -> (usize, usize, usize, String) {
-    let mut parsed = parse_extraction_response(raw_block);
+    // The rows' cells after gender are the prompt's custom columns; the relations column (the
+    // Relations Tracker's) is not kept in the glossary.
+    let settings_store = glossary.settings();
+    let mut parsed = parse_extraction_response_for(
+        raw_block,
+        &crate::glossary_settings::response_custom_fields(&settings_store, minimal),
+    );
+    let kept_fields = glossarion_core::glossary_output::persisted_custom_fields(&settings_store);
+    for t in &mut parsed.terms {
+        t.extra.retain(|k, _| kept_fields.iter().any(|f| f == k));
+    }
     let mut added = 0usize;
     let mut merged = 0usize;
     let mut skipped = parsed.skipped;
@@ -424,6 +449,7 @@ pub fn ensure_book_title_term(glossary: &GlossaryStore, book: &BookRecord) -> Re
             aliases: Vec::new(),
             note: String::new(),
             auto_inject: true,
+            extra: Default::default(),
         },
     )?;
     Ok(true)
@@ -616,7 +642,11 @@ where
     } else {
         g_template
     };
-    let g_system_prompt = profiles::fill_glossary_prompt(&g_template, target_bucket_key, &target_lang);
+    let g_system_prompt = glossarion_core::glossary_prompt::build_extraction_prompt(
+        &g_template,
+        target_bucket_key,
+        &prompt_settings_for(config, &target_lang),
+    );
 
     let batch_enabled =
         config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
@@ -661,6 +691,24 @@ where
             pending_chapters.len(),
             processed,
         ),
+        None,
+    );
+    // PySide6's start log (text_jobs): the "Format" line with the manual custom fields
+    // (`manual_custom_fields`).
+    let mut format_parts: Vec<String> = ["type", "raw_name", "translated_name", "gender"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    format_parts.extend(glossarion_core::glossary_prompt::string_list(
+        config.get("manual_custom_fields").ok().flatten(),
+    ));
+    bus.log_stage(
+        job_id,
+        &book.id,
+        "glossary",
+        "info",
+        "glossary_format",
+        format!("   Format: Simple ({})", format_parts.join(", ")),
         None,
     );
 
@@ -1041,145 +1089,15 @@ Critical refinement rules:
 
 Return only the refined glossary content. Do not include markdown, explanations, comments, or surrounding prose.";
 
-const SURNAME_TRACKING_PLACEHOLDER: &str = "{surname_tracking_instruction}";
-
-/// What `{surname_tracking_instruction}` expands to while its conditions hold (built in: an enabled
-/// Surnames entry type exists), word for word Glossarion's `_SURNAME_TRACKING_INSTRUCTION_TEXT`.
-const SURNAME_TRACKING_INSTRUCTION_TEXT: &str = "Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character with only a given name is an error. Preserve shared surname entries; they do NOT replace the required full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the source-language full name in raw_name and its target-language equivalent in translated_name, respecting each language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before returning the glossary, verify that no resolved character remains in a given-name-only entry.";
-
-/// The stored placeholder texts (`glossary_placeholder_texts`: an object, or its JSON text).
-fn stored_placeholder_texts(config: &ConfigStore) -> serde_json::Map<String, serde_json::Value> {
-    match crate::tsettings::Settings::new(config).value("glossary_placeholder_texts") {
-        Some(serde_json::Value::Object(m)) => m,
-        Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(&s)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default(),
-        _ => serde_json::Map::new(),
-    }
-}
-
-/// A stored condition in Glossarion's form (`normalize_placeholder_condition`), or None.
-fn normalize_placeholder_condition(value: &serde_json::Value) -> Option<String> {
-    let text = value.as_str().unwrap_or("").trim();
-    let negated = text.starts_with('!');
-    let body = if negated { text[1..].trim() } else { text };
-    let body = if let Some(name) = body.strip_prefix("entry_type:") {
-        let name = name.trim();
-        if name.is_empty() {
-            return None;
-        }
-        format!("entry_type:{name}")
-    } else if ["description", "gender_types", "gender_context", "relations"].contains(&body) {
-        body.to_string()
-    } else {
-        return None;
-    };
-    Some(if negated { format!("!{body}") } else { body })
-}
-
-/// Whether a placeholder condition holds (`PlaceholderConditionFacts.holds`, Balanced mode as the
-/// Glossary Refinement uses).
-fn placeholder_condition_holds(config: &ConfigStore, condition: &str) -> bool {
-    let s = crate::tsettings::Settings::new(config);
-    let negated = condition.starts_with('!');
-    let body = if negated { &condition[1..] } else { condition };
-    let entry_types = || -> serde_json::Map<String, serde_json::Value> {
-        match s.value("custom_entry_types") {
-            Some(serde_json::Value::Object(m)) if !m.is_empty() => m,
-            _ => crate::tsettings::taxonomy_default("custom_entry_types")
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default(),
-        }
-    };
-    let enabled = |cfg: &serde_json::Value| {
-        cfg.as_object()
-            .map(|o| o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
-            .unwrap_or(true)
-    };
-    let value = if let Some(type_name) = body.strip_prefix("entry_type:") {
-        let key = refinement_type_key(type_name);
-        entry_types()
-            .iter()
-            .any(|(name, cfg)| refinement_type_key(name) == key && enabled(cfg))
-    } else {
-        match body {
-            "description" => match s.value("custom_glossary_fields") {
-                Some(serde_json::Value::Array(a)) => a
-                    .iter()
-                    .any(|f| f.as_str().map(|f| f.trim().eq_ignore_ascii_case("description")).unwrap_or(false)),
-                _ => false,
-            },
-            "gender_types" => entry_types().values().any(|cfg| {
-                enabled(cfg) && cfg.get("has_gender").and_then(|v| v.as_bool()).unwrap_or(false)
-            }),
-            "gender_context" => s.boolean("include_gender_context", false),
-            _ => s.boolean("glossary_enable_relations_tracker", false),
-        }
-    };
-    value != negated
-}
-
-/// What `{surname_tracking_instruction}` expands to (`surname_tracking_instruction_text`): the
-/// stored ("Edit placeholder text") or built-in text while its conditions hold, else "".
-fn surname_tracking_instruction_text(config: &ConfigStore) -> String {
-    const NAME: &str = "surname_tracking_instruction";
-    let stored = stored_placeholder_texts(config);
-    let conditions: Vec<String> = match stored
-        .get("@conditions")
-        .and_then(|c| c.as_object())
-        .and_then(|c| c.get(NAME))
-        .and_then(|c| c.as_array())
-    {
-        Some(list) => {
-            let mut out: Vec<String> = Vec::new();
-            for c in list.iter().filter_map(normalize_placeholder_condition) {
-                if !out.contains(&c) {
-                    out.push(c);
-                }
-            }
-            out
-        }
-        None => vec!["entry_type:surnames".to_string()],
-    };
-    if !conditions.iter().all(|c| placeholder_condition_holds(config, c)) {
-        return String::new();
-    }
-    stored
-        .get(NAME)
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| SURNAME_TRACKING_INSTRUCTION_TEXT.to_string())
-}
-
-/// Expand a line-owning placeholder; an empty text removes every line holding only it (with an
-/// optional "- " bullet), as `_expand_line_placeholder` / `_strip_placeholder_line`.
-fn expand_line_placeholder(prompt: &str, placeholder: &str, text: &str) -> String {
-    let prompt = if text.is_empty() {
-        let re = regex::Regex::new(&format!(
-            r"(?m)^[ \t]*-?[ \t]*{}[ \t]*\r?\n?",
-            regex::escape(placeholder)
-        ))
-        .expect("placeholder line pattern");
-        re.replace_all(prompt, "").into_owned()
-    } else {
-        prompt.to_string()
-    };
-    prompt.replace(placeholder, text)
-}
-
 /// Expand `{surname_tracking_instruction}` (and `{{...}}`) in a Glossary Refinement prompt
-/// (`_apply_surname_tracking_placeholder`).
+/// (`_apply_surname_tracking_placeholder`): PySide6's text, or the user's ("Edit placeholder text"),
+/// while its conditions hold (built in: an enabled Surnames entry type exists).
 fn apply_surname_tracking_placeholder(prompt: &str, config: &ConfigStore) -> String {
-    if !prompt.contains(SURNAME_TRACKING_PLACEHOLDER) {
-        return prompt.to_string();
-    }
-    let text = surname_tracking_instruction_text(config);
-    let double = format!("{{{SURNAME_TRACKING_PLACEHOLDER}}}");
-    let prompt = expand_line_placeholder(prompt, &double, &text);
-    expand_line_placeholder(&prompt, SURNAME_TRACKING_PLACEHOLDER, &text)
+    glossarion_core::glossary_prompt::apply_surname_tracking_placeholder(
+        prompt,
+        &crate::glossary_settings::prompt_settings(config),
+    )
 }
-
 fn refinement_type_key(value: &str) -> String {
     let key = value.trim().to_lowercase();
     if key == "term" || key == "terms" {
@@ -1238,15 +1156,43 @@ fn format_csv_cell(val: &str, delimiter: char) -> String {
     }
 }
 
-fn refinement_columns(entries: &[glossarion_core::glossary::GlossaryTerm]) -> Vec<&'static str> {
-    let mut cols = vec!["type", "raw_name", "translated_name"];
-    if entries.iter().any(|t| !t.gender.trim().is_empty()) {
-        cols.push("gender");
+/// The refinement column schema (`_entry_columns`): type, raw_name, translated_name, gender, the
+/// description column while it is a custom column (`custom_fields`), then the other custom columns in
+/// their order, then any other column an entry has a value in.
+fn refinement_columns(
+    entries: &[glossarion_core::glossary::GlossaryTerm],
+    custom_fields: &[String],
+) -> Vec<String> {
+    let mut cols: Vec<String> = ["type", "raw_name", "translated_name", "gender"]
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    let standard = ["type", "raw_name", "translated_name", "gender", "description"];
+    let fields: Vec<&str> = custom_fields
+        .iter()
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
+        .collect();
+    if let Some(desc) = fields.iter().find(|f| f.eq_ignore_ascii_case("description")) {
+        cols.push(desc.to_string());
     }
-    if entries.iter().any(|t| !t.note.trim().is_empty()) {
-        cols.push("description");
+    for f in &fields {
+        if !standard.contains(&f.to_lowercase().as_str()) && !cols.iter().any(|c| c == f) {
+            cols.push(f.to_string());
+        }
+    }
+    for t in entries {
+        for k in t.extra.keys() {
+            if !standard.contains(&k.to_lowercase().as_str()) && !cols.iter().any(|c| c == k) {
+                cols.push(k.clone());
+            }
+        }
     }
     cols
+}
+
+fn as_strs(columns: &[String]) -> Vec<&str> {
+    columns.iter().map(String::as_str).collect()
 }
 
 fn serialize_refinement_rows(
@@ -1263,8 +1209,8 @@ fn serialize_refinement_rows(
                 "raw_name" => t.source.as_str(),
                 "translated_name" => t.translation.as_str(),
                 "gender" => t.gender.as_str(),
-                "description" => t.note.as_str(),
-                _ => "",
+                c if c.eq_ignore_ascii_case("description") => t.note.as_str(),
+                other => t.extra.get(other).map(String::as_str).unwrap_or(""),
             };
             cells.push(format_csv_cell(val, delimiter));
         }
@@ -1464,7 +1410,16 @@ fn parse_refinement_response(
         .position(|&c| c == "translated_name")
         .unwrap_or(2);
     let gender_idx = columns.iter().position(|&c| c == "gender");
-    let desc_idx = columns.iter().position(|&c| c == "description");
+    let desc_idx = columns.iter().position(|&c| c.eq_ignore_ascii_case("description"));
+    let custom_idx: Vec<(usize, &str)> = columns
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, c)| {
+            !matches!(c, "type" | "raw_name" | "translated_name" | "gender")
+                && !c.eq_ignore_ascii_case("description")
+        })
+        .collect();
 
     let mut out = Vec::new();
     let normalized = if delimiter == '\u{001F}' {
@@ -1510,6 +1465,13 @@ fn parse_refinement_response(
             .unwrap_or("")
             .trim()
             .to_string();
+        let extra: std::collections::BTreeMap<String, String> = custom_idx
+            .iter()
+            .filter_map(|&(i, c)| {
+                let v = cells.get(i).map(|s| s.trim()).unwrap_or("");
+                (!v.is_empty()).then(|| (c.to_string(), v.to_string()))
+            })
+            .collect();
         out.push(NewGlossaryTerm {
             source: src.to_string(),
             translation: tr.to_string(),
@@ -1522,6 +1484,7 @@ fn parse_refinement_response(
             aliases: Vec::new(),
             note,
             auto_inject: true,
+            extra,
         });
     }
 
@@ -1700,6 +1663,7 @@ pub async fn run_glossary_refinement(
                 aliases: t.aliases.clone(),
                 note: t.note.clone(),
                 auto_inject: t.auto_inject,
+                extra: t.extra.clone(),
             });
         } else {
             to_refine.push(t.clone());
@@ -1748,6 +1712,8 @@ pub async fn run_glossary_refinement(
         .collect();
     let reopen_on_source_change =
         config.get_bool_any(&["glossary_refinement_reopen_on_source_change"], false);
+    // The glossary's custom columns: the refinement rows carry them (`_entry_columns`).
+    let refine_custom_fields = glossarion_core::glossary_output::persisted_custom_fields(config);
 
     let mut entries_by_type: Vec<(String, Vec<glossarion_core::glossary::GlossaryTerm>)> =
         Vec::new();
@@ -1778,6 +1744,7 @@ pub async fn run_glossary_refinement(
                                 aliases: t.aliases,
                                 note: t.note,
                                 auto_inject: t.auto_inject,
+                                extra: t.extra.clone(),
                             });
                         }
                         continue;
@@ -1831,7 +1798,7 @@ pub async fn run_glossary_refinement(
     struct PlannedChunk {
         idx: usize,
         label: String,
-        columns: Vec<&'static str>,
+        columns: Vec<String>,
         entries: Vec<glossarion_core::glossary::GlossaryTerm>,
         payload: String,
         tokens: usize,
@@ -1842,7 +1809,8 @@ pub async fn run_glossary_refinement(
     match chunking_mode.as_str() {
         "by_type" | "separate" => {
             for (cat, items) in &entries_by_type {
-                let cols = refinement_columns(items);
+                let cols_owned = refinement_columns(items, &refine_custom_fields);
+                let cols = as_strs(&cols_owned);
                 let parts: Vec<Vec<glossarion_core::glossary::GlossaryTerm>> =
                     partition_entries_for_budget(items, &cols, delimiter, available_tokens)
                         .into_iter()
@@ -1855,7 +1823,7 @@ pub async fn run_glossary_refinement(
                     planned.push(PlannedChunk {
                         idx: planned.len(),
                         label: cat.clone(),
-                        columns: cols.clone(),
+                        columns: cols_owned.clone(),
                         entries: part,
                         payload,
                         tokens,
@@ -1865,7 +1833,8 @@ pub async fn run_glossary_refinement(
             }
         }
         "chunked" => {
-            let cols = refinement_columns(&to_refine);
+            let cols_owned = refinement_columns(&to_refine, &refine_custom_fields);
+            let cols = as_strs(&cols_owned);
             let mut sorted = to_refine.clone();
             sorted.sort_by_key(|t| refinement_type_priority(&t.category));
             let parts: Vec<Vec<glossarion_core::glossary::GlossaryTerm>> =
@@ -1880,7 +1849,7 @@ pub async fn run_glossary_refinement(
                 planned.push(PlannedChunk {
                     idx: planned.len(),
                     label: "selected entries".into(),
-                    columns: cols.clone(),
+                    columns: cols_owned.clone(),
                     entries: part,
                     payload,
                     tokens,
@@ -1891,7 +1860,8 @@ pub async fn run_glossary_refinement(
         _ => {
             // "all" (default): single request if it fits in `available_tokens`,
             // otherwise priority-aware first-fit bin packing (Characters -> Surnames -> gendered -> rest).
-            let cols = refinement_columns(&to_refine);
+            let cols_owned = refinement_columns(&to_refine, &refine_custom_fields);
+            let cols = as_strs(&cols_owned);
             let combined: Vec<glossarion_core::glossary::GlossaryTerm> = entries_by_type
                 .iter()
                 .flat_map(|(_, items)| items.iter().cloned())
@@ -1910,7 +1880,7 @@ pub async fn run_glossary_refinement(
                 planned.push(PlannedChunk {
                     idx: planned.len(),
                     label: "selected entries".into(),
-                    columns: cols.clone(),
+                    columns: cols_owned.clone(),
                     entries: part,
                     payload,
                     tokens,
@@ -2093,13 +2063,20 @@ pub async fn run_glossary_refinement(
             async move {
                 let delim_str = if delimiter == '\u{001F}' { "\\x1F" } else { "," };
                 let fields_schema = chunk.columns.join(delim_str);
+                // `_render_prompt_placeholders`: {fields} / {columns} are "Columns:" and the comma list,
+                // {fields1} the Unit Separator list.
+                let fields_text = format!("Columns:\n{}", chunk.columns.join(", "));
+                let fields1_text = format!(
+                    "Columns (separated by Unit Separator character \\x1F):\n{}",
+                    chunk.columns.join("\u{001F}")
+                );
                 let system_prompt = raw_system_prompt
-                    .replace("{fields1}", &fields_schema)
-                    .replace("{{fields1}}", &fields_schema)
-                    .replace("{fields}", &fields_schema)
-                    .replace("{{fields}}", &fields_schema)
-                    .replace("{columns}", &fields_schema)
-                    .replace("{{columns}}", &fields_schema)
+                    .replace("{fields1}", &fields1_text)
+                    .replace("{{fields1}}", &fields1_text)
+                    .replace("{fields}", &fields_text)
+                    .replace("{{fields}}", &fields_text)
+                    .replace("{columns}", &fields_text)
+                    .replace("{{columns}}", &fields_text)
                     .replace("{entries}", &active_entries_str)
                     .replace("{language}", &target_lang)
                     .replace("{target_lang}", &target_lang);
@@ -2137,6 +2114,7 @@ pub async fn run_glossary_refinement(
                             aliases: t.aliases.clone(),
                             note: t.note.clone(),
                             auto_inject: t.auto_inject,
+                            extra: t.extra.clone(),
                         })
                         .collect()
                 };
@@ -2233,8 +2211,11 @@ pub async fn run_glossary_refinement(
                     ));
                 }
 
-                let (parsed_terms, fmt) =
-                    parse_refinement_response(&res.response.text, &chunk.columns, delimiter);
+                let (parsed_terms, fmt) = parse_refinement_response(
+                    &res.response.text,
+                    &as_strs(&chunk.columns),
+                    delimiter,
+                );
                 if parsed_terms.is_empty() {
                     bus.log_stage(
                         job_id,
@@ -2424,6 +2405,7 @@ mod refinement_tests {
             auto_inject: true,
             occurrences: 1,
             first_chapter: String::new(),
+            extra: Default::default(),
         }
     }
 
@@ -2433,8 +2415,9 @@ mod refinement_tests {
             sample_term("Species", "火鬃野猪", "Fire-Mane Wild Boar", "", "Fierce beast, tier 2"),
             sample_term("Character", "陈淮生", "Chen Huaisheng", "Male", "Protagonist"),
         ];
-        let cols = refinement_columns(&terms);
-        assert_eq!(cols, vec!["type", "raw_name", "translated_name", "gender", "description"]);
+        let cols_owned = refinement_columns(&terms, &["description".to_string()]);
+        assert_eq!(cols_owned, vec!["type", "raw_name", "translated_name", "gender", "description"]);
+        let cols = as_strs(&cols_owned);
         let csv_text = serialize_refinement_rows(&terms, &cols, ',');
         let (parsed, fmt) = parse_refinement_response(&csv_text, &cols, ',');
         assert_eq!(fmt, "csv");
@@ -2443,6 +2426,24 @@ mod refinement_tests {
         assert_eq!(parsed[0].source, "火鬃野猪");
         assert_eq!(parsed[0].note, "Fierce beast, tier 2");
         assert_eq!(parsed[1].gender, "Male");
+    }
+
+    #[test]
+    fn refinement_rows_carry_the_custom_columns() {
+        let mut lin = sample_term("Character", "林风", "Lin Feng", "Male", "Hero");
+        lin.extra.insert("power".into(), "Fire".into());
+        let fields = vec!["description".to_string(), "power".to_string()];
+        let cols_owned = refinement_columns(std::slice::from_ref(&lin), &fields);
+        assert_eq!(cols_owned, vec!["type", "raw_name", "translated_name", "gender", "description", "power"]);
+        let cols = as_strs(&cols_owned);
+        let csv_text = serialize_refinement_rows(std::slice::from_ref(&lin), &cols, ',');
+        assert_eq!(csv_text, "Character,林风,Lin Feng,Male,Hero,Fire");
+        let (parsed, _) = parse_refinement_response(&csv_text, &cols, ',');
+        assert_eq!(parsed[0].note, "Hero");
+        assert_eq!(parsed[0].extra.get("power").map(String::as_str), Some("Fire"));
+        // Without description in the custom columns, its column is not sent.
+        let cols_owned = refinement_columns(std::slice::from_ref(&lin), &["power".to_string()]);
+        assert_eq!(cols_owned, vec!["type", "raw_name", "translated_name", "gender", "power"]);
     }
 
     #[test]
@@ -2494,6 +2495,7 @@ mod settings_tests {
             aliases: vec![],
             note: String::new(),
             auto_inject: true,
+            extra: Default::default(),
         }
     }
 
@@ -2504,7 +2506,10 @@ mod settings_tests {
         let out = apply_surname_tracking_placeholder(rule, &cfg_with(&[]));
         assert_eq!(
             out,
-            format!("- Remove generic entries.\n- {SURNAME_TRACKING_INSTRUCTION_TEXT}\n- Reject useless entries.")
+            format!(
+                "- Remove generic entries.\n- {}\n- Reject useless entries.",
+                glossarion_core::glossary_prompt::spec().texts["surname_tracking_instruction"]
+            )
         );
         // Surnames off: the line is removed.
         let off = cfg_with(&[(

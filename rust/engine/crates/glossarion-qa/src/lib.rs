@@ -1854,6 +1854,7 @@ mod tests {
                 auto_inject: true,
                 occurrences: 1,
                 first_chapter: String::new(),
+                extra: Default::default(),
             },
             // Single-char term should NOT trigger noisy mismatch
             GlossaryTerm {
@@ -1868,6 +1869,7 @@ mod tests {
                 auto_inject: true,
                 occurrences: 1,
                 first_chapter: String::new(),
+                extra: Default::default(),
             },
         ];
 
@@ -1998,6 +2000,7 @@ mod tests {
                 auto_inject: true,
                 occurrences: 1,
                 first_chapter: String::new(),
+                extra: Default::default(),
             },
             GlossaryTerm {
                 id: 2,
@@ -2011,6 +2014,7 @@ mod tests {
                 auto_inject: true,
                 occurrences: 1,
                 first_chapter: String::new(),
+                extra: Default::default(),
             },
         ];
         // Hyphen vs space normalized ("Azure Sword Sect" matches "Azure-Sword Sect"),
@@ -2038,6 +2042,7 @@ mod tests {
             auto_inject: true,
             occurrences: 1,
             first_chapter: String::new(),
+            extra: Default::default(),
         }
     }
 

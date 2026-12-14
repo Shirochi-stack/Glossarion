@@ -467,6 +467,7 @@ mod tests {
             auto_inject: true,
             occurrences: 5,
             first_chapter: "1".into(),
+            extra: Default::default(),
         }];
         let gr = build_gender_and_relations_context(&cfg, &terms);
         assert!(!gr.contains("CHARACTER GENDER"));

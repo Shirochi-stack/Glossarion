@@ -1428,6 +1428,7 @@ mod tests {
             auto_inject: true,
             occurrences: 5,
             first_chapter: String::new(),
+            extra: Default::default(),
         }];
 
         let frags = collect_qa_fragments(draft_html, raw_source, &glossary);

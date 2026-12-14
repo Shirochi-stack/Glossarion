@@ -2476,6 +2476,7 @@ fn format_glossary_row(t: &GlossaryTerm) -> Value {
         "count": t.occurrences,
         "occurrences": t.occurrences,
         "first_chapter": t.first_chapter,
+        "extra": t.extra,
     })
 }
 
@@ -2533,6 +2534,8 @@ pub(crate) fn build_glossary_view(st: &AppState, book_id: &str, display_name: &s
         "extracted_chapters": extracted_chapters,
         "categories": cats,
         "refinement_progress": refinement_progress,
+        // The custom columns the editor shows (description is the note column).
+        "custom_fields": glossarion_core::glossary_output::persisted_custom_fields(&st.config),
         "rows": json_rows,
     }))
 }

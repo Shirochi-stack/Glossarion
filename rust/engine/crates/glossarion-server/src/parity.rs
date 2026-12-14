@@ -1252,6 +1252,7 @@ async fn qa_allow_alias(
             note: existing.note.clone(),
             aliases,
             auto_inject: existing.auto_inject,
+            extra: existing.extra.clone(),
         };
         if let Err(e) = st.glossary.upsert_or_merge(&target_book, &updated, "", 1.0) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());

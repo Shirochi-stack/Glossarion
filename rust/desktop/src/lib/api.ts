@@ -585,6 +585,8 @@ export interface GlossaryRow {
   aliases: string[];
   note: string;
   auto_inject: boolean;
+  /** The custom column values (Custom Glossary Fields other than description), by column. */
+  extra?: Record<string, string>;
 }
 
 export interface GlossaryRefinementProgress {
@@ -609,6 +611,8 @@ export interface GlossaryData {
   extracted_chapters?: number;
   categories: string[];
   refinement_progress?: GlossaryRefinementProgress[];
+  /** Custom Glossary Fields kept in the glossary (description is `note`). */
+  custom_fields?: string[];
 }
 
 export interface QaChapter {
