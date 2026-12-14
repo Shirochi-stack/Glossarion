@@ -431,10 +431,8 @@ pub fn build_gender_and_relations_context(
     if lines.is_empty() {
         return String::new();
     }
-    format!(
-        "\n\n=== CHARACTER GENDER & RELATIONS CONTEXT ===\nUse consistent pronouns and relationship nuances for these characters:\n{}\n",
-        lines.join("\n")
-    )
+    // Glossarion sends gender/relations as glossary entry fields, with no instruction text of its own.
+    format!("\n\n{}\n", lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -494,7 +492,7 @@ mod tests {
             first_chapter: "1".into(),
         }];
         let gr = build_gender_and_relations_context(&cfg, &terms);
-        assert!(gr.contains("CHARACTER GENDER & RELATIONS CONTEXT"));
+        assert!(!gr.contains("CHARACTER GENDER"));
         assert!(gr.contains("Gu Xu"));
         assert!(gr.contains("[Gender: Male]"));
         assert!(gr.contains("Exorcism Bureau"));

@@ -1,4 +1,4 @@
-use crate::chunker::{count_tokens, split_html_chunks};
+use crate::chunker::count_tokens;
 use crate::dispatch::{
     build_context_rotators, dispatch_completion, is_fatal_auth_error, is_truncated_finish_reason,
     resolve_api_key_for_provider, resolve_thinking_params, DispatchContext,
@@ -966,7 +966,7 @@ impl JobEngine {
             format!("You are a professional literary novel translator. Translate faithfully into natural {target_lang} while preserving all HTML tags.")
         });
         let system_prompt = if is_single_pass {
-            build_single_pass_system_prompt(&base_system_prompt, &target_lang)
+            build_single_pass_system_prompt(&self.config, &base_system_prompt, &target_lang)
         } else {
             base_system_prompt
         };
@@ -982,11 +982,10 @@ impl JobEngine {
             let v = self.config.get_u64_any(&["max_output_tokens"], 0);
             (v > 0).then_some(v as u32)
         };
-        let batch_enabled = self
-            .config
-            .get_bool_any(&["batch_translation", "enable_batch_translation"], false);
+        let ts = Arc::new(crate::tsettings::TranslateSettings::load(&self.config));
+        let batch_enabled = ts.batch_enabled;
         let concurrency = if batch_enabled && !is_single_pass {
-            self.config.get_u64_any(&["batch_size"], 3).clamp(1, 16) as usize
+            ts.batch_size.clamp(1, 16)
         } else {
             1
         };
@@ -1024,38 +1023,18 @@ impl JobEngine {
         let max_retries = self.config.get_u64_any(&["max_retries"], 3).clamp(1, 8) as usize;
         let retry_truncated = self.config.get_bool_any(&["retry_truncated"], true);
         let wait_for_chunks = self.config.get_bool_any(&["wait_for_chunks"], true);
-        let include_prev_chunk = self.config.get_bool_any(&["include_previous_chunk"], false);
-        let history_limit = self
-            .config
-            .get_u64_any(&["translation_history_limit"], 2)
-            .clamp(0, 20) as usize;
-        let rolling_cadence = self
-            .config
-            .get_u64_any(&["rolling_summary_exchanges"], 5)
-            .clamp(1, 50) as usize;
-        let rolling_max_entries = self
-            .config
-            .get_u64_any(&["rolling_summary_max_entries"], 5)
-            .clamp(1, 50) as usize;
+        let history_limit = ts.history_limit;
+        let rolling_max_entries = ts.summary_max_entries;
         let write_sdlxliff = self
             .config
             .get_bool_any(&["output_sdlxliff", "write_sdlxliff"], true);
-        let chunk_budget = self
-            .config
-            .get_u64_any(
-                &["manual_chunk_size", "chunk_size", "chunk_max_tokens"],
-                12_000,
-            )
-            .max(500) as usize;
+        let chunk_budget = crate::tsettings::chunk_budget_tokens(&self.config);
         let budget_fingerprint = compute_budget_fingerprint(chunk_budget, max_tokens);
         let fuzzy_threshold = self
             .config
             .get_f64_any(&["glossary_fuzzy_threshold"], 0.90)
             .clamp(0.70, 1.0);
-        let context_mode = self
-            .config
-            .get_str("context_mode")
-            .unwrap_or_else(|| "off".into());
+        let context_mode = ts.context_mode.clone();
         let (reasoning_effort, thinking_budget) =
             resolve_thinking_params(&self.config, &manifest.id);
 
@@ -1221,6 +1200,17 @@ impl JobEngine {
                     _ = tokio::time::sleep(Duration::from_millis(request_delay_ms)) => {}
                 }
             }
+            // Batching Mode: `direct` and `conservative` wait for the whole group before submitting the
+            // next one (group = Batch Size, or Batch Size x Batch Group Size); `aggressive` never waits.
+            if concurrency > 1 {
+                if let Some(group) = ts.dispatch_group_size(concurrency) {
+                    if dispatch_idx > 0 && dispatch_idx % group == 0 {
+                        for h in handles.drain(..) {
+                            let _ = h.await;
+                        }
+                    }
+                }
+            }
             let permit = sem.clone().acquire_owned().await?;
             if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
                 drop(permit);
@@ -1241,6 +1231,8 @@ impl JobEngine {
             let assistant_prefill = assistant_prefill.clone();
             let remove_ai_artifacts = remove_ai_artifacts.clone();
             let context_mode = context_mode.clone();
+            let ts = ts.clone();
+            let target_lang = target_lang.clone();
             let budget_fingerprint = budget_fingerprint.clone();
             let rotators = rotators.clone();
             let summary_rotators = summary_rotators.clone();
@@ -1350,10 +1342,15 @@ impl JobEngine {
                         16_000,
                         true,
                     ) {
-                        if !inj.prompt_block.is_empty() {
-                            prompt.push_str(&inj.prompt_block);
+                        if ts.append_glossary && !inj.prompt_block.is_empty() {
+                            prompt.push_str(&crate::tsettings::apply_append_glossary_prompt(
+                                &inj.prompt_block,
+                                &ts.append_glossary_prompt,
+                            ));
                         }
-                        if let Ok((matched, _, _)) =
+                        if !ts.append_glossary {
+                            // Append Glossary is off: no glossary text of any kind is sent.
+                        } else if let Ok((matched, _, _)) =
                             engine.glossary.match_terms_for_text(&book_id, &raw_html, true)
                         {
                             let terms_only: Vec<_> = matched.into_iter().map(|m| m.term).collect();
@@ -1395,38 +1392,46 @@ impl JobEngine {
                     );
                 }
 
-                // Inject rolling summary if enabled
+                // Rolling summary: an assistant message in front of the chapter (as Glossarion sends it)
+                let mut prior_turns: Vec<ChatMessage> = Vec::new();
                 if context_mode.starts_with("rolling_summary") {
                     if let Ok(cs) = context_state.lock() {
-                        if !cs.rolling_summary.trim().is_empty() {
-                            prompt.push_str("\n\nStory Summary So Far (for continuity):\n");
-                            prompt.push_str(&cs.rolling_summary);
+                        if let Some(m) = crate::tsettings::rolling_summary_message(cs.rolling_summary.trim()) {
+                            prior_turns.push(m);
                         }
                     }
                 }
 
-                // Build prior conversation turns if Contextual History is enabled
-                let prior_turns: Vec<ChatMessage> = if context_mode == "contextual_history" && history_limit > 0 {
-                    context_state
-                        .lock()
-                        .map(|cs| {
-                            let mut v = Vec::new();
-                            for (s_prev, t_prev) in cs.history.iter().rev().take(history_limit).rev() {
-                                v.push(ChatMessage { role: "user".into(), content: s_prev.clone() });
-                                v.push(ChatMessage { role: "assistant".into(), content: t_prev.clone() });
-                            }
-                            v
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                // Contextual History: earlier chapters as one memory message
+                if context_mode == "contextual_history" && history_limit > 0 {
+                    if let Ok(cs) = context_state.lock() {
+                        let recent: Vec<(String, String)> = cs
+                            .history
+                            .iter()
+                            .rev()
+                            .take(history_limit)
+                            .rev()
+                            .cloned()
+                            .collect();
+                        if let Some(m) =
+                            crate::tsettings::history_memory_message(&recent, ts.include_source_in_history)
+                        {
+                            prior_turns.push(m);
+                        }
+                    }
+                }
 
                 let live_heading = extract_live_heading(&raw_html).unwrap_or_else(|| ch.title.clone());
                 let content_hash = compute_content_hash(&raw_html);
                 let src_tokens = count_tokens(&raw_html);
                 let sys_tokens = count_tokens(&prompt);
-                let chunks = split_html_chunks(&raw_html, chunk_budget);
+                let chunks = crate::chunker::split_html_chunks_with(
+                    &raw_html,
+                    chunk_budget,
+                    &crate::chunker::SplitOptions {
+                        max_elements: ts.break_split_count,
+                    },
+                );
                 let total_chunks = chunks.len();
                 let _ = engine
                     .progress
@@ -1462,7 +1467,7 @@ impl JobEngine {
                 let mut total_out_tok = 0u64;
                 let mut last_key_used = String::new();
                 let mut last_model_used = model_spec.clone();
-                let mut prev_chunk_tail = String::new();
+                let mut prev_chunk_src = String::new();
 
                 for (c_idx, chunk) in chunks.into_iter().enumerate() {
                     if cancel.is_cancelled() || (!wait_for_chunks && soft_stop.load(Ordering::SeqCst)) {
@@ -1484,7 +1489,7 @@ impl JobEngine {
                             ),
                             None,
                         );
-                        prev_chunk_tail = cached.chars().rev().take(600).collect::<String>().chars().rev().collect();
+                        prev_chunk_src = chunk;
                         out_parts.push(cached.clone());
                         continue;
                     }
@@ -1492,24 +1497,38 @@ impl JobEngine {
                     let chunk_tok = count_tokens(&chunk);
                     let tag = format!("{} {}/{total_chunks}", ch.title, c_idx + 1);
                     let mut messages = prior_turns.clone();
-                    if include_prev_chunk && c_idx > 0 && !prev_chunk_tail.is_empty() {
+                    let parts = crate::tsettings::build_chunk_prompt_parts(
+                        &ts,
+                        c_idx + 1,
+                        total_chunks,
+                        &prev_chunk_src,
+                    );
+                    if !parts.assistant_message.is_empty() {
                         messages.push(ChatMessage {
-                            role: "user".into(),
-                            content: format!(
-                                "Previous chunk ending (for continuity only — do NOT re-translate):\n{prev_chunk_tail}\n\nTranslate the following chunk:\n{chunk}"
-                            ),
-                        });
-                    } else {
-                        messages.push(ChatMessage {
-                            role: "user".into(),
-                            content: chunk,
+                            role: "assistant".into(),
+                            content: parts.assistant_message.clone(),
                         });
                     }
+                    let user_content = if parts.user_prefix.is_empty() {
+                        chunk.clone()
+                    } else {
+                        format!("{}\n{chunk}", parts.user_prefix)
+                    };
+                    prev_chunk_src = chunk;
+                    messages.push(ChatMessage {
+                        role: "user".into(),
+                        content: user_content,
+                    });
+                    let chunk = prev_chunk_src.clone();
 
                     let base_req = CompletionRequest {
                         model: model_id.clone(),
                         base_url_override: base_override.clone(),
-                        system_prompt: prompt.clone(),
+                        system_prompt: if parts.system_addition.is_empty() {
+                            prompt.clone()
+                        } else {
+                            format!("{prompt}\n\n{}", parts.system_addition)
+                        },
                         messages,
                         temperature,
                         top_p,
@@ -1609,7 +1628,6 @@ impl JobEngine {
                                 &last_model_used,
                                 &last_key_used,
                             );
-                            prev_chunk_tail = chunk_html.chars().rev().take(600).collect::<String>().chars().rev().collect();
                             out_parts.push(chunk_html);
                         }
                         Err(e) => {
@@ -1724,49 +1742,60 @@ impl JobEngine {
                     // Context history / rolling summary (respecting configured limits & cadence!)
                     if context_mode == "contextual_history" && history_limit > 0 {
                         if let Ok(mut cs) = context_state.lock() {
-                            let s_ex: String = raw_html.chars().take(4000).collect();
-                            let t_ex: String = combined.chars().take(4000).collect();
-                            cs.history.push_back((s_ex, t_ex));
-                            while cs.history.len() > history_limit {
-                                cs.history.pop_front();
-                            }
+                            crate::tsettings::push_history(
+                                &mut cs.history,
+                                (raw_html.clone(), combined.clone()),
+                                history_limit,
+                                ts.history_rolling,
+                            );
                             let hist_vec: Vec<_> = cs.history.iter().cloned().collect();
                             let _ = engine.db.save_book_context(&book_id, &cs.rolling_summary, &hist_vec);
                         }
                     } else if context_mode.starts_with("rolling_summary") && !cancel.is_cancelled() {
-                        let should_summarize = {
-                            let mut cs = context_state.lock().unwrap();
-                            cs.chapters_since_summary += 1;
-                            if cs.chapters_since_summary >= rolling_cadence {
-                                cs.chapters_since_summary = 0;
-                                true
+                        // Glossarion summarises after every chapter (no cadence).
+                        {
+                            let append = ts.is_summary_append();
+                            let plain_tr: String = glossarion_qa::split_paragraphs(&combined).join("\n");
+                            let (prev_sum, window) = {
+                                let mut cs = context_state.lock().unwrap();
+                                crate::tsettings::push_history(
+                                    &mut cs.history,
+                                    (ch.title.clone(), plain_tr.clone()),
+                                    ts.summary_exchanges,
+                                    true,
+                                );
+                                (
+                                    cs.rolling_summary.clone(),
+                                    cs.history.iter().cloned().collect::<Vec<_>>(),
+                                )
+                            };
+                            let block = |label: &str, txt: &str| {
+                                format!("=== Previous Translated Text: Chapter {label} ===\n{txt}\n=== End Previous Translated Text ===")
+                            };
+                            let translations_text = if append {
+                                block(&ch.title, &plain_tr)
                             } else {
-                                false
-                            }
-                        };
-                        if should_summarize {
-                            let prev_sum = context_state
-                                .lock()
-                                .map(|cs| cs.rolling_summary.clone())
-                                .unwrap_or_default();
-                            let plain_tr: String = glossarion_qa::split_paragraphs(&combined)
-                                .join("\n")
-                                .chars()
-                                .take(5000)
-                                .collect();
+                                window
+                                    .iter()
+                                    .map(|(label, txt)| block(label, txt))
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n")
+                            };
+                            let chapter_label = (ch.spine_index + 1).to_string();
+                            let parts = crate::tsettings::build_summary_request(
+                                &ts,
+                                &target_lang,
+                                &chapter_label,
+                                &translations_text,
+                                if append { None } else { Some(prev_sum.as_str()) },
+                                false,
+                            );
                             let sum_req = CompletionRequest {
                                 model: model_id.clone(),
-                                system_prompt: "Summarize the key plot developments, character states, and important details from this chapter in 3-5 concise sentences for translation continuity. Output ONLY the summary.".into(),
-                                messages: vec![ChatMessage {
-                                    role: "user".into(),
-                                    content: if prev_sum.is_empty() || context_mode == "rolling_summary_append" {
-                                        format!("Chapter: {}\n\n{}", ch.title, plain_tr)
-                                    } else {
-                                        format!("Previous Summary:\n{}\n\nNew Chapter ({}):\n{}", prev_sum, ch.title, plain_tr)
-                                    },
-                                }],
-                                temperature: Some(0.2),
-                                max_tokens: Some(400),
+                                system_prompt: parts.system_prompt,
+                                messages: parts.messages,
+                                temperature,
+                                max_tokens: crate::tsettings::summary_max_tokens(ts.summary_max_tokens, max_tokens),
                                 ..Default::default()
                             };
                             if let Ok(s_res) = dispatch_completion(DispatchContext {
@@ -1790,22 +1819,14 @@ impl JobEngine {
                             .await
                             {
                                 if let Ok(mut cs) = context_state.lock() {
-                                    if context_mode == "rolling_summary_append" {
-                                        let mut lines: Vec<String> = cs
-                                            .rolling_summary
-                                            .lines()
-                                            .filter(|l| !l.trim().is_empty())
-                                            .map(String::from)
-                                            .collect();
-                                        lines.push(format!("[{}] {}", ch.title, s_res.response.text.trim()));
-                                        if lines.len() > rolling_max_entries {
-                                            let drain = lines.len() - rolling_max_entries;
-                                            lines.drain(..drain);
-                                        }
-                                        cs.rolling_summary = lines.join("\n");
-                                    } else {
-                                        cs.rolling_summary = s_res.response.text.trim().to_string();
-                                    }
+                                    let merged = crate::tsettings::merge_summary(
+                                        &cs.rolling_summary,
+                                        &s_res.response.text,
+                                        append,
+                                        &chapter_label,
+                                        rolling_max_entries,
+                                    );
+                                    cs.rolling_summary = merged;
                                     let hist_vec: Vec<_> = cs.history.iter().cloned().collect();
                                     let _ = engine.db.save_book_context(&book_id, &cs.rolling_summary, &hist_vec);
                                 }
@@ -2014,8 +2035,13 @@ impl JobEngine {
                     role: "user".into(),
                     content: payload.to_string(),
                 }],
-                temperature: Some(0.2),
-                max_tokens: Some(1536),
+                temperature: Some(
+                    crate::tsettings::Settings::new(&self.config).float("translation_temperature", 0.3) as f32,
+                ),
+                max_tokens: {
+                    let v = crate::tsettings::Settings::new(&self.config).int("max_output_tokens", 0);
+                    (v > 0).then_some(v.min(u32::MAX as i64) as u32)
+                },
                 reasoning_effort: meta_reasoning_effort,
                 thinking_budget: meta_thinking_budget,
                 ..Default::default()
