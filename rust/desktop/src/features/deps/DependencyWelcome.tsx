@@ -1,12 +1,17 @@
 // Dependency welcome screen: every optional download the app can fetch at runtime, with its size and a
 // toggle. Shown once on first run (the answer is kept in the engine's data folder, deps/welcome.json)
 // and from Settings > Optional downloads later. Continue downloads what is on, in the background; Skip
-// downloads nothing. Engine: runtime_deps.rs (data files) and the Manga tab's own /api/manga/deps.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+// downloads nothing. Engine: runtime_deps.rs (data files, PyTorch, the CPU / GPU choice) and the Manga
+// tab's own /api/manga/deps.
+//
+// The PyTorch row (off by default) carries the CPU / GPU choice. The same choice picks the ONNX Runtime
+// build the Manga row downloads (CPU, CUDA on Windows / Linux x64, CoreML on macOS), so it is saved
+// (engine deps/compute.json) before the Manga download starts.
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { create } from "zustand";
 import { HardDrive, X } from "lucide-react";
-import { Toggle } from "../../components/controls";
-import type { MangaDepsStatus, RuntimeDepsStatus } from "../../lib/api";
+import { Segmented, Toggle } from "../../components/controls";
+import type { ComputeDevice, MangaDepsStatus, RuntimeDepsStatus, TorchVariant } from "../../lib/api";
 import { useWorkspace } from "../../state/workspace";
 
 export const useDepsWelcome = create<{ open: boolean; setOpen: (open: boolean) => void }>((set) => ({
@@ -20,12 +25,12 @@ export function formatSize(bytes: number): string {
   return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
 }
 
-type Choice = { tokenizer: boolean; manga: boolean };
-const DEFAULTS: Choice = { tokenizer: true, manga: false };
+type Choice = { tokenizer: boolean; manga: boolean; torch: boolean };
+const DEFAULTS: Choice = { tokenizer: true, manga: false, torch: false };
 
-function Row({ title, size, note, checked, onChange, disabled, status, pct }: {
+function Row({ title, size, note, checked, onChange, disabled, status, pct, children }: {
   title: string; size: string; note: string; checked: boolean; onChange: (v: boolean) => void;
-  disabled?: boolean; status?: string; pct?: number | null;
+  disabled?: boolean; status?: string; pct?: number | null; children?: ReactNode;
 }) {
   return (
     <li className="flex items-start gap-3 py-2.5">
@@ -35,6 +40,7 @@ function Row({ title, size, note, checked, onChange, disabled, status, pct }: {
           <span className="tabular-nums text-[11.5px] text-muted">{size}</span>
         </div>
         <p className="mt-0.5 text-[11.5px] leading-snug text-muted">{note}</p>
+        {children}
         {pct != null && (
           <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-hairline" role="progressbar" aria-label={`${title} download`} aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
             <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${pct}%` }} />
@@ -47,12 +53,18 @@ function Row({ title, size, note, checked, onChange, disabled, status, pct }: {
   );
 }
 
+function progressPct(p: { running: boolean; done_bytes: number; total_bytes: number } | undefined, started: boolean, installed: boolean) {
+  if (!started || !p || installed || p.total_bytes <= 0 || !(p.running || p.done_bytes > 0)) return null;
+  return Math.min(100, Math.round((p.done_bytes / p.total_bytes) * 100));
+}
+
 export function DependencyWelcome() {
   const api = useWorkspace((s) => s.api);
   const { open, setOpen } = useDepsWelcome();
   const [data, setData] = useState<RuntimeDepsStatus | null>(null);
   const [manga, setManga] = useState<MangaDepsStatus | null>(null);
   const [choice, setChoice] = useState<Choice>(DEFAULTS);
+  const [device, setDevice] = useState<ComputeDevice>("cpu");
   const [started, setStarted] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const checked = useRef(false);
@@ -77,13 +89,15 @@ export function DependencyWelcome() {
       .catch(() => undefined);
   }, [api, load, setOpen]);
 
-  // Opened again (from Settings): fresh sizes, default toggles.
+  // Opened again (from Settings): fresh sizes, default toggles, the saved CPU / GPU choice.
   useEffect(() => {
     if (!open) return;
     setChoice(DEFAULTS);
     setStarted(false);
     setError(null);
-    void load().catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    void load()
+      .then((d) => setDevice(d?.compute?.device ?? "cpu"))
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
   }, [open, load]);
 
   const tokenizers = useMemo(() => (data?.items ?? []).filter((i) => i.group === "tokenizer"), [data]);
@@ -94,13 +108,31 @@ export function DependencyWelcome() {
   const tokDone = tokenizers.reduce((n, i) => n + (i.installed ? i.size : i.progress.done_bytes), 0);
   const tokError = tokenizers.find((i) => !i.installed && !i.progress.running && i.progress.error)?.progress.error;
 
-  const mangaInstalled = !!manga?.installed;
+  // Manga: the models the settings use plus the ONNX Runtime build of the chosen device.
   const mangaSupported = manga ? manga.supported : true;
-  const mangaBytes = manga ? (manga.installed ? 0 : manga.download_bytes) : 0;
+  const ortItem = manga?.items.find((i) => i.id === "onnxruntime");
+  const ortVariant = manga?.ort_variants?.find((v) => v.device === device);
+  const ortMissing = !!ortItem && (ortVariant ? !ortVariant.installed : !ortItem.installed);
+  const mangaBytes = !manga ? 0
+    : manga.ort_variants
+      ? manga.items.filter((i) => i.id !== "onnxruntime").reduce((n, i) => n + i.download_bytes, 0) + (ortMissing ? (ortVariant?.size ?? ortItem?.download_bytes ?? 0) : 0)
+      : manga.installed ? 0 : manga.download_bytes;
+  const mangaInstalled = !!manga?.installed && !ortMissing;
   const mp = manga?.progress;
   const mangaRunning = !!mp?.running;
 
-  const running = tokRunning || mangaRunning;
+  // PyTorch: the build of the chosen device (macOS: the CPU build whatever the choice).
+  const torch = data?.torch;
+  const gpuKind = torch?.gpu_kind ?? data?.compute?.gpu_kind ?? null;
+  const torchFor = (d: ComputeDevice): TorchVariant | undefined =>
+    torch?.variants.find((v) => v.device === d) ?? (d === "gpu" && gpuKind === "coreml" ? torch?.variants.find((v) => v.device === "cpu") : undefined);
+  const torchVariant = torchFor(device);
+  const torchSupported = !!torch?.supported && !!torchVariant;
+  const torchInstalled = !!torchVariant?.installed;
+  const tp = torch?.progress;
+  const torchRunning = !!tp?.running;
+
+  const running = tokRunning || mangaRunning || torchRunning;
   useEffect(() => {
     if (!open || !started || !running) return;
     const t = setInterval(() => { void load().catch(() => undefined); }, 700);
@@ -111,7 +143,7 @@ export function DependencyWelcome() {
 
   const close = () => setOpen(false);
 
-  const persist = async (c: Record<string, boolean>) => {
+  const persist = async (c: Record<string, boolean | string>) => {
     if (!api) return;
     try {
       await api.saveDepsWelcome(c);
@@ -121,18 +153,24 @@ export function DependencyWelcome() {
   };
 
   const skip = async () => {
-    await persist({ tokenizer: false, manga: false, skipped: true });
+    await persist({ tokenizer: false, manga: false, torch: false, skipped: true });
     close();
   };
 
   const proceed = async () => {
     if (!api) return;
     setError(null);
-    await persist({ ...choice });
+    await persist({ ...choice, device });
     let any = false;
     try {
+      // The choice picks the ONNX Runtime build too: save it before the Manga download asks for it.
+      if (device !== (data?.compute?.device ?? "cpu")) setData(await api.setComputeDevice(device));
       if (choice.tokenizer && tokMissing.length > 0) {
         setData(await api.downloadRuntimeDeps(tokMissing.map((i) => i.id)));
+        any = true;
+      }
+      if (choice.torch && torchSupported && !torchInstalled) {
+        setData(await api.downloadTorch(device));
         any = true;
       }
       if (choice.manga && !mangaInstalled && mangaSupported) {
@@ -149,14 +187,31 @@ export function DependencyWelcome() {
 
   const tokPct = started && (tokRunning || tokDone > 0) && !tokInstalled && tokBytes > 0
     ? Math.min(100, Math.round((tokDone / tokBytes) * 100)) : null;
-  const mangaPct = started && mp && (mp.running || mp.done_bytes > 0) && !mangaInstalled && mp.total_bytes > 0
-    ? Math.min(100, Math.round((mp.done_bytes / mp.total_bytes) * 100)) : null;
+  const mangaPct = progressPct(mp, started, mangaInstalled);
+  const torchPct = progressPct(tp, started, torchInstalled);
 
   const tokStatus = tokInstalled ? "Installed" : started && tokError ? `Failed: ${tokError}` : undefined;
   const mangaStatus = !mangaSupported
     ? `No ONNX Runtime build for ${manga?.platform ?? "this system"}.`
     : mangaInstalled ? "Installed"
     : started && mp && !mp.running && mp.error ? `Failed: ${mp.error}` : undefined;
+  const torchCheck = torch?.check;
+  const torchStatus = torch && !torch.supported
+    ? torch.note
+    : torchInstalled
+      ? torchCheck && !torchCheck.ok ? `Installed, but it did not load: ${torchCheck.error ?? "unknown error"}`
+        : `Installed${torchCheck?.ok ? ` (libtorch ${torchCheck.build}${torchCheck.cuda_loaded ? ", CUDA loaded" : ""})` : ""}`
+      : started && tp && !tp.running && tp.error ? `Failed: ${tp.error}`
+      : started && tp?.running && tp.phase && tp.phase !== "downloading" ? `${tp.phase[0].toUpperCase()}${tp.phase.slice(1)}...`
+      : undefined;
+
+  const deviceOptions: Array<{ value: ComputeDevice; label: string }> = [{ value: "cpu", label: "CPU" }];
+  if (gpuKind === "cuda") deviceOptions.push({ value: "gpu", label: "GPU (CUDA)" });
+  else if (gpuKind === "coreml") deviceOptions.push({ value: "gpu", label: "GPU (CoreML)" });
+  const sizeLine = (torch?.variants ?? [])
+    .map((v) => `${v.label}: ${formatSize(v.size)} download, ${formatSize(v.unpacked_bytes)} on disk`)
+    .join(" · ");
+  const noNvidia = device === "gpu" && gpuKind === "cuda" && torch != null && !torch.nvidia_gpus;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm">
@@ -164,7 +219,7 @@ export function DependencyWelcome() {
         role="dialog"
         aria-modal="true"
         aria-label="Optional downloads"
-        className="w-full max-w-[480px] rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]"
+        className="max-h-[92vh] w-full max-w-[520px] overflow-y-auto rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]"
       >
         <div className="flex items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 text-[15px] font-semibold tracking-[-0.015em] text-fg">
@@ -195,13 +250,32 @@ export function DependencyWelcome() {
           <Row
             title="Manga (ONNX Runtime + models)"
             size={mangaInstalled || !manga ? "" : formatSize(mangaBytes)}
-            note="Bubble detection and text cleaning on this computer. Needed only for the Manga tab."
+            note={`Bubble detection and text cleaning on this computer. Needed only for the Manga tab.${device === "gpu" && gpuKind ? ` Runs on the GPU (${gpuKind === "cuda" ? "CUDA" : "CoreML"}) when it can, else the CPU.` : ""}`}
             checked={mangaInstalled || choice.manga}
             disabled={mangaInstalled || !mangaSupported || started}
             onChange={(v) => setChoice((c) => ({ ...c, manga: v }))}
             status={mangaStatus}
             pct={mangaPct}
           />
+          <Row
+            title="PyTorch"
+            size={torchInstalled || !torchVariant ? "" : formatSize(torchVariant.size)}
+            note={torch?.note ?? "PyTorch's C++ runtime (libtorch), loaded at runtime from the data folder."}
+            checked={torchInstalled || choice.torch}
+            disabled={torchInstalled || !torchSupported || started}
+            onChange={(v) => setChoice((c) => ({ ...c, torch: v }))}
+            status={torchStatus}
+            pct={torchPct}
+          >
+            {deviceOptions.length > 1 && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Segmented<ComputeDevice> label="CPU or GPU" options={deviceOptions} value={device} onChange={setDevice} disabled={started} />
+                <span className="text-[11px] text-muted">Also picks the ONNX Runtime build for Manga.</span>
+              </div>
+            )}
+            {sizeLine && <p className="mt-1 text-[11px] text-muted">{sizeLine}</p>}
+            {noNvidia && <p className="mt-1 text-[11px] text-fg/80">No NVIDIA driver found: GPU builds will fall back to the CPU here.</p>}
+          </Row>
         </ul>
 
         {data && <p className="mt-1 break-all text-[11px] text-muted">Saved in {data.deps_dir}</p>}
@@ -213,7 +287,12 @@ export function DependencyWelcome() {
               {running && (
                 <button
                   type="button"
-                  onClick={() => { if (!api) return; void api.cancelRuntimeDeps(); if (mangaRunning) void api.cancelMangaDeps(); }}
+                  onClick={() => {
+                    if (!api) return;
+                    void api.cancelRuntimeDeps();
+                    if (mangaRunning) void api.cancelMangaDeps();
+                    if (torchRunning) void api.cancelTorch();
+                  }}
                   className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
                 >
                   Cancel downloads

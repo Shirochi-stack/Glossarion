@@ -15,6 +15,8 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
+/// Call first thing in `main`: PDF imports run in a worker process (pdf-extract panics on malformed files).
+pub use glossarion_core::pdf_book::run_pdf_worker_if_requested;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db, LogQuery};
 use glossarion_core::epub::{

@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod chunker;
+pub mod compute;
 pub mod dispatch;
 pub mod eta;
 pub mod events;
@@ -22,6 +23,7 @@ pub mod rpgmaker;
 pub mod runner;
 pub mod runtime_data;
 pub mod script_ban;
+pub mod torch_deps;
 pub mod tsettings;
 
 pub use chunker::split_html_chunks;

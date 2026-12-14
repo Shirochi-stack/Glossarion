@@ -781,6 +781,49 @@ export interface MangaDepsStatus {
   items: MangaDepItem[];
   download_bytes: number;
   progress: MangaDepsProgress;
+  /** The CPU / GPU choice in effect (engine compute.rs). */
+  device?: ComputeDevice;
+  /** The ONNX Runtime build for each choice (CPU first), with its size. */
+  ort_variants?: OrtVariant[];
+  /** The runtime loaded in this process and what the GPU provider did. */
+  loaded?: string | null;
+}
+
+/** CPU, or GPU: CUDA on Windows / Linux x64 (PyTorch + ONNX Runtime), CoreML on macOS (ONNX Runtime). */
+export type ComputeDevice = "cpu" | "gpu";
+
+export interface OrtVariant {
+  device: ComputeDevice;
+  archive: string;
+  size: number;
+  installed: boolean;
+  provider: string | null;
+}
+
+/** One libtorch build (engine torch_deps.rs). */
+export interface TorchVariant {
+  device: ComputeDevice;
+  label: string;
+  archive: string;
+  url: string;
+  size: number;
+  unpacked_bytes: number;
+  installed: boolean;
+}
+
+/** PyTorch (libtorch), an optional runtime download loaded at runtime (engine torch_deps.rs). */
+export interface TorchStatus {
+  version: string;
+  supported: boolean;
+  platform: string;
+  gpu_kind: string | null;
+  variants: TorchVariant[];
+  device: ComputeDevice;
+  installed: ComputeDevice | null;
+  nvidia_gpus: number | null;
+  check: { ok: boolean; build: string; cuda_loaded: boolean; error: string | null } | null;
+  note: string;
+  progress: MangaDepsProgress;
 }
 
 export class ApiError extends Error {
@@ -1326,8 +1369,15 @@ export class Api {
   downloadRuntimeDeps = (ids: string[]) =>
     this.request<RuntimeDepsStatus>("/api/runtime-deps/download", { method: "POST", body: JSON.stringify({ ids }) });
   cancelRuntimeDeps = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/cancel", { method: "POST", body: "{}" });
-  saveDepsWelcome = (choice: Record<string, boolean>) =>
+  saveDepsWelcome = (choice: Record<string, boolean | string>) =>
     this.request<RuntimeDepsStatus>("/api/runtime-deps/welcome", { method: "POST", body: JSON.stringify({ choice }) });
+  /** The CPU / GPU choice: picks the PyTorch build and the ONNX Runtime build the Manga downloads use. */
+  setComputeDevice = (device: ComputeDevice) =>
+    this.request<RuntimeDepsStatus>("/api/runtime-deps/compute", { method: "POST", body: JSON.stringify({ device }) });
+  downloadTorch = (device: ComputeDevice) =>
+    this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/download", { method: "POST", body: JSON.stringify({ device }) });
+  cancelTorch = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/cancel", { method: "POST", body: "{}" });
+  checkTorch = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/check", { method: "POST", body: "{}" });
 }
 
 /** One data file the engine downloads when first needed (tokenizer tables). */
@@ -1349,8 +1399,11 @@ export interface RuntimeDataItem {
 
 export interface RuntimeDepsStatus {
   items: RuntimeDataItem[];
-  welcome: { done: boolean; choice: Record<string, boolean> | null };
+  welcome: { done: boolean; choice: Record<string, boolean | string> | null };
   deps_dir: string;
+  /** The CPU / GPU choice (engine compute.rs). */
+  compute?: { device: ComputeDevice; gpu_kind: string | null };
+  torch?: TorchStatus;
 }
 
 export interface ShareProvider {

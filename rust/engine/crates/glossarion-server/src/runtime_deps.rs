@@ -6,8 +6,12 @@
 //! - `POST /api/runtime-deps/download`  `{"ids": [...]}`: download those items in the background
 //! - `POST /api/runtime-deps/cancel`    stop running data downloads (partial files resume later)
 //! - `POST /api/runtime-deps/welcome`   `{"choice": {...}}`: remember the answer; the screen stays away
+//! - `POST /api/runtime-deps/compute`   `{"device": "cpu"|"gpu"}`: the CPU / GPU choice (PyTorch and ONNX Runtime)
+//! - `POST /api/runtime-deps/torch/download` `{"device": "cpu"|"gpu"}`: save the choice, download that libtorch
+//! - `POST /api/runtime-deps/torch/cancel`   stop the libtorch download (it resumes later)
+//! - `POST /api/runtime-deps/torch/check`    open the installed libtorch once and report whether it loads
 //!
-//! The answer lives in `<data dir>/deps/welcome.json`.
+//! The answer lives in `<data dir>/deps/welcome.json`, the CPU / GPU choice in `deps/compute.json`.
 
 use crate::{err_resp, AppState};
 use axum::extract::State;
@@ -15,7 +19,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use glossarion_translator::runtime_data;
+use glossarion_translator::compute::{self, Device};
+use glossarion_translator::{runtime_data, torch_deps};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -25,6 +30,10 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/runtime-deps/download", post(download_route))
         .route("/api/runtime-deps/cancel", post(cancel_route))
         .route("/api/runtime-deps/welcome", post(welcome_route))
+        .route("/api/runtime-deps/compute", post(compute_route))
+        .route("/api/runtime-deps/torch/download", post(torch_download_route))
+        .route("/api/runtime-deps/torch/cancel", post(torch_cancel_route))
+        .route("/api/runtime-deps/torch/check", post(torch_check_route))
 }
 
 fn welcome_path(data_dir: &Path) -> PathBuf {
@@ -48,7 +57,69 @@ fn status_json(data_dir: &Path) -> Value {
             "choice": welcome.get("choice").cloned().unwrap_or(Value::Null),
         },
         "deps_dir": glossarion_translator::manga_deps::deps_dir(data_dir).to_string_lossy(),
+        "compute": {
+            "device": compute::effective(data_dir),
+            "gpu_kind": compute::gpu_kind(),
+        },
+        "torch": torch_deps::status(data_dir),
     })
+}
+
+fn body_device(body: &Value) -> Result<Device, Response> {
+    let raw = body.get("device").and_then(|v| v.as_str()).unwrap_or("");
+    let device = Device::parse(raw).ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, format!("device must be cpu or gpu (got {raw:?})")))?;
+    if device == Device::Gpu && compute::gpu_kind().is_none() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "GPU is not offered on this system"));
+    }
+    Ok(device)
+}
+
+async fn compute_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let device = match body_device(&body) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Err(e) = compute::save(&st.paths.data_dir, device) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the CPU / GPU choice: {e}"));
+    }
+    Json(status_json(&st.paths.data_dir)).into_response()
+}
+
+async fn torch_download_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let device = match body_device(&body) {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    if let Err(e) = compute::save(&st.paths.data_dir, device) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save the CPU / GPU choice: {e}"));
+    }
+    if let Err(e) = torch_deps::start_install(&st.paths.data_dir, device) {
+        return err_resp(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    Json(status_json(&st.paths.data_dir)).into_response()
+}
+
+async fn torch_cancel_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    torch_deps::cancel_install(&st.paths.data_dir);
+    Json(status_json(&st.paths.data_dir)).into_response()
+}
+
+async fn torch_check_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let data_dir = st.paths.data_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || torch_deps::check(&data_dir)).await;
+    Json(status_json(&st.paths.data_dir)).into_response()
 }
 
 async fn status_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -123,5 +194,26 @@ mod tests {
         let s = status_json(tmp.path());
         assert_eq!(s["welcome"]["done"], json!(true));
         assert_eq!(s["welcome"]["choice"]["manga"], json!(false));
+    }
+
+    #[test]
+    fn the_status_carries_the_compute_choice_and_pytorch_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = status_json(tmp.path());
+        assert_eq!(s["compute"]["device"], json!("cpu"));
+        assert_eq!(s["torch"]["installed"], Value::Null);
+        assert_eq!(s["torch"]["version"], json!(torch_deps::TORCH_VERSION));
+        let variants = s["torch"]["variants"].as_array().unwrap();
+        if let Some(cpu) = variants.first() {
+            assert_eq!(cpu["device"], json!("cpu"));
+            assert!(cpu["size"].as_u64().unwrap() > 50_000_000);
+            assert_eq!(cpu["installed"], json!(false));
+        }
+        assert!(body_device(&json!({"device": "tpu"})).is_err());
+        assert_eq!(body_device(&json!({"device": "cpu"})).ok(), Some(Device::Cpu));
+        assert_eq!(body_device(&json!({"device": "gpu"})).is_ok(), compute::gpu_kind().is_some());
+        compute::save(tmp.path(), Device::Gpu).unwrap();
+        let s = status_json(tmp.path());
+        assert_eq!(s["compute"]["device"], json!(if compute::gpu_kind().is_some() { "gpu" } else { "cpu" }));
     }
 }

@@ -20,6 +20,7 @@ Nothing heavy ships inside the app. On first run a short **Optional downloads** 
 
 - **Tokenizer tables** (o200k_base and cl100k_base from OpenAI's openaipublic, 5.1 MB, on by default): exact token counts and the OpenAI script ban. Skipped, they download automatically the first time they are needed, with progress in the Live Activity log; until then token counts use a character estimate.
 - **Manga** (ONNX Runtime and the default models, off by default): also offered by the Manga tab's `Download dependencies` button.
+- **PyTorch** (libtorch 2.14.1, off by default), with a **CPU / GPU** choice: CPU (192 MB download on Windows, 122 MB on Linux, 99 MB on Apple Silicon) or GPU, CUDA 12.6 for NVIDIA cards on Windows and Linux x64 (4.80 GB / 2.27 GB download, about 3.7 GB on disk). The same choice picks the ONNX Runtime build for Manga: CPU, CUDA (Windows / Linux x64; it uses the CUDA and cuDNN libraries of the PyTorch GPU download when that is installed) or CoreML on macOS. A GPU that cannot start falls back to the CPU with a line in the log. libtorch is opened at runtime with `libloading`; the app never links it and starts without it. No manga option runs on libtorch yet (see KNOWN_GAPS.md).
 
 Downloads land in `deps/<name>/<version>/` in the data folder, checked against a pinned size and SHA-256, staged as `.part` files that resume, and never half-installed.
 

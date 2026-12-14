@@ -16,10 +16,12 @@
 #   R_Glossarion_Rust_v<ver>_Linux.zip         artifact R_Glossarion-Rust-Linux (the AppImage, glibc 2.35+)
 #
 # Heavy feature dependencies are never packaged: the manga pipeline's ONNX Runtime library and models download
-# at runtime (engine manga_deps.rs, ort's load-dynamic), and so do the tiktoken BPE tables (runtime_data.rs).
-# Each platform job fails if a bundle carries an onnxruntime library, an .onnx model, a statically linked
-# ONNX Runtime, a .tiktoken file or a BPE table compiled into the binary. The size job reports what takes the
-# space in the binary (cargo bloat per crate, code and data per crate, largest symbols).
+# at runtime (engine manga_deps.rs, ort's load-dynamic), and so do the tiktoken BPE tables (runtime_data.rs) and
+# the optional PyTorch runtime (libtorch, torch_deps.rs, opened with libloading). Each platform job fails if a
+# bundle carries an onnxruntime library, an .onnx model, a libtorch / c10 library, a statically linked ONNX
+# Runtime or libtorch, a .tiktoken file or a BPE table compiled into the binary, and if the binary imports
+# (links, or delay-loads) a torch, c10, ONNX Runtime or CUDA library: the app must start without any of them.
+# The size job reports what takes the space in the binary (cargo bloat per crate, code and data per crate, largest symbols).
 #
 # A dispatch with rebuild N (1-99) names the files R_Glossarion_Rust_v<ver>_hotfixN_<platform> (the owner's
 # hotfix convention, as Flet Mini) and builds N into the app (GLOSSARION_RUST_HOTFIX), so its own updater
@@ -351,9 +353,25 @@ jobs:
           (cd dist-rust && 7z a -tzip -mx=9 "$ASSET" Glossarion_Rust >/dev/null)
           ls -la dist-rust
           7z l "dist-rust/$ASSET"
-          # no ONNX Runtime and no models in the release file (they download at runtime)
-          if 7z l "dist-rust/$ASSET" | grep -Ei 'onnxruntime|\.onnx|\.tiktoken'; then echo "::error::the zip carries ONNX Runtime, a model or a tokenizer table"; exit 1; fi
+          # no ONNX Runtime, models or libtorch in the release file (they download at runtime)
+          if 7z l "dist-rust/$ASSET" | grep -Ei 'onnxruntime|\.onnx|\.tiktoken|torch|c10'; then echo "::error::the zip carries ONNX Runtime, a model, libtorch or a tokenizer table"; exit 1; fi
           if grep -aq 'inference_session\.cc' "$exe"; then echo "::error::ONNX Runtime is linked into the exe"; exit 1; fi
+          if grep -aq 'torch/csrc/' "$exe"; then echo "::error::libtorch is linked into the exe"; exit 1; fi
+          # The exe's imports, delay-loaded ones included: no torch / c10 / ONNX Runtime / CUDA DLL, so the app
+          # starts on a machine that has none of them (they are opened at runtime from the data folder).
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          vs="$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')"
+          dumpbin="$(ls "$vs"/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe | tail -1)"
+          "$dumpbin" -nologo -dependents "$exe" | tr -d '\r' | tee dependents.txt
+          dlls="$(grep -iE '^[[:space:]]+[^[:space:]]+\.dll[[:space:]]*$' dependents.txt | tr -d ' ' || true)"
+          test -n "$dlls" || { echo "::error::dumpbin listed no DLL imports"; exit 1; }
+          if echo "$dlls" | grep -Ei 'torch|^c10|onnxruntime|cuda|cublas|cudnn|nvrtc'; then echo "::error::the exe imports libtorch, ONNX Runtime or CUDA"; exit 1; fi
+          echo "Imports: $(echo "$dlls" | tr '\n' ' ')"
+          # PDF imports run in a worker (the exe started again): it must answer and exit, never open a window
+          printf '%%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > bad.pdf
+          out="$(timeout 60 "$exe" --glossarion-pdf-worker bad.pdf || true)"
+          echo "PDF worker: $out"
+          echo "$out" | grep -q '"error"' || { echo "::error::the PDF worker did not report the malformed file"; exit 1; }
           if perl -0777 -ne 'exit(index($_, "IQ== 0\nIg== 1\nIw== 2\n") >= 0 ? 0 : 1)' "$exe"; then echo "::error::a tiktoken BPE table is compiled into the exe"; exit 1; fi
           echo "No ONNX Runtime or models inside ($(stat -c %s "dist-rust/$ASSET") bytes)"
           echo "Windows: exe $(stat -c %s "$exe") bytes, zip $(stat -c %s "dist-rust/$ASSET") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -428,16 +446,24 @@ jobs:
           mnt="$(mktemp -d)"
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist-rust/$ASSET" >/dev/null
           { find "$mnt" -print 2>/dev/null || true; } | sed "s|^$mnt|dmg:|"
-          bad="$(find "$mnt" \( -iname '*onnxruntime*' -o -iname '*.onnx' -o -iname '*.tiktoken' \) -print 2>/dev/null || true)"
+          bad="$(find "$mnt" \( -iname '*onnxruntime*' -o -iname '*.onnx' -o -iname '*.tiktoken' -o -iname '*torch*' -o -iname 'libc10*' \) -print 2>/dev/null || true)"
           app_bin="$( (find "$mnt" -path '*/Contents/MacOS/*' -type f 2>/dev/null || true) | sed -n 1p)"
           linked=0
           if [ -n "$app_bin" ] && grep -aq 'inference_session\.cc' "$app_bin"; then linked=1; fi
+          if [ -n "$app_bin" ] && grep -aq 'torch/csrc/' "$app_bin"; then linked=3; fi
+          # the binary's load commands (both architectures): no libtorch / c10 / ONNX Runtime dylib
+          if [ -n "$app_bin" ]; then
+            otool -L -arch all "$app_bin" | tee dylibs.txt
+            if grep -Ei 'libtorch|libc10|onnxruntime' dylibs.txt; then linked=4; fi
+          fi
           if [ -n "$app_bin" ] && perl -0777 -ne 'exit(index($_, "IQ== 0\nIg== 1\nIw== 2\n") >= 0 ? 0 : 1)' "$app_bin"; then linked=2; fi
           if [ -n "$app_bin" ] && perl -0777 -ne 'exit(index($_, "IQ== 0\nIg== 1\nIw== 2\n") >= 0 ? 0 : 1)' "$app_bin"; then linked=2; fi
           hdiutil detach "$mnt" >/dev/null
           if [ -n "$bad" ]; then echo "::error::the dmg carries ONNX Runtime or a model: $bad"; exit 1; fi
           if [ "$linked" = 1 ]; then echo "::error::ONNX Runtime is linked into the app binary"; exit 1; fi
           if [ "$linked" = 2 ]; then echo "::error::a tiktoken BPE table is compiled into the app binary"; exit 1; fi
+          if [ "$linked" = 3 ]; then echo "::error::libtorch is linked into the app binary"; exit 1; fi
+          if [ "$linked" = 4 ]; then echo "::error::the app binary loads libtorch or ONNX Runtime at start"; exit 1; fi
           echo "No ONNX Runtime or models inside ($(stat -f %z "dist-rust/$ASSET") bytes)"
           echo "macOS: universal binary $(stat -f %z rust/desktop/src-tauri/target/universal-apple-darwin/release/glossarion-rust) bytes, dmg $(stat -f %z "dist-rust/$ASSET") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -515,9 +541,13 @@ jobs:
           # no ONNX Runtime and no models inside the AppImage (they download at runtime)
           (cd dist-rust && ./stage/Glossarion_Rust-x86_64.AppImage --appimage-extract >/dev/null)
           find dist-rust/squashfs-root -type f | sed 's|^dist-rust/squashfs-root|AppImage:|' | sort
-          bad="$(find dist-rust/squashfs-root \( -iname '*onnxruntime*' -o -iname '*.onnx' -o -iname '*.tiktoken' \) -print)"
-          if [ -n "$bad" ]; then echo "::error::the AppImage carries ONNX Runtime or a model: $bad"; exit 1; fi
+          bad="$(find dist-rust/squashfs-root \( -iname '*onnxruntime*' -o -iname '*.onnx' -o -iname '*.tiktoken' -o -iname '*torch*' -o -iname 'libc10*' \) -print)"
+          if [ -n "$bad" ]; then echo "::error::the AppImage carries ONNX Runtime, libtorch or a model: $bad"; exit 1; fi
           if grep -aq 'inference_session\.cc' dist-rust/squashfs-root/usr/bin/*; then echo "::error::ONNX Runtime is linked into the binary"; exit 1; fi
+          if grep -aq 'torch/csrc/' dist-rust/squashfs-root/usr/bin/*; then echo "::error::libtorch is linked into the binary"; exit 1; fi
+          # the binary's NEEDED libraries: no libtorch / c10 / ONNX Runtime / CUDA (opened at runtime instead)
+          readelf -d dist-rust/squashfs-root/usr/bin/glossarion-rust | grep NEEDED | tee needed.txt
+          if grep -Ei 'libtorch|libc10|onnxruntime|libcuda|libcublas|libcudnn' needed.txt; then echo "::error::the binary links libtorch, ONNX Runtime or CUDA"; exit 1; fi
           if perl -0777 -ne 'exit(index($_, "IQ== 0\nIg== 1\nIw== 2\n") >= 0 ? 0 : 1)' dist-rust/squashfs-root/usr/bin/glossarion-rust; then echo "::error::a tiktoken BPE table is compiled into the binary"; exit 1; fi
           echo "Linux: binary $(stat -c %s dist-rust/squashfs-root/usr/bin/glossarion-rust) bytes, AppImage $(stat -c %s dist-rust/stage/Glossarion_Rust-x86_64.AppImage) bytes, zip $(stat -c %s "dist-rust/$ASSET") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf dist-rust/squashfs-root
@@ -533,6 +563,11 @@ jobs:
           cat smoke.log
           if [ "$code" -ne 124 ]; then echo "::error::the app exited with $code before the timeout"; exit 1; fi
           grep -q "glossarion-engine\] ready on http://127.0.0.1:" smoke.log || { echo "::error::the engine did not report ready"; exit 1; }
+          # PDF imports run in a worker (the app started again): it must answer for a malformed file and exit
+          printf '%%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > bad.pdf
+          out="$(timeout 60 dist-rust/stage/Glossarion_Rust-x86_64.AppImage --glossarion-pdf-worker "$PWD/bad.pdf" || true)"
+          echo "PDF worker: $out"
+          echo "$out" | grep -q '"error"' || { echo "::error::the PDF worker did not report the malformed file"; exit 1; }
           echo "Smoke run OK (still running after 25 s, engine ready)"
 
       - name: Upload artifact

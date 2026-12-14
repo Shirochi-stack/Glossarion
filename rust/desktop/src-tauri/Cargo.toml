@@ -31,4 +31,7 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 strip = true
+# Abort on panic keeps the binary small (unwinding cost the Windows exe 11 MB, +63%, in CI). A panic
+# in the PDF parsers is contained by running them in a worker process (glossarion-core pdf_book.rs,
+# run_pdf_worker_if_requested in main.rs), not by catch_unwind.
 panic = "abort"
