@@ -1402,7 +1402,7 @@ mod tests {
 
     #[test]
     fn ai_artifact_check_is_off_by_default() {
-        let html = "<html><body><h1>Ch</h1><p>Sure, here is the translation:</p></body></html>";
+        let html = "<html><body><p>Sure, here is the translation:</p><h1>Ch</h1><p>Body.</p></body></html>";
         let issues = chapter_check_issues(html, None, "", &QaCheckSettings::default(), true, true);
         assert!(!issues.iter().any(|i| i.class == "ai_artifact"));
         let s = on(|s| s.check_ai_artifacts = true);
