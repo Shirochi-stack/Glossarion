@@ -244,22 +244,22 @@ impl AiHunterConfig {
     /// keys keep the Python defaults.
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<Value>) -> Self {
         let mut c = Self::default();
-        let f = |k: &str| get(&format!("ai_hunter_config.{k}")).as_ref().and_then(val_f64);
-        let b = |k: &str| get(&format!("ai_hunter_config.{k}")).as_ref().and_then(val_bool);
-        if let Some(v) = b("enabled") {
+        let f = |k: &str| get(k).as_ref().and_then(val_f64);
+        let b = |k: &str| get(k).as_ref().and_then(val_bool);
+        if let Some(v) = b("ai_hunter_config.enabled") {
             c.enabled = v;
         }
-        if let Some(v) = f("sample_size") {
+        if let Some(v) = f("ai_hunter_config.sample_size") {
             c.sample_size = (v.max(1.0)) as usize;
         }
-        if let Some(v) = f("ai_hunter_max_workers") {
+        if let Some(v) = f("ai_hunter_config.ai_hunter_max_workers") {
             c.max_workers = v.max(0.0) as usize;
         }
         for m in METHODS {
-            if let Some(v) = f(&format!("thresholds.{m}")) {
+            if let Some(v) = f(&format!("ai_hunter_config.thresholds.{m}")) {
                 c.thresholds.insert(m.into(), v);
             }
-            if let Some(v) = f(&format!("weights.{m}")) {
+            if let Some(v) = f(&format!("ai_hunter_config.weights.{m}")) {
                 c.weights.insert(m.into(), v);
             }
         }
@@ -270,7 +270,7 @@ impl AiHunterConfig {
                 _ => DetectionMode::WeightedAverage,
             };
         }
-        if let Some(v) = f("multi_method_requirements.methods_required") {
+        if let Some(v) = f("ai_hunter_config.multi_method_requirements.methods_required") {
             c.methods_required = v.max(0.0) as usize;
         }
         match get("ai_hunter_config.multi_method_requirements.min_methods") {
@@ -286,31 +286,31 @@ impl AiHunterConfig {
             }
             _ => {}
         }
-        if let Some(v) = b("preprocessing.remove_html_spacing") {
+        if let Some(v) = b("ai_hunter_config.preprocessing.remove_html_spacing") {
             c.remove_html_spacing = v;
         }
-        if let Some(v) = b("preprocessing.normalize_unicode") {
+        if let Some(v) = b("ai_hunter_config.preprocessing.normalize_unicode") {
             c.normalize_unicode = v;
         }
-        if let Some(v) = b("preprocessing.ignore_case") {
+        if let Some(v) = b("ai_hunter_config.preprocessing.ignore_case") {
             c.ignore_case = v;
         }
-        if let Some(v) = b("preprocessing.remove_extra_whitespace") {
+        if let Some(v) = b("ai_hunter_config.preprocessing.remove_extra_whitespace") {
             c.remove_extra_whitespace = v;
         }
-        if let Some(v) = f("edge_filters.min_text_length") {
+        if let Some(v) = f("ai_hunter_config.edge_filters.min_text_length") {
             c.min_text_length = v.max(0.0) as usize;
         }
-        if let Some(v) = f("edge_filters.max_length_ratio") {
+        if let Some(v) = f("ai_hunter_config.edge_filters.max_length_ratio") {
             c.max_length_ratio = v;
         }
-        if let Some(v) = f("edge_filters.min_length_ratio") {
+        if let Some(v) = f("ai_hunter_config.edge_filters.min_length_ratio") {
             c.min_length_ratio = v;
         }
         if let Some(v) = get("duplicate_lookback_chapters").as_ref().and_then(val_f64) {
             c.lookback = v.max(1.0) as usize;
         }
-        if let Some(v) = b("language_detection.enabled") {
+        if let Some(v) = b("ai_hunter_config.language_detection.enabled") {
             c.lang_detection_enabled = v;
         }
         if let Some(Value::String(s)) = get("ai_hunter_config.language_detection.target_language") {
@@ -318,7 +318,7 @@ impl AiHunterConfig {
                 c.target_language = s.trim().to_string();
             }
         }
-        if let Some(v) = f("language_detection.threshold_characters") {
+        if let Some(v) = f("ai_hunter_config.language_detection.threshold_characters") {
             c.lang_threshold = v.max(0.0) as usize;
         }
         for (name, codes) in c.languages.iter_mut() {
@@ -332,10 +332,10 @@ impl AiHunterConfig {
                 _ => {}
             }
         }
-        if let Some(v) = f("retry_attempts") {
+        if let Some(v) = f("ai_hunter_config.retry_attempts") {
             c.retry_attempts = v.max(0.0) as usize;
         }
-        if let Some(v) = b("disable_temperature_change") {
+        if let Some(v) = b("ai_hunter_config.disable_temperature_change") {
             c.disable_temperature_change = v;
         }
         c
@@ -535,34 +535,6 @@ pub fn check_non_target_language(text: &str, cfg: &AiHunterConfig) -> (bool, usi
         })
         .count();
     (count >= cfg.lang_threshold, count)
-}
-
-/// What the translator does on the `n`-th duplicate retry of a chapter (1-based), from
-/// `retry_attempts` and `disable_temperature_change` (TransateKRtoEN's duplicate retry):
-/// `None` once the retries are used up, else the temperature to send and whether the
-/// translation history is cleared first.
-pub fn duplicate_retry_step(
-    cfg: &AiHunterConfig,
-    n: usize,
-    original_temp: f64,
-    current_temp: f64,
-    history_purged: bool,
-) -> Option<(f64, bool)> {
-    if n == 0 || n > cfg.retry_attempts {
-        return None;
-    }
-    let keep = cfg.disable_temperature_change;
-    if n >= 3 && !history_purged {
-        return Some((if keep { current_temp } else { original_temp }, true));
-    }
-    if n == 1 {
-        return Some((current_temp, false));
-    }
-    if keep {
-        return Some((current_temp, false));
-    }
-    let step = if history_purged { n as f64 - 3.0 } else { n as f64 - 1.0 };
-    Some(((original_temp + 0.1 * step).min(1.0), false))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1247,20 +1219,15 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_retry_follows_retry_attempts_and_temperature_setting() {
+    fn duplicate_retry_settings_are_read() {
+        // The translator's Retry Duplicate Bodies loop (glossarion-translator duplicate_retry.rs)
+        // uses these two settings.
         let c = AiHunterConfig::from_lookup(&lookup(vec![
             ("ai_hunter_config.retry_attempts", Value::from(4)),
-        ]));
-        assert_eq!(c.retry_attempts, 4);
-        assert_eq!(duplicate_retry_step(&c, 1, 0.3, 0.3, false), Some((0.3, false)));
-        let (t2, _) = duplicate_retry_step(&c, 2, 0.3, 0.3, false).unwrap();
-        assert!((t2 - 0.4).abs() < 1e-9);
-        assert_eq!(duplicate_retry_step(&c, 3, 0.3, 0.4, false), Some((0.3, true)));
-        assert_eq!(duplicate_retry_step(&c, 5, 0.3, 0.3, true), None);
-        let keep = AiHunterConfig::from_lookup(&lookup(vec![
             ("ai_hunter_config.disable_temperature_change", Value::Bool(true)),
         ]));
-        assert_eq!(keep.retry_attempts, 6);
-        assert_eq!(duplicate_retry_step(&keep, 2, 0.3, 0.3, false), Some((0.3, false)));
+        assert_eq!(c.retry_attempts, 4);
+        assert!(c.disable_temperature_change);
+        assert_eq!(AiHunterConfig::from_lookup(&lookup(vec![])).retry_attempts, 6);
     }
 }

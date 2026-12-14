@@ -14,6 +14,15 @@ use std::sync::{Mutex, OnceLock};
 pub const CACHE_NAMES: [&str; 5] =
     ["normalize_text", "similarity_ratio", "content_hashes", "semantic_fingerprint", "structural_signature"];
 
+/// The size settings of the caches, in `CACHE_NAMES` order (-1 = unbounded).
+const CACHE_SIZE_KEYS: [&str; 5] = [
+    "qa_scanner_settings.cache_normalize_text",
+    "qa_scanner_settings.cache_similarity_ratio",
+    "qa_scanner_settings.cache_content_hashes",
+    "qa_scanner_settings.cache_semantic_fingerprint",
+    "qa_scanner_settings.cache_structural_signature",
+];
+
 /// PySide6 default sizes, in `CACHE_NAMES` order.
 pub const DEFAULT_SIZES: [i64; 5] = [10000, 20000, 5000, 2000, 2000];
 
@@ -46,8 +55,8 @@ impl CacheConfig {
         if let Some(v) = get("qa_scanner_settings.cache_show_stats").as_ref().and_then(val_bool) {
             c.show_stats = v;
         }
-        for (i, name) in CACHE_NAMES.iter().enumerate() {
-            let v = get(&format!("qa_scanner_settings.cache_{name}"))
+        for (i, key) in CACHE_SIZE_KEYS.iter().enumerate() {
+            let v = get(*key)
                 .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
             if let Some(n) = v {
                 c.sizes[i] = if n < 0 { None } else { Some(n as usize) };

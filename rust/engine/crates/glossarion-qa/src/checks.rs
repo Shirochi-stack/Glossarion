@@ -121,70 +121,70 @@ impl QaCheckSettings {
     /// missing keys keep the PySide6 defaults.
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<Value>) -> Self {
         let mut c = Self::default();
-        let b = |k: &str| get(&format!("qa_scanner_settings.{k}")).as_ref().and_then(val_bool);
-        if let Some(v) = b("check_ai_artifacts") {
+        let b = |k: &str| get(k).as_ref().and_then(val_bool);
+        if let Some(v) = b("qa_scanner_settings.check_ai_artifacts") {
             c.check_ai_artifacts = v;
         }
         if let Some(v) = get("qa_scanner_settings.ai_artifact_patterns").as_ref().and_then(val_list) {
             c.ai_artifact_patterns = v;
         }
-        if let Some(v) = b("ai_artifact_patterns_are_regex") {
+        if let Some(v) = b("qa_scanner_settings.ai_artifact_patterns_are_regex") {
             c.ai_artifact_patterns_are_regex = v;
         }
-        if let Some(v) = b("check_encoding_issues") {
+        if let Some(v) = b("qa_scanner_settings.check_encoding_issues") {
             c.check_encoding_issues = v;
         }
-        if let Some(v) = b("check_glossary_leakage") {
+        if let Some(v) = b("qa_scanner_settings.check_glossary_leakage") {
             c.check_glossary_leakage = v;
         }
-        if let Some(v) = b("check_body_tag") {
+        if let Some(v) = b("qa_scanner_settings.check_body_tag") {
             c.check_body_tag = v;
         }
-        if let Some(v) = b("check_missing_header_tags") {
+        if let Some(v) = b("qa_scanner_settings.check_missing_header_tags") {
             c.check_missing_header_tags = v;
         }
-        if let Some(v) = b("check_invalid_nesting") {
+        if let Some(v) = b("qa_scanner_settings.check_invalid_nesting") {
             c.check_invalid_nesting = v;
         }
-        if let Some(v) = b("check_all_text_in_header") {
+        if let Some(v) = b("qa_scanner_settings.check_all_text_in_header") {
             c.check_all_text_in_header = v;
         }
-        if let Some(v) = b("check_invalid_tag_mismatch") {
+        if let Some(v) = b("qa_scanner_settings.check_invalid_tag_mismatch") {
             c.check_invalid_tag_mismatch = v;
         }
-        if let Some(v) = b("check_link_targets") {
+        if let Some(v) = b("qa_scanner_settings.check_link_targets") {
             c.check_link_targets = v;
         }
-        if let Some(v) = b("check_missing_beautifulsoup_tags") {
+        if let Some(v) = b("qa_scanner_settings.check_missing_beautifulsoup_tags") {
             c.check_missing_beautifulsoup_tags = v;
         }
         // Settings shared with the per-file checks (file_checks.rs reads them too): the HTML
         // structure check, the link targets' resource check, the spacing check's minimum length
         // and the SDLXLIFF tag-count thresholds.
-        if let Some(v) = b("check_missing_html_tag") {
+        if let Some(v) = b("qa_scanner_settings.check_missing_html_tag") {
             c.check_missing_html_tag = v;
         }
-        if let Some(v) = b("check_translation_artifacts") {
+        if let Some(v) = b("qa_scanner_settings.check_translation_artifacts") {
             c.check_translation_artifacts = v;
         }
-        if let Some(v) = b("check_missing_images") {
+        if let Some(v) = b("qa_scanner_settings.check_missing_images") {
             c.check_missing_images = v;
         }
         let num = |k: &str| {
-            get(&format!("qa_scanner_settings.{k}")).and_then(|v| {
+            get(k).and_then(|v| {
                 v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
             })
         };
-        if let Some(v) = num("min_text_length_for_spacing") {
+        if let Some(v) = num("qa_scanner_settings.min_text_length_for_spacing") {
             c.min_text_length_for_spacing = v.max(0.0) as usize;
         }
-        if let Some(v) = num("sdlxliff_tag_retention_threshold") {
+        if let Some(v) = num("qa_scanner_settings.sdlxliff_tag_retention_threshold") {
             c.sdlxliff_tag_retention_threshold = v;
         }
-        if let Some(v) = num("sdlxliff_tag_surplus_tolerance") {
+        if let Some(v) = num("qa_scanner_settings.sdlxliff_tag_surplus_tolerance") {
             c.sdlxliff_tag_surplus_tolerance = v;
         }
-        if let Some(v) = num("sdlxliff_min_source_paragraph_tags") {
+        if let Some(v) = num("qa_scanner_settings.sdlxliff_min_source_paragraph_tags") {
             c.sdlxliff_min_source_paragraph_tags = v.max(0.0) as usize;
         }
         c
