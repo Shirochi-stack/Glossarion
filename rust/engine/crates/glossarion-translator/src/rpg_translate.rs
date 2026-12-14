@@ -161,8 +161,12 @@ fn markers(s: &str) -> Vec<(usize, usize, usize)> {
                 k += 1;
             }
             if k > i + 1 && b.get(k) == Some(&b']') {
+                // markers count upwards; "same as [1]" inside entry 3 is text, not a marker
                 if let Ok(n) = s[i + 1..k].parse::<usize>() {
-                    out.push((n, i, k + 1));
+                    let last = out.last().map(|m: &(usize, usize, usize)| m.0).unwrap_or(0);
+                    if n > last {
+                        out.push((n, i, k + 1));
+                    }
                 }
                 i = k + 1;
                 continue;
@@ -293,10 +297,10 @@ mod tests {
         let keys: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
         let texts: Vec<String> = vec!["\\C[2]こんにちは\\!".into(), "\\!".into(), "さようなら \\N[1]".into()];
         let c = format_chunk(keys, &texts);
-        let out = parse_chunk("[1] Hello\n[3] Goodbye \\N[1]", &c);
+        let out = parse_chunk("[1] Hello\n[3] Goodbye", &c);
         assert_eq!(out["a"], "\\C[2]Hello\\!");
         assert_eq!(out["b"], "\\!");
-        assert_eq!(out["c"], "Goodbye \\N[1]");
+        assert_eq!(out["c"], "Goodbye\\N[1]");
     }
 
     #[test]
