@@ -5819,8 +5819,14 @@ class ProgressManager:
         # Persist the configured request model as a terminal fallback instead
         # of leaving successfully translated entries as ``model unknown``.
         # Whenever actual routing metadata is available above, it still wins.
+        # A caller passing prefer_thread_model=False is not recording a request
+        # it just made (refinement re-asserting an existing "completed" row
+        # before its own skip checks), so it must not label the row with the
+        # configured model either: that showed the new model on unrefined
+        # chapters before their refinement was sent.
         if (
             status in ("completed", "failed", "qa_failed", "error")
+            and prefer_thread_model
             and not self._clean_model_name(chapter_info.get("model_name"))
         ):
             configured_model = self._clean_model_name(os.getenv("MODEL"))
@@ -7323,17 +7329,18 @@ class ProgressManager:
                     new_chapters[new_key] = chapter_info
                 else:
                     loser = chapter_info
-                # SPECIAL FILES FIX: multiple distinct special files (cover/info/
-                # notices) all share actual_num == 0, so they all collide on key
-                # "0" here. Dropping the losers destroys their refinement_status/
-                # tts_status every run, which makes multipass refinement re-send
-                # already-refined special files forever. Keep the losing chapter-0
-                # row under the same "<num>_<basename>" composite key shape that
-                # _get_chapter_key() resolves for same-number/different-file cases;
-                # the output_file fallbacks in update()/update_refinement_status()
-                # and _find_progress_entry_for_output() find it there. Non-zero
-                # collisions keep the previous behavior.
-                if str(loser.get("actual_num")) == "0":
+                # Distinct output files can share a chapter number: special
+                # files (cover/info/notices) all have actual_num == 0, and
+                # multi-volume books repeat numbers (v01_c062 / v02_c062).
+                # Dropping the loser here lost its refinement_status/model on
+                # every run start; the next range run then auto-discovered the
+                # file as a bare "completed" row and multipass refined it again.
+                # Keep the losing row under the same "<num>_<basename>"
+                # composite key shape that _get_chapter_key() resolves for
+                # same-number/different-file cases; the output_file fallbacks in
+                # check_chapter_status(), update()/update_refinement_status()
+                # and _find_progress_entry_for_output() find it there.
+                if loser.get("output_file"):
                     loser_norm = _normalize_out(loser.get("output_file"))
                     if loser_norm:
                         composite_key = f"{loser.get('actual_num')}_{loser_norm}"
