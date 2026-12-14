@@ -1,16 +1,20 @@
-// The Manga tab's runtime dependencies (ONNX Runtime + the default local models). They are not in the
-// release bundles: until they are installed, the whole Manga workspace is replaced by this screen, and
-// nothing downloads before the user clicks "Download dependencies". Engine: manga_deps.rs.
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+// The Manga tab's runtime dependencies: ONNX Runtime and the local models the current manga settings use
+// (the engine works them out from the settings: manga_deps.rs). They are not in the release bundles: until
+// they are installed, the whole Manga workspace is replaced by this screen, and nothing downloads before
+// the user clicks "Download dependencies". Manga Options is reachable here, so a user can switch to
+// image-edit cleaning or a cloud OCR first; when the chosen settings need nothing local, the studio opens.
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { Download, HardDrive, RefreshCw, X } from "lucide-react";
 import type { MangaDepsStatus } from "../../lib/api";
 import { useWorkspace } from "../../state/workspace";
+import { formatMb } from "./format";
+import { MangaOptionsButton } from "./MangaOptions";
 
-export function formatMb(bytes: number): string {
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
-  return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
-}
+export { formatMb };
+
+/** Lets the studio re-check the dependencies after its options change. */
+export const MangaDepsContext = createContext<{ reload: () => Promise<void> }>({ reload: async () => undefined });
+export const useMangaDeps = () => useContext(MangaDepsContext);
 
 export function MangaDepsGate({ children }: { children: ReactNode }) {
   const api = useWorkspace((s) => s.api);
@@ -37,7 +41,9 @@ export function MangaDepsGate({ children }: { children: ReactNode }) {
     return () => clearInterval(t);
   }, [api, running]);
 
-  if (deps?.installed) return <>{children}</>;
+  if (deps?.installed) {
+    return <MangaDepsContext.Provider value={{ reload: load }}>{children}</MangaDepsContext.Provider>;
+  }
 
   const start = async () => {
     if (!api) return;
@@ -64,8 +70,9 @@ export function MangaDepsGate({ children }: { children: ReactNode }) {
 
   return (
     <div className="flex h-full flex-col bg-canvas">
-      <header className="flex items-center gap-3 border-b border-hairline px-6 py-3.5">
+      <header className="flex items-center justify-between gap-3 border-b border-hairline px-6 py-3.5">
         <h1 className="text-[16px] font-semibold tracking-[-0.02em] text-fg">Manga Studio</h1>
+        {(deps || error) && !p?.running && <MangaOptionsButton onChanged={() => void load()} />}
       </header>
       <div className="flex flex-1 items-start justify-center overflow-auto px-6 py-10">
         <section className="surface-card w-full max-w-[560px] rounded-[12px] p-6" aria-label="Manga dependencies">
@@ -76,22 +83,23 @@ export function MangaDepsGate({ children }: { children: ReactNode }) {
           {!deps && !error && <p className="mt-2 text-[12.5px] text-muted">Checking what is installed…</p>}
           {deps && !deps.supported && (
             <p className="mt-2 text-[12.5px] text-danger">
-              ONNX Runtime has no official build for {deps.platform}, so the local manga models cannot run on this system.
+              ONNX Runtime has no official build for {deps.platform}, so local manga models cannot run on this system.
+              Use Manga Options to pick cloud OCR and image-edit cleaning instead.
             </p>
           )}
           {deps && deps.supported && (
             <>
               <p className="mt-2 text-[12.5px] leading-relaxed text-muted">
-                Bubble detection and text cleaning run on this computer with ONNX Runtime and two local models.
-                They are not part of the app download. About <span className="font-semibold text-fg">{formatMb(deps.download_bytes)}</span> will
-                be downloaded into the app's data folder; nothing is downloaded until you click the button.
+                Your current manga settings run these on this computer. They are not part of the app download.
+                About <span className="font-semibold text-fg">{formatMb(deps.download_bytes)}</span> will be downloaded
+                into the app's data folder; nothing is downloaded until you click the button.
               </p>
-              <ul className="mt-3 space-y-1.5">
+              <ul className="mt-3 space-y-1.5" aria-label="Needed downloads">
                 {deps.items.map((i) => (
                   <li key={i.id} className="flex items-start justify-between gap-3 text-[12.5px]">
                     <span className="min-w-0">
                       <span className="font-medium text-fg">{i.name}</span>
-                      <span className="block text-[11.5px] text-muted">{i.description}</span>
+                      {i.description && <span className="block text-[11.5px] text-muted">{i.description}</span>}
                     </span>
                     <span className="shrink-0 tabular-nums text-muted">
                       {i.installed ? "Installed" : `~${formatMb(i.download_bytes)}`}
@@ -99,7 +107,11 @@ export function MangaDepsGate({ children }: { children: ReactNode }) {
                   </li>
                 ))}
               </ul>
-              <p className="mt-3 break-all text-[11px] text-muted">
+              <p className="mt-3 text-[11.5px] leading-relaxed text-muted">
+                To download less (or nothing), open <span className="font-medium text-fg">Manga Options</span> and
+                choose image-edit (API) cleaning, a cloud OCR, or a smaller detector.
+              </p>
+              <p className="mt-2 break-all text-[11px] text-muted">
                 Runtime: {deps.deps_dir} · Models: {deps.models_dir}
               </p>
 

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Eye, EyeOff, Plus, Search, X } from "lucide-react";
 import type { SettingMeta } from "../lib/api";
@@ -93,9 +93,49 @@ export function Segmented<T extends string>({ options, value, onChange, disabled
   );
 }
 
+/**
+ * Close a popover or panel on a mousedown outside `refs`, or on Escape, while `open`. A mousedown inside a
+ * portaled SelectDropdown menu (data-gl-portal-menu) counts as inside, so picking from a dropdown that sits in
+ * the popover does not close the popover.
+ */
+export function useDismiss(open: boolean, onClose: () => void, refs: ReadonlyArray<RefObject<HTMLElement | null>>) {
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const refsRef = useRef(refs);
+  refsRef.current = refs;
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (refsRef.current.some((r) => r.current?.contains(target))) return;
+      if (target instanceof Element && target.closest("[data-gl-portal-menu]")) return;
+      closeRef.current();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeRef.current();
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+}
+
+export interface SelectOption {
+  value: string;
+  label: string;
+  /** Shown greyed out and not selectable. */
+  disabled?: boolean;
+  /** Second line under the label (e.g. why it is disabled, or a download size). */
+  detail?: string;
+}
+
 /** Custom portaled dropdown — never clipped by overflow-hidden or content-visibility! */
 export function SelectDropdown({ options, value, onChange, disabled, label, className = "" }: {
-  options: Array<{ value: string; label: string }>;
+  options: SelectOption[];
   value: string;
   onChange: (v: string) => void;
   disabled?: boolean;
@@ -128,22 +168,14 @@ export function SelectDropdown({ options, value, onChange, disabled, label, clas
     if (open) updatePosition();
   }, [open]);
 
+  useDismiss(open, () => setOpen(false), [triggerRef, menuRef]);
+
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
     const onReposition = () => updatePosition();
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
     window.addEventListener("resize", onReposition);
     window.addEventListener("scroll", onReposition, true);
     return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
       window.removeEventListener("resize", onReposition);
       window.removeEventListener("scroll", onReposition, true);
     };
@@ -203,12 +235,22 @@ export function SelectDropdown({ options, value, onChange, disabled, label, clas
                 type="button"
                 role="option"
                 aria-selected={o.value === value}
+                aria-disabled={o.disabled || undefined}
+                disabled={o.disabled}
+                title={o.detail}
                 onClick={() => { onChange(o.value); setOpen(false); }}
-                className={`flex w-full items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                className={`flex w-full items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                   o.value === value ? "bg-accent-soft font-medium text-fg" : "text-fg/85 hover:bg-[var(--hairline)]"
                 }`}
               >
-                <span className="truncate">{o.label}</span>
+                {o.detail ? (
+                  <span className="min-w-0">
+                    <span className="block truncate">{o.label}</span>
+                    <span className="block truncate text-[11px] text-muted">{o.detail}</span>
+                  </span>
+                ) : (
+                  <span className="truncate">{o.label}</span>
+                )}
                 {o.value === value && <Check size={13} className="shrink-0 text-accent" />}
               </button>
             ))}
@@ -537,8 +579,8 @@ function NumberField({ meta, value, onChange, disabled }: {
   );
 }
 
-function StringField({ meta, value, onChange, disabled }: {
-  meta: SettingMeta; value: unknown; onChange: (v: unknown) => void; disabled: boolean;
+function StringField({ meta, value, onChange, disabled, placeholder }: {
+  meta: SettingMeta; value: unknown; onChange: (v: unknown) => void; disabled: boolean; placeholder?: string;
 }) {
   const str = value == null ? "" : String(value);
   const isMaskedSecret = Boolean(meta.secret && str.startsWith("••••"));
@@ -558,6 +600,7 @@ function StringField({ meta, value, onChange, disabled }: {
         rows={Math.min(8, Math.max(3, str.split("\n").length))}
         className={`${fieldBase} h-auto w-full resize-y py-2 font-mono text-[12.5px] leading-relaxed`}
         value={text}
+        placeholder={placeholder}
         disabled={disabled}
         onMouseDown={(e) => e.stopPropagation()}
         onChange={(e) => setText(e.target.value)}
@@ -572,7 +615,7 @@ function StringField({ meta, value, onChange, disabled }: {
         type={meta.secret && !reveal ? "password" : "text"}
         spellCheck={false}
         autoComplete="off"
-        placeholder={isMaskedSecret ? `${str} (saved — paste new key to replace)` : undefined}
+        placeholder={isMaskedSecret ? `${str} (saved — paste new key to replace)` : placeholder}
         className={`${fieldBase} w-full ${meta.secret ? "pr-9 font-mono" : ""}`}
         value={text}
         disabled={disabled}
@@ -592,8 +635,10 @@ function StringField({ meta, value, onChange, disabled }: {
 }
 
 /** Schema-driven control for one setting — zero raw JSON bracket textareas! */
-export function SettingControl({ meta, value, onChange, locked }: {
+export function SettingControl({ meta, value, onChange, locked, placeholder }: {
   meta: SettingMeta; value: unknown; onChange: (v: unknown) => void; locked: boolean;
+  /** Placeholder for text settings (shown while the value is empty). */
+  placeholder?: string;
 }): ReactNode {
   const disabled = locked || !!meta.readonly;
   if (meta.widget === "tags" || meta.type === "list") {
@@ -625,6 +670,6 @@ export function SettingControl({ meta, value, onChange, locked }: {
       );
     }
     default:
-      return <StringField meta={meta} value={value} onChange={onChange} disabled={disabled} />;
+      return <StringField meta={meta} value={value} onChange={onChange} disabled={disabled} placeholder={placeholder} />;
   }
 }

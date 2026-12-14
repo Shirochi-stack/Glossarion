@@ -1,0 +1,1274 @@
+//! Manga OCR models that run on ONNX Runtime alone (no PyTorch), ported from the PySide6 providers:
+//!
+//! * [`HayaiOcr`]: Hayai OCR v2.5 Nova (`hayai-ocr`, `src/hayai_ocr.py` + `HayaiOCRProvider`): a
+//!   SigLIP2 NaFlex vision encoder and a causal decoder with a KV cache that read one region crop.
+//! * [`RapidOcr`]: RapidOCR with the PP-OCR manga / Korean models (`rapidocr`, `RapidOCRProvider`):
+//!   DB text detection, line crops and CTC recognition of every line of a region crop.
+
+use anyhow::{anyhow, Result};
+use image::{imageops::FilterType, RgbImage};
+use ort::session::Session;
+use ort::value::Tensor;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+fn build_session(path: &Path) -> Result<Session> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    // Without the downloaded library `ort` would look for a system one and abort the app.
+    if !crate::manga_deps::ort_ready() {
+        return Err(anyhow!("{}", crate::manga_deps::NOT_INSTALLED));
+    }
+    let session = Session::builder()
+        .map_err(|e| anyhow!("ONNX Runtime unavailable: {e}"))?
+        .with_intra_threads(threads)
+        .map_err(|e| anyhow!("ONNX Runtime thread setup failed: {e}"))?
+        .commit_from_file(path)
+        .map_err(|e| anyhow!("cannot load model {}: {e}", path.display()))?;
+    Ok(session)
+}
+
+/// A float tensor with a zero-sized dimension (`Tensor::from_array` rejects dimensions below 1).
+fn empty_tensor(shape: Vec<i64>) -> Result<Tensor<f32>> {
+    Tensor::<f32>::new(&ort::memory::Allocator::default(), shape)
+        .map_err(|e| anyhow!("empty tensor: {e}"))
+}
+
+/// Python's `round()` / `np.round` (halves to even).
+fn round_half_even(x: f64) -> f64 {
+    if (x - x.trunc()).abs() == 0.5 {
+        2.0 * (x / 2.0).round()
+    } else {
+        x.round()
+    }
+}
+
+// =============================================================================================
+// Hayai OCR v2.5 Nova
+// =============================================================================================
+
+const PATCH_SIZE: usize = 16;
+const PATCH_DIM: usize = PATCH_SIZE * PATCH_SIZE * 3;
+const ROPE_AXIS: usize = 32;
+const ROPE_THETA: f64 = 10000.0;
+const N_KV: i64 = 24;
+const KV_HEADS: i64 = 2;
+const D_HEAD: i64 = 64;
+const DEFAULT_MAX_PATCHES: usize = 384;
+const DEFAULT_MAX_NEW_TOKENS: usize = 128;
+const BOS_ID: i64 = 16001;
+const EOS_ID: i64 = 16002;
+const PAD_ID: i64 = 16000;
+const NEG: f32 = -1e9;
+/// `HayaiOCRProvider.LOW_CONFIDENCE`: a read less sure than this is tried again turned 180 degrees.
+const HAYAI_LOW_CONFIDENCE: f64 = 0.5;
+/// `HayaiOCRProvider.ROTATED_MARGIN`: the turned read must be this much surer to replace the first.
+const HAYAI_ROTATED_MARGIN: f64 = 0.2;
+
+/// GPT-2's byte -> printable character table (what the ByteLevel pre-tokenizer encodes with).
+fn bytes_to_unicode() -> Vec<(u8, char)> {
+    let mut bs: Vec<u32> = (b'!' as u32..=b'~' as u32)
+        .chain(0xA1u32..=0xAC)
+        .chain(0xAEu32..=0xFF)
+        .collect();
+    let mut cs = bs.clone();
+    let mut n = 0u32;
+    for b in 0u32..256 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    bs.iter()
+        .zip(cs.iter())
+        .map(|(&b, &c)| (b as u8, char::from_u32(c).unwrap_or('?')))
+        .collect()
+}
+
+/// Decodes token ids of a Hugging Face byte-level BPE `tokenizer.json`; special (added) tokens are
+/// skipped like `decode(..., skip_special_tokens=True)`.
+struct ByteLevelDecoder {
+    id_to_token: HashMap<i64, String>,
+    special: HashSet<i64>,
+    byte_of: HashMap<char, u8>,
+}
+
+impl ByteLevelDecoder {
+    fn new(vocab: HashMap<String, i64>, special: &[i64]) -> Self {
+        let mut id_to_token = HashMap::with_capacity(vocab.len());
+        for (tok, id) in vocab {
+            id_to_token.insert(id, tok);
+        }
+        Self {
+            id_to_token,
+            special: special.iter().copied().collect(),
+            byte_of: bytes_to_unicode().into_iter().map(|(b, c)| (c, b)).collect(),
+        }
+    }
+
+    fn from_json_str(text: &str) -> Result<Self> {
+        let v: serde_json::Value = serde_json::from_str(text)?;
+        let mut vocab: HashMap<String, i64> = HashMap::new();
+        if let Some(obj) = v.get("model").and_then(|m| m.get("vocab")).and_then(|x| x.as_object()) {
+            for (k, id) in obj {
+                if let Some(i) = id.as_i64() {
+                    vocab.insert(k.clone(), i);
+                }
+            }
+        }
+        let mut special: Vec<i64> = Vec::new();
+        if let Some(arr) = v.get("added_tokens").and_then(|a| a.as_array()) {
+            for added in arr {
+                let id = match added.get("id").and_then(|i| i.as_i64()) {
+                    Some(id) => id,
+                    None => continue,
+                };
+                let content = added
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                vocab.entry(content).or_insert(id);
+                if added.get("special").and_then(|s| s.as_bool()).unwrap_or(true) {
+                    special.push(id);
+                }
+            }
+        }
+        if vocab.is_empty() {
+            return Err(anyhow!("tokenizer.json has no model.vocab"));
+        }
+        Ok(Self::new(vocab, &special))
+    }
+
+    fn decode(&self, ids: &[i64]) -> String {
+        let mut out: Vec<u8> = Vec::new();
+        for id in ids {
+            if self.special.contains(id) {
+                continue;
+            }
+            let tok = match self.id_to_token.get(id) {
+                Some(t) => t,
+                None => continue,
+            };
+            for ch in tok.chars() {
+                match self.byte_of.get(&ch) {
+                    Some(&b) => out.push(b),
+                    None => {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+}
+
+/// The `(height, width)` a crop is resized to: aspect ratio kept, both sides multiples of 16, at most
+/// `max_patches` patches (the binary search of Siglip2ImageProcessor, same arithmetic as Python).
+fn naflex_size(height: usize, width: usize, max_patches: usize) -> (usize, usize) {
+    let patch = PATCH_SIZE as f64;
+    let eps = 1e-5f64;
+    let scaled = |scale: f64, size: usize| -> usize {
+        let v = (size as f64 * scale / patch).ceil() * patch;
+        v.max(patch) as usize
+    };
+    let mut lo = eps / 10.0;
+    let mut hi = 100.0f64;
+    while hi - lo >= eps {
+        let mid = (lo + hi) / 2.0;
+        if (scaled(mid, height) / PATCH_SIZE) * (scaled(mid, width) / PATCH_SIZE) <= max_patches {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (scaled(lo, height), scaled(lo, width))
+}
+
+/// NaFlex resize + `v * 2/255 - 1` + 16x16 patches: `(pixel_values [N * 768], rows, cols)`, features
+/// ordered (dy, dx, channel), patches row-major.
+fn patchify(rgb: &RgbImage, max_patches: usize) -> (Vec<f32>, usize, usize) {
+    let (w, h) = rgb.dimensions();
+    let (th, tw) = naflex_size(h as usize, w as usize, max_patches);
+    let resized;
+    let img: &RgbImage = if (th, tw) != (h as usize, w as usize) {
+        resized = image::imageops::resize(rgb, tw as u32, th as u32, FilterType::Triangle);
+        &resized
+    } else {
+        rgb
+    };
+    let rows = th / PATCH_SIZE;
+    let cols = tw / PATCH_SIZE;
+    let scale = 2.0f32 / 255.0;
+    let mut out = vec![0f32; rows * cols * PATCH_DIM];
+    for r in 0..rows {
+        for c in 0..cols {
+            let base = (r * cols + c) * PATCH_DIM;
+            for dy in 0..PATCH_SIZE {
+                for dx in 0..PATCH_SIZE {
+                    let p = img.get_pixel((c * PATCH_SIZE + dx) as u32, (r * PATCH_SIZE + dy) as u32);
+                    for ch in 0..3 {
+                        out[base + (dy * PATCH_SIZE + dx) * 3 + ch] = p[ch] as f32 * scale - 1.0;
+                    }
+                }
+            }
+        }
+    }
+    (out, rows, cols)
+}
+
+/// Edge-replicate pad to even sides + 2x2 pixel unshuffle: `[rows*cols, d]` ->
+/// `([M, 4d], rows', cols')` with channel `c * 4 + dy * 2 + dx`.
+fn pixel_unshuffle(features: &[f32], rows: usize, cols: usize, d: usize) -> (Vec<f32>, usize, usize) {
+    let out_rows = (rows + 1) / 2;
+    let out_cols = (cols + 1) / 2;
+    let mut out = vec![0f32; out_rows * out_cols * d * 4];
+    for oy in 0..out_rows {
+        for ox in 0..out_cols {
+            let base = (oy * out_cols + ox) * d * 4;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let y = (oy * 2 + dy).min(rows - 1);
+                    let x = (ox * 2 + dx).min(cols - 1);
+                    let src = (y * cols + x) * d;
+                    for c in 0..d {
+                        out[base + c * 4 + dy * 2 + dx] = features[src + c];
+                    }
+                }
+            }
+        }
+    }
+    (out, out_rows, out_cols)
+}
+
+fn inv_freq() -> Vec<f32> {
+    (0..ROPE_AXIS)
+        .step_by(2)
+        .map(|i| (1.0f64 / ROPE_THETA.powf(i as f64 / ROPE_AXIS as f64)) as f32)
+        .collect()
+}
+
+/// cos, sin `[rows*cols + n_text, 32]` (flattened): vision token (y, x) uses `[y*f, x*f]`, text
+/// position t uses `[t*f, t*f]`.
+fn rope_tables(rows: usize, cols: usize, n_text: usize, text_start: usize) -> (Vec<f32>, Vec<f32>) {
+    let freqs = inv_freq();
+    let half = freqs.len();
+    let n = rows * cols + n_text;
+    let mut cos = Vec::with_capacity(n * ROPE_AXIS);
+    let mut sin = Vec::with_capacity(n * ROPE_AXIS);
+    let mut push = |a: f32, b: f32| {
+        for k in 0..half {
+            let ang = a * freqs[k];
+            cos.push(ang.cos());
+            sin.push(ang.sin());
+        }
+        for k in 0..half {
+            let ang = b * freqs[k];
+            cos.push(ang.cos());
+            sin.push(ang.sin());
+        }
+    };
+    for y in 0..rows {
+        for x in 0..cols {
+            push(y as f32, x as f32);
+        }
+    }
+    for t in text_start..text_start + n_text {
+        push(t as f32, t as f32);
+    }
+    (cos, sin)
+}
+
+/// The additive prefill mask `[M+1, M+1]` (flattened): vision tokens do not see BOS.
+fn prefill_mask(m: usize) -> Vec<f32> {
+    let n = m + 1;
+    let mut mask = vec![0f32; n * n];
+    for r in 0..m {
+        mask[r * n + m] = NEG;
+    }
+    mask
+}
+
+/// Index of the largest value (first on ties) and its log softmax.
+fn argmax_log_prob(row: &[f32]) -> (usize, f64) {
+    let mut best = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in row.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best = i;
+        }
+    }
+    let sum: f64 = row.iter().map(|&v| (v as f64 - best_v as f64).exp()).sum();
+    (best, -sum.ln())
+}
+
+pub struct HayaiOcr {
+    vision: Mutex<Session>,
+    decoder: Mutex<Session>,
+    tokenizer: ByteLevelDecoder,
+    max_patches: usize,
+    max_new_tokens: usize,
+}
+
+/// One decoder run: `(logits of the last position, present shape, present data)`.
+#[allow(clippy::too_many_arguments)]
+fn run_decoder(
+    dec: &mut Session,
+    vision: Tensor<f32>,
+    token: i64,
+    n_rope: usize,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    mask_shape: Vec<i64>,
+    mask: Vec<f32>,
+    past: Tensor<f32>,
+) -> Result<(Vec<f32>, Vec<i64>, Vec<f32>)> {
+    let tokens = Tensor::from_array((vec![1i64, 1], vec![token]))
+        .map_err(|e| anyhow!("Hayai tokens: {e}"))?;
+    let cos_t = Tensor::from_array((vec![1i64, n_rope as i64, ROPE_AXIS as i64], cos))
+        .map_err(|e| anyhow!("Hayai cos: {e}"))?;
+    let sin_t = Tensor::from_array((vec![1i64, n_rope as i64, ROPE_AXIS as i64], sin))
+        .map_err(|e| anyhow!("Hayai sin: {e}"))?;
+    let mask_t = Tensor::from_array((mask_shape, mask)).map_err(|e| anyhow!("Hayai mask: {e}"))?;
+    let outputs = dec
+        .run(ort::inputs![
+            "vision" => vision,
+            "tokens" => tokens,
+            "cos" => cos_t,
+            "sin" => sin_t,
+            "mask" => mask_t,
+            "past" => past
+        ])
+        .map_err(|e| anyhow!("Hayai decoder failed: {e}"))?;
+    let (lshape, ldata) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| anyhow!("Hayai logits: {e}"))?;
+    let ldims: Vec<i64> = lshape.iter().copied().collect();
+    let vocab = ldims.last().copied().unwrap_or(0).max(0) as usize;
+    let logits = if vocab > 0 && vocab <= ldata.len() {
+        ldata[ldata.len() - vocab..].to_vec()
+    } else {
+        ldata.to_vec()
+    };
+    let (pshape, pdata) = outputs[1]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| anyhow!("Hayai present: {e}"))?;
+    let pdims: Vec<i64> = pshape.iter().copied().collect();
+    if pdims.len() != 5 {
+        return Err(anyhow!("unexpected Hayai present shape {pdims:?}"));
+    }
+    Ok((logits, pdims, pdata.to_vec()))
+}
+
+impl HayaiOcr {
+    pub fn load(vision: &Path, decoder: &Path, tokenizer: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(tokenizer)
+            .map_err(|e| anyhow!("cannot read {}: {e}", tokenizer.display()))?;
+        let tokenizer = ByteLevelDecoder::from_json_str(&text)
+            .map_err(|e| anyhow!("bad Hayai tokenizer {}: {e}", tokenizer.display()))?;
+        Ok(Self {
+            vision: Mutex::new(build_session(vision)?),
+            decoder: Mutex::new(build_session(decoder)?),
+            tokenizer,
+            max_patches: DEFAULT_MAX_PATCHES,
+            max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
+        })
+    }
+
+    /// Vision features of a crop, pixel-unshuffled: `([M * dim], rows', cols', dim)`.
+    fn encode(&self, rgb: &RgbImage) -> Result<(Vec<f32>, usize, usize, usize)> {
+        let (pixels, rows, cols) = patchify(rgb, self.max_patches);
+        let n = rows * cols;
+        let grid = Tensor::from_array((vec![2i64], vec![rows as i64, cols as i64]))
+            .map_err(|e| anyhow!("Hayai p_grid: {e}"))?;
+        let pv = Tensor::from_array((vec![1i64, n as i64, PATCH_DIM as i64], pixels))
+            .map_err(|e| anyhow!("Hayai pixel_values: {e}"))?;
+        let (dims, feats): (Vec<i64>, Vec<f32>) = {
+            let mut session = self
+                .vision
+                .lock()
+                .map_err(|_| anyhow!("Hayai vision session poisoned"))?;
+            let outputs = session
+                .run(ort::inputs!["p_grid" => grid, "pixel_values" => pv])
+                .map_err(|e| anyhow!("Hayai vision failed: {e}"))?;
+            let (shape, data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("Hayai vision output: {e}"))?;
+            (shape.iter().copied().collect(), data.to_vec())
+        };
+        let d = dims.last().copied().unwrap_or(0).max(0) as usize;
+        if d == 0 || feats.len() < n * d {
+            return Err(anyhow!("unexpected Hayai vision output shape {dims:?}"));
+        }
+        let (tokens, out_rows, out_cols) = pixel_unshuffle(&feats[..n * d], rows, cols, d);
+        Ok((tokens, out_rows, out_cols, d * 4))
+    }
+
+    /// Greedy token ids (without BOS / EOS) and the geometric mean probability of every chosen token.
+    fn generate_scored(&self, rgb: &RgbImage) -> Result<(Vec<i64>, f64)> {
+        let (vision, rows, cols, dim) = self.encode(rgb)?;
+        let m = rows * cols;
+        let (cos, sin) = rope_tables(rows, cols, 1, 0);
+        let vision_t = Tensor::from_array((vec![1i64, m as i64, dim as i64], vision))
+            .map_err(|e| anyhow!("Hayai vision tokens: {e}"))?;
+        let past0 = empty_tensor(vec![N_KV, 1, KV_HEADS, 0, D_HEAD])?;
+        let mut dec = self
+            .decoder
+            .lock()
+            .map_err(|_| anyhow!("Hayai decoder session poisoned"))?;
+        let mask_n = (m + 1) as i64;
+        let (mut logits, mut past_shape, mut past) = run_decoder(
+            &mut dec,
+            vision_t,
+            BOS_ID,
+            m + 1,
+            cos,
+            sin,
+            vec![1, 1, mask_n, mask_n],
+            prefill_mask(m),
+            past0,
+        )?;
+        let mut out: Vec<i64> = Vec::new();
+        let mut log_probs: Vec<f64> = Vec::new();
+        for step in 1..=self.max_new_tokens {
+            let (best, lp) = argmax_log_prob(&logits);
+            log_probs.push(lp);
+            let token = best as i64;
+            if token == EOS_ID || token == PAD_ID {
+                break;
+            }
+            out.push(token);
+            if step == self.max_new_tokens {
+                break;
+            }
+            let (cos, sin) = rope_tables(0, 0, 1, step);
+            let length = past_shape[3];
+            let past_t = Tensor::from_array((past_shape.clone(), past))
+                .map_err(|e| anyhow!("Hayai past: {e}"))?;
+            let empty = empty_tensor(vec![1, 0, dim as i64])?;
+            let (l, ps, p) = run_decoder(
+                &mut dec,
+                empty,
+                token,
+                1,
+                cos,
+                sin,
+                vec![1, 1, 1, length + 1],
+                vec![0f32; (length + 1) as usize],
+                past_t,
+            )?;
+            logits = l;
+            past_shape = ps;
+            past = p;
+        }
+        let confidence = if log_probs.is_empty() {
+            0.0
+        } else {
+            (log_probs.iter().sum::<f64>() / log_probs.len() as f64).exp()
+        };
+        Ok((out, confidence))
+    }
+
+    /// Text of one region crop, trimmed. Like `HayaiOCRProvider`, a read the model is unsure of
+    /// (below 0.5) is tried again with the crop turned 180 degrees and replaced when that read is
+    /// sure and at least 0.2 surer.
+    pub fn recognize(&self, crop: &image::RgbImage) -> Result<String> {
+        if crop.width() == 0 || crop.height() == 0 {
+            return Ok(String::new());
+        }
+        let (ids, confidence) = self.generate_scored(crop)?;
+        let mut text = self.tokenizer.decode(&ids).trim().to_string();
+        if confidence < HAYAI_LOW_CONFIDENCE {
+            let turned = image::imageops::rotate180(crop);
+            let (tids, tconf) = self.generate_scored(&turned)?;
+            let ttext = self.tokenizer.decode(&tids).trim().to_string();
+            if !ttext.is_empty()
+                && tconf >= HAYAI_LOW_CONFIDENCE
+                && tconf >= confidence + HAYAI_ROTATED_MARGIN
+            {
+                text = ttext;
+            }
+        }
+        Ok(text)
+    }
+}
+
+// =============================================================================================
+// RapidOCR (PP-OCR manga detector + manga / Korean recognizers)
+// =============================================================================================
+
+const DET_LIMIT_SIDE: f64 = 960.0;
+const DET_THRESH: f32 = 0.15;
+const DET_BOX_THRESH: f32 = 0.25;
+const DET_UNCLIP_RATIO: f32 = 1.4;
+const DET_MIN_SIZE: f32 = 3.0;
+const DET_MAX_CANDIDATES: usize = 1000;
+const DET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const DET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+const REC_HEIGHT: usize = 48;
+const REC_MIN_WIDTH: usize = 320;
+/// `_RAPIDOCR_MIN_SCORE`: lines read less surely are dropped.
+const RAPID_MIN_SCORE: f32 = 0.5;
+/// `_RAPIDOCR_REREAD_SCORE`: with two readers, lines the first reads below this are read again.
+const RAPID_REREAD_SCORE: f32 = 0.9;
+
+/// One connected component of the binary map: inclusive pixel bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Component {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+/// 8-neighbour connected components of `binary` (`w * h`, row-major), in scan order.
+fn connected_components(binary: &[bool], w: usize, h: usize) -> Vec<Component> {
+    let mut seen = vec![false; w * h];
+    let mut out = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for start in 0..w * h {
+        if !binary[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        stack.push(start);
+        let mut comp = Component {
+            x0: start % w,
+            y0: start / w,
+            x1: start % w,
+            y1: start / w,
+        };
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % w, i / w);
+            comp.x0 = comp.x0.min(x);
+            comp.x1 = comp.x1.max(x);
+            comp.y0 = comp.y0.min(y);
+            comp.y1 = comp.y1.max(y);
+            let ylo = y.saturating_sub(1);
+            let yhi = (y + 1).min(h - 1);
+            let xlo = x.saturating_sub(1);
+            let xhi = (x + 1).min(w - 1);
+            for ny in ylo..=yhi {
+                for nx in xlo..=xhi {
+                    let j = ny * w + nx;
+                    if binary[j] && !seen[j] {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        out.push(comp);
+    }
+    out
+}
+
+/// The DB unclip of an axis-aligned box (`[x0, y0, x1, y1]`): every side moves out by
+/// `area * ratio / perimeter` (what the round-joined polygon offset gives a rectangle).
+fn unclip_box(b: [f32; 4], ratio: f32) -> Option<[f32; 4]> {
+    let w = b[2] - b[0];
+    let h = b[3] - b[1];
+    let area = w * h;
+    let perimeter = 2.0 * (w + h);
+    if area <= 0.0 || perimeter <= 0.0 {
+        return None;
+    }
+    let d = area * ratio / perimeter;
+    Some([b[0] - d, b[1] - d, b[2] + d, b[3] + d])
+}
+
+/// DB post-processing of a probability map (`w * h`): boxes `[x0, y0, x1, y1]` in map pixels.
+fn db_boxes(prob: &[f32], w: usize, h: usize, thresh: f32, box_thresh: f32, unclip_ratio: f32) -> Vec<[f32; 4]> {
+    let binary: Vec<bool> = prob.iter().map(|&p| p > thresh).collect();
+    let mut out = Vec::new();
+    for comp in connected_components(&binary, w, h).into_iter().take(DET_MAX_CANDIDATES) {
+        let bw = (comp.x1 - comp.x0) as f32;
+        let bh = (comp.y1 - comp.y0) as f32;
+        if bw.min(bh) < DET_MIN_SIZE {
+            continue;
+        }
+        // rapidocr's "fast" box score: the mean probability inside the box
+        let mut sum = 0f64;
+        let mut count = 0usize;
+        for y in comp.y0..=comp.y1 {
+            for x in comp.x0..=comp.x1 {
+                sum += prob[y * w + x] as f64;
+                count += 1;
+            }
+        }
+        let score = if count > 0 { (sum / count as f64) as f32 } else { 0.0 };
+        if score < box_thresh {
+            continue;
+        }
+        let raw = [comp.x0 as f32, comp.y0 as f32, comp.x1 as f32, comp.y1 as f32];
+        let b = match unclip_box(raw, unclip_ratio) {
+            Some(b) => b,
+            None => continue,
+        };
+        if (b[2] - b[0]).min(b[3] - b[1]) < DET_MIN_SIZE + 2.0 {
+            continue;
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Reading order of boxes `[x0, y0, x1, y1]`: when most are taller than wide the crop is vertical
+/// Japanese (columns right to left, each top to bottom), else lines top to bottom, each left to right.
+fn reading_order(boxes: &[[f32; 4]]) -> Vec<usize> {
+    let n = boxes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let vertical = boxes.iter().filter(|b| b[3] - b[1] > b[2] - b[0]).count() * 2 > n;
+    // band axis: x for columns, y for lines; the other axis orders boxes inside a band
+    let (lo, hi, inner) = if vertical { (0, 2, 1) } else { (1, 3, 0) };
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|&a, &b| {
+        let ca = boxes[a][lo] + boxes[a][hi];
+        let cb = boxes[b][lo] + boxes[b][hi];
+        let ord = ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal);
+        if vertical {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+    let mut groups: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+    for i in idx {
+        let (a0, a1) = (boxes[i][lo], boxes[i][hi]);
+        let mut placed = false;
+        if let Some(g) = groups.last_mut() {
+            let overlap = a1.min(g.1) - a0.max(g.0);
+            let narrow = (a1 - a0).min(g.1 - g.0).max(1e-3);
+            if overlap >= 0.5 * narrow {
+                g.0 = g.0.min(a0);
+                g.1 = g.1.max(a1);
+                g.2.push(i);
+                placed = true;
+            }
+        }
+        if !placed {
+            groups.push((a0, a1, vec![i]));
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    for (_, _, mut members) in groups {
+        members.sort_by(|&a, &b| {
+            boxes[a][inner]
+                .partial_cmp(&boxes[b][inner])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        out.extend(members);
+    }
+    out
+}
+
+/// rapidocr's detector resize (`limit_type` max, 960): sides multiples of 32, at least 32.
+fn det_size(w: u32, h: u32) -> (u32, u32) {
+    let max_side = w.max(h) as f64;
+    let ratio = if max_side > DET_LIMIT_SIDE { DET_LIMIT_SIDE / max_side } else { 1.0 };
+    let rh = (h as f64 * ratio).trunc();
+    let rw = (w as f64 * ratio).trunc();
+    let rh = (round_half_even(rh / 32.0) * 32.0).max(32.0) as u32;
+    let rw = (round_half_even(rw / 32.0) * 32.0).max(32.0) as u32;
+    (rw, rh)
+}
+
+/// CTC greedy decode of `[steps, classes]` probabilities over `labels` (blank at 0): blanks and
+/// repeats dropped; the score is the mean probability of the kept characters (0 when none).
+fn ctc_decode(probs: &[f32], steps: usize, classes: usize, labels: &[String]) -> (String, f32) {
+    if classes == 0 || probs.len() < steps * classes {
+        return (String::new(), 0.0);
+    }
+    // The PP-OCR exports end in a softmax; logits are normalised here just in case.
+    let needs_softmax = probs[..steps * classes].iter().any(|&v| !(-1e-3..=1.0 + 1e-3).contains(&v));
+    let mut text = String::new();
+    let mut scores: Vec<f32> = Vec::new();
+    let mut prev = usize::MAX;
+    for t in 0..steps {
+        let row = &probs[t * classes..(t + 1) * classes];
+        let mut best = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in row.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best = i;
+            }
+        }
+        let p = if needs_softmax {
+            let sum: f32 = row.iter().map(|&v| (v - best_v).exp()).sum();
+            1.0 / sum
+        } else {
+            best_v
+        };
+        if best != 0 && best != prev {
+            if let Some(s) = labels.get(best) {
+                text.push_str(s);
+                scores.push(p);
+            }
+        }
+        prev = best;
+    }
+    let score = if scores.is_empty() {
+        0.0
+    } else {
+        scores.iter().sum::<f32>() / scores.len() as f32
+    };
+    (text, score)
+}
+
+/// One YAML scalar of a block list item (`- value`): single-quoted, double-quoted or plain.
+fn yaml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return s[1..s.len() - 1].replace("''", "'");
+    }
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('0') => out.push('\0'),
+                Some(' ') => out.push(' '),
+                Some('_') => out.push('\u{a0}'),
+                Some(e @ ('x' | 'u' | 'U')) => {
+                    let len = match e {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    let hex: String = chars.by_ref().take(len).collect();
+                    if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        out.push(ch);
+                    }
+                }
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        }
+        return out;
+    }
+    s.to_string()
+}
+
+/// `PostProcess.character_dict` of a PaddleX `inference.yml` (a block list, one item per line).
+fn parse_yml_character_dict(text: &str) -> Result<Vec<String>> {
+    let mut lines = text.lines();
+    let mut found = false;
+    for line in lines.by_ref() {
+        let t = line.trim();
+        if t == "character_dict:" {
+            found = true;
+            break;
+        }
+        if t.starts_with("character_dict:") {
+            return Err(anyhow!("inline character_dict lists are not supported"));
+        }
+    }
+    if !found {
+        return Err(anyhow!("no PostProcess.character_dict in the yml file"));
+    }
+    let mut out = Vec::new();
+    for line in lines {
+        let line = line.trim_end_matches('\r');
+        let t = line.trim_start();
+        if t.is_empty() {
+            continue;
+        }
+        if t == "-" {
+            out.push(String::new());
+        } else if let Some(rest) = t.strip_prefix("- ") {
+            out.push(yaml_scalar(rest));
+        } else {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return Err(anyhow!("empty character_dict in the yml file"));
+    }
+    Ok(out)
+}
+
+/// A recognizer's characters: PaddleX yml or a plain dict file (one per line).
+fn load_characters(path: &Path) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(path).map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".yml") || lower.ends_with(".yaml") {
+        parse_yml_character_dict(&text)
+    } else {
+        Ok(text.lines().map(|l| l.trim_end_matches('\r').to_string()).collect())
+    }
+}
+
+/// rapidocr's recognizer input: BGR, height 48, width by aspect ratio (at least 320, padded with 0),
+/// `(x / 255 - 0.5) / 0.5`. Returns `(data [3 * 48 * W], W)`.
+fn rec_input(img: &RgbImage) -> (Vec<f32>, usize) {
+    let (w, h) = img.dimensions();
+    let ratio = w as f64 / h.max(1) as f64;
+    let max_wh = (REC_MIN_WIDTH as f64 / REC_HEIGHT as f64).max(ratio);
+    let img_w = ((REC_HEIGHT as f64 * max_wh) as usize).max(1);
+    let want = (REC_HEIGHT as f64 * ratio).ceil() as usize;
+    let resized_w = want.clamp(1, img_w);
+    let resized = image::imageops::resize(img, resized_w as u32, REC_HEIGHT as u32, FilterType::Triangle);
+    let plane = REC_HEIGHT * img_w;
+    let mut data = vec![0f32; plane * 3];
+    for (x, y, p) in resized.enumerate_pixels() {
+        let i = y as usize * img_w + x as usize;
+        // BGR: the PaddleOCR convention the models were trained with
+        data[i] = (p[2] as f32 / 255.0 - 0.5) / 0.5;
+        data[plane + i] = (p[1] as f32 / 255.0 - 0.5) / 0.5;
+        data[2 * plane + i] = (p[0] as f32 / 255.0 - 0.5) / 0.5;
+    }
+    (data, img_w)
+}
+
+fn is_hangul(c: char) -> bool {
+    ('가'..='힣').contains(&c) || ('ᄀ'..='ᇿ').contains(&c) || ('㄰'..='㆏').contains(&c)
+}
+
+/// `_reread`'s test: a Korean read replaces the first one when it is mostly Hangul and surer.
+fn korean_read_wins(text: &str, score: f32, first_score: f32) -> bool {
+    let hangul = text.chars().filter(|&c| is_hangul(c)).count();
+    let letters = text.chars().filter(|c| c.is_alphanumeric()).count();
+    hangul > 0 && hangul * 2 >= letters && score > first_score
+}
+
+struct Recognizer {
+    session: Mutex<Session>,
+    input: String,
+    /// blank + dict characters + space
+    labels: Vec<String>,
+}
+
+impl Recognizer {
+    fn load(model: &Path, dict: &Path) -> Result<Self> {
+        let session = build_session(model)?;
+        let input = session
+            .inputs
+            .first()
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "x".into());
+        let mut labels = vec![String::from("blank")];
+        labels.extend(load_characters(dict)?);
+        labels.push(String::from(" "));
+        if labels.len() < 10 {
+            return Err(anyhow!("RapidOCR character dict {} is too small", dict.display()));
+        }
+        Ok(Self {
+            session: Mutex::new(session),
+            input,
+            labels,
+        })
+    }
+
+    fn read(&self, img: &RgbImage) -> Result<(String, f32)> {
+        let (data, w) = rec_input(img);
+        let t = Tensor::from_array((vec![1i64, 3, REC_HEIGHT as i64, w as i64], data))
+            .map_err(|e| anyhow!("RapidOCR recognizer input: {e}"))?;
+        let key = self.input.as_str();
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| anyhow!("RapidOCR recognizer poisoned"))?;
+        let outputs = session
+            .run(ort::inputs![key => t])
+            .map_err(|e| anyhow!("RapidOCR recognizer failed: {e}"))?;
+        let (shape, probs) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| anyhow!("RapidOCR recognizer output: {e}"))?;
+        let dims: Vec<i64> = shape.iter().copied().collect();
+        if dims.len() != 3 || dims[1] <= 0 || dims[2] <= 0 {
+            return Err(anyhow!("unexpected RapidOCR recognizer output shape {dims:?}"));
+        }
+        Ok(ctc_decode(probs, dims[1] as usize, dims[2] as usize, &self.labels))
+    }
+}
+
+pub struct RapidOcr {
+    det: Mutex<Session>,
+    det_input: String,
+    recognizers: Vec<Recognizer>,
+}
+
+impl RapidOcr {
+    /// `recognizers`: one or two (rec model, dict file) pairs; a dict ending in .yml/.yaml is read as
+    /// PaddleX yml. With two (manga + korean, PySide6's "auto" with ja/zh + ko hints) the first reads
+    /// every line; when some lines score below 0.9 those are read again with the second, and a mostly
+    /// Hangul read with a higher score replaces the first (all lines are re-read once any was replaced).
+    pub fn load(det: &Path, recognizers: &[(PathBuf, PathBuf)]) -> Result<Self> {
+        if recognizers.is_empty() {
+            return Err(anyhow!("RapidOCR needs a recognizer model"));
+        }
+        let det_session = build_session(det)?;
+        let det_input = det_session
+            .inputs
+            .first()
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "x".into());
+        let mut recs = Vec::with_capacity(recognizers.len());
+        for (model, dict) in recognizers.iter().take(2) {
+            recs.push(Recognizer::load(model, dict)?);
+        }
+        Ok(Self {
+            det: Mutex::new(det_session),
+            det_input,
+            recognizers: recs,
+        })
+    }
+
+    /// Text line boxes `[x0, y0, x1, y1]` (crop pixels) in reading order.
+    fn detect_lines(&self, crop: &RgbImage) -> Result<Vec<[u32; 4]>> {
+        let (w, h) = crop.dimensions();
+        let (rw, rh) = det_size(w, h);
+        let resized = image::imageops::resize(crop, rw, rh, FilterType::Triangle);
+        let plane = (rw * rh) as usize;
+        let mut data = vec![0f32; plane * 3];
+        for (i, p) in resized.pixels().enumerate() {
+            // BGR with the ImageNet mean / std in that order (rapidocr's DB preprocessing)
+            let bgr = [p[2], p[1], p[0]];
+            for c in 0..3 {
+                data[c * plane + i] = (bgr[c] as f32 / 255.0 - DET_MEAN[c]) / DET_STD[c];
+            }
+        }
+        let t = Tensor::from_array((vec![1i64, 3, rh as i64, rw as i64], data))
+            .map_err(|e| anyhow!("RapidOCR detector input: {e}"))?;
+        let key = self.det_input.as_str();
+        let (dims, prob): (Vec<i64>, Vec<f32>) = {
+            let mut session = self.det.lock().map_err(|_| anyhow!("RapidOCR detector poisoned"))?;
+            let outputs = session
+                .run(ort::inputs![key => t])
+                .map_err(|e| anyhow!("RapidOCR detector failed: {e}"))?;
+            let (shape, d) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("RapidOCR detector output: {e}"))?;
+            (shape.iter().copied().collect(), d.to_vec())
+        };
+        if dims.len() < 2 {
+            return Err(anyhow!("unexpected RapidOCR detector output shape {dims:?}"));
+        }
+        let mh = dims[dims.len() - 2].max(0) as usize;
+        let mw = dims[dims.len() - 1].max(0) as usize;
+        if mh == 0 || mw == 0 || prob.len() < mh * mw {
+            return Err(anyhow!("unexpected RapidOCR detector output shape {dims:?}"));
+        }
+        let boxes = db_boxes(&prob[..mh * mw], mw, mh, DET_THRESH, DET_BOX_THRESH, DET_UNCLIP_RATIO);
+        let scale = |v: f32, map: usize, dest: u32| -> u32 {
+            round_half_even(v as f64 / map as f64 * dest as f64).clamp(0.0, dest as f64) as u32
+        };
+        let mut scaled: Vec<[u32; 4]> = Vec::new();
+        for b in boxes {
+            let s = [scale(b[0], mw, w), scale(b[1], mh, h), scale(b[2], mw, w), scale(b[3], mh, h)];
+            // rapidocr's filter_tag_det_res: drop boxes 3 pixels or less wide / high
+            if s[2].saturating_sub(s[0]) <= 3 || s[3].saturating_sub(s[1]) <= 3 {
+                continue;
+            }
+            scaled.push(s);
+        }
+        let as_f: Vec<[f32; 4]> = scaled
+            .iter()
+            .map(|b| [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32])
+            .collect();
+        Ok(reading_order(&as_f).into_iter().map(|i| scaled[i]).collect())
+    }
+
+    /// The text of one region crop: its lines read, those under 0.5 dropped, joined with no separator
+    /// (what PySide6 does for ja / zh / ko when it joins the lines of an RT-DETR block).
+    pub fn recognize(&self, crop: &image::RgbImage) -> Result<String> {
+        if crop.width() == 0 || crop.height() == 0 {
+            return Ok(String::new());
+        }
+        let mut images: Vec<RgbImage> = Vec::new();
+        for b in self.detect_lines(crop)? {
+            let line = image::imageops::crop_imm(crop, b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image();
+            // a vertical line is read turned 90 degrees counter-clockwise, as rapidocr does
+            let line = if line.height() as f32 / line.width().max(1) as f32 >= 1.5 {
+                image::imageops::rotate270(&line)
+            } else {
+                line
+            };
+            images.push(line);
+        }
+        let first = &self.recognizers[0];
+        let mut reads: Vec<(String, f32)> = Vec::with_capacity(images.len());
+        for img in &images {
+            reads.push(first.read(img)?);
+        }
+        if let Some(korean) = self.recognizers.get(1) {
+            let low: Vec<usize> = (0..reads.len()).filter(|&i| reads[i].1 < RAPID_REREAD_SCORE).collect();
+            let rest: Vec<usize> = (0..reads.len()).filter(|&i| reads[i].1 >= RAPID_REREAD_SCORE).collect();
+            if !low.is_empty() {
+                let mut replaced = 0usize;
+                for &i in &low {
+                    let (text, score) = korean.read(&images[i])?;
+                    if korean_read_wins(&text, score, reads[i].1) {
+                        reads[i] = (text, score);
+                        replaced += 1;
+                    }
+                }
+                // a Korean page: the first reader is sure of some Korean lines too
+                if replaced > 0 {
+                    for &i in &rest {
+                        let (text, score) = korean.read(&images[i])?;
+                        if korean_read_wins(&text, score, reads[i].1) {
+                            reads[i] = (text, score);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = String::new();
+        for (text, score) in reads {
+            let t = text.trim();
+            if score >= RAPID_MIN_SCORE && !t.is_empty() {
+                out.push_str(t);
+            }
+        }
+        Ok(out.trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn naflex_size_matches_python() {
+        // expected values from src/hayai_ocr.py's naflex_size (max_patches 384)
+        assert_eq!(naflex_size(100, 100, 384), (304, 304));
+        assert_eq!(naflex_size(64, 300, 384), (144, 672));
+        assert_eq!(naflex_size(500, 120, 384), (608, 160));
+        assert_eq!(naflex_size(1000, 1000, 384), (304, 304));
+        assert_eq!(naflex_size(17, 33, 384), (224, 432));
+        assert_eq!(naflex_size(40, 2000, 384), (48, 2048));
+        assert_eq!(naflex_size(3, 3, 384), (304, 304));
+    }
+
+    #[test]
+    fn patchify_orders_dy_dx_channel() {
+        // 304x304 stays the same size: 19x19 patches
+        let mut img = RgbImage::new(304, 304);
+        img.put_pixel(17, 1, image::Rgb([255, 0, 0]));
+        let (pv, rows, cols) = patchify(&img, 384);
+        assert_eq!((rows, cols), (19, 19));
+        // patch (0, 1), dy 1, dx 1, channel 0
+        let i = PATCH_DIM + (16 + 1) * 3;
+        assert!((pv[i] - 1.0).abs() < 1e-6);
+        assert!((pv[i + 1] + 1.0).abs() < 1e-6);
+        assert!((pv[0] + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pixel_unshuffle_pads_and_orders_channels() {
+        let feats: Vec<f32> = (0..9).map(|v| v as f32).collect();
+        let (out, r, c) = pixel_unshuffle(&feats, 3, 3, 1);
+        assert_eq!((r, c), (2, 2));
+        assert_eq!(out, vec![0., 1., 3., 4., 2., 2., 5., 5., 6., 7., 6., 7., 8., 8., 8., 8.]);
+        // two channels: channel c * 4 + dy * 2 + dx
+        let (out, r, c) = pixel_unshuffle(&[1., 2., 3., 4.], 1, 2, 2);
+        assert_eq!((r, c), (1, 1));
+        assert_eq!(out, vec![1., 3., 1., 3., 2., 4., 2., 4.]);
+    }
+
+    #[test]
+    fn rope_tables_for_a_one_by_two_grid() {
+        let (cos, sin) = rope_tables(1, 2, 1, 0);
+        assert_eq!(cos.len(), 3 * 32);
+        let f = inv_freq();
+        assert_eq!(f.len(), 16);
+        assert!((f[0] - 1.0).abs() < 1e-7);
+        assert!((f[1] - (1.0 / 10000f64.powf(2.0 / 32.0)) as f32).abs() < 1e-7);
+        // token 0: (y 0, x 0) and BOS (t 0): all angles zero
+        assert!(cos[..32].iter().all(|&v| (v - 1.0).abs() < 1e-7));
+        assert!(cos[64..].iter().all(|&v| (v - 1.0).abs() < 1e-7));
+        // token 1: (y 0, x 1): the y half is zero, the x half is the frequencies
+        assert!(cos[32..48].iter().all(|&v| (v - 1.0).abs() < 1e-7));
+        assert!((cos[48] - 1f32.cos()).abs() < 1e-6);
+        assert!((sin[48] - 1f32.sin()).abs() < 1e-6);
+        assert!((sin[49] - f[1].sin()).abs() < 1e-6);
+        // a decode step at text position 3
+        let (cos, _) = rope_tables(0, 0, 1, 3);
+        assert_eq!(cos.len(), 32);
+        assert!((cos[0] - 3f32.cos()).abs() < 1e-6);
+        assert!((cos[16] - 3f32.cos()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prefill_mask_hides_bos_from_vision() {
+        let m = prefill_mask(2);
+        assert_eq!(m, vec![0., 0., NEG, 0., 0., NEG, 0., 0., 0.]);
+    }
+
+    fn token_of(bytes: &[u8]) -> String {
+        let table: HashMap<u8, char> = bytes_to_unicode().into_iter().collect();
+        bytes.iter().map(|b| table[b]).collect()
+    }
+
+    #[test]
+    fn byte_level_decode_joins_split_utf8_and_skips_specials() {
+        assert_eq!(token_of(b" "), "\u{120}");
+        let a = "\u{3042}".as_bytes(); // E3 81 82
+        let mut vocab = HashMap::new();
+        vocab.insert("Hi".to_string(), 5);
+        vocab.insert(format!("{}there", token_of(b" ")), 6);
+        vocab.insert(token_of(&a[..2]), 7);
+        vocab.insert(token_of(&a[2..]), 8);
+        vocab.insert("<s>".to_string(), 9);
+        let dec = ByteLevelDecoder::new(vocab, &[9]);
+        assert_eq!(dec.decode(&[9, 5, 6, 7, 8, 9, 42]), "Hi there\u{3042}");
+
+        // "!" is its own byte-level character
+        assert_eq!(token_of(b"!"), "!");
+        let json = r#"{"added_tokens": [{"id": 3, "content": "<pad>", "special": true}],
+                       "model": {"vocab": {"Hi": 1, "!": 2}}}"#;
+        let dec = ByteLevelDecoder::from_json_str(&json).unwrap();
+        assert_eq!(dec.decode(&[1, 3, 2]), "Hi!");
+    }
+
+    #[test]
+    fn argmax_log_prob_is_log_softmax() {
+        let (i, lp) = argmax_log_prob(&[0.0, 2.0, 0.0]);
+        assert_eq!(i, 1);
+        let expected = -(1.0 + 2.0 * (-2.0f64).exp()).ln();
+        assert!((lp - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ctc_decode_drops_blanks_and_repeats() {
+        let labels: Vec<String> = ["blank", "a", "b", " "].iter().map(|s| s.to_string()).collect();
+        // steps: a a blank a b b
+        let rows = [
+            [0.1, 0.8, 0.1, 0.0],
+            [0.1, 0.6, 0.3, 0.0],
+            [0.9, 0.05, 0.05, 0.0],
+            [0.1, 0.7, 0.2, 0.0],
+            [0.0, 0.1, 0.9, 0.0],
+            [0.0, 0.2, 0.8, 0.0],
+        ];
+        let probs: Vec<f32> = rows.iter().flatten().copied().collect();
+        let (text, score) = ctc_decode(&probs, 6, 4, &labels);
+        assert_eq!(text, "aab");
+        assert!((score - (0.8 + 0.7 + 0.9) / 3.0).abs() < 1e-6);
+        let (empty, s) = ctc_decode(&[1.0, 0.0, 0.0, 0.0], 1, 4, &labels);
+        assert_eq!((empty.as_str(), s), ("", 0.0));
+    }
+
+    #[test]
+    fn yml_character_dict_reader() {
+        let text = "PreProcess:\n  - KeepKeys:\n      keep_keys:\n      - image\nPostProcess:\n  name: CTCLabelDecode\n  character_dict:\n  - \u{1100}\n  - ''''\n  - '#'\n  - :\n  - \\\n  - \"\\\"\"\n  - \"\\u3000\"\r\n  - ω\n";
+        let chars = parse_yml_character_dict(text).unwrap();
+        assert_eq!(chars, vec!["\u{1100}", "'", "#", ":", "\\", "\"", "\u{3000}", "ω"]);
+        let text2 = "PostProcess:\n  character_dict:\n  - a\n  - b\nGlobal:\n  - c\n";
+        assert_eq!(parse_yml_character_dict(text2).unwrap(), vec!["a", "b"]);
+        assert!(parse_yml_character_dict("PostProcess:\n  name: x\n").is_err());
+    }
+
+    #[test]
+    fn unclip_expands_every_side() {
+        let b = unclip_box([0.0, 0.0, 10.0, 4.0], 1.4).unwrap();
+        // area 40 * 1.4 / perimeter 28 = 2
+        assert_eq!(b, [-2.0, -2.0, 12.0, 6.0]);
+        assert!(unclip_box([1.0, 1.0, 1.0, 5.0], 1.4).is_none());
+    }
+
+    #[test]
+    fn connected_components_use_eight_neighbours() {
+        let map = [
+            1, 1, 0, 0, 0,
+            0, 0, 1, 0, 0,
+            0, 0, 0, 0, 1,
+            0, 0, 0, 0, 1,
+        ];
+        let binary: Vec<bool> = map.iter().map(|&v| v == 1).collect();
+        let comps = connected_components(&binary, 5, 4);
+        assert_eq!(
+            comps,
+            vec![
+                Component { x0: 0, y0: 0, x1: 2, y1: 1 },
+                Component { x0: 4, y0: 2, x1: 4, y1: 3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn db_boxes_threshold_score_and_unclip() {
+        let (w, h) = (20usize, 12usize);
+        let mut prob = vec![0f32; w * h];
+        for y in 2..=8 {
+            for x in 3..=15 {
+                prob[y * w + x] = 0.9;
+            }
+        }
+        let boxes = db_boxes(&prob, w, h, DET_THRESH, DET_BOX_THRESH, DET_UNCLIP_RATIO);
+        assert_eq!(boxes.len(), 1);
+        // 12 x 6 box: d = 72 * 1.4 / 36 = 2.8
+        let b = boxes[0];
+        assert!((b[0] - 0.2).abs() < 1e-4 && (b[3] - 10.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reading_order_vertical_columns_right_to_left() {
+        // three tall columns; the right one is split into two boxes
+        let boxes = [
+            [10.0, 0.0, 20.0, 80.0],
+            [60.0, 50.0, 70.0, 90.0],
+            [35.0, 0.0, 45.0, 90.0],
+            [60.0, 0.0, 70.0, 45.0],
+        ];
+        assert_eq!(reading_order(&boxes), vec![3, 1, 2, 0]);
+    }
+
+    #[test]
+    fn reading_order_horizontal_lines_top_to_bottom() {
+        let boxes = [
+            [0.0, 40.0, 100.0, 55.0],
+            [60.0, 0.0, 100.0, 15.0],
+            [0.0, 20.0, 100.0, 35.0],
+            [0.0, 2.0, 50.0, 14.0],
+        ];
+        assert_eq!(reading_order(&boxes), vec![3, 1, 2, 0]);
+    }
+
+    #[test]
+    fn det_size_rounds_to_multiples_of_32() {
+        // 80 / 32 = 2.5 rounds to even (2), 100 / 32 = 3.1 to 3
+        assert_eq!(det_size(100, 80), (96, 64));
+        assert_eq!(det_size(10, 10), (32, 32));
+        assert_eq!(det_size(1920, 960), (960, 480));
+        // 48 / 32 = 1.5 rounds to even (2)
+        assert_eq!(det_size(48, 80), (64, 64));
+    }
+
+    #[test]
+    fn rec_input_pads_to_the_minimum_width() {
+        let img = RgbImage::from_pixel(20, 10, image::Rgb([255, 0, 0]));
+        let (data, w) = rec_input(&img);
+        assert_eq!(w, 320);
+        assert_eq!(data.len(), 3 * 48 * 320);
+        // BGR: plane 0 is blue (0 -> -1), plane 2 red (255 -> 1); padding stays 0
+        assert!((data[0] + 1.0).abs() < 1e-6);
+        assert!((data[2 * 48 * 320] - 1.0).abs() < 1e-6);
+        assert_eq!(data[319], 0.0);
+    }
+
+    #[test]
+    fn korean_reread_needs_mostly_hangul_and_a_higher_score() {
+        assert!(korean_read_wins("안녕", 0.95, 0.6));
+        assert!(!korean_read_wins("?", 0.99, 0.6));
+        assert!(!korean_read_wins("안녕", 0.5, 0.6));
+        assert!(!korean_read_wins("안abc", 0.95, 0.6));
+    }
+}
