@@ -439,6 +439,16 @@ pub struct JobSnapshot {
     pub history: Vec<JobInfo>,
 }
 
+/// The AI truncation checker's model, keys and request values (the AI image review uses them too).
+struct AiCheckerSetup {
+    model_spec: String,
+    rotators: crate::dispatch::ContextRotators,
+    temperature: f64,
+    max_tokens: u64,
+    reasoning_effort: Option<String>,
+    thinking_budget: Option<u32>,
+}
+
 struct ActiveRun {
     info: JobInfo,
     cancel: CancellationToken,
@@ -1100,6 +1110,52 @@ impl JobEngine {
             return Ok(());
         }
 
+        // Output mode Refinement / Audio: the run works on the translated output instead of
+        // translating it again (PySide6 `_process_refinement_or_tts_mode`).
+        match glossarion_core::output_mode::current_output_mode(&self.config).as_str() {
+            "refinement" => {
+                self.bus.log_stage(
+                    job_id,
+                    book_id,
+                    "refine",
+                    "info",
+                    "refinement_output_mode",
+                    "✨ REFINEMENT MODE: using the existing translated HTML files as input.",
+                    None,
+                );
+                self.update_job_phase(job_id, "Refinement");
+                run_multipass_refinement(
+                    &self.config,
+                    &self.glossary,
+                    &self.progress,
+                    &self.providers,
+                    &self.bus,
+                    job_id,
+                    &book,
+                    None,
+                    options.chapter_keys.as_deref(),
+                    options.force_refine,
+                    cancel,
+                    soft_stop,
+                    |done, total, failed| {
+                        let pct = if total > 0 { ((done as f64 / total as f64) * 1000.0).round() / 10.0 } else { 100.0 };
+                        self.update_job_progress(
+                            job_id,
+                            JobProgress { completed: done, total, failed, percent: pct, eta_seconds: None },
+                        );
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            "audio" => {
+                self.update_job_phase(job_id, "Text to Speech");
+                self.run_audio_output_mode(job_id, &book, options, cancel, soft_stop).await;
+                return Ok(());
+            }
+            _ => {}
+        }
+
         // Phase 2 & 3: Metadata + Chapter Translation
         self.update_job_phase(job_id, "Translating");
         self.run_translation_phase(
@@ -1217,6 +1273,114 @@ impl JobEngine {
         }
 
         Ok(())
+    }
+
+    /// The Audio output mode (PySide6 `_process_refinement_or_tts_mode`, `audio`): each translated
+    /// chapter becomes `text_to_speech/<output name>.<ext>`; one already made is kept.
+    async fn run_audio_output_mode(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        options: &PipelineOptions,
+        cancel: &CancellationToken,
+        soft_stop: &Arc<AtomicBool>,
+    ) {
+        use glossarion_extras::tts;
+        let log = |level: &str, msg: String| {
+            self.bus.log_stage(job_id, &book.id, "tts", level, "audio_output_mode", msg, None);
+        };
+        log("info", "🔊 AUDIO / TTS MODE: generating audio from the existing translated HTML files.".into());
+        let out_dir = PathBuf::from(&book.output_folder);
+        let _ = std::fs::create_dir_all(out_dir.join("text_to_speech"));
+        let Ok((_, mut chapters)) = self.progress.list_chapters(&book.id) else {
+            return;
+        };
+        chapters.sort_by_key(|c| c.spine_index);
+        if let Some(keys) = options.chapter_keys.as_ref().filter(|k| !k.is_empty()) {
+            chapters.retain(|c| keys.iter().any(|k| k == &c.key));
+        }
+        let all = self.config.get_all().unwrap_or_default();
+        let retries = self.config.get_u64_any(&["max_retries"], 7).clamp(1, 10) as u32;
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(600))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let total = chapters.len();
+        let (mut processed, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+        for (i, ch) in chapters.iter().enumerate() {
+            if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+                log("info", format!("⏹️ Post-processing stopped before item {}", i + 1));
+                break;
+            }
+            let number = ch.spine_index + 1;
+            let output_file = ch.output_file.trim();
+            let out_path = if output_file.is_empty() { None } else { Some(out_dir.join(output_file)) };
+            match out_path.filter(|p| p.is_file()) {
+                None => {
+                    skipped += 1;
+                    log("info", format!("⬜ Chapter {number}: translated output not found ({output_file})"));
+                }
+                Some(path) => {
+                    let setup = match tts::resolve_setup(&all, i) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            log("error", format!("❌ TTS failed for Chapter {number}: {e}"));
+                            return;
+                        }
+                    };
+                    let target = crate::audio_output::audio_path(&out_dir, output_file, tts::preferred_extension(&setup));
+                    if let Some(existing) = crate::audio_output::existing_audio(&out_dir, output_file, &target) {
+                        skipped += 1;
+                        let rel = existing.strip_prefix(&out_dir).unwrap_or(&existing).to_string_lossy().replace('\\', "/");
+                        log("info", format!("🔊 Chapter {number}: TTS already exists ({rel})"));
+                    } else {
+                        let html = std::fs::read_to_string(&path).unwrap_or_default();
+                        let text = crate::audio_output::html_to_tts_text(&html);
+                        if text.is_empty() {
+                            skipped += 1;
+                            log("info", format!("🔊 Chapter {number}: no readable text found; left as No TTS"));
+                        } else {
+                            match tts::synthesize(&http, &setup, &text, None, None, retries).await {
+                                Ok(audio) => {
+                                    let file = target.with_extension(audio.ext);
+                                    match std::fs::write(&file, &audio.bytes) {
+                                        Ok(()) => {
+                                            processed += 1;
+                                            let rel = file
+                                                .strip_prefix(&out_dir)
+                                                .unwrap_or(&file)
+                                                .to_string_lossy()
+                                                .replace('\\', "/");
+                                            log("info", format!("🔊 TTS Chapter {number}: {rel}"));
+                                        }
+                                        Err(e) => {
+                                            failed += 1;
+                                            log("error", format!("❌ TTS failed for Chapter {number}: {e}"));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    failed += 1;
+                                    log("error", format!("❌ TTS failed for Chapter {number}: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let done = i + 1;
+            self.update_job_progress(
+                job_id,
+                JobProgress {
+                    completed: done,
+                    total,
+                    failed,
+                    percent: ((done as f64 / total.max(1) as f64) * 1000.0).round() / 10.0,
+                    eta_seconds: None,
+                },
+            );
+        }
+        log("info", format!("🔊 Audio done: {processed} made, {skipped} skipped, {failed} failed"));
     }
 
     /// Interactive Images on a book's output folder, then the recompile when
@@ -2228,6 +2392,10 @@ impl JobEngine {
                         thinking_budget,
                         logit_bias: logit_bias.clone(),
                         assistant_prefill: assistant_prefill.clone(),
+                        // generated pictures / videos (Image / Video output mode) go to the output folder
+                        provider_settings: [("media_output_dir".to_string(), book_clone.output_folder.clone())]
+                            .into_iter()
+                            .collect(),
                         ..Default::default()
                     };
 
@@ -3193,36 +3361,15 @@ impl JobEngine {
         Ok(())
     }
 
-    /// AI truncation detection of the QA Scanner (`check_ai_truncation_detection`): asks the model
-    /// whether each translated chapter ends prematurely. Requests go through the AI truncation
-    /// key pool, then the QA scan pool, then the primary pool. The prompt is the user's
-    /// `ai_truncation_prompt` setting (default: the Python text from the settings taxonomy).
-    async fn run_ai_truncation_check(
-        &self,
-        job_id: &str,
-        book: &BookRecord,
-        inputs: &[glossarion_qa::ChapterScanInput],
-        report: &mut glossarion_qa::QaScanReport,
-    ) {
+    /// The AI truncation checker's model, keys and request values (`ai_truncation_send_params`):
+    /// its dedicated temperature / token limit or -1 = the global ones, its thinking switch. The
+    /// AI image review uses the same checker.
+    fn ai_truncation_checker_setup(&self) -> AiCheckerSetup {
         let cfg = &self.config;
         let model_spec = cfg
             .get_str_any(&["qa_scanner_settings.ai_truncation_model"])
             .or_else(|| cfg.get_str("model"))
             .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
-        let prompt = cfg
-            .get_str_any(&["qa_scanner_settings.ai_truncation_prompt"])
-            .or_else(|| {
-                glossarion_qa::ai_checks::taxonomy_default("qa_scanner_settings.ai_truncation_prompt")
-                    .and_then(|v| v.as_str().map(String::from))
-            })
-            .unwrap_or_default();
-        let role_user = cfg
-            .get_str("qa_scanner_settings.ai_truncation_prompt_role")
-            .map(|r| r.trim().eq_ignore_ascii_case("user"))
-            .unwrap_or(false);
-        let tail_chars = cfg
-            .get_u64_any(&["qa_scanner_settings.ai_truncation_tail_chars"], 400)
-            .max(1) as usize;
         let dedicated_temp = cfg.get_f64_any(&["qa_scanner_settings.ai_truncation_temperature"], 0.0);
         let temperature = if dedicated_temp < 0.0 {
             cfg.get_f64_any(&["translation_temperature"], 0.3)
@@ -3244,14 +3391,6 @@ impl JobEngine {
         };
         let disable_thinking =
             cfg.get_bool_any(&["qa_scanner_settings.ai_truncation_disable_thinking"], true);
-        let delay = cfg.get_f64_any(&["qa_scanner_settings.ai_truncation_api_call_delay"], -1.0);
-        let delay_max = cfg
-            .get("qa_scanner_settings.ai_truncation_api_call_delay_max")
-            .ok()
-            .flatten()
-            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-            .unwrap_or(0.0);
-
         let mut rotators = build_context_rotators(
             &self.config,
             &self.providers,
@@ -3268,6 +3407,227 @@ impl JobEngine {
         } else {
             resolve_thinking_params(&self.config, &provider_id)
         };
+        AiCheckerSetup { model_spec, rotators, temperature, max_tokens, reasoning_effort, thinking_budget }
+    }
+
+    /// AI image review of the QA Scanner (`check_ai_image_review`, PySide6
+    /// `qa_image_review_core.run_scan_step`): the Interactive Images pictures of the book, one
+    /// request per chapter to the AI truncation checker; a failed picture is redone once.
+    async fn run_ai_image_review(&self, job_id: &str, book: &BookRecord) {
+        use crate::image_review as review;
+        let log = |level: &str, msg: String| {
+            self.bus.log_stage(job_id, &book.id, "qa", level, "qa_ai_image_review", msg, None);
+        };
+        let settings = review::review_settings(&self.config);
+        if !settings.enabled {
+            return;
+        }
+        let out_dir = PathBuf::from(&book.output_folder);
+        if !crate::interactive_images::progress_path(&out_dir).is_file() {
+            log("info", "   ℹ️ AI image review: this folder has no Interactive Images; nothing to review".into());
+            return;
+        }
+        log("info", "🖼 Running AI image review of the Interactive Images pictures...".into());
+        let chapters = review::pending_pictures(&out_dir, false);
+        if chapters.is_empty() {
+            log("info", "   ℹ️ AI image review: no pictures to review in this folder".into());
+            log("info", "   ✅ AI image review complete: 0 checked, 0 QA failed, 0 redone, 0 redo failed".into());
+            return;
+        }
+        let AiCheckerSetup { model_spec, rotators, temperature, max_tokens, reasoning_effort, thinking_budget } =
+            self.ai_truncation_checker_setup();
+        // the token limit stays at 1000 or more for the several-picture reply
+        let max_tokens = max_tokens.max(1000);
+        let cfg_map = self.config.get_all().unwrap_or_default();
+        let ii_settings = crate::interactive_images::Settings::from_map(&cfg_map);
+        let entries: Vec<crate::interactive_images::GEntry> = self
+            .glossary
+            .list(&book.id)
+            .unwrap_or_default()
+            .iter()
+            .map(crate::interactive_images::GEntry::from_term)
+            .collect();
+        let cancel = self.state.lock().ok().and_then(|g| g.0.as_ref().map(|r| r.cancel.clone())).unwrap_or_default();
+        let (mut checked, mut failed_n, mut redone, mut redo_failed) = (0usize, 0usize, 0usize, 0usize);
+        let mut stopped = false;
+        let fix_log = |level: &str, msg: String| log(level, format!("   {msg}"));
+        for (key, pictures) in chapters {
+            if cancel.is_cancelled() {
+                stopped = true;
+                break;
+            }
+            let request = match review::build_request(&out_dir, &ii_settings, &entries, &settings, &key, &pictures) {
+                Ok(r) => r,
+                Err(e) => {
+                    log("warn", format!("   ⚠️ AI image review of {key} failed: {e}"));
+                    continue;
+                }
+            };
+            log(
+                "info",
+                format!("   🖼 AI image review: {key} ({} picture(s), {} reference image(s))", pictures.len(), request.references),
+            );
+            let req = CompletionRequest {
+                model: model_spec.clone(),
+                messages: vec![ChatMessage { role: "user".into(), content: request.text.clone() }],
+                images: request
+                    .images
+                    .iter()
+                    .map(|(mime, data)| glossarion_providers::ImageAttachment {
+                        mime: mime.clone(),
+                        data_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data),
+                    })
+                    .collect(),
+                temperature: Some(temperature as f32),
+                max_tokens: Some(max_tokens.min(u32::MAX as u64) as u32),
+                reasoning_effort: reasoning_effort.clone(),
+                thinking_budget,
+                ..Default::default()
+            };
+            let reply = match dispatch_completion(DispatchContext {
+                config: &self.config,
+                providers: &self.providers,
+                rotators: &rotators,
+                default_model_spec: &model_spec,
+                base_req: &req,
+                max_retries: 3,
+                cancel: &cancel,
+                bus: Some(&self.bus),
+                job_id,
+                book_id: &book.id,
+                stage: "qa",
+                tag: "qa_ai_image_review",
+                chapter_key: &key,
+                allow_streaming: false,
+                check_refusals: false,
+                retry_truncated: false,
+            })
+            .await
+            {
+                Ok(res) => res.response.text,
+                Err(e) => {
+                    if cancel.is_cancelled() {
+                        stopped = true;
+                        break;
+                    }
+                    log("warn", format!("   ⚠️ AI image review of {key} failed: {e}"));
+                    continue;
+                }
+            };
+            let files: Vec<String> = pictures.iter().map(|p| p.file()).collect();
+            let verdicts = review::parse_verdicts(&reply, &files);
+            let mut recorded = Vec::new();
+            let mut failed = Vec::new();
+            for picture in &pictures {
+                let Some(verdict) = verdicts.get(&picture.file()) else {
+                    log("warn", format!("   ⚠️ AI image review: no verdict for {}", picture.file()));
+                    continue;
+                };
+                checked += 1;
+                if verdict.passed {
+                    recorded.push((picture.clone(), review::PASSED, Vec::new()));
+                } else {
+                    failed_n += 1;
+                    log("warn", format!("   ❌ {}: QA failed — {}", picture.file(), verdict.issues.join("; ")));
+                    failed.push((picture.clone(), verdict.issues.clone()));
+                    recorded.push((picture.clone(), review::FAILED, verdict.issues.clone()));
+                }
+            }
+            if !recorded.is_empty() {
+                if let Err(e) = review::record_results(&out_dir, &recorded) {
+                    log("warn", format!("   ⚠️ AI image review: the progress could not be saved: {e}"));
+                }
+            }
+            if failed.is_empty() || !settings.redo {
+                continue;
+            }
+            let mut outcomes = Vec::new();
+            for (picture, issues) in failed {
+                if cancel.is_cancelled() {
+                    stopped = true;
+                    break;
+                }
+                let fixed = crate::interactive_images::fix_image(
+                    &self.config,
+                    &self.providers,
+                    &out_dir,
+                    &picture.file(),
+                    &review::redo_text(&settings, &picture, &issues),
+                    &cancel,
+                    &fix_log,
+                )
+                .await;
+                if fixed.stopped {
+                    // the picture is unchanged and keeps its QA failed verdict
+                    stopped = true;
+                    break;
+                }
+                if fixed.ok {
+                    redone += 1;
+                    log("info", format!("   ✅ {}: redone", picture.file()));
+                    outcomes.push((picture, review::FIXED, issues));
+                } else {
+                    redo_failed += 1;
+                    let note = if fixed.error.is_empty() { "the redo was stopped".to_string() } else { fixed.error };
+                    let mut all = issues;
+                    all.push(format!("redo failed: {note}"));
+                    outcomes.push((picture, review::REDO_FAILED, all));
+                }
+            }
+            if !outcomes.is_empty() {
+                if let Err(e) = review::record_results(&out_dir, &outcomes) {
+                    log("warn", format!("   ⚠️ AI image review: the progress could not be saved: {e}"));
+                }
+            }
+            if stopped {
+                break;
+            }
+        }
+        log(
+            "info",
+            format!(
+                "   {}: {checked} checked, {failed_n} QA failed, {redone} redone, {redo_failed} redo failed",
+                if stopped { "⛔ AI image review stopped" } else { "✅ AI image review complete" }
+            ),
+        );
+    }
+
+    /// AI truncation detection of the QA Scanner (`check_ai_truncation_detection`): asks the model
+    /// whether each translated chapter ends prematurely. Requests go through the AI truncation
+    /// key pool, then the QA scan pool, then the primary pool. The prompt is the user's
+    /// `ai_truncation_prompt` setting (default: the Python text from the settings taxonomy).
+    async fn run_ai_truncation_check(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        inputs: &[glossarion_qa::ChapterScanInput],
+        report: &mut glossarion_qa::QaScanReport,
+    ) {
+        let cfg = &self.config;
+        let AiCheckerSetup { model_spec, rotators, temperature, max_tokens, reasoning_effort, thinking_budget } =
+            self.ai_truncation_checker_setup();
+        let prompt = cfg
+            .get_str_any(&["qa_scanner_settings.ai_truncation_prompt"])
+            .or_else(|| {
+                glossarion_qa::ai_checks::taxonomy_default("qa_scanner_settings.ai_truncation_prompt")
+                    .and_then(|v| v.as_str().map(String::from))
+            })
+            .unwrap_or_default();
+        let role_user = cfg
+            .get_str("qa_scanner_settings.ai_truncation_prompt_role")
+            .map(|r| r.trim().eq_ignore_ascii_case("user"))
+            .unwrap_or(false);
+        let tail_chars = cfg
+            .get_u64_any(&["qa_scanner_settings.ai_truncation_tail_chars"], 400)
+            .max(1) as usize;
+        let delay = cfg.get_f64_any(&["qa_scanner_settings.ai_truncation_api_call_delay"], -1.0);
+        let delay_max = cfg
+            .get("qa_scanner_settings.ai_truncation_api_call_delay_max")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+            .unwrap_or(0.0);
+
         let cancel = CancellationToken::new();
         self.bus.log_stage(
             job_id,
@@ -3550,6 +3910,10 @@ impl JobEngine {
                     &scan_inputs,
                     &mut report,
                 ));
+            }
+            // AI image review of the Interactive Images pictures (the AI truncation checker's keys)
+            if eng.config.get_bool_any(&[crate::image_review::ENABLED_KEY], false) {
+                tokio::runtime::Handle::current().block_on(eng.run_ai_image_review(&jid, &b));
             }
             if opts.cache.show_stats {
                 // `cache_show_stats`: the caches' hit / miss counts after the scan.
@@ -5533,6 +5897,11 @@ impl JobEngine {
         let jid = job_id.clone();
         tokio::spawn(async move {
             let res: Result<()> = async {
+                // Output mode Image (image translation on): the game's image assets only (PySide6
+                // `rpgmaker_job`, `translate_game_images`).
+                if engine.config.get_bool_any(&["enable_image_translation"], false) {
+                    return engine.run_rpgmaker_images(&jid, &folder, &cancel, &soft_stop).await;
+                }
                 let model_spec = engine.config.get_str("model").unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
                 let rotators = build_context_rotators(
                     &engine.config,
@@ -5666,6 +6035,282 @@ impl JobEngine {
             engine.finish_job(&job_id, res);
         });
         Ok(info)
+    }
+
+    /// RPG Maker MV / MZ image assets (PySide6 `translate_game_images`): find the images of the
+    /// scanned `img/` folders, ask the model which hold text (`gtool_filter_user_prompt` as the
+    /// system prompt, `gtool_scan_user_prompt` as the user text, cached), then have the image model
+    /// redraw each with its text translated and write it back into the game (encrypted again when
+    /// the original was), keeping a backup of the original.
+    async fn run_rpgmaker_images(
+        &self,
+        job_id: &str,
+        folder: &str,
+        cancel: &CancellationToken,
+        soft_stop: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        use crate::rpg_images as rpg;
+        use futures::StreamExt;
+        let log = |level: &str, msg: String| {
+            self.bus.log_stage(job_id, "", "translate", level, "rpg_images", msg, None);
+        };
+        let game_dir = rpg::game_dir_of(Path::new(folder));
+        if rpg::img_root(&game_dir).is_none() {
+            log("error", "⚠️ Image translation is only supported for MV/MZ games".into());
+            return Ok(());
+        }
+        log("info", "🖼️ Output mode: Image — translating game image assets only".into());
+        let data_dir = [game_dir.join("www").join("data"), game_dir.join("data")]
+            .into_iter()
+            .find(|p| p.is_dir())
+            .unwrap_or_else(|| game_dir.join("data"));
+        let key = rpg::encryption_key(&data_dir);
+        let cfg = &self.config;
+        let use_batch = cfg.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+        let workers = if use_batch { cfg.get_u64_any(&["batch_size"], 5).max(1) as usize } else { 1 };
+        if use_batch {
+            log("info", format!("⚡ Batch mode: {workers} parallel workers"));
+        }
+        log("info", "🖼️ Image mode: scanning game images for text...".into());
+        if let Some(k) = &key {
+            log("info", format!("🔑 Decrypting with key: {}...", k.chars().take(8).collect::<String>()));
+        }
+        let (images, errors) = rpg::discover(&game_dir, key.as_deref());
+        for (rel, e) in errors {
+            log("warn", format!("   ⚠️ Could not read {rel}: {e}"));
+        }
+        let (scan_dirs, _) = rpg::image_settings(&game_dir);
+        log("info", format!("📷 Found {} images in {}", images.len(), scan_dirs.join(", ")));
+        if images.is_empty() {
+            log("info", "ℹ️ No translatable images found — skipping image phase".into());
+            return Ok(());
+        }
+
+        let model_spec = cfg.get_str("model").unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
+        let language = cfg.get_str("output_language").unwrap_or_else(|| "English".into());
+        let temperature = cfg.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+        let rotators = build_context_rotators(cfg, &self.providers, KeyContext::Translation, &model_spec);
+
+        // 1. Which images hold text (YES / NO), cached in image_scan_cache.json
+        let filter_system = cfg
+            .get_str("gtool_filter_user_prompt")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| rpg::DEFAULT_FILTER_SYSTEM_PROMPT.to_string());
+        let filter_user = cfg.get_str("gtool_scan_user_prompt").unwrap_or_default();
+        let mut cache = rpg::load_scan_cache(&game_dir);
+        let mut with_text: Vec<rpg::GameImage> = Vec::new();
+        let mut uncached: Vec<rpg::GameImage> = Vec::new();
+        for image in images.iter().cloned() {
+            match cache.get(&image.relative_path).and_then(|v| v.as_bool()) {
+                Some(true) => with_text.push(image),
+                Some(false) => {}
+                None => uncached.push(image),
+            }
+        }
+        if uncached.is_empty() {
+            log("info", format!("🤖 All {} images cached — {} have text", images.len(), with_text.len()));
+        } else {
+            log(
+                "info",
+                format!(
+                    "🔍 Scanning {} uncached images ({} cached) with {workers} worker(s)...",
+                    uncached.len(),
+                    images.len() - uncached.len()
+                ),
+            );
+            let scans: Vec<_> = uncached
+                .iter()
+                .map(|image| {
+                    let req = CompletionRequest {
+                        model: model_spec.clone(),
+                        system_prompt: filter_system.clone(),
+                        messages: vec![ChatMessage { role: "user".into(), content: filter_user.clone() }],
+                        images: vec![glossarion_providers::ImageAttachment {
+                            mime: crate::interactive_images::sniff_ext(&image.data)
+                                .map(|e| if e == "jpg" { "image/jpeg".to_string() } else { format!("image/{e}") })
+                                .unwrap_or_else(|_| "image/png".into()),
+                            data_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &image.data),
+                        }],
+                        temperature: Some(temperature),
+                        // a vision scan: an image model answers in text here
+                        provider_settings: [("force_vision".to_string(), "1".to_string())].into_iter().collect(),
+                        ..Default::default()
+                    };
+                    let rotators = &rotators;
+                    let model_spec = &model_spec;
+                    async move {
+                        let res = dispatch_completion(DispatchContext {
+                            config: cfg,
+                            providers: &self.providers,
+                            rotators,
+                            default_model_spec: model_spec,
+                            base_req: &req,
+                            max_retries: 3,
+                            cancel,
+                            bus: Some(&self.bus),
+                            job_id,
+                            book_id: "",
+                            stage: "translate",
+                            tag: "image_scan",
+                            chapter_key: &image.relative_path,
+                            allow_streaming: false,
+                            check_refusals: false,
+                            retry_truncated: false,
+                        })
+                        .await;
+                        (image, res.map(|r| rpg::filter_says_text(&r.response.text)))
+                    }
+                })
+                .collect();
+            let results: Vec<_> = futures::stream::iter(scans).buffer_unordered(workers).collect().await;
+            for (image, verdict) in results {
+                let has_text = match verdict {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if cancel.is_cancelled() || e.to_string().to_ascii_lowercase().contains("cancel") {
+                            continue;
+                        }
+                        // a failed check counts as text: a false positive is better than a miss
+                        log("warn", format!("   Warning: Vision check failed for {}: {e}", image.relative_path));
+                        true
+                    }
+                };
+                cache.insert(image.relative_path.clone(), Value::Bool(has_text));
+                if has_text {
+                    with_text.push(image.clone());
+                }
+            }
+            let _ = rpg::save_scan_cache(&game_dir, &cache);
+            log("info", format!("Detected text in {} of {} images", with_text.len(), images.len()));
+        }
+        if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+            log("info", "⏹️ Image scan stopped by user".into());
+            return Ok(());
+        }
+        if with_text.is_empty() {
+            log("info", "ℹ️ No images with detectable text — skipping image phase".into());
+            return Ok(());
+        }
+        let pending: Vec<rpg::GameImage> =
+            with_text.into_iter().filter(|i| !rpg::already_translated(&game_dir, i)).collect();
+        if pending.is_empty() {
+            log("info", "✅ All text images already translated".into());
+            return Ok(());
+        }
+        log("info", format!("🎨 Translating {} image(s) with {workers} worker(s)...", pending.len()));
+
+        // 2. The image model redraws each with its text translated
+        let profile_prompt = glossarion_core::profiles::list_profiles(cfg)
+            .ok()
+            .and_then(|v| v.items.into_iter().find(|i| i.name == "RPGMaker_GTool_Image").map(|i| i.content))
+            .filter(|p| !p.trim().is_empty());
+        let system = match profile_prompt {
+            Some(p) => p.replace("{target_lang}", &language),
+            None => rpg::default_image_system_prompt(&language),
+        };
+        let user_text = rpg::image_user_text(&language);
+        let translated_dir = rpg::gtool_dir(&game_dir).join("translated_images");
+        let _ = std::fs::create_dir_all(&translated_dir);
+        let total = pending.len();
+        let jobs: Vec<_> = pending
+            .iter()
+            .enumerate()
+            .map(|(i, image)| {
+                let system = &system;
+                let user_text = &user_text;
+                let translated_dir = &translated_dir;
+                let model_spec = &model_spec;
+                let game_dir = &game_dir;
+                async move {
+                    let rel = &image.relative_path;
+                    log("info", format!("🎨 [{}/{total}] Translating: {rel}", i + 1));
+                    match rpg::backup(game_dir, image) {
+                        Ok(true) => log("info", format!("   💾 Backed up: {rel}")),
+                        Ok(false) => {}
+                        Err(e) => log("warn", format!("   ⚠️ Failed to backup {rel}: {e}")),
+                    }
+                    let expected = rpg::translated_path(game_dir, image);
+                    if let Some(p) = expected.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    if let Ok(bytes) = std::fs::read(&expected) {
+                        if !bytes.is_empty() {
+                            log("info", format!("   ♻️ Using cached translation: {}", expected.display()));
+                            return (image, Ok(bytes));
+                        }
+                    }
+                    let mime = crate::interactive_images::sniff_ext(&image.data)
+                        .map(|e| if e == "jpg" { "image/jpeg".to_string() } else { format!("image/{e}") })
+                        .unwrap_or_else(|_| "image/png".into());
+                    let job = crate::interactive_images::ImageJob {
+                        prompt: user_text.clone(),
+                        images: vec![(mime, image.data.clone())],
+                        aspect: String::new(),
+                    };
+                    let generated = crate::interactive_images::generate_image(
+                        cfg,
+                        &self.providers,
+                        KeyContext::Translation,
+                        model_spec,
+                        system,
+                        &job,
+                        "1K",
+                        temperature,
+                        translated_dir,
+                        cancel,
+                        Some(&self.bus),
+                        job_id,
+                        rel,
+                    )
+                    .await
+                    .map(|(bytes, _)| bytes);
+                    if let Ok(bytes) = &generated {
+                        let _ = std::fs::write(&expected, bytes);
+                        log("info", format!("   📥 Generated image: {}", expected.display()));
+                    }
+                    (image, generated)
+                }
+            })
+            .collect();
+        let mut stream = futures::stream::iter(jobs).buffer_unordered(workers);
+        let mut translated = 0usize;
+        let mut done = 0usize;
+        while let Some((image, generated)) = stream.next().await {
+            done += 1;
+            if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+                log("info", "⏹️ Image translation stopped by user".into());
+                break;
+            }
+            let rel = &image.relative_path;
+            match generated.and_then(|bytes| rpg::fit_to_original(&image.data, &bytes)) {
+                Ok(png) => match rpg::inject(image, &png, key.as_deref()).and_then(|_| rpg::record_progress(&game_dir, image, "translated")) {
+                    Ok(()) => {
+                        translated += 1;
+                        log("info", format!("   ✅ {rel}: translated and injected"));
+                    }
+                    Err(e) => log("error", format!("   ❌ Image {rel} failed: {e}")),
+                },
+                Err(e) => {
+                    log("warn", format!("   ⚠️ {rel}: no image returned from AI — skipped"));
+                    log("warn", format!("   📝 Response was: {}", e.to_string().chars().take(200).collect::<String>()));
+                    let _ = rpg::record_progress(&game_dir, image, "skipped");
+                }
+            }
+            self.update_job_progress(
+                job_id,
+                JobProgress {
+                    completed: done,
+                    total,
+                    failed: done - translated,
+                    percent: (done as f64 / total.max(1) as f64) * 100.0,
+                    eta_seconds: None,
+                },
+            );
+        }
+        log("info", format!("✅ Image translation complete: {translated} images processed"));
+        log("info", format!("📁 Translated images saved to: {}", translated_dir.display()));
+        log("info", format!("📁 Backups: {}", rpg::gtool_dir(&game_dir).join("originals_backup").display()));
+        Ok(())
     }
 
     fn finish_job(&self, job_id: &str, result: Result<()>) {

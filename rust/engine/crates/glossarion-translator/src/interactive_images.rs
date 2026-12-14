@@ -596,7 +596,7 @@ pub fn fill_placeholders(template: &str, values: &[(&str, String)], drop_empty: 
 // Visible text
 // ---------------------------------------------------------------------------------------------
 
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -2588,6 +2588,303 @@ async fn request_image(
     };
     let ext = sniff_ext(&bytes)?;
     Ok((bytes, ext))
+}
+
+/// One picture from `model_spec` outside an Interactive Images run (an image edit of the AI image
+/// review's redo, an RPG Maker game image): NanoGPT models go through the NanoGPT image API with
+/// the Image output mode on (as PySide6's `_send_nanogpt_image`, with the request's key context),
+/// the others through the picture routes of this module.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn generate_image(
+    cfg: &ConfigStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    key_context: KeyContext,
+    model_spec: &str,
+    system: &str,
+    job: &ImageJob,
+    resolution: &str,
+    temperature: f32,
+    media_dir: &Path,
+    cancel: &CancellationToken,
+    bus: Option<&EventBus>,
+    job_id: &str,
+    tag: &str,
+) -> Result<(Vec<u8>, &'static str)> {
+    let provider = {
+        let reg = providers.lock().map_err(|_| anyhow!("provider registry poisoned"))?;
+        reg.resolve_model(model_spec).0.id.clone()
+    };
+    if provider == "nanogpt" || provider == "authnan" {
+        let req = CompletionRequest {
+            model: model_spec.to_string(),
+            system_prompt: system.to_string(),
+            messages: vec![ChatMessage { role: "user".into(), content: job.prompt.clone() }],
+            images: job
+                .images
+                .iter()
+                .map(|(mime, data)| ImageAttachment { mime: mime.clone(), data_b64: b64(data) })
+                .collect(),
+            temperature: Some(temperature),
+            provider_settings: [
+                ("image_output_mode".to_string(), "1".to_string()),
+                ("video_output_mode".to_string(), "0".to_string()),
+                ("media_output_dir".to_string(), media_dir.to_string_lossy().into_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let rotators = build_context_rotators(cfg, providers, key_context, model_spec);
+        let res = dispatch_completion(DispatchContext {
+            config: cfg,
+            providers,
+            rotators: &rotators,
+            default_model_spec: model_spec,
+            base_req: &req,
+            max_retries: 3,
+            cancel,
+            bus,
+            job_id,
+            book_id: "",
+            stage: "image",
+            tag,
+            chapter_key: tag,
+            allow_streaming: false,
+            check_refusals: false,
+            retry_truncated: false,
+        })
+        .await?;
+        let path = glossarion_providers::media_output::generated_media_path(&res.response.text)
+            .ok_or_else(|| anyhow!("no image returned from AI: {}", res.response.text.chars().take(200).collect::<String>()))?;
+        let bytes = std::fs::read(&path)?;
+        let ext = sniff_ext(&bytes)?;
+        return Ok((bytes, ext));
+    }
+    let route = resolve_image_route(cfg, providers, model_spec)?;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    tokio::select! {
+        _ = cancel.cancelled() => Err(anyhow!("Cancelled")),
+        r = request_image(&http, &route, system, job, resolution, temperature) => r,
+    }
+}
+
+/// `aspect_ratio_for_size`: the ratio of [`ASPECT_CHOICES`] closest to `width` x `height`
+/// ("" when the size is unknown).
+pub fn aspect_ratio_for_size(width: u32, height: u32) -> String {
+    if width == 0 || height == 0 {
+        return String::new();
+    }
+    let target = (width as f64 / height as f64).ln();
+    let distance = |r: &str| {
+        let (w, h) = r.split_once(':').unwrap_or(("1", "1"));
+        let w: f64 = w.parse().unwrap_or(1.0);
+        let h: f64 = h.parse().unwrap_or(1.0);
+        ((w / h).ln() - target).abs()
+    };
+    ASPECT_CHOICES
+        .iter()
+        .min_by(|a, b| distance(a).partial_cmp(&distance(b)).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|r| r.to_string())
+        .unwrap_or_default()
+}
+
+/// `_image_record`: `(chapter key, record)` of the progress entry that names picture `name`.
+pub fn image_record(output_dir: &Path, name: &str) -> (String, Value) {
+    let data = read_progress(output_dir);
+    let folded = fold(name);
+    if let Some(chapters) = data.get("chapters").and_then(|c| c.as_object()) {
+        for (key, entry) in chapters {
+            for record in entry.get("images").and_then(|i| i.as_array()).into_iter().flatten() {
+                let file = record.get("file").and_then(|f| f.as_str()).unwrap_or("");
+                let base = file.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(file);
+                if !base.is_empty() && fold(base) == folded {
+                    return (key.clone(), record.clone());
+                }
+            }
+        }
+    }
+    (String::new(), json!({}))
+}
+
+/// `_fix_references`: the reference images the picture was drawn with (its record's `refs`) that
+/// still exist, named after the character whose images hold them (None = an art-style image).
+pub fn fix_references(output_dir: &Path, record: &Value, limit: usize) -> Vec<(Option<String>, String)> {
+    let refs = References::load(output_dir);
+    let folder = interactive_dir(output_dir);
+    let mut owners: HashMap<String, String> = HashMap::new();
+    for (name, paths) in &refs.characters {
+        for rel in paths {
+            owners.entry(rel.clone()).or_insert_with(|| name.clone());
+        }
+    }
+    let mut picked = Vec::new();
+    for rel in record.get("refs").and_then(|r| r.as_array()).into_iter().flatten() {
+        let rel = py_str(rel);
+        if picked.len() >= limit {
+            break;
+        }
+        if folder.join(&rel).is_file() {
+            picked.push((owners.get(&rel).cloned(), rel));
+        }
+    }
+    picked
+}
+
+/// What [`fix_image`] did.
+#[derive(Debug, Clone, Default)]
+pub struct FixResult {
+    pub file: String,
+    pub ok: bool,
+    pub stopped: bool,
+    pub error: String,
+    pub model: String,
+    pub ratio: String,
+    pub references: usize,
+    pub chapter_key: String,
+}
+
+/// `fix_image`: send one of the book's pictures back to the image model with `prompt` (an image-edit
+/// request) and replace the file with the picture that comes back. `prompt` is the whole request
+/// text; when it holds `{reference_list}`, the reference images the picture was drawn with go first
+/// and the picture last, else only the picture goes with it. The ratio asked for is the one closest
+/// to the picture's size; the new picture keeps the file name (re-encoded when the model returns
+/// another format). Never fails for a failed request: the result says what happened.
+pub async fn fix_image(
+    cfg: &ConfigStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    output_dir: &Path,
+    image: &str,
+    prompt: &str,
+    cancel: &CancellationToken,
+    log: &dyn Fn(&str, String),
+) -> FixResult {
+    let name = image.replace('\\', "/").rsplit('/').next().unwrap_or("").to_string();
+    let folder = interactive_dir(output_dir);
+    let path = folder.join(&name);
+    let mut result = FixResult { file: name.clone(), ..Default::default() };
+    let fail = |mut result: FixResult, message: String| {
+        log("error", format!("❌ Interactive Images fix of {}: {message}", if name.is_empty() { "the picture" } else { name.as_str() }));
+        result.error = message;
+        result
+    };
+    if name.is_empty() || !path.is_file() {
+        return fail(result, "the picture file is missing".into());
+    }
+    if name.to_ascii_lowercase().ends_with(".gif") {
+        return fail(
+            result,
+            "a GIF is made by the video model and cannot be fixed with the image model; rebuild its chapter".into(),
+        );
+    }
+    if prompt.trim().is_empty() {
+        return fail(result, "the fix text is empty".into());
+    }
+    let cfg_map = cfg.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let text_model = if s.text_model.is_empty() { cfg.get_str("model").unwrap_or_default() } else { s.text_model.clone() };
+    let (model, source, _) = resolve_image_model(&s, &pool_model(cfg, providers, &text_model), &text_model);
+    if model.is_empty() {
+        return fail(
+            result,
+            "no image-capable model found: set an Interactive Images image model or an Image Gen / Edit pool model".into(),
+        );
+    }
+    result.model = model.clone();
+    let (width, height) = match image::image_dimensions(&path) {
+        Ok(d) => d,
+        Err(e) => return fail(result, format!("the picture cannot be read ({e})")),
+    };
+    result.ratio = aspect_ratio_for_size(width, height);
+    let (chapter_key, record) = image_record(output_dir, &name);
+    result.chapter_key = chapter_key;
+
+    let mut text = prompt.to_string();
+    let mut picked = Vec::new();
+    if text.contains("{reference_list}") {
+        picked = fix_references(output_dir, &record, effective_reference_count(&model, s.max_references));
+        text = fill_placeholders(
+            &text,
+            &[("reference_list", reference_list_text(&picked, &s.reference_line, &s.placeholder_text("style_reference")))],
+            &["reference_list"],
+        );
+    }
+    result.references = picked.len();
+    let mut images = Vec::new();
+    for (_, rel) in &picked {
+        let p = folder.join(rel);
+        match std::fs::read(&p) {
+            Ok(d) => images.push((mime_for(&p).to_string(), d)),
+            Err(e) => return fail(result, format!("a picture cannot be read ({e})")),
+        }
+    }
+    match std::fs::read(&path) {
+        Ok(d) => images.push((mime_for(&path).to_string(), d)),
+        Err(e) => return fail(result, format!("a picture cannot be read ({e})")),
+    }
+    log(
+        "info",
+        format!(
+            "🛠 Interactive Images: fixing {name} with {model} ({source}), ratio {}{}",
+            if result.ratio.is_empty() { "any" } else { result.ratio.as_str() },
+            if picked.is_empty() { String::new() } else { format!(", {} reference image(s)", picked.len()) }
+        ),
+    );
+    let job = ImageJob { prompt: text, images, aspect: result.ratio.clone() };
+    let temperature = cfg.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+    let generated = generate_image(
+        cfg,
+        providers,
+        KeyContext::Inpainter,
+        &model,
+        "",
+        &job,
+        &s.resolution,
+        temperature,
+        &folder,
+        cancel,
+        None,
+        "",
+        &name,
+    )
+    .await;
+    if cancel.is_cancelled() {
+        result.stopped = true;
+        log("info", format!("⏹ Interactive Images: the fix of {name} was stopped; the picture is unchanged"));
+        return result;
+    }
+    let (data, ext) = match generated {
+        Ok(v) => v,
+        Err(e) => return fail(result, format!("{e}; the picture is unchanged")),
+    };
+    let current = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let current = if current == "jpeg" { "jpg".to_string() } else { current };
+    let data = if matches!(current.as_str(), "png" | "jpg" | "webp") && ext != current {
+        let format = match current.as_str() {
+            "jpg" => image::ImageFormat::Jpeg,
+            "webp" => image::ImageFormat::WebP,
+            _ => image::ImageFormat::Png,
+        };
+        let converted = image::load_from_memory(&data).and_then(|img| {
+            let img = if current == "jpg" { image::DynamicImage::ImageRgb8(img.to_rgb8()) } else { img };
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, format).map(|_| out.into_inner())
+        });
+        match converted {
+            Ok(d) => d,
+            Err(e) => return fail(result, format!("{e}; the picture is unchanged")),
+        }
+    } else {
+        data
+    };
+    if let Err(e) = write_bytes_atomic(&path, &data) {
+        return fail(result, format!("{e}; the picture is unchanged"));
+    }
+    log("info", format!("✅ Interactive Images: {name} fixed"));
+    result.ok = true;
+    result
 }
 
 // ---------------------------------------------------------------------------------------------

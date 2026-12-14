@@ -1169,6 +1169,32 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         {
             return self.send_responses(&req, on_delta.as_ref()).await;
         }
+        // NanoGPT in the Image / Video output mode, or with an image / video model: its image and
+        // video APIs instead of chat (PySide6 `_send_nanogpt`).
+        if self.manifest.id == "nanogpt" || self.manifest.id == "authnan" {
+            let model = self.manifest.wire_model(&req.model);
+            let model = match model.get(..4) {
+                Some(p) if p.eq_ignore_ascii_case("nan/") => model[4..].to_string(),
+                _ => model,
+            };
+            if let Some(kind) = crate::media_output::requested_media(&req, &model) {
+                let authnan = self.manifest.id == "authnan";
+                let host = if authnan {
+                    "https://nano-gpt.com".to_string()
+                } else {
+                    crate::media_output::nanogpt_host(&self.manifest.effective_base_url())
+                };
+                return match kind {
+                    crate::media_output::MediaKind::Video => {
+                        crate::media_output::send_video(&self.client, &host, &req, &model, on_delta.as_ref()).await
+                    }
+                    crate::media_output::MediaKind::Image => {
+                        crate::media_output::send_image(&self.client, &host, &req, &model, authnan, on_delta.as_ref())
+                            .await
+                    }
+                };
+            }
+        }
         // NanoGPT-style providers drop a long non-streaming request: always stream those.
         if self.manifest.force_stream {
             req.stream = true;

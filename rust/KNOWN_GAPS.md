@@ -84,20 +84,10 @@ What the 74 are, in short:
 | Skip Plural / Tense Exclusion for | `glossary_name_check_inflection_skip_types` | Entry types whose names never count in another plural or verb form: personal names, where 'Luca' is not 'Lucas'. | `glossary_name_check.py`, `run_env.py` |
 | Use Named Entity Recognition Model (NER) | `glossary_name_check_use_ner` | Finds the names in each translated chapter with an English named-entity model (person / place / organization; 104 MB, downloaded on first use). | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
 
-#### Extraction & Parsing > Images & Vision (11)
+#### Extraction & Parsing > Images & Vision (1)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
-| Enable Audio Output Mode | `enable_audio_output_mode` | * Enable Audio Output Mode | `progress_core.py`, `run_env.py` |
-| Enable Image Output Mode | `enable_image_output_mode` | * Enable Image Output Mode | `run_env.py`, `settings_rules.py` |
-| Enable Refinement Output Mode | `enable_refinement_output_mode` | * Enable Refinement Output Mode | `progress_core.py`, `run_env.py` |
-| Enable Video Output Mode | `enable_video_output_mode` | * Enable Video Output Mode | `run_env.py`, `settings_rules.py` |
-| GTool Image Scan System Prompt | `gtool_filter_user_prompt` | * GTool Image Scan System Prompt | `other_settings.py` |
-| GTool Image Scan User Prompt | `gtool_scan_user_prompt` | * GTool Image Scan User Prompt | `other_settings.py` |
-| Process Long Images (Web Novel Style) | `process_webnovel_images` | * Image Translation & Vision API: Process Long Images (Web Novel Style); env `PROCESS_WEBNOVEL_IMAGES` | `settings_schema_data.py` |
-| Target Image Tokens | `target_image_tokens` | * Target Image Tokens; env `TARGET_IMAGE_TOKENS` | `run_env.py`, `settings_persistence.py` |
-| Video Duration | `nanogpt_video_duration` | * Image Translation & Vision API: Video Duration; env `NANOGPT_VIDEO_DURATION` | `interactive_images_core.py`, `other_settings.py` |
-| Video Resolution | `nanogpt_video_resolution` | * Image Translation & Vision API: Video Resolution; env `NANOGPT_VIDEO_RESOLUTION` | `interactive_images_core.py`, `other_settings.py` |
 | Vision OCR Source Prepass | `vision_ocr_source_prepass` | * Vision OCR Source Prepass; env `VISION_OCR_SOURCE_PREPASS` | `run_env.py` |
 
 #### Extraction & Parsing > Glossary (22)
@@ -127,19 +117,14 @@ What the 74 are, in short:
 | Smart Filtering (Off: Send the Full Text) | `glossary_use_smart_filter` | Bypass all text filtering and send the entire novel to the extractor. | `run_env.py`, `GlossaryManager_GUI.py` |
 | Unified Glossary Source Language | `unified_glossary_source_language` | * Unified Glossary Source Language; env `UNIFIED_GLOSSARY_SOURCE_LANGUAGE` | `app.py`, `async_batch_core.py` |
 
-#### Extraction & Parsing > QA Scanner (9)
+#### Extraction & Parsing > QA Scanner (4)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
-| AI image redo prompt (the Fix this image request) | `qa_scanner_settings.ai_image_redo_prompt` | * AI image redo prompt (the Fix this image request) | `prompt_defaults.py` |
-| AI Image Review (checks the Interactive Images pictures against the characters and for drawing mistakes) | `qa_scanner_settings.check_ai_image_review` | * AI Truncation Detector — API Settings: AI Image Review (checks the Interactive Images pictures against the characters and for drawing mistakes) | `qa_image_review_core.py`, `qa_scan_runtime.py` |
-| AI image review picture prompt (one per picture, {pictures}) | `qa_scanner_settings.ai_image_review_picture_prompt` | * AI image review picture prompt (one per picture, {pictures}) | `prompt_defaults.py` |
-| AI image review prompt (one request per chapter) | `qa_scanner_settings.ai_image_review_prompt` | * AI image review prompt (one request per chapter) | `prompt_defaults.py` |
 | Auto Link / Image Tag Repair (changes the chapter files) | `qa_scanner_settings.auto_repair_image_links` | Before a chapter is scanned, repairs its image and link tags when the scan would flag them: an image link that points at a renamed or re-encoded fi... | `TransateKRtoEN.py`, `qa_scan_runtime.py` |
 | Auto-size Caches Based on Available RAM | `qa_scanner_settings.cache_auto_size` | * Performance Cache Settings: Auto-size Caches Based on Available RAM | `qa_scan_runtime.py`, `settings_persistence.py` |
 | Cache Translation Artifacts | `qa_scanner_settings.cache_translation_artifacts` | * Cache Translation Artifacts | `qa_scan_runtime.py` |
 | Check Glossary Names with NER (Experimental) | `qa_scanner_settings.check_glossary_names` | Flags chapters where a glossary name from the source chapter was translated with a different spelling (e.g. | `TransateKRtoEN.py`, `qa_scan_runtime.py` |
-| Redo failed pictures once (the Fix this image request) | `qa_scanner_settings.ai_image_review_redo` | * AI Truncation Detector — API Settings: Redo failed pictures once (the Fix this image request) | `qa_image_review_core.py`, `qa_scan_runtime.py` |
 
 #### Extraction & Parsing > Manga (5)
 
@@ -167,8 +152,8 @@ Status: **partial**: some of it works; **missing**: not in the Rust app at all; 
 |---|---|---|---|
 | 1 | `translator/src/batch.rs` | partial | Async Batch works with OpenAI-compatible, Anthropic and Gemini providers. Glossarion also sends Mistral and Groq batches (`src/async_batch_core.py`). |
 | 2 | `providers/src/adapter_google_translate_free.rs` | different | Google Translate Free finds the target language by looking for "into <language>" in the system prompt. If your prompt doesn't say that, it translates into English. |
-| 3 | `glossarion-qa/src/lib.rs` | partial | The per-check toggles, thresholds, report formats and caches of the QA scanner are read (`checks.rs`, `file_checks.rs`, `cache.rs`). Not ported: AI image review, the glossary name check and `auto_repair_image_links` (section 1). |
-| 4 | `glossarion-qa/src/ai_checks.rs`, `runner.rs` | missing | AI image review (`qa_scanner_settings.ai_image_review_*`, `ai_image_redo_prompt`) and the AI thinking-preamble check are not ported. AI truncation detection is, with the AI Truncation Detection key pool. |
+| 3 | `glossarion-qa/src/lib.rs` | partial | The per-check toggles, thresholds, report formats and caches of the QA scanner are read (`checks.rs`, `file_checks.rs`, `cache.rs`). Not ported: the glossary name check and `auto_repair_image_links` (section 1). |
+| 4 | `glossarion-qa/src/ai_checks.rs`, `runner.rs` | missing | The AI thinking-preamble check is not ported. AI image review is (`image_review.rs`, with the AI truncation checker's model and keys). AI truncation detection is, with the AI Truncation Detection key pool. |
 | 5 | `glossarion-qa/src/hunter.rs` | partial | AI Hunter and Custom mode follow `ai_hunter_enhanced.py`, except Unicode NFC normalisation (needs an extra crate; translator output is already composed). |
 
 ### Manga

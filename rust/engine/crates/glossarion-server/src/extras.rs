@@ -1031,94 +1031,11 @@ async fn drive_sync(State(st): State<AppState>, headers: HeaderMap, Json(body): 
 // Text-to-speech
 // ---------------------------------------------------------------------------
 
-fn entry_str(entry: &Value, keys: &[&str]) -> String {
-    for k in keys {
-        if let Some(s) = entry.get(*k).and_then(|v| v.as_str()) {
-            if !s.trim().is_empty() {
-                return s.trim().to_string();
-            }
-        }
-    }
-    String::new()
-}
-
-/// What read-aloud uses (`tts_core.resolve_tts_setup`): the next enabled Audio / TTS pool entry when
-/// the pool is on (round-robin), else the TTS endpoint override, else the main API key.
+/// What read-aloud uses: `tts::resolve_setup` with the next pool entry when `rotate`.
 fn resolve_tts_setup(st: &AppState, rotate: bool) -> Result<tts::TtsSetup, String> {
-    let global_voice = cfg_s(st, "tts_voice");
-    let global_endpoint = {
-        let e = cfg_s(st, "openai_tts_endpoint");
-        if e.is_empty() && cfg_b(st, "use_custom_openai_endpoint", false) {
-            cfg_s(st, "openai_base_url")
-        } else {
-            e
-        }
-    };
-    let base = tts::TtsSetup {
-        voice: global_voice,
-        endpoint: global_endpoint.clone(),
-        audio_format: {
-            let f = cfg_s(st, "tts_audio_format");
-            if f.is_empty() { "mp3".into() } else { f }
-        },
-        language_code: cfg_s(st, "tts_language_code"),
-        provider: cfg_s(st, "tts_provider"),
-        model: cfg_s(st, "tts_model"),
-        ..Default::default()
-    };
-    if cfg_b(st, "use_tts_keys", false) {
-        let all = st.config.get_all().unwrap_or_default();
-        let entries: Vec<Value> = all
-            .get("tts_keys")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter(|e| e.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !entries.is_empty() {
-            let rt = runtime(st);
-            let idx = if rotate { rt.tts_next.fetch_add(1, Ordering::Relaxed) } else { 0 } % entries.len();
-            let e = &entries[idx];
-            let individual = e.get("use_individual_endpoint").and_then(|v| v.as_bool()).unwrap_or(false);
-            let own_endpoint = entry_str(e, &["custom_endpoint", "azure_endpoint"]);
-            let mut s = base.clone();
-            s.source = "pool".into();
-            s.provider = {
-                let p = entry_str(e, &["tts_provider", "provider"]);
-                if p.is_empty() { s.provider } else { p }
-            };
-            s.model = entry_str(e, &["model"]);
-            s.api_key = entry_str(e, &["api_key"]);
-            let v = entry_str(e, &["tts_voice"]);
-            if !v.is_empty() {
-                s.voice = v;
-            }
-            if individual && !own_endpoint.is_empty() {
-                s.endpoint = own_endpoint;
-            }
-            return Ok(s);
-        }
-    }
-    if !global_endpoint.is_empty() {
-        let mut s = base;
-        s.source = "endpoint".into();
-        s.api_key = cfg_s(st, "api_key");
-        return Ok(s);
-    }
-    let key = {
-        let k = cfg_s(st, "api_key");
-        if k.is_empty() { cfg_s(st, "openai_api_key") } else { k }
-    };
-    if !key.is_empty() {
-        let mut s = base;
-        s.source = "key".into();
-        s.api_key = key;
-        return Ok(s);
-    }
-    Err("No text-to-speech provider is set. Add a key to the Audio / TTS key pool (Inworld, an OpenAI-compatible or local server, or Gemini).".into())
+    let all = st.config.get_all().unwrap_or_default();
+    let turn = if rotate { runtime(st).tts_next.fetch_add(1, Ordering::Relaxed) } else { 0 };
+    tts::resolve_setup(&all, turn)
 }
 
 async fn tts_get(State(st): State<AppState>, headers: HeaderMap) -> Response {

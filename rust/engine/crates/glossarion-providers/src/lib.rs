@@ -11,6 +11,7 @@ pub mod adapter_ocagy;
 pub mod adapter_search_gemini;
 pub mod managed_auth;
 pub mod managed_runtime;
+pub mod media_output;
 pub mod provider_settings;
 pub mod http_settings;
 pub mod tor;

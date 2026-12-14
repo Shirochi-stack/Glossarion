@@ -271,6 +271,111 @@ pub fn preferred_extension(setup: &TtsSetup) -> &'static str {
     }
 }
 
+fn setting_str(cfg: &serde_json::Map<String, Value>, key: &str) -> String {
+    cfg.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
+}
+
+fn setting_bool(cfg: &serde_json::Map<String, Value>, key: &str, default: bool) -> bool {
+    match cfg.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(default),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => true,
+            "false" | "0" | "no" | "off" => false,
+            _ => default,
+        },
+        _ => default,
+    }
+}
+
+fn entry_str(entry: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = entry.get(*k).and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// What text-to-speech uses (`tts_core.resolve_tts_setup`), from the settings: the enabled Audio /
+/// TTS pool entry `pool_turn` (round-robin) when the pool is on, else the TTS endpoint override,
+/// else the main API key. Read-aloud and the Audio output mode both use it.
+pub fn resolve_setup(cfg: &serde_json::Map<String, Value>, pool_turn: usize) -> Result<TtsSetup, String> {
+    let global_voice = setting_str(cfg, "tts_voice");
+    let global_endpoint = {
+        let e = setting_str(cfg, "openai_tts_endpoint");
+        if e.is_empty() && setting_bool(cfg, "use_custom_openai_endpoint", false) {
+            setting_str(cfg, "openai_base_url")
+        } else {
+            e
+        }
+    };
+    let base = TtsSetup {
+        voice: global_voice,
+        endpoint: global_endpoint.clone(),
+        audio_format: {
+            let f = setting_str(cfg, "tts_audio_format");
+            if f.is_empty() { "mp3".into() } else { f }
+        },
+        language_code: setting_str(cfg, "tts_language_code"),
+        provider: setting_str(cfg, "tts_provider"),
+        model: setting_str(cfg, "tts_model"),
+        ..Default::default()
+    };
+    if setting_bool(cfg, "use_tts_keys", false) {
+        let entries: Vec<Value> = cfg
+            .get("tts_keys")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter(|e| e.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !entries.is_empty() {
+            let e = &entries[pool_turn % entries.len()];
+            let individual = e.get("use_individual_endpoint").and_then(|v| v.as_bool()).unwrap_or(false);
+            let own_endpoint = entry_str(e, &["custom_endpoint", "azure_endpoint"]);
+            let mut s = base.clone();
+            s.source = "pool".into();
+            s.provider = {
+                let p = entry_str(e, &["tts_provider", "provider"]);
+                if p.is_empty() { s.provider } else { p }
+            };
+            s.model = entry_str(e, &["model"]);
+            s.api_key = entry_str(e, &["api_key"]);
+            let v = entry_str(e, &["tts_voice"]);
+            if !v.is_empty() {
+                s.voice = v;
+            }
+            if individual && !own_endpoint.is_empty() {
+                s.endpoint = own_endpoint;
+            }
+            return Ok(s);
+        }
+    }
+    if !global_endpoint.is_empty() {
+        let mut s = base;
+        s.source = "endpoint".into();
+        s.api_key = setting_str(cfg, "api_key");
+        return Ok(s);
+    }
+    let key = {
+        let k = setting_str(cfg, "api_key");
+        if k.is_empty() { setting_str(cfg, "openai_api_key") } else { k }
+    };
+    if !key.is_empty() {
+        let mut s = base;
+        s.source = "key".into();
+        s.api_key = key;
+        return Ok(s);
+    }
+    Err("No text-to-speech provider is set. Add a key to the Audio / TTS key pool (Inworld, an OpenAI-compatible or local server, or Gemini).".into())
+}
+
 fn mime_for_ext(ext: &str) -> &'static str {
     match ext {
         "wav" => "audio/wav",
