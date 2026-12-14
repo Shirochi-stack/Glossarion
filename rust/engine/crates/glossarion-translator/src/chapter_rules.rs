@@ -681,7 +681,13 @@ mod tests {
         let blank = SpecialFileRule::load(&cfg_with(&[("special_file_keywords", json!("")), ("special_file_exact", json!(""))]));
         assert!(blank.skip_for_translation("cover.xhtml"));
         let custom = SpecialFileRule::load(&cfg_with(&[("special_file_keywords", json!("afterword")), ("special_file_exact", json!("intro"))]));
-        assert!(custom.skip_for_translation("Afterword_01.xhtml"));
+        assert!(custom.skip_for_translation("Afterword.xhtml"));
+        // a numbered special file is translated while "translate all numbered HTML" is on
+        let custom_unnumbered = SpecialFileRule::load(&cfg_with(&[
+            ("special_file_keywords", json!("afterword")),
+            ("translate_all_numbered_html", json!(false)),
+        ]));
+        assert!(custom_unnumbered.skip_for_translation("Afterword_01.xhtml"));
         assert!(custom.skip_for_translation("intro.html"));
         assert!(!custom.skip_for_translation("copyright.xhtml"));
         let numbered = SpecialFileRule::load(&cfg_with(&[("translate_all_numbered_html", json!(true))]));
