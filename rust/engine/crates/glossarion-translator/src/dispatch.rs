@@ -1114,6 +1114,9 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             }
             Err(e) => {
                 let msg = e.to_string();
+                // authgem/ errors say themselves whether a retry can help (Glossarion's
+                // GeminiWebError kinds: only api_error is retried, a 400 included).
+                let route_retryable = glossarion_providers::authgem_error_retryable(&e);
                 last_err = e;
                 if ctx.cancel.is_cancelled() {
                     return Err(anyhow!("Cancelled"));
@@ -1148,7 +1151,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     return Err(last_err);
                 }
 
-                if !is_retryable_error(&msg) {
+                if !route_retryable.unwrap_or_else(|| is_retryable_error(&msg)) {
                     if !is_fallback && !ctx.rotators.fallback.is_empty() {
                         escalate_to_fallback = true;
                         if let Some(eb) = ctx.bus {

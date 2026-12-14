@@ -15,7 +15,9 @@ pub use adapter::{
     build_adapter, ChatMessage, CompletionRequest, CompletionResponse, ModelEntry, ModelProvider,
     StreamCallback, StreamDelta,
 };
-pub use adapter_authgem::{authgem_has_session, authgem_login, authgem_logout};
+pub use adapter_authgem::{
+    authgem_error_retryable, authgem_has_session, authgem_login, authgem_logout,
+};
 pub use keys::{KeyContext, KeyPoolEntry, KeyRotator, PoolPick};
 pub use manifest::{AdapterKind, ProviderManifest, ProviderRegistry};
 pub use stream_guards::{

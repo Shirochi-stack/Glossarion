@@ -575,6 +575,22 @@ pub fn builtin_manifests() -> Vec<ProviderManifest> {
     ]
 }
 
+/// Routes whose numbered prefixes (`authgem2/`, up to 4 digits) name further accounts of the route.
+const NUMBERED_ACCOUNT_ROUTES: &[&str] = &["authgem"];
+
+/// `(route, model)` of a numbered account spec such as `authgem2/gemini-4-neon`.
+fn numbered_account_route(spec: &str) -> Option<(&'static str, &str)> {
+    let (head, rest) = spec.split_once('/')?;
+    NUMBERED_ACCOUNT_ROUTES.iter().copied().find_map(|base| {
+        let digits = head
+            .get(..base.len())
+            .filter(|h| h.eq_ignore_ascii_case(base))
+            .and_then(|_| head.get(base.len()..))?;
+        (!digits.is_empty() && digits.len() <= 4 && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then_some((base, rest))
+    })
+}
+
 /// Manages built-in + user-swappable TOML provider definitions.
 #[derive(Debug, Clone)]
 pub struct ProviderRegistry {
@@ -671,6 +687,16 @@ impl ProviderRegistry {
                 rest
             };
             return (m, raw);
+        }
+
+        // Numbered account prefixes (`authgem2/...`) belong to the provider of the bare route.
+        if let Some((base, rest)) = numbered_account_route(spec) {
+            if let Some(m) = self.manifests.values().find(|m| {
+                m.id.eq_ignore_ascii_case(base)
+                    || m.route_prefixes.iter().any(|p| p.eq_ignore_ascii_case(base))
+            }) {
+                return (m, rest.to_string());
+            }
         }
 
         let lc = spec.to_ascii_lowercase();
@@ -838,6 +864,11 @@ mod tests {
         assert_eq!(gem.id, "authgem");
         assert_eq!(gem.adapter, AdapterKind::AuthGem);
         assert_eq!(gem_model, "gemini-4-neon");
+        // numbered prefixes are further accounts of the same route (one Google sign-in)
+        let (gem2, gem2_model) = reloaded.resolve_model("AuthGem2/gemini-4-hydrogen");
+        assert_eq!(gem2.id, "authgem");
+        assert_eq!(gem2_model, "gemini-4-hydrogen");
+        assert_ne!(reloaded.resolve_model("authgem12345/x").0.id, "authgem");
 
         let (google_free, google_model) = reloaded.resolve_model("google-translate-free");
         assert_eq!(google_free.adapter, AdapterKind::GoogleTranslateFree);

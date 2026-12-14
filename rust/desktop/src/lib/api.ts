@@ -189,6 +189,8 @@ export interface AuthStart {
   state?: string;
   redirect_uri?: string;
   token?: string;
+  /** What a browser sign-in (AuthGem Google Login) reports when it ends. */
+  message?: string;
   status?: AuthStatus;
   error?: string;
 }

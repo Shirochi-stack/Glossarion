@@ -1,32 +1,38 @@
-//! AuthGem (`authgem/`) provider adapter — runs inside a signed-in `gemini.google.com`
-//! Chrome CDP session (never copying cookies out of the browser), adapted directly from
-//! Legacy Glossarion v9.15.29 (`authgem_auth.py` + `gemini_free.py` PRs #321, #323, #324):
+//! AuthGem (`authgem/`): the Gemini app (gemini.google.com) of the Google account signed in with
+//! Google Login. A port of Glossarion's `authgem_auth.py` (`send_chat_completion_web` and everything
+//! it calls) and the authgem/ parts of `unified_api_client.py` (`_send_authgem`,
+//! `_authgem_retry_loop`).
 //!
-//! - Issue #319 fix: only a `gemini.google.com` WIZ token counts (never `accounts.google.com`);
-//!   Google Login finishes by opening `gemini.google.com/app?hl=en` in the same visible window.
-//! - PR #323 fix: model picker poll (`otAQ7b`) keeps every available picker row including
-//!   modes such as `4 Neon` (`authgem/gemini-4-neon`), while locked rows (`4 Carbon`) stay absent.
-//! - PR #324 fix: `4 Neon` runs via the same `StreamGenerate` RPC as `4 Hydrogen` with
-//!   thinking level (slot 80: Low=1 / Medium=4 / High=2), live streaming, and chat cleanup (`GzXR5e`).
-//! - Slot 31 failed-answer guard: canned Gemini error replies ("I seem to be encountering an error...")
-//!   and cut-off partial answers flagged in slot 31 return retryable errors instead of being saved.
+//! The requests run inside a signed-in gemini.google.com page of the Google Login's own Chrome/Edge
+//! profile (`fetch()` in the page over CDP), never with cookies copied out of it: Google binds the
+//! session to the browser. Each request's chat is deleted afterwards, so translations do not fill
+//! the account's Gemini history.
+//!
+//! - Models: the app's model picker (`otAQ7b`), cached for 10 minutes, the known list when it cannot
+//!   be read. A locked row (4 Carbon on a plan without it) is not in the picker at all. Numbered
+//!   prefixes (`authgem2/...`) use the same sign-in.
+//! - Thinking level: slot 80 of the request (Low = 1, Medium = 4, High = 2).
+//! - Answers: slot 31 marks a failed answer (the canned error reply, or one stopped part way); error
+//!   code 1037 means the model's usage limit is used up (a 429). Card answers, cite markers and the
+//!   app's placeholder links are handled as the app shows them.
+//! - When the app answers with another model than the one asked for, the log says so on the first
+//!   frame and the response reports the model that answered as `authgem/<name>`.
+//! - Errors carry the Python route's kinds ([`WebErrorKind`]): only `api_error` is retried.
 
 use crate::adapter::{
-    ChatMessage, CompletionRequest, CompletionResponse, ModelEntry, ModelProvider, StreamCallback,
-    StreamDelta,
+    CompletionRequest, CompletionResponse, ModelEntry, ModelProvider, StreamCallback, StreamDelta,
 };
 use crate::auth::browser::{
     create_page_target, find_chromium, free_port, wait_for_cdp, BrowserProcess, CdpClient,
 };
 use crate::auth::token_store::{self, TokenFile};
 use crate::manifest::ProviderManifest;
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,66 +43,168 @@ const GEMINI_WEB_STREAM_PATH: &str =
     "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate";
 const GEMINI_WEB_BATCH_PATH: &str = "/_/BardChatUi/data/batchexecute";
 const GEMINI_WEB_MODEL_HEADER: &str = "x-goog-ext-525001261-jspb";
+/// batchexecute RPC ids the Gemini app uses: its model picker, and "delete this chat".
 const RPC_LIST_MODELS: &str = "otAQ7b";
 const RPC_DELETE_CHAT: &str = "GzXR5e";
-const DEFAULT_WEB_MODEL: &str = "auto";
+pub const DEFAULT_WEB_MODEL: &str = "auto";
+/// The model picker list is read again after this long.
 const GEMINI_WEB_MODELS_TTL: Duration = Duration::from_secs(600);
+/// Milliseconds between two reads of a request running in the page.
 const GEMINI_WEB_POLL_MS: u64 = 250;
+/// How long the page may take to load the Gemini app and its tokens.
 const GEMINI_WEB_LOAD_TIMEOUT: Duration = Duration::from_secs(45);
-const GEMINI_APP_SETTLE_SECS: u64 = 20;
+/// How long a loaded Gemini app page may stay without a session token before the login gives up on it.
+const GEMINI_APP_SETTLE: Duration = Duration::from_secs(20);
+/// How long a request waits for the Google Login profile held by another process
+/// (Chrome allows one browser per profile).
+const GOOGLE_PROFILE_HANDOFF_WAIT: Duration = Duration::from_secs(120);
+/// The sign-in window's time limit.
+const GOOGLE_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Protobuf field 81 (0-based slot 80) in the Gemini app StreamGenerate request.
+/// The Gemini app's thinking levels sit at this position of the request (protobuf field 81).
 const GEMINI_WEB_THINKING_SLOT: usize = 80;
-/// Slot 31 of the answer frame is `true` when the Gemini app failed the answer
-/// (canned error reply or cut-off partial translation).
+/// The answer frame slot the app sets (true) on an answer that failed; never set on a finished answer.
 const ANSWER_FAILED_SLOT: usize = 31;
-/// Failed answers up to this length are quoted as Gemini's canned error reply.
+/// Failed answers up to this long are the canned error reply, quoted in the error.
 const CANNED_REPLY_MAX: usize = 300;
-/// Error code inside an answer frame meaning this model's usage limit is exhausted.
-const GEMINI_WEB_LIMIT_CODE: i64 = 1037;
+/// Gemini app error codes inside an answer frame that mean "this model's usage limit is used up".
+const GEMINI_WEB_LIMIT_CODES: &[i64] = &[1037];
+/// The answer is logged line by line, with a break after these tags.
+const BREAK_AFTER: [&str; 7] = ["</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>", "</p>"];
 
 const GOOGLE_SIGN_IN_URL: &str =
     "https://accounts.google.com/ServiceLogin?hl=en&continue=https%3A%2F%2Fgemini.google.com%2Fapp%3Fhl%3Den";
-
-const GOOGLE_SESSION_COOKIES: &[&str] = &[
-    "SID",
-    "__Secure-1PSID",
-    "__Secure-3PSID",
-    "HSID",
-    "SSID",
-    "APISID",
-    "SAPISID",
-];
+/// Cookies a signed-in google.com session has.
+const GOOGLE_SESSION_COOKIES: &[&str] = &["SID", "__Secure-1PSID", "__Secure-3PSID"];
 
 pub const SIGN_IN_NEEDED: &str =
     "AuthGem needs a Google sign-in. Sign in under Settings → Providers → AuthGem (Gemini Web).";
 pub const SESSION_ENDED: &str =
     "The saved Google session ended. Sign in again under Settings → Providers → AuthGem (Gemini Web).";
+pub const BROWSER_IN_USE: &str =
+    "authgem/ could not open its Google Login browser: another Glossarion window or process kept using \
+     it for 2 minutes. Chrome lets one browser use the profile at a time; let the other Glossarion finish \
+     (or close its Google Login window) and try again.";
+const NEEDS_BROWSER: &str =
+    "AuthGem needs Chrome/Chromium/Edge installed. Install one or set GLOSSARION_BROWSER / CHROME_PATH.";
+pub const LOGIN_SAVED: &str = "Google session saved. authgem/ uses this account's Gemini app.";
+pub const LOGIN_APP_NOT_SIGNED_IN: &str =
+    "Google session saved, but the Gemini app did not open signed in. If authgem/ says the session \
+     ended, select Google Login again and open gemini.google.com in that window.";
 
-/// Known Gemini picker models (replaced live by `otAQ7b` whenever the Gemini app answers).
-pub fn known_web_models() -> BTreeMap<String, (String, String)> {
-    let mut m = BTreeMap::new();
-    m.insert(
-        "auto".into(),
-        ("8c46e95b1a07cecc".into(), "Auto".into()),
-    );
-    m.insert(
-        "gemini-4-hydrogen".into(),
-        ("56fdd199312815e2".into(), "4 Hydrogen".into()),
-    );
-    m.insert(
-        "gemini-4-neon".into(),
-        ("e6fa609c3fa255c0".into(), "4 Neon".into()),
-    );
-    m.insert(
-        "gemini-4-carbon".into(),
-        ("95a4c0abcba24364".into(), "4 Carbon".into()),
-    );
-    m
+// ---------------------------------------------------------------------------
+// Errors (Python's GeminiWebError kinds)
+// ---------------------------------------------------------------------------
+
+/// What kind of failure an authgem/ error is. Only [`WebErrorKind::Api`] is worth a retry: no Google
+/// sign-in, a model the plan lacks, a prompt the route cannot send, or the browser held by another
+/// process stay the same on the next attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebErrorKind {
+    Auth,
+    Config,
+    ModelUnavailable,
+    Browser,
+    Api,
+}
+
+impl WebErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WebErrorKind::Auth => "auth_error",
+            WebErrorKind::Config => "config_error",
+            WebErrorKind::ModelUnavailable => "model_unavailable",
+            WebErrorKind::Browser => "browser_error",
+            WebErrorKind::Api => "api_error",
+        }
+    }
+
+    pub fn retryable(self) -> bool {
+        self == WebErrorKind::Api
+    }
+}
+
+/// An authgem/ request failed.
+#[derive(Debug, Clone)]
+pub struct GeminiWebError {
+    pub kind: WebErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for GeminiWebError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GeminiWebError {}
+
+fn web_error(kind: WebErrorKind, message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(GeminiWebError {
+        kind,
+        message: message.into(),
+    })
+}
+
+fn api_error(message: impl Into<String>) -> anyhow::Error {
+    web_error(WebErrorKind::Api, message)
+}
+
+/// The kind of an authgem/ error, `None` for any other error.
+pub fn web_error_kind(err: &anyhow::Error) -> Option<WebErrorKind> {
+    err.downcast_ref::<GeminiWebError>().map(|e| e.kind)
+}
+
+/// Whether a retry can help an authgem/ error (`None`: not an authgem/ error).
+pub fn authgem_error_retryable(err: &anyhow::Error) -> Option<bool> {
+    web_error_kind(err).map(WebErrorKind::retryable)
+}
+
+/// Every other failure during a request (a dropped DevTools connection, a script error, a slow app
+/// load) is an `api_error`: the next attempt opens a new page.
+fn as_web_error(err: anyhow::Error) -> anyhow::Error {
+    if err.downcast_ref::<GeminiWebError>().is_some() {
+        err
+    } else {
+        api_error(format!("{err:#}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+/// One model of the Gemini app's picker: its authgem/ name, model id and label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebModel {
+    pub name: String,
+    pub id: String,
+    pub label: String,
+}
+
+impl WebModel {
+    fn new(name: &str, id: &str, label: &str) -> Self {
+        Self {
+            name: name.into(),
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// The picker's models as seen on 2026-11-23. The live picker list replaces it whenever the
+/// Gemini app answers.
+pub fn known_web_models() -> Vec<WebModel> {
+    vec![
+        WebModel::new("auto", "8c46e95b1a07cecc", "Auto"),
+        WebModel::new("gemini-4-hydrogen", "56fdd199312815e2", "4 Hydrogen"),
+        WebModel::new("gemini-4-neon", "e6fa609c3fa255c0", "4 Neon"),
+        WebModel::new("gemini-4-carbon", "95a4c0abcba24364", "4 Carbon"),
+    ]
 }
 
 struct WebModelsCache {
-    models: BTreeMap<String, (String, String)>,
+    models: Vec<WebModel>,
     fetched_at: Option<Instant>,
 }
 
@@ -104,18 +212,19 @@ fn web_models_cache() -> &'static Mutex<WebModelsCache> {
     static CACHE: OnceLock<Mutex<WebModelsCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
         Mutex::new(WebModelsCache {
-            models: BTreeMap::new(),
+            models: Vec::new(),
             fetched_at: None,
         })
     })
 }
 
-/// Serialize Chromium access to the persistent AuthGem profile (Chrome allows one process per profile).
+/// Serialize Chromium access to the AuthGem profile (Chrome allows one process per profile).
 fn authgem_browser_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// Forget what was learned from the old session (after a Google login or logout).
 pub fn reset_web_session_cache() {
     if let Ok(mut guard) = web_models_cache().lock() {
         guard.models.clear();
@@ -135,10 +244,11 @@ fn authgem_session_token_path(manifest: &ProviderManifest) -> Result<PathBuf> {
     let auth = manifest
         .auth
         .as_ref()
-        .ok_or_else(|| anyhow!("AuthGem manifest missing [auth] config"))?;
+        .ok_or_else(|| web_error(WebErrorKind::Config, "AuthGem manifest missing [auth] config"))?;
     token_store::token_path(manifest, auth)
 }
 
+/// Whether a Google sign-in for authgem/ was saved (a hint: every request checks the page itself).
 pub fn authgem_has_session(manifest: &ProviderManifest) -> bool {
     let Some(auth) = manifest.auth.as_ref() else {
         return false;
@@ -180,11 +290,15 @@ fn non_slug_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[^a-z0-9.]+").unwrap())
 }
 
+/// Source markers the Gemini app writes into answers about attached files (`[cite: 1]`).
 fn cite_marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\[cite(?:_start|_end)?(?::\s*[\d,\s]*)?\]").unwrap())
 }
 
+/// Placeholder links the Gemini app writes where it renders an attachment
+/// (`http://googleusercontent.com/lmdx_content/<id>`, `image_collection/...`, `card_content/0`).
+/// Only the bare host: real image links use subdomains (lh3.googleusercontent.com).
 fn placeholder_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -211,16 +325,11 @@ fn served_model_re() -> &'static Regex {
     })
 }
 
-/// Convert a Gemini picker label (`"4 Neon"`, `"Auto"`, `"4 Hydrogen"`) to its canonical
-/// `authgem/` model slug (`"gemini-4-neon"`, `"auto"`, `"gemini-4-hydrogen"`).
+/// The authgem/ name of a picker label: `4 Neon` -> `gemini-4-neon`, `Auto` -> `auto`.
 pub fn web_model_name(label: &str) -> String {
-    let trimmed = label.trim();
-    let stripped = trimmed
-        .strip_prefix("authgem/")
-        .or_else(|| trimmed.strip_prefix("AUTHGEM/"))
-        .unwrap_or(trimmed);
+    let lowered = label.trim().to_lowercase();
     let slug = non_slug_re()
-        .replace_all(&stripped.to_ascii_lowercase(), "-")
+        .replace_all(&lowered, "-")
         .trim_matches('-')
         .to_string();
     if slug.is_empty() || slug == "auto" {
@@ -233,6 +342,23 @@ pub fn web_model_name(label: &str) -> String {
     }
 }
 
+/// The model of a request without its route prefix: `authgem/`, `authgem2/`... (numbered prefixes
+/// are further names for the same Google sign-in). Empty means `auto`.
+pub fn request_model_name(model: &str) -> String {
+    let trimmed = model.trim();
+    if let Some((head, rest)) = trimmed.split_once('/') {
+        let head = head.to_ascii_lowercase();
+        if let Some(digits) = head.strip_prefix("authgem") {
+            if digits.len() <= 4 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return rest.trim().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// The answer without the app's attachment placeholders: a placeholder line goes with the blank
+/// lines before it, an inline one on its own.
 pub fn strip_placeholder_links(text: &str) -> String {
     if !text.contains("googleusercontent.com/") {
         return text.to_string();
@@ -246,22 +372,37 @@ pub fn strip_placeholder_links(text: &str) -> String {
     }
 }
 
+/// The answer text without cite markers and placeholder links.
 pub fn clean_answer_text(raw: &str) -> String {
     let no_cite = cite_marker_re().replace_all(raw, "");
     strip_placeholder_links(&no_cite)
 }
 
-/// Parse every available model row from the Gemini picker RPC (`otAQ7b`) payload.
-/// Keeps modes like `4 Neon` (PR #323 fix); locked models like `4 Carbon` are absent from the payload.
-pub fn parse_web_models(payload: &Value) -> BTreeMap<String, (String, String)> {
-    let mut found = BTreeMap::new();
-    fn walk(value: &Value, found: &mut BTreeMap<String, (String, String)>) {
+/// A JSON value as Python's `str(value or "")` would write it.
+fn value_text(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Every model row of the model picker RPC (`otAQ7b`), in the picker's order: entries
+/// `[id, ..., label]`. Modes such as `4 Neon` are rows of their own; a locked model is absent.
+pub fn parse_web_models(payload: &Value) -> Vec<WebModel> {
+    fn label_of(entry: &[Value]) -> String {
+        match entry.last() {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+            _ => value_text(entry.get(2)),
+        }
+    }
+    fn walk(value: &Value, found: &mut Vec<WebModel>) {
         let Some(arr) = value.as_array() else {
             return;
         };
         let entries: Vec<&Vec<Value>> = arr
             .iter()
-            .filter_map(|item| item.as_array())
+            .filter_map(Value::as_array)
             .filter(|entry| {
                 entry.len() > 3
                     && entry[0]
@@ -272,17 +413,14 @@ pub fn parse_web_models(payload: &Value) -> BTreeMap<String, (String, String)> {
             .collect();
         if entries.len() >= 2 {
             for entry in entries {
-                let id = entry[0].as_str().unwrap_or("");
-                let label = entry
-                    .last()
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| entry.get(2).and_then(|v| v.as_str()).map(str::trim))
-                    .unwrap_or("");
-                let name = web_model_name(label);
-                if !name.is_empty() && !found.contains_key(&name) {
-                    found.insert(name, (id.to_string(), label.to_string()));
+                let label = label_of(entry);
+                let name = web_model_name(&label);
+                if !name.is_empty() && !found.iter().any(|m| m.name == name) {
+                    found.push(WebModel {
+                        name,
+                        id: entry[0].as_str().unwrap_or("").to_string(),
+                        label: label.trim().to_string(),
+                    });
                 }
             }
             return;
@@ -291,11 +429,12 @@ pub fn parse_web_models(payload: &Value) -> BTreeMap<String, (String, String)> {
             walk(item, found);
         }
     }
+    let mut found = Vec::new();
     walk(payload, &mut found);
     found
 }
 
-fn cache_web_models(payload: &Value) -> BTreeMap<String, (String, String)> {
+fn cache_web_models(payload: &Value) -> Vec<WebModel> {
     let models = parse_web_models(payload);
     if !models.is_empty() {
         if let Ok(mut guard) = web_models_cache().lock() {
@@ -306,55 +445,39 @@ fn cache_web_models(payload: &Value) -> BTreeMap<String, (String, String)> {
     models
 }
 
-fn resolve_web_model(
-    models: &BTreeMap<String, (String, String)>,
-    requested: &str,
-) -> Result<(String, String, String)> {
-    let name = {
-        let n = web_model_name(requested);
-        if n.is_empty() {
-            DEFAULT_WEB_MODEL.to_string()
-        } else {
-            n
-        }
-    };
-    if let Some((id, label)) = models.get(&name) {
-        return Ok((name, id.clone(), label.clone()));
+/// The model for an authgem/ model name (empty = `auto`): the picker's, else the known list's.
+pub fn resolve_web_model(models: &[WebModel], requested: &str) -> Result<WebModel> {
+    let mut name = web_model_name(requested);
+    if name.is_empty() {
+        name = DEFAULT_WEB_MODEL.to_string();
     }
-    let known = known_web_models();
-    if let Some((id, label)) = known.get(&name) {
-        return Ok((name, id.clone(), label.clone()));
+    if let Some(found) = models.iter().find(|m| m.name == name) {
+        return Ok(found.clone());
     }
-    let available: Vec<String> = models.keys().map(|k| format!("authgem/{k}")).collect();
-    bail!(
-        "The Gemini app has no model '{requested}'. Available: {}.",
-        available.join(", ")
-    )
+    if let Some(found) = known_web_models().into_iter().find(|m| m.name == name) {
+        return Ok(found);
+    }
+    let available: Vec<String> = models.iter().map(|m| format!("authgem/{}", m.name)).collect();
+    Err(web_error(
+        WebErrorKind::Config,
+        format!(
+            "The Gemini app has no model '{requested}'. Available: {}.",
+            available.join(", ")
+        ),
+    ))
 }
 
 /// The `authgem/<name>` model that answered (its id and label from the answer frame): the picker's
 /// (or the known list's) name for that id, else the label as a name (`3.5 Flash-Lite` ->
 /// `authgem/gemini-3.5-flash-lite`); empty when neither is known.
-pub fn served_web_model(
-    models: &BTreeMap<String, (String, String)>,
-    served_id: &str,
-    served_label: &str,
-) -> String {
+pub fn served_web_model(models: &[WebModel], served_id: &str, served_label: &str) -> String {
     let id = served_id.trim();
     if !id.is_empty() {
-        if let Some(name) = models
-            .iter()
-            .find(|(_, (mid, _))| mid.as_str() == id)
-            .map(|(name, _)| name.clone())
-        {
-            return format!("authgem/{name}");
+        if let Some(found) = models.iter().find(|m| m.id == id) {
+            return format!("authgem/{}", found.name);
         }
-        if let Some(name) = known_web_models()
-            .into_iter()
-            .find(|(_, (mid, _))| mid.as_str() == id)
-            .map(|(name, _)| name)
-        {
-            return format!("authgem/{name}");
+        if let Some(found) = known_web_models().into_iter().find(|m| m.id == id) {
+            return format!("authgem/{}", found.name);
         }
     }
     let name = web_model_name(served_label);
@@ -365,26 +488,68 @@ pub fn served_web_model(
     }
 }
 
-/// Map Glossarion's thinking level / budget into Gemini app's thinking level code (slot 80):
-/// `low` = 1, `medium` = 4, `high` = 2.
-pub fn resolve_web_thinking_level(req: &CompletionRequest) -> (&'static str, u8) {
+/// The Gemini app thinking level for the Gemini thinking settings: minimal / low -> low,
+/// medium -> medium, high (and above) -> high; thinking off (no level, `off`/`none`, or a thinking
+/// budget of 0) -> low, the app's lightest level (it has no "off").
+pub fn web_thinking_level(req: &CompletionRequest) -> &'static str {
     if req.thinking_budget == Some(0) {
-        return ("low", 1);
+        return "low";
     }
-    match req
+    let level = req
         .reasoning_effort
         .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("off" | "none" | "minimal" | "low") => ("low", 1),
-        Some("medium") => ("medium", 4),
-        Some("high" | "xhigh" | "max") => ("high", 2),
-        _ => ("high", 2),
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match level.as_str() {
+        "" | "off" | "none" | "minimal" | "low" => "low",
+        "medium" => "medium",
+        _ => "high",
     }
 }
 
+/// The request code of a thinking level (the app's picker: Low = 1, Medium = 4, High = 2).
+pub fn web_thinking_code(level: &str) -> u8 {
+    match level {
+        "low" => 1,
+        "medium" => 4,
+        _ => 2,
+    }
+}
+
+/// One web-chat prompt from the chat messages, keeping each role as a `[role]` header: exactly
+/// `authds_auth.build_prompt` (one message needs no header; the same text twice is sent once).
+pub fn build_prompt(req: &CompletionRequest) -> Result<String> {
+    let candidates = std::iter::once(("system", req.system_prompt.as_str())).chain(
+        req.messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str())),
+    );
+    let mut parts: Vec<(&str, &str)> = Vec::new();
+    for (role, content) in candidates {
+        if content.is_empty() || parts.iter().any(|(_, text)| text.trim() == content.trim()) {
+            continue;
+        }
+        parts.push((role, content));
+    }
+    match parts.len() {
+        0 => Err(web_error(
+            WebErrorKind::Config,
+            "AuthGem cannot send an empty prompt.",
+        )),
+        1 => Ok(parts[0].1.to_string()),
+        _ => Ok(parts
+            .iter()
+            .map(|(role, text)| format!("[{role}]\n{text}"))
+            .collect::<Vec<_>>()
+            .join("\n\n")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Answer frames
+// ---------------------------------------------------------------------------
+
+/// The JSON arrays of a Gemini app response (`)]}'` prefix, length lines, frames).
 fn web_frames(text: &str) -> Vec<Vec<Value>> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -399,28 +564,21 @@ fn web_frames(text: &str) -> Vec<Vec<Value>> {
     out
 }
 
+/// Integer codes nested in a frame's error part (`[..., [[..., [1037]]]]`).
 fn collect_web_error_codes(value: &Value, out: &mut Vec<i64>) {
     if let Some(arr) = value.as_array() {
         for item in arr {
-            if let Some(n) = item.as_i64() {
-                if (1000..10000).contains(&n) {
-                    out.push(n);
-                }
-            } else {
-                collect_web_error_codes(item, out);
+            match item.as_i64() {
+                Some(n) if (1000..10000).contains(&n) => out.push(n),
+                _ => collect_web_error_codes(item, out),
             }
         }
     }
 }
 
-fn extract_web_thoughts(inner: &Value) -> String {
-    let Some(steps) = inner
-        .get(4)
-        .and_then(|v| v.get(0))
-        .and_then(|v| v.get(37))
-        .and_then(|v| v.get(0))
-        .and_then(|v| v.as_array())
-    else {
+/// The thought summary of an answer frame (slot 37 of the candidate: `[[step, ...], ...]`), or "".
+fn web_thoughts(inner: &Value) -> String {
+    let Some(steps) = inner.pointer("/4/0/37/0").and_then(Value::as_array) else {
         return String::new();
     };
     steps
@@ -431,26 +589,184 @@ fn extract_web_thoughts(inner: &Value) -> String {
         .join("\n\n")
 }
 
-/// Incremental parser for Gemini app `StreamGenerate` frames.
+/// Live log of an authgem/ answer: the thinking phase, then the answer line by line as it arrives.
+///
+/// The Gemini app streams no thinking text: while a model thinks it sends a keep-alive frame about once a
+/// minute (`{"37": [n]}`) and a short topic line (`{"7": [..., ["Translating Korean to English"]]}`).
+/// Its thought summary (the web app's "Show thinking") comes whole in the first answer frame, before any
+/// answer text. Those become the `🧠 [authgem] Thinking...` lines. `log_stream`: the streaming toggle.
+pub struct WebStreamLog {
+    on_delta: Option<StreamCallback>,
+    log_stream: bool,
+    started: Instant,
+    thinking: bool,
+    thinking_done: bool,
+    seen: String,
+    pending: String,
+    headlines: Vec<String>,
+    summarized: bool,
+}
+
+impl WebStreamLog {
+    pub fn new(on_delta: Option<StreamCallback>, log_stream: bool) -> Self {
+        Self {
+            on_delta,
+            log_stream,
+            started: Instant::now(),
+            thinking: false,
+            thinking_done: false,
+            seen: String::new(),
+            pending: String::new(),
+            headlines: Vec::new(),
+            summarized: false,
+        }
+    }
+
+    fn log(&self, line: String) {
+        if let Some(cb) = self.on_delta.as_ref() {
+            cb(StreamDelta::Status(line));
+        }
+    }
+
+    fn answer_line(&self, line: String) {
+        if let Some(cb) = self.on_delta.as_ref() {
+            cb(StreamDelta::Content(line));
+        }
+    }
+
+    fn show_thinking(&self) -> bool {
+        self.log_stream
+    }
+
+    fn begin_thinking(&mut self) {
+        if !self.thinking {
+            self.thinking = true;
+            if self.show_thinking() {
+                self.log("🧠 [authgem] Thinking...".into());
+            }
+        }
+    }
+
+    /// The request is sent: the app sends nothing while it thinks but a keep-alive about once a
+    /// minute, so the thinking phase is shown from here.
+    pub fn waiting(&mut self) {
+        self.begin_thinking();
+    }
+
+    pub fn heartbeat(&mut self) {
+        if self.thinking_done {
+            return;
+        }
+        self.begin_thinking();
+        if self.show_thinking() {
+            self.log(format!(
+                "    … still thinking ({:.0}s)",
+                self.started.elapsed().as_secs_f64()
+            ));
+        }
+    }
+
+    pub fn headline(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() || self.thinking_done || self.headlines.iter().any(|h| h == text) {
+            return;
+        }
+        self.headlines.push(text.to_string());
+        self.begin_thinking();
+        if self.show_thinking() {
+            self.log(format!("    **{text}**"));
+        }
+    }
+
+    /// The thought summary, logged once, line by line, before the answer.
+    pub fn summary(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() || self.summarized || self.thinking_done {
+            return;
+        }
+        self.summarized = true;
+        self.begin_thinking();
+        if self.show_thinking() {
+            for line in text.split('\n') {
+                if !line.trim().is_empty() {
+                    self.log(format!("    {}", line.trim_end()));
+                }
+            }
+        }
+    }
+
+    pub fn text(&mut self, full: &str) {
+        if !full.starts_with(self.seen.as_str()) {
+            // the app rewrote earlier text: log only what follows from here
+            self.seen = full.to_string();
+            return;
+        }
+        let delta = full[self.seen.len()..].to_string();
+        self.seen = full.to_string();
+        if delta.is_empty() {
+            return;
+        }
+        if self.thinking && !self.thinking_done && self.show_thinking() {
+            self.log(format!(
+                "🧠 [authgem] Thinking complete ({:.1}s)",
+                self.started.elapsed().as_secs_f64()
+            ));
+            self.log("─".repeat(50));
+            self.log("📡 Text streaming...".into());
+        }
+        self.thinking_done = true;
+        if !self.log_stream {
+            return;
+        }
+        let mut combined = std::mem::take(&mut self.pending) + &delta;
+        for tag in BREAK_AFTER {
+            combined = combined.replace(tag, &format!("{tag}\n"));
+        }
+        let mut lines: Vec<&str> = combined.split('\n').collect();
+        self.pending = lines.pop().unwrap_or("").to_string();
+        for line in lines {
+            let line = placeholder_link_re().replace_all(line, "");
+            if !line.trim().is_empty() {
+                self.answer_line(format!("{line}\n"));
+            }
+        }
+    }
+
+    pub fn finish(&mut self) {
+        if self.log_stream && !self.pending.trim().is_empty() {
+            self.answer_line(self.pending.trim().to_string());
+        }
+        self.pending.clear();
+    }
+}
+
+/// Reads the answer frames of a StreamGenerate response as they arrive (`stream_log`: the live log).
+/// `feed` takes any piece of the response; whole lines are parsed.
 pub struct WebAnswer {
     pub text: String,
+    /// The thought summary (first answer frame), kept as the response's thinking text.
     pub thinking: String,
     pub chat_id: String,
     pub served: String,
     pub served_id: String,
     pub codes: Vec<i64>,
+    /// The app marked the answer as failed (slot 31): its canned error reply ("I seem to be
+    /// encountering an error...", in the prompt's language) or an answer it stopped part way.
     pub failed: bool,
+    /// The model label asked for ("" = any, for Auto): another one answering is logged on its first frame.
     expect: String,
     swap_logged: bool,
-    summarized: bool,
-    seen_text_len: usize,
     pending: String,
-    started: Instant,
+    stream_log: Option<WebStreamLog>,
     on_delta: Option<StreamCallback>,
 }
 
 impl WebAnswer {
-    pub fn new(expect: String, on_delta: Option<StreamCallback>) -> Self {
+    pub fn new(
+        expect: String,
+        stream_log: Option<WebStreamLog>,
+        on_delta: Option<StreamCallback>,
+    ) -> Self {
         Self {
             text: String::new(),
             thinking: String::new(),
@@ -461,52 +777,63 @@ impl WebAnswer {
             failed: false,
             expect,
             swap_logged: false,
-            summarized: false,
-            seen_text_len: 0,
             pending: String::new(),
-            started: Instant::now(),
+            stream_log,
             on_delta,
+        }
+    }
+
+    /// The request is sent (see [`WebStreamLog::waiting`]).
+    pub fn waiting(&mut self) {
+        if let Some(log) = self.stream_log.as_mut() {
+            log.waiting();
         }
     }
 
     pub fn feed(&mut self, chunk: &str) {
         self.pending.push_str(chunk);
         while let Some(pos) = self.pending.find('\n') {
-            let line = self.pending[..pos].to_string();
-            self.pending.drain(..=pos);
-            self.parse_line(&line);
+            let line: String = self.pending.drain(..=pos).collect();
+            self.parse_line(line.trim_end_matches('\n'));
         }
     }
 
-    pub fn finish(&mut self) {
+    pub fn close(&mut self) {
         if !self.pending.is_empty() {
             let rem = std::mem::take(&mut self.pending);
             self.parse_line(&rem);
         }
+        if let Some(log) = self.stream_log.as_mut() {
+            log.finish();
+        }
     }
 
-    fn emit_status(&self, msg: String) {
+    fn log(&self, msg: String) {
         if let Some(cb) = self.on_delta.as_ref() {
             cb(StreamDelta::Status(msg));
         }
     }
 
-    fn handle_status_obj(&self, obj: &serde_json::Map<String, Value>) {
+    /// Frames without an answer: the thinking keep-alive (key 37) and the thinking headline (key 7).
+    fn status(&mut self, part: &Value) {
+        let Some(log) = self.stream_log.as_mut() else {
+            return;
+        };
+        let Some(obj) = part.as_object() else {
+            return;
+        };
         if obj.contains_key("37") {
-            let secs = self.started.elapsed().as_secs();
-            self.emit_status(format!("🧠 [authgem] still thinking ({secs}s)…"));
+            log.heartbeat();
         }
-        if let Some(headline) = obj
+        if let Some(last) = obj
             .get("7")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.last())
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(Value::as_array)
+            .and_then(|h| h.last())
+            .and_then(Value::as_array)
         {
-            self.emit_status(format!("🧠 [authgem] {headline}"));
+            if let Some(first) = last.first() {
+                log.headline(&value_text(Some(first)));
+            }
         }
     }
 
@@ -519,153 +846,137 @@ impl WebAnswer {
                 if arr.len() <= 2 || arr[0].as_str() != Some("wrb.fr") {
                     continue;
                 }
-                let Some(payload_str) = arr[2].as_str().filter(|s| !s.is_empty()) else {
-                    if arr.len() > 5 {
-                        for extra in &arr[5..] {
-                            collect_web_error_codes(extra, &mut self.codes);
+                let payload = match &arr[2] {
+                    Value::String(s) if !s.is_empty() => s.clone(),
+                    _ => {
+                        if arr.len() > 5 {
+                            collect_web_error_codes(
+                                &Value::Array(arr[5..].to_vec()),
+                                &mut self.codes,
+                            );
                         }
+                        continue;
                     }
-                    continue;
                 };
 
-                for cap in served_model_re().captures_iter(payload_str) {
-                    if let Some(m) = cap.get(2) {
-                        self.served = m.as_str().to_string();
-                        self.served_id = cap
-                            .get(1)
-                            .map(|id| id.as_str().to_string())
-                            .unwrap_or_default();
-                    }
+                for cap in served_model_re().captures_iter(&payload) {
+                    self.served_id = cap.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+                    self.served = cap.get(2).map(|m| m.as_str().to_string()).unwrap_or_default();
                 }
                 if !self.expect.is_empty()
                     && !self.served.is_empty()
                     && !self.swap_logged
-                    && !self.served.eq_ignore_ascii_case(&self.expect)
+                    && self.served.to_lowercase() != self.expect.to_lowercase()
                 {
                     self.swap_logged = true;
-                    self.emit_status(format!(
+                    self.log(format!(
                         "⚠️ AuthGem: the Gemini app swapped {} for {} (this Google account cannot use {} right now); the answer comes from {}",
                         self.expect, self.served, self.expect, self.served
                     ));
                 }
 
-                let Ok(inner) = serde_json::from_str::<Value>(payload_str) else {
+                let Ok(inner) = serde_json::from_str::<Value>(&payload) else {
                     continue;
                 };
-                if let Some(inner_arr) = inner.as_array() {
-                    if let Some(obj) = inner_arr.first().and_then(|v| v.as_object()) {
-                        self.handle_status_obj(obj);
-                        continue;
+                let Some(inner_arr) = inner.as_array() else {
+                    continue;
+                };
+                if let Some(first) = inner_arr.first().filter(|v| v.is_object()) {
+                    self.status(first);
+                    continue;
+                }
+                match inner_arr.get(1).and_then(|v| v.get(0)) {
+                    Some(Value::String(s)) if !s.is_empty() => self.chat_id = s.clone(),
+                    Some(Value::Number(n)) if n.as_f64() != Some(0.0) => {
+                        self.chat_id = n.to_string()
                     }
-                    if let Some(cid) = inner_arr
-                        .get(1)
-                        .and_then(|v| v.get(0))
-                        .and_then(|v| v.as_str())
+                    _ => {}
+                }
+                if inner_arr.get(ANSWER_FAILED_SLOT) == Some(&Value::Bool(true)) {
+                    self.failed = true;
+                }
+                if let Some(part) = inner_arr.get(2) {
+                    self.status(part);
+                }
+                let thoughts = web_thoughts(&inner);
+                if let Some(log) = self.stream_log.as_mut() {
+                    log.summary(&thoughts);
+                }
+                if self.thinking.is_empty() && !thoughts.is_empty() {
+                    self.thinking = thoughts.clone();
+                    if let Some(cb) = self.on_delta.as_ref() {
+                        cb(StreamDelta::Thinking(thoughts));
+                    }
+                }
+
+                let Some(mut text) = inner
+                    .pointer("/4/0/1/0")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if card_content_re().is_match(&text) {
+                    // A card answer: the text slot holds only the card's link, the text is in slot 22.
+                    if let Some(card) = inner
+                        .pointer("/4/0/22/0")
+                        .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        self.chat_id = cid.to_string();
-                    }
-                    // PR #324: Slot 31 == true means the Gemini app marked this answer as failed
-                    // (canned error reply or cut-off partial answer).
-                    if inner_arr.get(ANSWER_FAILED_SLOT) == Some(&Value::Bool(true)) {
-                        self.failed = true;
-                    }
-                    if let Some(obj) = inner_arr.get(2).and_then(|v| v.as_object()) {
-                        self.handle_status_obj(obj);
+                        text = card.to_string();
                     }
                 }
-
-                if !self.summarized {
-                    let thoughts = extract_web_thoughts(&inner);
-                    if !thoughts.is_empty() {
-                        self.summarized = true;
-                        self.thinking = thoughts.clone();
-                        if let Some(cb) = self.on_delta.as_ref() {
-                            cb(StreamDelta::Thinking(thoughts));
-                        }
-                    }
-                }
-
-                let mut text_opt = inner
-                    .get(4)
-                    .and_then(|v| v.get(0))
-                    .and_then(|v| v.get(1))
-                    .and_then(|v| v.get(0))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-
-                if let Some(ref t) = text_opt {
-                    if card_content_re().is_match(t) {
-                        if let Some(card) = inner
-                            .get(4)
-                            .and_then(|v| v.get(0))
-                            .and_then(|v| v.get(22))
-                            .and_then(|v| v.get(0))
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            text_opt = Some(card.to_string());
-                        }
-                    }
-                }
-
-                if let Some(full) = text_opt {
-                    if full.len() >= self.text.len() {
-                        if full.starts_with(&self.text) && full.len() > self.seen_text_len {
-                            let delta = full[self.seen_text_len..].to_string();
-                            self.seen_text_len = full.len();
-                            if !delta.is_empty() {
-                                if let Some(cb) = self.on_delta.as_ref() {
-                                    cb(StreamDelta::Content(delta));
-                                }
-                            }
-                        } else {
-                            self.seen_text_len = full.len();
-                        }
-                        self.text = full;
+                if text.chars().count() >= self.text.chars().count() {
+                    self.text = text;
+                    if let Some(log) = self.stream_log.as_mut() {
+                        log.text(&self.text);
                     }
                 }
             }
         }
     }
 
+    /// The response, or the error the answer is: no answer (429 for a used-up usage limit), or a
+    /// failed answer, which is never kept as a translation (the chapter is retried or fails).
     pub fn finalize(self, label: &str) -> Result<CompletionResponse> {
-        if self.text.trim().is_empty() {
-            if self.codes.contains(&GEMINI_WEB_LIMIT_CODE) {
-                bail!("429 The Gemini app's usage limit for {label} is used up for now.");
+        if self.text.is_empty() {
+            if self
+                .codes
+                .iter()
+                .any(|c| GEMINI_WEB_LIMIT_CODES.contains(c))
+            {
+                return Err(api_error(format!(
+                    "429 The Gemini app's usage limit for {label} is used up for now."
+                )));
             }
             let detail = self
                 .codes
                 .first()
                 .map(|c| format!(" (error code {c})"))
                 .unwrap_or_default();
-            bail!("The Gemini app sent no answer{detail}.");
+            return Err(api_error(format!("The Gemini app sent no answer{detail}.")));
         }
         if self.failed {
-            // Never save a failed/canned/truncated Gemini app answer as a chapter translation!
+            // no counts in the text: the retry logic reads 400 / 429 in a message as HTTP codes
             let reply = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
             if reply.chars().count() <= CANNED_REPLY_MAX {
-                bail!(
+                return Err(api_error(format!(
                     "The Gemini app answered {label} with its error reply instead of a translation: \"{reply}\""
-                );
+                )));
             }
-            bail!(
+            return Err(api_error(format!(
                 "The Gemini app stopped {label}'s answer part way with an error; the partial translation was not kept."
-            );
+            )));
         }
-        let cleaned = clean_answer_text(&self.text);
-        if cleaned.trim().is_empty() {
-            bail!("The Gemini app sent an empty answer for {label}.");
-        }
-        let served_model = if !self.served.is_empty() {
-            self.served
-        } else {
+        let model = if self.served.is_empty() {
             label.to_string()
+        } else {
+            self.served.clone()
         };
         Ok(CompletionResponse {
-            text: cleaned,
+            text: clean_answer_text(&self.text),
             thinking_text: self.thinking,
-            model: served_model,
+            model,
             finish_reason: Some("stop".into()),
             was_streamed: true,
             ..Default::default()
@@ -674,7 +985,7 @@ impl WebAnswer {
 }
 
 // ---------------------------------------------------------------------------
-// In-page fetch() driver over Chrome CDP (matches Legacy `_JS_START` / `_JS_TAKE`)
+// The page: in-page fetch() jobs over Chrome CDP (Python `_JS_START` / `_JS_TAKE` / `_JS_ABORT`)
 // ---------------------------------------------------------------------------
 const JS_TOKENS: &str = r#"(() => {
   const w = window.WIZ_global_data || {};
@@ -725,6 +1036,111 @@ const JS_ABORT_TMPL: &str = r#"(() => {
   return true;
 })()"#;
 
+/// Whether another browser holds the profile (Chrome's lock: `SingletonLock` on Linux/macOS,
+/// `lockfile` on Windows).
+fn profile_in_use(profile: &Path) -> bool {
+    ["SingletonLock", "lockfile"]
+        .iter()
+        .any(|name| std::fs::symlink_metadata(profile.join(name)).is_ok())
+}
+
+fn browser_args(port: u16, profile: &Path, visible: bool) -> Vec<String> {
+    let mut args = vec![
+        format!("--remote-debugging-port={port}"),
+        format!("--user-data-dir={}", profile.display()),
+        "--remote-allow-origins=*".into(),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        // Remote debugging sets navigator.webdriver; Google treats such a browser as automated.
+        "--disable-blink-features=AutomationControlled".into(),
+        "--lang=en-US".into(),
+    ];
+    if visible {
+        args.push("--window-size=1100,820".into());
+    } else {
+        args.push("--disable-extensions".into());
+        args.push("--disable-dev-shm-usage".into());
+        args.push("--window-size=1280,900".into());
+        args.push("--headless=new".into());
+    }
+    args.push("about:blank".into());
+    if cfg!(target_os = "linux") {
+        args.insert(0, "--no-sandbox".into());
+    }
+    args
+}
+
+/// The browser of the Google Login profile and a page target of it. A request waits up to 2 minutes
+/// for a profile another process holds (`BROWSER_IN_USE` after that); the visible login says so at once.
+async fn launch_browser(
+    manifest: &ProviderManifest,
+    visible: bool,
+) -> Result<(BrowserProcess, CdpClient)> {
+    let binary = find_chromium().ok_or_else(|| web_error(WebErrorKind::Config, NEEDS_BROWSER))?;
+    let profile = authgem_profile_dir(manifest);
+    std::fs::create_dir_all(&profile)?;
+    let handoff_deadline = Instant::now()
+        + if visible {
+            Duration::ZERO
+        } else {
+            GOOGLE_PROFILE_HANDOFF_WAIT
+        };
+    loop {
+        let port = free_port()?;
+        let process = BrowserProcess::spawn(&binary, &browser_args(port, &profile, visible), &[])?;
+        match wait_for_cdp(port, Duration::from_secs(25)).await {
+            Ok(()) => {
+                let ws_url = create_page_target(port, "about:blank").await?;
+                let client = CdpClient::connect(&ws_url).await?;
+                return Ok((process, client));
+            }
+            Err(err) => {
+                drop(process);
+                if !profile_in_use(&profile) {
+                    return Err(err);
+                }
+                if Instant::now() >= handoff_deadline {
+                    return Err(web_error(WebErrorKind::Browser, BROWSER_IN_USE));
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
+/// Whether the profile's google.com cookies hold a signed-in session.
+async fn google_signed_in(client: &mut CdpClient) -> Result<bool> {
+    let cookies = client
+        .call(
+            "Network.getCookies",
+            json!({ "urls": ["https://www.google.com/"] }),
+        )
+        .await?;
+    Ok(cookies
+        .get("cookies")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter().any(|c| {
+                let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                let val = c.get("value").and_then(Value::as_str).unwrap_or("");
+                GOOGLE_SESSION_COOKIES.contains(&name) && !val.is_empty()
+            })
+        })
+        .unwrap_or(false))
+}
+
+async fn page_tokens(client: &mut CdpClient, timeout_ms: u64) -> Option<Value> {
+    let val = client.evaluate(JS_TOKENS, timeout_ms).await.ok()?;
+    val.as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object)
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// A signed-in gemini.google.com page with its tokens loaded.
 struct GeminiWebPage {
     _process: BrowserProcess,
     client: CdpClient,
@@ -736,43 +1152,17 @@ struct GeminiWebPage {
 
 impl GeminiWebPage {
     async fn open(manifest: &ProviderManifest) -> Result<Self> {
-        let binary = find_chromium().ok_or_else(|| {
-            anyhow!(
-                "AuthGem needs Chrome/Chromium/Edge installed. Install one or set GLOSSARION_BROWSER / CHROME_PATH."
-            )
-        })?;
-        let profile = authgem_profile_dir(manifest);
-        std::fs::create_dir_all(&profile)?;
-        let port = free_port()?;
-
-        let mut args = vec![
-            format!("--remote-debugging-port={port}"),
-            format!("--user-data-dir={}", profile.display()),
-            "--remote-allow-origins=*".into(),
-            "--no-first-run".into(),
-            "--no-default-browser-check".into(),
-            "--disable-extensions".into(),
-            "--disable-dev-shm-usage".into(),
-            "--disable-blink-features=AutomationControlled".into(),
-            "--lang=en-US".into(),
-            "--window-size=1280,900".into(),
-            "--headless=new".into(),
-            "about:blank".into(),
-        ];
-        if cfg!(target_os = "linux") {
-            args.insert(0, "--no-sandbox".into());
+        if !authgem_has_session(manifest) {
+            return Err(web_error(WebErrorKind::Auth, SIGN_IN_NEEDED));
         }
-
-        let process = BrowserProcess::spawn(&binary, &args, &[])?;
-        wait_for_cdp(port, Duration::from_secs(25)).await?;
-        let ws_url = create_page_target(port, "about:blank").await?;
-        let mut client = CdpClient::connect(&ws_url).await?;
+        let (process, mut client) = launch_browser(manifest, false).await?;
         let _ = client.call("Page.enable", json!({})).await;
         let _ = client.call("Runtime.enable", json!({})).await;
+        let _ = client.call("Network.enable", json!({})).await;
 
-        // Strip HeadlessChrome from UA before navigating to gemini.google.com
+        // Before the tab's first navigation: a headless browser names itself HeadlessChrome.
         if let Ok(ver) = client.call("Browser.getVersion", json!({})).await {
-            if let Some(ua) = ver.get("userAgent").and_then(|v| v.as_str()) {
+            if let Some(ua) = ver.get("userAgent").and_then(Value::as_str) {
                 if ua.contains("HeadlessChrome") {
                     let clean_ua = ua.replace("HeadlessChrome", "Chrome");
                     let _ = client
@@ -784,62 +1174,47 @@ impl GeminiWebPage {
                 }
             }
         }
+        if !google_signed_in(&mut client).await? {
+            mark_authgem_session(manifest, false, None);
+            return Err(web_error(WebErrorKind::Auth, SESSION_ENDED));
+        }
 
-        let _ = client
+        client
             .call("Page.navigate", json!({ "url": GEMINI_WEB_APP_URL }))
             .await?;
 
         let deadline = Instant::now() + GEMINI_WEB_LOAD_TIMEOUT;
         let mut info = Value::Null;
         while Instant::now() < deadline {
-            if let Ok(val) = client.evaluate(JS_TOKENS, 5_000).await {
-                if let Some(s) = val.as_str() {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(s) {
-                        // Issue #319 fix: ONLY a token on gemini.google.com counts (accounts.google.com carries its own WIZ token!)
-                        let done = {
-                            let host = parsed.get("host").and_then(|v| v.as_str()).unwrap_or("");
-                            let at = parsed.get("at").and_then(|v| v.as_str()).unwrap_or("");
-                            let ready = parsed.get("ready").and_then(|v| v.as_str()).unwrap_or("");
-                            let bl = parsed.get("bl").and_then(|v| v.as_str()).unwrap_or("");
-                            let on_app = host == GEMINI_WEB_HOST;
-                            (on_app && !at.is_empty())
-                                || (ready == "complete" && !host.is_empty() && !on_app)
-                                || (ready == "complete" && !bl.is_empty())
-                        };
-                        info = parsed;
-                        if done {
-                            break;
-                        }
-                    }
-                }
+            // None: a navigation replaced the page's script context
+            info = page_tokens(&mut client, 5_000).await.unwrap_or(Value::Null);
+            let host = field(&info, "host");
+            let ready = field(&info, "ready");
+            // Google's sign-in pages (accounts.google.com) carry a token of their own: only the app's counts
+            let on_app = host == GEMINI_WEB_HOST;
+            if on_app && !field(&info, "at").is_empty() {
+                break;
+            }
+            if ready == "complete" && !host.is_empty() && !on_app {
+                break; // sent to accounts.google.com: signed out
+            }
+            if ready == "complete" && !field(&info, "bl").is_empty() {
+                break; // the app loaded without a session token: signed out
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
-        let host = info.get("host").and_then(|v| v.as_str()).unwrap_or("");
-        let at = info.get("at").and_then(|v| v.as_str()).unwrap_or("");
-        if host != GEMINI_WEB_HOST || at.is_empty() {
+        if field(&info, "host") != GEMINI_WEB_HOST || field(&info, "at").is_empty() {
             mark_authgem_session(manifest, false, None);
-            bail!("{SESSION_ENDED}");
+            return Err(web_error(WebErrorKind::Auth, SESSION_ENDED));
         }
-        let bl = info
-            .get("bl")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let sid = info
-            .get("sid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
         let seed = (Utc::now().timestamp_subsec_nanos() as u64 % 90_000) + 10_000;
-
         Ok(Self {
             _process: process,
+            at: field(&info, "at").to_string(),
+            bl: field(&info, "bl").to_string(),
+            sid: field(&info, "sid").to_string(),
             client,
-            at: at.to_string(),
-            bl,
-            sid,
             reqid: seed,
         })
     }
@@ -859,6 +1234,7 @@ impl GeminiWebPage {
         ser.finish()
     }
 
+    /// POST from the page; the whole response text (`on_chunk` sees it as it arrives).
     async fn post_stream(
         &mut self,
         url: &str,
@@ -874,10 +1250,10 @@ impl GeminiWebPage {
         });
         let start_js = JS_START_TMPL.replace("__SPEC__", &spec.to_string());
         let job_id_val = self.client.evaluate(&start_js, 15_000).await?;
-        let job_id = job_id_val
-            .as_str()
-            .ok_or_else(|| anyhow!("AuthGem: failed to start in-page fetch job"))?
-            .to_string();
+        let job_id = match job_id_val {
+            Value::String(s) => s,
+            other => other.to_string(),
+        };
         let job_id_json = serde_json::to_string(&job_id)?;
         let take_js = JS_TAKE_TMPL.replace("__ID__", &job_id_json);
         let abort_js = JS_ABORT_TMPL.replace("__ID__", &job_id_json);
@@ -898,47 +1274,40 @@ impl GeminiWebPage {
                 .as_str()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or(Value::Null);
-            if state.get("gone").and_then(|v| v.as_bool()) == Some(true) || !state.is_object() {
-                bail!("The Gemini app page lost the request");
+            if !state.is_object() || state.get("gone").and_then(Value::as_bool) == Some(true) {
+                let _ = self.client.evaluate(&abort_js, 3_000).await;
+                return Err(api_error("The Gemini app page lost the request"));
             }
-            if let Some(chunk) = state.get("c").and_then(|v| v.as_str()) {
+            if let Some(chunk) = state.get("c").and_then(Value::as_str) {
                 if !chunk.is_empty() {
                     full.push_str(chunk);
                     on_chunk(chunk);
                 }
             }
-            let cur_status = state.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
-            if state.get("done").and_then(|v| v.as_bool()) == Some(true) {
-                let err = state.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            let cur_status = state.get("status").and_then(Value::as_i64).unwrap_or(0);
+            if state.get("done").and_then(Value::as_bool) == Some(true) {
+                let err = field(&state, "error");
                 if !err.is_empty() && cur_status == 0 {
-                    bail!("The Gemini app request failed: {err}");
+                    return Err(api_error(format!("The Gemini app request failed: {err}")));
                 }
                 status = cur_status;
                 break;
             }
             if Instant::now() > deadline {
                 let _ = self.client.evaluate(&abort_js, 3_000).await;
-                bail!(
+                return Err(api_error(format!(
                     "Gemini app timeout: no complete answer after {}s",
                     timeout.as_secs()
-                );
+                )));
             }
             tokio::time::sleep(Duration::from_millis(GEMINI_WEB_POLL_MS)).await;
         }
 
-        if status == 401 || status == 403 {
-            bail!("{SESSION_ENDED}");
-        }
-        if status == 429 {
-            bail!("429 Gemini app rate limit: too many requests");
-        }
-        if status >= 400 {
-            let preview: String = full.trim().chars().take(200).collect();
-            bail!("{status} Gemini app error: {preview}");
-        }
+        raise_for_web_status(status, &full)?;
         Ok(full)
     }
 
+    /// One batchexecute call from the page; its decoded payload (None when the app sent none).
     async fn rpc(&mut self, rpcid: &str, payload: &Value, timeout: Duration) -> Result<Option<Value>> {
         let freq = json!([[[rpcid, payload.to_string(), Value::Null, "generic"]]]).to_string();
         let body = url::form_urlencoded::Serializer::new(String::new())
@@ -954,25 +1323,12 @@ impl GeminiWebPage {
         let text = self
             .post_stream(&url, &body, headers, timeout, |_| {})
             .await?;
-        for frame in web_frames(&text) {
-            for item in frame {
-                if let Some(arr) = item.as_array() {
-                    if arr.len() > 2
-                        && arr[0].as_str() == Some("wrb.fr")
-                        && arr[1].as_str() == Some(rpcid)
-                    {
-                        if let Some(inner_s) = arr[2].as_str().filter(|s| !s.is_empty()) {
-                            return Ok(serde_json::from_str::<Value>(inner_s).ok());
-                        }
-                        return Ok(None);
-                    }
-                }
-            }
-        }
-        Ok(None)
+        Ok(rpc_payload(&text, rpcid)?)
     }
 
-    async fn load_models(&mut self) -> BTreeMap<String, (String, String)> {
+    /// The picker list, cached for 10 minutes; the known list when it cannot be read (a signed-out
+    /// page still fails the request).
+    async fn load_models(&mut self) -> Result<Vec<WebModel>> {
         if let Ok(guard) = web_models_cache().lock() {
             if !guard.models.is_empty()
                 && guard
@@ -980,19 +1336,27 @@ impl GeminiWebPage {
                     .map(|t| t.elapsed() < GEMINI_WEB_MODELS_TTL)
                     .unwrap_or(false)
             {
-                return guard.models.clone();
+                return Ok(guard.models.clone());
             }
         }
-        if let Ok(Some(payload)) = self
+        match self
             .rpc(RPC_LIST_MODELS, &json!([]), Duration::from_secs(30))
             .await
         {
-            let models = cache_web_models(&payload);
-            if !models.is_empty() {
-                return models;
+            Ok(Some(payload)) => {
+                let models = cache_web_models(&payload);
+                if !models.is_empty() {
+                    return Ok(models);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if web_error_kind(&err).map(|k| k != WebErrorKind::Api).unwrap_or(false) {
+                    return Err(err);
+                }
             }
         }
-        known_web_models()
+        Ok(known_web_models())
     }
 
     async fn delete_chat(&mut self, chat_id: &str) {
@@ -1005,152 +1369,144 @@ impl GeminiWebPage {
     }
 }
 
-/// Interactive Google Login for AuthGem (`authgem/`), including Issue #319's `_finish_gemini_app_sign_in`:
-/// opens a visible Chrome window on the dedicated profile, waits for Google sign-in cookies, then
-/// opens `gemini.google.com/app?hl=en` in the same window so the user can pick an account and
-/// Gemini's own WIZ session token (`SNlM0e`) is confirmed before saving the session.
-pub async fn authgem_login(manifest: &ProviderManifest) -> Result<String> {
-    let binary = find_chromium().ok_or_else(|| {
-        anyhow!(
-            "AuthGem login needs Chrome/Chromium/Edge installed. Install one or set GLOSSARION_BROWSER / CHROME_PATH."
-        )
-    })?;
-    let _guard = authgem_browser_lock().lock().await;
-    let profile = authgem_profile_dir(manifest);
-    std::fs::create_dir_all(&profile)?;
-    let port = free_port()?;
-
-    let mut args = vec![
-        format!("--remote-debugging-port={port}"),
-        format!("--user-data-dir={}", profile.display()),
-        "--remote-allow-origins=*".into(),
-        "--no-first-run".into(),
-        "--no-default-browser-check".into(),
-        "--disable-blink-features=AutomationControlled".into(),
-        "--lang=en-US".into(),
-        "--window-size=1100,820".into(),
-        "about:blank".into(),
-    ];
-    if cfg!(target_os = "linux") {
-        args.insert(0, "--no-sandbox".into());
+fn raise_for_web_status(status: i64, body: &str) -> Result<()> {
+    if status == 401 || status == 403 {
+        return Err(web_error(WebErrorKind::Auth, SESSION_ENDED));
     }
+    if status == 429 {
+        return Err(api_error("429 Gemini app rate limit: too many requests"));
+    }
+    if status >= 400 {
+        let preview: String = body.chars().take(300).collect::<String>();
+        let preview: String = preview.trim().chars().take(200).collect();
+        return Err(api_error(format!("{status} Gemini app error: {preview}")));
+    }
+    Ok(())
+}
 
-    let _process = BrowserProcess::spawn(&binary, &args, &[])?;
-    wait_for_cdp(port, Duration::from_secs(25)).await?;
-    let ws_url = create_page_target(port, "about:blank").await?;
-    let mut client = CdpClient::connect(&ws_url).await?;
+/// The decoded payload of a batchexecute response for `rpcid` (None when the app sent none).
+fn rpc_payload(text: &str, rpcid: &str) -> Result<Option<Value>> {
+    for frame in web_frames(text) {
+        for item in frame {
+            let Some(arr) = item.as_array() else {
+                continue;
+            };
+            if arr.len() > 2 && arr[0].as_str() == Some("wrb.fr") && arr[1].as_str() == Some(rpcid)
+            {
+                return match arr[2].as_str().filter(|s| !s.is_empty()) {
+                    Some(inner) => serde_json::from_str::<Value>(inner).map(Some).map_err(|e| {
+                        api_error(format!("The Gemini app sent an unreadable {rpcid} reply: {e}"))
+                    }),
+                    None => Ok(None),
+                };
+            }
+        }
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Google Login
+// ---------------------------------------------------------------------------
+
+/// After the google.com cookies appear: let Google's redirects finish, then open the Gemini app in
+/// the same window so gemini.google.com gets its own sign-in cookie while the user can still answer
+/// an account chooser (issue 319). True when the app did not open signed in (the login warns).
+async fn finish_gemini_app_sign_in(client: &mut CdpClient, deadline: Instant) -> bool {
+    let settle = deadline.min(Instant::now() + Duration::from_secs(30));
+    while Instant::now() < settle {
+        // CheckCookie -> SetSID -> the continue page
+        if let Some(state) = page_tokens(client, 3_000).await {
+            let host = field(&state, "host");
+            if field(&state, "ready") == "complete" && !host.is_empty() && host != "accounts.google.com"
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if client
+        .call("Page.navigate", json!({ "url": GEMINI_WEB_APP_URL }))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut loaded_without_token: Option<Instant> = None;
+    let mut last_answer = Instant::now();
+    while Instant::now() < deadline {
+        let state = page_tokens(client, 3_000).await;
+        if state.is_some() {
+            last_answer = Instant::now();
+        } else if last_answer.elapsed() >= GEMINI_APP_SETTLE {
+            break; // the window was closed
+        }
+        let state = state.unwrap_or(Value::Null);
+        if field(&state, "host") == GEMINI_WEB_HOST && field(&state, "ready") == "complete" {
+            if !field(&state, "at").is_empty() {
+                return false;
+            }
+            if !field(&state, "bl").is_empty() {
+                let since = loaded_without_token.get_or_insert_with(Instant::now);
+                if since.elapsed() >= GEMINI_APP_SETTLE {
+                    break;
+                }
+            }
+        } else {
+            loaded_without_token = None;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    true
+}
+
+/// Google Login for authgem/: opens a visible window of the profile on Google's sign-in page, waits
+/// until the user signed in there (5 minutes), saves the session, then opens the Gemini app in the
+/// same window to finish its sign-in. Returns the message to show: saved, or saved with a warning
+/// when the Gemini app did not open signed in.
+pub async fn authgem_login(manifest: &ProviderManifest) -> Result<String> {
+    let _guard = authgem_browser_lock().lock().await;
+    let (_process, mut client) = launch_browser(manifest, true).await?;
     let _ = client.call("Network.enable", json!({})).await;
     let _ = client.call("Page.enable", json!({})).await;
     let _ = client.call("Runtime.enable", json!({})).await;
 
-    // Clear stale cookies so an expired Google session doesn't trick the cookie check
+    // A session Google ended keeps its cookies: without this the cookie check below would pass at
+    // once and "save" the dead session. The profile holds nothing but this Google sign-in.
     let _ = client.call("Network.clearBrowserCookies", json!({})).await;
-    let _ = client
+    client
         .call("Page.navigate", json!({ "url": GOOGLE_SIGN_IN_URL }))
         .await?;
 
-    let deadline = Instant::now() + Duration::from_secs(300);
-    // 1. Wait until Google session cookies appear
+    let deadline = Instant::now() + GOOGLE_LOGIN_TIMEOUT;
     loop {
-        if Instant::now() >= deadline {
-            bail!("Google sign-in timed out. Click Sign in again.");
-        }
-        let cookies = client
-            .call(
-                "Network.getCookies",
-                json!({ "urls": ["https://www.google.com/", "https://gemini.google.com/"] }),
-            )
-            .await
-            .map_err(|_| anyhow!("The Google sign-in window was closed before sign-in finished."))?;
-        let signed_in = cookies
-            .get("cookies")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter().any(|c| {
-                    let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    let val = c.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                    GOOGLE_SESSION_COOKIES.contains(&name) && !val.is_empty()
-                })
-            })
-            .unwrap_or(false);
-        if signed_in {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    // 2. Issue #319 fix: wait for accounts.google.com redirects to settle, then navigate the same
-    // visible window to gemini.google.com/app?hl=en until Gemini's own WIZ SNlM0e token appears.
-    let settle_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
-    while Instant::now() < settle_deadline {
-        if let Ok(val) = client.evaluate(JS_TOKENS, 3_000).await {
-            if let Some(parsed) = val.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
-                let host = parsed.get("host").and_then(|v| v.as_str()).unwrap_or("");
-                let ready = parsed.get("ready").and_then(|v| v.as_str()).unwrap_or("");
-                if ready == "complete" && !host.is_empty() && host != "accounts.google.com" {
-                    break;
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    let _ = client
-        .call("Page.navigate", json!({ "url": GEMINI_WEB_APP_URL }))
-        .await;
-
-    let mut loaded_without_token: Option<Instant> = None;
-    let mut last_answer = Instant::now();
-    let mut confirmed_app_token = false;
-    while Instant::now() < deadline {
-        match client.evaluate(JS_TOKENS, 3_000).await {
-            Ok(val) => {
-                if let Some(parsed) =
-                    val.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
-                {
-                    last_answer = Instant::now();
-                    let host = parsed.get("host").and_then(|v| v.as_str()).unwrap_or("");
-                    let ready = parsed.get("ready").and_then(|v| v.as_str()).unwrap_or("");
-                    let at = parsed.get("at").and_then(|v| v.as_str()).unwrap_or("");
-                    let bl = parsed.get("bl").and_then(|v| v.as_str()).unwrap_or("");
-                    if host == GEMINI_WEB_HOST && ready == "complete" {
-                        if !at.is_empty() {
-                            confirmed_app_token = true;
-                            break;
-                        }
-                        if !bl.is_empty() {
-                            let since = loaded_without_token.get_or_insert_with(Instant::now);
-                            if since.elapsed() >= Duration::from_secs(GEMINI_APP_SETTLE_SECS) {
-                                break;
-                            }
-                        }
-                    } else {
-                        loaded_without_token = None;
-                    }
-                }
-            }
+        match google_signed_in(&mut client).await {
+            Ok(true) => break,
+            Ok(false) => {}
             Err(_) => {
-                if last_answer.elapsed() >= Duration::from_secs(GEMINI_APP_SETTLE_SECS) {
-                    break;
-                }
+                return Err(web_error(
+                    WebErrorKind::Auth,
+                    "The Google sign-in window was closed before the sign-in finished.",
+                ))
             }
+        }
+        if Instant::now() >= deadline {
+            return Err(web_error(
+                WebErrorKind::Auth,
+                "Google sign-in timed out. Select Google Login and try again.",
+            ));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-
-    if !confirmed_app_token {
-        bail!(
-            "Gemini app did not finish signing in (missing gemini.google.com session token). Please sign in again and complete any Google account chooser."
-        );
-    }
-
     mark_authgem_session(manifest, true, Some("Google Gemini Web".into()));
     reset_web_session_cache();
-    // Let Chrome flush session cookies to disk before closing
+    let warn = finish_gemini_app_sign_in(&mut client, deadline).await;
+    // let the browser write the session cookies before it closes
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    Ok("Signed in to Google Gemini Web".into())
+    Ok((if warn { LOGIN_APP_NOT_SIGNED_IN } else { LOGIN_SAVED }).to_string())
 }
 
+/// Forget the saved Google session: the marker, and the profile with its cookies.
 pub async fn authgem_logout(manifest: &ProviderManifest) -> Result<()> {
     mark_authgem_session(manifest, false, None);
     reset_web_session_cache();
@@ -1162,31 +1518,14 @@ pub async fn authgem_logout(manifest: &ProviderManifest) -> Result<()> {
     Ok(())
 }
 
-fn messages_to_prompt(req: &CompletionRequest) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if !req.system_prompt.trim().is_empty() {
-        parts.push(req.system_prompt.trim().to_string());
+// ---------------------------------------------------------------------------
+// The provider
+// ---------------------------------------------------------------------------
+
+fn emit_status(on_delta: &Option<StreamCallback>, msg: String) {
+    if let Some(cb) = on_delta.as_ref() {
+        cb(StreamDelta::Status(msg));
     }
-    let non_sys: Vec<&ChatMessage> = req
-        .messages
-        .iter()
-        .filter(|m| !m.content.trim().is_empty())
-        .collect();
-    if non_sys.len() == 1 && parts.is_empty() {
-        return non_sys[0].content.trim().to_string();
-    }
-    for m in non_sys {
-        let role = m.role.trim();
-        let body = m.content.trim();
-        if role.eq_ignore_ascii_case("system") {
-            parts.push(body.to_string());
-        } else if parts.is_empty() && req.messages.len() == 1 {
-            parts.push(body.to_string());
-        } else {
-            parts.push(format!("[{role}]\n{body}"));
-        }
-    }
-    parts.join("\n\n")
 }
 
 pub struct AuthGemAdapter {
@@ -1194,56 +1533,68 @@ pub struct AuthGemAdapter {
 }
 
 impl AuthGemAdapter {
+    /// One authgem/ request on gemini.google.com (Python `send_chat_completion_web`).
     async fn complete_inner(
         &self,
         req: CompletionRequest,
         on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
-        if !authgem_has_session(&self.manifest) {
-            bail!("{SIGN_IN_NEEDED}");
-        }
-        let prompt = messages_to_prompt(&req);
-        if prompt.trim().is_empty() {
-            bail!("AuthGem: empty prompt");
-        }
-        let (thinking_name, thinking_code) = resolve_web_thinking_level(&req);
-        let timeout = Duration::from_secs(req.read_timeout_secs.unwrap_or(300).clamp(30, 900));
+        let actual_model = {
+            let name = request_model_name(&req.model);
+            if name.is_empty() {
+                DEFAULT_WEB_MODEL.to_string()
+            } else {
+                name
+            }
+        };
+        emit_status(
+            &on_delta,
+            format!("🔐 AuthGem: Sending request via the Gemini app (model={actual_model})"),
+        );
+        let prompt = build_prompt(&req)?;
+        let timeout = Duration::from_secs(req.read_timeout_secs.unwrap_or(300));
+        let started = Instant::now();
 
         let _guard = authgem_browser_lock().lock().await;
-        if let Some(cb) = on_delta.as_ref() {
-            cb(StreamDelta::Status(
-                "🌐 AuthGem: opening signed-in gemini.google.com session…".into(),
-            ));
-        }
         let mut page = GeminiWebPage::open(&self.manifest).await?;
-        let models = page.load_models().await;
-        let (slug, model_id, label) = resolve_web_model(&models, &req.model)?;
-
-        if let Some(cb) = on_delta.as_ref() {
-            let cap_level = format!(
-                "{}{}",
-                thinking_name[..1].to_ascii_uppercase(),
-                &thinking_name[1..]
+        let models = page.load_models().await?;
+        let model = resolve_web_model(&models, &actual_model)?;
+        let thinking = web_thinking_level(&req);
+        let level = format!("{}{}", thinking[..1].to_ascii_uppercase(), &thinking[1..]);
+        if model.name == DEFAULT_WEB_MODEL {
+            emit_status(
+                &on_delta,
+                format!(
+                    "🧠 AuthGem: {} · thinking level {level} (when Auto picks a thinking model)",
+                    model.label
+                ),
             );
-            cb(StreamDelta::Status(format!(
-                "🧠 AuthGem: {label} · thinking level {cap_level}"
-            )));
+        } else {
+            emit_status(
+                &on_delta,
+                format!("🧠 AuthGem: {} · thinking level {level}", model.label),
+            );
         }
 
-        // Build StreamGenerate payload (slot 80 = thinking level code, matching Legacy v9.15.29)
         let mut inner: Vec<Value> = vec![
             json!([prompt, 0, Value::Null, Value::Null, Value::Null, Value::Null, 0]),
             json!(["en"]),
             json!(["", "", "", Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, ""]),
         ];
-        while inner.len() <= GEMINI_WEB_THINKING_SLOT {
-            inner.push(Value::Null);
-        }
-        inner[GEMINI_WEB_THINKING_SLOT] = json!(thinking_code);
-
-        let model_hdr =
-            json!([1, Value::Null, Value::Null, Value::Null, model_id, Value::Null, Value::Null, 0, [4]])
-                .to_string();
+        inner.resize(GEMINI_WEB_THINKING_SLOT + 1, Value::Null);
+        inner[GEMINI_WEB_THINKING_SLOT] = json!(web_thinking_code(thinking));
+        let model_hdr = json!([
+            1,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            model.id,
+            Value::Null,
+            Value::Null,
+            0,
+            [4]
+        ])
+        .to_string();
         let headers = json!({
             "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
             "X-Same-Domain": "1",
@@ -1254,72 +1605,68 @@ impl AuthGemAdapter {
             .append_pair("at", &page.at)
             .append_pair("f.req", &freq)
             .finish();
-        let q = page.next_query(&[]);
-        let url = format!("{GEMINI_WEB_ORIGIN}{GEMINI_WEB_STREAM_PATH}?{q}");
+        let url = format!(
+            "{GEMINI_WEB_ORIGIN}{GEMINI_WEB_STREAM_PATH}?{}",
+            page.next_query(&[])
+        );
 
-        let expect = if slug == DEFAULT_WEB_MODEL {
+        let expect = if model.name == DEFAULT_WEB_MODEL {
             String::new()
         } else {
-            label.clone()
+            model.label.clone()
         };
-        let mut answer = WebAnswer::new(expect, on_delta.clone());
+        let stream_log = WebStreamLog::new(on_delta.clone(), req.stream);
+        let mut answer = WebAnswer::new(expect, Some(stream_log), on_delta.clone());
+        answer.waiting();
         let post_res = page
-            .post_stream(&url, &body, headers, timeout, |chunk| {
-                answer.feed(chunk);
-            })
+            .post_stream(&url, &body, headers, timeout, |chunk| answer.feed(chunk))
             .await;
-        answer.finish();
+        answer.close();
+        // the chat goes from the account's history, also when the request failed part way
         let chat_id = answer.chat_id.clone();
         page.delete_chat(&chat_id).await;
         post_res?;
+        drop(page);
 
+        let elapsed = started.elapsed().as_secs_f64();
         // The Gemini app may answer with another model than the one asked for: report the one that
         // answered as `authgem/<name>`, so the chapter / glossary rows record it.
         let served = served_web_model(&models, &answer.served_id, &answer.served);
-        let mut resp = answer.finalize(&label)?;
-        if !served.is_empty() && served != format!("authgem/{slug}") {
+        let served_label = if answer.served.is_empty() {
+            model.label.clone()
+        } else {
+            answer.served.clone()
+        };
+        let mut resp = answer.finalize(&model.label)?;
+        emit_status(
+            &on_delta,
+            format!(
+                "📡 AuthGem: {served_label} answered in {elapsed:.1}s ({} chars)",
+                resp.text.chars().count()
+            ),
+        );
+        if !served.is_empty() && served != format!("authgem/{}", model.name) {
             resp.model = served;
         }
         Ok(resp)
     }
-}
 
-#[async_trait]
-impl ModelProvider for AuthGemAdapter {
-    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
-        self.complete_inner(req, None).await
-    }
-
-    async fn complete_stream(
-        &self,
-        req: CompletionRequest,
-        on_delta: Option<StreamCallback>,
-    ) -> Result<CompletionResponse> {
-        self.complete_inner(req, on_delta).await
-    }
-
-    async fn list_models(
-        &self,
-        _api_key: &str,
-        _base_url_override: Option<&str>,
-    ) -> Result<Vec<ModelEntry>> {
-        if !authgem_has_session(&self.manifest) {
-            bail!("{SIGN_IN_NEEDED}");
-        }
+    /// authgem/ model names the signed-in account's Gemini picker offers (Python `fetch_web_models`).
+    async fn list_models_inner(&self) -> Result<Vec<ModelEntry>> {
         let _guard = authgem_browser_lock().lock().await;
         let mut page = GeminiWebPage::open(&self.manifest).await?;
         let payload = page
             .rpc(RPC_LIST_MODELS, &json!([]), Duration::from_secs(30))
-            .await?
-            .ok_or_else(|| anyhow!("The Gemini app sent no model list."))?;
-        let models = cache_web_models(&payload);
+            .await?;
+        drop(page);
+        let models = payload.as_ref().map(cache_web_models).unwrap_or_default();
         if models.is_empty() {
-            bail!("The Gemini app sent no model list.");
+            return Err(api_error("The Gemini app sent no model list."));
         }
         Ok(models
-            .into_keys()
-            .map(|slug| ModelEntry {
-                id: format!("authgem/{slug}"),
+            .into_iter()
+            .map(|m| ModelEntry {
+                id: format!("authgem/{}", m.name),
                 provider: self.manifest.id.clone(),
                 polled: true,
             })
@@ -1327,102 +1674,156 @@ impl ModelProvider for AuthGemAdapter {
     }
 }
 
+#[async_trait]
+impl ModelProvider for AuthGemAdapter {
+    async fn complete(&self, req: CompletionRequest) -> Result<CompletionResponse> {
+        self.complete_inner(req, None).await.map_err(as_web_error)
+    }
+
+    async fn complete_stream(
+        &self,
+        req: CompletionRequest,
+        on_delta: Option<StreamCallback>,
+    ) -> Result<CompletionResponse> {
+        self.complete_inner(req, on_delta)
+            .await
+            .map_err(as_web_error)
+    }
+
+    async fn list_models(
+        &self,
+        _api_key: &str,
+        _base_url_override: Option<&str>,
+    ) -> Result<Vec<ModelEntry>> {
+        self.list_models_inner().await.map_err(as_web_error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::ChatMessage;
+    use std::sync::Arc;
+
+    /// A StreamGenerate frame line carrying `inner` (a JSON array) as the answer payload.
+    fn answer_frame(inner: &Value) -> String {
+        json!([["wrb.fr", null, inner.to_string()]]).to_string()
+    }
+
+    /// A recorded-style StreamGenerate response: the `)]}'` guard, length lines and frames.
+    fn recorded_response(frames: &[String]) -> String {
+        let mut out = String::from(")]}'\n\n");
+        for frame in frames {
+            out.push_str(&format!("{}\n{frame}\n", frame.len()));
+        }
+        out.push_str("27\n[[\"di\",312],[\"af.httprm\",311,\"-1\",9]]\n");
+        out
+    }
+
+    fn collector() -> (StreamCallback, Arc<Mutex<Vec<StreamDelta>>>) {
+        let seen: Arc<Mutex<Vec<StreamDelta>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let cb: StreamCallback = Arc::new(move |d: StreamDelta| sink.lock().unwrap().push(d));
+        (cb, seen)
+    }
+
+    fn statuses(seen: &Arc<Mutex<Vec<StreamDelta>>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::Status(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn contents(seen: &Arc<Mutex<Vec<StreamDelta>>>) -> String {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|d| match d {
+                StreamDelta::Content(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn candidate(text: &str) -> Value {
+        json!([["rc_1", [text]]])
+    }
 
     #[test]
-    fn picker_poll_includes_4_neon_and_leaves_locked_4_carbon_out() {
+    fn picker_poll_keeps_every_row_in_order_and_leaves_locked_4_carbon_out() {
         // Real picker shape: Auto, 4 Hydrogen, and 4 Neon (with mode string "Neon4p0" in slot 8).
         // Locked 4 Carbon is absent from the picker payload.
         let payload = json!([
             [
                 ["8c46e95b1a07cecc", "auto", "Auto", null, null, null, null, null, "", "Auto"],
-                ["56fdd199312815e2", "h4", "4 Hydrogen", null, null, null, null, null, "", "4 Hydrogen"],
-                ["e6fa609c3fa255c0", "n4", "4 Neon", null, null, null, null, null, "Neon4p0", "4 Neon"]
+                ["e6fa609c3fa255c0", "n4", "4 Neon", null, null, null, null, null, "Neon4p0", "4 Neon"],
+                ["56fdd199312815e2", "h4", "4 Hydrogen", null, null, null, null, null, "", ""]
             ]
         ]);
         let parsed = parse_web_models(&payload);
-        assert!(parsed.contains_key("auto"));
-        assert!(parsed.contains_key("gemini-4-hydrogen"));
-        assert!(
-            parsed.contains_key("gemini-4-neon"),
-            "4 Neon mode must be included by model poll"
-        );
-        assert_eq!(parsed["gemini-4-neon"].0, "e6fa609c3fa255c0");
-        assert!(
-            !parsed.contains_key("gemini-4-carbon"),
-            "locked 4 Carbon not in picker must stay absent"
-        );
+        let names: Vec<&str> = parsed.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["auto", "gemini-4-neon", "gemini-4-hydrogen"]);
+        assert_eq!(parsed[1].id, "e6fa609c3fa255c0");
+        assert_eq!(parsed[1].label, "4 Neon");
+        // an empty last slot: the label in slot 2
+        assert_eq!(parsed[2].label, "4 Hydrogen");
+        assert!(!names.contains(&"gemini-4-carbon"));
+        // one hex row alone is not a picker list
+        assert!(parse_web_models(&json!([["8c46e95b1a07cecc", "a", "Auto", "Auto"]])).is_empty());
     }
 
     #[test]
-    fn slot_31_canned_error_and_partial_answers_become_errors() {
-        // 1. Canned error reply flagged at slot 31
-        let mut inner = vec![Value::Null; 32];
-        inner[1] = json!(["c_12345"]);
-        inner[4] = json!([[
-            "rc_1",
-            ["I seem to be encountering an error. Can I try something else for you?"]
-        ]]);
-        inner[31] = Value::Bool(true);
-        let frame = json!([["wrb.fr", null, Value::Array(inner).to_string()]]).to_string();
-
-        let mut ans = WebAnswer::new("4 Neon".into(), None);
-        ans.feed(&format!(")]}}'\n{frame}\n"));
-        ans.finish();
-        assert!(ans.failed);
-        let err = ans.finalize("4 Neon").unwrap_err().to_string();
-        assert!(err.contains("error reply instead of a translation"));
-        assert!(err.contains("I seem to be encountering an error"));
-
-        // 2. Partial translation (> 300 chars) cut off with slot 31 = true
-        let mut inner2 = vec![Value::Null; 32];
-        let partial = "Translated paragraph text. ".repeat(20);
-        inner2[4] = json!([["rc_1", [partial]]]);
-        inner2[31] = Value::Bool(true);
-        let frame2 = json!([["wrb.fr", null, Value::Array(inner2).to_string()]]).to_string();
-
-        let mut ans2 = WebAnswer::new("4 Neon".into(), None);
-        ans2.feed(&format!("{frame2}\n"));
-        ans2.finish();
-        let err2 = ans2.finalize("4 Neon").unwrap_err().to_string();
-        assert!(err2.contains("part way with an error"));
-        assert!(err2.contains("not kept"));
+    fn rpc_payload_decodes_the_named_rpc_only() {
+        let inner = json!([[["8c46e95b1a07cecc", "a", "Auto", "Auto"]]]).to_string();
+        let text = format!(
+            ")]}}'\n\n99\n{}\n{}\n",
+            json!([["wrb.fr", "other", "[1]"]]),
+            json!([["wrb.fr", "otAQ7b", inner, null, null, null, "generic"]])
+        );
+        assert_eq!(
+            rpc_payload(&text, "otAQ7b").unwrap(),
+            Some(json!([[["8c46e95b1a07cecc", "a", "Auto", "Auto"]]]))
+        );
+        assert_eq!(rpc_payload(")]}'\n[[\"wrb.fr\",\"GzXR5e\",null]]", "GzXR5e").unwrap(), None);
+        assert_eq!(rpc_payload("", "otAQ7b").unwrap(), None);
     }
 
     #[test]
-    fn streams_successful_4_neon_answer_and_cleans_citations_and_placeholders() {
-        let mut inner = vec![Value::Null; 32];
-        inner[1] = json!(["c_999"]);
-        inner[4] = json!([[
-            "rc_1",
-            ["<p>Hello world [cite: 1]</p>\n\nhttp://googleusercontent.com/lmdx_content/abc123\n"],
-            null, null, null, null, null, null, null, null,
-            null, null, null, null, null, null, null, null, null, null,
-            null, null, null, null, null, null, null, null, null, null,
-            null, null, null, null, null, null, null,
-            [["Thinking step one"]]
-        ]]);
-        let inner_str = format!(
-            "{} \"e6fa609c3fa255c0\",null,null,\"4 Neon\",true",
-            Value::Array(inner.clone())
-        );
-        // Valid JSON frame carrying served model tag inside a nested slot
-        inner[20] = json!(["e6fa609c3fa255c0", null, null, "4 Neon", true]);
-        let _ = inner_str;
-        let frame = json!([["wrb.fr", null, Value::Array(inner).to_string()]]).to_string();
+    fn model_names_and_resolution() {
+        assert_eq!(web_model_name("4 Neon"), "gemini-4-neon");
+        assert_eq!(web_model_name(" Auto "), "auto");
+        assert_eq!(web_model_name("3.5 Flash-Lite"), "gemini-3.5-flash-lite");
+        assert_eq!(web_model_name("gemini-4-neon"), "gemini-4-neon");
+        assert_eq!(web_model_name(""), "");
 
-        let mut ans = WebAnswer::new("4 Neon".into(), None);
-        ans.feed(&format!("{frame}\n"));
-        ans.finish();
-        assert!(!ans.failed);
-        assert_eq!(ans.chat_id, "c_999");
-        assert_eq!(ans.served, "4 Neon");
-        let resp = ans.finalize("4 Neon").unwrap();
-        assert_eq!(resp.model, "4 Neon");
-        assert_eq!(resp.text.trim(), "<p>Hello world </p>");
-        assert_eq!(resp.thinking_text, "Thinking step one");
+        assert_eq!(request_model_name("authgem/gemini-4-neon"), "gemini-4-neon");
+        assert_eq!(request_model_name("AuthGem2/gemini-4-neon"), "gemini-4-neon");
+        assert_eq!(request_model_name("authgem/"), "");
+        assert_eq!(request_model_name("gemini-4-hydrogen"), "gemini-4-hydrogen");
+        assert_eq!(request_model_name("authgem-vertex/x"), "authgem-vertex/x");
+
+        let live = vec![
+            WebModel::new("auto", "8c46e95b1a07cecc", "Auto"),
+            WebModel::new("gemini-4-neon", "e6fa609c3fa255c0", "4 Neon"),
+        ];
+        assert_eq!(resolve_web_model(&live, "").unwrap().name, "auto");
+        assert_eq!(resolve_web_model(&live, "gemini-4-neon").unwrap().label, "4 Neon");
+        // not in the picker but known: the known id
+        assert_eq!(
+            resolve_web_model(&live, "gemini-4-hydrogen").unwrap().id,
+            "56fdd199312815e2"
+        );
+        let err = resolve_web_model(&live, "gemini-9").unwrap_err();
+        assert_eq!(web_error_kind(&err), Some(WebErrorKind::Config));
+        assert_eq!(
+            err.to_string(),
+            "The Gemini app has no model 'gemini-9'. Available: authgem/auto, authgem/gemini-4-neon."
+        );
+        assert_eq!(authgem_error_retryable(&err), Some(false));
     }
 
     #[test]
@@ -1430,11 +1831,11 @@ mod tests {
         let models = known_web_models();
         // a known id: the picker's name, whatever the label says
         assert_eq!(
-            served_web_model(&models, "e6fa609c3fa255c0", "4 Neon"),
+            served_web_model(&models, "e6fa609c3fa255c0", "Neon"),
             "authgem/gemini-4-neon"
         );
         assert_eq!(
-            served_web_model(&BTreeMap::new(), "56fdd199312815e2", "Hydrogen"),
+            served_web_model(&[], "56fdd199312815e2", "Hydrogen"),
             "authgem/gemini-4-hydrogen"
         );
         // an id outside the picker (the model the app swaps in): its label as a name
@@ -1443,28 +1844,325 @@ mod tests {
             "authgem/gemini-3.5-flash-lite"
         );
         assert_eq!(served_web_model(&models, "", ""), "");
+    }
 
+    #[test]
+    fn swapped_model_is_logged_once_and_reported() {
+        let (cb, seen) = collector();
         let mut inner = vec![Value::Null; 32];
-        inner[4] = json!([["rc_1", ["<p>Hi</p>"]]]);
+        inner[1] = json!(["c_1", "r_1"]);
+        inner[4] = candidate("<p>Hi</p>");
         inner[20] = json!(["0123456789abcdef", null, null, "3.5 Flash-Lite", true]);
-        let frame = json!([["wrb.fr", null, Value::Array(inner).to_string()]]).to_string();
-        let mut ans = WebAnswer::new("4 Neon".into(), None);
-        ans.feed(&format!("{frame}\n"));
-        ans.finish();
+        let frame = answer_frame(&Value::Array(inner));
+        let mut ans = WebAnswer::new("4 Neon".into(), None, Some(cb));
+        ans.feed(&recorded_response(&[frame.clone(), frame]));
+        ans.close();
         assert_eq!(ans.served_id, "0123456789abcdef");
         assert_eq!(ans.served, "3.5 Flash-Lite");
+        let swaps: Vec<String> = statuses(&seen)
+            .into_iter()
+            .filter(|s| s.contains("swapped"))
+            .collect();
+        assert_eq!(
+            swaps,
+            ["⚠️ AuthGem: the Gemini app swapped 4 Neon for 3.5 Flash-Lite (this Google account cannot use 4 Neon right now); the answer comes from 3.5 Flash-Lite"]
+        );
+        let resp = ans.finalize("4 Neon").unwrap();
+        assert_eq!(resp.model, "3.5 Flash-Lite");
+        // Auto asks for no model in particular: nothing is logged
+        let mut inner = vec![Value::Null; 32];
+        inner[4] = candidate("<p>Hi</p>");
+        inner[20] = json!(["56fdd199312815e2", null, null, "4 Hydrogen", false]);
+        let (cb, seen) = collector();
+        let mut ans = WebAnswer::new(String::new(), None, Some(cb));
+        ans.feed(&format!("{}\n", answer_frame(&Value::Array(inner))));
+        ans.close();
+        assert_eq!(ans.served, "4 Hydrogen");
+        assert!(statuses(&seen).is_empty());
+    }
+
+    #[test]
+    fn slot_31_canned_error_and_partial_answers_become_errors() {
+        // 1. Canned error reply flagged at slot 31
+        let mut inner = vec![Value::Null; 32];
+        inner[1] = json!(["c_12345"]);
+        inner[4] = candidate("I seem to be encountering an error. Can I try something else for you?");
+        inner[31] = Value::Bool(true);
+        let mut ans = WebAnswer::new("4 Neon".into(), None, None);
+        ans.feed(&recorded_response(&[answer_frame(&Value::Array(inner))]));
+        ans.close();
+        assert!(ans.failed);
+        assert_eq!(ans.chat_id, "c_12345");
+        let err = ans.finalize("4 Neon").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "The Gemini app answered 4 Neon with its error reply instead of a translation: \"I seem to be encountering an error. Can I try something else for you?\""
+        );
+        assert_eq!(authgem_error_retryable(&err), Some(true));
+
+        // 2. Partial translation (> 300 chars) cut off with slot 31 = true
+        let mut inner2 = vec![Value::Null; 32];
+        inner2[4] = candidate(&"Translated paragraph text. ".repeat(20));
+        inner2[31] = Value::Bool(true);
+        let mut ans2 = WebAnswer::new("4 Neon".into(), None, None);
+        ans2.feed(&format!("{}\n", answer_frame(&Value::Array(inner2))));
+        ans2.close();
+        let err2 = ans2.finalize("4 Neon").unwrap_err().to_string();
+        assert_eq!(
+            err2,
+            "The Gemini app stopped 4 Neon's answer part way with an error; the partial translation was not kept."
+        );
+
+        // 3. slot 31 false (or absent) is a finished answer
+        let mut inner3 = vec![Value::Null; 32];
+        inner3[4] = candidate("<p>Done</p>");
+        inner3[31] = Value::Bool(false);
+        let mut ans3 = WebAnswer::new(String::new(), None, None);
+        ans3.feed(&format!("{}\n", answer_frame(&Value::Array(inner3))));
+        ans3.close();
+        assert!(!ans3.failed);
+        assert_eq!(ans3.finalize("Auto").unwrap().text, "<p>Done</p>");
+    }
+
+    #[test]
+    fn limit_codes_become_429_and_other_codes_are_quoted() {
+        // an error frame: no payload, the codes after slot 5
+        let limit = json!([["wrb.fr", null, null, null, null, [4, null, null, [[1037]]]]]).to_string();
+        let mut ans = WebAnswer::new("4 Neon".into(), None, None);
+        ans.feed(&recorded_response(&[limit]));
+        ans.close();
+        assert_eq!(ans.codes, [1037]);
+        let err = ans.finalize("4 Neon").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "429 The Gemini app's usage limit for 4 Neon is used up for now."
+        );
+        assert_eq!(authgem_error_retryable(&err), Some(true));
+
+        let other = json!([["wrb.fr", null, "", null, null, 1013]]).to_string();
+        let mut ans = WebAnswer::new(String::new(), None, None);
+        ans.feed(&format!("{other}\n"));
+        ans.close();
+        assert_eq!(
+            ans.finalize("Auto").unwrap_err().to_string(),
+            "The Gemini app sent no answer (error code 1013)."
+        );
+        let mut ans = WebAnswer::new(String::new(), None, None);
+        ans.close();
+        assert_eq!(
+            ans.finalize("Auto").unwrap_err().to_string(),
+            "The Gemini app sent no answer."
+        );
+    }
+
+    #[test]
+    fn streams_a_thinking_answer_like_the_python_log() {
+        let (cb, seen) = collector();
+        let log = WebStreamLog::new(Some(cb.clone()), true);
+        let mut ans = WebAnswer::new("4 Neon".into(), Some(log), Some(cb));
+        ans.waiting();
+
+        let keepalive = answer_frame(&json!([{"37": [1]}]));
+        let headline = answer_frame(&json!([null, null, {"7": [null, ["Translating Korean to English"]]}]));
+        let mut first = vec![Value::Null; 32];
+        first[1] = json!(["c_999", "r_1"]);
+        first[4] = json!([[
+            "rc_1",
+            ["<p>Hello world [cite: 1]</p><p>Sec"],
+            null, null, null, null, null, null, null, null,
+            null, null, null, null, null, null, null, null, null, null,
+            null, null, null, null, null, null, null, null, null, null,
+            null, null, null, null, null, null, null,
+            [["Thinking step one", "Step two"]]
+        ]]);
+        first[20] = json!(["e6fa609c3fa255c0", null, null, "4 Neon", true]);
+        let mut second = first.clone();
+        second[4] = candidate(
+            "<p>Hello world [cite: 1]</p><p>Second</p>\n\nhttp://googleusercontent.com/lmdx_content/abc123\n",
+        );
+        // the stream arrives in pieces that split frame lines
+        let body = recorded_response(&[
+            keepalive.clone(),
+            headline.clone(),
+            headline,
+            answer_frame(&Value::Array(first)),
+            answer_frame(&Value::Array(second)),
+        ]);
+        let (a, b) = body.split_at(body.len() / 2);
+        ans.feed(a);
+        ans.feed(b);
+        ans.close();
+
+        assert!(!ans.failed);
+        assert_eq!(ans.chat_id, "c_999");
+        assert_eq!(ans.thinking, "Thinking step one\n\nStep two");
+        let log_lines = statuses(&seen);
+        assert_eq!(log_lines[0], "🧠 [authgem] Thinking...");
+        assert!(log_lines[1].starts_with("    … still thinking ("));
+        // the headline is logged once
+        assert_eq!(
+            log_lines.iter().filter(|l| *l == "    **Translating Korean to English**").count(),
+            1
+        );
+        let summary_at = log_lines.iter().position(|l| l == "    Thinking step one").unwrap();
+        assert_eq!(log_lines[summary_at + 1], "    Step two");
+        assert!(log_lines.iter().any(|l| l.starts_with("🧠 [authgem] Thinking complete (")));
+        assert!(log_lines.contains(&"─".repeat(50)));
+        assert!(log_lines.contains(&"📡 Text streaming...".to_string()));
+        // the answer streams line by line, placeholder links left out
+        assert_eq!(
+            contents(&seen),
+            "<p>Hello world [cite: 1]</p>\n<p>Second</p>\n"
+        );
+
+        let resp = ans.finalize("4 Neon").unwrap();
+        assert_eq!(resp.model, "4 Neon");
+        assert_eq!(resp.text, "<p>Hello world </p><p>Second</p>\n");
+        assert_eq!(resp.thinking_text, "Thinking step one\n\nStep two");
+    }
+
+    #[test]
+    fn stream_log_stays_quiet_with_streaming_off_and_after_the_answer_starts() {
+        let (cb, seen) = collector();
+        let mut log = WebStreamLog::new(Some(cb), false);
+        log.waiting();
+        log.heartbeat();
+        log.text("<p>a</p>");
+        log.finish();
+        assert!(seen.lock().unwrap().is_empty());
+
+        let (cb, seen) = collector();
+        let mut log = WebStreamLog::new(Some(cb), true);
+        log.text("<p>a</p>");
+        let before = seen.lock().unwrap().len();
+        log.heartbeat();
+        log.headline("late");
+        log.summary("late");
+        assert_eq!(seen.lock().unwrap().len(), before);
+        // a rewritten answer logs only what follows
+        log.text("<p>b</p>");
+        log.text("<p>b</p><p>c</p>");
+        log.finish();
+        assert_eq!(contents(&seen), "<p>a</p>\n<p>c</p>\n");
+    }
+
+    #[test]
+    fn card_answers_take_the_card_text() {
+        let mut inner = vec![Value::Null; 32];
+        let mut cand = vec![Value::Null; 23];
+        cand[0] = json!("rc_1");
+        cand[1] = json!([" http://googleusercontent.com/card_content/0 "]);
+        cand[22] = json!(["<p>Card text</p>"]);
+        inner[4] = json!([Value::Array(cand)]);
+        let mut ans = WebAnswer::new(String::new(), None, None);
+        ans.feed(&format!("{}\n", answer_frame(&Value::Array(inner))));
+        ans.close();
+        assert_eq!(ans.finalize("Auto").unwrap().text, "<p>Card text</p>");
+    }
+
+    #[test]
+    fn placeholder_links_and_cite_markers_are_stripped() {
+        assert_eq!(
+            strip_placeholder_links("a\n\nhttp://googleusercontent.com/lmdx_content/1\nb"),
+            "a\nb"
+        );
+        assert_eq!(
+            strip_placeholder_links("see https://googleusercontent.com/image_collection/x-1 here"),
+            "see  here"
+        );
+        assert_eq!(
+            strip_placeholder_links("http://googleusercontent.com/card_content/0\nText"),
+            "Text"
+        );
+        assert_eq!(
+            strip_placeholder_links("\nhttp://googleusercontent.com/a/1\nText"),
+            "\nText"
+        );
+        // real image hosts stay
+        assert_eq!(
+            strip_placeholder_links("https://lh3.googleusercontent.com/abc"),
+            "https://lh3.googleusercontent.com/abc"
+        );
+        assert_eq!(
+            clean_answer_text("A[cite_start] B [cite: 1, 2][cite_end]"),
+            "A B "
+        );
+    }
+
+    #[test]
+    fn prompt_matches_authds_build_prompt() {
+        let msg = |role: &str, content: &str| ChatMessage {
+            role: role.into(),
+            content: content.into(),
+        };
+        let mut req = CompletionRequest::default();
+        req.messages = vec![msg("user", "  only text  ")];
+        // one message: as it is, no header
+        assert_eq!(build_prompt(&req).unwrap(), "  only text  ");
+
+        req.system_prompt = "Translate.".into();
+        req.messages = vec![
+            msg("user", "prev"),
+            msg("assistant", "done"),
+            msg("user", "next"),
+        ];
+        assert_eq!(
+            build_prompt(&req).unwrap(),
+            "[system]\nTranslate.\n\n[user]\nprev\n\n[assistant]\ndone\n\n[user]\nnext"
+        );
+
+        // the same text twice is sent once; empty messages are left out
+        req.messages = vec![msg("user", " Translate. "), msg("user", "")];
+        assert_eq!(build_prompt(&req).unwrap(), "Translate.");
+
+        req.system_prompt.clear();
+        req.messages.clear();
+        let err = build_prompt(&req).unwrap_err();
+        assert_eq!(err.to_string(), "AuthGem cannot send an empty prompt.");
+        assert_eq!(web_error_kind(&err), Some(WebErrorKind::Config));
     }
 
     #[test]
     fn maps_thinking_levels_to_gemini_app_codes() {
         let mut req = CompletionRequest::default();
-        assert_eq!(resolve_web_thinking_level(&req), ("high", 2));
-        req.reasoning_effort = Some("medium".into());
-        assert_eq!(resolve_web_thinking_level(&req), ("medium", 4));
-        req.reasoning_effort = Some("minimal".into());
-        assert_eq!(resolve_web_thinking_level(&req), ("low", 1));
+        // thinking off (no level): Low, the app's lightest level
+        assert_eq!(web_thinking_level(&req), "low");
+        for (effort, level, code) in [
+            ("minimal", "low", 1),
+            ("low", "low", 1),
+            ("medium", "medium", 4),
+            ("high", "high", 2),
+            ("xhigh", "high", 2),
+            ("off", "low", 1),
+        ] {
+            req.reasoning_effort = Some(effort.into());
+            assert_eq!(web_thinking_level(&req), level, "{effort}");
+            assert_eq!(web_thinking_code(level), code);
+        }
         req.reasoning_effort = Some("high".into());
         req.thinking_budget = Some(0);
-        assert_eq!(resolve_web_thinking_level(&req), ("low", 1));
+        assert_eq!(web_thinking_level(&req), "low");
+    }
+
+    #[test]
+    fn web_status_codes_and_error_kinds() {
+        let auth = raise_for_web_status(403, "").unwrap_err();
+        assert_eq!(web_error_kind(&auth), Some(WebErrorKind::Auth));
+        assert_eq!(auth.to_string(), SESSION_ENDED);
+        let limited = raise_for_web_status(429, "").unwrap_err();
+        assert!(limited.to_string().starts_with("429 "));
+        assert_eq!(authgem_error_retryable(&limited), Some(true));
+        let bad = raise_for_web_status(400, "  oops  ").unwrap_err();
+        assert_eq!(bad.to_string(), "400 Gemini app error: oops");
+        // Python retries a 400 on this route
+        assert_eq!(authgem_error_retryable(&bad), Some(true));
+        assert!(raise_for_web_status(200, "").is_ok());
+
+        // any other failure during a request is an api_error; route errors keep their kind
+        let other = as_web_error(anyhow::anyhow!("Browser connection closed"));
+        assert_eq!(web_error_kind(&other), Some(WebErrorKind::Api));
+        let browser = as_web_error(web_error(WebErrorKind::Browser, BROWSER_IN_USE));
+        assert_eq!(authgem_error_retryable(&browser), Some(false));
+        assert_eq!(authgem_error_retryable(&anyhow::anyhow!("x")), None);
     }
 }

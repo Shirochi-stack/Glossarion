@@ -556,8 +556,16 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
             }
         }
 
-        // 2. Built-in / manifest default models
-        for raw_id in &p.default_models {
+        // 2. Built-in / manifest default models. authgem/: the account's live picker list replaces
+        // them (as in Glossarion), so a model the plan lacks (a locked 4 Carbon) is not offered.
+        let live_replaces_defaults = matches!(p.adapter, AdapterKind::AuthGem)
+            && cached_models.get(&p.id).is_some_and(|live| !live.is_empty());
+        let defaults: &[String] = if live_replaces_defaults {
+            &[]
+        } else {
+            &p.default_models
+        };
+        for raw_id in defaults {
             let id = format_model_id(p, raw_id);
             if seen.insert(id.clone()) {
                 models.push(json!({
@@ -961,12 +969,13 @@ async fn start_auth_login(
             Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         },
         AuthKind::GeminiWeb => match authgem_login(&manifest).await {
-            Ok(account) => {
+            Ok(message) => {
                 st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
                 Json(json!({
                     "ok": true,
                     "provider": manifest.id,
-                    "account": account,
+                    "account": message,
+                    "message": message,
                     "status": auth_status_value(&manifest),
                 }))
                 .into_response()
