@@ -511,13 +511,21 @@ fn format_model_id(p: &ProviderManifest, raw: &str) -> String {
     format!("{}/{trimmed}", p.id)
 }
 
+/// Hand the settings browser/proxy providers read at request time (Vertex location, the AuthGem
+/// GCP project, the AuthZA access mode) to the provider crate.
+fn apply_provider_settings(st: &AppState) {
+    if let Ok(all) = st.config.get_all() {
+        glossarion_providers::provider_settings::apply(&all);
+    }
+}
+
 fn resolve_provider_key(st: &AppState, provider_id: &str) -> String {
     // Sign-in routes and local servers (including numbered accounts) never use a key string;
     // a key set on OpenCode / Vertex / Google Translate is still honoured below.
     if matches!(
         provider_id,
         "authcd" | "authgem" | "authgpt" | "authnd" | "opera" | "lmstudio" | "local"
-            | "ollamapull" | "koboldpull" | "authds" | "authchatgpt" | "authgrok" | "authnan"
+            | "ollamapull" | "koboldpull" | "authds" | "authchatgpt" | "authgrok" | "authnan" | "authgem-vertex" | "antigravity" | "authza" | "ocagy" | "autharena" | "search-gemini"
     ) || glossarion_providers::manifest::parse_numbered_account(provider_id)
         .map(|(_, _, len)| len == provider_id.len())
         .unwrap_or(false)
@@ -605,7 +613,11 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
                     _ if matches!(p.id.as_str(), "opencode" | "ocz") => {
                         if has_key { "Key set".into() } else { "Free tier".into() }
                     }
-                    AdapterKind::AuthClaude | AdapterKind::AuthGpt => {
+                    AdapterKind::Antigravity
+                    | AdapterKind::AuthZa
+                    | AdapterKind::Ocagy
+                    | AdapterKind::AuthArena => glossarion_providers::managed_auth::status_text(p),
+                    AdapterKind::AuthClaude | AdapterKind::AuthGpt | AdapterKind::AuthGemVertex => {
                         let signed_in = p
                             .auth
                             .as_ref()
@@ -625,7 +637,7 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
                             "Sign in required".into()
                         }
                     }
-                    AdapterKind::AuthGem => {
+                    AdapterKind::AuthGem | AdapterKind::SearchGemini => {
                         if authgem_has_session(p) {
                             "Signed in".into()
                         } else {
@@ -793,9 +805,20 @@ async fn poll_models(
         }
     };
 
+    apply_provider_settings(&st);
     let mut join_set = tokio::task::JoinSet::new();
     for manifest in targets {
         let key = resolve_provider_key(&st, &manifest.id);
+        if glossarion_providers::managed_auth::handles(&manifest)
+            && !glossarion_providers::managed_auth::status(&manifest).0
+        {
+            st.poll_cache
+                .lock()
+                .unwrap()
+                .statuses
+                .insert(manifest.id.clone(), "Sign in required".into());
+            continue;
+        }
         let public_catalog = matches!(manifest.id.as_str(), "openrouter" | "literouter" | "ollama");
         if manifest.requires_api_key && key.is_empty() && !public_catalog {
             st.poll_cache
@@ -906,7 +929,26 @@ async fn poll_models(
 // ---------------------------------------------------------------------------
 // Subscription / browser auth
 // ---------------------------------------------------------------------------
+/// Status of a managed (local proxy / CLI) provider, in the shape the Settings screen reads.
+fn managed_status_value(manifest: &ProviderManifest) -> Value {
+    let (logged_in, account) = glossarion_providers::managed_auth::status(manifest);
+    json!({
+        "ok": true,
+        "provider": manifest.id,
+        "kind": "managed",
+        "logged_in": logged_in,
+        "needs_login": !logged_in,
+        "account": account,
+        "expires_at": Value::Null,
+        "has_refresh_token": false,
+        "token_path": "",
+    })
+}
+
 fn auth_status_value(manifest: &ProviderManifest) -> Value {
+    if glossarion_providers::managed_auth::handles(manifest) {
+        return managed_status_value(manifest);
+    }
     let Some(auth) = manifest.auth.as_ref() else {
         return json!({ "ok": false, "error": "Provider has no auth configuration" });
     };
@@ -1036,6 +1078,22 @@ async fn start_auth_login(
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
+    apply_provider_settings(&st);
+    if glossarion_providers::managed_auth::handles(&manifest) {
+        return match glossarion_providers::managed_auth::login(&manifest).await {
+            Ok(message) => {
+                st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+                Json(json!({
+                    "ok": true,
+                    "provider": manifest.id,
+                    "message": message,
+                    "status": managed_status_value(&manifest),
+                }))
+                .into_response()
+            }
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        };
+    }
     let Some(auth) = manifest.auth.as_ref() else {
         return err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1209,6 +1267,16 @@ async fn refresh_auth_login(
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
+    if glossarion_providers::managed_auth::handles(&manifest) {
+        apply_provider_settings(&st);
+        st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+        return Json(json!({
+            "ok": true,
+            "provider": manifest.id,
+            "status": managed_status_value(&manifest),
+        }))
+        .into_response();
+    }
     let Some(auth) = manifest.auth.clone() else {
         return err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1286,6 +1354,21 @@ async fn logout_auth(
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
+    if glossarion_providers::managed_auth::handles(&manifest) {
+        apply_provider_settings(&st);
+        let result = glossarion_providers::managed_auth::logout(&manifest).await;
+        st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+        return match result {
+            Ok(message) => Json(json!({
+                "ok": true,
+                "provider": manifest.id,
+                "message": message,
+                "status": managed_status_value(&manifest),
+            }))
+            .into_response(),
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        };
+    }
     let Some(auth) = manifest.auth.as_ref() else {
         return err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,

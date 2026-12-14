@@ -700,6 +700,11 @@ pub fn served_model_spec(response_model: &str, requested: String) -> String {
 /// - Automatic `truncation_retry` recovery on `finish_reason = length/max_tokens`
 /// - Full verbose stage logging + optional debug payload dumps
 pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchResult> {
+    // Settings the browser/proxy providers read at request time (Vertex location, AuthGem
+    // project, AuthZA access mode).
+    if let Ok(all) = ctx.config.get_all() {
+        glossarion_providers::provider_settings::apply(&all);
+    }
     let attempts = ctx.max_retries.max(1);
     let mut last_err = anyhow!("No attempts executed");
     let mut escalate_to_fallback = false;

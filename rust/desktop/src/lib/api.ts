@@ -167,7 +167,13 @@ export interface ProviderManifest {
     | "authds"
     | "authchatgpt"
     | "authgrok"
-    | "authnan";
+    | "authnan"
+    | "authgem_vertex"
+    | "antigravity"
+    | "authza"
+    | "ocagy"
+    | "autharena"
+    | "search_gemini";
   base_url: string;
   models_endpoint?: string;
   api_key_header?: string;

@@ -57,7 +57,35 @@ export function ProvidersRemotePanel() {
     p.adapter === "authds" ||
     p.adapter === "authchatgpt" ||
     p.adapter === "authgrok" ||
-    p.adapter === "authnan";
+    p.adapter === "authnan" ||
+    p.adapter === "authgem_vertex" ||
+    p.adapter === "antigravity" ||
+    p.adapter === "authza" ||
+    p.adapter === "ocagy" ||
+    p.adapter === "autharena" ||
+    p.adapter === "search_gemini";
+
+  // Local proxy / CLI providers keep their own sign-in; Refresh re-reads it.
+  const isManagedProvider = (p: ProviderManifest) =>
+    p.adapter === "antigravity" ||
+    p.adapter === "authza" ||
+    p.adapter === "ocagy" ||
+    p.adapter === "autharena";
+
+  const loginLabel = (p: ProviderManifest) => {
+    if (p.adapter === "opera") return "Mint";
+    if (p.adapter === "authgem" || p.adapter === "search_gemini") {
+      return authBusy === p.id ? "Signing in…" : "Google Login";
+    }
+    if (p.adapter === "authds") return authBusy === p.id ? "Waiting for sign-in…" : "DeepSeek Login";
+    if (p.adapter === "authgrok") return "Grok Login";
+    if (p.adapter === "authnan") return "NanoGPT Login";
+    if (p.adapter === "authchatgpt") return "ChatGPT Login";
+    if (p.adapter === "authza") return authBusy === p.id ? "Signing in…" : "Z.AI Login";
+    if (p.adapter === "ocagy") return "OCAGY Login";
+    if (p.adapter === "antigravity") return authBusy === p.id ? "Starting…" : "Antigravity Login";
+    return "Login";
+  };
 
   const refreshAuthStatus = async (id: string) => {
     if (!api) return;
@@ -449,29 +477,15 @@ export function ProvidersRemotePanel() {
                             onClick={() => void handleAuthLogin(p)}
                           >
                             <LogIn size={11} />
-                            {p.adapter === "opera"
-                              ? "Mint"
-                              : p.adapter === "authgem"
-                                ? authBusy === p.id
-                                  ? "Signing in…"
-                                  : "Google Login"
-                                : p.adapter === "authds"
-                                  ? authBusy === p.id
-                                    ? "Waiting for sign-in…"
-                                    : "DeepSeek Login"
-                                  : p.adapter === "authgrok"
-                                    ? "Grok Login"
-                                    : p.adapter === "authnan"
-                                      ? "NanoGPT Login"
-                                      : p.adapter === "authchatgpt"
-                                        ? "ChatGPT Login"
-                                        : "Login"}
+                            {loginLabel(p)}
                           </button>
                         )}
                         {(p.adapter === "authcd" ||
                           p.adapter === "authgpt" ||
                           p.adapter === "authchatgpt" ||
-                          p.adapter === "authgrok") && (
+                          p.adapter === "authgrok" ||
+                          p.adapter === "authgem_vertex" ||
+                          isManagedProvider(p)) && (
                           <button
                             className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:bg-card-hover hover:text-fg disabled:opacity-40"
                             disabled={authBusy === p.id}
