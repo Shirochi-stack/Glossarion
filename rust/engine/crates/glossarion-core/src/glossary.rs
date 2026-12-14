@@ -1104,11 +1104,6 @@ impl GlossaryStore {
         crate::config::ConfigStore::new(self.db.clone())
     }
 
-    /// The app settings (they live in the same database as the glossary).
-    pub fn settings(&self) -> crate::config::ConfigStore {
-        crate::config::ConfigStore::new(self.db.clone())
-    }
-
     pub fn list(&self, book_id: &str) -> Result<Vec<GlossaryTerm>> {
         self.db.with_conn(|c| {
             let mut stmt = c.prepare(
@@ -2483,14 +2478,24 @@ impl GlossaryStore {
     /// Reads CSV headers dynamically (supporting custom categories like `Epithet`, `Species`,
     /// `Rank`, `Surname`, `Term`, etc.) and commits all entries in a single fast SQLite transaction.
     pub fn import_file(&self, book_id: &str, path: &Path) -> Result<usize> {
-        let items = parse_glossary_file_items(path)?;
+        let types = crate::glossary_output::custom_entry_types(&self.settings());
+        let items = parse_glossary_file_items_typed(path, &types)?;
         let (added, merged) = self.bulk_upsert_terms_detailed(book_id, &items)?;
         Ok(added + merged)
     }
 }
 
-/// Read a CSV or JSON glossary file (headers, custom categories, headerless rows) into entries.
+/// Read a CSV or JSON glossary file (headers, custom categories, headerless rows) into entries,
+/// with PySide6's default entry types for a token-efficient file.
 pub fn parse_glossary_file_items(path: &Path) -> Result<Vec<(NewGlossaryTerm, String)>> {
+    parse_glossary_file_items_typed(path, &crate::glossary_output::entry_types_from_value(None))
+}
+
+/// [`parse_glossary_file_items`] with the entry types a token-efficient file's sections map to.
+pub fn parse_glossary_file_items_typed(
+    path: &Path,
+    types: &[crate::glossary_output::EntryTypeConfig],
+) -> Result<Vec<(NewGlossaryTerm, String)>> {
     {
         let ext = path
             .extension()
@@ -2574,7 +2579,7 @@ pub fn parse_glossary_file_items(path: &Path) -> Result<Vec<(NewGlossaryTerm, St
             }
         } else if let Some(terms) = std::fs::read_to_string(path)
             .ok()
-            .and_then(|text| self.parse_token_efficient_file(&text))
+            .and_then(|text| parse_token_efficient_file(&text, types))
         {
             // The token-efficient glossary file (the default format, "Use legacy CSV format" off)
             items.extend(terms.into_iter().map(|t| (t, String::new())));
@@ -2695,35 +2700,37 @@ pub fn parse_glossary_file_items(path: &Path) -> Result<Vec<(NewGlossaryTerm, St
         }
         Ok(items)
     }
+}
 
-    /// The entries of a token-efficient glossary file (`=== SECTION ===` headers with `* raw = translated`
-    /// lines), each section read back as its entry type; None when the text is not one.
-    fn parse_token_efficient_file(&self, text: &str) -> Option<Vec<NewGlossaryTerm>> {
-        let text = text.trim_start_matches('\u{FEFF}');
-        let has_section = text.lines().any(|l| {
-            let t = l.trim();
-            t.starts_with("===") && t.ends_with("===") && t.len() > 6
-        });
-        let has_bullet = text.lines().any(|l| l.trim_start().starts_with("* "));
-        if !has_section || !has_bullet {
-            return None;
-        }
-        let types = crate::glossary_output::custom_entry_types(&self.settings());
-        let parsed = parse_extraction_response(text);
-        if parsed.terms.is_empty() {
-            return None;
-        }
-        Some(
-            parsed
-                .terms
-                .into_iter()
-                .map(|mut t| {
-                    t.category = crate::glossary_output::type_for_section(&t.category, &types);
-                    t
-                })
-                .collect(),
-        )
+/// The entries of a token-efficient glossary file (`=== SECTION ===` headers with `* raw = translated`
+/// lines), each section read back as its entry type; None when the text is not one.
+fn parse_token_efficient_file(
+    text: &str,
+    types: &[crate::glossary_output::EntryTypeConfig],
+) -> Option<Vec<NewGlossaryTerm>> {
+    let text = text.trim_start_matches('\u{FEFF}');
+    let has_section = text.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("===") && t.ends_with("===") && t.len() > 6
+    });
+    let has_bullet = text.lines().any(|l| l.trim_start().starts_with("* "));
+    if !has_section || !has_bullet {
+        return None;
     }
+    let parsed = parse_extraction_response(text);
+    if parsed.terms.is_empty() {
+        return None;
+    }
+    Some(
+        parsed
+            .terms
+            .into_iter()
+            .map(|mut t| {
+                t.category = crate::glossary_output::type_for_section(&t.category, types);
+                t
+            })
+            .collect(),
+    )
 }
 
 struct CsvHeaderMap {
