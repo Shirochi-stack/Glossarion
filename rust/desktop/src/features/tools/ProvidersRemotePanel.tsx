@@ -5,6 +5,9 @@ import type { AuthStart, AuthStatus, ProviderManifest } from "../../lib/api";
 import { getRemoteConfig, remoteModeAvailable, setRemoteConfig } from "../../lib/platform";
 import { useWorkspace } from "../../state/workspace";
 
+/** Providers that take several sign-ins (route `authgpt2/`, token file `authgpt_tokens_2.json`). */
+const NUMBERED_ACCOUNT_BASES = ["authgpt", "authcd", "authnd"];
+
 export function ProvidersRemotePanel() {
   const api = useWorkspace((s) => s.api);
   const refreshModels = useWorkspace((s) => s.refreshModels);
@@ -163,6 +166,24 @@ export function ProvidersRemotePanel() {
       }
       void refreshModels();
       setAuthStart(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAuthBusy(null);
+    }
+  };
+
+  // authgpt / authcd / authnd accept more sign-ins: authgpt2, authgpt3 ... (Glossarion's authgptN/ routes).
+  const canAddAccount = (p: ProviderManifest) => NUMBERED_ACCOUNT_BASES.includes(p.id);
+
+  const handleAddAccount = async (p: ProviderManifest) => {
+    if (!api) return;
+    setAuthBusy(p.id);
+    setError(null);
+    try {
+      const res = await api.addProviderAccount(p.id);
+      setProviders(res.providers ?? []);
+      await refreshAuthStatus(res.account.id);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -368,6 +389,17 @@ export function ProvidersRemotePanel() {
                         {authStatusText(p)}
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
+                        {canAddAccount(p) && (
+                          <button
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:bg-card-hover hover:text-fg disabled:opacity-40"
+                            title={`Add another sign-in (${p.id}2/, ${p.id}3/ ...)`}
+                            disabled={authBusy === p.id}
+                            onClick={() => void handleAddAccount(p)}
+                          >
+                            <Plus size={11} />
+                            Add account
+                          </button>
+                        )}
                         {p.adapter !== "authnd" && (
                           <button
                             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-accent hover:bg-accent-soft disabled:opacity-40"

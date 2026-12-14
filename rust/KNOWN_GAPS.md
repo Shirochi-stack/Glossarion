@@ -933,17 +933,11 @@ Four settings that the Rust app's own screens set directly also do nothing:
 | Anthropic Base URL | `anthropic_base_url` | Override base URL for Anthropic Claude API requests (leave blank for official api.anthropic.com). | `other_settings.py` |
 | Enable Gemini Custom Endpoint | `use_gemini_openai_endpoint` | * Custom Provider Endpoints: Enable Gemini Custom Endpoint; env `USE_GEMINI_OPENAI_ENDPOINT` | `qa_scan_runtime.py` |
 | Gemini Custom Endpoint | `gemini_openai_endpoint` | * Custom Provider Endpoints: Gemini Custom Endpoint; env `GEMINI_OPENAI_ENDPOINT` | `qa_scan_runtime.py` |
-| Groq/Local Base URL | `groq_base_url` | * Custom Provider Endpoints: Groq/Local Base URL; env `GROQ_API_URL` | `other_settings.py` |
-| Fireworks Base URL | `fireworks_base_url` | * Custom Provider Endpoints: Fireworks Base URL; env `FIREWORKS_API_URL` | `other_settings.py` |
-| Azure API Version | `azure_api_version` | * Custom Provider Endpoints: Azure API Version; env `AZURE_API_VERSION` | `key_pool_service.py`, `run_env.py` |
 | Enable Custom Image Edit Endpoint | `use_custom_image_edit_endpoint` | Use the URL below as an override for image/video output and manga custom-image-edit inpainting. | `local_inpainter.py`, `manga_editor_core.py` |
 | Custom Image Edit Endpoint | `custom_image_edit_endpoint` | Optional override for a local OpenAI-compatible image edit server, such as a GGUF image-edit runtime. | `local_inpainter.py`, `manga_editor_core.py` |
 | TTS Endpoint Override (/audio/speech) | `openai_tts_endpoint` | * Custom Provider Endpoints: TTS Endpoint Override (/audio/speech); env `OPENAI_TTS_ENDPOINT` | `interactive_images_runner.py`, `tts_core.py` |
 | TTS Voice/File | `tts_voice` | * Custom Provider Endpoints: TTS Voice/File; env `TTS_VOICE` | `interactive_images_runner.py`, `key_pool_service.py` |
-| Google Cloud Credentials | `google_cloud_credentials` | * Cloud & Account Credentials: Google Cloud Credentials; env `GOOGLE_APPLICATION_CREDENTIALS` | `config_store.py`, `discord_bot.py` |
-| Vertex AI Location | `vertex_ai_location` | * Cloud & Account Credentials: Vertex AI Location; env `VERTEX_AI_LOCATION` | `owner_state.py`, `settings_schema.py` |
 | AuthGem Project | `authgem_project` | * Cloud & Account Credentials: AuthGem Project | `translator_gui.py` |
-| Replicate API Key | `replicate_api_key` | * Cloud & Account Credentials: Replicate API Key | `api_key_encryption.py`, `config_store.py` |
 | Use auto-provisioned API key with Z.AI General API | `authza_use_general_api` | OFF uses the ZCode login-plan JWT and subscription quota. | `run_env.py`, `other_settings.py` |
 | Fallback Key Shuffle (skip keys on API delay cooldown, try next available) | `fallback_key_shuffle` | * Key Pool Toggles & Rotation: Fallback Key Shuffle (skip keys on API delay cooldown, try next available); env `FALLBACK_KEY_SHUFFLE` | `key_pools.py`, `rpgmaker_job.py` |
 | Use Inpainter Keys | `use_inpainter_keys` | * Key Pool Toggles & Rotation: Use Inpainter Keys; env `USE_INPAINTER_KEYS` | `config_store.py`, `image_job.py` |
@@ -1107,25 +1101,25 @@ Status: **broken**: the button errors or runs something else; **stub**: there is
 | 42 | `review_generator.py`, `review_dialog.py` | missing | No book review generator. |
 | 43 | `relations_diagram_dialog.py` | missing | No relations diagram. Relations and gender context is still added to prompts (`postprocess.rs:435`). |
 | 44 | `request_schedule.py` (`request_queue_schedule`) | missing | No request scheduling. |
-| 45 | `ollamapull.py`, `koboldpull.py` | missing | No managed local models. Only a running Ollama server can be used (the `ollama` provider). |
+| 45 | `ollamapull.py`, `koboldpull.py` | partial | `ollamapull/<model>` finds Ollama, starts `ollama serve`, pulls the model with progress lines and chats (`glossarion-providers/src/local_models.rs`). `koboldpull/hf.co/<user>/<repo>/<file.gguf>` downloads KoboldCpp and the GGUF (SHA-256 checked), starts it and chats. Not ported: installing or updating Ollama itself (install it from ollama.com), the split-GGUF pull into Ollama, Ollama's token-ban llama.cpp server, a download confirmation dialog (the sizes are printed as status lines first), and KoboldCpp voice and image models (the Rust app has no voice or image pipeline, so KoboldCpp loads the GGUF as a text model). |
 | 46 | `discord_bot.py` | missing | No Discord bot. |
 
 ### Providers
 
-The Rust app has these built-in providers (`glossarion-providers/src/manifest.rs:209-575`, `rust/engine/providers/*.toml`): `openai`, `anthropic`, `gemini`, `openrouter`, `literouter`, `deepseek`, `nvidia`, `ollama`, `authcd`, `authgem`, `authgpt`, `authnd`, `opera` (`search/opera`, `search/opera-think`), `google-translate-free`, plus any custom OpenAI-compatible provider you add in Settings.
+The Rust app has these built-in providers (`glossarion-providers/src/manifest.rs:209-575`, `rust/engine/providers/*.toml`): `openai`, `anthropic`, `gemini`, `openrouter`, `literouter`, `deepseek`, `nvidia`, `ollama`, `authcd`, `authgem`, `authgpt`, `authnd`, `opera` (`search/opera`, `search/opera-think`), `google-translate-free`, the API providers of `glossarion-providers/src/catalog.rs` (rows 47-53 below), plus any custom OpenAI-compatible provider you add in Settings.
 
 | # | Glossarion route (`src/unified_api_client.py:3406-3545`, `:9771-9880`) | Status |
 |---|---|---|
-| 47 | `vertex/` and `@` (Vertex AI Model Garden) | missing |
-| 48 | `azure` | missing |
-| 49 | Mistral, Cohere, AI21, Groq, Together, Perplexity, Replicate, xAI (`grok`), Poe, Chutes, Fireworks, ElectronHub (`eh/`), NanoGPT (`nan/`), SambaNova (`sam/`) | missing. A custom OpenAI-compatible provider can stand in for most of them. |
-| 50 | Prefix-only routes for Yi, Qwen, Zhipu (`glm`), Moonshot (`kimi`), Baidu, Tencent, iFlytek, ByteDance, MiniMax, SenseNova, InternLM and others | missing. Add them as custom providers. |
-| 51 | DeepL, paid Google Translate (`google-translate`) | missing |
-| 52 | `lmstudio/`, `local/`, `ollamapull/`, `koboldpull/` | missing. Only `ollama` exists. |
-| 53 | `opencode/`, `ocz/` (OpenCode, OpenCode Zen) | missing |
+| 47 | `vertex/` and `@` (Vertex AI Model Garden) | done. `vertex/<model>`, `vertex_ai/<model>` and any `name@version` route to the `vertex` adapter (`adapter_apis.rs`): Claude through `rawPredict`, Gemini through `generateContent`, signed in with the service-account file of `google_cloud_credentials` (`google_auth.rs`), region from `vertex_ai_location`. No streaming and no image output. |
+| 48 | `azure` | done. `azure/<deployment>`; the endpoint is the key's custom endpoint or `AZURE_OPENAI_ENDPOINT`, the version `azure_api_version`. |
+| 49 | Mistral, Cohere, AI21, Groq, Together, Perplexity, Replicate, xAI (`grok`), Poe, Chutes, Fireworks, ElectronHub (`eh/`), NanoGPT (`nan/`), SambaNova (`sam/`) | done as built-in providers (`glossarion-providers/src/catalog.rs`). Bare names route like Glossarion (`mistral-large-latest`, `command-r-plus`, `grok-4`, `sonar-pro`); NanoGPT always streams; xAI multi-agent models use the Responses API. Poe uses its official OpenAI-compatible API (key), not the browser-cookie route. |
+| 50 | Prefix-only routes for Yi, Qwen, Zhipu (`glm`), Moonshot (`kimi`), Baidu, Tencent, iFlytek, ByteDance, MiniMax, SenseNova, InternLM and others | done as built-in OpenAI-compatible providers (`yi`, `qwen`, `baichuan`, `zhipu`, `moonshot`, `baidu`, `tencent`, `iflytek`, `bytedance`, `minimax`, `sensenova`, `internlm`, `tii`, `microsoft`, `databricks`, `salesforce`, `alephalpha`, `huggingface`). The vendors' own non-OpenAI wire formats (Baidu ERNIE signing, iFlytek Spark websocket) are not implemented: those two work only through an OpenAI-compatible gateway at the base URL. |
+| 51 | DeepL, paid Google Translate (`google-translate`) | done. DeepL sends the first user message with the language from the prompt; `google-translate` uses the v2 REST API with an API key or the service-account file. Glossarion's `fix_google_translate_html` output repair is not ported. |
+| 52 | `lmstudio/`, `local/`, `ollamapull/`, `koboldpull/` | done (`lmstudio/` on `localhost:1234`, `local/` on `GLOSSARION_LOCAL_LLM_URL` or `127.0.0.1:8080`). See #45 for the managed ones. |
+| 53 | `opencode/`, `ocz/` (OpenCode, OpenCode Zen) | done over HTTP with the `public` key. `ocz/` does not need the genuine OpenCode binary that Glossarion's CLI route runs. |
 | 54 | `authds/`, `authchatgpt/`, `authnan/`, `authgrok/`, `authgem-key/`, `authgem-vertex/`, `ocagy/`, `autharena`, `antigravity/`, `authza/` and `za/` | missing |
 | 55 | `search/gemini` (Google AI Mode) | missing. Only `search/opera` exists. |
-| 56 | Numbered accounts (`authgpt2/`, `authgem3/`, `authcd2/`, ...) | missing. Rust has one sign-in per auth provider. |
+| 56 | Numbered accounts (`authgpt2/`, `authgem3/`, `authcd2/`, ...) | done for `authgpt`, `authcd` and `authnd`: "Add account" in Settings creates `authgpt2`, `authgpt3` ... with their own token file (`authgpt_tokens_2.json`), and any `authgptN/model` route resolves even if it was never added. `authgemN/` is not available because the `authgem` adapter shares one Chrome profile. |
 
 No `TODO`, `todo!()`, `unimplemented!()` or `#[allow(dead_code)]` remain in the Rust or TypeScript sources. The gaps above are wired-up buttons and routes that do less than they say.
 

@@ -151,7 +151,19 @@ export interface ProviderManifest {
     | "authgpt"
     | "authnd"
     | "opera"
-    | "google_translate_free";
+    | "google_translate_free"
+    | "xai"
+    | "azure"
+    | "vertex"
+    | "cohere"
+    | "ai21"
+    | "replicate"
+    | "alephalpha"
+    | "huggingface"
+    | "deepl"
+    | "google_translate"
+    | "ollama_pull"
+    | "kobold_pull";
   base_url: string;
   models_endpoint?: string;
   api_key_header?: string;
@@ -166,6 +178,11 @@ export interface ProviderManifest {
   requires_api_key?: boolean;
   enabled?: boolean;
   builtin?: boolean;
+  /** Always streams the chat, even with streaming off (NanoGPT). */
+  force_stream?: boolean;
+  /** Set on a numbered sign-in (authgpt2): the provider it was added from. */
+  account_of?: string;
+  account_number?: number | null;
 }
 
 export interface AuthStatus {
@@ -669,6 +686,12 @@ export class Api {
     this.request<{ providers: ProviderManifest[] }>(`/api/providers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
+  /** Add another sign-in of authgpt / authcd / authnd (authgpt2, authgpt3 ...). */
+  addProviderAccount = (id: string, number?: number) =>
+    this.request<{ ok: boolean; account: ProviderManifest; providers: ProviderManifest[] }>(
+      `/api/providers/${encodeURIComponent(id)}/accounts`,
+      { method: "POST", body: JSON.stringify(number ? { number } : {}) },
+    );
   authStatus = (id: string) =>
     this.request<AuthStatus>(`/api/auth/${encodeURIComponent(id)}`);
   authLogin = (id: string, openBrowser = false) =>

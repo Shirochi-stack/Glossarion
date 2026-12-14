@@ -49,6 +49,26 @@ pub struct CompletionRequest {
     pub extra_params: Option<Map<String, Value>>,
     pub read_timeout_secs: Option<u64>,
     pub enable_repetition_watch: bool,
+    /// Provider-specific settings from the app settings (`azure_api_version`,
+    /// `vertex_ai_location`, `google_cloud_credentials`, `replicate_api_key` ...), by taxonomy key.
+    pub provider_settings: std::collections::BTreeMap<String, String>,
+}
+
+impl CompletionRequest {
+    /// A provider setting, then the environment variable Glossarion reads for it, else `default`.
+    pub fn setting(&self, key: &str, env: &str, default: &str) -> String {
+        if let Some(v) = self.provider_settings.get(key).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            return v.to_string();
+        }
+        if !env.is_empty() {
+            if let Ok(v) = std::env::var(env) {
+                if !v.trim().is_empty() {
+                    return v.trim().to_string();
+                }
+            }
+        }
+        default.to_string()
+    }
 }
 
 /// Reserved top-level keys that per-key `request_parameters` must never overwrite.
@@ -233,10 +253,25 @@ pub fn build_adapter(manifest: ProviderManifest) -> Box<dyn ModelProvider> {
         AdapterKind::GoogleTranslateFree => Box::new(
             crate::adapter_google_translate_free::GoogleTranslateFreeAdapter { manifest, client },
         ),
+        AdapterKind::OllamaPull | AdapterKind::KoboldPull => {
+            Box::new(crate::local_models::ManagedLocalAdapter { manifest, client })
+        }
+        AdapterKind::Xai
+        | AdapterKind::Azure
+        | AdapterKind::Vertex
+        | AdapterKind::Cohere
+        | AdapterKind::Ai21
+        | AdapterKind::Replicate
+        | AdapterKind::AlephAlpha
+        | AdapterKind::HuggingFace
+        | AdapterKind::DeepL
+        | AdapterKind::GoogleTranslate => {
+            Box::new(crate::adapter_apis::ApiAdapter { manifest, client })
+        }
     }
 }
 
-fn format_http_error(
+pub(crate) fn format_http_error(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     raw_body: &str,
@@ -258,8 +293,8 @@ fn format_http_error(
 // 1. OpenAI-Compatible Adapter (OpenAI, OpenRouter, LiteRouter, DeepSeek, NVIDIA, Ollama, Custom)
 // ---------------------------------------------------------------------------
 pub struct OpenAiCompatibleAdapter {
-    manifest: ProviderManifest,
-    client: Client,
+    pub(crate) manifest: ProviderManifest,
+    pub(crate) client: Client,
 }
 
 impl OpenAiCompatibleAdapter {
@@ -281,7 +316,7 @@ impl OpenAiCompatibleAdapter {
         }
 
         let mut body = json!({
-            "model": req.model,
+            "model": self.manifest.wire_model(&req.model),
             "messages": msgs,
         });
         if stream {
@@ -351,11 +386,12 @@ impl OpenAiCompatibleAdapter {
         allow_temp: bool,
         on_delta: Option<&StreamCallback>,
     ) -> Result<CompletionResponse> {
+        let default_base = self.manifest.effective_base_url();
         let base = req
             .base_url_override
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&self.manifest.base_url)
+            .unwrap_or(&default_base)
             .trim_end_matches('/');
         let url = format!("{base}/chat/completions");
         let body = self.build_request_body(req, stream, allow_temp);
@@ -364,10 +400,15 @@ impl OpenAiCompatibleAdapter {
         if let Some(timeout_s) = req.read_timeout_secs.filter(|&s| s > 0) {
             builder = builder.timeout(Duration::from_secs(timeout_s));
         }
-        if !req.api_key.is_empty() {
+        let key = if req.api_key.is_empty() {
+            self.manifest.default_api_key.as_str()
+        } else {
+            req.api_key.as_str()
+        };
+        if !key.is_empty() {
             builder = builder.header(
                 &self.manifest.api_key_header,
-                format!("{}{}", self.manifest.api_key_prefix, req.api_key),
+                format!("{}{}", self.manifest.api_key_prefix, key),
             );
         }
         for (k, v) in &self.manifest.extra_headers {
@@ -652,6 +693,11 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         req: CompletionRequest,
         on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
+        let mut req = req;
+        // NanoGPT-style providers drop a long non-streaming request: always stream those.
+        if self.manifest.force_stream {
+            req.stream = true;
+        }
         let want_stream = req.stream;
         match self
             .send_once(&req, want_stream, true, on_delta.as_ref())
@@ -684,11 +730,17 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         api_key: &str,
         base_url_override: Option<&str>,
     ) -> Result<Vec<ModelEntry>> {
+        let default_base = self.manifest.effective_base_url();
         let base = base_url_override
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&self.manifest.base_url)
+            .unwrap_or(&default_base)
             .trim_end_matches('/');
         let url = format!("{base}{}", self.manifest.models_endpoint);
+        let api_key = if api_key.is_empty() {
+            self.manifest.default_api_key.as_str()
+        } else {
+            api_key
+        };
 
         let mut builder = self.client.get(&url);
         if !api_key.is_empty() {
@@ -712,6 +764,7 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         let val: Value = resp.json().await?;
         let arr = val
             .get("data")
+            .or_else(|| val.get("models"))
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();

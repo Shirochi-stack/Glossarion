@@ -14,7 +14,7 @@ pub struct GoogleTranslateFreeAdapter {
     pub(crate) client: Client,
 }
 
-fn target_language(system_prompt: &str) -> &str {
+pub(crate) fn target_language(system_prompt: &str) -> &str {
     let lower = system_prompt.to_ascii_lowercase();
     let Some(start) = lower.find(" into ") else {
         return "en";
@@ -39,7 +39,7 @@ fn target_language(system_prompt: &str) -> &str {
     }
 }
 
-fn google_language_code(language: &str) -> String {
+pub(crate) fn google_language_code(language: &str) -> String {
     let normalized = language.trim().to_ascii_lowercase().replace('_', "-");
     match normalized.as_str() {
         "english" => "en".into(),
@@ -65,7 +65,7 @@ fn google_language_code(language: &str) -> String {
     }
 }
 
-fn first_user_message(messages: &[ChatMessage]) -> Option<&str> {
+pub(crate) fn first_user_message(messages: &[ChatMessage]) -> Option<&str> {
     messages
         .iter()
         .find(|message| message.role.eq_ignore_ascii_case("user"))

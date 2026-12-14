@@ -96,19 +96,42 @@ fn default_cooldown_secs() -> u64 {
     60
 }
 
+/// Providers that work without an API key string: local servers (including the managed
+/// `ollamapull` / `koboldpull`), sign-in routes (numbered accounts such as `authgpt2` too),
+/// the free OpenCode tiers, and Vertex / Google Translate, which use a service-account file.
+pub fn is_keyless_provider(provider: &str) -> bool {
+    let p = provider.trim().to_ascii_lowercase();
+    matches!(
+        p.as_str(),
+        "ollama"
+            | "authcd"
+            | "authgem"
+            | "authgpt"
+            | "authnd"
+            | "opera"
+            | "lmstudio"
+            | "local"
+            | "ollamapull"
+            | "koboldpull"
+            | "opencode"
+            | "ocz"
+            | "vertex"
+            | "google-translate"
+            | "google-translate-free"
+    ) || matches!(
+        crate::manifest::parse_numbered_account(&p),
+        Some((_, _, len)) if len == p.len()
+    )
+}
+
 impl KeyPoolEntry {
     pub fn is_eligible_for(&self, context: Option<KeyContext>) -> bool {
         if !self.enabled {
             return false;
         }
         if !self.keyless && self.api_key.trim().is_empty() {
-            // Allow entries for keyless providers (ollama, authcd, authgem, authgpt, authnd, opera)
-            let p = self.provider.to_ascii_lowercase();
-            let is_local_or_auth = matches!(
-                p.as_str(),
-                "ollama" | "authcd" | "authgem" | "authgpt" | "authnd" | "opera"
-            );
-            if !is_local_or_auth {
+            // Allow entries for keyless providers (local servers, sign-in routes, service accounts)
+            if !is_keyless_provider(&self.provider) {
                 return false;
             }
         }
@@ -331,6 +354,22 @@ mod tests {
             }
             other => panic!("Expected AllCoolingDown, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn keyless_providers_include_the_new_local_and_numbered_ones() {
+        for p in ["lmstudio", "local", "ollamapull", "koboldpull", "ocz", "vertex", "authgpt2", "AuthCd3"] {
+            assert!(is_keyless_provider(p), "{p} should not need a key");
+        }
+        for p in ["mistral", "groq", "deepl", "authgpt2x", "authgpt0"] {
+            assert!(!is_keyless_provider(p), "{p} needs a key");
+        }
+        let entry = KeyPoolEntry {
+            provider: "authgpt2".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(entry.is_eligible_for(None));
     }
 
     #[test]
