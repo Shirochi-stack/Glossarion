@@ -6,7 +6,7 @@ What does not work, or works differently from Glossarion, in the Rust app (`rust
 
 - **Works:** importing EPUB, TXT/MD, SRT/VTT, PDF, HTML, ZIP/CBZ, SDLXLIFF and the other subtitle formats; translating them (HTML-tree chunking, batch concurrency, contextual history or rolling summary with their prompt settings, glossary injection, multipass refinement, header and metadata translation, script ban); glossary extraction and LLM refinement; the QA scan in all four modes (Quick, Deep, AI Hunter, Custom) plus AI truncation detection; EPUB, PDF, MD/TXT output; SDLXLIFF review with machine translation; image translation and vision OCR; the manga pipeline (ONNX bubble detector, OCR, LaMa cleaning, typesetting); RPG Maker; text-to-speech, Google Drive sync, sharing hosts, the relations diagram, request scheduling; key pools with rotation, fallback and truncation-retry keys; most providers (rows 19-25 below); updates.
 - **Still missing:** AI image review in the QA scan, the book review generator, `autharena/` (answers with a "not available" message), Async Batch for Mistral and Groq, scanned-PDF OCR, `.mp4` and single-image input, and the Python-only manga settings (see section 1).
-- **Settings:** after the settings PR (#375), 80 of the 919 settings in taxonomy.json are shown (or edited in their own panel) and read by nothing, so changing them does nothing (down from 486). 34 more not-read settings are in the hidden list, each with its reason. 35 read settings still behave differently from PySide6 (section 1).
+- **Settings:** after the settings PR (#375), 65 of the 919 settings in taxonomy.json are shown (or edited in their own panel) and read by nothing (80 after #375; the round-2 glossary files PR made 15 more work), so changing them does nothing (down from 486). 32 more not-read settings are in the hidden list, each with its reason (`parallel_epub_glossary_last_raw_epub` / `_last_translated_epub` left it: the Parallel EPUB Glossary reads and writes them). 35 read settings still behave differently from PySide6 (section 1).
 - **Prompts:** the built-in prompt texts that no setting can change are listed in section 3.
 
 ## 1. Settings that do nothing
@@ -46,8 +46,8 @@ The script does not search the desktop frontend, so 20 of its 98 shown keys do w
 
 The descriptions come from the setting's tooltip, or else Glossarion's tooltip in `src/settings_schema_data.py`. A `*` means neither app has a tooltip, so the description is the label and group. "Python use" names the `src/` module(s) that read the setting.
 
-What the 80 are, in short:
-- Glossary: the unified cross-book glossary, fuzzy auto mapping, the Minimal smart sentence filter, the gender tracker, manual editor backups, `include_description` (needs prompt texts that don't exist yet), `manual_glossary_path`, the legacy `manual_glossary_prompt`, `save_glossary_in_output`, the Parallel EPUB Glossary tool, `append_glossary_auto_load` and `manual_glossary_map`.
+What the 65 are, in short:
+- Glossary: the Minimal smart sentence filter, the gender tracker, `include_description` (needs prompt texts that don't exist yet) and the legacy `manual_glossary_prompt`. (The glossary files, editor backups, auto-mapping, the unified glossary and the Parallel EPUB Glossary work since the round-2 glossary files PR.)
 - Chapter numbering (`chapter_number_offset`, `disable_zero_detection`, `enable_decimal_chapters`; Rust numbers by spine position), `never_consider_in_between_files_as_special`, and the Glossary Name Check (10 keys, not ported).
 - The book review generator (6 keys), `manual_custom_fields`, the image/video/audio/refinement output modes, the NanoGPT video and GTool prompts, `vision_ocr_source_prepass`.
 - QA: AI image review (5 keys), `check_glossary_names`, `auto_repair_image_links`, and two cache keys PySide6 doesn't use either.
@@ -67,13 +67,6 @@ What the 80 are, in short:
 | Review Spoiler Mode | `review_spoiler_mode` | * Review & SDLXLIFF: Review Spoiler Mode | `review_dialog.py` |
 | Review System Prompt | `review_system_prompt` | * Review & SDLXLIFF: Review System Prompt | `review_generator.py` |
 | Review Volume Mode | `review_volume_mode` | * Review & SDLXLIFF: Review Volume Mode | `review_dialog.py` |
-
-#### Models & Thinking > Model & Run (2)
-
-| Setting | Key | What it does in Python Glossarion | Python use |
-|---|---|---|---|
-| Auto-Mapping (Auto-Fill) | `append_glossary_auto_load` | When Append Glossary is enabled, automatically Auto-Fill glossary mapping based on filename matching. | `glossary_document.py`, `settings_rules.py` |
-| Manual Glossary Map (not shown) | `manual_glossary_map` | * Manual Glossary Map; env `GLOSSARY_MAPPING_SOURCE`, `MANUAL_GLOSSARY` | `headless_owner.py`, `input_preparation.py` |
 
 #### Models & Thinking > Service Tier (1)
 
@@ -116,32 +109,19 @@ What the 80 are, in short:
 | Video Resolution | `nanogpt_video_resolution` | * Image Translation & Vision API: Video Resolution; env `NANOGPT_VIDEO_RESOLUTION` | `interactive_images_core.py`, `other_settings.py` |
 | Vision OCR Source Prepass | `vision_ocr_source_prepass` | * Vision OCR Source Prepass; env `VISION_OCR_SOURCE_PREPASS` | `run_env.py` |
 
-#### Extraction & Parsing > Glossary (22)
+#### Extraction & Parsing > Glossary (9)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
 | Bias | `glossary_gender_tracking_bias` | No Bias: suppress a gender variant when it appears at or below the rare-flip percentage. | `glossary_document.py`, `metadata_batch_translator.py` |
-| Combine All Languages | `unified_glossary_combine_all_languages` | Put every source language into one glossary_unified.csv instead of one per language. | `app.py`, `async_batch_core.py` |
 | Dynamic Limit Expansion | `glossary_include_all_characters` | Dynamic Limit Expansion: - Adds one sentence per detected character on top of 'Max sentences'. | `app.py`, `run_env.py` |
-| Enable Unified Glossary | `enable_unified_glossary` | Merge every book's glossary into one deduplicated glossary_unified.csv per language (Glossary/Unified Glossary/-/) and send it alongside the main g... | `app.py`, `async_batch_core.py` |
-| Fuzzy Auto-Mapping | `fuzzy_auto_mapping` | When enabled, auto-mapping will match files with similar names (e.g. | `settings_rules.py`, `GlossaryManager_GUI.py` |
-| Generate Unified Glossary | `generate_unified_glossary` | Rebuild the unified glossary from every book folder under Glossary/ at the start of the next glossary run, reading the files in parallel (Parallel... | `app.py`, `async_batch_core.py` |
 | Glossary Context Window | `glossary_context_window` | * Extraction Settings: Glossary Context Window | `discord_bot.py`, `GlossaryManager_GUI.py` |
 | Glossary Max Sentences | `glossary_max_sentences` | * Extraction Settings: Glossary Max Sentences; env `GLOSSARY_MAX_SENTENCES` | `app.py`, `run_env.py` |
 | Glossary Max Text Size | `glossary_max_text_size` | * Extraction Settings: Glossary Max Text Size; env `GLOSSARY_MAX_TEXT_SIZE` | `app.py`, `discord_bot.py` |
 | Ignore Rare Gender Flips | `glossary_gender_noise_threshold` | * Ignore Rare Gender Flips; env `GLOSSARY_GENDER_NOISE_THRESHOLD` | `glossary_document.py`, `metadata_batch_translator.py` |
 | Include Description Column | `include_description` | Add a description/context field to each glossary entry. | `discord_bot.py`, `run_env.py` |
-| Manual Backups to Keep | `glossary_max_manual_backups` | * Manual Backups to Keep | `glossary_files.py`, `GlossaryManager_GUI.py` |
-| Manual Glossary Path | `manual_glossary_path` | * Manual Glossary Path | `async_batch_core.py`, `direct_text_store.py` |
 | Manual Glossary Prompt | `manual_glossary_prompt` | * Manual Glossary Prompt; env `GLOSSARY_SYSTEM_PROMPT` | `app.py`, `discord_bot.py` |
-| Parallel EPUB Glossary Active Profile | `parallel_epub_glossary_active_profile` | * Parallel EPUB Glossary Active Profile | `parallel_epub_core.py` |
-| Parallel EPUB Glossary Profiles (not shown) | `parallel_epub_glossary_profiles` | * Parallel EPUB Glossary Profiles | `parallel_epub_core.py` |
-| Parallel EPUB Glossary Wrapper Prompt | `parallel_epub_glossary_wrapper_prompt` | * Parallel EPUB Glossary Wrapper Prompt | `parallel_epub_core.py`, `parallel_epub_glossary.py` |
-| Parallel EPUB Pair Selection | `parallel_epub_pair_selection` | * Parallel EPUB Pair Selection | `parallel_epub_core.py`, `translator_gui.py` |
-| Save Glossary Backup in Output | `save_glossary_in_output` | Also save duplicate glossary files in the current output/source folder. | `app.py`, `discord_bot.py` |
-| Similarity | `fuzzy_auto_mapping_threshold` | * Similarity; env `FUZZY_AUTO_MAPPING_THRESHOLD` | `settings_rules.py`, `GlossaryManager_GUI.py` |
 | Smart Filtering (Off: Send the Full Text) | `glossary_use_smart_filter` | Bypass all text filtering and send the entire novel to the extractor. | `run_env.py`, `GlossaryManager_GUI.py` |
-| Unified Glossary Source Language | `unified_glossary_source_language` | * Unified Glossary Source Language; env `UNIFIED_GLOSSARY_SOURCE_LANGUAGE` | `app.py`, `async_batch_core.py` |
 
 #### Extraction & Parsing > QA Scanner (9)
 
