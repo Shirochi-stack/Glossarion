@@ -2302,7 +2302,9 @@ mod settings_tests {
             nt("term", "마왕", "마왕"),
             nt("term", "Sword", "Sword"),
         ];
-        assert_eq!(filter_extracted_terms(&cfg, &mut terms, &[], &mut warnings), 2);
+        // The book's raw names say the source is CJK.
+        let book = vec!["유카리".to_string(), "김상현".to_string()];
+        assert_eq!(filter_extracted_terms(&cfg, &mut terms, &book, &mut warnings), 2);
         assert_eq!(terms[0].source, "성좌");
         // Off by default.
         let cfg = cfg_with(&[]);
