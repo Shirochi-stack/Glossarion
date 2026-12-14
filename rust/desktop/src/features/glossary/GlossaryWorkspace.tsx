@@ -11,6 +11,7 @@ import { DEFAULT_GLOSSARY_TEMPERATURE } from "../../lib/defaults";
 import { useSettings } from "../../state/settings";
 import { glossaryRowHeight, glossaryTreeFontPx, zoomGlossaryTreeFont } from "./treeFont";
 import { useWorkspace } from "../../state/workspace";
+import { customColumnNames, extraDirty, extraDraft, extraToSave } from "./customColumns";
 import { GlossaryHistoryModal } from "./GlossaryHistoryModal";
 import { GlossaryFilesModal } from "./GlossaryFilesModal";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
@@ -105,6 +106,7 @@ export function GlossaryWorkspace() {
   const [draftTranslation, setDraftTranslation] = useState("");
   const [draftCategory, setDraftCategory] = useState("");
   const [draftNote, setDraftNote] = useState("");
+  const [draftExtra, setDraftExtra] = useState<Record<string, string>>({});
   const [savingDraft, setSavingDraft] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -271,19 +273,25 @@ export function GlossaryWorkspace() {
     [rows, data, selectedRef],
   );
 
+  // Custom Glossary Fields besides description, one field each in the inspector.
+  const customColumns = useMemo(() => customColumnNames(data?.custom_fields), [data?.custom_fields]);
+  const selectedExtraKey = JSON.stringify(selected?.extra ?? {});
+
   useEffect(() => {
     if (!selected) return;
     setDraftTranslation(selected.translation ?? "");
     setDraftCategory(selected.category ?? "");
     setDraftNote(selected.note ?? "");
+    setDraftExtra(extraDraft(customColumns, selected.extra));
     setSavedFlash(false);
-  }, [selected?.ref, selected?.translation, selected?.category, selected?.note]);
+  }, [selected?.ref, selected?.translation, selected?.category, selected?.note, selectedExtraKey, customColumns]);
 
   const draftDirty =
     !!selected &&
     (draftTranslation !== (selected.translation ?? "") ||
       draftCategory !== (selected.category ?? "") ||
-      draftNote !== (selected.note ?? ""));
+      draftNote !== (selected.note ?? "") ||
+      extraDirty(draftExtra, selected.extra));
 
   const treeFontPx = glossaryTreeFontPx(config.glossary_editor_tree_font_size);
   const rowHeight = glossaryRowHeight(treeFontPx);
@@ -318,6 +326,9 @@ export function GlossaryWorkspace() {
         translation: draftTranslation,
         category: draftCategory,
         note: draftNote,
+        ...(customColumns.length || Object.keys(selected.extra ?? {}).length
+          ? { extra: extraToSave(draftExtra, selected.extra) }
+          : {}),
       });
       setSavedFlash(true);
       setTimeout(() => setSavedFlash(false), 1800);
@@ -965,6 +976,20 @@ export function GlossaryWorkspace() {
                 />
               </label>
 
+              {customColumns.map((column) => (
+                <label key={column} className="block text-[12px] font-medium text-muted">
+                  {column}
+                  <input
+                    value={draftExtra[column] ?? ""}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      setDraftExtra((prev) => ({ ...prev, [column]: value }));
+                    }}
+                    className="mt-1.5 h-8 w-full rounded-[7px] border border-hairline bg-field px-2.5 text-[13px] text-fg outline-none focus:border-accent"
+                  />
+                </label>
+              ))}
+
               <div className="flex items-center gap-2">
                 <button
                   type="submit"
@@ -981,6 +1006,7 @@ export function GlossaryWorkspace() {
                       setDraftTranslation(selected.translation ?? "");
                       setDraftCategory(selected.category ?? "");
                       setDraftNote(selected.note ?? "");
+                      setDraftExtra(extraDraft(customColumns, selected.extra));
                     }}
                     className="rounded-[7px] border border-hairline px-2.5 py-1.5 text-[12px] text-muted hover:text-fg"
                   >

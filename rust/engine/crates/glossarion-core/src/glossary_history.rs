@@ -80,6 +80,9 @@ pub struct SnapshotEntry {
     pub aliases: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_inject: bool,
+    /// The custom column values (custom_glossary_fields other than description).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -96,6 +99,7 @@ impl From<&GlossaryTerm> for SnapshotEntry {
             description: t.note.clone(),
             aliases: t.aliases.clone(),
             auto_inject: t.auto_inject,
+            extra: t.extra.clone(),
         }
     }
 }
@@ -114,6 +118,7 @@ impl SnapshotEntry {
             aliases: self.aliases.clone(),
             note: self.description.clone(),
             auto_inject: self.auto_inject,
+            extra: self.extra.clone(),
         }
     }
 
@@ -921,6 +926,7 @@ mod tests {
             auto_inject: true,
             occurrences: 1,
             first_chapter: String::new(),
+            extra: Default::default(),
         }
     }
 
