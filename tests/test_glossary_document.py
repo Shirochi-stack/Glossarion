@@ -415,11 +415,18 @@ MOVED_BLOCKS = {
         ("source_index = int(item.data(0, Qt.UserRole))", "source_index = int(ref)"),
         ("self.current_glossary_data", "data"),
     ]),
-    "can_resolve_gender": (11177, 11177, 12, 4, []),
+    # 2026-12-14 "Exclude Gender Column" (owner: "update this to include 'Exclude Gender Column' to the
+    # options"): an excluded name keeps Resolve Gender… so the decision can be changed back
+    "can_resolve_gender": (11177, 11177, 12, 4, [
+        ("bool(status.get('conflict'))", "bool(status.get('conflict') or status.get('excluded'))"),
+    ]),
     "format_tracker_location": (11179, 11189, 8, 0, [
         ("def _format_tracker_location(occurrence):", "def format_tracker_location(occurrence):"),
     ]),
-    "current_gender_decision": (11208, 11210, 12, 4, []),
+    # 2026-12-14 the stored decision can be "exclude" (Exclude Gender Column) too
+    "current_gender_decision": (11208, 11210, 12, 4, [
+        ("{'auto', *BINARY_GENDERS}", "VALID_DECISIONS"),
+    ]),
     "gender_settings_labels": (11235, 11238, 12, 4, []),
     "gender_history_line": (11251, 11258, 16, 4, [
         ("history_layout.addWidget(QLabel(\n", "return (\n"),
@@ -628,6 +635,8 @@ REWIRE_SPANS = (
     (8, 7, 2),
     (47, 47, 11),
     (64, 63, 11),  # Relations Tracker
+    # 2026-12-14 "Exclude Gender Column": an excluded row's Gender cell is empty, its tooltip says why
+    (69, 69, 9),
     (91, 178, 4), (276, 277, 27), (457, 475, 3), (477, 478, 2), (480, 507, 3),
     (509, 511, 2), (513, 515, 2), (517, 523, 2), (525, 528, 2), (530, 534, 2),
     (558, 557, 2),  # Relations Tracker
@@ -730,7 +739,9 @@ REWIRE_SPANS = (
     (10941, 10963, 2), (10968, 10973, 2), (10981, 11001, 2), (11018, 11018, 1),
     (11076, 11075, 4),  # the toolbar's diff tracker: "Track changes" and "🕓 Diff History" (glossary_history_dialog)
     (11096, 11128, 1), (11165, 11173, 3),
-    (11177, 11190, 2), (11208, 11210, 1), (11235, 11238, 1), (11251, 11258, 3), (11264, 11266, 1), (11301, 11306, 1),
+    (11177, 11190, 2), (11208, 11210, 1), (11235, 11238, 1), (11251, 11258, 3), (11264, 11266, 1),
+    (11280, 11280, 2),  # 2026-12-14 the Resolve Tracked Gender radios: + "Exclude Gender Column"
+    (11301, 11306, 1),
     # Owner 2026-12-13 ("changed the gender from Male to Female, but it got forcibly auto updated back"):
     # after a Gender cell edit every row of the tracked name shows the recorded decision
     (11322, 11321, 14), (11324, 11323, 1),

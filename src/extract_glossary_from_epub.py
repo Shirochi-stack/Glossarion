@@ -2929,7 +2929,7 @@ def set_gender_tracker_decisions(output_path: str, decisions: Dict[str, str]) ->
             if not isinstance(_gender_tracking.tracker_entry_for_raw(tracker, raw_name), dict):
                 continue
             decision = _normalize_gender_value(requested)
-            if decision not in {"auto", *BINARY_GENDERS}:
+            if decision not in _gender_tracking.VALID_DECISIONS:
                 decision = "auto"
             changed = _gender_tracking.set_tracker_gender(tracker, raw_name, decision) or changed
         return changed

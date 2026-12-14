@@ -23,7 +23,9 @@ from gender_tracking import (
     BINARY_GENDERS,
     automatic_chapter_gender as _shared_automatic_chapter_gender,
     display_gender,
+    automatic_storage_gender as _shared_automatic_storage_gender,
     effective_gender as _shared_effective_gender,
+    gender_excluded as _shared_gender_excluded,
     normalize_bias as _shared_normalize_bias,
     normalize_gender as _shared_normalize_gender,
     normalized_decision as _shared_normalized_decision,
@@ -684,6 +686,11 @@ def _gender_variant_allowed(tracker, raw_name, gender, chapter_ref=None, availab
         return True
     if decision in BINARY_GENDERS:
         return actual == decision
+    if _shared_gender_excluded(entry):
+        # "Exclude Gender Column": one row survives (the most observed gender's), emitted
+        # without a gender (``_gender_excluded_for``)
+        carrier = _shared_automatic_storage_gender(entry, "")
+        return carrier not in available or actual == carrier
     if _gender_noise_threshold() >= 1.0 and bias == "none":
         return True
     if _gender_is_rare_noise(entry, actual, raw_name):
@@ -718,12 +725,19 @@ def _emitted_gender(tracker, raw_name, stored_gender, chapter_ref=None, availabl
     )
 
 
-def _replace_token_gender(line, gender):
-    """Replace or insert a token-efficient entry's bracketed gender."""
+def _gender_excluded_for(tracker, raw_name):
+    """The tracker's decision for this name is "Exclude Gender Column": the emitted row has no gender."""
+    return _shared_gender_excluded(_tracker_entry_for_raw(tracker, raw_name))
+
+
+def _replace_token_gender(line, gender, clear=False):
+    """Replace or insert a token-efficient entry's bracketed gender; ``clear`` removes it."""
     gender = _normal_gender(gender)
+    bracket = re.search(r"\s*\[[^\]]*\](?=\s*(?::|$))", line)
+    if clear:
+        return f"{line[:bracket.start()]}{line[bracket.end():]}" if bracket else line
     if gender not in BINARY_GENDERS:
         return line
-    bracket = re.search(r"\s*\[[^\]]*\](?=\s*(?::|$))", line)
     if bracket:
         return f"{line[:bracket.start()]} [{display_gender(gender)}]{line[bracket.end():]}"
 
@@ -1081,7 +1095,10 @@ def _compress_token_efficient_format(lines, source_text, glossary_path=None, cha
                     chapter_ref,
                     available_genders,
                 )
-                filtered_lines.append(_replace_token_gender(line, emitted_gender) if is_gender_entry else line)
+                filtered_lines.append(
+                    _replace_token_gender(line, emitted_gender,
+                                          clear=_gender_excluded_for(gender_tracker, raw_name))
+                    if is_gender_entry else line)
         elif not stripped:
             # Keep blank lines
             filtered_lines.append(line)
@@ -1169,8 +1186,10 @@ def _compress_legacy_csv_format(lines, source_text, glossary_path=None, chapter_
                         chapter_ref,
                         available_genders,
                     )
-                    if is_char and emitted_gender in BINARY_GENDERS and gender_idx < len(parts):
-                        parts[gender_idx] = display_gender(emitted_gender)
+                    if is_char and gender_idx < len(parts) and (
+                            emitted_gender in BINARY_GENDERS
+                            or (parts[gender_idx] and _gender_excluded_for(gender_tracker, raw_name))):
+                        parts[gender_idx] = display_gender(emitted_gender)  # '' when excluded
                         filtered_lines.append(sep.join(parts))
                     else:
                         filtered_lines.append(line)
@@ -1257,6 +1276,10 @@ def _compress_json_glossary(json_data, source_text, glossary_path=None, chapter_
             chapter_ref,
             available_genders,
         )
+        if value.get("gender") and _gender_excluded_for(gender_tracker, raw_name):
+            resolved = value.copy()
+            resolved["gender"] = ""
+            return resolved
         if emitted not in BINARY_GENDERS or _normal_gender(value.get("gender", "")) == emitted:
             return value
         resolved = value.copy()
