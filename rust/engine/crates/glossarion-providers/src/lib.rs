@@ -9,6 +9,7 @@ pub mod auth;
 pub mod keys;
 pub mod manifest;
 pub mod paths;
+pub mod schedule;
 pub mod stream_guards;
 
 pub use adapter::{

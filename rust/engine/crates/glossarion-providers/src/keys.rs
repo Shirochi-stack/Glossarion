@@ -90,6 +90,12 @@ pub struct KeyPoolEntry {
     /// True for local/OAuth/browser entries that don't require a static API key string.
     #[serde(default)]
     pub keyless: bool,
+    /// disable_schedule: while a window is active the key counts as disabled.
+    #[serde(default)]
+    pub disable_schedule: Option<Value>,
+    /// queue_schedule: requests that would use the key wait until its window ends.
+    #[serde(default)]
+    pub queue_schedule: Option<Value>,
 }
 
 fn default_cooldown_secs() -> u64 {
@@ -123,6 +129,13 @@ impl KeyPoolEntry {
             }
         }
         true
+    }
+
+    /// Eligible and not switched off by its Disable schedule at 
+ow.
+    pub fn is_selectable(&self, context: Option<KeyContext>, now: chrono::DateTime<Utc>) -> bool {
+        self.is_eligible_for(context)
+            && !crate::schedule::key_disabled_by_schedule(self.disable_schedule.as_ref(), now)
     }
 }
 
@@ -192,11 +205,27 @@ impl KeyRotator {
         let Ok(mut guard) = self.inner.lock() else {
             return PoolPick::Empty;
         };
-        let now = Utc::now().timestamp();
+        let moment = Utc::now();
+        let now = moment.timestamp();
         let len = guard.entries.len();
         if len == 0 {
             return PoolPick::Empty;
         }
+        // keys outside every Request Queue window are preferred: a queued key is skipped while some
+        // usable peer is not queued (when every usable key is queued the request waits instead)
+        let queue_skip: Vec<bool> = (0..len)
+            .map(|i| {
+                let e = &guard.entries[i];
+                if !crate::schedule::key_queued_now(e.queue_schedule.as_ref(), moment) {
+                    return false;
+                }
+                guard.entries.iter().enumerate().any(|(j, p)| {
+                    j != i
+                        && p.is_selectable(context, moment)
+                        && !crate::schedule::key_queued_now(p.queue_schedule.as_ref(), moment)
+                })
+            })
+            .collect();
 
         // Determine starting index: sticky mode keeps current index if ready & not excluded;
         // force_rotation advances after `rotation_frequency` consecutive uses.
@@ -206,7 +235,10 @@ impl KeyRotator {
         for offset in 0..len {
             let idx = (start_idx + offset) % len;
             let entry = &guard.entries[idx];
-            if exclude_ids.contains(&entry.id) || !entry.is_eligible_for(context) {
+            if exclude_ids.contains(&entry.id)
+                || !entry.is_selectable(context, moment)
+                || queue_skip[idx]
+            {
                 continue;
             }
             if entry.cooldown_until <= now {
@@ -239,6 +271,21 @@ impl KeyRotator {
         } else {
             PoolPick::Empty
         }
+    }
+
+    /// When this pool must wait for its Request Queue windows: None while some usable key is
+    /// outside its queue window (or none is queued), else the earliest window end among the
+    /// queued keys.
+    pub fn queue_wait_until(&self, context: Option<KeyContext>) -> Option<chrono::DateTime<Utc>> {
+        let guard = self.inner.lock().ok()?;
+        let moment = Utc::now();
+        let queues: Vec<Option<crate::schedule::Schedule>> = guard
+            .entries
+            .iter()
+            .filter(|e| e.is_selectable(context, moment))
+            .map(|e| e.queue_schedule.as_ref().and_then(crate::schedule::from_config))
+            .collect();
+        crate::schedule::pool_queue_wait_until(&queues, moment)
     }
 
     /// Convenience wrapper compatible with earlier callers.
@@ -359,5 +406,54 @@ mod tests {
         assert_eq!(rot.next_available().unwrap().id, 1);
         rot.mark_cooldown(1, 30);
         assert_eq!(rot.next_available().unwrap().id, 2);
+    }
+
+    fn always_window() -> Value {
+        serde_json::json!({
+            "windows": [{"start": "00:00", "end": "24:00"}],
+            "weekdays": [0, 1, 2, 3, 4, 5, 6],
+            "timezone": "UTC"
+        })
+    }
+
+    fn key(id: i64) -> KeyPoolEntry {
+        KeyPoolEntry {
+            id,
+            name: format!("K{id}"),
+            api_key: format!("sk-{id}"),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn disable_schedule_removes_a_key_from_selection() {
+        let mut a = key(1);
+        a.disable_schedule = Some(always_window());
+        let rot = KeyRotator::with_rotation(vec![a, key(2)], true, 1);
+        assert_eq!(rot.next_available().unwrap().id, 2);
+        assert_eq!(rot.next_available().unwrap().id, 2);
+    }
+
+    #[test]
+    fn queued_key_is_skipped_while_a_peer_is_outside_its_window() {
+        let mut a = key(1);
+        a.queue_schedule = Some(always_window());
+        let rot = KeyRotator::with_rotation(vec![a, key(2)], true, 1);
+        assert_eq!(rot.next_available().unwrap().id, 2);
+        assert_eq!(rot.next_available().unwrap().id, 2);
+        assert!(rot.queue_wait_until(None).is_none());
+    }
+
+    #[test]
+    fn pool_waits_when_every_usable_key_is_queued() {
+        let mut a = key(1);
+        a.queue_schedule = Some(always_window());
+        let mut b = key(2);
+        b.queue_schedule = Some(always_window());
+        let rot = KeyRotator::with_rotation(vec![a, b], true, 1);
+        // the keys stay selectable and the request waits before sending
+        assert!(rot.next_available().is_some());
+        assert!(rot.queue_wait_until(None).is_some());
     }
 }

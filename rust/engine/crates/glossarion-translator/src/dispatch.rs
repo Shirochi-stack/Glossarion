@@ -8,7 +8,7 @@ use glossarion_providers::{
 };
 use serde_json::json;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -76,6 +76,8 @@ fn raw_entries_to_pool(
             api_call_delay_max_ms: item.api_call_delay_max_ms,
             disabled_contexts: item.disabled_contexts,
             request_parameters: item.request_parameters,
+            disable_schedule: item.disable_schedule,
+            queue_schedule: item.queue_schedule,
             keyless,
             ..Default::default()
         };
@@ -85,6 +87,115 @@ fn raw_entries_to_pool(
         }
     }
     out
+}
+
+/// The main key's Request Queue schedule (equest_queue_schedule).
+fn main_queue_schedule(cfg: &ConfigStore) -> Option<serde_json::Value> {
+    cfg.get(glossarion_providers::schedule::MAIN_QUEUE_CONFIG_KEY)
+        .ok()
+        .flatten()
+        .filter(|v| v.is_object() || v.is_string())
+}
+
+#[derive(Default)]
+struct QueueEpisode {
+    waiting: usize,
+    started: Option<std::time::Instant>,
+    announced: HashSet<i64>,
+    last_log: Option<std::time::Instant>,
+}
+
+fn queue_episode() -> &'static Mutex<QueueEpisode> {
+    static E: OnceLock<Mutex<QueueEpisode>> = OnceLock::new();
+    E.get_or_init(|| Mutex::new(QueueEpisode::default()))
+}
+
+/// One start line per target and one progress line per 3 minutes for all waiting requests together.
+struct QueueGuard;
+
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = queue_episode().lock() {
+            g.waiting = g.waiting.saturating_sub(1);
+            if g.waiting == 0 {
+                g.started = None;
+                g.announced.clear();
+                g.last_log = None;
+            }
+        }
+    }
+}
+
+/// Request Queue: block until until (the earliest end of the queue windows), cancel-aware.
+async fn wait_for_queue_window(
+    ctx: &DispatchContext<'_>,
+    until: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    use glossarion_providers::schedule as sched;
+    let log = |msg: String| {
+        if let Some(eb) = ctx.bus {
+            eb.log_stage(ctx.job_id, ctx.book_id, "api", "info", "request_queue", msg, None);
+        }
+    };
+    let now = chrono::Utc::now();
+    if until <= now {
+        return Ok(());
+    }
+    let announce = {
+        let mut g = queue_episode().lock().unwrap();
+        if g.waiting == 0 {
+            g.started = Some(std::time::Instant::now());
+            g.announced.clear();
+            g.last_log = Some(std::time::Instant::now());
+        }
+        g.waiting += 1;
+        g.announced.insert(until.timestamp())
+    };
+    let _guard = QueueGuard;
+    if announce {
+        let secs = (until - now).num_seconds() as f64;
+        log(format!(
+            "⏳ Request Queue ({}): waiting {} — requests start at {} (local) / {} UTC",
+            ctx.tag,
+            sched::format_wait(secs, true),
+            sched::format_clock(until, "local", now),
+            sched::format_clock(until, "UTC", now),
+        ));
+    }
+    loop {
+        let now = chrono::Utc::now();
+        if now >= until {
+            return Ok(());
+        }
+        let line = {
+            let mut g = queue_episode().lock().unwrap();
+            let due = g
+                .last_log
+                .map(|t| t.elapsed().as_secs() >= sched::LOG_INTERVAL_SECONDS)
+                .unwrap_or(true);
+            if due {
+                g.last_log = Some(std::time::Instant::now());
+                let waited = g.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                Some(format!(
+                    "⏳ Request Queue ({}): waited {}, {} left (starts {} local)",
+                    ctx.tag,
+                    sched::format_wait(waited, false),
+                    sched::format_wait((until - now).num_seconds() as f64, true),
+                    sched::format_clock(until, "local", now),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(l) = line {
+            log(l);
+        }
+        let remaining = (until - now).to_std().unwrap_or(Duration::from_millis(500));
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
+            _ = tokio::time::sleep(remaining.min(Duration::from_millis(500))) => {}
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -161,6 +272,7 @@ pub fn build_context_rotators(
             enabled: true,
             cooldown_secs: 30,
             keyless: !requires_key,
+            queue_schedule: main_queue_schedule(cfg),
             ..Default::default()
         });
         next_id += 1;
@@ -191,6 +303,7 @@ pub fn build_context_rotators(
                 enabled: true,
                 cooldown_secs: 30,
                 keyless: !requires_key,
+                queue_schedule: main_queue_schedule(cfg),
                 ..Default::default()
             });
             next_id += 1;
@@ -583,6 +696,19 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
             };
 
+        // Request Queue: when every usable key of the chosen pool is inside its queue window the
+        // request waits until the earliest window end
+        if !is_fallback {
+            let (queue_rot, queue_ctx) = if pool_tag == "truncation_retry" {
+                (&ctx.rotators.truncation, KeyContext::TruncationRetry)
+            } else {
+                (&ctx.rotators.primary, ctx.rotators.context)
+            };
+            if let Some(until) = queue_rot.queue_wait_until(Some(queue_ctx)) {
+                wait_for_queue_window(&ctx, until).await?;
+            }
+        }
+
         // Optional per-key pacing delay
         if chosen_entry.api_call_delay_ms > 0 {
             let delay_ms = if chosen_entry.api_call_delay_max_ms > chosen_entry.api_call_delay_ms {
@@ -724,6 +850,53 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             if tk > 0 {
                 req.top_k = Some(tk as u32);
             }
+        }
+
+        // Block other scripts (sampler-level ban) and the preset logit-bias word lists
+        let mut guard_scripts: Vec<&'static str> = Vec::new();
+        let mut guard_source = String::new();
+        {
+            let ban_base_url = req
+                .base_url_override
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&manifest.base_url)
+                .to_string();
+            let ban_api_key = req.api_key.clone();
+            let source_text = req
+                .messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let input = crate::script_ban::BanInput {
+                config: ctx.config,
+                stage: ctx.stage,
+                tag: ctx.tag,
+                book_id: ctx.book_id,
+                provider_id: &manifest.id,
+                model: &model_id,
+                base_url: &ban_base_url,
+                api_key: &ban_api_key,
+                anti_duplicate: anti_dup_enabled,
+                source_text: &source_text,
+            };
+            guard_scripts = crate::script_ban::request_ban(&input).0;
+            if let Some(extra) = crate::script_ban::logit_bias_for(&input).await {
+                let n = extra.len();
+                let merged = req.logit_bias.get_or_insert_with(serde_json::Map::new);
+                for (k, v) in extra {
+                    merged.insert(k, v);
+                }
+                if let Some(eb) = ctx.bus {
+                    let msg = format!("🔤 Block other scripts / logit bias: {n} tokens for {model_id}");
+                    if crate::script_ban::log_once(&msg) {
+                        eb.log_stage(ctx.job_id, ctx.book_id, ctx.stage, "info", "logit_bias", msg, None);
+                    }
+                }
+            }
+            guard_source = source_text;
         }
 
         let key_label = if is_fallback {
@@ -1017,6 +1190,32 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                         );
                     }
                     continue;
+                }
+
+                // Output guard: foreign-script characters in an answer that should not have them
+                if !guard_scripts.is_empty() {
+                    let allow = ctx.config.get_bool_any(&["script_ban_allow_kaomoji"], false);
+                    if let Some(leak) = crate::script_ban::foreign_script_leak(
+                        &resp.text,
+                        &guard_scripts,
+                        &guard_source,
+                        allow,
+                    ) {
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                ctx.stage,
+                                "warn",
+                                "foreign_script_leak",
+                                format!(
+                                    "⚠️ [{}] The answer holds {} character(s) of a blocked script: {}",
+                                    ctx.tag, leak.chars, leak.sample
+                                ),
+                                None,
+                            );
+                        }
+                    }
                 }
 
                 // Success!
