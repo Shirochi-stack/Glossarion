@@ -4,6 +4,7 @@ pub mod db;
 pub mod epub;
 pub mod epub_compiler;
 pub mod epub_package;
+pub mod gender_tracking;
 pub mod glossary;
 pub mod glossary_files;
 pub mod glossary_history;

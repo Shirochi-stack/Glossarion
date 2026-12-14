@@ -625,9 +625,8 @@ where
             return Ok(summary);
         }
 
-        let entries_per_req = config
-            .get_u64_any(&["partial_b2_entries_per_request"], 20)
-            .clamp(1, 60) as usize;
+        // -1 (default): automatic, from the output limit and compression factor
+        let entries_per_req = crate::glossary_sizing::partial_b2_entries_per_request(config).max(1);
         let total_batches = all_items.chunks(entries_per_req).len();
         bus.log_stage(
             job_id,

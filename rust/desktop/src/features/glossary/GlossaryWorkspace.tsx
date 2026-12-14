@@ -10,6 +10,7 @@ import { isTauri, pickGlossaryFile } from "../../lib/platform";
 import { DEFAULT_GLOSSARY_TEMPERATURE } from "../../lib/defaults";
 import { useSettings } from "../../state/settings";
 import { glossaryRowHeight, glossaryTreeFontPx, zoomGlossaryTreeFont } from "./treeFont";
+import { glossaryMaxOutputTokens, manualContextLimit } from "./requestSizing";
 import { useWorkspace } from "../../state/workspace";
 import { customColumnNames, extraDirty, extraDraft, extraToSave } from "./customColumns";
 import { GlossaryHistoryModal } from "./GlossaryHistoryModal";
@@ -1358,10 +1359,11 @@ export function GlossaryWorkspace() {
                     Max Output Tokens
                     <input
                       type="number"
-                      min={256}
+                      min={-1}
                       step={512}
-                      value={Number(config.glossary_max_output_tokens ?? 4096)}
-                      onChange={(e) => setValue("glossary_max_output_tokens", Math.max(256, Number(e.target.value) || 4096))}
+                      title="-1 uses the main Max Output Tokens"
+                      value={glossaryMaxOutputTokens(config.glossary_max_output_tokens)}
+                      onChange={(e) => setValue("glossary_max_output_tokens", glossaryMaxOutputTokens(e.target.value))}
                       className="mt-1 h-8 w-full rounded-[6px] border border-hairline bg-field px-2 font-mono text-[12.5px] text-fg tabular-nums outline-none focus:border-accent"
                     />
                   </label>
@@ -1381,10 +1383,11 @@ export function GlossaryWorkspace() {
                     Context Limit
                     <input
                       type="number"
-                      min={2000}
-                      step={1000}
-                      value={Number(config.manual_context_limit ?? 12000)}
-                      onChange={(e) => setValue("manual_context_limit", Math.max(2000, Number(e.target.value) || 12000))}
+                      min={0}
+                      step={1}
+                      title="Earlier extraction exchanges a request remembers (with Disable Glossary History off and Contextual Translation on)"
+                      value={manualContextLimit(config.manual_context_limit)}
+                      onChange={(e) => setValue("manual_context_limit", manualContextLimit(e.target.value))}
                       className="mt-1 h-8 w-full rounded-[6px] border border-hairline bg-field px-2 font-mono text-[12.5px] text-fg tabular-nums outline-none focus:border-accent"
                     />
                   </label>

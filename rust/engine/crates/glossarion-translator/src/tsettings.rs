@@ -338,7 +338,6 @@ impl TranslateSettings {
 /// (`cached_chunk_size`: the smallest per-key limit, lowered to what a provider said it accepts).
 pub fn chunk_budget_tokens(cfg: &ConfigStore) -> usize {
     let s = Settings::new(cfg);
-    let configured = max_output_tokens(cfg) as i64;
     let output_limit = effective_output_limit(cfg) as i64;
     let margin = 500i64;
     let minimum = 1000i64;
@@ -349,16 +348,8 @@ pub fn chunk_budget_tokens(cfg: &ConfigStore) -> usize {
             return manual.max(minimum) as usize;
         }
     }
-    let factor = if auto {
-        auto_compression_factor(configured)
-    } else {
-        let f = s.float("compression_factor", 3.0);
-        if f <= 0.0 {
-            0.000_000_000_001
-        } else {
-            f
-        }
-    };
+    let factor = effective_compression_factor(cfg);
+    let factor = if factor <= 0.0 { 0.000_000_000_001 } else { factor };
     let raw = ((output_limit - margin) as f64 / factor) as i64;
     raw.max(minimum) as usize
 }
@@ -474,6 +465,18 @@ pub fn effective_output_limit(cfg: &ConfigStore) -> u32 {
         })
         .min()
         .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+}
+
+/// The main "Input->Output Compression" factor (`get_effective_compression_factor`, also
+/// GLOSSARY_REFINEMENT_COMPRESSION_FACTOR): with Auto Compression Factor on (default) the table for
+/// the main output token limit, otherwise the stored `compression_factor` (default 3.0).
+pub fn effective_compression_factor(cfg: &ConfigStore) -> f64 {
+    let s = Settings::new(cfg);
+    if s.boolean("auto_compression_factor", true) {
+        auto_compression_factor(max_output_tokens(cfg) as i64)
+    } else {
+        s.float("compression_factor", 3.0)
+    }
 }
 
 /// `ConfigStateMixin._update_auto_compression_factor` thresholds.

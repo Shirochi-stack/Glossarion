@@ -1774,10 +1774,132 @@ fn gender_class(value: &str) -> &'static str {
     }
 }
 
-/// `{display name: male | female}` for the glossary's characters whose gender is confident: the
-/// gender cells of every row of that character agree on one binary gender.
-pub fn character_genders(entries: &[GEntry]) -> HashMap<String, String> {
-    let mut rows: Vec<(String, HashSet<&'static str>)> = Vec::new();
+/// A gender change the tracker records counts as dated only when each side has this many
+/// observations (`DATED_CHANGE_MIN_OBSERVATIONS`).
+const DATED_CHANGE_MIN_OBSERVATIONS: usize = 2;
+
+/// `_dated_gender`: the tracker's gender at `chapter` when the entry records ONE dated change
+/// (male then female or the reverse, each side seen at least twice) and the chapter is clearly on
+/// one side of it; '' otherwise.
+fn dated_gender(entry: &Value, chapter: Option<f64>) -> &'static str {
+    use glossarion_core::gender_tracking as gt;
+    let Some(chapter) = chapter else { return "" };
+    let mut occ = gt::normalized_occurrences(Some(entry));
+    occ.sort_by_key(|(o, _)| gt::occurrence_sort_key(o));
+    // (gender, count, first chapter, last chapter)
+    let mut runs: Vec<(String, usize, f64, f64)> = Vec::new();
+    for (o, g) in occ {
+        let Some(n) = o.get("chapter_num").and_then(|v| match v {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        }) else {
+            return "";
+        };
+        match runs.last_mut() {
+            Some(last) if last.0 == g => {
+                last.1 += 1;
+                last.3 = n;
+            }
+            _ => runs.push((g, 1, n, n)),
+        }
+    }
+    if runs.len() != 2 || runs.iter().any(|r| r.1 < DATED_CHANGE_MIN_OBSERVATIONS) {
+        return "";
+    }
+    let pick = if chapter >= runs[1].2 {
+        &runs[1].0
+    } else if chapter <= runs[0].3 {
+        &runs[0].0
+    } else {
+        return "";
+    };
+    match pick.as_str() {
+        "male" => "male",
+        "female" => "female",
+        _ => "",
+    }
+}
+
+/// `tracker_gender`: `(gender, conflict)` of one gender-tracker entry: the decision when it is male /
+/// female; the one gender seen when only one was; the dated gender at `chapter` when exactly one
+/// dated change is recorded; otherwise `("", true)`. Nothing seen = `("", false)`.
+fn tracker_gender(entry: &Value, chapter: Option<f64>) -> (&'static str, bool) {
+    use glossarion_core::gender_tracking as gt;
+    match gt::normalized_decision(Some(entry)).as_str() {
+        "male" => return ("male", false),
+        "female" => return ("female", false),
+        // "Exclude Gender Column": several people, never one gender
+        gt::EXCLUDE_DECISION => return ("", true),
+        _ => {}
+    }
+    let counts = gt::gender_counts(Some(entry));
+    let count = |g: &str| counts.iter().find(|(k, _)| k == g).map(|(_, n)| *n).unwrap_or(0);
+    let (male, female) = (count("male"), count("female"));
+    let other: usize = counts.iter().filter(|(g, _)| g != "male" && g != "female").map(|(_, n)| n).sum();
+    if other > 0 && (male > 0 || female > 0) {
+        return ("", true);
+    }
+    if male > 0 && female > 0 {
+        let dated = dated_gender(entry, chapter);
+        return if dated.is_empty() { ("", true) } else { (dated, false) };
+    }
+    if male > 0 {
+        ("male", false)
+    } else if female > 0 {
+        ("female", false)
+    } else {
+        ("", false)
+    }
+}
+
+/// `confident_gender`: male / female when ONE character's gender is confidently known: the
+/// glossary cells agree on one binary gender (or say nothing), the tracker entries have no
+/// conflict, and when both claim a gender they agree.
+fn confident_gender(glossary_genders: &[&str], trackers: &[&Value], chapter: Option<f64>) -> &'static str {
+    let classes: HashSet<&'static str> =
+        glossary_genders.iter().map(|g| gender_class(g)).filter(|c| !c.is_empty()).collect();
+    if classes.contains("other") || classes.len() > 1 {
+        return "";
+    }
+    let glossary_claim = classes.into_iter().next().unwrap_or("");
+    let mut claims: HashSet<&'static str> = HashSet::new();
+    for t in trackers {
+        let (claim, conflict) = tracker_gender(t, chapter);
+        if conflict {
+            return "";
+        }
+        if !claim.is_empty() {
+            claims.insert(claim);
+        }
+    }
+    if claims.len() > 1 {
+        return "";
+    }
+    let tracker_claim = claims.into_iter().next().unwrap_or("");
+    if !glossary_claim.is_empty() && !tracker_claim.is_empty() && glossary_claim != tracker_claim {
+        return "";
+    }
+    if glossary_claim.is_empty() {
+        tracker_claim
+    } else {
+        glossary_claim
+    }
+}
+
+/// The book's gender tracker (`<glossary stem>_gender_tracker.json` beside `glossary.csv`), when
+/// there is one (`load_gender_tracker`).
+pub fn load_gender_tracker(out_dir: &Path) -> Option<Value> {
+    let path = glossarion_core::gender_tracking::tracker_path_for_glossary(&out_dir.join("glossary.csv"));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    v.is_object().then_some(v)
+}
+
+/// `{display name: male | female}` for the glossary's characters whose gender is confident
+/// (`confident_gender` with the Relations & Gender Tracker at `chapter`): rows sharing a display
+/// name are one character; a tracker entry is matched by the row's exact raw name.
+pub fn character_genders(entries: &[GEntry], tracker: Option<&Value>, chapter: Option<f64>) -> HashMap<String, String> {
+    let mut rows: Vec<(String, Vec<&str>, Vec<&Value>)> = Vec::new();
     for e in entries {
         if !e.is_character_row() {
             continue;
@@ -1786,29 +1908,26 @@ pub fn character_genders(entries: &[GEntry]) -> HashMap<String, String> {
         if name.is_empty() {
             continue;
         }
-        let class = gender_class(&e.gender);
-        match rows.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, set)) => {
-                if !class.is_empty() {
-                    set.insert(class);
-                }
-            }
+        let found = tracker.and_then(|t| glossarion_core::gender_tracking::tracker_entry(t, &e.raw));
+        let idx = match rows.iter().position(|(n, _, _)| *n == name) {
+            Some(i) => i,
             None => {
-                let mut set = HashSet::new();
-                if !class.is_empty() {
-                    set.insert(class);
-                }
-                rows.push((name, set));
+                rows.push((name, Vec::new(), Vec::new()));
+                rows.len() - 1
+            }
+        };
+        let row = &mut rows[idx];
+        row.1.push(e.gender.as_str());
+        if let Some(f) = found {
+            if !row.2.iter().any(|o| std::ptr::eq(*o, f)) {
+                row.2.push(f);
             }
         }
     }
     rows.into_iter()
-        .filter_map(|(name, set)| {
-            if set.len() == 1 && !set.contains("other") {
-                set.into_iter().next().map(|g| (name, g.to_string()))
-            } else {
-                None
-            }
+        .filter_map(|(name, genders, trackers)| {
+            let g = confident_gender(&genders, &trackers, chapter);
+            (!g.is_empty()).then(|| (name, g.to_string()))
         })
         .collect()
 }
@@ -2977,7 +3096,8 @@ struct Ctx<'a> {
     refs: References,
     names: Vec<String>,
     name_map: Vec<(String, String)>,
-    genders: HashMap<String, String>,
+    /// The Relations & Gender Tracker (read for each chapter's confident genders).
+    tracker: Option<Value>,
     matcher: MentionMatcher,
     skip_unmentioned: bool,
     max_refs: usize,
@@ -3162,7 +3282,11 @@ impl Ctx<'_> {
                 plan.iter().filter(|p| p.2).count()
             ),
         );
-        let genders = if self.s.include_gender { character_genders(&self.entries) } else { HashMap::new() };
+        let genders = if self.s.include_gender {
+            character_genders(&self.entries, self.tracker.as_ref(), None)
+        } else {
+            HashMap::new()
+        };
 
         // profiles: the text model writes each from the paragraphs that mention the character
         let wanted: Vec<String> = plan.iter().filter(|p| p.1).map(|p| p.0.clone()).collect();
@@ -3312,7 +3436,12 @@ impl Ctx<'_> {
         self.set_status(&ch.key, "in_progress", "");
 
         // 1. plan
-        let genders = if self.s.include_gender { self.genders.clone() } else { HashMap::new() };
+        // confident genders at this chapter (glossary + gender tracker)
+        let genders = if self.s.include_gender {
+            character_genders(&self.entries, self.tracker.as_ref(), Some(ch.position as f64))
+        } else {
+            HashMap::new()
+        };
         let planner_names: Vec<String> =
             self.names.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect();
         let title = chapter_title(&base, if ch.title.is_empty() { &ch.key } else { &ch.title });
@@ -3579,7 +3708,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
     let refs = References::load(&out_dir);
     let name_map = glossary_name_map(&entries, &refs);
     let names = character_names(&entries, &refs);
-    let genders = if s.include_gender { character_genders(&entries) } else { HashMap::new() };
+    let tracker = if s.include_gender { load_gender_tracker(&out_dir) } else { None };
     let mention_names = selected_characters(&entries, &s, &refs);
     let matcher = MentionMatcher::new(&entries, &mention_names);
     let mut skip_unmentioned = s.skip_without_glossary;
@@ -3663,7 +3792,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
         refs,
         names,
         name_map,
-        genders,
+        tracker,
         matcher,
         skip_unmentioned,
         max_refs,
@@ -3921,7 +4050,7 @@ mod tests {
         let found = find_passages(htmls, &spellings, 2, 0);
         assert_eq!(found["Mira"], vec!["Mira drew her sword.", "Mira laughed."]);
         let s = Settings::default();
-        let genders = character_genders(&entries);
+        let genders = character_genders(&entries, None, None);
         let text = profile_request_text(
             &s,
             "Mira",
@@ -3946,9 +4075,41 @@ mod tests {
             entry("character", "C", "c", "girl", ""),
             entry("character", "D", "d", "nonbinary", ""),
         ];
-        let g = character_genders(&entries);
+        let g = character_genders(&entries, None, None);
         assert_eq!(g.len(), 1);
         assert_eq!(g["C"], "female");
+    }
+
+    #[test]
+    fn the_gender_tracker_confirms_or_vetoes_a_gender() {
+        let occ = |g: &str, n: i64| json!({"gender": g, "chapter_num": n, "chapter_file": format!("c{n}.xhtml")});
+        let tracker = json!({"entries": {
+            "미라": {"decision": "auto", "occurrences": [occ("female", 1)]},
+            "보": {"decision": "auto", "occurrences": [occ("male", 1), occ("female", 2)]},
+            "카이": {"decision": "auto", "occurrences": [occ("male", 1), occ("male", 2), occ("female", 5), occ("female", 6)]},
+            "덴": {"decision": "male", "occurrences": [occ("female", 1)]},
+            "경": {"decision": "exclude", "occurrences": [occ("male", 1)]},
+        }});
+        let entries = vec![
+            entry("character", "Mira", "미라", "", ""),
+            entry("character", "Bo", "보", "male", ""),
+            entry("character", "Kai", "카이", "", ""),
+            entry("character", "Den", "덴", "female", ""),
+            entry("character", "Guard", "경", "male", ""),
+        ];
+        let g = character_genders(&entries, Some(&tracker), Some(6.0));
+        // the tracker alone gives Mira a gender
+        assert_eq!(g["Mira"], "female");
+        // a flip-flop is a conflict whatever the glossary says
+        assert!(!g.contains_key("Bo"));
+        // one dated change: the chapter's side of it
+        assert_eq!(g["Kai"], "female");
+        assert_eq!(character_genders(&entries, Some(&tracker), Some(2.0))["Kai"], "male");
+        assert!(!character_genders(&entries, Some(&tracker), Some(3.0)).contains_key("Kai"));
+        // the decision disagrees with the glossary: no gender
+        assert!(!g.contains_key("Den"));
+        // "Exclude Gender Column": never a gender
+        assert!(!g.contains_key("Guard"));
     }
 
     #[test]
