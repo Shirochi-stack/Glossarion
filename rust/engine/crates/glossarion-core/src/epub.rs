@@ -585,7 +585,8 @@ pub fn retained_chapter_filename(
     Some(name)
 }
 
-/// Compute a stable SHA-256 hex digest for chapter content identity.pub fn compute_content_hash(content: &str) -> String {
+/// Compute a stable SHA-256 hex digest for chapter content identity.
+pub fn compute_content_hash(content: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(content.as_bytes());
