@@ -16,8 +16,10 @@
 #   R_Glossarion_Rust_v<ver>_Linux.zip         artifact R_Glossarion-Rust-Linux (the AppImage, glibc 2.35+)
 #
 # Heavy feature dependencies are never packaged: the manga pipeline's ONNX Runtime library and models download
-# at runtime (engine manga_deps.rs, ort's load-dynamic). Each platform job fails if a bundle carries an
-# onnxruntime library, an .onnx model or a statically linked ONNX Runtime.
+# at runtime (engine manga_deps.rs, ort's load-dynamic), and so do the tiktoken BPE tables (runtime_data.rs).
+# Each platform job fails if a bundle carries an onnxruntime library, an .onnx model, a statically linked
+# ONNX Runtime, a .tiktoken file or a BPE table compiled into the binary. The size job reports what takes the
+# space in the binary (cargo bloat per crate, code and data per crate, largest symbols).
 #
 # A dispatch with rebuild N (1-99) names the files R_Glossarion_Rust_v<ver>_hotfixN_<platform> (the owner's
 # hotfix convention, as Flet Mini) and builds N into the app (GLOSSARION_RUST_HOTFIX), so its own updater
@@ -437,6 +439,7 @@ jobs:
           if [ "$linked" = 1 ]; then echo "::error::ONNX Runtime is linked into the app binary"; exit 1; fi
           if [ "$linked" = 2 ]; then echo "::error::a tiktoken BPE table is compiled into the app binary"; exit 1; fi
           echo "No ONNX Runtime or models inside ($(stat -f %z "dist-rust/$ASSET") bytes)"
+          echo "macOS: universal binary $(stat -f %z rust/desktop/src-tauri/target/universal-apple-darwin/release/glossarion-rust) bytes, dmg $(stat -f %z "dist-rust/$ASSET") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
