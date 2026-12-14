@@ -26,7 +26,8 @@ csv = "1.3"
 dirs = "6"
 flate2 = "1"
 futures = "0.3"
-lopdf = "0.34"
+# default features add rayon (parallel object loading) and chrono date conversions; neither is used
+lopdf = { version = "0.34", default-features = false, features = ["nom_parser"] }
 open = "5"
 p256 = { version = "0.13", features = ["ecdsa"] }
 quick-xml = "0.37"

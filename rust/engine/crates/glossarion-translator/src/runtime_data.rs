@@ -433,6 +433,7 @@ pub fn status(data_dir: &Path) -> Vec<DataItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
 
     #[test]
     fn assets_are_pinned_and_live_under_deps() {
