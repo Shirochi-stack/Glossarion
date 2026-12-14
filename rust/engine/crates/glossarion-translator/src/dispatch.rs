@@ -282,6 +282,28 @@ pub fn provider_settings_from_config(
             out.insert("google_cloud_credentials".into(), v);
         }
     }
+    // Request-shaping settings the adapters read (Gemini safety, OpenRouter routing and encoding),
+    // with the Settings screen defaults.
+    let s = crate::tsettings::Settings::new(cfg);
+    for (key, default) in [("disable_gemini_safety", true), ("openrouter_accept_identity", false)] {
+        out.insert(key.to_string(), if s.boolean(key, default) { "1" } else { "0" }.to_string());
+    }
+    out.insert(
+        "gemini_safety_threshold".into(),
+        s.string("gemini_safety_threshold", "BLOCK_NONE"),
+    );
+    out.insert(
+        "openrouter_preferred_provider".into(),
+        s.string("openrouter_preferred_provider", "Auto"),
+    );
+    if let Some(Value::Object(map)) = s.value("gemini_safety_category_thresholds") {
+        if !map.is_empty() {
+            out.insert(
+                "gemini_safety_category_thresholds".into(),
+                Value::Object(map).to_string(),
+            );
+        }
+    }
     out
 }
 

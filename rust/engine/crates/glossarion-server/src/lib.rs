@@ -1616,6 +1616,39 @@ fn make_chapter_row(
     }
 }
 
+/// The extensions Glossarion's Select Folder picks up (`browse_folder`).
+const FOLDER_IMPORT_EXTENSIONS: &[&str] = &[
+    "epub", "zip", "cbz", "pdf", "html", "htm", "xhtml", "txt", "json", "csv", "md", "sdlxliff",
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "mp4", "exe",
+];
+
+/// The supported files of a dropped / picked folder, sorted: its own files, or with `deep_scan` ("include
+/// subfolders") every file below it, as Glossarion's Select Folder lists them.
+fn folder_import_files(dir: &Path, deep_scan: bool) -> Vec<String> {
+    fn supported(p: &Path) -> bool {
+        let ext = glossarion_core::book_formats::ext_of(p);
+        FOLDER_IMPORT_EXTENSIONS.contains(&ext.as_str())
+            || glossarion_core::subtitle_formats::SUBTITLE_EXTENSIONS.contains(&ext.as_str())
+    }
+    fn walk(dir: &Path, deep: bool, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if deep {
+                    walk(&p, deep, out);
+                }
+            } else if p.is_file() && supported(&p) {
+                out.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, deep_scan, &mut files);
+    files.sort();
+    files
+}
+
 async fn import_library(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1630,7 +1663,21 @@ async fn import_library(
     let mut selected_path: Option<String> = None;
     let now = Utc::now().timestamp();
 
-    let mut all_paths = body.paths;
+    // A folder brings in its supported files (with its subfolders when `deep_scan` is on).
+    let deep_scan = st.config.get_bool_any(&["deep_scan"], false);
+    let mut all_paths = Vec::with_capacity(body.paths.len());
+    for raw in body.paths {
+        let dir = Path::new(&raw);
+        if dir.is_dir() {
+            let found = folder_import_files(dir, deep_scan);
+            if found.is_empty() {
+                errors.push(format!("No supported files found in: {raw}"));
+            }
+            all_paths.extend(found);
+        } else {
+            all_paths.push(raw);
+        }
+    }
     // Materialize browser drag-and-drop base64 uploads into `<library_dir>/imports/`
     if !body.files.is_empty() {
         let imports_dir = st.paths.library_dir.join("imports");
@@ -3653,6 +3700,26 @@ async fn handle_ws(socket: WebSocket, st: AppState, after_seq: u64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn folder_import_lists_supported_files_and_subfolders_with_deep_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("b.epub"), b"x").unwrap();
+        std::fs::write(root.join("a.srt"), b"x").unwrap();
+        std::fs::write(root.join("notes.docx"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("c.txt"), b"x").unwrap();
+        let names = |files: Vec<String>| -> Vec<String> {
+            files
+                .iter()
+                .map(|f| Path::new(f).file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(folder_import_files(root, false)), vec!["a.srt", "b.epub"]);
+        let deep = folder_import_files(root, true);
+        assert_eq!(deep.len(), 3);
+        assert!(names(deep).contains(&"c.txt".to_string()));
+    }
     #[test]
     fn epub_asset_names_stay_inside_the_book_folder() {
         use std::path::PathBuf;

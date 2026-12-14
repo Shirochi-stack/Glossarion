@@ -609,7 +609,7 @@ fn collect_unit(
 }
 
 /// Plain-text mode: balanced split by line count or token budget (`split_chapter`'s line branch).
-fn split_by_lines(text: &str, max_tokens: usize, max_elements: Option<usize>) -> Vec<String> {
+pub(crate) fn split_by_lines(text: &str, max_tokens: usize, max_elements: Option<usize>) -> Vec<String> {
     // A line that alone exceeds the budget is cut into pieces first (never inside a tag).
     let mut lines: Vec<String> = Vec::new();
     for line in text.split('\n') {
