@@ -654,7 +654,9 @@ impl ConfigStore {
         let text = std::fs::read_to_string(path)?;
         let parsed: Value = serde_json::from_str(&text)?;
         if let Value::Object(obj) = parsed {
-            let (clean, encrypted_warnings) = strip_encrypted_values(obj);
+            let (mut clean, encrypted_warnings) = strip_encrypted_values(obj);
+            // PySide6's one-time upgrades of old keys (legacy_structure, strict gender matching, XHTML PDF mode)
+            crate::legacy_settings::upgrade_legacy_settings(&mut clean);
             let count = clean.len();
             self.patch(&clean)?;
             return Ok((count, encrypted_warnings));

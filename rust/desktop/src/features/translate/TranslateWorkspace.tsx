@@ -8,7 +8,7 @@ import {
   SlidersHorizontal, Sparkles, Square, Target, Thermometer, Trash2, Wrench, XCircle,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { SelectDropdown, Toggle } from "../../components/controls";
+import { isWheelLocked, SelectDropdown, Toggle, useWheelSelect } from "../../components/controls";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
 import { pickGlossaryFile, revealPath } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
@@ -316,6 +316,12 @@ export function TranslateWorkspace() {
   const activeCoverUrl = api && activeBook?.cover_url ? api.assetUrl(activeBook.cover_url) : null;
 
   const model = String(config.model ?? "gpt-4o");
+  // "Lock Mouse Wheel" off: the wheel over the Model cell steps through the model list (model_mousewheel_locked)
+  const modelItems = useWorkspace((s) => s.modelItems);
+  const modelIds = useMemo(() => modelItems.map((m) => m.id), [modelItems]);
+  const modelButtonRef = useRef<HTMLButtonElement>(null);
+  useWheelSelect(modelButtonRef, !isWheelLocked(config, "model_mousewheel_locked"), modelIds, model,
+    (id) => setValue("model", id), modelModalOpen);
   const contextMode = deriveContextMode(config);
   const contextMeta = CONTEXT_MODES.find((m) => m.value === contextMode) ?? CONTEXT_MODES[0];
   const isRollingSummary = contextMode === "rolling_summary_replace" || contextMode === "rolling_summary_append";
@@ -818,6 +824,7 @@ export function TranslateWorkspace() {
               const mb = formatModelBadge(model);
               return (
                 <button
+                  ref={modelButtonRef}
                   onClick={() => setModelModalOpen(true)}
                   title={model || "Select model"}
                   className={`${cellBtnCls(modelModalOpen)} rounded-l-[11px]`}
@@ -1104,6 +1111,7 @@ export function TranslateWorkspace() {
                   value={activeProfile}
                   onChange={(name) => void switchProfile(name)}
                   options={profiles.map((p) => ({ value: p, label: p }))}
+                  wheelSelect={!isWheelLocked(config, "profile_mousewheel_locked")}
                   className="w-48"
                 />
               )}

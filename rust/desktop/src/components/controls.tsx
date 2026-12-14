@@ -135,19 +135,90 @@ export interface SelectOption {
 }
 
 /** Custom portaled dropdown — never clipped by overflow-hidden or content-visibility! */
-export function SelectDropdown({ options, value, onChange, disabled, label, className = "" }: {
+/**
+ * The value a combo box's mouse wheel selects (QComboBox::wheelEvent): wheel down the next choice, up the
+ * previous one, disabled choices skipped, no wrap-around. Null when it stays.
+ */
+export function wheelStepValue(values: ReadonlyArray<string>, current: string, direction: number): string | null {
+  if (!direction || !values.length) return null;
+  const at = values.indexOf(current);
+  if (at < 0) return values[0] ?? null;
+  const next = at + (direction > 0 ? 1 : -1);
+  if (next < 0 || next >= values.length) return null;
+  return values[next];
+}
+
+/** `bool(config.get(key, True))`: a "Lock Mouse Wheel" setting, on unless the user turned it off. */
+export function isWheelLocked(config: Record<string, unknown>, key: string): boolean {
+  const v = config[key];
+  return v === undefined ? true : Boolean(v);
+}
+
+/** Pixels of wheel travel per step (a mouse notch is ~100). */
+const WHEEL_STEP_PX = 50;
+
+/**
+ * Mouse-wheel selection on a closed combo box, as PySide6's main model and profile boxes do when their
+ * "Lock Mouse Wheel" setting is off (`model_mousewheel_locked`, `profile_mousewheel_locked`; on by default,
+ * when the wheel scrolls the page instead). `values` are the selectable choices in list order.
+ */
+export function useWheelSelect<T extends HTMLElement>(
+  ref: RefObject<T | null>,
+  enabled: boolean,
+  values: ReadonlyArray<string>,
+  value: string,
+  onChange: (v: string) => void,
+  blocked = false,
+) {
+  const state = useRef({ values, value, onChange, blocked, travel: 0 });
+  state.current.values = values;
+  state.current.value = value;
+  state.current.onChange = onChange;
+  state.current.blocked = blocked;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !enabled) return;
+    const onWheel = (e: WheelEvent) => {
+      const s = state.current;
+      if (s.blocked || !e.deltaY) return;
+      e.preventDefault();
+      let direction = 0;
+      if (e.deltaMode !== 0) {
+        direction = Math.sign(e.deltaY);
+      } else {
+        s.travel += e.deltaY;
+        if (Math.abs(s.travel) < WHEEL_STEP_PX) return;
+        direction = Math.sign(s.travel);
+        s.travel = 0;
+      }
+      const next = wheelStepValue(s.values, s.value, direction);
+      if (next !== null && next !== s.value) {
+        s.value = next;
+        s.onChange(next);
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [ref, enabled]);
+}
+
+export function SelectDropdown({ options, value, onChange, disabled, label, className = "", wheelSelect = false }: {
   options: SelectOption[];
   value: string;
   onChange: (v: string) => void;
   disabled?: boolean;
   label: string;
   className?: string;
+  /** The wheel over the closed box changes the choice (an unlocked "Lock Mouse Wheel"). */
+  wheelSelect?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [pos, setPos] = useState<{ left: number; top: number; width: number; flip: boolean } | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const wheelValues = useMemo(() => options.filter((o) => !o.disabled).map((o) => o.value), [options]);
+  useWheelSelect(triggerRef, wheelSelect, wheelValues, value, onChange, open || Boolean(disabled));
 
   const updatePosition = () => {
     const el = triggerRef.current;
