@@ -3343,7 +3343,8 @@ mod tests {
         g2_set(&store, "glossary_output_legacy_json", serde_json::json!(true));
         store.export_book_files("b1", dir.path()).unwrap();
         let text = std::fs::read_to_string(dir.path().join("glossary.csv")).unwrap();
-        assert!(text.starts_with("type,raw_name,translated_name,gender\n"), "{text}");
+        // PySide6 seeds the description column on a fresh config (custom_glossary_fields)
+        assert!(text.starts_with("type,raw_name,translated_name,gender,description\n"), "{text}");
         assert!(dir.path().join("glossary.json").is_file());
     }
 

@@ -6395,7 +6395,9 @@
               "type": "list",
               "widget": "tags",
               "managed_by": "",
-              "default": [],
+              "default": [
+                "description"
+              ],
               "choices": null,
               "min": null,
               "max": null,
@@ -20903,7 +20905,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "Edited by the profile bar (Glossary › Balanced/Full, Minimal, Refinement)",
+      "readonly": "Glossarion Rust keeps the active glossary prompt profile per bucket in glossary_profile_balanced and glossary_profile_minimal",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21013,7 +21015,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "PySide6 only exports it to the environment and never reads it, so it does nothing there either",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21048,7 +21050,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "PySide6 only exports it to the environment and never reads it, so it does nothing there either",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21070,7 +21072,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "PySide6 only exports it to the environment and never reads it, so it does nothing there either",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21092,7 +21094,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "PySide6 forces it on and its extractor hard-codes the rolling window, so the setting does nothing there either",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21488,11 +21490,10 @@
       "group": "Performance Cache Settings",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "Glossarion Rust always scans with threads in one process; the PySide6 choice between a thread pool and a process pool does not exist there",
       "secret": false,
       "lock_rule": null,
-      "visible_rule": null,
-      "hidden_reason": "Glossarion Rust always scans with threads in one process; the PySide6 choice between a thread pool and a process pool does not exist there."
+      "visible_rule": null
     },
     {
       "key": "glossary_translation_prompt",
@@ -21511,7 +21512,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "Only PySide6's disabled GlossaryManager pattern-extraction path reads it; no live feature uses it",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21533,7 +21534,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "A hidden PySide6 field that nothing reads",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21555,7 +21556,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "A hidden PySide6 field that nothing reads",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21577,7 +21578,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "A hidden PySide6 field that nothing reads",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21599,7 +21600,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "A hidden PySide6 field that nothing reads",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21621,7 +21622,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "A hidden PySide6 field that nothing reads",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -22153,7 +22154,7 @@
       "group": "Response Handling & Retry Logic",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "reqwest keeps no limit on the number of host pools, so there is nothing to set; Pool Max Size is wired",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -22175,7 +22176,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "PySide6 only exports USE_THREAD_POOL_EXTRACTION and nothing reads it",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -22244,11 +22245,10 @@
       "group": "Chapter Extraction Settings",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "PySide6's layout, image and absolute modes redraw the source PDF pages with PyMuPDF; Glossarion Rust has no PDF page renderer, its PDF writer always builds the semantic (fast_semantic) PDF",
       "secret": false,
       "lock_rule": null,
-      "visible_rule": null,
-      "hidden_reason": "PySide6's layout, image and absolute modes redraw the source PDF pages with PyMuPDF; Glossarion Rust has no PDF page renderer, its PDF writer always builds the semantic (fast_semantic) PDF."
+      "visible_rule": null
     },
     {
       "key": "pdf_extraction_workers",
@@ -22267,11 +22267,10 @@
       "group": "Chapter Extraction Settings",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "PySide6 splits page ranges across PyMuPDF worker processes; Glossarion Rust reads a PDF with pdf-extract, which decodes the whole document in one pass (in its own worker process), so there are no page ranges to spread",
       "secret": false,
       "lock_rule": null,
-      "visible_rule": null,
-      "hidden_reason": "PySide6 splits page ranges across PyMuPDF worker processes; Glossarion Rust reads a PDF with pdf-extract, which decodes the whole document in one pass (in its own worker process), so there are no page ranges to spread."
+      "visible_rule": null
     },
     {
       "key": "pdf_async_page_threshold",
@@ -22290,11 +22289,10 @@
       "group": "Chapter Extraction Settings",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "The page count at which PySide6 moves PyMuPDF extraction to a process pool; Glossarion Rust always reads PDFs in a separate worker process, whatever the size",
       "secret": false,
       "lock_rule": null,
-      "visible_rule": null,
-      "hidden_reason": "The page count at which PySide6 moves PyMuPDF extraction to a process pool; Glossarion Rust always reads PDFs in a separate worker process, whatever the size."
+      "visible_rule": null
     },
     {
       "key": "context_window_size",
@@ -22313,11 +22311,10 @@
       "group": "Contextual History",
       "sort_rank": 30,
       "hidden": true,
-      "readonly": "",
+      "readonly": "PySide6 never reads it either (CONTEXT_WINDOW_SIZE is only exported); the history size is Contextual History's own limit",
       "secret": false,
       "lock_rule": null,
-      "visible_rule": null,
-      "hidden_reason": "PySide6 never reads it either (CONTEXT_WINDOW_SIZE is only exported); the history size is Contextual History's own limit."
+      "visible_rule": null
     }
   ],
   "total": 898

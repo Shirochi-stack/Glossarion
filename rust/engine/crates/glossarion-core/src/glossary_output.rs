@@ -298,7 +298,7 @@ pub struct ExportOptions {
     pub legacy_csv: bool,
     /// `glossary_output_legacy_json` (off): also write `glossary.json`.
     pub legacy_json: bool,
-    /// `custom_glossary_fields` ([]): the extra columns; "description" (any casing) is the notes.
+    /// `custom_glossary_fields` (['description']): the extra columns; "description" (any casing) is the notes.
     pub custom_fields: Vec<String>,
     pub entry_types: Vec<EntryTypeConfig>,
 }
@@ -316,7 +316,7 @@ impl Default for ExportOptions {
 
 impl ExportOptions {
     pub fn from_config(config: &ConfigStore) -> Self {
-        let custom_fields = match config.get("custom_glossary_fields").ok().flatten() {
+        let mut custom_fields: Vec<String> = match config.get("custom_glossary_fields").ok().flatten() {
             Some(Value::Array(a)) => a
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
@@ -325,6 +325,11 @@ impl ExportOptions {
             Some(Value::String(s)) => serde_json::from_str::<Vec<String>>(&s).unwrap_or_default(),
             _ => Vec::new(),
         };
+        // PySide6 start-up (_init_config_state) seeds ['description'] while the list is empty,
+        // unless the user removed that column (`custom_field_description_removed`).
+        if custom_fields.is_empty() && !config.get_bool_any(&["custom_field_description_removed"], false) {
+            custom_fields.push("description".into());
+        }
         Self {
             legacy_csv: config.get_bool_any(&["glossary_use_legacy_csv"], false),
             legacy_json: config.get_bool_any(&["glossary_output_legacy_json"], false),
