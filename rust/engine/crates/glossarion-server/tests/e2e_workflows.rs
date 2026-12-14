@@ -415,7 +415,8 @@ async fn flow1_full_pipeline_extract_gate_stream_refine_qa_compile() {
         .unwrap();
     assert_eq!(gl["rows"].as_array().unwrap().len(), 2);
     assert!(out_folder.join("glossary.csv").is_file());
-    assert!(out_folder.join("glossary.json").is_file());
+    // glossary.json only with "Output legacy JSON format" (off by default, as in PySide6)
+    assert!(!out_folder.join("glossary.json").exists());
 
     // Approve Review Gate
     let ans: Value = client
@@ -845,7 +846,7 @@ async fn flow4_and_5_standalone_glossary_extract_refine_and_standalone_multipass
         .await["state"],
         "done"
     );
-    assert!(out_folder.join("glossary.json").is_file());
+    assert!(out_folder.join("glossary.csv").is_file());
 
     // Standalone LLM Glossary Refinement Only
     let j_gref: Value = client

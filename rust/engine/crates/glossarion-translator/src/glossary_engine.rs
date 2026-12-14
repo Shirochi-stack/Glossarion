@@ -98,6 +98,31 @@ pub fn harvest_and_sync_glossary(
     raw_block: &str,
     fuzzy_threshold: f64,
 ) -> (usize, usize, usize, String) {
+    harvest_and_sync_glossary_for_mode(
+        glossary,
+        bus,
+        job_id,
+        book,
+        chapter_label,
+        raw_block,
+        fuzzy_threshold,
+        false,
+    )
+}
+
+/// [`harvest_and_sync_glossary`] for an extraction mode: Minimal (`minimal`) also removes honorifics
+/// from the raw names with "Remove honorifics from extracted names" (`strip_honorifics`).
+#[allow(clippy::too_many_arguments)]
+pub fn harvest_and_sync_glossary_for_mode(
+    glossary: &GlossaryStore,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapter_label: &str,
+    raw_block: &str,
+    fuzzy_threshold: f64,
+    minimal: bool,
+) -> (usize, usize, usize, String) {
     let mut parsed = parse_extraction_response(raw_block);
     let mut added = 0usize;
     let mut merged = 0usize;
@@ -115,6 +140,10 @@ pub fn harvest_and_sync_glossary(
         &mut parsed.warnings,
     );
     let mut preview = Vec::new();
+    let settings = glossary.settings();
+    let before = parsed.terms.len();
+    crate::glossary_settings::filter_harvested_terms(&settings, &mut parsed.terms, minimal);
+    skipped += before - parsed.terms.len();
 
     for term in &parsed.terms {
         match glossary.upsert_or_merge(&book.id, term, chapter_label, fuzzy_threshold) {
@@ -456,12 +485,17 @@ where
     let g_max_tokens = config
         .get_u64_any(&["glossary_max_output_tokens"], 4096)
         .max(512) as u32;
-    let target_lang = config
-        .get_str("output_language")
-        .unwrap_or_else(|| "English".into());
+    let target_lang = crate::glossary_settings::glossary_target_language(config);
     let fuzzy_threshold = config
         .get_f64_any(&["glossary_fuzzy_threshold"], 0.90)
         .clamp(0.70, 1.0);
+    let fuzzy_threshold = if mode_lc == "minimal" {
+        crate::glossary_settings::minimal_fuzzy_threshold(config, fuzzy_threshold)
+    } else {
+        fuzzy_threshold
+    };
+    let skip_title_header_only = crate::glossary_settings::skip_title_header_only(config);
+    let is_minimal = mode_lc == "minimal";
 
     // 0 means ALL chapters (matching Legacy); user can optionally cap via `glossary_extract_chapters`
     let max_chapters_cfg = config.get_u64_any(&["glossary_extract_chapters"], 0) as usize;
@@ -474,9 +508,8 @@ where
             .get_u64_any(&["glossary_request_merge_count"], 10)
             .clamp(1, 30) as usize
     } else {
-        config
-            .get_u64_any(&["glossary_request_merge_count"], 1)
-            .clamp(1, 20) as usize
+        // Full: one chapter per request unless "Glossary Request Merging" is on
+        crate::glossary_settings::full_mode_merge_count(config)
     };
     // "Dynamic request splitting" (`glossary_enable_chapter_split`, default on): a request larger
     // than the extraction input budget is split; off, each merged group is sent whole.
@@ -522,6 +555,11 @@ where
         .map(|(_, pr)| pr.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| profiles::default_glossary_prompt(target_bucket_key).to_string());
+    let g_template = if target_bucket_key == "minimal" {
+        crate::glossary_settings::fill_minimal_limits(&g_template, config)
+    } else {
+        g_template
+    };
     let g_system_prompt = profiles::fill_glossary_prompt(&g_template, target_bucket_key, &target_lang);
 
     let batch_enabled =
@@ -665,7 +703,12 @@ where
                 for ch in &batch {
                     let html = read_source_html(source_epub, &ch.source_href).unwrap_or_default();
                     let plain = strip_html_to_text(&html);
-                    if plain.trim().is_empty() {
+                    // "Skip title/header-only chapters": no request for a chapter whose only text is
+                    // its <title> / headings
+                    if plain.trim().is_empty()
+                        || (skip_title_header_only
+                            && crate::glossary_settings::is_title_header_only(&html))
+                    {
                         let _ = glossary.mark_chapter_extracted(
                             &book.id,
                             &progress_key(&ch.key),
@@ -804,7 +847,7 @@ where
                         },
                     );
 
-                    let (added, merged, _, _) = harvest_and_sync_glossary(
+                    let (added, merged, _, _) = harvest_and_sync_glossary_for_mode(
                         glossary,
                         bus,
                         job_id,
@@ -812,6 +855,7 @@ where
                         &tag,
                         &res.response.text,
                         fuzzy_threshold,
+                        is_minimal,
                     );
                     batch_added += added;
                     batch_merged += merged;
@@ -1356,9 +1400,7 @@ pub async fn run_glossary_refinement(
         KeyContext::GlossaryRefinement,
         &model_spec,
     );
-    let target_lang = config
-        .get_str("output_language")
-        .unwrap_or_else(|| "English".into());
+    let target_lang = crate::glossary_settings::glossary_target_language(config);
     let g_temp = config
         .get_f64_any(
             &["manual_glossary_temperature", "glossary_temperature"],

@@ -567,6 +567,17 @@ fn glossary_bucket_items(all: &Map<String, Value>, bucket: &str) -> Vec<ProfileI
         }
     }
     let g = &builtins().glossary;
+    // PySide6 keeps the Default profile's edited text in `glossary_prompt_profile_defaults[bucket]`.
+    if !saved.contains_key(&g.default_profile) {
+        if let Some(text) = all
+            .get("glossary_prompt_profile_defaults")
+            .and_then(|v| v.get(bucket))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            saved.insert(g.default_profile.clone(), text.to_string());
+        }
+    }
     let builtin_names = std::iter::once(&g.default_profile).chain(g.builtin_profiles.iter());
     let bucket_profiles = &glossary_bucket(bucket).profiles;
     let mut items = Vec::new();
@@ -693,6 +704,15 @@ pub fn save_glossary_profile(
         "glossary_profile_bucket".into(),
         Value::String(target_bucket.to_string()),
     );
+    if trimmed == glossary_default_profile_name() {
+        // where PySide6 reads the Default profile's text
+        let mut defaults = match all.get("glossary_prompt_profile_defaults") {
+            Some(Value::Object(m)) => m.clone(),
+            _ => Map::new(),
+        };
+        defaults.insert(target_bucket.to_string(), Value::String(content.to_string()));
+        updates.insert("glossary_prompt_profile_defaults".into(), Value::Object(defaults));
+    }
     let (active_key, prompt_key) = glossary_bucket_keys(target_bucket);
     updates.insert(active_key.into(), Value::String(trimmed.to_string()));
     updates.insert(prompt_key.into(), Value::String(content.to_string()));
@@ -725,6 +745,13 @@ pub fn delete_glossary_profile(
 
     let mut updates = Map::new();
     updates.insert("glossary_prompt_profiles".into(), Value::Object(root));
+    if name == glossary_default_profile_name() {
+        if let Some(Value::Object(m)) = all.get("glossary_prompt_profile_defaults") {
+            let mut defaults = m.clone();
+            defaults.remove(target_bucket);
+            updates.insert("glossary_prompt_profile_defaults".into(), Value::Object(defaults));
+        }
+    }
     let (active_key, prompt_key) = glossary_bucket_keys(target_bucket);
     let active = all
         .get(active_key)
@@ -1841,5 +1868,29 @@ mod tests {
         let view = delete_glossary_profile(&cfg, "Mine", Some("balanced_full")).unwrap();
         assert_eq!(view.buckets["balanced_full"].profiles, ["Default", "On-device"]);
         assert_eq!(view.buckets["balanced_full"].active, "Default");
+    }
+
+    #[test]
+    fn default_glossary_profile_text_lives_in_pyside_defaults() {
+        let cfg = fresh_cfg();
+        // a PySide6 config: the Default profile's edit is in glossary_prompt_profile_defaults
+        let mut m = Map::new();
+        m.insert(
+            "glossary_prompt_profile_defaults".into(),
+            serde_json::json!({ "balanced_full": "from pyside" }),
+        );
+        cfg.patch(&m).unwrap();
+        let view = list_glossary_profiles(&cfg).unwrap();
+        assert_eq!(view.buckets["balanced_full"].items[0].content, "from pyside");
+        assert_eq!(view.buckets["minimal"].items[0].content, default_glossary_prompt("minimal"));
+
+        save_glossary_profile(&cfg, "Default", "edited", Some("minimal"), Some("Default")).unwrap();
+        let defaults = cfg.get("glossary_prompt_profile_defaults").unwrap().unwrap();
+        assert_eq!(defaults["minimal"], "edited");
+        assert_eq!(defaults["balanced_full"], "from pyside");
+
+        delete_glossary_profile(&cfg, "Default", Some("balanced_full")).unwrap();
+        let view = list_glossary_profiles(&cfg).unwrap();
+        assert_eq!(view.buckets["balanced_full"].items[0].content, default_glossary_prompt("balanced_full"));
     }
 }

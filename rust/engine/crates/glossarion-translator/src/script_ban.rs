@@ -1062,9 +1062,12 @@ fn preset_bias(input: &BanInput<'_>) -> Map<String, Value> {
     let Some(bpe) = bpe_for(name) else {
         return out;
     };
-    let strength_keys = key("logit_bias_strength");
-    let refs: Vec<&str> = strength_keys.iter().map(|s| s.as_str()).collect();
-    let strength = cfg.get_f64_any(&refs, 1.0);
+    // Bias Strength: the Glossary Manager's own (-0.5 by default) for glossary requests
+    let strength = if glossary {
+        cfg.get_f64_any(&["glossary_logit_bias_strength"], -0.5)
+    } else {
+        cfg.get_f64_any(&["logit_bias_strength"], 1.0)
+    };
     let value = -(strength.abs().min(100.0));
     if value == 0.0 {
         return out;

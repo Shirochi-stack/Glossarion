@@ -260,6 +260,9 @@ pub struct DuplicateConfig {
     pub algorithms: Vec<DupAlgo>,
     pub threshold: f64,
     pub partial_weight: f64,
+    /// `glossary_partial_ratio_gender_only`: the partial matcher only compares two entries whose
+    /// types are both active types with a gender column (these entry types).
+    pub partial_gender_only_types: Option<Vec<crate::glossary_output::EntryTypeConfig>>,
 }
 
 /// Glossarion's default "Partial ratio weight" (`GLOSSARY_PARTIAL_RATIO_WEIGHT`).
@@ -293,6 +296,7 @@ impl DuplicateConfig {
             algorithms,
             threshold,
             partial_weight,
+            partial_gender_only_types: None,
         }
     }
 
@@ -300,7 +304,34 @@ impl DuplicateConfig {
         let mode = cfg
             .get_str("glossary_duplicate_algorithm")
             .unwrap_or_else(|| "auto".into());
-        Self::new(&mode, base_threshold, DEFAULT_PARTIAL_RATIO_WEIGHT)
+        // "Partial ratio weight" (`glossary_partial_ratio_weight`, 0 turns the matcher off) and
+        // "Partial ratio for gendered types only" (`glossary_partial_ratio_gender_only`).
+        let opts = crate::glossary_output::DedupOptions::from_config(cfg);
+        let mut out = Self::new(&mode, base_threshold, opts.partial_ratio_weight);
+        if opts.partial_ratio_gender_only {
+            out.partial_gender_only_types = Some(opts.entry_types);
+        }
+        out
+    }
+
+    /// [`Self::similarity`] for two entries of these types: with the gender-only setting on, the
+    /// partial matcher is left out unless both types have a gender column.
+    pub fn similarity_for_types(&self, a: &str, b: &str, type_a: &str, type_b: &str) -> f64 {
+        if let Some(types) = &self.partial_gender_only_types {
+            use crate::glossary_output::entry_type_has_active_gender;
+            if self.algorithms.contains(&DupAlgo::Partial)
+                && !(entry_type_has_active_gender(types, type_a) && entry_type_has_active_gender(types, type_b))
+            {
+                let mut without = self.clone();
+                without.partial_gender_only_types = None;
+                without.algorithms.retain(|x| *x != DupAlgo::Partial);
+                if without.algorithms.is_empty() {
+                    without.algorithms.push(DupAlgo::Basic);
+                }
+                return without.similarity(a, b);
+            }
+        }
+        self.similarity(a, b)
     }
 
     /// `calculate_similarity_with_config`: the best score of the configured algorithms.

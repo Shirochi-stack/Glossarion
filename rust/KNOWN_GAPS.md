@@ -250,7 +250,7 @@ What the dead settings are, in short:
 | Vision OCR Source Prepass | `vision_ocr_source_prepass` | * Vision OCR Source Prepass; env `VISION_OCR_SOURCE_PREPASS` | `run_env.py` |
 | Webnovel Min Height | `webnovel_min_height` | * Webnovel Min Height; env `WEBNOVEL_MIN_HEIGHT` | `image_translator.py` |
 
-#### Extraction & Parsing > Glossary (85)
+#### Extraction & Parsing > Glossary (58)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
@@ -265,7 +265,6 @@ What the dead settings are, in short:
 | Bias | `glossary_gender_tracking_bias` | No Bias: suppress a gender variant when it appears at or below the rare-flip percentage. | `glossary_document.py`, `metadata_batch_translator.py` |
 | Bias Against Common Words (The, And, Said) | `glossary_bias_common_words` | * Logit Bias: Bias Against Common Words (The, And, Said); env `GLOSSARY_BIAS_COMMON_WORDS` | `run_env.py`, `GlossaryManager_GUI.py` |
 | Bias Against Repetitive Phrases | `glossary_bias_repetitive_phrases` | * Logit Bias: Bias Against Repetitive Phrases; env `GLOSSARY_BIAS_REPETITIVE_PHRASES` | `run_env.py`, `GlossaryManager_GUI.py` |
-| Bias Strength | `glossary_logit_bias_strength` | * Logit Bias: Bias Strength; env `GLOSSARY_LOGIT_BIAS_STRENGTH` | `run_env.py`, `GlossaryManager_GUI.py` |
 | Bypass Min-P Provider Allowlist | `glossary_bypass_min_p_allowlist` | Default Min-P allowlist: local/vLLM OpenAI-compatible endpoints OpenRouter, Fireworks, Chutes, NanoGPT NVIDIA, SambaNova, Opencode, custom OpenAI e... | `run_env.py`, `GlossaryManager_GUI.py` |
 | Candidate Count (Gemini) | `glossary_candidate_count` | * Advanced: Candidate Count (Gemini); env `GLOSSARY_CANDIDATE_COUNT` | `run_env.py`, `GlossaryManager_GUI.py` |
 | Combine All Languages | `unified_glossary_combine_all_languages` | Put every source language into one glossary_unified.csv instead of one per language. | `app.py`, `async_batch_core.py` |
@@ -295,50 +294,24 @@ What the dead settings are, in short:
 | Glossary Filter Mode | `glossary_filter_mode` | * Glossary Filter Mode; env `GLOSSARY_FILTER_MODE` | `app.py`, `discord_bot.py` |
 | Glossary Format Instructions | `glossary_format_instructions` | * Glossary Format Instructions; env `GLOSSARY_FORMAT_INSTRUCTIONS` | `app.py`, `run_env.py` |
 | Glossary History Rolling | `glossary_history_rolling` | * Glossary History Rolling | `GlossaryManager_GUI.py` |
-| Glossary Max Names | `glossary_max_names` | * Extraction Settings: Glossary Max Names; env `GLOSSARY_MAX_NAMES` | `app.py`, `discord_bot.py` |
 | Glossary Max Sentences | `glossary_max_sentences` | * Extraction Settings: Glossary Max Sentences; env `GLOSSARY_MAX_SENTENCES` | `app.py`, `run_env.py` |
 | Glossary Max Text Size | `glossary_max_text_size` | * Extraction Settings: Glossary Max Text Size; env `GLOSSARY_MAX_TEXT_SIZE` | `app.py`, `discord_bot.py` |
-| Glossary Max Titles | `glossary_max_titles` | * Extraction Settings: Glossary Max Titles; env `GLOSSARY_MAX_TITLES` | `app.py`, `discord_bot.py` |
-| Glossary Min Frequency | `glossary_min_frequency` | * Extraction Settings: Glossary Min Frequency; env `GLOSSARY_MIN_FREQUENCY` | `app.py`, `discord_bot.py` |
-| Glossary Partial Ratio Weight | `glossary_partial_ratio_weight` | * Glossary Partial Ratio Weight; env `GLOSSARY_PARTIAL_RATIO_WEIGHT` | `run_env.py`, `settings_persistence.py` |
-| Glossary Prompt Profile Defaults (not shown) | `glossary_prompt_profile_defaults` | * Glossary Prompt Profile Defaults | `glossary_document.py` |
-| Glossary Request Merging | `glossary_request_merging_enabled` | Merge multiple small glossary requests before sending. | `async_batch_core.py`, `manga_runner.py` |
-| Glossary Skip Frequency Check | `glossary_skip_frequency_check` | * Glossary Skip Frequency Check; env `GLOSSARY_SKIP_FREQUENCY_CHECK` | `run_env.py`, `GlossaryManager_GUI.py` |
-| Glossary Target Language | `glossary_target_language` | Replaces {target_lang} in the system prompt with the value in the target language dropdown; synced across all target language dropdowns. | `ai_hunter_enhanced.py`, `app.py` |
-| Glossary Translation Prompt | `glossary_translation_prompt` | * Glossary Translation Prompt; env `GLOSSARY_TRANSLATION_PROMPT` | `run_env.py`, `settings_persistence.py` |
-| Group Affiliation Trim Count | `group_affiliation_trim_count` | * Group Affiliation Trim Count | `translator_gui.py` |
 | Ignore Rare Gender Flips | `glossary_gender_noise_threshold` | * Ignore Rare Gender Flips; env `GLOSSARY_GENDER_NOISE_THRESHOLD` | `glossary_document.py`, `metadata_batch_translator.py` |
 | Include Description Column | `include_description` | Add a description/context field to each glossary entry. | `discord_bot.py`, `run_env.py` |
 | Limit Alias-aware Matching to Gendered Active Types | `glossary_alias_aware_gender_only` | When enabled, alias-aware matching only applies when both compared entries belong to active entry types with a gender field. | `run_env.py`, `settings_persistence.py` |
-| Limit Substring Matcher to Gendered Active Types | `glossary_partial_ratio_gender_only` | When enabled, the partial-ratio substring matcher only applies when both compared entries belong to active entry types with a gender field. | `run_env.py`, `settings_persistence.py` |
-| Locations Trim Count | `locations_trim_count` | * Locations Trim Count | `translator_gui.py` |
 | Log Match Differences | `compress_glossary_shadow_log` | When ON, both the old and the new matcher run and their disagreements are written to logs/glossary_match_shadow/. | `app.py`, `async_batch_core.py` |
 | Manual Backups to Keep | `glossary_max_manual_backups` | * Manual Backups to Keep | `glossary_files.py`, `GlossaryManager_GUI.py` |
 | Manual Glossary Path | `manual_glossary_path` | * Manual Glossary Path | `async_batch_core.py`, `direct_text_store.py` |
 | Manual Glossary Prompt | `manual_glossary_prompt` | * Manual Glossary Prompt; env `GLOSSARY_SYSTEM_PROMPT` | `app.py`, `discord_bot.py` |
-| Min-P (Relative Cutoff) | `glossary_min_p` | * Core Parameters: Min-P (Relative Cutoff); env `GLOSSARY_MIN_P` | `run_env.py`, `GlossaryManager_GUI.py` |
-| Output Legacy JSON Format | `glossary_output_legacy_json` | * Output Format: Output Legacy JSON Format; env `GLOSSARY_OUTPUT_LEGACY_JSON` | `glossary_progress_core.py`, `manga_env.py` |
 | Parallel EPUB Glossary Active Profile | `parallel_epub_glossary_active_profile` | * Parallel EPUB Glossary Active Profile | `parallel_epub_core.py` |
 | Parallel EPUB Glossary Profiles (not shown) | `parallel_epub_glossary_profiles` | * Parallel EPUB Glossary Profiles | `parallel_epub_core.py` |
 | Parallel EPUB Glossary Wrapper Prompt | `parallel_epub_glossary_wrapper_prompt` | * Parallel EPUB Glossary Wrapper Prompt | `parallel_epub_core.py`, `parallel_epub_glossary.py` |
 | Parallel EPUB Pair Selection | `parallel_epub_pair_selection` | * Parallel EPUB Pair Selection | `parallel_epub_core.py`, `translator_gui.py` |
 | Precise Term Matching | `compress_glossary_precise_matching` | When ON, glossary compression uses script-aware matching: word boundaries for Latin terms, sub-word boundary checks for short CJK terms, and normal... | `app.py`, `async_batch_core.py` |
-| Refer Trim Count | `refer_trim_count` | * Refer Trim Count | `translator_gui.py` |
-| Remove Honorifics from Extracted Names | `strip_honorifics` | Remove suffixes from extracted names (e.g., '-nim', '-san'). | `app.py`, `run_env.py` |
-| Require 100% Glossary Progress Before Translation | `glossary_require_complete_before_translation` | Start translation only after automatic glossary extraction and any enabled Minimal pass and refinement are complete. | `run_env.py`, `translation_pipeline.py` |
 | Save Glossary Backup in Output | `save_glossary_in_output` | Also save duplicate glossary files in the current output/source folder. | `app.py`, `discord_bot.py` |
 | Similarity | `fuzzy_auto_mapping_threshold` | * Similarity; env `FUZZY_AUTO_MAPPING_THRESHOLD` | `settings_rules.py`, `GlossaryManager_GUI.py` |
-| Skip Glossary Retries for API_ERROR | `glossary_skip_api_error_retries` | When enabled, do not rerun glossary chapters whose only saved failure is API_ERROR. | `run_env.py`, `translation_pipeline.py` |
-| Skip Identical Entries (Translated = Raw) | `glossary_skip_identical_entries` | Skip glossary entries where the translated name is identical to the raw name. | `run_env.py`, `GlossaryManager_GUI.py` |
-| Skip Title/header-only Chapters | `glossary_skip_title_header_only` | Skip glossary API requests when a chapter's only text is inside the tag, heading tags (-), or both. | `interactive_images_progress_core.py`, `run_env.py` |
 | Smart Filtering (Off: Send the Full Text) | `glossary_use_smart_filter` | Bypass all text filtering and send the entire novel to the extractor. | `run_env.py`, `GlossaryManager_GUI.py` |
-| Title Trim Count | `title_trim_count` | * Title Trim Count | `translator_gui.py` |
-| Top-K (Vocabulary Limit) | `glossary_top_k` | * Core Parameters: Top-K (Vocabulary Limit); env `GLOSSARY_TOP_K` | `run_env.py`, `GlossaryManager_GUI.py` |
-| Top-P (Nucleus Sampling) | `glossary_top_p` | * Core Parameters: Top-P (Nucleus Sampling); env `GLOSSARY_TOP_P` | `run_env.py`, `GlossaryManager_GUI.py` |
-| Traits Trim Count | `traits_trim_count` | * Traits Trim Count | `translator_gui.py` |
 | Unified Glossary Source Language | `unified_glossary_source_language` | * Unified Glossary Source Language; env `UNIFIED_GLOSSARY_SOURCE_LANGUAGE` | `app.py`, `async_batch_core.py` |
-| Update Output Files on Save | `update_html_on_save` | When enabled, saving will also replace updated translated names in direct files in the book output folder. | `glossary_document.py`, `GlossaryManager_GUI.py` |
-| Use Legacy CSV Format | `glossary_use_legacy_csv` | * Output Format: Use Legacy CSV Format; env `GLOSSARY_USE_LEGACY_CSV` | `app.py`, `glossary_document.py` |
 
 #### Extraction & Parsing > QA Scanner (103)
 
