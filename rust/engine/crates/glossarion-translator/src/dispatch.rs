@@ -304,6 +304,7 @@ pub fn build_context_rotators(
         KeyContext::GlossaryExtraction => vec!["glossary", "multi"],
         KeyContext::MultipassRefinement => vec!["refinement", "multi"],
         KeyContext::QaScan => vec!["qa_scan", "multi"],
+        KeyContext::AiTruncation => vec!["ai_truncation_detection", "qa_scan", "multi"],
         KeyContext::Metadata => vec!["metadata", "multi"],
         KeyContext::RollingSummary => vec!["rolling_summary", "multi"],
         KeyContext::TruncationRetry => vec!["truncation_retry", "multi"],

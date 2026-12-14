@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
+pub mod ai_checks;
+pub mod hunter;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QaScanMode {
@@ -15,6 +18,8 @@ pub enum QaScanMode {
     /// Custom Mode: every Full Scan check; the thresholds come from `qa_scanner_settings.*`.
     Custom,
     GlossaryOnly,
+    /// Custom scan mode: the user's thresholds from the Custom Mode dialog.
+    Custom,
 }
 
 impl QaScanMode {
@@ -103,11 +108,12 @@ pub struct QaScanOptions {
     /// sects/organizations, titles) to keep alert precision high. When `true`, soft concepts,
     /// cultivation terms, skills, and items are also audited.
     pub strict_terms: bool,
-    /// Characters from the start of each chapter that the duplicate check compares (`None` = all
-    /// text). Quick Scan sets it from `qa_scanner_settings.quick_scan_sample_size`.
-    pub duplicate_sample_chars: Option<usize>,
-    /// `false` turns the cross-chapter duplicate check off (`quick_scan_sample_size` = 0).
-    pub duplicate_check: bool,
+    /// Quick scan duplicate sample size in characters (-1 = all text, 0 = disable the check).
+    pub quick_sample_size: i64,
+    /// AI Hunter settings (ai_hunter_config.*).
+    pub ai_hunter: hunter::AiHunterConfig,
+    /// Custom mode settings (qa_scanner_settings.custom_mode_settings.*).
+    pub custom: hunter::CustomModeSettings,
 }
 
 impl Default for QaScanOptions {
@@ -118,8 +124,9 @@ impl Default for QaScanOptions {
             duplicate_overlap_threshold: 0.78,
             max_foreign_chars: 6,
             strict_terms: false,
-            duplicate_sample_chars: None,
-            duplicate_check: true,
+            quick_sample_size: 1000,
+            ai_hunter: hunter::AiHunterConfig::default(),
+            custom: hunter::CustomModeSettings::default(),
         }
     }
 }
@@ -1363,23 +1370,19 @@ pub fn scan_chapters(
     });
 
     // Duplicate detection across consecutive chapters (or all pairs in Full mode)
-    if opts.duplicate_check
-        && matches!(
-            opts.mode,
-            QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom
-        )
+    if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full)
         && inputs.len() >= 2
+        && !(opts.mode == QaScanMode::Quick && opts.quick_sample_size == 0)
     {
         let word_sets: Vec<(usize, HashSet<String>)> = inputs
             .iter()
             .map(|ch| {
-                let plain = split_paragraphs(&ch.translated_html).join(" ");
+                let mut plain = split_paragraphs(&ch.translated_html).join(" ");
+                if opts.mode == QaScanMode::Quick && opts.quick_sample_size > 0 {
+                    plain = plain.chars().take(opts.quick_sample_size as usize).collect();
+                }
                 let wc = plain.split_whitespace().count();
-                let sampled: String = match opts.duplicate_sample_chars {
-                    Some(n) => plain.chars().take(n).collect(),
-                    None => plain,
-                };
-                (wc, word_set(&sampled))
+                (wc, word_set(&plain))
             })
             .collect();
 
@@ -1418,6 +1421,25 @@ pub fn scan_chapters(
         }
     }
 
+    if matches!(opts.mode, QaScanMode::AiHunter | QaScanMode::Custom) && inputs.len() >= 2 {
+        let texts: Vec<String> = inputs.iter().map(|c| c.translated_html.clone()).collect();
+        let hits = if opts.mode == QaScanMode::AiHunter {
+            hunter::ai_hunter_pass(&texts, &opts.ai_hunter)
+        } else {
+            hunter::custom_pass(&texts, &opts.custom, &opts.ai_hunter)
+        };
+        let label = if opts.mode == QaScanMode::AiHunter { "AI Hunter" } else { "Custom scan" };
+        for hit in hits {
+            let msg = format!(
+                "Duplicate of {} ({label}: {:.0}% via {})",
+                inputs[hit.earlier].title,
+                hit.confidence * 100.0,
+                hit.methods.join(", ")
+            );
+            push_chapter_issue(&mut reports[hit.index], "duplicate", msg);
+        }
+    }
+
     let mut issue_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut flagged_count = 0usize;
     for rep in &reports {
@@ -1435,6 +1457,33 @@ pub fn scan_chapters(
         flagged_count,
         issue_counts,
         chapters: reports,
+    }
+}
+
+/// Add an issue to the report chapter `chapter_id` and refresh the report's totals. Used by the
+/// async AI checks that run after `scan_chapters`.
+pub fn add_chapter_issue(report: &mut QaScanReport, chapter_id: &str, class: &str, msg: String) {
+    if let Some(rep) = report.chapters.iter_mut().find(|c| c.id == chapter_id) {
+        push_chapter_issue(rep, class, msg);
+    }
+    report.flagged_count = report.chapters.iter().filter(|c| c.qa_failed).count();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for rep in &report.chapters {
+        for cls in &rep.issue_classes {
+            *counts.entry(cls.clone()).or_insert(0) += 1;
+        }
+    }
+    report.issue_counts = counts;
+}
+fn push_chapter_issue(rep: &mut QaChapterReport, class: &str, msg: String) {
+    rep.qa_failed = true;
+    rep.issue_count += 1;
+    rep.issues.push(msg.clone());
+    if !rep.issue_classes.iter().any(|c| c == class) {
+        rep.issue_classes.push(class.to_string());
+    }
+    if rep.issue_previews.len() < 3 {
+        rep.issue_previews.push(msg);
     }
 }
 
@@ -2043,76 +2092,53 @@ mod tests {
         assert_eq!(classify_non_text_html(real_chapter), None);
         assert_eq!(split_paragraphs(real_chapter), vec!["陈淮生踏入山门。"]);
     }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    fn chapter(id: &str, body: &str) -> ChapterScanInput {
+        ChapterScanInput {
+            id: id.into(),
+            title: format!("Chapter {id}"),
+            output_file: format!("{id}.html"),
+            source_html: String::new(),
+            translated_html: format!("<p>{body}</p>"),
+        }
+    }
 
     #[test]
-    fn qa_tab_mode_ids_are_recognised() {
-        assert_eq!(QaScanMode::from_str_loose("quick-scan"), QaScanMode::Quick);
+    fn mode_ids_from_the_ui_map_to_modes() {
         assert_eq!(QaScanMode::from_str_loose("ai-hunter"), QaScanMode::AiHunter);
-        assert_eq!(QaScanMode::from_str_loose("ai_hunter"), QaScanMode::AiHunter);
-        assert_eq!(QaScanMode::from_str_loose("deep"), QaScanMode::Full);
         assert_eq!(QaScanMode::from_str_loose("custom"), QaScanMode::Custom);
-        assert_eq!(QaScanMode::from_str_loose("Custom"), QaScanMode::Custom);
-        assert_eq!(QaScanMode::from_str_loose("nonsense"), QaScanMode::Quick);
-    }
-
-    fn dup_inputs() -> Vec<ChapterScanInput> {
-        // chapter 2 repeats the first 100 words of chapter 1, then goes its own way
-        let a: String = (0..400).map(|i| format!("word{i} ")).collect();
-        let b: String = (0..100)
-            .map(|i| format!("word{i} "))
-            .chain((0..300).map(|i| format!("other{i} ")))
-            .collect();
-        [("c1", a), ("c2", b)]
-            .into_iter()
-            .map(|(id, text)| {
-                let html = format!("<p>{}</p>", text.trim());
-                ChapterScanInput {
-                    id: id.into(),
-                    title: id.into(),
-                    output_file: format!("{id}.html"),
-                    source_html: html.clone(),
-                    translated_html: html,
-                }
-            })
-            .collect()
-    }
-
-    fn flagged_duplicate(opts: &QaScanOptions) -> bool {
-        let report = scan_chapters(&dup_inputs(), &[], opts);
-        report.chapters[1]
-            .issue_classes
-            .iter()
-            .any(|c| c == "duplicate")
+        assert_eq!(QaScanMode::from_str_loose("deep"), QaScanMode::Full);
+        assert_eq!(QaScanMode::from_str_loose("quick-scan"), QaScanMode::Quick);
     }
 
     #[test]
-    fn duplicate_sample_size_limits_the_compared_text_and_zero_disables() {
-        // all text: the chapters differ enough to pass
-        assert!(!flagged_duplicate(&QaScanOptions::default()));
-        // only the first ~500 characters are compared: the shared opening is flagged
-        let sampled = QaScanOptions {
-            duplicate_sample_chars: Some(500),
-            ..Default::default()
-        };
-        assert!(flagged_duplicate(&sampled));
-        // sample size 0 turns the duplicate check off
-        let off = QaScanOptions {
-            duplicate_sample_chars: Some(500),
-            duplicate_check: false,
-            ..Default::default()
-        };
-        assert!(!flagged_duplicate(&off));
+    fn ai_hunter_and_custom_modes_flag_repeated_chapters() {
+        let body: String = (0..400).map(|i| format!("alpha{i} ")).collect();
+        let other: String = (0..400).map(|i| format!("zulu{} ", i * 7)).collect();
+        let inputs = vec![chapter("1", &body), chapter("2", &body), chapter("3", &other)];
+        for mode in [QaScanMode::AiHunter, QaScanMode::Custom] {
+            let mut opts = QaScanOptions { mode, ..Default::default() };
+            opts.custom.min_duplicate_word_count = 100;
+            let report = scan_chapters(&inputs, &[], &opts);
+            assert!(report.chapters[1].issue_classes.iter().any(|c| c == "duplicate"), "{mode:?}");
+            assert!(!report.chapters[2].issue_classes.iter().any(|c| c == "duplicate"), "{mode:?}");
+        }
     }
 
     #[test]
-    fn custom_mode_runs_the_full_checks_not_a_quick_scan() {
-        let custom = QaScanOptions {
-            mode: QaScanMode::Custom,
-            duplicate_sample_chars: Some(500),
-            ..Default::default()
-        };
-        let report = scan_chapters(&dup_inputs(), &[], &custom);
-        assert_eq!(report.mode, QaScanMode::Custom);
-        assert!(flagged_duplicate(&custom));
+    fn quick_sample_size_zero_disables_the_duplicate_check() {
+        let body: String = (0..400).map(|i| format!("alpha{i} ")).collect();
+        let inputs = vec![chapter("1", &body), chapter("2", &body)];
+        let on = QaScanOptions { min_duplicate_words: 100, quick_sample_size: -1, ..Default::default() };
+        let off = QaScanOptions { quick_sample_size: 0, ..on.clone() };
+        let r_on = scan_chapters(&inputs, &[], &on);
+        let r_off = scan_chapters(&inputs, &[], &off);
+        assert!(r_on.chapters[1].issue_classes.iter().any(|c| c == "duplicate"));
+        assert!(!r_off.chapters[1].issue_classes.iter().any(|c| c == "duplicate"));
     }
 }

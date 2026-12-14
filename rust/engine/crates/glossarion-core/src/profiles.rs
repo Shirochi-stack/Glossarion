@@ -107,7 +107,7 @@ pub struct KeyPoolsView {
     pub pools: Vec<KeyPoolInfo>,
 }
 
-/// 9 dedicated key pools matching Legacy Glossarion's context-routed architecture.
+/// 10 dedicated key pools matching Legacy Glossarion's context-routed architecture.
 pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
     (
         "multi",
@@ -150,6 +150,13 @@ pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
         "Dedicated keys for AI-assisted QA scans, truncation detection, and quick-fix checks.",
         "qa_scan_keys",
         "use_qa_scan_keys",
+    ),
+    (
+        "ai_truncation_detection",
+        "AI Truncation Detection Pool",
+        "Dedicated keys for the QA Scanner's AI truncation detection and AI image review (falls back to the QA Scan pool, then the primary pool).",
+        "ai_truncation_detection_keys",
+        "use_ai_truncation_detection_keys",
     ),
     (
         "metadata",
