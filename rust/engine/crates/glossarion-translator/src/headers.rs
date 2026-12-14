@@ -621,6 +621,7 @@ pub async fn translate_book_headers(
     model_spec: &str,
     force_retranslate: bool,
     update_html_files: bool,
+    toc_per_batch: Option<i64>,
     cancel: &CancellationToken,
 ) -> Result<BatchHeaderOutcome> {
     std::fs::create_dir_all(output_dir)?;
@@ -718,12 +719,16 @@ pub async fn translate_book_headers(
             .unwrap_or_else(|| DEFAULT_BATCH_HEADER_PROMPT.into());
         let system_prompt = sys_tmpl.replace("{target_lang}", &output_lang);
         let user_prompt_base = user_tmpl.replace("{target_lang}", &output_lang);
-        let headers_per_batch = config
-            .get("headers_per_batch")
-            .ok()
-            .flatten()
-            .and_then(|v| v.as_i64())
-            .unwrap_or(-1);
+        // A TOC-only run (Translate TOC with batch header translation off) uses "TOC Entries per
+        // Batch" (`toc_ncx_per_batch`, -1 = auto).
+        let headers_per_batch = toc_per_batch.unwrap_or_else(|| {
+            config
+                .get("headers_per_batch")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1)
+        });
         let max_retry_rounds = config
             .get_u64_any(&["failed_translation_retry_attempts"], 3)
             .min(10) as usize;

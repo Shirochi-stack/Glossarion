@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod chapter_prep;
+pub mod chapter_rules;
 pub mod chunker;
 pub mod compute;
 pub mod dispatch;

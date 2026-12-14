@@ -667,6 +667,8 @@ export interface EpubPreviewData {
   html: string;
   source_mode?: "translated" | "original";
   has_translation?: boolean;
+  /** The reader settings the engine read (epub_reader_*). */
+  reader?: import("../features/epub-studio/readerPrefs").EngineReaderPrefs;
   valid: boolean;
 }
 

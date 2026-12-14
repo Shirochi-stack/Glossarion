@@ -2223,6 +2223,9 @@ async fn epub_preview(
                 .collect()
         })
         .unwrap_or_default();
+    let reader = reader_settings_json(&st.config);
+    // "Use the Book's Own Table of Contents": the chapter list shows the book's TOC labels.
+    let native_toc = reader["native_toc"].as_bool().unwrap_or(false);
     let mut chapters_json = Vec::new();
     let mut active_html = String::new();
     let mut active_source_mode = "original";
@@ -2250,7 +2253,9 @@ async fn epub_preview(
             } else {
                 ch.title.clone()
             };
-            let display_title = if source_pref != "original" {
+            let display_title = if native_toc && !epub_title.trim().is_empty() {
+                epub_title.to_string()
+            } else if source_pref != "original" {
                 let stem = glossarion_translator::headers::normalize_output_stem(
                     if !ch.output_file.is_empty() {
                         &ch.output_file
@@ -2339,9 +2344,42 @@ async fn epub_preview(
         "html": active_html,
         "source_mode": active_source_mode,
         "has_translation": active_has_translation,
+        "reader": reader,
         "valid": true,
     }))
     .into_response()
+}
+
+/// The EPUB reader's saved look (Glossarion's reader: `epub_reader_font_size` in pt,
+/// `epub_reader_line_spacing`, `epub_reader_theme` = index into its six colour themes,
+/// `epub_reader_layout`, `epub_reader_native_toc`).
+pub fn reader_settings_json(cfg: &ConfigStore) -> Value {
+    // (name, background, text, heading, link): `epub_library._READER_THEMES`
+    const THEMES: [(&str, &str, &str, &str, &str); 6] = [
+        ("Dark", "#1e1e1e", "#d4d4d4", "#c8c8f0", "#6c9bd2"),
+        ("Light", "#faf9f6", "#2c2c2c", "#333333", "#1a73e8"),
+        ("Sepia", "#f4ecd8", "#5b4636", "#3e2c1c", "#8b5e3c"),
+        ("Midnight", "#0d1117", "#c9d1d9", "#58a6ff", "#58a6ff"),
+        ("Forest", "#1a2e1a", "#c8d8c8", "#7ec87e", "#5dbd5d"),
+        ("Rose", "#2e1a2e", "#e0c8e0", "#d89ad8", "#c074c0"),
+    ];
+    let s = glossarion_translator::tsettings::Settings::new(cfg);
+    let theme_index = s.int("epub_reader_theme", 0);
+    let theme_index = if (0..THEMES.len() as i64).contains(&theme_index) { theme_index as usize } else { 0 };
+    let (name, bg, fg, heading, link) = THEMES[theme_index];
+    let layout = s.string("epub_reader_layout", "single_page");
+    let layout = if matches!(layout.as_str(), "scroll" | "single_page" | "double_page" | "all_scroll") {
+        layout
+    } else {
+        "single_page".to_string()
+    };
+    json!({
+        "font_size_pt": s.int("epub_reader_font_size", 12).clamp(8, 32),
+        "line_spacing": s.float("epub_reader_line_spacing", 1.6).clamp(1.0, 3.0),
+        "theme": { "index": theme_index, "name": name, "bg": bg, "fg": fg, "heading": heading, "link": link },
+        "layout": layout,
+        "native_toc": s.boolean("epub_reader_native_toc", false),
+    })
 }
 
 async fn epub_asset(
@@ -3787,6 +3825,29 @@ async fn handle_ws(socket: WebSocket, st: AppState, after_seq: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reader_settings_follow_the_epub_reader_keys() {
+        let cfg = super::ConfigStore::new(super::Db::open_in_memory().unwrap());
+        let d = super::reader_settings_json(&cfg);
+        assert_eq!(d["font_size_pt"], 12);
+        assert_eq!(d["theme"]["name"], "Dark");
+        assert_eq!(d["layout"], "single_page");
+        assert_eq!(d["native_toc"], false);
+        let mut up = serde_json::Map::new();
+        up.insert("epub_reader_font_size".into(), serde_json::json!(40));
+        up.insert("epub_reader_line_spacing".into(), serde_json::json!(2.2));
+        up.insert("epub_reader_theme".into(), serde_json::json!(2));
+        up.insert("epub_reader_layout".into(), serde_json::json!("all_scroll"));
+        up.insert("epub_reader_native_toc".into(), serde_json::json!(true));
+        cfg.patch(&up).unwrap();
+        let r = super::reader_settings_json(&cfg);
+        assert_eq!(r["font_size_pt"], 32);
+        assert_eq!(r["line_spacing"], 2.2);
+        assert_eq!(r["theme"]["bg"], "#f4ecd8");
+        assert_eq!(r["layout"], "all_scroll");
+        assert_eq!(r["native_toc"], true);
+    }
+
     use super::*;
 
     #[test]

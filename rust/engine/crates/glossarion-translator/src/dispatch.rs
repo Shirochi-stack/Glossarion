@@ -646,6 +646,79 @@ pub fn is_safety_finish_reason(fr: Option<&str>) -> bool {
     )
 }
 
+/// The answer checks Glossarion's `UnifiedClient` applies to every response, read from Settings with
+/// the Settings screen defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResponseChecks {
+    /// "Refusal Pattern Length Limit": only answers shorter than this are checked for refusal phrases.
+    pub refusal_length_limit: usize,
+    /// Off "Disable Empty Response = Safety Filter Check": an empty answer counts as a safety block.
+    pub empty_is_safety_block: bool,
+    /// "Unknown Finish as Prohibited": an answer without a finish reason counts as prohibited content.
+    pub missing_finish_is_prohibited: bool,
+    /// "Forced Truncation Seconds".
+    pub forced_truncation_seconds: i64,
+    /// "Mark Glossary Forced Truncation as Complete".
+    pub glossary_forced_truncation_complete: bool,
+}
+
+impl ResponseChecks {
+    pub fn load(cfg: &ConfigStore) -> Self {
+        let s = crate::tsettings::Settings::new(cfg);
+        let limit = s.int("refusal_pattern_length_limit", 1000);
+        Self {
+            refusal_length_limit: if limit <= 0 { 1000 } else { limit as usize },
+            empty_is_safety_block: !s.boolean("disable_empty_safety_heuristic", true),
+            missing_finish_is_prohibited: s.boolean("unknown_finish_as_prohibited", false),
+            forced_truncation_seconds: s.int("forced_truncation_seconds", 3).max(0),
+            glossary_forced_truncation_complete: s.boolean("mark_glossary_forced_truncation_complete", false),
+        }
+    }
+
+    /// The finish reason a response is blocked with, or `None` (Glossarion's `_detect_safety_filter`
+    /// order: a missing finish reason forced to `prohibited_content`, an explicit block, then the
+    /// empty-response heuristic, which skips truncation and error finish reasons).
+    pub fn blocked_finish_reason(&self, text: &str, finish_reason: Option<&str>) -> Option<String> {
+        let normalized = finish_reason.map(|f| f.trim().to_ascii_lowercase()).unwrap_or_default();
+        if self.missing_finish_is_prohibited && normalized.is_empty() {
+            return Some("prohibited_content".into());
+        }
+        if is_safety_finish_reason(finish_reason) {
+            return Some(finish_reason.unwrap_or("safety").to_string());
+        }
+        const NON_SAFETY: &[&str] = &[
+            "error",
+            "length",
+            "max_tokens",
+            "max_length",
+            "truncated",
+            "incomplete",
+            "stop_sequence_limit",
+            "malformed_function_call",
+            "other_error",
+            "unexpected_tool_call",
+        ];
+        if self.empty_is_safety_block && text.trim().is_empty() && !NON_SAFETY.contains(&normalized.as_str()) {
+            return Some(if normalized.is_empty() { "empty".into() } else { normalized });
+        }
+        None
+    }
+
+    /// Forced Truncation on a glossary request: with "Mark Glossary Forced Truncation as Complete" the
+    /// stopped answer ends with `stop` instead of counting as truncated.
+    pub fn complete_glossary_forced_truncation(&self, stage: &str, resp: &mut CompletionResponse) -> bool {
+        if self.glossary_forced_truncation_complete
+            && resp.forced_truncated
+            && stage.to_ascii_lowercase().contains("glossary")
+        {
+            resp.forced_truncated = false;
+            resp.finish_reason = Some("stop".into());
+            return true;
+        }
+        false
+    }
+}
+
 pub fn is_truncated_finish_reason(fr: Option<&str>) -> bool {
     let Some(raw) = fr else {
         return false;
@@ -932,6 +1005,11 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         .config
         .get_bool_any(&["debug_payload_logging", "save_payloads"], false);
     let disable_refusal_checks = ctx.config.get_bool_any(&["disable_refusal_checks"], true);
+    let mut response_checks = ResponseChecks::load(ctx.config);
+    // "Treat Missing Finish Reason as Prohibited" (`missing_finish_as_prohibited`) is the same
+    // switch as `unknown_finish_as_prohibited`.
+    response_checks.missing_finish_is_prohibited |=
+        crate::request_settings::missing_finish_is_prohibited(ctx.config, None);
     let custom_refusal_patterns: Vec<String> = ctx
         .config
         .get("refusal_patterns")
@@ -1197,6 +1275,11 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             false,
         );
         req.provider_settings = provider_settings_from_config(ctx.config);
+        // Forced Truncation: how long the same text may repeat before the stream is stopped.
+        req.provider_settings.insert(
+            "forced_truncation_seconds".into(),
+            response_checks.forced_truncation_seconds.to_string(),
+        );
 
         if !chosen_entry.custom_endpoint.trim().is_empty() {
             req.base_url_override = Some(chosen_entry.custom_endpoint.trim().to_string());
@@ -1689,26 +1772,34 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         }
 
         match res {
-            Ok(resp) => {
+            Ok(mut resp) => {
+                // Forced Truncation of a glossary request may count as complete (Settings).
+                if response_checks.complete_glossary_forced_truncation(ctx.stage, &mut resp) {
+                    if let Some(eb) = ctx.bus {
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            ctx.stage,
+                            "info",
+                            "forced_truncation_complete",
+                            format!("✂️ [{}] Forced Truncation: this glossary request counts as complete", ctx.tag),
+                            None,
+                        );
+                    }
+                }
                 // 1. Check safety block or AI refusal -> escalate to fallback pool!
-                // (Treat Missing Finish Reason as Prohibited counts an answer without one.)
-                let safety_block = is_safety_finish_reason(resp.finish_reason.as_deref())
-                    || crate::request_settings::missing_finish_is_prohibited(
-                        ctx.config,
-                        resp.finish_reason.as_deref(),
-                    );
+                let blocked_finish =
+                    response_checks.blocked_finish_reason(&resp.text, resp.finish_reason.as_deref());
+                let safety_block = blocked_finish.is_some();
                 let refusal_hit = if ctx.check_refusals && !disable_refusal_checks {
-                    detect_refusal(&resp.text, &custom_refusal_patterns, 1000)
+                    detect_refusal(&resp.text, &custom_refusal_patterns, response_checks.refusal_length_limit)
                 } else {
                     None
                 };
 
                 if safety_block || refusal_hit.is_some() {
-                    let reason = if safety_block {
-                        format!(
-                            "Provider blocked output (finish_reason={})",
-                            resp.finish_reason.as_deref().unwrap_or("missing")
-                        )
+                    let reason = if let Some(fr) = blocked_finish.as_deref() {
+                        format!("Provider blocked output (finish_reason={fr})")
                     } else {
                         format!(
                             "AI safety refusal detected (matched '{}')",
@@ -2151,6 +2242,57 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn checks_cfg(entries: &[(&str, Value)]) -> ConfigStore {
+        let cfg = ConfigStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
+        let mut map = serde_json::Map::new();
+        for (k, v) in entries {
+            map.insert((*k).to_string(), v.clone());
+        }
+        cfg.patch(&map).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn response_checks_follow_the_settings_like_unified_api_client() {
+        // defaults: empty-response heuristic off, missing finish reason allowed, 1000-char refusal limit
+        let d = ResponseChecks::load(&checks_cfg(&[]));
+        assert_eq!(d.refusal_length_limit, 1000);
+        assert_eq!(d.forced_truncation_seconds, 3);
+        assert_eq!(d.blocked_finish_reason("", None), None);
+        assert_eq!(d.blocked_finish_reason("text", Some("content_filter")).as_deref(), Some("content_filter"));
+
+        let on = ResponseChecks::load(&checks_cfg(&[
+            ("disable_empty_safety_heuristic", json!(false)),
+            ("unknown_finish_as_prohibited", json!(true)),
+            ("refusal_pattern_length_limit", json!(0)),
+            ("forced_truncation_seconds", json!(8)),
+        ]));
+        assert_eq!(on.refusal_length_limit, 1000);
+        assert_eq!(on.forced_truncation_seconds, 8);
+        assert_eq!(on.blocked_finish_reason("translated", None).as_deref(), Some("prohibited_content"));
+        assert_eq!(on.blocked_finish_reason("translated", Some("stop")), None);
+        assert_eq!(on.blocked_finish_reason("  ", Some("stop")).as_deref(), Some("stop"));
+        // an empty answer cut by the token limit is a truncation, not a safety block
+        assert_eq!(on.blocked_finish_reason("", Some("length")), None);
+    }
+
+    #[test]
+    fn glossary_forced_truncation_can_count_as_complete() {
+        let mut resp = CompletionResponse {
+            text: "a".into(),
+            forced_truncated: true,
+            finish_reason: Some("length".into()),
+            ..Default::default()
+        };
+        let off = ResponseChecks::load(&checks_cfg(&[]));
+        assert!(!off.complete_glossary_forced_truncation("glossary", &mut resp));
+        let on = ResponseChecks::load(&checks_cfg(&[("mark_glossary_forced_truncation_complete", json!(true))]));
+        assert!(!on.complete_glossary_forced_truncation("translate", &mut resp));
+        assert!(on.complete_glossary_forced_truncation("glossary", &mut resp));
+        assert!(!resp.forced_truncated);
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+    }
 
     #[test]
     fn respected_retry_after_waits_up_to_an_hour() {

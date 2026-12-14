@@ -208,13 +208,22 @@ pub fn extract_body_inner(html: &str) -> String {
 
 /// Full post-processing pipeline applied to translated chapter HTML before saving to disk.
 pub fn sanitize_translated_html(source_html: &str, raw_translated: &str) -> String {
+    sanitize_translated_html_opts(source_html, raw_translated, true)
+}
+
+/// [`sanitize_translated_html`] with the missing-image restore switchable: the translation run
+/// restores dropped images only with "Emergency Image Restoration" (`emergency_image_restore`), as
+/// Glossarion does.
+pub fn sanitize_translated_html_opts(source_html: &str, raw_translated: &str, restore_images: bool) -> String {
     let mut s = preamble_re()
         .replace(raw_translated.trim(), "")
         .into_owned();
     s = extract_body_inner(&s);
     s = unescape_valid_html_tag_entities(&s);
     s = escape_invalid_html_tags(&s);
-    s = restore_missing_images(source_html, &s);
+    if restore_images {
+        s = restore_missing_images(source_html, &s);
+    }
 
     // If the output has no block tags at all, wrap lines in <p>...</p>
     let lc = s.to_ascii_lowercase();
