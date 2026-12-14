@@ -1,7 +1,7 @@
-# Glossarion Rust: every change since your original Orion zip (14 Dec 2026)
+# Glossarion Rust: every change since the original Orion zip (14 Dec 2026)
 
-This lists what changed between the Orion zip you provided (`orion-main (2).zip`) and `rust/` on main today. It comes in four steps:
-1. **Bringing the zip in** ([PR 333](https://github.com/Shirochi-stack/Glossarion/pull/333)): security fixes, layout, updater and builds. It also includes your own handoff patch (Orion d2d25f2 → 3f3275c). Section 0.
+This lists what changed between the Orion zip provided by Discord user laotzi (`orion-main (2).zip`) and `rust/` on main today. It comes in four steps:
+1. **Bringing the zip in** ([PR 333](https://github.com/Shirochi-stack/Glossarion/pull/333)): security fixes, layout, updater and builds. It also includes laotzi's later handoff patch (Orion d2d25f2 → 3f3275c). Section 0.
 2. **The 10-agent gap-closing swarm,** integrated as [PR 353](https://github.com/Shirochi-stack/Glossarion/pull/353).
 3. **AuthGem parity** ([PR 352](https://github.com/Shirochi-stack/Glossarion/pull/352), merged through 353).
 4. **The fixes after you tested it:** [PR 355](https://github.com/Shirochi-stack/Glossarion/pull/355), [PR 356](https://github.com/Shirochi-stack/Glossarion/pull/356), [PR 357](https://github.com/Shirochi-stack/Glossarion/pull/357), [PR 358](https://github.com/Shirochi-stack/Glossarion/pull/358).
@@ -19,7 +19,7 @@ This lists what changed between the Orion zip you provided (`orion-main (2).zip`
 | **Version** | Follows Glossarion's own version number, shown in Settings → About & Updates. |
 | **Updater** | Checks GitHub once a day and from a button. It downloads this platform's `R_` file, checks its size and SHA-256, and installs it. PySide6's updater ignores the `R_` files. |
 | **Launchers and builds** | `run_rust_experimental.bat` / `.sh` launchers. A GitHub workflow builds Windows, macOS and Linux and attaches the files to a release. |
-| **Your handoff patch** | Applied as you sent it: glossary CSV header import, bulk import with dedup, metadata translation fixes. The patch itself removes the old 95% fuzzy merge on import. |
+| **laotzi's handoff patch** | Applied as sent: glossary CSV header import, bulk import with dedup, metadata translation fixes. The patch itself removes the old 95% fuzzy merge on import. |
 | **Licence** | Every crate is AGPL-3.0-only, like the rest of Glossarion. |
 
 > **Important:** nothing here has been run in a real app against real services yet. Every change compiled and passed unit tests in CI, but no live sign-ins, API calls or real manga pages were tried. Treat it as "built and tested on paper".
