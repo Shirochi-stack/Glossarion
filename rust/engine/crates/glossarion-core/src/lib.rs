@@ -7,6 +7,7 @@ pub mod epub_package;
 pub mod glossary;
 pub mod glossary_history;
 pub mod html_book;
+pub mod image_codec;
 pub mod image_archive;
 pub mod pdf_book;
 pub mod pdf_writer;

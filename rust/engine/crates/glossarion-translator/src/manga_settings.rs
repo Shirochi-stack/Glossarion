@@ -104,7 +104,6 @@ pub const PYTHON_ONLY_KEYS: &[&str] = &[
     "manga_settings.ocr.custom_model_path",
     "manga_settings.ocr.cloud_ocr_confidence",
     "manga_settings.ocr.azure_merge_multiplier",
-    "manga_settings.ocr.text_detection_mode",
     "manga_settings.ocr.enable_fallback_ocr",
     "manga_settings.ocr.roi_locality_enabled",
     "manga_settings.ocr.rtdetr_max_concurrency",
@@ -210,6 +209,15 @@ pub struct MangaSettings {
     pub custom_image_edit_model: String,
     pub custom_image_edit_system_prompt: String,
     pub custom_image_edit_user_prompt: String,
+    /// `manga_custom-image-edit_model_path`: the Model File / Image Edit URL box of the custom image
+    /// edit method. A URL there is the edit endpoint even when the endpoint override is off.
+    pub custom_image_edit_model_path: String,
+    /// `custom_image_edit_full_page_output`: Edit Output Area, 0-100 %.
+    pub custom_image_edit_full_page_output: u32,
+    /// `image_output_resolution`: 1K / 2K / 4K for image edit requests that ask for an image back.
+    pub image_output_resolution: String,
+    /// `manga_disable_inpaint_performance_mode`: local inpainting on the whole page, no HD crops.
+    pub disable_inpaint_performance_mode: bool,
     pub cloud_inpaint_model: String,
     pub cloud_custom_version: String,
     pub cloud_inpaint_prompt: String,
@@ -298,6 +306,22 @@ fn list_or(cfg: &ConfigStore, key: &str, default: &[&str]) -> Vec<String> {
             .collect(),
         _ => default.iter().map(|s| s.to_string()).collect(),
     }
+}
+
+/// `custom_image_edit_full_page_output` as LocalInpainter reads it: old booleans are 100 / 10 %,
+/// anything unreadable 10 %, clamped to 0-100.
+pub fn full_page_output(cfg: &ConfigStore) -> u32 {
+    let pct = match cfg.get("custom_image_edit_full_page_output").ok().flatten() {
+        Some(Value::Bool(v)) => if v { 100 } else { 10 },
+        Some(Value::Number(n)) => n.as_f64().map(|f| f as i64).unwrap_or(10),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" => 100,
+            "false" | "no" | "off" => 0,
+            other => other.parse::<f64>().map(|f| f as i64).unwrap_or(10),
+        },
+        _ => 10,
+    };
+    pct.clamp(0, 100) as u32
 }
 
 impl MangaSettings {
@@ -441,6 +465,13 @@ impl MangaSettings {
                 if p.trim().is_empty() { text_or_default(cfg, "custom_image_edit_prompt", DEFAULT_IMAGE_EDIT_PROMPT) } else { p }
             },
             custom_image_edit_user_prompt: str_or(cfg, "custom_image_edit_user_prompt", ""),
+            custom_image_edit_model_path: str_or(cfg, "manga_custom-image-edit_model_path", "").trim().to_string(),
+            custom_image_edit_full_page_output: full_page_output(cfg),
+            image_output_resolution: {
+                let r = str_or(cfg, "image_output_resolution", "1K").trim().to_ascii_uppercase();
+                if matches!(r.as_str(), "1K" | "2K" | "4K") { r } else { "1K".into() }
+            },
+            disable_inpaint_performance_mode: b("manga_disable_inpaint_performance_mode", false),
             cloud_inpaint_model: str_or(cfg, "manga_settings.cloud_inpaint_model", "ideogram-v2").trim().to_ascii_lowercase(),
             cloud_custom_version: str_or(cfg, "manga_settings.cloud_custom_version", "").trim().to_string(),
             cloud_inpaint_prompt: text_or_default(cfg, "manga_settings.cloud_inpaint_prompt", "clean background, smooth surface"),
@@ -564,5 +595,30 @@ mod tests {
     #[test]
     fn python_only_keys_are_manga_settings() {
         assert!(PYTHON_ONLY_KEYS.iter().all(|k| k.starts_with("manga_settings.")));
+    }
+
+    #[test]
+    fn image_edit_settings_read_like_pyside6() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap());
+        let s = MangaSettings::load(&cfg);
+        assert_eq!(s.custom_image_edit_full_page_output, 10);
+        assert_eq!(s.image_output_resolution, "1K");
+        assert!(!s.disable_inpaint_performance_mode);
+        let mut m = serde_json::Map::new();
+        m.insert("custom_image_edit_full_page_output".into(), Value::Bool(true));
+        m.insert("image_output_resolution".into(), Value::String("4k".into()));
+        m.insert("manga_disable_inpaint_performance_mode".into(), Value::Bool(true));
+        m.insert("manga_custom-image-edit_model_path".into(), Value::String(" http://localhost:8000/v1 ".into()));
+        cfg.patch(&m).unwrap();
+        let s = MangaSettings::load(&cfg);
+        assert_eq!(s.custom_image_edit_full_page_output, 100);
+        assert_eq!(s.image_output_resolution, "4K");
+        assert!(s.disable_inpaint_performance_mode);
+        assert_eq!(s.custom_image_edit_model_path, "http://localhost:8000/v1");
+        m.clear();
+        m.insert("custom_image_edit_full_page_output".into(), Value::from(250));
+        cfg.patch(&m).unwrap();
+        assert_eq!(full_page_output(&cfg), 100);
     }
 }

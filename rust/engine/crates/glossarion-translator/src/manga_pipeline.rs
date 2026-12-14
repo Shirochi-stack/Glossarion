@@ -708,6 +708,140 @@ fn fill_with_surroundings(img: &mut RgbImage, rect: (u32, u32, u32, u32), mask: 
     }
 }
 
+/// Squared distance of every pixel to the nearest set mask pixel (Felzenszwalb's exact transform).
+fn squared_distance_to_mask(mask: &GrayImage) -> Vec<f64> {
+    let (w, h) = (mask.width() as usize, mask.height() as usize);
+    const INF: f64 = 1e20;
+    fn dt1(f: &[f64], out: &mut [f64]) {
+        let n = f.len();
+        let mut v = vec![0usize; n];
+        let mut z = vec![0f64; n + 1];
+        if n == 0 {
+            return;
+        }
+        let mut k = 0usize;
+        z[0] = -INF;
+        z[1] = INF;
+        let meet = |q: usize, p: usize| ((f[q] + (q * q) as f64) - (f[p] + (p * p) as f64)) / (2.0 * q as f64 - 2.0 * p as f64);
+        for q in 1..n {
+            let mut s = meet(q, v[k]);
+            // z[0] is -INF (far below any meeting point), so k never goes below 0
+            while s <= z[k] && k > 0 {
+                k -= 1;
+                s = meet(q, v[k]);
+            }
+            k += 1;
+            v[k] = q;
+            z[k] = s;
+            z[k + 1] = INF;
+        }
+        k = 0;
+        for (q, o) in out.iter_mut().enumerate() {
+            while z[k + 1] < q as f64 {
+                k += 1;
+            }
+            let p = v[k];
+            *o = (q as f64 - p as f64).powi(2) + f[p];
+        }
+    }
+    let mut grid: Vec<f64> = mask.pixels().map(|p| if p[0] > 0 { 0.0 } else { INF }).collect();
+    let mut col = vec![0f64; h];
+    let mut out_col = vec![0f64; h];
+    for x in 0..w {
+        for y in 0..h {
+            col[y] = grid[y * w + x];
+        }
+        dt1(&col, &mut out_col);
+        for y in 0..h {
+            grid[y * w + x] = out_col[y];
+        }
+    }
+    let mut out_row = vec![0f64; w];
+    for y in 0..h {
+        dt1(&grid[y * w..(y + 1) * w], &mut out_row);
+        grid[y * w..(y + 1) * w].copy_from_slice(&out_row);
+    }
+    grid
+}
+
+/// `cv2.GaussianBlur(mask, (21, 21), 5)` on a 0..1 plane (border reflect 101).
+fn gaussian_blur_21(plane: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let sigma = 5.0f32;
+    let k: Vec<f32> = (-10..=10).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
+    let sum: f32 = k.iter().sum();
+    let k: Vec<f32> = k.iter().map(|v| v / sum).collect();
+    let refl = |i: i64, n: usize| -> usize {
+        let n = n as i64;
+        if n == 1 {
+            return 0;
+        }
+        let mut i = i;
+        while i < 0 || i >= n {
+            if i < 0 {
+                i = -i;
+            }
+            if i >= n {
+                i = 2 * (n - 1) - i;
+            }
+        }
+        i as usize
+    };
+    let mut tmp = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0f32;
+            for (j, kv) in k.iter().enumerate() {
+                acc += plane[y * w + refl(x as i64 + j as i64 - 10, w)] * kv;
+            }
+            tmp[y * w + x] = acc;
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = 0f32;
+            for (j, kv) in k.iter().enumerate() {
+                acc += tmp[refl(y as i64 + j as i64 - 10, h) * w + x] * kv;
+            }
+            out[y * w + x] = acc;
+        }
+    }
+    out
+}
+
+/// LocalInpainter's Edit Output Area for image edit models: at 100% on a full-page request the
+/// model's image is used whole; otherwise the text mask is grown by `area_pct`% (an ellipse of
+/// `diag * pct / 100 * 0.2` pixels), feathered, and the model's pixels are blended in under it.
+pub fn blend_edit_output(src: &RgbImage, edited: &RgbImage, mask: &GrayImage, area_pct: u32, full_page: bool) -> RgbImage {
+    let pct = area_pct.min(100);
+    if pct >= 100 && full_page && edited.dimensions() == src.dimensions() {
+        return edited.clone();
+    }
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let mut grown: Vec<f32> = mask.pixels().map(|p| if p[0] > 0 { 1.0 } else { 0.0 }).collect();
+    if pct > 0 {
+        let diag = ((w * w + h * h) as f64).sqrt().max(1.0) as u64;
+        let radius = ((diag as f64 * pct as f64 / 100.0 * 0.2) as u64).max(1) as f64;
+        let d2 = squared_distance_to_mask(mask);
+        for (g, d) in grown.iter_mut().zip(d2) {
+            if d <= radius * radius {
+                *g = 1.0;
+            }
+        }
+    }
+    let soft = gaussian_blur_21(&grown, w, h);
+    let mut out = src.clone();
+    for (i, p) in out.pixels_mut().enumerate() {
+        let a = soft[i].clamp(0.0, 1.0);
+        let (x, y) = ((i % w) as u32, (i / w) as u32);
+        let e = edited.get_pixel(x, y);
+        for c in 0..3 {
+            p[c] = (e[c] as f32 * a + p[c] as f32 * (1.0 - a)).clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
 /// Row bands (`[y0, y1)`) of the area to send to an image edit model or Replicate: the box around
 /// every masked pixel plus a margin, cut into `chunk` rows for tall webtoon pages.
 pub fn edit_bands(mask: &GrayImage, margin: u32, chunk: u32) -> Option<(u32, u32, Vec<(u32, u32)>)> {
@@ -761,6 +895,13 @@ async fn clean_remote(env: &PageEnv<'_>, img: &mut RgbImage, mask: &GrayImage, r
             Some(r) => crate::manga_cloud::image_edit(r, s, &crop_img, &crop_mask).await?,
             None => crate::manga_cloud::replicate_inpaint(env.config, s, &crop_img, &crop_mask).await?,
         };
+        if route.is_some() {
+            // Edit Output Area (custom_image_edit_full_page_output), as LocalInpainter blends it
+            let full_page = x0 == 0 && y0 == 0 && cw == img.width() && ch == img.height();
+            let blended = blend_edit_output(&crop_img, &edited, &crop_mask, s.custom_image_edit_full_page_output, full_page);
+            image::imageops::replace(img, &blended, x0 as i64, y0 as i64);
+            continue;
+        }
         for py in 0..ch {
             for px in 0..cw {
                 if crop_mask.get_pixel(px, py)[0] > 127 {
@@ -813,6 +954,31 @@ async fn clean_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]
                         fill_with_surroundings(img, rect, &mask);
                     }
                 }
+                return Ok(());
+            }
+        }
+    }
+    // Disable Performance Mode: the local model works on the whole page at full resolution (no HD
+    // crops), as LocalInpainter.inpaint does with `_skip_hd` / `_skip_tiling`.
+    if s.disable_inpaint_performance_mode && !todo.is_empty() {
+        if let Some(inp) = env.models.inpainter.clone() {
+            let mut mask = GrayImage::new(w, h);
+            for r in &todo {
+                region_mask(s, img, r, &mut mask);
+            }
+            let page = img.clone();
+            let passes = s.inpaint_passes.clamp(1, 4);
+            let done = tokio::task::spawn_blocking(move || -> Result<RgbImage> {
+                let mut cur = page;
+                for _ in 0..passes {
+                    cur = inp.inpaint(&cur, &mask)?;
+                }
+                Ok(cur)
+            })
+            .await
+            .map_err(|e| anyhow!("inpaint task failed: {e}"))??;
+            if done.dimensions() == (w, h) {
+                *img = done;
                 return Ok(());
             }
         }
@@ -1006,6 +1172,38 @@ pub async fn translate_page(env: &PageEnv<'_>, page: &Path, out_dir: &Path) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_output_area_controls_how_much_of_the_edit_is_kept() {
+        let src = RgbImage::from_pixel(60, 60, Rgb([0, 0, 0]));
+        let edited = RgbImage::from_pixel(60, 60, Rgb([200, 200, 200]));
+        let mut mask = GrayImage::new(60, 60);
+        for y in 28..32 {
+            for x in 28..32 {
+                mask.put_pixel(x, y, Luma([255]));
+            }
+        }
+        // 100% on a full-page request: the model's image as it is
+        assert_eq!(blend_edit_output(&src, &edited, &mask, 100, true), edited);
+        // 0%: only the feathered text mask takes the edit
+        let none = blend_edit_output(&src, &edited, &mask, 0, false);
+        assert!(none.get_pixel(30, 30)[0] > 50);
+        assert_eq!(none.get_pixel(2, 2)[0], 0);
+        // 50%: the mask grows by about 8 px (diag 84 * 0.5 * 0.2), so nearby pixels change too
+        let half = blend_edit_output(&src, &edited, &mask, 50, false);
+        assert!(half.get_pixel(30, 40)[0] > none.get_pixel(30, 40)[0]);
+        assert_eq!(half.get_pixel(2, 2)[0], 0);
+    }
+
+    #[test]
+    fn distance_transform_is_exact() {
+        let mut mask = GrayImage::new(10, 10);
+        mask.put_pixel(2, 3, Luma([255]));
+        let d = squared_distance_to_mask(&mask);
+        assert_eq!(d[3 * 10 + 2], 0.0);
+        assert_eq!(d[3 * 10 + 5], 9.0);
+        assert_eq!(d[7 * 10 + 5], 25.0);
+    }
 
     #[test]
     fn parses_json_replies_keyed_by_index() {

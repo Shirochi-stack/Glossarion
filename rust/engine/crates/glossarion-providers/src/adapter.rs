@@ -61,7 +61,8 @@ pub(crate) fn attach_images_openai(msgs: &mut [Value], images: &[ImageAttachment
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .to_string();
-    let mut parts = vec![json!({ "type": "text", "text": text })];
+    // an image-only message (Python's single-request image chunks) has no text part
+    let mut parts = if text.is_empty() { Vec::new() } else { vec![json!({ "type": "text", "text": text })] };
     for img in images {
         parts.push(json!({ "type": "image_url", "image_url": { "url": img.data_uri() } }));
     }
@@ -90,7 +91,9 @@ pub(crate) fn attach_images_anthropic(msgs: &mut [Value], images: &[ImageAttachm
             })
         })
         .collect();
-    parts.push(json!({ "type": "text", "text": text }));
+    if !text.is_empty() {
+        parts.push(json!({ "type": "text", "text": text }));
+    }
     msgs[idx]["content"] = Value::Array(parts);
 }
 
