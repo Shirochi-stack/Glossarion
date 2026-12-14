@@ -12,8 +12,8 @@ pub mod paths;
 pub mod stream_guards;
 
 pub use adapter::{
-    build_adapter, ChatMessage, CompletionRequest, CompletionResponse, ModelEntry, ModelProvider,
-    StreamCallback, StreamDelta,
+    build_adapter, ChatMessage, CompletionRequest, CompletionResponse, ImageAttachment, ModelEntry,
+    ModelProvider, StreamCallback, StreamDelta,
 };
 pub use adapter_authgem::{authgem_has_session, authgem_login, authgem_logout};
 pub use keys::{KeyContext, KeyPoolEntry, KeyRotator, PoolPick};

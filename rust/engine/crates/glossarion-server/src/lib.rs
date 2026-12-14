@@ -186,7 +186,8 @@ impl AppState {
             progress.clone(),
             providers.clone(),
             bus.clone(),
-        );
+        )
+        .with_data_dir(paths.data_dir.clone());
         let ttl_secs = config.get_u64_any(&["model_poll_cache_ttl_secs"], DEFAULT_POLL_CACHE_TTL_SECS);
         let initial_poll_cache = PollCache::load(&paths.data_dir, ttl_secs);
         Ok(Self {
@@ -3441,7 +3442,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(pools["pools"].as_array().unwrap().len(), 9);
+        assert_eq!(pools["pools"].as_array().unwrap().len(), 10);
 
         let qa: serde_json::Value = client
             .get(format!("{base}/api/qa/chapters"))

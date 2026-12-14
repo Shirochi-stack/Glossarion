@@ -3,7 +3,7 @@ use anyhow::{anyhow, Result};
 use glossarion_core::config::ConfigStore;
 use glossarion_core::profiles;
 use glossarion_providers::{
-    build_adapter, detect_refusal, CompletionRequest, CompletionResponse, KeyContext, KeyPoolEntry,
+    build_adapter, detect_refusal, AdapterKind, CompletionRequest, CompletionResponse, KeyContext, KeyPoolEntry,
     KeyRotator, PoolPick, ProviderRegistry, StreamCallback, StreamDelta,
 };
 use serde_json::json;
@@ -121,6 +121,7 @@ pub fn build_context_rotators(
         KeyContext::RollingSummary => vec!["rolling_summary", "multi"],
         KeyContext::TruncationRetry => vec!["truncation_retry", "multi"],
         KeyContext::Translation | KeyContext::DirectText => vec!["multi"],
+        KeyContext::Inpainter => vec!["inpainter", "multi"],
         KeyContext::Fallback => vec!["fallback"],
     };
 
@@ -606,6 +607,17 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 ctx.default_model_spec,
             )
         };
+        if !ctx.base_req.images.is_empty()
+            && matches!(
+                manifest.adapter,
+                AdapterKind::GoogleTranslateFree | AdapterKind::AuthNd | AdapterKind::Opera
+            )
+        {
+            return Err(anyhow!(
+                "Provider '{}' does not accept image input; pick a vision model (OpenAI, Anthropic, Gemini, OpenRouter, AuthGPT, AuthGem, AuthCD ...) for manga and image translation",
+                manifest.id
+            ));
+        }
         let adapter = build_adapter(manifest.clone());
 
         // Clone a clean request from base_req (ZERO override leakage across attempts!)
@@ -624,7 +636,17 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
         // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
         // unless this stage explicitly disabled thinking in Settings.
-        let stage_thinking_disabled = (ctx.stage == "direct_text"
+        let stage_thinking_disabled = (ctx.stage == "manga_ocr"
+            && ctx.config.get_bool_any(
+                &["manga_settings.ocr.manga_ocr_disable_thinking"],
+                true,
+            ))
+            || (ctx.stage == "manga_manual_translate"
+                && ctx.config.get_bool_any(
+                    &["manga_settings.manual_edit.translate_this_text_disable_thinking"],
+                    true,
+                ))
+            || (ctx.stage == "direct_text"
             && ctx
                 .config
                 .get_bool_any(&["direct_text_disable_thinking"], false))

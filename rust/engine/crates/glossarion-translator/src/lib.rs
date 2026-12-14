@@ -5,9 +5,15 @@ pub mod eta;
 pub mod events;
 pub mod glossary_engine;
 pub mod headers;
+pub mod image_translate;
 pub mod manga;
+pub mod manga_pipeline;
+pub mod manga_render;
+pub mod manga_settings;
+pub mod manga_vision;
 pub mod postprocess;
 pub mod refinement;
+pub mod rpg_translate;
 pub mod rpgmaker;
 pub mod runner;
 

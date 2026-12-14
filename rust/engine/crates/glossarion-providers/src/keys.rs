@@ -16,6 +16,8 @@ pub enum KeyContext {
     RollingSummary,
     TruncationRetry,
     DirectText,
+    /// Image gen / edit requests (manga cleaning through an image-edit model, image output).
+    Inpainter,
     Fallback,
 }
 
@@ -31,6 +33,7 @@ impl KeyContext {
             Self::RollingSummary => "rolling_summary",
             Self::TruncationRetry => "truncation_retry",
             Self::DirectText => "direct_text",
+            Self::Inpainter => "inpainter",
             Self::Fallback => "fallback",
         }
     }
@@ -45,6 +48,7 @@ impl KeyContext {
             Self::Metadata => "metadata",
             Self::RollingSummary => "rolling_summary",
             Self::TruncationRetry => "truncation_retry",
+            Self::Inpainter => "inpainter",
             Self::Fallback => "fallback",
         }
     }

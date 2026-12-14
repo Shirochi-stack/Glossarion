@@ -14,7 +14,7 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db};
-use glossarion_core::epub::{compute_content_hash, read_epub_chapter_html};
+use glossarion_core::epub::{compute_content_hash, read_epub_chapter_html, read_epub_entry_bytes};
 use glossarion_core::glossary::GlossaryStore;
 use glossarion_core::progress::{compute_budget_fingerprint, wrap_chunk_html, ProgressStore};
 use glossarion_providers::{
@@ -252,6 +252,8 @@ pub struct JobEngine {
     providers: Arc<Mutex<ProviderRegistry>>,
     bus: EventBus,
     state: Arc<Mutex<(Option<ActiveRun>, Vec<JobInfo>)>>,
+    /// App data folder; the local manga models and fonts live under it. Empty when not set.
+    data_dir: Arc<PathBuf>,
 }
 
 impl JobEngine {
@@ -271,7 +273,14 @@ impl JobEngine {
             providers,
             bus,
             state: Arc::new(Mutex::new((None, Vec::new()))),
+            data_dir: Arc::new(PathBuf::new()),
         }
+    }
+
+    /// Tell the engine where the app data folder is (local manga models, fonts).
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Arc::new(data_dir);
+        self
     }
 
     pub fn snapshot(&self) -> JobSnapshot {
@@ -1299,8 +1308,16 @@ impl JobEngine {
 
                 // Passthrough pure image-only / cover / empty non-text pages as COPIED (matches Legacy)
                 if let Some(non_text_kind) = glossarion_qa::classify_non_text_html(&raw_html) {
+                    let passthrough_html = if non_text_kind == "image_only" {
+                        engine
+                            .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &raw_html, &cancel)
+                            .await
+                            .0
+                    } else {
+                        raw_html.clone()
+                    };
                     let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
-                    let _ = atomic_write(&out_path, &raw_html);
+                    let _ = atomic_write(&out_path, &passthrough_html);
                     let _ = engine.progress.mark_status(&book_id, &ch.key, "completed", "COPIED");
                     engine.bus.emit_chapter_updated(&job_id, &book_id, &ch.key, "completed", "", false, "COPIED", 1);
                     let kind_label = if non_text_kind == "image_only" {
@@ -1701,6 +1718,11 @@ impl JobEngine {
                         "post",
                     );
 
+                    // Images inside the chapter (enable_image_translation)
+                    let combined = engine
+                        .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &combined, &cancel)
+                        .await
+                        .0;
                     let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
                     let _ = atomic_write(&out_path, &combined);
 
@@ -3447,6 +3469,93 @@ impl JobEngine {
         Ok(info)
     }
 
+    /// Translate the images of one chapter's HTML when image translation is on
+    /// (`enable_image_translation`). Returns the HTML and how many images got a translation.
+    async fn translate_html_images(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        chapter_href: &str,
+        title: &str,
+        html: &str,
+        cancel: &CancellationToken,
+    ) -> (String, usize) {
+        let img_settings = crate::image_translate::ImageSettings::load(&self.config);
+        if !img_settings.enabled || !html.to_ascii_lowercase().contains("<img") {
+            return (html.to_string(), 0);
+        }
+        let settings = crate::manga_settings::MangaSettings::load(&self.config);
+        let model_spec = self.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
+        let rotators = build_context_rotators(&self.config, &self.providers, KeyContext::Translation, &model_spec);
+        let models = crate::manga_vision::MangaModels::default();
+        let env = crate::manga_pipeline::PageEnv {
+            config: &self.config,
+            providers: &self.providers,
+            rotators: &rotators,
+            bus: &self.bus,
+            cancel,
+            glossary: &self.glossary,
+            job_id,
+            book_id: &book.id,
+            model_spec: &model_spec,
+            data_dir: self.data_dir.as_path(),
+            models: &models,
+            settings: &settings,
+        };
+        let source = PathBuf::from(&book.source_path);
+        let href = chapter_href.to_string();
+        let read = move |src: &str| -> Option<Vec<u8>> {
+            let entry = crate::image_translate::resolve_epub_ref(&href, src)?;
+            read_epub_entry_bytes(&source, &entry).ok()
+        };
+        match crate::image_translate::translate_chapter_images(&env, &img_settings, html, title, read).await {
+            Ok((out, n)) => {
+                if n > 0 {
+                    self.bus.log_stage(
+                        job_id,
+                        &book.id,
+                        "translate",
+                        "info",
+                        "image_translated",
+                        format!("🖼️ {title}: translated {n} image(s)"),
+                        None,
+                    );
+                }
+                (out, n)
+            }
+            Err(e) => {
+                self.bus.log_stage(job_id, &book.id, "translate", "error", "image_error", format!("❌ {title}: image translation failed: {e}"), None);
+                (html.to_string(), 0)
+            }
+        }
+    }
+
+    /// Everything a manga run shares between pages: settings, the model, key rotators, the glossary book
+    /// and the local models that are installed.
+    fn manga_context(
+        &self,
+        folder: &str,
+    ) -> (
+        crate::manga_settings::MangaSettings,
+        String,
+        crate::dispatch::ContextRotators,
+        String,
+        crate::manga_vision::MangaModels,
+    ) {
+        let settings = crate::manga_settings::MangaSettings::load(&self.config);
+        let model_spec = self.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
+        let rotators = build_context_rotators(&self.config, &self.providers, KeyContext::Translation, &model_spec);
+        let book_id = self
+            .db
+            .get_book(folder)
+            .ok()
+            .flatten()
+            .map(|b| b.id)
+            .unwrap_or_else(|| "global".to_string());
+        let models = crate::manga_pipeline::load_models(&self.data_dir, &settings);
+        (settings, model_spec, rotators, book_id, models)
+    }
+
     pub fn submit_manga_job(&self, folder: String) -> Result<JobInfo> {
         let pages = crate::manga::discover_manga_pages(Path::new(&folder))?;
         if pages.is_empty() {
@@ -3479,54 +3588,44 @@ impl JobEngine {
         let jid = job_id.clone();
         tokio::spawn(async move {
             let res: Result<()> = async {
-                let model_spec = engine.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
-                let rotators = build_context_rotators(
-                    &engine.config,
-                    &engine.providers,
-                    KeyContext::Translation,
-                    &model_spec,
-                );
-                let picked_entry = match rotators.primary.pick_for(Some(KeyContext::Translation), &std::collections::HashSet::new()) {
-                    glossarion_providers::PoolPick::Ready(e) => Some(e),
-                    _ => None,
-                };
-                let (manifest, model_id, api_key) = {
-                    let reg = engine.providers.lock().unwrap();
-                    if let Some(entry) = picked_entry {
-                        let (m, id) = reg.resolve_for_key(&entry.provider, &entry.model, &model_spec);
-                        (m.clone(), id, entry.api_key)
-                    } else {
-                        let (m, id) = reg.resolve_model(&model_spec);
-                        let key = resolve_api_key_for_provider(&engine.config, &m.id);
-                        (m.clone(), id, key)
-                    }
-                };
+                let (settings, model_spec, rotators, book_id, models) = engine.manga_context(&folder);
+                for note in &models.notes {
+                    engine.bus.log_stage(&jid, &book_id, "translate", "warn", "manga_models", format!("⚠️ {note}"), None);
+                }
+                let python_only = crate::manga_settings::changed_python_only_settings(&engine.config);
+                if !python_only.is_empty() {
+                    engine.bus.log_stage(
+                        &jid,
+                        &book_id,
+                        "translate",
+                        "info",
+                        "manga_python_only",
+                        format!(
+                            "ℹ️ These manga settings only apply to the Python app and are ignored here: {}",
+                            python_only.join(", ")
+                        ),
+                        None,
+                    );
+                }
                 let pages_root = pages
                     .first()
                     .and_then(|p| p.parent())
                     .unwrap_or_else(|| Path::new(&folder));
                 let out_dir = pages_root.join("translated");
                 std::fs::create_dir_all(&out_dir)?;
-
-                // Inject active book/global glossary terms into manga prompts for name consistency
-                let extra_glossary = {
-                    let mut terms = engine
-                        .db
-                        .get_book(&folder)
-                        .ok()
-                        .flatten()
-                        .and_then(|b| engine.glossary.list(&b.id).ok())
-                        .unwrap_or_default();
-                    if terms.is_empty() {
-                        terms = engine.glossary.list("global").unwrap_or_default();
-                    }
-                    terms
-                        .into_iter()
-                        .filter(|t| t.auto_inject && !t.source.trim().is_empty() && !t.translation.trim().is_empty())
-                        .take(60)
-                        .map(|t| format!("{} -> {}", t.source.trim(), t.translation.trim()))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                let env = crate::manga_pipeline::PageEnv {
+                    config: &engine.config,
+                    providers: &engine.providers,
+                    rotators: &rotators,
+                    bus: &engine.bus,
+                    cancel: &cancel,
+                    glossary: &engine.glossary,
+                    job_id: &jid,
+                    book_id: &book_id,
+                    model_spec: &model_spec,
+                    data_dir: engine.data_dir.as_path(),
+                    models: &models,
+                    settings: &settings,
                 };
 
                 let mut failed_pages = 0usize;
@@ -3535,37 +3634,37 @@ impl JobEngine {
                         break;
                     }
                     let name = page.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    engine.bus.log_stage(&jid, "", "translate", "info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, pages.len()), None);
-                    match crate::manga::translate_manga_page_structured(&manifest, &model_id, &api_key, page, &extra_glossary).await {
-                        Ok(parsed) => {
+                    engine.bus.log_stage(&jid, &book_id, "translate", "info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, pages.len()), None);
+                    match crate::manga_pipeline::translate_page(&env, page, &out_dir).await {
+                        Ok(outcome) => {
+                            let parsed = outcome.translation;
                             let _ = crate::manga::save_page_translation(
                                 page,
                                 &parsed.text,
                                 if parsed.bubbles.is_empty() { None } else { Some(&parsed.bubbles) },
                             );
+                            if let Some(img) = &outcome.output_image {
+                                engine.push_job_output(&jid, img.to_string_lossy().into_owned());
+                            }
                             engine.bus.log_stage(
                                 &jid,
-                                "",
+                                &book_id,
                                 "translate",
                                 "info",
                                 "manga_done",
                                 format!(
-                                    "✅ [{}/{}] {name} translated ({} chars{})",
+                                    "✅ [{}/{}] {name} translated ({} bubbles{})",
                                     idx + 1,
                                     pages.len(),
-                                    parsed.text.chars().count(),
-                                    if parsed.bubbles.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(", {} bubbles", parsed.bubbles.len())
-                                    }
+                                    parsed.bubbles.len(),
+                                    if outcome.output_image.is_some() { ", image saved" } else { ", no text found" }
                                 ),
                                 None,
                             );
                         }
                         Err(e) => {
                             failed_pages += 1;
-                            engine.bus.log_stage(&jid, "", "translate", "error", "manga_error", format!("❌ {name} failed: {e}"), None);
+                            engine.bus.log_stage(&jid, &book_id, "translate", "error", "manga_error", format!("❌ {name} failed: {e}"), None);
                         }
                     }
                     let done = idx + 1;
@@ -3584,65 +3683,35 @@ impl JobEngine {
         Ok(info)
     }
 
-    /// Translate a single manga image page on demand using the active translation provider/key pool
-    /// and persist its `.txt`/`.json` output alongside the page.
+    /// Translate a single manga image page on demand with the whole pipeline (detect, read, translate,
+    /// clean, typeset) and persist its `.txt`/`.json` output and translated image next to the page.
     pub async fn translate_single_manga_page(
         &self,
         page_path: &Path,
         folder_hint: &str,
     ) -> Result<crate::manga::MangaPageTranslation> {
-        let model_spec = self.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
-        let rotators = build_context_rotators(
-            &self.config,
-            &self.providers,
-            KeyContext::Translation,
-            &model_spec,
-        );
-        let picked_entry = match rotators
-            .primary
-            .pick_for(Some(KeyContext::Translation), &std::collections::HashSet::new())
-        {
-            glossarion_providers::PoolPick::Ready(e) => Some(e),
-            _ => None,
+        let (settings, model_spec, rotators, book_id, models) = self.manga_context(folder_hint);
+        let cancel = CancellationToken::new();
+        let out_dir = page_path
+            .parent()
+            .map(|p| p.join("translated"))
+            .unwrap_or_else(|| PathBuf::from("translated"));
+        let env = crate::manga_pipeline::PageEnv {
+            config: &self.config,
+            providers: &self.providers,
+            rotators: &rotators,
+            bus: &self.bus,
+            cancel: &cancel,
+            glossary: &self.glossary,
+            job_id: "manga-page",
+            book_id: &book_id,
+            model_spec: &model_spec,
+            data_dir: self.data_dir.as_path(),
+            models: &models,
+            settings: &settings,
         };
-        let (manifest, model_id, api_key) = {
-            let reg = self.providers.lock().unwrap();
-            if let Some(entry) = picked_entry {
-                let (m, id) = reg.resolve_for_key(&entry.provider, &entry.model, &model_spec);
-                (m.clone(), id, entry.api_key)
-            } else {
-                let (m, id) = reg.resolve_model(&model_spec);
-                let key = resolve_api_key_for_provider(&self.config, &m.id);
-                (m.clone(), id, key)
-            }
-        };
-        let extra_glossary = {
-            let mut terms = self
-                .db
-                .get_book(folder_hint)
-                .ok()
-                .flatten()
-                .and_then(|b| self.glossary.list(&b.id).ok())
-                .unwrap_or_default();
-            if terms.is_empty() {
-                terms = self.glossary.list("global").unwrap_or_default();
-            }
-            terms
-                .into_iter()
-                .filter(|t| t.auto_inject && !t.source.trim().is_empty() && !t.translation.trim().is_empty())
-                .take(60)
-                .map(|t| format!("{} -> {}", t.source.trim(), t.translation.trim()))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let parsed = crate::manga::translate_manga_page_structured(
-            &manifest,
-            &model_id,
-            &api_key,
-            page_path,
-            &extra_glossary,
-        )
-        .await?;
+        let outcome = crate::manga_pipeline::translate_page(&env, page_path, &out_dir).await?;
+        let parsed = outcome.translation;
         crate::manga::save_page_translation(
             page_path,
             &parsed.text,
@@ -3695,6 +3764,29 @@ impl JobEngine {
                 let out_dir = Path::new(&folder).join("translated_data");
                 std::fs::create_dir_all(&out_dir)?;
 
+                // Target language, prompt, temperature, token limits and glossary come from the same
+                // settings as the book translator.
+                let language = engine.config.get_str("output_language").unwrap_or_else(|| "English".into());
+                let base_prompt = engine
+                    .config
+                    .get_str("system_prompt")
+                    .unwrap_or_default()
+                    .replace("{language}", &language)
+                    .replace("{target_lang}", &language);
+                let temperature = engine.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+                let max_out = engine.config.get_u64_any(&["max_output_tokens"], 8192) as usize;
+                let compression = engine.config.get_f64_any(&["compression_factor"], 1.0).max(0.1);
+                let budget = ((max_out as f64 / compression) as usize).clamp(500, 60_000);
+                let glossary_book = engine
+                    .db
+                    .get_book(&folder)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.id)
+                    .unwrap_or_else(|| "global".to_string());
+                let use_glossary = !engine.config.get_bool_any(&["rpgmaker_no_glossary", "no_glossary"], false);
+
+                let mut failed_files = 0usize;
                 for (idx, file) in files.iter().enumerate() {
                     if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
                         break;
@@ -3707,33 +3799,52 @@ impl JobEngine {
                         let _ = std::fs::write(out_dir.join(&name), raw);
                         continue;
                     }
+                    let texts: Vec<String> = slots.iter().map(|s| s.original.clone()).collect();
+                    let keys: Vec<String> = slots.iter().map(|s| s.id.clone()).collect();
+                    let groups = crate::rpg_translate::build_chunks(&texts, budget, |t| count_tokens(t) as usize);
                     let mut translated_map = std::collections::HashMap::new();
-                    for chunk in slots.chunks(40) {
+                    let mut chunk_failures = 0usize;
+                    for group in groups {
                         if cancel.is_cancelled() {
                             break;
                         }
-                        let mut payload = serde_json::Map::new();
-                        for s in chunk {
-                            payload.insert(s.id.clone(), json!(s.original));
+                        let chunk_keys: Vec<String> = group.iter().map(|&i| keys[i].clone()).collect();
+                        let chunk_texts: Vec<String> = group.iter().map(|&i| texts[i].clone()).collect();
+                        let chunk = crate::rpg_translate::format_chunk(chunk_keys, &chunk_texts);
+                        if chunk.prompt.trim().is_empty() {
+                            translated_map.extend(crate::rpg_translate::parse_chunk("", &chunk));
+                            continue;
+                        }
+                        let mut system = base_prompt.clone();
+                        if use_glossary {
+                            if let Ok(inj) = engine.glossary.format_glossary_prompt(
+                                &glossary_book,
+                                &chunk_texts.join("\n"),
+                                None,
+                                12_000,
+                                true,
+                            ) {
+                                system.push_str(&inj.prompt_block);
+                            }
                         }
                         let req = CompletionRequest {
                             model: model_spec.clone(),
-                            system_prompt: "You are an expert RPG game translator. Translate every JSON string value into natural English. Preserve escape codes like \\N[1], \\C[2], \\V[3]. Return ONLY valid JSON with identical keys.".into(),
+                            system_prompt: system,
                             messages: vec![ChatMessage {
                                 role: "user".into(),
-                                content: Value::Object(payload).to_string(),
+                                content: chunk.prompt.clone(),
                             }],
-                            temperature: Some(0.2),
-                            max_tokens: Some(4096),
+                            temperature: Some(temperature),
+                            max_tokens: if max_out > 0 { Some(max_out as u32) } else { None },
                             ..Default::default()
                         };
-                        if let Ok(res) = dispatch_completion(DispatchContext {
+                        match dispatch_completion(DispatchContext {
                             config: &engine.config,
                             providers: &engine.providers,
                             rotators: &rotators,
                             default_model_spec: &model_spec,
                             base_req: &req,
-                            max_retries: 2,
+                            max_retries: 3,
                             cancel: &cancel,
                             bus: Some(&engine.bus),
                             job_id: &jid,
@@ -3742,26 +3853,30 @@ impl JobEngine {
                             tag: &name,
                             chapter_key: &name,
                             allow_streaming: false,
-                            check_refusals: false,
-                            retry_truncated: false,
+                            check_refusals: true,
+                            retry_truncated: true,
                         })
                         .await
                         {
-                            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(res.response.text.trim()) {
-                                for (k, v) in obj {
-                                    if let Some(s) = v.as_str() {
-                                        translated_map.insert(k, s.to_string());
-                                    }
-                                }
+                            Ok(res) => {
+                                let reply = glossarion_providers::adapter::strip_thinking_tags(&res.response.text);
+                                translated_map.extend(crate::rpg_translate::parse_chunk(&reply, &chunk));
+                            }
+                            Err(e) => {
+                                chunk_failures += 1;
+                                engine.bus.log_stage(&jid, "", "translate", "error", "rpg_error", format!("❌ {name}: request failed: {e}"), None);
                             }
                         }
+                    }
+                    if chunk_failures > 0 {
+                        failed_files += 1;
                     }
                     let applied = crate::rpgmaker::apply_rpg_translations(&mut doc, &translated_map);
                     let _ = atomic_write(&out_dir.join(&name), serde_json::to_string_pretty(&doc)?);
                     engine.bus.log_stage(&jid, "", "translate", "info", "rpg_done", format!("💾 [{}/{}] Saved {name} ({applied}/{} strings)", idx + 1, files.len(), slots.len()), None);
                     let done = idx + 1;
                     let pct = (done as f64 / files.len().max(1) as f64) * 100.0;
-                    engine.update_job_progress(&jid, JobProgress { completed: done, total: files.len(), failed: 0, percent: pct, eta_seconds: None });
+                    engine.update_job_progress(&jid, JobProgress { completed: done, total: files.len(), failed: failed_files, percent: pct, eta_seconds: None });
                 }
                 Ok(())
             }
