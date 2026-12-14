@@ -350,10 +350,9 @@ pub fn start_install(data_dir: &Path) -> bool {
 /// Stop the running download; finished files stay, the current one resumes next time.
 pub fn cancel_install(data_dir: &Path) {
     let inst = installer(data_dir);
-    if let Ok(slot) = inst.cancel.lock() {
-        if let Some(t) = slot.as_ref() {
-            t.cancel();
-        }
+    let token = inst.cancel.lock().ok().and_then(|slot| slot.clone());
+    if let Some(t) = token {
+        t.cancel();
     }
 }
 
@@ -433,7 +432,7 @@ fn unpack_ort(data_dir: &Path, asset: &OrtAsset, archive: &Path) -> Result<PathB
     let mut wanted: Vec<&str> = vec![asset.library];
     wanted.extend(asset.extra.iter().copied());
     let mut found: Vec<&str> = Vec::new();
-    let mut put = |member: &str, reader: &mut dyn Read| -> Result<()> {
+    let put = |member: &str, reader: &mut dyn Read| -> Result<()> {
         let out_path = staging.join(file_name_of(member));
         let mut out = std::fs::File::create(&out_path)?;
         std::io::copy(reader, &mut out)?;
@@ -746,7 +745,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("f.bin");
         std::fs::write(part_path(&dest), b"abc").unwrap();
-        let err = finish(&part_path(&dest), &dest, Some(3), Some(&"0".repeat(64))).await.unwrap_err();
+        let err = finish(&part_path(&dest), &dest, Some(3), Some("0".repeat(64).as_str())).await.unwrap_err();
         assert!(err.to_string().contains("SHA-256"));
         assert!(!part_path(&dest).exists());
         assert!(!dest.exists());
