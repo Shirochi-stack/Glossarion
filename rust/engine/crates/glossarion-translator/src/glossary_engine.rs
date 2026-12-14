@@ -372,6 +372,55 @@ pub struct ExtractionSummary {
     pub total_terms: usize,
 }
 
+/// The translated book title: `metadata.json` of the output folder, else the stored one.
+fn translated_book_title(book: &BookRecord) -> String {
+    std::fs::read_to_string(Path::new(&book.output_folder).join("metadata.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("translated_title")
+                .or_else(|| v.get("title"))
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        })
+        .or_else(|| book.translated_title.clone())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// `_ensure_book_title_csv_lines`: a `book` row (raw title -> translated title) at the top of the
+/// glossary unless one is there already. Either title stands in for a missing other; nothing is added
+/// when both are missing. Returns whether a row was added.
+pub fn ensure_book_title_term(glossary: &GlossaryStore, book: &BookRecord) -> Result<bool> {
+    let raw = book.title.trim().to_string();
+    let translated = translated_book_title(book);
+    if raw.is_empty() && translated.is_empty() {
+        return Ok(false);
+    }
+    let (raw_lc, tr_lc) = (raw.to_lowercase(), translated.to_lowercase());
+    let present = glossary.list(&book.id)?.iter().any(|t| {
+        t.category.eq_ignore_ascii_case("book")
+            || (!raw_lc.is_empty() && t.source.trim().to_lowercase() == raw_lc)
+            || (!tr_lc.is_empty() && t.translation.trim().to_lowercase() == tr_lc)
+    });
+    if present {
+        return Ok(false);
+    }
+    glossary.add(
+        &book.id,
+        &glossarion_core::glossary::NewGlossaryTerm {
+            source: if raw.is_empty() { translated.clone() } else { raw.clone() },
+            translation: if translated.is_empty() { raw } else { translated },
+            category: "book".into(),
+            gender: String::new(),
+            aliases: Vec::new(),
+            note: String::new(),
+            auto_inject: true,
+        },
+    )?;
+    Ok(true)
+}
+
 /// Full-featured, resumable, real-time Glossary Extraction engine supporting `minimal`, `balanced`,
 /// and `full` modes, chapter chunking, rolling existing glossary context, dedicated `glossary` key
 /// pool, atomic disk export (`glossary.csv` + `glossary.json`), and live WS `glossary_updated` pushes.
@@ -920,6 +969,14 @@ where
                     None,
                 );
             }
+        }
+    }
+
+    // `include_book_title_glossary`: the book title row is added while the glossary is generated
+    if crate::tsettings::Settings::new(config).boolean("include_book_title_glossary", false) {
+        if let Ok(true) = ensure_book_title_term(glossary, book) {
+            bus.log_stage(job_id, &book.id, "glossary", "info", "glossary_book_title",
+                "📑 Added the book title to the glossary", None);
         }
     }
 
@@ -2354,5 +2411,48 @@ mod settings_tests {
         let cfg = cfg_with(&[]);
         let mut terms = vec![nt("term", "마왕", "마왕")];
         assert_eq!(filter_extracted_terms(&cfg, &mut terms, &[], &mut warnings), 0);
+    }
+}
+
+#[cfg(test)]
+mod book_title_tests {
+    use super::*;
+    use glossarion_core::db::Db;
+
+    fn book(dir: &Path) -> BookRecord {
+        BookRecord {
+            id: "b1".into(),
+            title: "전지적 독자 시점".into(),
+            translated_title: None,
+            author: String::new(),
+            source_path: String::new(),
+            output_folder: dir.to_string_lossy().into_owned(),
+            cover_href: None,
+            accent: String::new(),
+            total_chapters: 0,
+            completed_chapters: 0,
+            status: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn adds_the_book_title_row_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("metadata.json"),
+            r#"{"translated_title": "Omniscient Reader's Viewpoint"}"#,
+        )
+        .unwrap();
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        let b = book(dir.path());
+        assert!(ensure_book_title_term(&store, &b).unwrap());
+        assert!(!ensure_book_title_term(&store, &b).unwrap());
+        let terms = store.list("b1").unwrap();
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0].category, "book");
+        assert_eq!(terms[0].source, "전지적 독자 시점");
+        assert_eq!(terms[0].translation, "Omniscient Reader's Viewpoint");
     }
 }

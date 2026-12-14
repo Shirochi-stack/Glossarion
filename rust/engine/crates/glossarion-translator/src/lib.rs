@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod chapter_prep;
 pub mod chunker;
 pub mod compute;
 pub mod dispatch;
@@ -22,9 +23,11 @@ pub mod manga_render;
 pub mod manga_settings;
 pub mod manga_vision;
 pub mod output_cleanup;
+pub mod metadata;
 pub mod postprocess;
 pub mod refinement;
 pub mod request_settings;
+pub mod remote_images;
 pub mod rpg_translate;
 pub mod rpgmaker;
 pub mod runner;

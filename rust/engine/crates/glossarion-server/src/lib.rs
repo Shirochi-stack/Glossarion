@@ -1857,9 +1857,15 @@ async fn import_library(
                         errors.push(e.to_string());
                         continue;
                     }
+                    // `retain_source_extension`: outputs keep the source file names
+                    let retain_names = st.config.get_bool_any(&["retain_source_extension"], false);
+                    let mut used_names = std::collections::HashSet::new();
                     for ch in &meta.spine {
                         let key = format!("{}", ch.spine_index + 1);
-                        let safe_out = sanitize_chapter_filename(ch.spine_index, &ch.title);
+                        let safe_out = retain_names
+                            .then(|| glossarion_core::epub::retained_chapter_filename(&ch.href, &mut used_names))
+                            .flatten()
+                            .unwrap_or_else(|| sanitize_chapter_filename(ch.spine_index, &ch.title));
                         let _ = st.progress.upsert_chapter(&make_chapter_row(
                             book_id.clone(),
                             key,
