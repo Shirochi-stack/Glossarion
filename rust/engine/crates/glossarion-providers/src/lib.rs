@@ -26,6 +26,7 @@ pub mod keys;
 pub mod local_models;
 pub mod manifest;
 pub mod paths;
+pub mod schedule;
 pub mod stream_guards;
 
 pub use adapter::{

@@ -376,6 +376,85 @@ export interface SdlxliffPieceDetail extends SdlxliffPieceSummary {
   rows: SdlxliffReviewRow[];
 }
 
+/** What every row action of the SDLXLIFF review answers: the status line text, the chapter's sidebar row and the reloaded chapter. */
+export interface SdlxliffPieceResponse {
+  status: string;
+  message?: string;
+  summary: SdlxliffPieceSummary;
+  piece: SdlxliffPieceDetail;
+  result?: { translated: number; error: string; message: string };
+}
+
+export interface RelationsNode {
+  id: string;
+  raw_name: string;
+  label: string;
+  gender: string;
+  degree: number;
+  listed: boolean;
+  gender_only: boolean;
+}
+
+export interface RelationsEdge {
+  a: string;
+  b: string;
+  label_ab: string;
+  label_ba: string;
+  former_ab: string[];
+  former_ba: string[];
+  changed: boolean;
+  since: number | string | null;
+}
+
+export interface RelationsGraph {
+  found: boolean;
+  message?: string;
+  nodes: RelationsNode[];
+  edges: RelationsEdge[];
+  chapters: [number | null, number | null];
+  mode?: string;
+  has_gender_tracker?: boolean;
+}
+
+export interface RelationsHistory {
+  found: boolean;
+  raw_name?: string;
+  relations: Array<{
+    target: string;
+    target_raw: string;
+    target_translated: string;
+    runs: Array<{ label: string; from_chapter: number | null; to_chapter: number | null; count: number }>;
+  }>;
+  descriptions: Array<{ chapter_num: number | null; chapter_file: string; text: string }>;
+  gender: {
+    current: string;
+    source: string;
+    timeline: Array<{ gender: string; span: string; count: number }>;
+  } | null;
+}
+
+export interface SdlxliffMtSettings {
+  provider: string;
+  providers: Array<{ id: string; label: string }>;
+  threshold: number;
+  default_threshold: number;
+  has_deepl_key: boolean;
+  has_bing_key: boolean;
+  bing_region: string;
+  has_yandex_key: boolean;
+  yandex_folder_id: string;
+}
+
+export interface SdlxliffMtSettingsPatch {
+  provider?: string;
+  threshold?: number;
+  deepl_api_key?: string;
+  bing_api_key?: string;
+  bing_region?: string;
+  yandex_api_key?: string;
+  yandex_folder_id?: string;
+}
+
 export interface SdlxliffOpenResponse {
   folder: string;
   status: string;
@@ -826,34 +905,56 @@ export class Api {
       `/api/sdlxliff/piece?folder=${encodeURIComponent(folder)}&index=${index}`,
     );
   sdlxliffSaveRow = (folder: string, piece_index: number, row_index: number, text: string) =>
-    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/save-row", {
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/save-row", {
       method: "POST",
       body: JSON.stringify({ folder, piece_index, row_index, text }),
     });
   sdlxliffUndoRow = (folder: string, piece_index: number, row_index: number) =>
-    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/undo-row", {
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/undo-row", {
       method: "POST",
       body: JSON.stringify({ folder, piece_index, row_index }),
     });
   sdlxliffSaveNotepad = (folder: string, piece_index: number, notepad_text: string) =>
-    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/save-notepad", {
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/save-notepad", {
       method: "POST",
       body: JSON.stringify({ folder, piece_index, notepad_text }),
     });
   sdlxliffMtPreview = (folder: string, piece_index: number, row_index?: number) =>
-    this.request<{ result: { translated: number; error: string; message: string }; status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>(
-      "/api/sdlxliff/mt-preview",
-      { method: "POST", body: JSON.stringify({ folder, piece_index, row_index }) },
-    );
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/mt-preview", {
+      method: "POST",
+      body: JSON.stringify({ folder, piece_index, row_index }),
+    });
   sdlxliffMtInject = (folder: string, piece_index: number, row_index: number) =>
-    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/mt-inject", {
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/mt-inject", {
       method: "POST",
       body: JSON.stringify({ folder, piece_index, row_index }),
     });
   sdlxliffFlagInaccurate = (folder: string, piece_index: number) =>
-    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/flag-inaccurate", {
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/flag-inaccurate", {
       method: "POST",
       body: JSON.stringify({ folder, piece_index }),
+    });
+  sdlxliffMtSettings = () => this.request<SdlxliffMtSettings>("/api/sdlxliff/mt-settings");
+  sdlxliffSetMtSettings = (patch: SdlxliffMtSettingsPatch) =>
+    this.request<SdlxliffMtSettings>("/api/sdlxliff/mt-settings", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    });
+  relationsGraph = (body: {
+    folder: string;
+    up_to_chapter?: number | null;
+    show_unlisted?: boolean;
+    show_gender?: boolean;
+    mode?: "previous" | "full" | "current";
+  }) =>
+    this.request<RelationsGraph>("/api/relations/graph", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  relationsHistory = (body: { folder: string; raw_name: string; up_to_chapter?: number | null }) =>
+    this.request<RelationsHistory>("/api/relations/history", {
+      method: "POST",
+      body: JSON.stringify(body),
     });
   glossarySummary = (book?: string) =>
     this.request<GlossarySummary>(`/api/glossary/summary${book ? `?book=${encodeURIComponent(book)}` : ""}`);

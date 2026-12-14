@@ -10,6 +10,7 @@ pub mod postprocess;
 pub mod refinement;
 pub mod rpgmaker;
 pub mod runner;
+pub mod script_ban;
 pub mod tsettings;
 
 pub use chunker::split_html_chunks;

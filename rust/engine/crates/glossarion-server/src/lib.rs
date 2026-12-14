@@ -1,4 +1,7 @@
 mod parity;
+mod relations_view;
+mod sdlxliff_review;
+mod sdlxliff_text;
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -303,7 +306,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws", get(ws_handler))
         .route("/ws/events", get(ws_handler));
 
-    parity::attach_parity_routes(router)
+    let router = parity::attach_parity_routes(router);
+    relations_view::attach(sdlxliff_review::attach(router))
         .layer(cors)
         .with_state(state)
 }

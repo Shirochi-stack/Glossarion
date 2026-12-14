@@ -1,8 +1,10 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Check, ChevronLeft, ChevronRight, Copy, Flag, FolderOpen, Globe, Maximize2, Minimize2, RefreshCw, RotateCcw, Save, Search, Sparkles,
+  Check, ChevronLeft, ChevronRight, Copy, Flag, FolderOpen, Globe, Maximize2, Minimize2, RefreshCw, RotateCcw, Save, Search, Settings, Sparkles,
 } from "lucide-react";
-import type { Api, SdlxliffPieceDetail, SdlxliffPieceSummary, SdlxliffReviewRow } from "../../lib/api";
+import type {
+  Api, SdlxliffMtSettings, SdlxliffMtSettingsPatch, SdlxliffPieceDetail, SdlxliffPieceSummary, SdlxliffReviewRow,
+} from "../../lib/api";
 import { revealPath } from "../../lib/platform";
 
 function escapeRegExp(s: string): string {
@@ -104,6 +106,209 @@ const AutoGrowTextarea = memo(function AutoGrowTextarea({
     />
   );
 });
+
+/** The Machine Translation provider, its credentials and the Flag Inaccurate threshold (Python's MT button menu). */
+function MtSettingsPanel({ api, onStatus }: { api: Api; onStatus: (message: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [settings, setSettings] = useState<SdlxliffMtSettings | null>(null);
+  const [threshold, setThreshold] = useState("");
+  const [keys, setKeys] = useState({ deepl: "", bing: "", bingRegion: "", yandex: "", yandexFolder: "" });
+  const [busy, setBusy] = useState(false);
+
+  const load = async () => {
+    try {
+      const s = await api.sdlxliffMtSettings();
+      setSettings(s);
+      setThreshold(String(s.threshold));
+      setKeys({ deepl: "", bing: "", bingRegion: s.bing_region, yandex: "", yandexFolder: s.yandex_folder_id });
+    } catch (err) {
+      onStatus(err instanceof Error ? err.message : "Could not load the Machine Translation settings");
+    }
+  };
+
+  useEffect(() => {
+    if (open && !settings) void load();
+  }, [open]);
+
+  const save = async (patch: SdlxliffMtSettingsPatch, done: string) => {
+    setBusy(true);
+    try {
+      const s = await api.sdlxliffSetMtSettings(patch);
+      setSettings(s);
+      setThreshold(String(s.threshold));
+      setKeys((k) => ({ ...k, deepl: "", bing: "", yandex: "" }));
+      onStatus(done);
+    } catch (err) {
+      onStatus(err instanceof Error ? err.message : "Could not save the Machine Translation settings");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const inputCls =
+    "h-7 w-full rounded-[6px] border border-hairline bg-field px-2 text-[12px] text-fg outline-none focus:border-accent";
+  const saveBtn =
+    "rounded-[6px] border border-hairline bg-field px-2 py-1 text-[11.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
+
+  return (
+    <div className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        title="Machine Translation provider, credentials and the Flag Inaccurate threshold"
+        className="flex items-center justify-center rounded-[7px] border border-hairline bg-field p-1.5 text-fg hover:bg-card-hover"
+      >
+        <Settings size={13} />
+      </button>
+      {open && (
+        <div className="absolute right-0 top-9 z-20 w-[320px] space-y-2.5 rounded-[10px] border border-hairline-strong bg-card p-3 shadow-[var(--shadow-lg)]">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-muted">Machine Translation</div>
+          {!settings ? (
+            <div className="text-[12px] text-muted">Loading…</div>
+          ) : (
+            <>
+              <label className="block text-[11.5px] text-muted">
+                Provider
+                <select
+                  value={settings.provider}
+                  disabled={busy}
+                  onChange={(e) => void save({ provider: e.target.value }, `Machine translation provider: ${e.target.value}`)}
+                  className={`${inputCls} mt-1`}
+                >
+                  {settings.providers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-[11.5px] text-muted">
+                Flag Inaccurate threshold (default {settings.default_threshold})
+                <div className="mt-1 flex gap-1.5">
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    value={threshold}
+                    onChange={(e) => setThreshold(e.target.value)}
+                    className={inputCls}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={saveBtn}
+                    onClick={() => void save({ threshold: Number(threshold) }, "MT inaccuracy threshold saved")}
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={saveBtn}
+                    onClick={() => void save({ threshold: settings.default_threshold }, "MT inaccuracy threshold reset")}
+                  >
+                    Reset
+                  </button>
+                </div>
+              </label>
+              <div className="space-y-1.5 border-t border-hairline pt-2">
+                <div className="text-[11.5px] text-muted">
+                  DeepL API key {settings.has_deepl_key && <span className="text-emerald-500">(saved)</span>}
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    placeholder={settings.has_deepl_key ? "Enter a new key to replace it" : "API key"}
+                    value={keys.deepl}
+                    onChange={(e) => setKeys({ ...keys, deepl: e.target.value })}
+                    className={inputCls}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={saveBtn}
+                    onClick={() => void save({ deepl_api_key: keys.deepl }, "DeepL key saved")}
+                  >
+                    Save
+                  </button>
+                </div>
+                <div className="text-[11.5px] text-muted">
+                  Microsoft Translator key {settings.has_bing_key && <span className="text-emerald-500">(saved)</span>}
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    placeholder={settings.has_bing_key ? "Enter a new key to replace it" : "API key"}
+                    value={keys.bing}
+                    onChange={(e) => setKeys({ ...keys, bing: e.target.value })}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Region"
+                    value={keys.bingRegion}
+                    onChange={(e) => setKeys({ ...keys, bingRegion: e.target.value })}
+                    className={`${inputCls} w-24`}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={saveBtn}
+                    onClick={() =>
+                      void save(
+                        keys.bing ? { bing_api_key: keys.bing, bing_region: keys.bingRegion } : { bing_region: keys.bingRegion },
+                        "Microsoft Translator settings saved",
+                      )
+                    }
+                  >
+                    Save
+                  </button>
+                </div>
+                <div className="text-[11.5px] text-muted">
+                  Yandex key and folder id {settings.has_yandex_key && <span className="text-emerald-500">(key saved)</span>}
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    placeholder={settings.has_yandex_key ? "Enter a new key to replace it" : "API key"}
+                    value={keys.yandex}
+                    onChange={(e) => setKeys({ ...keys, yandex: e.target.value })}
+                    className={inputCls}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Folder id"
+                    value={keys.yandexFolder}
+                    onChange={(e) => setKeys({ ...keys, yandexFolder: e.target.value })}
+                    className={`${inputCls} w-24`}
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={saveBtn}
+                    onClick={() =>
+                      void save(
+                        keys.yandex
+                          ? { yandex_api_key: keys.yandex, yandex_folder_id: keys.yandexFolder }
+                          : { yandex_folder_id: keys.yandexFolder },
+                        "Yandex settings saved",
+                      )
+                    }
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 type ViewMode = "cards" | "compact" | "notepad";
 type StatusFilter = "all" | "green" | "yellow" | "purple" | "red";
@@ -222,7 +427,7 @@ export function SdlxliffReviewModal({
     try {
       const res = await api.sdlxliffSaveRow(folder, activeIndex, row.row_index, draft);
       applyPiece(res.piece, res.summary);
-      setStatusMsg(res.status || "Saved");
+      setStatusMsg(res.message || "Saved");
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Save failed");
     } finally {
@@ -235,7 +440,7 @@ export function SdlxliffReviewModal({
     try {
       const res = await api.sdlxliffUndoRow(folder, activeIndex, row.row_index);
       applyPiece(res.piece, res.summary);
-      setStatusMsg(res.status || "Reverted row edits");
+      setStatusMsg(res.message || "Reverted row edits");
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Undo failed");
     } finally {
@@ -248,7 +453,7 @@ export function SdlxliffReviewModal({
     try {
       const res = await api.sdlxliffMtPreview(folder, activeIndex, rowIndex);
       applyPiece(res.piece, res.summary);
-      setStatusMsg(res.status || "Machine Translation preview updated");
+      setStatusMsg(res.message || "Machine Translation preview updated");
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Machine Translation preview failed");
     } finally {
@@ -261,7 +466,7 @@ export function SdlxliffReviewModal({
     try {
       const res = await api.sdlxliffMtInject(folder, activeIndex, rowIndex);
       applyPiece(res.piece, res.summary);
-      setStatusMsg(res.status || "Injected Machine Translation");
+      setStatusMsg(res.message || "Injected Machine Translation");
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Inject failed");
     } finally {
@@ -274,7 +479,7 @@ export function SdlxliffReviewModal({
     try {
       const res = await api.sdlxliffFlagInaccurate(folder, activeIndex);
       applyPiece(res.piece, res.summary);
-      setStatusMsg(res.status || "Flagged inaccurate rows");
+      setStatusMsg(res.message || "Flagged inaccurate rows");
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Flag Inaccurate failed");
     } finally {
@@ -289,7 +494,7 @@ export function SdlxliffReviewModal({
       const res = await api.sdlxliffSaveNotepad(folder, activeIndex, notepadDraft);
       applyPiece(res.piece, res.summary);
       setNotepadSaved(true);
-      setStatusMsg(res.status || "Saved Notepad edits");
+      setStatusMsg(res.message || "Saved Notepad edits");
       setTimeout(() => setNotepadSaved(false), 1800);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Failed to save Notepad");
@@ -490,6 +695,7 @@ export function SdlxliffReviewModal({
                   {mtBusyRow === "all" ? <RefreshCw size={12} className="animate-spin" /> : <Globe size={12} />}
                   Generate Machine Translation Preview
                 </button>
+                <MtSettingsPanel api={api} onStatus={setStatusMsg} />
                 <button
                   type="button"
                   disabled={!piece || flagBusy}

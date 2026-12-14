@@ -89,15 +89,9 @@ pub fn attach_parity_routes(router: Router<AppState>) -> Router<AppState> {
         // SDLXLIFF review modal
         .route("/api/sdlxliff/open", post(sdlxliff_open))
         .route("/api/sdlxliff/piece", get(sdlxliff_piece))
-        .route("/api/sdlxliff/save-row", post(sdlxliff_save_row))
-        .route("/api/sdlxliff/undo-row", post(sdlxliff_undo_row))
+        // save-row, undo-row, flag-inaccurate, mt-preview, mt-inject and mt-settings are in
+        // sdlxliff_review.rs
         .route("/api/sdlxliff/save-notepad", post(sdlxliff_save_notepad))
-        .route(
-            "/api/sdlxliff/flag-inaccurate",
-            post(sdlxliff_flag_inaccurate),
-        )
-        .route("/api/sdlxliff/mt-preview", post(sdlxliff_mt_preview))
-        .route("/api/sdlxliff/mt-inject", post(sdlxliff_mt_inject))
         // Tools & Manga
         .route("/api/tools/payloads/info", get(payloads_info))
         .route("/api/tools/payloads/summary", post(payloads_summary))
@@ -988,7 +982,7 @@ async fn save_progress_file(
     .into_response()
 }
 
-fn resolve_chapter_file(st: &AppState, folder: &str, key: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_chapter_file(st: &AppState, folder: &str, key: &str) -> Option<PathBuf> {
     if let Ok(Some(book)) = st.db.get_book(folder) {
         if key == "metadata.json" {
             let meta = Path::new(&book.output_folder).join("metadata.json");
@@ -1236,7 +1230,11 @@ async fn qa_allow_alias(
     Json(diff).into_response()
 }
 
-fn build_qa_diff(st: &AppState, folder: &str, chapter_key: &str) -> glossarion_qa::QaDiffData {
+pub(crate) fn build_qa_diff(
+    st: &AppState,
+    folder: &str,
+    chapter_key: &str,
+) -> glossarion_qa::QaDiffData {
     build_qa_diff_with_opts(st, folder, chapter_key, false)
 }
 
@@ -1435,6 +1433,51 @@ fn build_sdlxliff_piece_with_key(
             })
         })
         .collect();
+    // saved Machine Translation previews, the pre-edit texts (Undo All Edits) and the
+    // Flag Inaccurate marks (purple rows)
+    let mut rows = rows;
+    let overlay_name = Path::new(&active.output_file)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("chapter_{:04}.html", active_idx + 1));
+    crate::sdlxliff_review::overlay_rows(
+        st,
+        &book.id,
+        &book.output_folder,
+        &active.key,
+        &overlay_name,
+        &mut rows,
+    );
+    let count_status = |wanted: &str| {
+        rows.iter()
+            .filter(|r| r.get("status").and_then(|v| v.as_str()) == Some(wanted))
+            .count()
+    };
+    let red_count = count_status("red");
+    let yellow_count = count_status("yellow");
+    let purple_count = count_status("purple");
+    let status_color = if red_count > 0 {
+        "red"
+    } else if yellow_count > 0 {
+        "yellow"
+    } else if purple_count > 0 {
+        "purple"
+    } else {
+        "green"
+    };
+    let target_count = diff
+        .paragraphs
+        .iter()
+        .filter(|p| !p.translation.is_empty())
+        .count();
+    if let Some(entry) = pieces.get_mut(active_idx) {
+        entry["status_color"] = json!(status_color);
+        entry["red_count"] = json!(red_count);
+        entry["yellow_count"] = json!(yellow_count);
+        entry["purple_count"] = json!(purple_count);
+        entry["source_count"] = json!(diff.paragraphs.len());
+        entry["target_count"] = json!(target_count);
+    }
     let notepad_text = diff
         .paragraphs
         .iter()
@@ -1450,12 +1493,12 @@ fn build_sdlxliff_piece_with_key(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         "progress_key": active.key,
-        "status_color": if red_count > 0 { "red" } else if yellow_count > 0 { "yellow" } else { "green" },
+        "status_color": status_color,
         "red_count": red_count,
         "yellow_count": yellow_count,
-        "purple_count": 0,
+        "purple_count": purple_count,
         "source_count": diff.paragraphs.len(),
-        "target_count": diff.paragraphs.iter().filter(|p| !p.translation.is_empty()).count(),
+        "target_count": target_count,
         "completed": active.status == "completed",
         "output_path": diff.trans_path,
         "notepad_html": "",
@@ -1465,7 +1508,11 @@ fn build_sdlxliff_piece_with_key(
     Some((active_idx, pieces, piece))
 }
 
-fn build_sdlxliff_piece(st: &AppState, folder: &str, index: usize) -> Option<(Vec<Value>, Value)> {
+pub(crate) fn build_sdlxliff_piece(
+    st: &AppState,
+    folder: &str,
+    index: usize,
+) -> Option<(Vec<Value>, Value)> {
     build_sdlxliff_piece_with_key(st, folder, index, None).map(|(_, pieces, piece)| (pieces, piece))
 }
 
@@ -1540,77 +1587,6 @@ async fn sdlxliff_piece(
     }
 }
 
-async fn sdlxliff_save_row(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if !st.authorized(&headers, None) {
-        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
-    }
-    let folder = body
-        .get("folder")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let piece_index = body
-        .get("piece_index")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
-    let row_index = body.get("row_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let text = body
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let st_bg = st.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        if let Ok(Some(book)) = st_bg.db.get_book(&folder) {
-            if let Ok((_, chapters)) = st_bg.progress.list_chapters(&book.id) {
-                if let Some(ch) = chapters.get(piece_index) {
-                    if let Some(path) = resolve_chapter_file(&st_bg, &folder, &ch.key) {
-                        let _ = glossarion_qa::apply_paragraph_fix(&path, row_index + 1, &text);
-                    }
-                }
-            }
-        }
-        build_sdlxliff_piece(&st_bg, &folder, piece_index)
-    })
-    .await
-    .ok()
-    .flatten();
-    match res {
-        Some((pieces, piece)) => {
-            let summary = pieces.get(piece_index).cloned().unwrap_or(Value::Null);
-            Json(json!({ "status": "ok", "summary": summary, "piece": piece })).into_response()
-        }
-        None => err_resp(StatusCode::NOT_FOUND, "Piece not found"),
-    }
-}
-
-async fn sdlxliff_undo_row(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if !st.authorized(&headers, None) {
-        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
-    }
-    let folder = body.get("folder").and_then(|v| v.as_str()).unwrap_or("");
-    let piece_index = body
-        .get("piece_index")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
-    match build_sdlxliff_piece(&st, folder, piece_index) {
-        Some((pieces, piece)) => {
-            let summary = pieces.get(piece_index).cloned().unwrap_or(Value::Null);
-            Json(json!({ "status": "ok", "summary": summary, "piece": piece })).into_response()
-        }
-        None => err_resp(StatusCode::NOT_FOUND, "Piece not found"),
-    }
-}
-
 async fn sdlxliff_save_notepad(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1660,50 +1636,6 @@ async fn sdlxliff_save_notepad(
         }
         None => err_resp(StatusCode::NOT_FOUND, "Piece not found"),
     }
-}
-
-async fn sdlxliff_flag_inaccurate(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    sdlxliff_undo_row(State(st), headers, Json(body)).await
-}
-
-async fn sdlxliff_mt_preview(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if !st.authorized(&headers, None) {
-        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
-    }
-    let folder = body.get("folder").and_then(|v| v.as_str()).unwrap_or("");
-    let piece_index = body
-        .get("piece_index")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
-    match build_sdlxliff_piece(&st, folder, piece_index) {
-        Some((pieces, piece)) => {
-            let summary = pieces.get(piece_index).cloned().unwrap_or(Value::Null);
-            Json(json!({
-                "result": { "translated": 0, "error": "", "message": "Native MT preview ready" },
-                "status": "ok",
-                "summary": summary,
-                "piece": piece,
-            }))
-            .into_response()
-        }
-        None => err_resp(StatusCode::NOT_FOUND, "Piece not found"),
-    }
-}
-
-async fn sdlxliff_mt_inject(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    sdlxliff_undo_row(State(st), headers, Json(body)).await
 }
 
 // ---------------------------------------------------------------------------

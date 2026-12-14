@@ -456,6 +456,9 @@ impl JobEngine {
             return Err(anyhow!("No valid book specified for translation"));
         }
 
+        // the script ban leaves subtitle inputs alone
+        crate::script_ban::note_inputs(books.iter().map(|b| (b.id.as_str(), b.source_path.as_str())));
+
         let job_id = Uuid::new_v4().to_string();
         let (summary, _) = self.progress.list_chapters(&books[0].id)?;
         let info = JobInfo {

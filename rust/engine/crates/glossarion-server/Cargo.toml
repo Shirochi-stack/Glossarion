@@ -24,6 +24,8 @@ glossarion-providers = { path = "../glossarion-providers" }
 glossarion-qa = { path = "../glossarion-qa" }
 glossarion-translator = { path = "../glossarion-translator" }
 regex.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
