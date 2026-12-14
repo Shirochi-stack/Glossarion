@@ -260,6 +260,43 @@ def set_current_thread_actual_request_model(model=None, key_identifier=None):
     elif hasattr(_ACTUAL_REQUEST_MODEL_TLS, "key_identifier"):
         delattr(_ACTUAL_REQUEST_MODEL_TLS, "key_identifier")
 
+# Some routes learn the model that really answers only after the request is sent (the Gemini app
+# swaps a model the account cannot use). The progress rows marked in progress for that request
+# already show the requested model: while a refresh scope is open on the request thread, those
+# writers register a model-only refresher here, and the route calls them with the served model.
+_ACTUAL_MODEL_REFRESH_TLS = threading.local()
+
+@contextlib.contextmanager
+def actual_model_refresh_scope():
+    """One API request on this thread: progress writers may register model refreshers until it ends."""
+    previous = getattr(_ACTUAL_MODEL_REFRESH_TLS, "refreshers", None)
+    _ACTUAL_MODEL_REFRESH_TLS.refreshers = []
+    try:
+        yield
+    finally:
+        _ACTUAL_MODEL_REFRESH_TLS.refreshers = previous
+
+def register_actual_model_refresher(refresher):
+    """Call ``refresher(model, key_identifier)`` if this thread's request turns out to be served by
+    another model. Only rewrites the model it recorded: no dispatch, watchdog or notify side effects.
+    A no-op (False) outside an ``actual_model_refresh_scope``."""
+    refreshers = getattr(_ACTUAL_MODEL_REFRESH_TLS, "refreshers", None)
+    if refreshers is None or not callable(refresher):
+        return False
+    refreshers.append(refresher)
+    return True
+
+def notify_actual_model_changed(model, key_identifier=None):
+    """Run this thread's registered model refreshers with the model that really answers."""
+    model_name = str(model or "").strip()
+    if not model_name:
+        return
+    for refresher in list(getattr(_ACTUAL_MODEL_REFRESH_TLS, "refreshers", None) or ()):
+        try:
+            refresher(model_name, key_identifier)
+        except Exception as exc:
+            logger.debug("Actual model refresher failed: %s", exc)
+
 class _RunIdFilter(logging.Filter):
     """Allow transport logs only for the currently-active run id (when configured)."""
     def filter(self, record: logging.LogRecord) -> bool:
@@ -10740,6 +10777,33 @@ class UnifiedClient:
             self.last_actual_key_identifier = key_id
         return model_name
 
+    def _record_served_model(self, model):
+        """The request on this thread is answered by *model*, not the one it asked for (a route
+        that learns this after sending, such as authgem/): record it as the request's actual model
+        (same key) and refresh the progress rows already marked in progress for it."""
+        model_name = str(model or "").strip()
+        if not model_name:
+            return None
+        if model_name == str(get_current_thread_actual_request_model() or "").strip():
+            return model_name
+        key_id = get_current_thread_actual_request_key_identifier()
+        self._remember_actual_request_model(model_name, key_id)
+        try:
+            self._get_thread_local_client().last_served_request_model = model_name
+        except Exception:
+            pass
+        notify_actual_model_changed(model_name, get_current_thread_actual_request_key_identifier())
+        return model_name
+
+    def _served_model_or(self, model):
+        """*model* (a fallback client's requested model), or the model that served this thread's
+        request when the route reported another one."""
+        try:
+            served = getattr(self._get_thread_local_client(), "last_served_request_model", None)
+        except Exception:
+            served = None
+        return served or model
+
     def get_last_actual_request_model(self):
         """Return the last concrete per-key model used by this client instance."""
         try:
@@ -13568,7 +13632,7 @@ class UnifiedClient:
                             print(f"{log_prefix} ✅ SUCCESS! Got content of length: {len(content)}, finish_reason={finish_reason}")
                             self._save_response(content, response_name)
                             self._used_fallback_key = True
-                            self._remember_actual_request_model(fallback_model, f"{label} ({fallback_model})")
+                            self._remember_actual_request_model(temp_client._served_model_or(fallback_model), f"{label} ({fallback_model})")
                             # Release in-use claim (last_used already stamped before use)
                             if _api_call_delay > 0:
                                 with _fallback_key_lock:
@@ -13943,7 +14007,7 @@ class UnifiedClient:
                             print(f"✅ Fallback key {idx+1} succeeded! Got {len(content)} chars")
                             # Mark that a fallback key was used
                             self._used_fallback_key = True
-                            self._remember_actual_request_model(fallback_model, f"FALLBACK KEY ({fallback_model})")
+                            self._remember_actual_request_model(temp_client._served_model_or(fallback_model), f"FALLBACK KEY ({fallback_model})")
                             # Release in-use claim and update last_used timestamp
                             if _api_call_delay > 0:
                                 with _fallback_key_lock:
@@ -14197,7 +14261,7 @@ class UnifiedClient:
                             if len(content.strip()) >= min_len:
                                 print(f"✅ [GLOSSARY DIRECT {idx+1}] Success with {gk_model}")
                                 self._remember_actual_request_model(
-                                    gk_model,
+                                    temp_client._served_model_or(gk_model),
                                     f"GLOSSARY REFINEMENT KEY ({gk_model})"
                                     if use_refinement_keys
                                     else f"GLOSSARY KEY ({gk_model})",
@@ -20774,6 +20838,7 @@ class UnifiedClient:
         # every other route, claim before changing progress to In Progress.
         try:
             tls = self._get_thread_local_client()
+            tls.last_served_request_model = None
             self._remember_actual_request_model()
             deferred_provider_boundary = {'authnd', 'authza', 'autharena', 'authds', 'authchatgpt'}
             active_model_lower = str(
@@ -30317,6 +30382,16 @@ class UnifiedClient:
 
         print(f"\U0001f510 {label}: Sending request via the Gemini app (model={actual_model})")
 
+        # The Gemini app may answer with another model than the one asked for: record the one that
+        # answers (under the request's own authgemN/ prefix) as this request's actual model.
+        prefix_match = re.match(r'^(authgem\d{0,4}/)', str(request_model or ''), re.IGNORECASE)
+        model_prefix = prefix_match.group(1) if prefix_match else 'authgem/'
+
+        def _record_served(served_model):
+            served_name = str(served_model or '').strip().split('/', 1)[-1]
+            if served_name:
+                self._record_served_model(f"{model_prefix}{served_name}")
+
         def _do_send(attempt):
             return _authgem_send_web(
                 messages=messages,
@@ -30324,10 +30399,15 @@ class UnifiedClient:
                 timeout=_read_timeout,
                 log_fn=print,
                 connect_timeout=_connect_timeout,
+                on_served_model=_record_served,
             )
 
-        return self._authgem_retry_loop(_do_send, label, actual_model, messages, temperature, max_tokens,
-                                        store=None, response_name=response_name)
+        response = self._authgem_retry_loop(_do_send, label, actual_model, messages, temperature, max_tokens,
+                                            store=None, response_name=response_name)
+        raw = getattr(response, 'raw_response', None)
+        if isinstance(raw, dict) and raw.get('served_model'):
+            _record_served(raw['served_model'])
+        return response
 
     # ------------------------------------------------------------------
     # authgem-key/  →  Google AI Studio  +  API key (no OAuth)

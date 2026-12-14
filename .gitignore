@@ -180,6 +180,7 @@ tests/**
 !tests/test_authnan_auth.py
 !tests/test_authnan_routes.py
 !tests/test_authgem_image_output.py
+!tests/test_authgem_served_model_progress.py
 !tests/test_authgpt_image_output.py
 !tests/test_manga_image_edit_pool_load.py
 !tests/test_auth_pool_dropdowns.py

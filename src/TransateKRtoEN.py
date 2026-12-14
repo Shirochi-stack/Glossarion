@@ -231,6 +231,26 @@ def _install_actual_request_metadata(model=None, key_identifier=None):
         pass
 
 
+def _actual_model_refresh_scope():
+    """unified_api_client.actual_model_refresh_scope for one API request on this thread."""
+    import contextlib
+    try:
+        from unified_api_client import actual_model_refresh_scope
+    except Exception:
+        return contextlib.nullcontext()
+    return actual_model_refresh_scope()
+
+
+def _register_actual_model_refresher(refresher):
+    """Refresh a row this request marked in progress if another model serves it (see
+    unified_api_client.register_actual_model_refresher)."""
+    try:
+        from unified_api_client import register_actual_model_refresher
+    except Exception:
+        return False
+    return register_actual_model_refresher(refresher)
+
+
 def _aggregate_actual_request_metadata(metadata_items):
     def _unique(values):
         result = []
@@ -4313,13 +4333,48 @@ class ProgressManager:
         """Persist pending/in-progress at the real request lifecycle boundary."""
         with self._save_lock:
             entry = self.prog.get("chapter_chunks", {}).get(str(chapter_key))
-            return set_chunk_runtime_status(
+            changed = set_chunk_runtime_status(
                 entry,
                 chunk_idx,
                 status,
                 model_name=model_name,
                 key_identifier=key_identifier,
             )
+        if changed and str(status or "").strip().lower() == "in_progress":
+            _register_actual_model_refresher(
+                lambda model, key, _chapter_key=chapter_key, _chunk_idx=chunk_idx: (
+                    self.refresh_in_progress_chunk_model(_chapter_key, _chunk_idx, model, key)
+                )
+            )
+        return changed
+
+    def refresh_in_progress_chunk_model(self, chapter_key, chunk_idx, model_name, key_identifier=None):
+        """Show the model that really answers on a chunk still in progress, and save.
+
+        Only the chunk's model/key change: the request has already been dispatched and announced.
+        """
+        model_name = self._clean_model_name(model_name)
+        if not model_name:
+            return False
+        with self._save_lock:
+            entry = self.prog.get("chapter_chunks", {}).get(str(chapter_key))
+            records = entry.get("entries") if isinstance(entry, dict) else None
+            try:
+                record = records.get(str(int(chunk_idx))) if isinstance(records, dict) else None
+            except (TypeError, ValueError):
+                record = None
+            if not isinstance(record, dict) or str(record.get("status") or "").lower() != "in_progress":
+                return False
+            if not set_chunk_runtime_status(
+                entry,
+                chunk_idx,
+                "in_progress",
+                model_name=model_name,
+                key_identifier=self._clean_key_identifier(key_identifier),
+            ):
+                return False
+        self.save()
+        return True
 
     def reset_in_progress_chapter_chunks(self, chapter_key):
         """Make interrupted API requests resumable without touching results."""
@@ -4645,7 +4700,7 @@ class ProgressManager:
             updated = entry
         return updated
 
-    def publish_metadata_request_model(self, field_names=None):
+    def publish_metadata_request_model(self, field_names=None, *, _served_model_refresh=False):
         """Show the model and key of the request this thread is about to send on the in-progress
         metadata rows of *field_names* (every in-progress metadata row when omitted), and save.
 
@@ -4657,6 +4712,13 @@ class ProgressManager:
         if not model_name:
             return False
         key_identifier = self._clean_key_identifier(key_identifier)
+        if not _served_model_refresh:
+            # Another model may answer this request: show that one instead (rows still in progress).
+            _register_actual_model_refresher(
+                lambda _model, _key, _fields=field_names: self.publish_metadata_request_model(
+                    _fields, _served_model_refresh=True,
+                )
+            )
         wanted = {str(field) for field in (field_names or ())}
         changed = False
         with self._save_lock:
@@ -5932,12 +5994,44 @@ class ProgressManager:
         self._remember_progress_output_index(chapter_key, chapter_info)
         if content_hash:
             self.mark_chapter_chunk_progress_status(content_hash, status)
+        if status == "in_progress":
+            _register_actual_model_refresher(
+                lambda model, key, _chapter_key=chapter_key: (
+                    self.refresh_in_progress_model(_chapter_key, model, key)
+                )
+            )
 
         # A newly written translation must replace its historical image
         # bindings, including unresolved refs whose filenames were reused.
         if output_file and status in ("completed", "qa_failed") and existing_info.get("status") == "in_progress":
             from image_reference_map import record_translated_page
             record_translated_page(self.payloads_dir, output_file)
+
+    def refresh_in_progress_model(self, chapter_key, model_name, key_identifier=None):
+        """Show the model that really answers on a row still in progress (its request marked it
+        with the model it asked for, then another model answered), and save.
+
+        Only the row's model/key change: the request has already been dispatched and announced.
+        """
+        model_name = self._clean_model_name(model_name)
+        if not model_name:
+            return False
+        key_identifier = self._clean_key_identifier(key_identifier)
+        with self._save_lock:
+            entry = self.prog.get("chapters", {}).get(chapter_key)
+            if not isinstance(entry, dict) or str(entry.get("status") or "").lower() != "in_progress":
+                return False
+            if entry.get("model_name") == model_name and (
+                not key_identifier or entry.get("key_identifier") == key_identifier
+            ):
+                return False
+            entry["model_name"] = model_name
+            entry.pop("model", None)
+            if key_identifier:
+                entry["key_identifier"] = key_identifier
+            entry["last_updated"] = time.time()
+        self.save()
+        return True
 
     def update_ocr_progress(self, actual_num, done, total, output_file=None, chapter_obj=None, content_hash=None):
         """Update per-chapter Vision OCR request progress without changing translation status."""
@@ -23392,7 +23486,9 @@ def send_with_interrupt(messages, client, temperature, max_tokens, stop_check_fn
                 _mark_provider_call_started()
 
             try:
-                result = client.send(**send_params)
+                # Rows marked in progress during this send follow the model that really answers.
+                with _actual_model_refresh_scope():
+                    result = client.send(**send_params)
             finally:
                 if tls_for_callback is not None:
                     try:

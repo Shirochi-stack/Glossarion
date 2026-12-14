@@ -431,6 +431,24 @@ pub struct DispatchResult {
     pub used_fallback: bool,
 }
 
+/// `requested` (the model spec a request used), or the model that really answered when the
+/// provider reports another one in `response_model`: authgem/ (the Gemini app) swaps a model the
+/// account cannot use and reports the one that answered as `authgem/<name>`.
+pub fn served_model_spec(response_model: &str, requested: String) -> String {
+    let Some(name) = response_model.strip_prefix("authgem/") else {
+        return requested;
+    };
+    if name.is_empty() {
+        return requested;
+    }
+    match requested.split_once('/') {
+        Some((prefix, _)) if prefix.to_ascii_lowercase().starts_with("authgem") => {
+            format!("{prefix}/{name}")
+        }
+        _ => requested,
+    }
+}
+
 /// Unified, zero-leakage, cross-provider-aware completion dispatcher with:
 /// - Fresh `CompletionRequest` clone per attempt (never leaks Key #1 overrides onto Key #2)
 /// - Dynamic provider adapter resolution per key (supports cross-provider fallback & multi-provider pools)
@@ -1280,6 +1298,27 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn served_model_spec_follows_an_authgem_swap_only() {
+        assert_eq!(
+            served_model_spec("authgem/gemini-3.5-flash-lite", "authgem/gemini-4-neon".into()),
+            "authgem/gemini-3.5-flash-lite"
+        );
+        assert_eq!(
+            served_model_spec("authgem/gemini-3.5-flash", "authgem2/auto".into()),
+            "authgem2/gemini-3.5-flash"
+        );
+        // a label (no swap reported) and other providers keep the requested spec
+        assert_eq!(
+            served_model_spec("4 Neon", "authgem/gemini-4-neon".into()),
+            "authgem/gemini-4-neon"
+        );
+        assert_eq!(
+            served_model_spec("authgem/gemini-x", "openai/gpt-5".into()),
+            "openai/gpt-5"
+        );
+    }
     use glossarion_core::db::Db;
     use serde_json::Map;
 

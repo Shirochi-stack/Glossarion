@@ -332,6 +332,39 @@ fn resolve_web_model(
     )
 }
 
+/// The `authgem/<name>` model that answered (its id and label from the answer frame): the picker's
+/// (or the known list's) name for that id, else the label as a name (`3.5 Flash-Lite` ->
+/// `authgem/gemini-3.5-flash-lite`); empty when neither is known.
+pub fn served_web_model(
+    models: &BTreeMap<String, (String, String)>,
+    served_id: &str,
+    served_label: &str,
+) -> String {
+    let id = served_id.trim();
+    if !id.is_empty() {
+        if let Some(name) = models
+            .iter()
+            .find(|(_, (mid, _))| mid.as_str() == id)
+            .map(|(name, _)| name.clone())
+        {
+            return format!("authgem/{name}");
+        }
+        if let Some(name) = known_web_models()
+            .into_iter()
+            .find(|(_, (mid, _))| mid.as_str() == id)
+            .map(|(name, _)| name)
+        {
+            return format!("authgem/{name}");
+        }
+    }
+    let name = web_model_name(served_label);
+    if name.is_empty() {
+        String::new()
+    } else {
+        format!("authgem/{name}")
+    }
+}
+
 /// Map Glossarion's thinking level / budget into Gemini app's thinking level code (slot 80):
 /// `low` = 1, `medium` = 4, `high` = 2.
 pub fn resolve_web_thinking_level(req: &CompletionRequest) -> (&'static str, u8) {
@@ -404,6 +437,7 @@ pub struct WebAnswer {
     pub thinking: String,
     pub chat_id: String,
     pub served: String,
+    pub served_id: String,
     pub codes: Vec<i64>,
     pub failed: bool,
     expect: String,
@@ -422,6 +456,7 @@ impl WebAnswer {
             thinking: String::new(),
             chat_id: String::new(),
             served: String::new(),
+            served_id: String::new(),
             codes: Vec::new(),
             failed: false,
             expect,
@@ -496,6 +531,10 @@ impl WebAnswer {
                 for cap in served_model_re().captures_iter(payload_str) {
                     if let Some(m) = cap.get(2) {
                         self.served = m.as_str().to_string();
+                        self.served_id = cap
+                            .get(1)
+                            .map(|id| id.as_str().to_string())
+                            .unwrap_or_default();
                     }
                 }
                 if !self.expect.is_empty()
@@ -1234,7 +1273,14 @@ impl AuthGemAdapter {
         page.delete_chat(&chat_id).await;
         post_res?;
 
-        answer.finalize(&label)
+        // The Gemini app may answer with another model than the one asked for: report the one that
+        // answered as `authgem/<name>`, so the chapter / glossary rows record it.
+        let served = served_web_model(&models, &answer.served_id, &answer.served);
+        let mut resp = answer.finalize(&label)?;
+        if !served.is_empty() && served != format!("authgem/{slug}") {
+            resp.model = served;
+        }
+        Ok(resp)
     }
 }
 
@@ -1377,6 +1423,36 @@ mod tests {
         assert_eq!(resp.model, "4 Neon");
         assert_eq!(resp.text.trim(), "<p>Hello world </p>");
         assert_eq!(resp.thinking_text, "Thinking step one");
+    }
+
+    #[test]
+    fn served_model_becomes_an_authgem_model_name() {
+        let models = known_web_models();
+        // a known id: the picker's name, whatever the label says
+        assert_eq!(
+            served_web_model(&models, "e6fa609c3fa255c0", "4 Neon"),
+            "authgem/gemini-4-neon"
+        );
+        assert_eq!(
+            served_web_model(&BTreeMap::new(), "56fdd199312815e2", "Hydrogen"),
+            "authgem/gemini-4-hydrogen"
+        );
+        // an id outside the picker (the model the app swaps in): its label as a name
+        assert_eq!(
+            served_web_model(&models, "0123456789abcdef", "3.5 Flash-Lite"),
+            "authgem/gemini-3.5-flash-lite"
+        );
+        assert_eq!(served_web_model(&models, "", ""), "");
+
+        let mut inner = vec![Value::Null; 32];
+        inner[4] = json!([["rc_1", ["<p>Hi</p>"]]]);
+        inner[20] = json!(["0123456789abcdef", null, null, "3.5 Flash-Lite", true]);
+        let frame = json!([["wrb.fr", null, Value::Array(inner).to_string()]]).to_string();
+        let mut ans = WebAnswer::new("4 Neon".into(), None);
+        ans.feed(&format!("{frame}\n"));
+        ans.finish();
+        assert_eq!(ans.served_id, "0123456789abcdef");
+        assert_eq!(ans.served, "3.5 Flash-Lite");
     }
 
     #[test]

@@ -1218,6 +1218,15 @@ def _actual_request_model_name(client=None) -> str:
         return ""
 
 
+def _register_actual_model_refresher(refresher) -> bool:
+    """unified_api_client.register_actual_model_refresher (a no-op without it)."""
+    try:
+        from unified_api_client import register_actual_model_refresher
+    except Exception:
+        return False
+    return register_actual_model_refresher(refresher)
+
+
 def _key_pool_from_identifier(key_identifier: str) -> str:
     key_identifier = str(key_identifier or "").strip()
     pool_prefixes = (
@@ -1715,10 +1724,15 @@ def refine_glossary_entries(
                                   custom_types)
             msgs = _sanitize_messages_for_api(msgs, chunk_text)
             context_label = "glossary_refinement"
-            def record_dispatched_model():
+            def record_dispatched_model(_served_model_refresh=False):
                 # Runs in the API worker after the multi-key pool has selected
                 # its concrete client. Never infer the selection from the main
                 # model or another concurrently completing chunk.
+                if not _served_model_refresh:
+                    # Another model may answer (authgem/): record that one again when it is known.
+                    _register_actual_model_refresher(
+                        lambda _model, _key: record_dispatched_model(_served_model_refresh=True)
+                    )
                 model_update = _actual_request_key_context(client)
                 model_name = _actual_request_model_name(client)
                 if model_name:

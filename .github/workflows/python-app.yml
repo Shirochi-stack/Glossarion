@@ -190,6 +190,7 @@ jobs:
           tests/test_review_prompt_profiles.py \
           tests/test_authgem_image_output.py \
           tests/test_authgem_web.py \
+          tests/test_authgem_served_model_progress.py \
           tests/test_authgpt_image_output.py \
           tests/test_manga_image_edit_pool_load.py \
           tests/test_manga_bubble_fit.py \
