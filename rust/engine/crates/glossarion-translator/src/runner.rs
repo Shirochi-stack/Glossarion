@@ -2306,7 +2306,7 @@ impl JobEngine {
                         } else {
                             delay
                         };
-                        tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
                     }
                     let req = CompletionRequest {
                         model: model_spec.clone(),
