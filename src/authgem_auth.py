@@ -1464,6 +1464,27 @@ def _strip_placeholder_links(text: str) -> str:
         return text
     stripped = _PLACEHOLDER_LINK_RE.sub("", _PLACEHOLDER_LINE_RE.sub("", text))
     return stripped.lstrip("\n") if not text.startswith("\n") else stripped
+
+
+#: An opening <html> / <body> tag. The Gemini app sometimes starts an answer over part way and streams
+#: the new answer straight after the broken one, so the text holds a cut-off copy and then a whole one.
+_DOCUMENT_OPEN_RE = re.compile(r"<(?:html|body)\b[^>]*>", re.IGNORECASE)
+_TAG_RE = re.compile(r"<[^>]*>?")
+
+
+def _drop_restarted_answer(text: str) -> Tuple[str, bool]:
+    """The answer from its last restart on (``(text, True)``), or ``(text, False)`` when it never started
+    over. A restart is an opening <html> / <body> tag with answer text between it and the opening tag
+    before it (the <html><body> that open one copy have only markup between them)."""
+    opens = list(_DOCUMENT_OPEN_RE.finditer(text))
+    restart = None
+    for previous, match in zip(opens, opens[1:]):
+        between = _TAG_RE.sub("", text[previous.end():match.start()]).replace("​", "")
+        if between.strip():
+            restart = match.start()
+    if restart is None:
+        return text, False
+    return text[restart:], True
 _SERVED_MODEL_RE = re.compile(r'"([0-9a-f]{16})",null,null,"([^"]{1,40})",(?:true|false)')
 
 
@@ -2221,6 +2242,10 @@ def send_chat_completion_web(
                            f"translation was not kept.")
     served = answer.served
     content = _strip_placeholder_links(_CITE_MARKER_RE.sub("", answer.text))
+    content, restarted = _drop_restarted_answer(content)
+    if restarted:
+        _log(f"✂️ AuthGem: {served or label} started its answer over part way; kept only the last, "
+             f"complete answer")
     _log(f"📡 AuthGem: {served or label} answered in {elapsed:.1f}s ({len(content)} chars)")
     return {"content": content, "finish_reason": "stop", "usage": None, "model": served or label,
             "served_model": served_model["model"]}

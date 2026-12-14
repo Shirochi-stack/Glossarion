@@ -107,6 +107,31 @@ def test_answer_frames_arrive_in_pieces_and_keep_text_chat_and_served_model():
     assert reader.served == "4 Hydrogen"
 
 
+@pytest.mark.parametrize("joined, kept", [
+    # chapter 49 of a real run: the first copy stops mid-sentence, the whole answer follows
+    ("<html><body><h1>Blooming Feelings</h1><p>An overwhelming score.<br/></p>"
+     "<p> Moyong Un was utterly flustered<html><body><h1>Blooming Emotions</h1><p>A score.</p></body></html>",
+     "<html><body><h1>Blooming Emotions</h1><p>A score.</p></body></html>"),
+    # cut inside a tag, and the restart opens with <body> only
+    ("<html><body><h1>A</h1><p>The next evening.<br/></p><p>​<br<html><body><h1>A</h1><p>Done.</p>",
+     "<html><body><h1>A</h1><p>Done.</p>"),
+    ("<body><h1>B</h1><p>Thank you!!<br/></p><p> ​<br/><body><h1>B</h1><p>Done.</p>",
+     "<body><h1>B</h1><p>Done.</p>"),
+])
+def test_an_answer_started_over_keeps_only_the_last_copy(joined, kept):
+    assert auth._drop_restarted_answer(joined) == (kept, True)
+
+
+@pytest.mark.parametrize("answer", [
+    "<html><body><h1>A</h1><p>Text.</p></body></html>",
+    "```html\n<html>\n<body>\n<h1>A</h1><p>Text.</p></body></html>\n```",
+    "Plain text with no markup.",
+    "<p>One</p><h1>Two headers</h1><p>are not a restart.</p>",
+])
+def test_a_single_answer_is_kept_whole(answer):
+    assert auth._drop_restarted_answer(answer) == (answer, False)
+
+
 def test_empty_answer_frame_keeps_its_error_codes():
     reader = auth._WebAnswer()
     reader.feed(json.dumps([["wrb.fr", None, None, None, None, [8, None, None, [[1, [1037]]]]]]) + "\n")
