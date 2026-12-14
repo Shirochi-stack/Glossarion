@@ -1803,9 +1803,10 @@ mod tests {
             assert_eq!(b.active, "Default");
             assert_eq!(b.profiles, ["Default", "On-device"]);
             assert_eq!(b.items[0].content, expected);
-            // The filled default equals what PySide6's builder sends with default settings.
+            // The filled default equals what PySide6's builder sends with default settings
+            // (its preview had no chapter text, so {marker} counted 0 context markers).
             assert_eq!(
-                fill_glossary_prompt(expected, bucket, "{language}"),
+                fill_glossary_request_placeholders(&fill_glossary_prompt(expected, bucket, "{language}"), ""),
                 default_glossary_prompt_built(bucket),
                 "{bucket}"
             );
