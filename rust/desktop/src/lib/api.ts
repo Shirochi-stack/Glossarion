@@ -676,6 +676,8 @@ export interface MangaPageItem {
   translation?: string;
   bubbles?: MangaBubble[];
   translated?: boolean;
+  /** Path of the typeset page image written by the pipeline, when there is one. */
+  translated_image?: string;
 }
 
 export interface MangaPagesData {

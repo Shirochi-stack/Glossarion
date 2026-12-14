@@ -27,8 +27,92 @@ pub enum StreamDelta {
 
 pub type StreamCallback = Arc<dyn Fn(StreamDelta) + Send + Sync>;
 
+/// An inline image attached to the last user message of a request (vision / OCR calls).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImageAttachment {
+    /// MIME type, e.g. `image/png`.
+    pub mime: String,
+    /// Standard base64 of the encoded image bytes (no `data:` prefix).
+    pub data_b64: String,
+}
+
+impl ImageAttachment {
+    pub fn data_uri(&self) -> String {
+        format!("data:{};base64,{}", self.mime, self.data_b64)
+    }
+}
+
+/// Index of the last `user` message in the request, if any.
+fn last_user_index(msgs: &[Value]) -> Option<usize> {
+    msgs.iter()
+        .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+}
+
+/// OpenAI-style: turn the last user message into `[text, image_url...]` parts.
+pub(crate) fn attach_images_openai(msgs: &mut [Value], images: &[ImageAttachment]) {
+    if images.is_empty() {
+        return;
+    }
+    let Some(idx) = last_user_index(msgs) else {
+        return;
+    };
+    let text = msgs[idx]
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut parts = vec![json!({ "type": "text", "text": text })];
+    for img in images {
+        parts.push(json!({ "type": "image_url", "image_url": { "url": img.data_uri() } }));
+    }
+    msgs[idx]["content"] = Value::Array(parts);
+}
+
+/// Anthropic-style: image blocks go before the text of the last user message.
+pub(crate) fn attach_images_anthropic(msgs: &mut [Value], images: &[ImageAttachment]) {
+    if images.is_empty() {
+        return;
+    }
+    let Some(idx) = last_user_index(msgs) else {
+        return;
+    };
+    let text = msgs[idx]
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut parts: Vec<Value> = images
+        .iter()
+        .map(|img| {
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": img.mime, "data": img.data_b64 }
+            })
+        })
+        .collect();
+    parts.push(json!({ "type": "text", "text": text }));
+    msgs[idx]["content"] = Value::Array(parts);
+}
+
+/// Gemini-style: `inline_data` parts appended to the last user content.
+pub(crate) fn attach_images_gemini(contents: &mut [Value], images: &[ImageAttachment]) {
+    if images.is_empty() {
+        return;
+    }
+    let Some(idx) = last_user_index(contents) else {
+        return;
+    };
+    if let Some(parts) = contents[idx].get_mut("parts").and_then(|p| p.as_array_mut()) {
+        for img in images {
+            parts.push(json!({ "inline_data": { "mime_type": img.mime, "data": img.data_b64 } }));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CompletionRequest {
+    /// Images attached to the last user message (vision / OCR). Empty for text requests.
+    pub images: Vec<ImageAttachment>,
     pub model: String,
     pub api_key: String,
     pub base_url_override: Option<String>,
@@ -326,6 +410,7 @@ impl OpenAiCompatibleAdapter {
         for m in &req.messages {
             msgs.push(json!({ "role": m.role, "content": m.content }));
         }
+        attach_images_openai(&mut msgs, &req.images);
         if let Some(prefill) = req
             .assistant_prefill
             .as_deref()
@@ -831,6 +916,7 @@ impl AnthropicNativeAdapter {
             }
             msgs.push(json!({ "role": role, "content": m.content }));
         }
+        attach_images_anthropic(&mut msgs, &req.images);
         if let Some(prefill) = req
             .assistant_prefill
             .as_deref()
@@ -1279,6 +1365,7 @@ impl GeminiNativeAdapter {
             };
             contents.push(json!({ "role": role, "parts": [{ "text": m.content }] }));
         }
+        attach_images_gemini(&mut contents, &req.images);
         if let Some(prefill) = req
             .assistant_prefill
             .as_deref()

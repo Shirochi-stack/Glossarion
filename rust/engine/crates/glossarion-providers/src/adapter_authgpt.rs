@@ -49,6 +49,20 @@ fn build_input(req: &CompletionRequest) -> Vec<Value> {
             "content": [{ "type": text_type, "text": message.content }],
         }));
     }
+    // Vision / OCR: attach images to the last user message as Responses-API `input_image` parts.
+    if !req.images.is_empty() {
+        if let Some(last) = input
+            .iter_mut()
+            .rev()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        {
+            if let Some(parts) = last.get_mut("content").and_then(|c| c.as_array_mut()) {
+                for img in &req.images {
+                    parts.push(json!({ "type": "input_image", "image_url": img.data_uri() }));
+                }
+            }
+        }
+    }
     input
 }
 

@@ -1806,7 +1806,16 @@ async fn manga_pages(
             for p in found {
                 let (tr_opt, bubbles) = glossarion_translator::manga::read_page_translation(&p);
                 let translated = tr_opt.is_some();
+                let translated_image = ["png", "jpg", "webp"].iter().find_map(|ext| {
+                    let stem = p.file_stem()?.to_string_lossy().into_owned();
+                    let dir = p.parent()?.join("translated");
+                    [format!("{stem}.{ext}"), format!("{stem}_translated.{ext}")]
+                        .into_iter()
+                        .map(|n| if n.contains("_translated") { p.with_file_name(&n) } else { dir.join(&n) })
+                        .find(|c| c.is_file())
+                });
                 pages.push(json!({
+                    "translated_image": translated_image.map(|t| t.to_string_lossy().into_owned()),
                     "name": p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
                     "path": p.to_string_lossy(),
                     "translation": tr_opt.unwrap_or_default(),

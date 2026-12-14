@@ -30,8 +30,8 @@ pub mod schedule;
 pub mod stream_guards;
 
 pub use adapter::{
-    build_adapter, ChatMessage, CompletionRequest, CompletionResponse, ModelEntry, ModelProvider,
-    StreamCallback, StreamDelta,
+    build_adapter, ChatMessage, CompletionRequest, CompletionResponse, ImageAttachment, ModelEntry,
+    ModelProvider, StreamCallback, StreamDelta,
 };
 pub use adapter_authchatgpt::authchatgpt_has_login;
 pub use adapter_authds::{authds_has_session, authds_login, authds_logout};

@@ -184,6 +184,13 @@ pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
         "truncation_retry_keys",
         "use_truncation_retry_keys",
     ),
+    (
+        "inpainter",
+        "Image Gen / Edit Pool",
+        "Dedicated keys for image generation / image edit requests (manga cleaning through an image-edit model, image output mode).",
+        "inpainter_keys",
+        "use_inpainter_keys",
+    ),
 ];
 
 /// Default multipass refinement system prompts matching all 6 Legacy modes.
