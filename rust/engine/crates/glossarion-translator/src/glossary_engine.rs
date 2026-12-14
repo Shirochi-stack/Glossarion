@@ -449,6 +449,138 @@ pub async fn run_glossary_extraction<F>(
 where
     F: FnMut(usize, usize),
 {
+    run_glossary_extraction_with_prompt(
+        config, glossary, providers, bus, job_id, book, chapters, mode, None, cancel, soft_stop,
+        on_progress,
+    )
+    .await
+}
+
+/// [`run_glossary_extraction`] with the system prompt given instead of the glossary profile's (the
+/// Parallel EPUB Glossary's pair prompt). Folds the book into the unified glossary at both ends of
+/// the run, leaves the "after extraction" editor backup and, with "Save Glossary Backup in Output",
+/// copies the glossary into the output's `Glossary_Backup/`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_glossary_extraction_with_prompt<F>(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapters: &[ChapterProgress],
+    mode: &str,
+    system_prompt_override: Option<&str>,
+    cancel: &CancellationToken,
+    soft_stop: &AtomicBool,
+    on_progress: F,
+) -> Result<ExtractionSummary>
+where
+    F: FnMut(usize, usize),
+{
+    sync_unified_glossary(config, glossary, bus, job_id, book, "start");
+    let result = extraction_passes(
+        config, glossary, providers, bus, job_id, book, chapters, mode, system_prompt_override,
+        cancel, soft_stop, on_progress,
+    )
+    .await;
+    let stopped = cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst);
+    after_glossary_extraction(config, glossary, bus, job_id, book, result.is_ok() && !stopped, stopped);
+    sync_unified_glossary(config, glossary, bus, job_id, book, "end");
+    result
+}
+
+/// The cross-novel unified glossary's start / end hook for this book (`unified_glossary.sync_phase`).
+pub fn sync_unified_glossary(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    stage: &str,
+) {
+    let mut log = |text: String| {
+        bus.log_stage(job_id, &book.id, "glossary", "info", "unified_glossary", text, None);
+    };
+    glossarion_core::unified_glossary::sync_phase(config, glossary, &book.id, stage, &mut log);
+}
+
+/// `backup_extracted_glossary` and `_mirror_glossary_outputs_to_backup` at the end of an extraction.
+pub fn after_glossary_extraction(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    complete: bool,
+    stopped: bool,
+) {
+    use glossarion_core::glossary_files as gf;
+    let out_dir = Path::new(&book.output_folder);
+    let gpath = out_dir.join("glossary.csv");
+    let terms = glossary.list(&book.id).unwrap_or_default();
+    if !terms.is_empty() && config.get_bool_any(&["glossary_auto_backup"], true) {
+        let data = gf::entries_data(&terms);
+        if gf::newest_backup_with_same_data(&gpath, &data).is_none() {
+            let op = gf::extraction_backup_operation(complete, stopped);
+            if let Ok(gf::BackupOutcome::Written(path, _)) =
+                gf::create_glossary_backup(config, &gpath, &data, op)
+            {
+                bus.log_stage(
+                    job_id,
+                    &book.id,
+                    "glossary",
+                    "info",
+                    "glossary_backup",
+                    format!(
+                        "💾 Glossary backup ({}): {}",
+                        gf::backup_operation_label(op),
+                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                    ),
+                    None,
+                );
+            }
+        }
+    }
+    let files: Vec<std::path::PathBuf> = ["glossary.csv", "glossary.json"]
+        .iter()
+        .map(|n| out_dir.join(n))
+        .collect();
+    let copied = gf::mirror_to_output_backup(config, out_dir, &files);
+    if !copied.is_empty() {
+        bus.log_stage(
+            job_id,
+            &book.id,
+            "glossary",
+            "info",
+            "glossary_backup",
+            format!(
+                "💾 Saved glossary backup in output: {}",
+                gf::output_backup_dir(out_dir).display()
+            ),
+            None,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn extraction_passes<F>(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapters: &[ChapterProgress],
+    mode: &str,
+    system_prompt_override: Option<&str>,
+    cancel: &CancellationToken,
+    soft_stop: &AtomicBool,
+    on_progress: F,
+) -> Result<ExtractionSummary>
+where
+    F: FnMut(usize, usize),
+{
     let mode_lc = mode.trim().to_ascii_lowercase();
     // "Add minimal glossary pass": Balanced / Full run the Minimal extractor first; its entries
     // merge into the same glossary. Its chapter progress is kept apart (`minimal_pass:` keys) so
@@ -477,6 +609,7 @@ where
             chapters,
             "minimal",
             MINIMAL_PASS_KEY_PREFIX,
+            None,
             cancel,
             soft_stop,
             |_, _| {},
@@ -484,8 +617,8 @@ where
         .await?;
     }
     extraction_pass(
-        config, glossary, providers, bus, job_id, book, chapters, mode, "", cancel, soft_stop,
-        on_progress,
+        config, glossary, providers, bus, job_id, book, chapters, mode, "",
+        system_prompt_override, cancel, soft_stop, on_progress,
     )
     .await
 }
@@ -504,6 +637,7 @@ async fn extraction_pass<F>(
     chapters: &[ChapterProgress],
     mode: &str,
     key_prefix: &str,
+    system_prompt_override: Option<&str>,
     cancel: &CancellationToken,
     soft_stop: &AtomicBool,
     mut on_progress: F,
@@ -615,6 +749,10 @@ where
         crate::glossary_settings::fill_minimal_limits(&g_template, config)
     } else {
         g_template
+    };
+    let g_template = match system_prompt_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(over) => over.to_string(),
+        None => g_template,
     };
     let g_system_prompt = profiles::fill_glossary_prompt(&g_template, target_bucket_key, &target_lang);
 

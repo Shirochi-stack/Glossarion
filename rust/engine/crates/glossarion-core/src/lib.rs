@@ -5,6 +5,7 @@ pub mod epub;
 pub mod epub_compiler;
 pub mod epub_package;
 pub mod glossary;
+pub mod glossary_files;
 pub mod glossary_history;
 pub mod glossary_rules;
 pub mod glossary_output;
@@ -24,6 +25,7 @@ pub mod subtitle_formats;
 pub mod text_fixes;
 pub mod taxonomy;
 pub mod txt;
+pub mod unified_glossary;
 
 use std::path::{Path, PathBuf};
 
