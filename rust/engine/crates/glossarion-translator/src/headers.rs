@@ -485,7 +485,13 @@ pub fn apply_headers_to_html_dir(
 
 /// Build a concise glossary reference snippet containing only terms whose source text appears
 /// in any of the chapter titles in `batch`.
-fn build_batch_glossary_hint(batch: &[(usize, String)], glossary: &[GlossaryTerm]) -> String {
+///
+/// The lead-in is the Glossary Append Prompt setting (the same text Glossarion puts in front of a glossary).
+fn build_batch_glossary_hint(
+    batch: &[(usize, String)],
+    glossary: &[GlossaryTerm],
+    lead_in: &str,
+) -> String {
     if glossary.is_empty() {
         return String::new();
     }
@@ -513,7 +519,8 @@ fn build_batch_glossary_hint(batch: &[(usize, String)], glossary: &[GlossaryTerm
         String::new()
     } else {
         format!(
-            "\n\nGlossary terms to keep consistent in titles:\n{}",
+            "\n\n{}\n{}",
+            lead_in.trim_end_matches('\n'),
             lines.join("\n")
         )
     }
@@ -743,7 +750,11 @@ pub async fn translate_book_headers(
                 for (num, title) in &batch {
                     payload_map.insert(num.to_string(), Value::String(title.clone()));
                 }
-                let glossary_hint = build_batch_glossary_hint(&batch, glossary);
+                let glossary_hint = build_batch_glossary_hint(
+                    &batch,
+                    glossary,
+                    &crate::tsettings::Settings::new(config).prompt("append_glossary_prompt", ""),
+                );
                 let user_msg = format!(
                     "{user_prompt_base}{glossary_hint}\n\n{}",
                     serde_json::to_string_pretty(&Value::Object(payload_map))

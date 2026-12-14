@@ -1,4 +1,4 @@
-use crate::chunker::{count_tokens, split_html_chunks};
+use crate::chunker::count_tokens;
 use crate::dispatch::{
     build_context_rotators, dispatch_completion, is_fatal_auth_error, is_truncated_finish_reason,
     resolve_api_key_for_provider, resolve_thinking_params, DispatchContext,
@@ -14,11 +14,11 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db};
-use glossarion_core::epub::{compute_content_hash, read_epub_chapter_html};
+use glossarion_core::epub::{compute_content_hash, read_epub_chapter_html, read_epub_entry_bytes};
 use glossarion_core::glossary::GlossaryStore;
 use glossarion_core::progress::{compute_budget_fingerprint, wrap_chunk_html, ProgressStore};
 use glossarion_providers::{
-    ChatMessage, CompletionRequest, CompletionResponse, KeyContext, ProviderRegistry,
+    ChatMessage, CompletionRequest, KeyContext, ProviderRegistry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +26,6 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::sync::{oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -169,12 +168,21 @@ fn build_qa_options(
         &["qa_scanner_settings.strict_terms", "qa_strict_terms"],
         false,
     );
+    let lookup = |k: &str| cfg.get(k).ok().flatten();
     glossarion_qa::QaScanOptions {
         mode,
         min_duplicate_words: min_dup,
         duplicate_overlap_threshold: dup_thresh,
         max_foreign_chars: max_foreign,
         strict_terms,
+        quick_sample_size: cfg
+            .get("qa_scanner_settings.quick_scan_sample_size")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+            .unwrap_or(1000),
+        ai_hunter: glossarion_qa::hunter::AiHunterConfig::from_lookup(&lookup),
+        custom: glossarion_qa::hunter::CustomModeSettings::from_lookup(&lookup),
     }
 }
 
@@ -252,6 +260,8 @@ pub struct JobEngine {
     providers: Arc<Mutex<ProviderRegistry>>,
     bus: EventBus,
     state: Arc<Mutex<(Option<ActiveRun>, Vec<JobInfo>)>>,
+    /// App data folder; the local manga models and fonts live under it. Empty when not set.
+    data_dir: Arc<PathBuf>,
 }
 
 impl JobEngine {
@@ -271,7 +281,14 @@ impl JobEngine {
             providers,
             bus,
             state: Arc::new(Mutex::new((None, Vec::new()))),
+            data_dir: Arc::new(PathBuf::new()),
         }
+    }
+
+    /// Tell the engine where the app data folder is (local manga models, fonts).
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Arc::new(data_dir);
+        self
     }
 
     pub fn snapshot(&self) -> JobSnapshot {
@@ -447,6 +464,9 @@ impl JobEngine {
         if books.is_empty() {
             return Err(anyhow!("No valid book specified for translation"));
         }
+
+        // the script ban leaves subtitle inputs alone
+        crate::script_ban::note_inputs(books.iter().map(|b| (b.id.as_str(), b.source_path.as_str())));
 
         let job_id = Uuid::new_v4().to_string();
         let (summary, _) = self.progress.list_chapters(&books[0].id)?;
@@ -883,7 +903,7 @@ impl JobEngine {
             let (sum, _) = self.progress.list_chapters(book_id)?;
             if sum.completed > 0 {
                 self.update_job_phase(job_id, "Compiling Output");
-                if let Ok(compiled_path) = self.compile_book_output_inline(job_id, &book, cancel).await {
+                if let Ok(compiled_path) = self.compile_book_output_inline(job_id, &book, cancel, false).await {
                     self.push_job_output(job_id, compiled_path.to_string_lossy().into_owned());
                 }
             }
@@ -966,7 +986,7 @@ impl JobEngine {
             format!("You are a professional literary novel translator. Translate faithfully into natural {target_lang} while preserving all HTML tags.")
         });
         let system_prompt = if is_single_pass {
-            build_single_pass_system_prompt(&base_system_prompt, &target_lang)
+            build_single_pass_system_prompt(&self.config, &base_system_prompt, &target_lang)
         } else {
             base_system_prompt
         };
@@ -982,11 +1002,10 @@ impl JobEngine {
             let v = self.config.get_u64_any(&["max_output_tokens"], 0);
             (v > 0).then_some(v as u32)
         };
-        let batch_enabled = self
-            .config
-            .get_bool_any(&["batch_translation", "enable_batch_translation"], false);
+        let ts = Arc::new(crate::tsettings::TranslateSettings::load(&self.config));
+        let batch_enabled = ts.batch_enabled;
         let concurrency = if batch_enabled && !is_single_pass {
-            self.config.get_u64_any(&["batch_size"], 3).clamp(1, 16) as usize
+            ts.batch_size.clamp(1, 16)
         } else {
             1
         };
@@ -1024,38 +1043,18 @@ impl JobEngine {
         let max_retries = self.config.get_u64_any(&["max_retries"], 3).clamp(1, 8) as usize;
         let retry_truncated = self.config.get_bool_any(&["retry_truncated"], true);
         let wait_for_chunks = self.config.get_bool_any(&["wait_for_chunks"], true);
-        let include_prev_chunk = self.config.get_bool_any(&["include_previous_chunk"], false);
-        let history_limit = self
-            .config
-            .get_u64_any(&["translation_history_limit"], 2)
-            .clamp(0, 20) as usize;
-        let rolling_cadence = self
-            .config
-            .get_u64_any(&["rolling_summary_exchanges"], 5)
-            .clamp(1, 50) as usize;
-        let rolling_max_entries = self
-            .config
-            .get_u64_any(&["rolling_summary_max_entries"], 5)
-            .clamp(1, 50) as usize;
+        let history_limit = ts.history_limit;
+        let rolling_max_entries = ts.summary_max_entries;
         let write_sdlxliff = self
             .config
             .get_bool_any(&["output_sdlxliff", "write_sdlxliff"], true);
-        let chunk_budget = self
-            .config
-            .get_u64_any(
-                &["manual_chunk_size", "chunk_size", "chunk_max_tokens"],
-                12_000,
-            )
-            .max(500) as usize;
+        let chunk_budget = crate::tsettings::chunk_budget_tokens(&self.config);
         let budget_fingerprint = compute_budget_fingerprint(chunk_budget, max_tokens);
         let fuzzy_threshold = self
             .config
             .get_f64_any(&["glossary_fuzzy_threshold"], 0.90)
             .clamp(0.70, 1.0);
-        let context_mode = self
-            .config
-            .get_str("context_mode")
-            .unwrap_or_else(|| "off".into());
+        let context_mode = ts.context_mode.clone();
         let (reasoning_effort, thinking_budget) =
             resolve_thinking_params(&self.config, &manifest.id);
 
@@ -1190,7 +1189,6 @@ impl JobEngine {
                 .await;
         }
 
-        let request_delay_ms = self.config.get_u64_any(&["request_delay_ms"], 0);
         let sem = Arc::new(Semaphore::new(concurrency));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let consecutive_failures = Arc::new(AtomicUsize::new(0));
@@ -1202,23 +1200,15 @@ impl JobEngine {
             if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
                 break;
             }
-            if dispatch_idx > 0 && request_delay_ms > 0 {
-                self.bus.log_stage(
-                    job_id,
-                    book_id,
-                    "translate",
-                    "info",
-                    "pacing",
-                    format!(
-                        "⏱️ Queued {} — pacing delay {:.1}s before API call…",
-                        ch.title,
-                        request_delay_ms as f64 / 1000.0
-                    ),
-                    None,
-                );
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(request_delay_ms)) => {}
+            // Batching Mode: `direct` and `conservative` wait for the whole group before submitting the
+            // next one (group = Batch Size, or Batch Size x Batch Group Size); `aggressive` never waits.
+            if concurrency > 1 {
+                if let Some(group) = ts.dispatch_group_size(concurrency) {
+                    if dispatch_idx > 0 && dispatch_idx % group == 0 {
+                        for h in handles.drain(..) {
+                            let _ = h.await;
+                        }
+                    }
                 }
             }
             let permit = sem.clone().acquire_owned().await?;
@@ -1241,6 +1231,8 @@ impl JobEngine {
             let assistant_prefill = assistant_prefill.clone();
             let remove_ai_artifacts = remove_ai_artifacts.clone();
             let context_mode = context_mode.clone();
+            let ts = ts.clone();
+            let target_lang = target_lang.clone();
             let budget_fingerprint = budget_fingerprint.clone();
             let rotators = rotators.clone();
             let summary_rotators = summary_rotators.clone();
@@ -1299,8 +1291,16 @@ impl JobEngine {
 
                 // Passthrough pure image-only / cover / empty non-text pages as COPIED (matches Legacy)
                 if let Some(non_text_kind) = glossarion_qa::classify_non_text_html(&raw_html) {
+                    let passthrough_html = if non_text_kind == "image_only" {
+                        engine
+                            .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &raw_html, &cancel)
+                            .await
+                            .0
+                    } else {
+                        raw_html.clone()
+                    };
                     let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
-                    let _ = atomic_write(&out_path, &raw_html);
+                    let _ = atomic_write(&out_path, &passthrough_html);
                     let _ = engine.progress.mark_status(&book_id, &ch.key, "completed", "COPIED");
                     engine.bus.emit_chapter_updated(&job_id, &book_id, &ch.key, "completed", "", false, "COPIED", 1);
                     let kind_label = if non_text_kind == "image_only" {
@@ -1350,10 +1350,15 @@ impl JobEngine {
                         16_000,
                         true,
                     ) {
-                        if !inj.prompt_block.is_empty() {
-                            prompt.push_str(&inj.prompt_block);
+                        if ts.append_glossary && !inj.prompt_block.is_empty() {
+                            prompt.push_str(&crate::tsettings::apply_append_glossary_prompt(
+                                &inj.prompt_block,
+                                &ts.append_glossary_prompt,
+                            ));
                         }
-                        if let Ok((matched, _, _)) =
+                        if !ts.append_glossary {
+                            // Append Glossary is off: no glossary text of any kind is sent.
+                        } else if let Ok((matched, _, _)) =
                             engine.glossary.match_terms_for_text(&book_id, &raw_html, true)
                         {
                             let terms_only: Vec<_> = matched.into_iter().map(|m| m.term).collect();
@@ -1395,38 +1400,46 @@ impl JobEngine {
                     );
                 }
 
-                // Inject rolling summary if enabled
+                // Rolling summary: an assistant message in front of the chapter (as Glossarion sends it)
+                let mut prior_turns: Vec<ChatMessage> = Vec::new();
                 if context_mode.starts_with("rolling_summary") {
                     if let Ok(cs) = context_state.lock() {
-                        if !cs.rolling_summary.trim().is_empty() {
-                            prompt.push_str("\n\nStory Summary So Far (for continuity):\n");
-                            prompt.push_str(&cs.rolling_summary);
+                        if let Some(m) = crate::tsettings::rolling_summary_message(cs.rolling_summary.trim()) {
+                            prior_turns.push(m);
                         }
                     }
                 }
 
-                // Build prior conversation turns if Contextual History is enabled
-                let prior_turns: Vec<ChatMessage> = if context_mode == "contextual_history" && history_limit > 0 {
-                    context_state
-                        .lock()
-                        .map(|cs| {
-                            let mut v = Vec::new();
-                            for (s_prev, t_prev) in cs.history.iter().rev().take(history_limit).rev() {
-                                v.push(ChatMessage { role: "user".into(), content: s_prev.clone() });
-                                v.push(ChatMessage { role: "assistant".into(), content: t_prev.clone() });
-                            }
-                            v
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                // Contextual History: earlier chapters as one memory message
+                if context_mode == "contextual_history" && history_limit > 0 {
+                    if let Ok(cs) = context_state.lock() {
+                        let recent: Vec<(String, String)> = cs
+                            .history
+                            .iter()
+                            .rev()
+                            .take(history_limit)
+                            .rev()
+                            .cloned()
+                            .collect();
+                        if let Some(m) =
+                            crate::tsettings::history_memory_message(&recent, ts.include_source_in_history)
+                        {
+                            prior_turns.push(m);
+                        }
+                    }
+                }
 
                 let live_heading = extract_live_heading(&raw_html).unwrap_or_else(|| ch.title.clone());
                 let content_hash = compute_content_hash(&raw_html);
                 let src_tokens = count_tokens(&raw_html);
                 let sys_tokens = count_tokens(&prompt);
-                let chunks = split_html_chunks(&raw_html, chunk_budget);
+                let chunks = crate::chunker::split_html_chunks_with(
+                    &raw_html,
+                    chunk_budget,
+                    &crate::chunker::SplitOptions {
+                        max_elements: ts.break_split_count,
+                    },
+                );
                 let total_chunks = chunks.len();
                 let _ = engine
                     .progress
@@ -1462,7 +1475,7 @@ impl JobEngine {
                 let mut total_out_tok = 0u64;
                 let mut last_key_used = String::new();
                 let mut last_model_used = model_spec.clone();
-                let mut prev_chunk_tail = String::new();
+                let mut prev_chunk_src = String::new();
 
                 for (c_idx, chunk) in chunks.into_iter().enumerate() {
                     if cancel.is_cancelled() || (!wait_for_chunks && soft_stop.load(Ordering::SeqCst)) {
@@ -1484,7 +1497,7 @@ impl JobEngine {
                             ),
                             None,
                         );
-                        prev_chunk_tail = cached.chars().rev().take(600).collect::<String>().chars().rev().collect();
+                        prev_chunk_src = chunk;
                         out_parts.push(cached.clone());
                         continue;
                     }
@@ -1492,24 +1505,38 @@ impl JobEngine {
                     let chunk_tok = count_tokens(&chunk);
                     let tag = format!("{} {}/{total_chunks}", ch.title, c_idx + 1);
                     let mut messages = prior_turns.clone();
-                    if include_prev_chunk && c_idx > 0 && !prev_chunk_tail.is_empty() {
+                    let parts = crate::tsettings::build_chunk_prompt_parts(
+                        &ts,
+                        c_idx + 1,
+                        total_chunks,
+                        &prev_chunk_src,
+                    );
+                    if !parts.assistant_message.is_empty() {
                         messages.push(ChatMessage {
-                            role: "user".into(),
-                            content: format!(
-                                "Previous chunk ending (for continuity only — do NOT re-translate):\n{prev_chunk_tail}\n\nTranslate the following chunk:\n{chunk}"
-                            ),
-                        });
-                    } else {
-                        messages.push(ChatMessage {
-                            role: "user".into(),
-                            content: chunk,
+                            role: "assistant".into(),
+                            content: parts.assistant_message.clone(),
                         });
                     }
+                    let user_content = if parts.user_prefix.is_empty() {
+                        chunk.clone()
+                    } else {
+                        format!("{}\n{chunk}", parts.user_prefix)
+                    };
+                    prev_chunk_src = chunk;
+                    messages.push(ChatMessage {
+                        role: "user".into(),
+                        content: user_content,
+                    });
+                    let chunk = prev_chunk_src.clone();
 
                     let base_req = CompletionRequest {
                         model: model_id.clone(),
                         base_url_override: base_override.clone(),
-                        system_prompt: prompt.clone(),
+                        system_prompt: if parts.system_addition.is_empty() {
+                            prompt.clone()
+                        } else {
+                            format!("{prompt}\n\n{}", parts.system_addition)
+                        },
                         messages,
                         temperature,
                         top_p,
@@ -1612,7 +1639,6 @@ impl JobEngine {
                                 &last_model_used,
                                 &last_key_used,
                             );
-                            prev_chunk_tail = chunk_html.chars().rev().take(600).collect::<String>().chars().rev().collect();
                             out_parts.push(chunk_html);
                         }
                         Err(e) => {
@@ -1704,6 +1730,11 @@ impl JobEngine {
                         "post",
                     );
 
+                    // Images inside the chapter (enable_image_translation)
+                    let combined = engine
+                        .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &combined, &cancel)
+                        .await
+                        .0;
                     let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
                     let _ = atomic_write(&out_path, &combined);
 
@@ -1727,49 +1758,60 @@ impl JobEngine {
                     // Context history / rolling summary (respecting configured limits & cadence!)
                     if context_mode == "contextual_history" && history_limit > 0 {
                         if let Ok(mut cs) = context_state.lock() {
-                            let s_ex: String = raw_html.chars().take(4000).collect();
-                            let t_ex: String = combined.chars().take(4000).collect();
-                            cs.history.push_back((s_ex, t_ex));
-                            while cs.history.len() > history_limit {
-                                cs.history.pop_front();
-                            }
+                            crate::tsettings::push_history(
+                                &mut cs.history,
+                                (raw_html.clone(), combined.clone()),
+                                history_limit,
+                                ts.history_rolling,
+                            );
                             let hist_vec: Vec<_> = cs.history.iter().cloned().collect();
                             let _ = engine.db.save_book_context(&book_id, &cs.rolling_summary, &hist_vec);
                         }
                     } else if context_mode.starts_with("rolling_summary") && !cancel.is_cancelled() {
-                        let should_summarize = {
-                            let mut cs = context_state.lock().unwrap();
-                            cs.chapters_since_summary += 1;
-                            if cs.chapters_since_summary >= rolling_cadence {
-                                cs.chapters_since_summary = 0;
-                                true
+                        // Glossarion summarises after every chapter (no cadence).
+                        {
+                            let append = ts.is_summary_append();
+                            let plain_tr: String = glossarion_qa::split_paragraphs(&combined).join("\n");
+                            let (prev_sum, window) = {
+                                let mut cs = context_state.lock().unwrap();
+                                crate::tsettings::push_history(
+                                    &mut cs.history,
+                                    (ch.title.clone(), plain_tr.clone()),
+                                    ts.summary_exchanges,
+                                    true,
+                                );
+                                (
+                                    cs.rolling_summary.clone(),
+                                    cs.history.iter().cloned().collect::<Vec<_>>(),
+                                )
+                            };
+                            let block = |label: &str, txt: &str| {
+                                format!("=== Previous Translated Text: Chapter {label} ===\n{txt}\n=== End Previous Translated Text ===")
+                            };
+                            let translations_text = if append {
+                                block(&ch.title, &plain_tr)
                             } else {
-                                false
-                            }
-                        };
-                        if should_summarize {
-                            let prev_sum = context_state
-                                .lock()
-                                .map(|cs| cs.rolling_summary.clone())
-                                .unwrap_or_default();
-                            let plain_tr: String = glossarion_qa::split_paragraphs(&combined)
-                                .join("\n")
-                                .chars()
-                                .take(5000)
-                                .collect();
+                                window
+                                    .iter()
+                                    .map(|(label, txt)| block(label, txt))
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n")
+                            };
+                            let chapter_label = (ch.spine_index + 1).to_string();
+                            let parts = crate::tsettings::build_summary_request(
+                                &ts,
+                                &target_lang,
+                                &chapter_label,
+                                &translations_text,
+                                if append { None } else { Some(prev_sum.as_str()) },
+                                false,
+                            );
                             let sum_req = CompletionRequest {
                                 model: model_id.clone(),
-                                system_prompt: "Summarize the key plot developments, character states, and important details from this chapter in 3-5 concise sentences for translation continuity. Output ONLY the summary.".into(),
-                                messages: vec![ChatMessage {
-                                    role: "user".into(),
-                                    content: if prev_sum.is_empty() || context_mode == "rolling_summary_append" {
-                                        format!("Chapter: {}\n\n{}", ch.title, plain_tr)
-                                    } else {
-                                        format!("Previous Summary:\n{}\n\nNew Chapter ({}):\n{}", prev_sum, ch.title, plain_tr)
-                                    },
-                                }],
-                                temperature: Some(0.2),
-                                max_tokens: Some(400),
+                                system_prompt: parts.system_prompt,
+                                messages: parts.messages,
+                                temperature,
+                                max_tokens: crate::tsettings::summary_max_tokens(ts.summary_max_tokens, max_tokens),
                                 ..Default::default()
                             };
                             if let Ok(s_res) = dispatch_completion(DispatchContext {
@@ -1793,22 +1835,14 @@ impl JobEngine {
                             .await
                             {
                                 if let Ok(mut cs) = context_state.lock() {
-                                    if context_mode == "rolling_summary_append" {
-                                        let mut lines: Vec<String> = cs
-                                            .rolling_summary
-                                            .lines()
-                                            .filter(|l| !l.trim().is_empty())
-                                            .map(String::from)
-                                            .collect();
-                                        lines.push(format!("[{}] {}", ch.title, s_res.response.text.trim()));
-                                        if lines.len() > rolling_max_entries {
-                                            let drain = lines.len() - rolling_max_entries;
-                                            lines.drain(..drain);
-                                        }
-                                        cs.rolling_summary = lines.join("\n");
-                                    } else {
-                                        cs.rolling_summary = s_res.response.text.trim().to_string();
-                                    }
+                                    let merged = crate::tsettings::merge_summary(
+                                        &cs.rolling_summary,
+                                        &s_res.response.text,
+                                        append,
+                                        &chapter_label,
+                                        rolling_max_entries,
+                                    );
+                                    cs.rolling_summary = merged;
                                     let hist_vec: Vec<_> = cs.history.iter().cloned().collect();
                                     let _ = engine.db.save_book_context(&book_id, &cs.rolling_summary, &hist_vec);
                                 }
@@ -2017,8 +2051,13 @@ impl JobEngine {
                     role: "user".into(),
                     content: payload.to_string(),
                 }],
-                temperature: Some(0.2),
-                max_tokens: Some(1536),
+                temperature: Some(
+                    crate::tsettings::Settings::new(&self.config).float("translation_temperature", 0.3) as f32,
+                ),
+                max_tokens: {
+                    let v = crate::tsettings::Settings::new(&self.config).int("max_output_tokens", 0);
+                    (v > 0).then_some(v.min(u32::MAX as i64) as u32)
+                },
                 reasoning_effort: meta_reasoning_effort,
                 thinking_budget: meta_thinking_budget,
                 ..Default::default()
@@ -2151,6 +2190,193 @@ impl JobEngine {
         Ok(())
     }
 
+    /// AI truncation detection of the QA Scanner (`check_ai_truncation_detection`): asks the model
+    /// whether each translated chapter ends prematurely. Requests go through the AI truncation
+    /// key pool, then the QA scan pool, then the primary pool. The prompt is the user's
+    /// `ai_truncation_prompt` setting (default: the Python text from the settings taxonomy).
+    async fn run_ai_truncation_check(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        inputs: &[glossarion_qa::ChapterScanInput],
+        report: &mut glossarion_qa::QaScanReport,
+    ) {
+        let cfg = &self.config;
+        let model_spec = cfg
+            .get_str_any(&["qa_scanner_settings.ai_truncation_model"])
+            .or_else(|| cfg.get_str("model"))
+            .unwrap_or_else(|| "gpt-4o".into());
+        let prompt = cfg
+            .get_str_any(&["qa_scanner_settings.ai_truncation_prompt"])
+            .or_else(|| {
+                glossarion_qa::ai_checks::taxonomy_default("qa_scanner_settings.ai_truncation_prompt")
+                    .and_then(|v| v.as_str().map(String::from))
+            })
+            .unwrap_or_default();
+        let role_user = cfg
+            .get_str("qa_scanner_settings.ai_truncation_prompt_role")
+            .map(|r| r.trim().eq_ignore_ascii_case("user"))
+            .unwrap_or(false);
+        let tail_chars = cfg
+            .get_u64_any(&["qa_scanner_settings.ai_truncation_tail_chars"], 400)
+            .max(1) as usize;
+        let dedicated_temp = cfg.get_f64_any(&["qa_scanner_settings.ai_truncation_temperature"], 0.0);
+        let temperature = if dedicated_temp < 0.0 {
+            cfg.get_f64_any(&["translation_temperature"], 0.3)
+        } else {
+            dedicated_temp
+        };
+        let dedicated_tokens = cfg
+            .get("qa_scanner_settings.ai_truncation_max_tokens")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2000);
+        let max_tokens: u64 = if dedicated_tokens < 0 {
+            cfg.get_u64_any(&["max_output_tokens"], 128000)
+        } else if dedicated_tokens == 0 {
+            2000
+        } else {
+            dedicated_tokens as u64
+        };
+        let disable_thinking =
+            cfg.get_bool_any(&["qa_scanner_settings.ai_truncation_disable_thinking"], true);
+        let delay = cfg.get_f64_any(&["qa_scanner_settings.ai_truncation_api_call_delay"], -1.0);
+        let delay_max = cfg
+            .get("qa_scanner_settings.ai_truncation_api_call_delay_max")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+            .unwrap_or(0.0);
+
+        let rotators = build_context_rotators(
+            &self.config,
+            &self.providers,
+            KeyContext::AiTruncation,
+            &model_spec,
+        );
+        let provider_id = {
+            let reg = self.providers.lock().unwrap();
+            reg.resolve_model(&model_spec).0.id.clone()
+        };
+        let (reasoning_effort, thinking_budget) = if disable_thinking {
+            (None, None)
+        } else {
+            resolve_thinking_params(&self.config, &provider_id)
+        };
+        let cancel = CancellationToken::new();
+        self.bus.log_stage(
+            job_id,
+            &book.id,
+            "qa",
+            "info",
+            "qa_ai_truncation_start",
+            format!(
+                "?? AI truncation detection: checking {} chapter(s) with {model_spec} (pool: {})",
+                inputs.len(),
+                rotators.primary_pool_name
+            ),
+            None,
+        );
+        let mut flagged = 0usize;
+        for (n, ch) in inputs.iter().enumerate() {
+            let prep = glossarion_qa::ai_checks::prepare_truncation(
+                &ch.source_html,
+                &ch.translated_html,
+                &prompt,
+                tail_chars,
+                role_user,
+            );
+            let verdict: Option<String> = match prep {
+                glossarion_qa::ai_checks::TruncationPrep::Skip => continue,
+                glossarion_qa::ai_checks::TruncationPrep::FlaggedEmpty => {
+                    glossarion_qa::add_chapter_issue(
+                        report,
+                        &ch.id,
+                        "truncation",
+                        "AI truncation check: the translated chapter ends with no text".to_string(),
+                    );
+                    flagged += 1;
+                    continue;
+                }
+                glossarion_qa::ai_checks::TruncationPrep::Ask { system, user } => {
+                    if delay >= 0.0 && n > 0 {
+                        let wait = if delay_max > delay {
+                            delay + rand::random::<f64>() * (delay_max - delay)
+                        } else {
+                            delay
+                        };
+                        tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
+                    }
+                    let req = CompletionRequest {
+                        model: model_spec.clone(),
+                        system_prompt: system,
+                        messages: vec![ChatMessage { role: "user".into(), content: user }],
+                        temperature: Some(temperature as f32),
+                        max_tokens: Some(max_tokens.min(u32::MAX as u64) as u32),
+                        reasoning_effort: reasoning_effort.clone(),
+                        thinking_budget,
+                        ..Default::default()
+                    };
+                    match dispatch_completion(DispatchContext {
+                        config: &self.config,
+                        providers: &self.providers,
+                        rotators: &rotators,
+                        default_model_spec: &model_spec,
+                        base_req: &req,
+                        max_retries: 3,
+                        cancel: &cancel,
+                        bus: Some(&self.bus),
+                        job_id,
+                        book_id: &book.id,
+                        stage: "qa",
+                        tag: "qa_ai_truncation",
+                        chapter_key: &ch.id,
+                        allow_streaming: false,
+                        check_refusals: false,
+                        retry_truncated: false,
+                    })
+                    .await
+                    {
+                        Ok(res) => Some(res.response.text),
+                        Err(e) => {
+                            self.bus.log_stage(
+                                job_id,
+                                &book.id,
+                                "qa",
+                                "warn",
+                                "qa_ai_truncation_error",
+                                format!("?? AI truncation check failed for {}: {e}", ch.title),
+                                None,
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(answer) = verdict {
+                if glossarion_qa::ai_checks::is_truncation_yes(&answer) {
+                    glossarion_qa::add_chapter_issue(
+                        report,
+                        &ch.id,
+                        "truncation",
+                        "AI truncation check: the model says the translation ends prematurely"
+                            .to_string(),
+                    );
+                    flagged += 1;
+                }
+            }
+        }
+        self.bus.log_stage(
+            job_id,
+            &book.id,
+            "qa",
+            "info",
+            "qa_ai_truncation_done",
+            format!("?? AI truncation detection done: {flagged} chapter(s) flagged"),
+            None,
+        );
+    }
     async fn run_qa_scan_inline(
         &self,
         job_id: &str,
@@ -2191,7 +2417,19 @@ impl JobEngine {
             if terms.is_empty() {
                 terms = eng.glossary.list("global").unwrap_or_default();
             }
-            let report = glossarion_qa::scan_chapters(&scan_inputs, &terms, &opts);
+            let mut report = glossarion_qa::scan_chapters(&scan_inputs, &terms, &opts);
+            if eng
+                .config
+                .get_bool_any(&["qa_scanner_settings.check_ai_truncation_detection"], false)
+                && opts.mode != glossarion_qa::QaScanMode::GlossaryOnly
+            {
+                tokio::runtime::Handle::current().block_on(eng.run_ai_truncation_check(
+                    &jid,
+                    &b,
+                    &scan_inputs,
+                    &mut report,
+                ));
+            }
             for rep in &report.chapters {
                 let _ = eng.progress.set_chapter_qa(&b.id, &rep.id, rep.qa_failed, &rep.issues);
                 eng.bus.emit_chapter_updated(
@@ -2357,6 +2595,7 @@ impl JobEngine {
         job_id: &str,
         book: &BookRecord,
         cancel: &CancellationToken,
+        pdf_after_epub: bool,
     ) -> Result<PathBuf> {
         let src_ext = Path::new(&book.source_path)
             .extension()
@@ -2366,7 +2605,8 @@ impl JobEngine {
 
         // Legacy-parity: before compiling EPUB, run batch header translation (or reuse
         // `translated_headers.txt` / `TOC.txt`) for translated chapters when enabled.
-        if !matches!(src_ext.as_str(), "srt" | "vtt" | "txt" | "md")
+        if !glossarion_core::book_formats::is_cue_book_ext(&src_ext)
+            && !matches!(src_ext.as_str(), "txt" | "md")
             && self.config.get_bool_any(&["batch_translate_headers"], true)
         {
             self.update_job_phase(job_id, "Translating Chapter Headers");
@@ -2402,9 +2642,7 @@ impl JobEngine {
                 .unwrap_or_else(|| "epub".into());
 
             // 1. SRT / VTT Subtitle Rebuild via `glossarion_core::srt`!
-            if matches!(ext.as_str(), "srt" | "vtt") && src_path.is_file() {
-                let raw_src = std::fs::read_to_string(src_path)?;
-                let doc = glossarion_core::srt::parse_subtitles(&raw_src);
+            if glossarion_core::book_formats::is_cue_book_ext(&ext) && src_path.is_file() {
                 let mut translated_cues = Vec::new();
                 for ch in &chapters {
                     let out_path = out_dir.join(&ch.output_file);
@@ -2415,13 +2653,11 @@ impl JobEngine {
                         );
                     }
                 }
-                let rebuilt = glossarion_core::srt::rebuild_subtitles(&doc, &translated_cues);
-                let stem = src_path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "subtitles".into());
-                let out_sub = out_dir.join(format!("{stem}_translated.{ext}"));
-                atomic_write(&out_sub, rebuilt)?;
+                let (out_sub, replaced) = glossarion_core::book_formats::rebuild_cue_output(
+                    src_path,
+                    &translated_cues,
+                    out_dir,
+                )?;
                 eng.bus.log_stage(
                     &jid,
                     &b.id,
@@ -2429,8 +2665,7 @@ impl JobEngine {
                     "info",
                     "compile_done",
                     format!(
-                        "📦 Rebuilt {} subtitle cues to {}",
-                        doc.cues.len(),
+                        "📦 Rebuilt {replaced} subtitle cues to {}",
                         out_sub.display()
                     ),
                     None,
@@ -2602,8 +2837,62 @@ impl JobEngine {
                     custom_css_path: custom_css,
                     chapters: compile_chapters.clone(),
                     output_path: epub_out,
+                    options: glossarion_core::epub_compiler::EpubBuildOptions::from_config(
+                        &eng.config,
+                        out_dir,
+                    ),
                 },
             )?;
+            // Markdown / plain text sidecars of the translated chapters (MD/ and TXT/)
+            let do_md = eng.config.get_bool_any(&["output_md"], false);
+            let do_txt = eng.config.get_bool_any(&["output_txt"], false);
+            if do_md || do_txt {
+                let (ok, failed, total) =
+                    glossarion_core::sidecar::generate_for_output_dir(out_dir, do_md, do_txt);
+                eng.bus.log_stage(
+                    &jid,
+                    &b.id,
+                    "compile",
+                    "info",
+                    "compile_sidecars",
+                    format!("📝 MD/TXT sidecars: {ok} of {total} chapters written ({failed} failed)"),
+                    None,
+                );
+            }
+            // PDF output: the Export PDF action, "Enable PDF Output", or a PDF book set to PDF output
+            let want_pdf = pdf_after_epub
+                || eng.config.get_bool_any(&["enable_pdf_output"], false)
+                || (ext == "pdf"
+                    && eng
+                        .config
+                        .get_str("pdf_output_format")
+                        .map(|s| !s.trim().eq_ignore_ascii_case("epub"))
+                        .unwrap_or(true));
+            if want_pdf {
+                let pdf_out = compiled.with_extension("pdf");
+                let opts =
+                    glossarion_core::pdf_writer::PdfOptions::from_config(&eng.config, &b.author);
+                let _ = match glossarion_core::pdf_writer::epub_to_pdf(&compiled, &pdf_out, &opts) {
+                    Ok(pages) => eng.bus.log_stage(
+                        &jid,
+                        &b.id,
+                        "compile",
+                        "info",
+                        "compile_pdf",
+                        format!("📄 Wrote {pages} PDF pages to {}", pdf_out.display()),
+                        None,
+                    ),
+                    Err(e) => eng.bus.log_stage(
+                        &jid,
+                        &b.id,
+                        "compile",
+                        "warn",
+                        "compile_pdf_failed",
+                        format!("⚠️ PDF output failed: {e}"),
+                        None,
+                    ),
+                };
+            }
             eng.bus.log_stage(
                 &jid,
                 &b.id,
@@ -3003,7 +3292,11 @@ impl JobEngine {
         Ok(info)
     }
 
-    pub fn submit_compile_epub(&self, book_id_or_path: String) -> Result<JobInfo> {
+    pub fn submit_compile_epub(
+        &self,
+        book_id_or_path: String,
+        pdf_after_epub: bool,
+    ) -> Result<JobInfo> {
         let book = self
             .db
             .get_book(&book_id_or_path)?
@@ -3034,7 +3327,10 @@ impl JobEngine {
         let jid = job_id.clone();
         let total = chapters.len();
         tokio::spawn(async move {
-            let res = match engine.compile_book_output_inline(&jid, &book, &cancel).await {
+            let res = match engine
+                .compile_book_output_inline(&jid, &book, &cancel, pdf_after_epub)
+                .await
+            {
                 Ok(path) => {
                     engine.update_job_progress(
                         &jid,
@@ -3190,101 +3486,6 @@ impl JobEngine {
             engine.finish_job(&job_id, res);
         });
         Ok(info)
-    }
-
-    /// Translate a single snippet of text directly using full key-pool & retry routing.
-    pub async fn translate_direct_text(
-        &self,
-        text: &str,
-        system_override: Option<&str>,
-    ) -> Result<CompletionResponse> {
-        let model_spec = self
-            .config
-            .get_str("model")
-            .unwrap_or_else(|| "gpt-4o".into());
-        let (manifest, model_id) = {
-            let reg = self.providers.lock().unwrap();
-            let (m, id) = reg.resolve_model(&model_spec);
-            (m.clone(), id)
-        };
-        let target_lang = self
-            .config
-            .get_str("output_language")
-            .unwrap_or_else(|| "English".into());
-        let disable_thinking = self
-            .config
-            .get_bool_any(&["direct_text_disable_thinking"], false);
-        let (reasoning_effort, thinking_budget) = if disable_thinking {
-            (None, None)
-        } else {
-            resolve_thinking_params(&self.config, &manifest.id)
-        };
-        let base_override = if self
-            .config
-            .get_bool_any(&["use_custom_openai_endpoint"], false)
-        {
-            self.config
-                .get_str_any(&["openai_base_url", "custom_endpoint"])
-        } else {
-            None
-        };
-        let system_prompt = system_override
-            .filter(|s| !s.trim().is_empty())
-            .map(String::from)
-            .or_else(|| self.config.get_str("system_prompt"))
-            .unwrap_or_else(|| {
-                format!("You are a literary translator. Translate accurately into natural {target_lang}.")
-            });
-        let req = CompletionRequest {
-            model: model_id,
-            base_url_override: base_override,
-            system_prompt,
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                content: text.to_string(),
-            }],
-            temperature: self
-                .config
-                .get("translation_temperature")
-                .ok()
-                .flatten()
-                .and_then(|v| v.as_f64())
-                .map(|f| f as f32),
-            max_tokens: {
-                let v = self.config.get_u64_any(&["max_output_tokens"], 0);
-                (v > 0).then_some(v as u32)
-            },
-            reasoning_effort,
-            thinking_budget,
-            ..Default::default()
-        };
-        let rotators = build_context_rotators(
-            &self.config,
-            &self.providers,
-            KeyContext::DirectText,
-            &model_spec,
-        );
-        let cancel = CancellationToken::new();
-        let res = dispatch_completion(DispatchContext {
-            config: &self.config,
-            providers: &self.providers,
-            rotators: &rotators,
-            default_model_spec: &model_spec,
-            base_req: &req,
-            max_retries: 2,
-            cancel: &cancel,
-            bus: Some(&self.bus),
-            job_id: "direct_text",
-            book_id: "",
-            stage: "translate",
-            tag: "Direct Text",
-            chapter_key: "direct_text",
-            allow_streaming: true,
-            check_refusals: true,
-            retry_truncated: false,
-        })
-        .await?;
-        Ok(res.response)
     }
 
     pub fn submit_async_batch_job(&self, book_id_or_path: String) -> Result<JobInfo> {
@@ -3450,6 +3651,93 @@ impl JobEngine {
         Ok(info)
     }
 
+    /// Translate the images of one chapter's HTML when image translation is on
+    /// (`enable_image_translation`). Returns the HTML and how many images got a translation.
+    async fn translate_html_images(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        chapter_href: &str,
+        title: &str,
+        html: &str,
+        cancel: &CancellationToken,
+    ) -> (String, usize) {
+        let img_settings = crate::image_translate::ImageSettings::load(&self.config);
+        if !img_settings.enabled || !html.to_ascii_lowercase().contains("<img") {
+            return (html.to_string(), 0);
+        }
+        let settings = crate::manga_settings::MangaSettings::load(&self.config);
+        let model_spec = self.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
+        let rotators = build_context_rotators(&self.config, &self.providers, KeyContext::Translation, &model_spec);
+        let models = crate::manga_vision::MangaModels::default();
+        let env = crate::manga_pipeline::PageEnv {
+            config: &self.config,
+            providers: &self.providers,
+            rotators: &rotators,
+            bus: &self.bus,
+            cancel,
+            glossary: &self.glossary,
+            job_id,
+            book_id: &book.id,
+            model_spec: &model_spec,
+            data_dir: self.data_dir.as_path(),
+            models: &models,
+            settings: &settings,
+        };
+        let source = PathBuf::from(&book.source_path);
+        let href = chapter_href.to_string();
+        let read = move |src: &str| -> Option<Vec<u8>> {
+            let entry = crate::image_translate::resolve_epub_ref(&href, src)?;
+            read_epub_entry_bytes(&source, &entry).ok()
+        };
+        match crate::image_translate::translate_chapter_images(&env, &img_settings, html, title, read).await {
+            Ok((out, n)) => {
+                if n > 0 {
+                    self.bus.log_stage(
+                        job_id,
+                        &book.id,
+                        "translate",
+                        "info",
+                        "image_translated",
+                        format!("🖼️ {title}: translated {n} image(s)"),
+                        None,
+                    );
+                }
+                (out, n)
+            }
+            Err(e) => {
+                self.bus.log_stage(job_id, &book.id, "translate", "error", "image_error", format!("❌ {title}: image translation failed: {e}"), None);
+                (html.to_string(), 0)
+            }
+        }
+    }
+
+    /// Everything a manga run shares between pages: settings, the model, key rotators, the glossary book
+    /// and the local models that are installed.
+    fn manga_context(
+        &self,
+        folder: &str,
+    ) -> (
+        crate::manga_settings::MangaSettings,
+        String,
+        crate::dispatch::ContextRotators,
+        String,
+        crate::manga_vision::MangaModels,
+    ) {
+        let settings = crate::manga_settings::MangaSettings::load(&self.config);
+        let model_spec = self.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
+        let rotators = build_context_rotators(&self.config, &self.providers, KeyContext::Translation, &model_spec);
+        let book_id = self
+            .db
+            .get_book(folder)
+            .ok()
+            .flatten()
+            .map(|b| b.id)
+            .unwrap_or_else(|| "global".to_string());
+        let models = crate::manga_pipeline::load_models(&self.data_dir, &settings);
+        (settings, model_spec, rotators, book_id, models)
+    }
+
     pub fn submit_manga_job(&self, folder: String) -> Result<JobInfo> {
         let pages = crate::manga::discover_manga_pages(Path::new(&folder))?;
         if pages.is_empty() {
@@ -3482,54 +3770,44 @@ impl JobEngine {
         let jid = job_id.clone();
         tokio::spawn(async move {
             let res: Result<()> = async {
-                let model_spec = engine.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
-                let rotators = build_context_rotators(
-                    &engine.config,
-                    &engine.providers,
-                    KeyContext::Translation,
-                    &model_spec,
-                );
-                let picked_entry = match rotators.primary.pick_for(Some(KeyContext::Translation), &std::collections::HashSet::new()) {
-                    glossarion_providers::PoolPick::Ready(e) => Some(e),
-                    _ => None,
-                };
-                let (manifest, model_id, api_key) = {
-                    let reg = engine.providers.lock().unwrap();
-                    if let Some(entry) = picked_entry {
-                        let (m, id) = reg.resolve_for_key(&entry.provider, &entry.model, &model_spec);
-                        (m.clone(), id, entry.api_key)
-                    } else {
-                        let (m, id) = reg.resolve_model(&model_spec);
-                        let key = resolve_api_key_for_provider(&engine.config, &m.id);
-                        (m.clone(), id, key)
-                    }
-                };
+                let (settings, model_spec, rotators, book_id, models) = engine.manga_context(&folder);
+                for note in &models.notes {
+                    engine.bus.log_stage(&jid, &book_id, "translate", "warn", "manga_models", format!("⚠️ {note}"), None);
+                }
+                let python_only = crate::manga_settings::changed_python_only_settings(&engine.config);
+                if !python_only.is_empty() {
+                    engine.bus.log_stage(
+                        &jid,
+                        &book_id,
+                        "translate",
+                        "info",
+                        "manga_python_only",
+                        format!(
+                            "ℹ️ These manga settings only apply to the Python app and are ignored here: {}",
+                            python_only.join(", ")
+                        ),
+                        None,
+                    );
+                }
                 let pages_root = pages
                     .first()
                     .and_then(|p| p.parent())
                     .unwrap_or_else(|| Path::new(&folder));
                 let out_dir = pages_root.join("translated");
                 std::fs::create_dir_all(&out_dir)?;
-
-                // Inject active book/global glossary terms into manga prompts for name consistency
-                let extra_glossary = {
-                    let mut terms = engine
-                        .db
-                        .get_book(&folder)
-                        .ok()
-                        .flatten()
-                        .and_then(|b| engine.glossary.list(&b.id).ok())
-                        .unwrap_or_default();
-                    if terms.is_empty() {
-                        terms = engine.glossary.list("global").unwrap_or_default();
-                    }
-                    terms
-                        .into_iter()
-                        .filter(|t| t.auto_inject && !t.source.trim().is_empty() && !t.translation.trim().is_empty())
-                        .take(60)
-                        .map(|t| format!("{} -> {}", t.source.trim(), t.translation.trim()))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                let env = crate::manga_pipeline::PageEnv {
+                    config: &engine.config,
+                    providers: &engine.providers,
+                    rotators: &rotators,
+                    bus: &engine.bus,
+                    cancel: &cancel,
+                    glossary: &engine.glossary,
+                    job_id: &jid,
+                    book_id: &book_id,
+                    model_spec: &model_spec,
+                    data_dir: engine.data_dir.as_path(),
+                    models: &models,
+                    settings: &settings,
                 };
 
                 let mut failed_pages = 0usize;
@@ -3538,37 +3816,37 @@ impl JobEngine {
                         break;
                     }
                     let name = page.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    engine.bus.log_stage(&jid, "", "translate", "info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, pages.len()), None);
-                    match crate::manga::translate_manga_page_structured(&manifest, &model_id, &api_key, page, &extra_glossary).await {
-                        Ok(parsed) => {
+                    engine.bus.log_stage(&jid, &book_id, "translate", "info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, pages.len()), None);
+                    match crate::manga_pipeline::translate_page(&env, page, &out_dir).await {
+                        Ok(outcome) => {
+                            let parsed = outcome.translation;
                             let _ = crate::manga::save_page_translation(
                                 page,
                                 &parsed.text,
                                 if parsed.bubbles.is_empty() { None } else { Some(&parsed.bubbles) },
                             );
+                            if let Some(img) = &outcome.output_image {
+                                engine.push_job_output(&jid, img.to_string_lossy().into_owned());
+                            }
                             engine.bus.log_stage(
                                 &jid,
-                                "",
+                                &book_id,
                                 "translate",
                                 "info",
                                 "manga_done",
                                 format!(
-                                    "✅ [{}/{}] {name} translated ({} chars{})",
+                                    "✅ [{}/{}] {name} translated ({} bubbles{})",
                                     idx + 1,
                                     pages.len(),
-                                    parsed.text.chars().count(),
-                                    if parsed.bubbles.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(", {} bubbles", parsed.bubbles.len())
-                                    }
+                                    parsed.bubbles.len(),
+                                    if outcome.output_image.is_some() { ", image saved" } else { ", no text found" }
                                 ),
                                 None,
                             );
                         }
                         Err(e) => {
                             failed_pages += 1;
-                            engine.bus.log_stage(&jid, "", "translate", "error", "manga_error", format!("❌ {name} failed: {e}"), None);
+                            engine.bus.log_stage(&jid, &book_id, "translate", "error", "manga_error", format!("❌ {name} failed: {e}"), None);
                         }
                     }
                     let done = idx + 1;
@@ -3587,65 +3865,35 @@ impl JobEngine {
         Ok(info)
     }
 
-    /// Translate a single manga image page on demand using the active translation provider/key pool
-    /// and persist its `.txt`/`.json` output alongside the page.
+    /// Translate a single manga image page on demand with the whole pipeline (detect, read, translate,
+    /// clean, typeset) and persist its `.txt`/`.json` output and translated image next to the page.
     pub async fn translate_single_manga_page(
         &self,
         page_path: &Path,
         folder_hint: &str,
     ) -> Result<crate::manga::MangaPageTranslation> {
-        let model_spec = self.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
-        let rotators = build_context_rotators(
-            &self.config,
-            &self.providers,
-            KeyContext::Translation,
-            &model_spec,
-        );
-        let picked_entry = match rotators
-            .primary
-            .pick_for(Some(KeyContext::Translation), &std::collections::HashSet::new())
-        {
-            glossarion_providers::PoolPick::Ready(e) => Some(e),
-            _ => None,
+        let (settings, model_spec, rotators, book_id, models) = self.manga_context(folder_hint);
+        let cancel = CancellationToken::new();
+        let out_dir = page_path
+            .parent()
+            .map(|p| p.join("translated"))
+            .unwrap_or_else(|| PathBuf::from("translated"));
+        let env = crate::manga_pipeline::PageEnv {
+            config: &self.config,
+            providers: &self.providers,
+            rotators: &rotators,
+            bus: &self.bus,
+            cancel: &cancel,
+            glossary: &self.glossary,
+            job_id: "manga-page",
+            book_id: &book_id,
+            model_spec: &model_spec,
+            data_dir: self.data_dir.as_path(),
+            models: &models,
+            settings: &settings,
         };
-        let (manifest, model_id, api_key) = {
-            let reg = self.providers.lock().unwrap();
-            if let Some(entry) = picked_entry {
-                let (m, id) = reg.resolve_for_key(&entry.provider, &entry.model, &model_spec);
-                (m.clone(), id, entry.api_key)
-            } else {
-                let (m, id) = reg.resolve_model(&model_spec);
-                let key = resolve_api_key_for_provider(&self.config, &m.id);
-                (m.clone(), id, key)
-            }
-        };
-        let extra_glossary = {
-            let mut terms = self
-                .db
-                .get_book(folder_hint)
-                .ok()
-                .flatten()
-                .and_then(|b| self.glossary.list(&b.id).ok())
-                .unwrap_or_default();
-            if terms.is_empty() {
-                terms = self.glossary.list("global").unwrap_or_default();
-            }
-            terms
-                .into_iter()
-                .filter(|t| t.auto_inject && !t.source.trim().is_empty() && !t.translation.trim().is_empty())
-                .take(60)
-                .map(|t| format!("{} -> {}", t.source.trim(), t.translation.trim()))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let parsed = crate::manga::translate_manga_page_structured(
-            &manifest,
-            &model_id,
-            &api_key,
-            page_path,
-            &extra_glossary,
-        )
-        .await?;
+        let outcome = crate::manga_pipeline::translate_page(&env, page_path, &out_dir).await?;
+        let parsed = outcome.translation;
         crate::manga::save_page_translation(
             page_path,
             &parsed.text,
@@ -3698,6 +3946,29 @@ impl JobEngine {
                 let out_dir = Path::new(&folder).join("translated_data");
                 std::fs::create_dir_all(&out_dir)?;
 
+                // Target language, prompt, temperature, token limits and glossary come from the same
+                // settings as the book translator.
+                let language = engine.config.get_str("output_language").unwrap_or_else(|| "English".into());
+                let base_prompt = engine
+                    .config
+                    .get_str("system_prompt")
+                    .unwrap_or_default()
+                    .replace("{language}", &language)
+                    .replace("{target_lang}", &language);
+                let temperature = engine.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+                let max_out = engine.config.get_u64_any(&["max_output_tokens"], 8192) as usize;
+                let compression = engine.config.get_f64_any(&["compression_factor"], 1.0).max(0.1);
+                let budget = ((max_out as f64 / compression) as usize).clamp(500, 60_000);
+                let glossary_book = engine
+                    .db
+                    .get_book(&folder)
+                    .ok()
+                    .flatten()
+                    .map(|b| b.id)
+                    .unwrap_or_else(|| "global".to_string());
+                let use_glossary = !engine.config.get_bool_any(&["rpgmaker_no_glossary", "no_glossary"], false);
+
+                let mut failed_files = 0usize;
                 for (idx, file) in files.iter().enumerate() {
                     if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
                         break;
@@ -3710,33 +3981,52 @@ impl JobEngine {
                         let _ = std::fs::write(out_dir.join(&name), raw);
                         continue;
                     }
+                    let texts: Vec<String> = slots.iter().map(|s| s.original.clone()).collect();
+                    let keys: Vec<String> = slots.iter().map(|s| s.id.clone()).collect();
+                    let groups = crate::rpg_translate::build_chunks(&texts, budget, |t| count_tokens(t) as usize);
                     let mut translated_map = std::collections::HashMap::new();
-                    for chunk in slots.chunks(40) {
+                    let mut chunk_failures = 0usize;
+                    for group in groups {
                         if cancel.is_cancelled() {
                             break;
                         }
-                        let mut payload = serde_json::Map::new();
-                        for s in chunk {
-                            payload.insert(s.id.clone(), json!(s.original));
+                        let chunk_keys: Vec<String> = group.iter().map(|&i| keys[i].clone()).collect();
+                        let chunk_texts: Vec<String> = group.iter().map(|&i| texts[i].clone()).collect();
+                        let chunk = crate::rpg_translate::format_chunk(chunk_keys, &chunk_texts);
+                        if chunk.prompt.trim().is_empty() {
+                            translated_map.extend(crate::rpg_translate::parse_chunk("", &chunk));
+                            continue;
+                        }
+                        let mut system = base_prompt.clone();
+                        if use_glossary {
+                            if let Ok(inj) = engine.glossary.format_glossary_prompt(
+                                &glossary_book,
+                                &chunk_texts.join("\n"),
+                                None,
+                                12_000,
+                                true,
+                            ) {
+                                system.push_str(&inj.prompt_block);
+                            }
                         }
                         let req = CompletionRequest {
                             model: model_spec.clone(),
-                            system_prompt: "You are an expert RPG game translator. Translate every JSON string value into natural English. Preserve escape codes like \\N[1], \\C[2], \\V[3]. Return ONLY valid JSON with identical keys.".into(),
+                            system_prompt: system,
                             messages: vec![ChatMessage {
                                 role: "user".into(),
-                                content: Value::Object(payload).to_string(),
+                                content: chunk.prompt.clone(),
                             }],
-                            temperature: Some(0.2),
-                            max_tokens: Some(4096),
+                            temperature: Some(temperature),
+                            max_tokens: if max_out > 0 { Some(max_out as u32) } else { None },
                             ..Default::default()
                         };
-                        if let Ok(res) = dispatch_completion(DispatchContext {
+                        match dispatch_completion(DispatchContext {
                             config: &engine.config,
                             providers: &engine.providers,
                             rotators: &rotators,
                             default_model_spec: &model_spec,
                             base_req: &req,
-                            max_retries: 2,
+                            max_retries: 3,
                             cancel: &cancel,
                             bus: Some(&engine.bus),
                             job_id: &jid,
@@ -3745,26 +4035,30 @@ impl JobEngine {
                             tag: &name,
                             chapter_key: &name,
                             allow_streaming: false,
-                            check_refusals: false,
-                            retry_truncated: false,
+                            check_refusals: true,
+                            retry_truncated: true,
                         })
                         .await
                         {
-                            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(res.response.text.trim()) {
-                                for (k, v) in obj {
-                                    if let Some(s) = v.as_str() {
-                                        translated_map.insert(k, s.to_string());
-                                    }
-                                }
+                            Ok(res) => {
+                                let reply = glossarion_providers::adapter::strip_thinking_tags(&res.response.text);
+                                translated_map.extend(crate::rpg_translate::parse_chunk(&reply, &chunk));
+                            }
+                            Err(e) => {
+                                chunk_failures += 1;
+                                engine.bus.log_stage(&jid, "", "translate", "error", "rpg_error", format!("❌ {name}: request failed: {e}"), None);
                             }
                         }
+                    }
+                    if chunk_failures > 0 {
+                        failed_files += 1;
                     }
                     let applied = crate::rpgmaker::apply_rpg_translations(&mut doc, &translated_map);
                     let _ = atomic_write(&out_dir.join(&name), serde_json::to_string_pretty(&doc)?);
                     engine.bus.log_stage(&jid, "", "translate", "info", "rpg_done", format!("💾 [{}/{}] Saved {name} ({applied}/{} strings)", idx + 1, files.len(), slots.len()), None);
                     let done = idx + 1;
                     let pct = (done as f64 / files.len().max(1) as f64) * 100.0;
-                    engine.update_job_progress(&jid, JobProgress { completed: done, total: files.len(), failed: 0, percent: pct, eta_seconds: None });
+                    engine.update_job_progress(&jid, JobProgress { completed: done, total: files.len(), failed: failed_files, percent: pct, eta_seconds: None });
                 }
                 Ok(())
             }

@@ -73,6 +73,11 @@ pub struct PoolKeyEntry {
     pub disabled_contexts: Vec<String>,
     #[serde(default)]
     pub request_parameters: Option<Map<String, Value>>,
+    /// disable_schedule / queue_schedule (see glossarion-providers schedule)
+    #[serde(default)]
+    pub disable_schedule: Option<Value>,
+    #[serde(default)]
+    pub queue_schedule: Option<Value>,
     #[serde(default)]
     pub times_used: u64,
     #[serde(default)]
@@ -107,7 +112,7 @@ pub struct KeyPoolsView {
     pub pools: Vec<KeyPoolInfo>,
 }
 
-/// 9 dedicated key pools matching Legacy Glossarion's context-routed architecture.
+/// 11 dedicated key pools matching Legacy Glossarion's context-routed architecture.
 pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
     (
         "multi",
@@ -152,6 +157,13 @@ pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
         "use_qa_scan_keys",
     ),
     (
+        "ai_truncation_detection",
+        "AI Truncation Detection Pool",
+        "Dedicated keys for the QA Scanner's AI truncation detection and AI image review (falls back to the QA Scan pool, then the primary pool).",
+        "ai_truncation_detection_keys",
+        "use_ai_truncation_detection_keys",
+    ),
+    (
         "metadata",
         "Metadata & Title Pool",
         "Dedicated keys for book title, synopsis, and tag translation.",
@@ -171,6 +183,13 @@ pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
         "Dedicated high-output-limit keys used automatically when a response is truncated (finish_reason=length).",
         "truncation_retry_keys",
         "use_truncation_retry_keys",
+    ),
+    (
+        "inpainter",
+        "Image Gen / Edit Pool",
+        "Dedicated keys for image generation / image edit requests (manga cleaning through an image-edit model, image output mode).",
+        "inpainter_keys",
+        "use_inpainter_keys",
     ),
 ];
 
@@ -716,6 +735,8 @@ pub fn list_key_pools(cfg: &ConfigStore) -> Result<KeyPoolsView> {
                         .get("request_parameters")
                         .and_then(|v| v.as_object())
                         .cloned(),
+                    disable_schedule: item.get("disable_schedule").filter(|v| v.is_object()).cloned(),
+                    queue_schedule: item.get("queue_schedule").filter(|v| v.is_object()).cloned(),
                     times_used: item.get("times_used").and_then(|v| v.as_u64()).unwrap_or(0),
                     last_test_ok: item.get("last_test_ok").and_then(|v| v.as_bool()),
                     last_test_message: item
@@ -865,6 +886,11 @@ pub fn add_pool_key(
     {
         entry.insert("request_parameters".into(), Value::Object(rp.clone()));
     }
+    for field in ["disable_schedule", "queue_schedule"] {
+        if let Some(s) = payload.get(field).filter(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false)) {
+            entry.insert(field.into(), s.clone());
+        }
+    }
     arr.push(Value::Object(entry));
     let mut updates = Map::new();
     updates.insert(cfg_key.into(), Value::Array(arr));
@@ -907,6 +933,8 @@ pub struct RawPoolEntry {
     pub api_call_delay_max_ms: u64,
     pub disabled_contexts: Vec<String>,
     pub request_parameters: Option<Map<String, Value>>,
+    pub disable_schedule: Option<Value>,
+    pub queue_schedule: Option<Value>,
 }
 
 fn parse_raw_entry(item: &Value, default_name: &str) -> RawPoolEntry {
@@ -993,6 +1021,8 @@ fn parse_raw_entry(item: &Value, default_name: &str) -> RawPoolEntry {
             .get("request_parameters")
             .and_then(|v| v.as_object())
             .cloned(),
+        disable_schedule: item.get("disable_schedule").filter(|v| v.is_object()).cloned(),
+        queue_schedule: item.get("queue_schedule").filter(|v| v.is_object()).cloned(),
     }
 }
 

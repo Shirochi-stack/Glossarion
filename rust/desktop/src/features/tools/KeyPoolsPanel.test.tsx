@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Api, KeyPoolsView } from "../../lib/api";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
-import { KeyPoolsPanel } from "./KeyPoolsPanel";
+import { KeyPoolsPanel, isKeylessProviderId } from "./KeyPoolsPanel";
 
 function makePoolsView(): KeyPoolsView {
   return {
@@ -169,5 +169,63 @@ describe("KeyPoolsPanel", () => {
     expect((moveDownBtn as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(moveDownBtn);
     await waitFor(() => expect(reorderPoolKey).toHaveBeenCalledWith("multi", 0, 1));
+  });
+
+  it("lists the API providers and requires a key for Mistral but not for numbered sign-ins", async () => {
+    const view = makePoolsView();
+    const addPoolKey = vi.fn(async () => view);
+    const api = {
+      keyPools: vi.fn(async () => view),
+      providers: vi.fn(async () => ({
+        providers: [
+          { id: "mistral", name: "Mistral", adapter: "openai_compatible", base_url: "https://api.mistral.ai/v1", default_models: ["mistral-large-2512"], requires_api_key: true },
+          { id: "groq", name: "Groq", adapter: "openai_compatible", base_url: "https://api.groq.com/openai/v1", default_models: [], requires_api_key: true },
+          { id: "authgpt2", name: "ChatGPT #2", adapter: "authgpt", base_url: "", default_models: [], requires_api_key: false, account_of: "authgpt", account_number: 2 },
+        ],
+      })),
+      toggleKeyPool: vi.fn(async () => view),
+      addPoolKey,
+      updatePoolKey: vi.fn(async () => view),
+      deletePoolKey: vi.fn(async () => view),
+      reorderPoolKey: vi.fn(async () => view),
+      testApiKey: vi.fn(async () => ({ ok: true, message: "OK", latency_ms: 10 })),
+      exportKeyPools: vi.fn(async () => ({ pools: {} })),
+      importKeyPools: vi.fn(async () => view),
+      patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })),
+    } as unknown as Api;
+    useWorkspace.setState({ api, modelItems: [] });
+    useSettings.setState({ api });
+
+    render(<KeyPoolsPanel />);
+    await waitFor(() => expect(screen.getByText("Primary Key")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Add Key/ }));
+    fireEvent.click(screen.getByLabelText("Provider"));
+    expect(screen.getByText(/Mistral/)).toBeTruthy();
+    expect(screen.getByText(/Groq/)).toBeTruthy();
+
+    // A keyed provider cannot be saved without a key.
+    fireEvent.click(screen.getByText(/Mistral/));
+    fireEvent.click(screen.getByRole("button", { name: "Save Key" }));
+    expect(addPoolKey).not.toHaveBeenCalled();
+
+    // A numbered ChatGPT sign-in is keyless.
+    fireEvent.click(screen.getByLabelText("Provider"));
+    fireEvent.click(screen.getByText(/ChatGPT #2/));
+    fireEvent.click(screen.getByRole("button", { name: "Save Key" }));
+    await waitFor(() =>
+      expect(addPoolKey).toHaveBeenCalledWith(
+        "multi",
+        expect.objectContaining({ provider: "authgpt2", api_key: "" }),
+      ),
+    );
+  });
+
+  it("knows which provider ids need no key", () => {
+    for (const id of ["ollama", "lmstudio", "local", "ollamapull", "koboldpull", "ocz", "vertex", "authgpt2", "AuthCd3"]) {
+      expect(isKeylessProviderId(id), id).toBe(true);
+    }
+    for (const id of ["mistral", "groq", "deepl", "authgpt0", "authgpt2x", "authgem2"]) {
+      expect(isKeylessProviderId(id), id).toBe(false);
+    }
   });
 });

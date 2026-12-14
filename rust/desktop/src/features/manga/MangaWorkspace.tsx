@@ -6,9 +6,19 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import type { MangaModelsView, MangaPagesData } from "../../lib/api";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
+import { MangaDepsGate } from "./MangaDepsGate";
 import { useWorkspace } from "../../state/workspace";
 
+/** The Manga tab: the studio, or the dependency download screen until ONNX Runtime and the models are installed. */
 export function MangaWorkspace() {
+  return (
+    <MangaDepsGate>
+      <MangaStudio />
+    </MangaDepsGate>
+  );
+}
+
+function MangaStudio() {
   const { api, books, activeBookPath, currentJob, runJob, importPickedFiles } = useWorkspace(
     useShallow((s) => ({
       api: s.api,
@@ -31,6 +41,7 @@ export function MangaWorkspace() {
   const [saving, setSaving] = useState(false);
   const [translatingPage, setTranslatingPage] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [showTranslated, setShowTranslated] = useState(true);
 
   const activeTarget = useMemo(() => {
     const found = books.find(
@@ -70,7 +81,8 @@ export function MangaWorkspace() {
   }, [api, modelsOpen]);
 
   const page = data?.pages[selectedIdx];
-  const imgUrl = page && api ? api.assetUrl(`/api/manga/image?path=${encodeURIComponent(page.path)}`) : null;
+  const shownPath = page ? (showTranslated && page.translated_image ? page.translated_image : page.path) : null;
+  const imgUrl = shownPath && api ? api.assetUrl(`/api/manga/image?path=${encodeURIComponent(shownPath)}`) : null;
 
   useEffect(() => {
     setDraftText(page?.translation ?? "");
@@ -334,7 +346,18 @@ export function MangaWorkspace() {
         <div className="relative flex min-w-0 flex-1 flex-col bg-field/50">
           {page && (
             <div className="flex items-center justify-between border-b border-hairline bg-card/60 px-4 py-1.5 text-[12px] text-muted">
-              <span className="truncate font-mono text-[11.5px] text-fg">{page.name}</span>
+              <span className="flex min-w-0 items-center gap-2">
+                <span className="truncate font-mono text-[11.5px] text-fg">{page.name}</span>
+                {page.translated_image && (
+                  <button
+                    type="button"
+                    onClick={() => setShowTranslated((v) => !v)}
+                    className="rounded-[6px] border border-hairline bg-field px-2 py-0.5 text-[11px] text-fg hover:bg-card-hover"
+                  >
+                    {showTranslated ? "Show original" : "Show translated"}
+                  </button>
+                )}
+              </span>
               <div className="flex items-center gap-1 tabular-nums">
                 <button
                   type="button"

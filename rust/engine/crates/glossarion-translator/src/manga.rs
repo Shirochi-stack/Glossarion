@@ -1,17 +1,11 @@
-//! Native Vision-LLM Manga Page Translator.
-//! Scans manga image folders, encodes pages to base64, and calls OpenAI / Anthropic / Gemini
-//! multimodal vision endpoints to extract & translate dialogue bubbles cleanly.
+//! Manga page files, local model downloads and the structured translation output of a page.
+//! The page pipeline itself (detection, OCR, translation, cleaning, typesetting) is in `manga_pipeline`.
 
 use anyhow::{anyhow, Result};
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use glossarion_providers::{
-    adapter::{shared_http_client, strip_thinking_tags},
-    AdapterKind, ProviderManifest,
-};
+use glossarion_providers::adapter::strip_thinking_tags;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MangaModelInfo {
     pub id: String,
@@ -26,91 +20,197 @@ pub struct MangaModelInfo {
     pub path: String,
 }
 
-const MANGA_MODEL_CATALOG: &[(&str, &str, &str, &str, &str, u32, &str)] = &[
-    (
-        "rtdetr_bubble_v1",
-        "RT-DETR Speech Bubble Detector",
-        "detector",
-        "Detects manga speech bubbles and narration boxes (ONNX).",
-        "rtdetr_bubble_v1.onnx",
-        38,
-        "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector.onnx",
-    ),
-    (
-        "lama_inpaint_fp16",
-        "LaMa Text Inpainter (FP16)",
-        "inpaint",
-        "Erases original Japanese/Korean/Chinese text cleanly inside bubbles (ONNX).",
-        "lama_fp16.onnx",
-        98,
-        "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
-    ),
-    (
-        "manga_ocr_onnx",
-        "MangaOCR Local Vision Model",
-        "ocr",
-        "Optional offline Japanese manga OCR model (ONNX).",
-        "manga_ocr.onnx",
-        175,
-        "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/encoder_model.onnx",
-    ),
+/// One downloadable file of a local model, with its size and the SHA-256 Hugging Face publishes for
+/// it (LFS object id; empty for small non-LFS files).
+struct ModelFile {
+    filename: &'static str,
+    url: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
+struct ModelSpec {
+    id: &'static str,
+    name: &'static str,
+    role: &'static str,
+    description: &'static str,
+    approx_mb: u32,
+    files: &'static [ModelFile],
+}
+
+const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
+    ModelSpec {
+        id: "rtdetr_bubble_v1",
+        name: "RT-DETR Speech Bubble Detector",
+        role: "detector",
+        description: "Detects manga speech bubbles, text bubbles and free text (ONNX).",
+        approx_mb: 161,
+        files: &[ModelFile {
+            filename: "rtdetr_bubble_v1.onnx",
+            url: "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector.onnx",
+            size: 168_481_531,
+            sha256: "065744e91c0594ad8663aa8b870ce3fb27222942eded5a3cc388ce23421bd195",
+        }],
+    },
+    ModelSpec {
+        id: "lama_manga_onnx",
+        name: "LaMa Manga Inpainter (anime / manga)",
+        role: "inpaint",
+        description: "Erases the original text and redraws the bubble or art behind it (ONNX, any size). Used for the anime / manga cleaning method.",
+        approx_mb: 197,
+        files: &[ModelFile {
+            filename: "lama-manga-dynamic.onnx",
+            url: "https://huggingface.co/ogkalu/lama-manga-onnx-dynamic/resolve/main/lama-manga-dynamic.onnx",
+            size: 206_291_843,
+            sha256: "de31ffa5ba26916b8ea35319f6c12151ff9654d4261bccf0583a69bb095315f9",
+        }],
+    },
+    ModelSpec {
+        id: "lama_inpaint_fp16",
+        name: "LaMa Inpainter (Carve, 512 x 512)",
+        role: "inpaint",
+        description: "General LaMa text inpainter (ONNX, fixed 512 x 512). Used for the lama cleaning method.",
+        approx_mb: 199,
+        files: &[ModelFile {
+            filename: "lama_fp32.onnx",
+            url: "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+            size: 208_044_816,
+            sha256: "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
+        }],
+    },
+    ModelSpec {
+        id: "manga_ocr_onnx",
+        name: "MangaOCR Local Model",
+        role: "ocr",
+        description: "Offline Japanese manga OCR (ONNX encoder, decoder and vocabulary). Used when the OCR provider is manga-ocr.",
+        approx_mb: 440,
+        files: &[
+            ModelFile {
+                filename: "manga_ocr_encoder.onnx",
+                url: "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/encoder_model.onnx",
+                size: 343_454_249,
+                sha256: "15fa8155fe9bc1a7d25d9bb353debaa4def033d0174e907dbd2dd6d995def85f",
+            },
+            ModelFile {
+                filename: "manga_ocr_decoder.onnx",
+                url: "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/decoder_model.onnx",
+                size: 117_480_262,
+                sha256: "ef7765261e9d1cdc34d89356986c2bbc2a082897f753a89605ae80fdfa61f5e8",
+            },
+            ModelFile {
+                filename: "manga_ocr_vocab.txt",
+                url: "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/vocab.txt",
+                size: 30_216,
+                sha256: "",
+            },
+        ],
+    },
 ];
+
+/// Files a model needs besides its main file: `(model id, file name under the models folder, url)`.
+const MANGA_MODEL_EXTRA_FILES: &[(&str, &str, &str)] = &[
+    ("manga_ocr_onnx", "manga_ocr/decoder_model.onnx", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/decoder_model.onnx"),
+    ("manga_ocr_onnx", "manga_ocr/vocab.txt", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/vocab.txt"),
+    ("manga_ocr_onnx", "manga_ocr/config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/config.json"),
+    ("manga_ocr_onnx", "manga_ocr/generation_config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/generation_config.json"),
+    ("manga_ocr_onnx", "manga_ocr/preprocessor_config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/preprocessor_config.json"),
+    ("manga_ocr_onnx", "manga_ocr/special_tokens_map.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/special_tokens_map.json"),
+    ("manga_ocr_onnx", "manga_ocr/tokenizer_config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/tokenizer_config.json"),
+];
+
+/// Every file of a model: its main file first, then its extra files, as `(file name, url)`.
+fn manga_model_files(id: &str, main_file: &str, main_url: &str) -> Vec<(String, String)> {
+    let mut files = vec![(main_file.to_string(), main_url.to_string())];
+    for (mid, name, url) in MANGA_MODEL_EXTRA_FILES {
+        if *mid == id {
+            files.push(((*name).to_string(), (*url).to_string()));
+        }
+    }
+    files
+}
 
 pub fn manga_models_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join("manga")
 }
 
+fn spec_info(dir: &Path, spec: &ModelSpec) -> MangaModelInfo {
+    let mut size_bytes = 0u64;
+    let mut installed = true;
+    for f in spec.files {
+        match std::fs::metadata(dir.join(f.filename)) {
+            Ok(m) if m.is_file() && m.len() > 0 => size_bytes += m.len(),
+            _ => installed = false,
+        }
+    }
+    let primary = &spec.files[0];
+    MangaModelInfo {
+        id: spec.id.into(),
+        name: spec.name.into(),
+        role: spec.role.into(),
+        description: spec.description.into(),
+        filename: primary.filename.into(),
+        approx_mb: spec.approx_mb,
+        url: primary.url.into(),
+        installed,
+        size_bytes,
+        path: dir.join(primary.filename).to_string_lossy().into_owned(),
+    }
+}
+
 /// List all on-demand Manga ONNX models and their local install status (0 MB until downloaded).
 pub fn list_manga_models(data_dir: &Path) -> Vec<MangaModelInfo> {
     let dir = manga_models_dir(data_dir);
-    MANGA_MODEL_CATALOG
-        .iter()
-        .map(|(id, name, role, desc, filename, approx_mb, url)| {
-            let full = dir.join(filename);
-            let meta = std::fs::metadata(&full).ok();
-            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let installed = meta.map(|m| m.is_file() && m.len() > 0).unwrap_or(false);
-            MangaModelInfo {
-                id: (*id).into(),
-                name: (*name).into(),
-                role: (*role).into(),
-                description: (*desc).into(),
-                filename: (*filename).into(),
-                approx_mb: *approx_mb,
-                url: (*url).into(),
-                installed,
-                size_bytes,
-                path: full.to_string_lossy().into_owned(),
-            }
-        })
-        .collect()
+    MANGA_MODEL_CATALOG.iter().map(|s| spec_info(&dir, s)).collect()
 }
 
-/// Download a specific on-demand Manga model atomically (`.part` -> final filename).
+/// Size of a model's missing files (a resumed `.part` file counts as not yet downloaded).
+pub fn model_download_bytes(data_dir: &Path, model_id: &str) -> u64 {
+    let Some(spec) = MANGA_MODEL_CATALOG.iter().find(|m| m.id == model_id) else {
+        return 0;
+    };
+    let dir = manga_models_dir(data_dir);
+    spec.files
+        .iter()
+        .filter(|f| !std::fs::metadata(dir.join(f.filename)).map(|m| m.len() > 0).unwrap_or(false))
+        .map(|f| f.size)
+        .sum()
+}
+
+/// Download a specific on-demand Manga model (resumable `.part` files, size and SHA-256 checked,
+/// renamed to the final name only when whole).
 pub async fn download_manga_model(data_dir: &Path, model_id: &str) -> Result<MangaModelInfo> {
+    let client = crate::manga_deps::download_client();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    download_manga_model_with(&client, data_dir, model_id, &cancel, &mut |_| {}).await
+}
+
+/// [`download_manga_model`] with a cancel token and a progress callback (bytes of this model so far).
+pub async fn download_manga_model_with(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    model_id: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+    on_bytes: &mut (dyn FnMut(u64) + Send),
+) -> Result<MangaModelInfo> {
     let spec = MANGA_MODEL_CATALOG
         .iter()
-        .find(|m| m.0 == model_id)
+        .find(|m| m.id == model_id)
         .ok_or_else(|| anyhow!("Unknown manga model '{model_id}'"))?;
     let dir = manga_models_dir(data_dir);
     std::fs::create_dir_all(&dir)?;
-    let final_path = dir.join(spec.4);
-    let part_path = dir.join(format!("{}.part", spec.4));
-
-    let client = shared_http_client();
-    let resp = client.get(spec.6).send().await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "HTTP {} downloading {} from {}",
-            resp.status(),
-            spec.1,
-            spec.6
-        ));
+    let mut done_before: u64 = 0;
+    for file in spec.files {
+        let final_path = dir.join(file.filename);
+        if std::fs::metadata(&final_path).map(|m| m.len() > 0).unwrap_or(false) {
+            continue;
+        }
+        let base = done_before;
+        let size = (file.size > 0).then_some(file.size);
+        let sha = (!file.sha256.is_empty()).then_some(file.sha256);
+        crate::manga_deps::download_verified(client, file.url, &final_path, size, sha, cancel, &mut |n| on_bytes(base + n))
+            .await?;
+        done_before += file.size;
     }
-    let bytes = resp.bytes().await?;
-    std::fs::write(&part_path, &bytes)?;
-    std::fs::rename(&part_path, &final_path)?;
-
     list_manga_models(data_dir)
         .into_iter()
         .find(|m| m.id == model_id)
@@ -121,19 +221,19 @@ pub async fn download_manga_model(data_dir: &Path, model_id: &str) -> Result<Man
 pub fn delete_manga_model(data_dir: &Path, model_id: &str) -> Result<bool> {
     let spec = MANGA_MODEL_CATALOG
         .iter()
-        .find(|m| m.0 == model_id)
+        .find(|m| m.id == model_id)
         .ok_or_else(|| anyhow!("Unknown manga model '{model_id}'"))?;
-    let path = manga_models_dir(data_dir).join(spec.4);
-    if path.is_file() {
-        std::fs::remove_file(&path)?;
-        Ok(true)
-    } else {
-        Ok(false)
+    let dir = manga_models_dir(data_dir);
+    let mut removed = false;
+    for f in spec.files {
+        let path = dir.join(f.filename);
+        if path.is_file() {
+            std::fs::remove_file(&path)?;
+            removed = true;
+        }
     }
+    Ok(removed)
 }
-
-const MANGA_SYSTEM_PROMPT: &str = "You are an expert manga translator. Read every speech bubble, narration box, and important SFX in reading order (right-to-left for manga, top-to-bottom for webtoons). Return ONLY a JSON object {\"bubbles\":[{\"speaker\":\"\",\"source\":\"original text\",\"translation\":\"natural English translation\"}]} or a clean numbered list of translated English dialogue lines if JSON is not possible.";
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MangaBubble {
     #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
@@ -457,43 +557,6 @@ pub fn parse_manga_translation_output(raw: &str) -> MangaPageTranslation {
     }
 }
 
-pub fn extract_anthropic_vision_text(val: &Value) -> String {
-    let txt = val
-        .get("content")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default();
-    strip_thinking_tags(&txt)
-}
-
-pub fn extract_gemini_vision_text(val: &Value) -> String {
-    let txt = val
-        .pointer("/candidates/0/content/parts")
-        .and_then(|v| v.as_array())
-        .map(|parts| {
-            parts
-                .iter()
-                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default();
-    strip_thinking_tags(&txt)
-}
-
-pub fn extract_openai_vision_text(val: &Value) -> String {
-    let txt = val
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    strip_thinking_tags(txt)
-}
-
 pub fn build_manga_html_export(pages: &[PathBuf]) -> String {
     let mut combined = String::from(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><title>Manga Translation</title>\
@@ -520,144 +583,6 @@ pub fn build_manga_html_export(pages: &[PathBuf]) -> String {
     }
     combined.push_str("</body></html>\n");
     combined
-}
-
-fn mime_for(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        _ => "image/jpeg",
-    }
-}
-
-/// Translate a single manga image page using a multimodal Vision LLM.
-pub async fn translate_manga_page(
-    manifest: &ProviderManifest,
-    model_id: &str,
-    api_key: &str,
-    page_path: &Path,
-    extra_glossary: &str,
-) -> Result<String> {
-    let bytes = std::fs::read(page_path)?;
-    let b64 = B64.encode(&bytes);
-    let mime = mime_for(page_path);
-    let client = shared_http_client();
-    let base = manifest.base_url.trim_end_matches('/');
-
-    let mut prompt = MANGA_SYSTEM_PROMPT.to_string();
-    if !extra_glossary.trim().is_empty() {
-        prompt.push_str("\n\nGlossary:\n");
-        prompt.push_str(extra_glossary);
-    }
-
-    match manifest.adapter {
-        AdapterKind::Anthropic => {
-            let body = json!({
-                "model": model_id,
-                "max_tokens": 2048,
-                "system": prompt,
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": { "type": "base64", "media_type": mime, "data": b64 }
-                        },
-                        { "type": "text", "text": "Translate all dialogue and narration on this page into English." }
-                    ]
-                }]
-            });
-            let resp = client
-                .post(format!("{base}/messages"))
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body)
-                .send()
-                .await?;
-            let status = resp.status();
-            let raw = resp.text().await?;
-            let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            if !status.is_success() {
-                return Err(anyhow!("HTTP {status}: {raw}"));
-            }
-            Ok(extract_anthropic_vision_text(&val))
-        }
-        AdapterKind::Gemini => {
-            let model_clean = model_id.trim_start_matches("models/");
-            let body = json!({
-                "systemInstruction": { "parts": [{ "text": prompt }] },
-                "contents": [{
-                    "role": "user",
-                    "parts": [
-                        { "inline_data": { "mime_type": mime, "data": b64 } },
-                        { "text": "Translate all dialogue and narration on this page into English." }
-                    ]
-                }]
-            });
-            let resp = client
-                .post(format!("{base}/models/{model_clean}:generateContent"))
-                .header("x-goog-api-key", api_key)
-                .json(&body)
-                .send()
-                .await?;
-            let status = resp.status();
-            let raw = resp.text().await?;
-            let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            if !status.is_success() {
-                return Err(anyhow!("HTTP {status}: {raw}"));
-            }
-            Ok(extract_gemini_vision_text(&val))
-        }
-        _ => {
-            let data_uri = format!("data:{mime};base64,{b64}");
-            let body = json!({
-                "model": model_id,
-                "messages": [
-                    { "role": "system", "content": prompt },
-                    {
-                        "role": "user",
-                        "content": [
-                            { "type": "image_url", "image_url": { "url": data_uri } },
-                            { "type": "text", "text": "Translate all dialogue and narration on this page into English." }
-                        ]
-                    }
-                ],
-                "max_tokens": 2048
-            });
-            let mut builder = client.post(format!("{base}/chat/completions")).json(&body);
-            if !api_key.is_empty() {
-                builder = builder.header(
-                    &manifest.api_key_header,
-                    format!("{}{}", manifest.api_key_prefix, api_key),
-                );
-            }
-            let resp = builder.send().await?;
-            let status = resp.status();
-            let raw = resp.text().await?;
-            let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            if !status.is_success() {
-                return Err(anyhow!("HTTP {status}: {raw}"));
-            }
-            Ok(extract_openai_vision_text(&val))
-        }
-    }
-}
-
-/// Translate a single manga page and parse structured bubbles + clean numbered script.
-pub async fn translate_manga_page_structured(
-    manifest: &ProviderManifest,
-    model_id: &str,
-    api_key: &str,
-    page_path: &Path,
-    extra_glossary: &str,
-) -> Result<MangaPageTranslation> {
-    let raw = translate_manga_page(manifest, model_id, api_key, page_path, extra_glossary).await?;
-    Ok(parse_manga_translation_output(&raw))
 }
 
 #[cfg(test)]
@@ -730,24 +655,6 @@ mod tests {
     }
 
     #[test]
-    fn extracts_vision_text_from_anthropic_gemini_and_openai_responses() {
-        let anthropic = json!({
-            "content": [{ "type": "text", "text": "<think>hmm</think>1. Hello!" }]
-        });
-        assert_eq!(extract_anthropic_vision_text(&anthropic), "1. Hello!");
-
-        let gemini = json!({
-            "candidates": [{ "content": { "parts": [{ "text": "1. Hey " }, { "text": "there!" }] } }]
-        });
-        assert_eq!(extract_gemini_vision_text(&gemini), "1. Hey there!");
-
-        let openai = json!({
-            "choices": [{ "message": { "content": "1. OpenAI bubble" } }]
-        });
-        assert_eq!(extract_openai_vision_text(&openai), "1. OpenAI bubble");
-    }
-
-    #[test]
     fn saves_reads_and_exports_manga_translations_to_html() {
         let tmp = tempfile::tempdir().unwrap();
         let p1 = tmp.path().join("01.png");
@@ -777,14 +684,14 @@ mod tests {
         assert!(html.contains("src=\"../02.png\""));
     }
 
+
     #[test]
     fn lists_and_deletes_on_demand_manga_models_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
         let initial = list_manga_models(tmp.path());
-        assert_eq!(initial.len(), 3);
+        assert_eq!(initial.len(), 4);
         assert!(initial.iter().all(|m| !m.installed && m.size_bytes == 0));
 
-        // Simulate an installed model file and verify detection + deletion
         let dir = manga_models_dir(tmp.path());
         std::fs::create_dir_all(&dir).unwrap();
         let model_file = dir.join("rtdetr_bubble_v1.onnx");
@@ -795,8 +702,29 @@ mod tests {
         assert!(det.installed);
         assert_eq!(det.size_bytes, 15);
 
+        // MangaOCR is only installed when all three files are there
+        std::fs::write(dir.join("manga_ocr_encoder.onnx"), b"e").unwrap();
+        std::fs::write(dir.join("manga_ocr_decoder.onnx"), b"d").unwrap();
+        let ocr = list_manga_models(tmp.path()).into_iter().find(|m| m.id == "manga_ocr_onnx").unwrap();
+        assert!(!ocr.installed);
+        std::fs::write(dir.join("manga_ocr_vocab.txt"), b"v").unwrap();
+        let ocr = list_manga_models(tmp.path()).into_iter().find(|m| m.id == "manga_ocr_onnx").unwrap();
+        assert!(ocr.installed);
+        assert_eq!(ocr.size_bytes, 3);
+        assert!(delete_manga_model(tmp.path(), "manga_ocr_onnx").unwrap());
+        assert!(!dir.join("manga_ocr_vocab.txt").exists());
+
         assert!(delete_manga_model(tmp.path(), "rtdetr_bubble_v1").unwrap());
         assert!(!model_file.exists());
         assert!(!delete_manga_model(tmp.path(), "rtdetr_bubble_v1").unwrap());
+    }
+
+    #[test]
+    fn model_catalog_files_match_the_vision_module() {
+        use crate::manga_vision::*;
+        let files: Vec<&str> = MANGA_MODEL_CATALOG.iter().flat_map(|s| s.files.iter().map(|f| f.filename)).collect();
+        for expected in [DETECTOR_FILE, LAMA_CARVE_FILE, LAMA_MANGA_FILE, OCR_ENCODER_FILE, OCR_DECODER_FILE, OCR_VOCAB_FILE] {
+            assert!(files.contains(&expected), "{expected} missing from the catalog");
+        }
     }
 }

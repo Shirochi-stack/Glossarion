@@ -5,18 +5,26 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 futures.workspace = true
 glossarion-core = { path = "../glossarion-core" }
 glossarion-providers = { path = "../glossarion-providers" }
 glossarion-qa = { path = "../glossarion-qa" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+# ONNX Runtime is NOT linked or bundled: load-dynamic opens the library the user downloads at runtime
+# (manga_deps.rs: deps/onnxruntime/1.22.0, the release matching this ort version's C API 22).
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar = "0.4"
 thiserror.workspace = true
 tiktoken-rs.workspace = true
 tokio.workspace = true

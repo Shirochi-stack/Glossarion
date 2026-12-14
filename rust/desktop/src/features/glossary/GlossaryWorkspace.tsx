@@ -2,13 +2,14 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
-import { Check, ChevronDown, History, MoreHorizontal, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
+import { Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
 import type { GlossaryData, GlossaryRow } from "../../lib/api";
 import { isTauri, pickGlossaryFile } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { GlossaryHistoryModal } from "./GlossaryHistoryModal";
+import { RelationsDiagramModal } from "./RelationsDiagramModal";
 
 const CATEGORY_PALETTE = [
   "bg-emerald-500/15 text-emerald-500",
@@ -77,6 +78,7 @@ export function GlossaryWorkspace() {
   const [forceRefine, setForceRefine] = useState(false);
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [relationsOpen, setRelationsOpen] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const toolsBtnRef = useRef<HTMLButtonElement>(null);
   const toolsMenuRef = useRef<HTMLDivElement>(null);
@@ -1039,6 +1041,15 @@ export function GlossaryWorkspace() {
           </button>
           <button
             type="button"
+            disabled={!activeBookPath && !data?.path}
+            onClick={() => setRelationsOpen(true)}
+            title="View the character relations and gender tracked during glossary extraction"
+            className="inline-flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
+          >
+            <Network size={12} className="text-accent" /> Relations
+          </button>
+          <button
+            type="button"
             disabled={isExtracting || ((data?.rows.length ?? 0) === 0 && (data?.extracted_chapters ?? 0) === 0)}
             onClick={() => setConfirmResetOpen(true)}
             title="Clear all glossary entries, delete glossary.csv/json, and reset chapter extraction progress to restart from Chapter 1"
@@ -1055,6 +1066,14 @@ export function GlossaryWorkspace() {
           </button>
         </div>
       </footer>
+
+      {relationsOpen && api && (
+        <RelationsDiagramModal
+          api={api}
+          bookRef={activeBookPath || data?.path || ""}
+          onClose={() => setRelationsOpen(false)}
+        />
+      )}
 
       {historyOpen && api && (
         <GlossaryHistoryModal

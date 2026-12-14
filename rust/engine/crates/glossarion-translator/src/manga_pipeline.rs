@@ -1,0 +1,925 @@
+//! The manga page pipeline, following `src/manga_translator.py`:
+//! detect speech bubbles (RT-DETR) -> read the text (MangaOCR, or a vision LLM) -> translate through the
+//! shared dispatcher (every provider, key pool, retry and fallback) -> clean the original text
+//! (LaMa) -> typeset the translation back onto the page.
+
+use crate::dispatch::{dispatch_completion, ContextRotators, DispatchContext};
+use crate::events::EventBus;
+use crate::manga::{MangaBubble, MangaPageTranslation};
+use crate::manga_render as render;
+use crate::manga_settings::{MangaSettings, OCR_UNAVAILABLE_MARKER};
+use crate::manga_vision::{
+    inpainter_candidates, Detection, Detector, Inpainter, MangaModels, MangaOcr, DETECTOR_FILE,
+    OCR_DECODER_FILE, OCR_ENCODER_FILE, OCR_VOCAB_FILE,
+};
+use anyhow::{anyhow, Result};
+use base64::Engine as _;
+use futures::StreamExt;
+use glossarion_core::config::ConfigStore;
+use glossarion_core::glossary::GlossaryStore;
+use glossarion_providers::{ChatMessage, CompletionRequest, ImageAttachment, ProviderRegistry};
+use image::{GrayImage, ImageEncoder, Luma, Rgb, RgbImage};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
+
+/// Everything a page needs from the running job. All references, so it is `Copy`.
+#[derive(Clone, Copy)]
+pub struct PageEnv<'a> {
+    pub config: &'a ConfigStore,
+    pub providers: &'a Arc<Mutex<ProviderRegistry>>,
+    pub rotators: &'a ContextRotators,
+    pub bus: &'a EventBus,
+    pub cancel: &'a CancellationToken,
+    pub glossary: &'a GlossaryStore,
+    pub job_id: &'a str,
+    pub book_id: &'a str,
+    pub model_spec: &'a str,
+    pub data_dir: &'a Path,
+    pub models: &'a MangaModels,
+    pub settings: &'a MangaSettings,
+}
+
+impl PageEnv<'_> {
+    fn log(&self, level: &str, category: &str, text: String) {
+        self.bus
+            .log_stage(self.job_id, self.book_id, "translate", level, category, text, None);
+    }
+
+    fn temperature(&self) -> Option<f32> {
+        Some(self.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32)
+    }
+
+    /// One request through the shared dispatcher.
+    pub(crate) async fn call(
+        &self,
+        stage: &str,
+        tag: &str,
+        system: &str,
+        user: &str,
+        images: Vec<ImageAttachment>,
+        max_tokens: Option<u32>,
+    ) -> Result<String> {
+        let req = CompletionRequest {
+            model: self.model_spec.to_string(),
+            system_prompt: system.to_string(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: user.to_string(),
+            }],
+            temperature: self.temperature(),
+            max_tokens,
+            images,
+            ..Default::default()
+        };
+        let res = dispatch_completion(DispatchContext {
+            config: self.config,
+            providers: self.providers,
+            rotators: self.rotators,
+            default_model_spec: self.model_spec,
+            base_req: &req,
+            max_retries: self.settings.ocr_max_retries.max(1),
+            cancel: self.cancel,
+            bus: Some(self.bus),
+            job_id: self.job_id,
+            book_id: self.book_id,
+            stage,
+            tag,
+            chapter_key: tag,
+            allow_streaming: false,
+            check_refusals: false,
+            retry_truncated: false,
+        })
+        .await?;
+        Ok(res.response.text)
+    }
+}
+
+/// `{language}` / `{target_lang}` in a prompt template become the output language.
+pub fn apply_language(prompt: &str, language: &str) -> String {
+    prompt.replace("{language}", language).replace("{target_lang}", language)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------------------------
+
+/// Load the downloaded local models the settings ask for. Missing models are not an error: the
+/// pipeline falls back to the vision LLM, and `notes` tells the job log why.
+pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
+    let mut models = MangaModels::default();
+    if data_dir.as_os_str().is_empty() {
+        models.notes.push("no data folder, local manga models are unavailable".into());
+        return models;
+    }
+    // ONNX Runtime is downloaded at runtime (Manga tab > Download dependencies), never bundled.
+    let wants_any = s.bubble_detection_enabled || !s.skip_inpainting || s.ocr_provider.to_ascii_lowercase().contains("manga");
+    if wants_any {
+        if let Err(e) = crate::manga_deps::ensure_ort(data_dir) {
+            models.notes.push(format!("local manga models are unavailable: {e}"));
+            return models;
+        }
+    }
+    let dir = crate::manga::manga_models_dir(data_dir);
+    if s.bubble_detection_enabled {
+        let custom = PathBuf::from(s.bubble_model_path.trim());
+        let path = if !s.bubble_model_path.trim().is_empty() && custom.is_file() {
+            custom
+        } else {
+            dir.join(DETECTOR_FILE)
+        };
+        if path.is_file() {
+            match Detector::load(&path) {
+                Ok(d) => models.detector = Some(Arc::new(d)),
+                Err(e) => models.notes.push(format!("bubble detector not loaded: {e}")),
+            }
+        } else {
+            models
+                .notes
+                .push("bubble detector is not installed (Manga Studio > On-Demand Models); using the whole page".into());
+        }
+    }
+    let wants_local_ocr = s.ocr_provider.to_ascii_lowercase().contains("manga");
+    if wants_local_ocr {
+        let (e, d, v) = (dir.join(OCR_ENCODER_FILE), dir.join(OCR_DECODER_FILE), dir.join(OCR_VOCAB_FILE));
+        if e.is_file() && d.is_file() && v.is_file() {
+            match MangaOcr::load(&e, &d, &v) {
+                Ok(o) => models.ocr = Some(Arc::new(o)),
+                Err(err) => models.notes.push(format!("MangaOCR not loaded: {err}")),
+            }
+        } else {
+            models
+                .notes
+                .push("MangaOCR is not installed; reading text with the vision model instead".into());
+        }
+    }
+    if !s.skip_inpainting {
+        let found = inpainter_candidates(&dir, &s.local_inpaint_method)
+            .into_iter()
+            .find(|p| p.is_file());
+        match found {
+            Some(p) => match Inpainter::load(&p) {
+                Ok(i) => models.inpainter = Some(Arc::new(i)),
+                Err(e) => models.notes.push(format!("LaMa inpainter not loaded: {e}")),
+            },
+            None => models
+                .notes
+                .push("LaMa inpainter is not installed; the text area is filled with the surrounding color".into()),
+        }
+    }
+    models
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Encode with one of png / jpeg / webp using the compression settings. Returns bytes and MIME type.
+pub fn encode_image(img: &RgbImage, format: &str, s: &MangaSettings) -> Result<(Vec<u8>, &'static str)> {
+    let (w, h) = img.dimensions();
+    let mut buf = Vec::new();
+    match format.to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => {
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, s.jpeg_quality.clamp(1, 100));
+            enc.write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)?;
+            Ok((buf, "image/jpeg"))
+        }
+        "webp" => {
+            let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut buf);
+            enc.write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)?;
+            Ok((buf, "image/webp"))
+        }
+        _ => {
+            let level = match s.png_compress_level {
+                0..=3 => image::codecs::png::CompressionType::Fast,
+                4..=7 => image::codecs::png::CompressionType::Default,
+                _ => image::codecs::png::CompressionType::Best,
+            };
+            let enc = image::codecs::png::PngEncoder::new_with_quality(
+                &mut buf,
+                level,
+                image::codecs::png::FilterType::Adaptive,
+            );
+            enc.write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)?;
+            Ok((buf, "image/png"))
+        }
+    }
+}
+
+pub fn attachment(img: &RgbImage, format: &str, s: &MangaSettings) -> Result<ImageAttachment> {
+    let (bytes, mime) = encode_image(img, format, s)?;
+    Ok(ImageAttachment {
+        mime: mime.to_string(),
+        data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+/// Format of images sent to the model: the compression format when compression is on, else PNG.
+fn request_format(s: &MangaSettings) -> &str {
+    if s.compression_enabled {
+        s.compression_format.as_str()
+    } else {
+        "png"
+    }
+}
+
+/// Shrink so neither side is above `max_dim` (0 = keep).
+pub fn limit_dimension(img: &RgbImage, max_dim: u32) -> RgbImage {
+    let (w, h) = img.dimensions();
+    let longest = w.max(h);
+    if max_dim == 0 || longest <= max_dim {
+        return img.clone();
+    }
+    let f = max_dim as f32 / longest as f32;
+    image::imageops::resize(
+        img,
+        ((w as f32 * f) as u32).max(1),
+        ((h as f32 * f) as u32).max(1),
+        image::imageops::FilterType::Triangle,
+    )
+}
+
+/// Separable max filter: grows white regions of `m` by `r` pixels.
+pub fn dilate(m: &GrayImage, r: u32) -> GrayImage {
+    if r == 0 {
+        return m.clone();
+    }
+    let (w, h) = m.dimensions();
+    let r = r as i32;
+    let mut tmp = GrayImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w as i32 {
+            let mut v = 0u8;
+            for dx in -r..=r {
+                let xx = x + dx;
+                if xx >= 0 && xx < w as i32 && m.get_pixel(xx as u32, y)[0] > 127 {
+                    v = 255;
+                    break;
+                }
+            }
+            tmp.put_pixel(x as u32, y, Luma([v]));
+        }
+    }
+    let mut out = GrayImage::new(w, h);
+    for x in 0..w {
+        for y in 0..h as i32 {
+            let mut v = 0u8;
+            for dy in -r..=r {
+                let yy = y + dy;
+                if yy >= 0 && yy < h as i32 && tmp.get_pixel(x, yy as u32)[0] > 127 {
+                    v = 255;
+                    break;
+                }
+            }
+            out.put_pixel(x, y as u32, Luma([v]));
+        }
+    }
+    out
+}
+
+fn luma(p: &Rgb<u8>) -> f32 {
+    0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
+}
+
+/// Box rectangle in whole pixels, clamped to the image: (x, y, w, h).
+fn int_rect(d: &Detection, w: u32, h: u32, pad: i32) -> (u32, u32, u32, u32) {
+    let x1 = (d.x1.floor() as i32 - pad).clamp(0, w as i32);
+    let y1 = (d.y1.floor() as i32 - pad).clamp(0, h as i32);
+    let x2 = (d.x2.ceil() as i32 + pad).clamp(0, w as i32);
+    let y2 = (d.y2.ceil() as i32 + pad).clamp(0, h as i32);
+    (x1 as u32, y1 as u32, (x2 - x1).max(0) as u32, (y2 - y1).max(0) as u32)
+}
+
+/// Mark the text pixels of one region: pixels that differ clearly from the region's median brightness
+/// (dark text on a light bubble, light text on a dark one), grown by `grow` pixels.
+pub fn text_pixels(img: &RgbImage, rect: (u32, u32, u32, u32), grow: u32, mask: &mut GrayImage) {
+    let (x, y, w, h) = rect;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let mut lumas: Vec<f32> = Vec::with_capacity((w * h) as usize);
+    for py in y..y + h {
+        for px in x..x + w {
+            lumas.push(luma(img.get_pixel(px, py)));
+        }
+    }
+    let mut sorted = lumas.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = sorted[sorted.len() / 2];
+    let mut local = GrayImage::new(w, h);
+    for py in 0..h {
+        for px in 0..w {
+            if (lumas[(py * w + px) as usize] - median).abs() > 45.0 {
+                local.put_pixel(px, py, Luma([255]));
+            }
+        }
+    }
+    let grown = dilate(&local, grow);
+    for py in 0..h {
+        for px in 0..w {
+            if grown.get_pixel(px, py)[0] > 127 {
+                mask.put_pixel(x + px, y + py, Luma([255]));
+            }
+        }
+    }
+}
+
+/// Median color of the pixels of a rect.
+fn median_color(img: &RgbImage, rect: (u32, u32, u32, u32)) -> Rgb<u8> {
+    let (x, y, w, h) = rect;
+    let mut c: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for py in y..y + h {
+        for px in x..x + w {
+            let p = img.get_pixel(px, py);
+            for i in 0..3 {
+                c[i].push(p[i]);
+            }
+        }
+    }
+    let mut out = [255u8; 3];
+    for i in 0..3 {
+        if !c[i].is_empty() {
+            c[i].sort_unstable();
+            out[i] = c[i][c[i].len() / 2];
+        }
+    }
+    Rgb(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading, ordering, parsing
+// ---------------------------------------------------------------------------------------------
+
+/// Reading order: webtoons top to bottom, manga rows top to bottom with each row right to left.
+pub fn sort_reading_order(dets: &mut [Detection], page_w: u32, page_h: u32, webtoon: bool) {
+    let band = (page_h as f32 * 0.12).max(1.0);
+    if webtoon {
+        dets.sort_by(|a, b| {
+            (a.y1, a.x1)
+                .partial_cmp(&(b.y1, b.x1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    } else {
+        let _ = page_w;
+        dets.sort_by(|a, b| {
+            let ra = (a.y1 / band).floor();
+            let rb = (b.y1 / band).floor();
+            ra.partial_cmp(&rb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.x2.partial_cmp(&a.x2).unwrap_or(std::cmp::Ordering::Equal))
+        });
+    }
+}
+
+/// Translation map from the model's reply: `{"[0] source": "translation", ...}` or `[0] translation` lines.
+pub fn parse_indexed(raw: &str, count: usize) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = vec![None; count];
+    let cleaned = glossarion_providers::adapter::strip_thinking_tags(raw);
+    let take_index = |key: &str| -> Option<usize> {
+        let t = key.trim_start();
+        let rest = t.strip_prefix('[')?;
+        let end = rest.find(']')?;
+        rest[..end].trim().parse::<usize>().ok()
+    };
+    let start = cleaned.find('{');
+    let end = cleaned.rfind('}');
+    if let (Some(a), Some(b)) = (start, end) {
+        if b > a {
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&cleaned[a..=b]) {
+                for (k, v) in obj {
+                    if let (Some(i), Some(s)) = (take_index(&k), v.as_str()) {
+                        if i < count {
+                            out[i] = Some(s.trim().to_string());
+                        }
+                    }
+                }
+                if out.iter().any(|o| o.is_some()) {
+                    return out;
+                }
+            }
+        }
+    }
+    for line in cleaned.lines() {
+        if let Some(i) = take_index(line) {
+            if i < count {
+                let rest = line.trim_start();
+                let after = rest.find(']').map(|p| &rest[p + 1..]).unwrap_or("");
+                out[i] = Some(after.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    out
+}
+
+/// True when the text is mostly Latin letters (Python's "exclude English text" check).
+pub fn mostly_english(text: &str, threshold: f32, min_chars: usize) -> bool {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.is_empty() || chars.len() < min_chars {
+        return false;
+    }
+    let latin = chars.iter().filter(|c| c.is_ascii_alphabetic()).count();
+    latin as f32 / chars.len() as f32 >= threshold
+}
+
+fn is_unavailable(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case(OCR_UNAVAILABLE_MARKER) || text.contains(OCR_UNAVAILABLE_MARKER)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Steps
+// ---------------------------------------------------------------------------------------------
+
+struct Region {
+    det: Detection,
+    source: String,
+    translation: String,
+}
+
+async fn detect(env: &PageEnv<'_>, img: &RgbImage) -> Result<Vec<Detection>> {
+    let s = env.settings;
+    let (w, h) = img.dimensions();
+    let Some(detector) = env.models.detector.clone() else {
+        return Ok(vec![Detection {
+            class_id: 1,
+            score: 1.0,
+            x1: 0.0,
+            y1: 0.0,
+            x2: w as f32,
+            y2: h as f32,
+        }]);
+    };
+    let conf = if s.rtdetr_confidence > 0.0 { s.rtdetr_confidence } else { s.bubble_confidence };
+    let (chunk, overlap) = (s.chunk_height, s.chunk_overlap);
+    let page = img.clone();
+    let mut dets = tokio::task::spawn_blocking(move || detector.detect_page(&page, conf, chunk, overlap))
+        .await
+        .map_err(|e| anyhow!("detector task failed: {e}"))??;
+    dets.retain(|d| match d.class_id {
+        0 => s.detect_empty_bubbles,
+        1 => s.detect_text_bubbles,
+        _ => s.detect_free_text,
+    });
+    dets.retain(|d| d.width() >= s.min_region_size as f32 && d.height() >= s.min_region_size as f32);
+    Ok(dets)
+}
+
+/// Read the text of every region, locally with MangaOCR or with the vision model.
+async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection]) -> Vec<String> {
+    let s = env.settings;
+    let (w, h) = img.dimensions();
+    let local = env.models.ocr.clone();
+    let format = request_format(s).to_string();
+    let ocr_prompt = apply_language(&s.ocr_prompt, &s.target_language);
+    let max_tokens = Some(s.output_token_limit(env.config).unwrap_or(8192));
+    let concurrency = if s.ocr_batch_enabled { s.ocr_max_concurrency.max(1) } else { 1 };
+    let jobs: Vec<(usize, Detection)> = dets.iter().copied().enumerate().collect();
+    let results: Vec<(usize, String)> = futures::stream::iter(jobs)
+        .map(|(i, d)| {
+            let local = local.clone();
+            let format = format.clone();
+            let ocr_prompt = ocr_prompt.clone();
+            async move {
+                if env.cancel.is_cancelled() {
+                    return (i, String::new());
+                }
+                if d.class_id == 0 {
+                    // empty bubble: no text to read
+                    return (i, String::new());
+                }
+                let pad = ((d.width().max(d.height())) * s.roi_padding_ratio) as i32;
+                let (x, y, cw, ch) = int_rect(&d, w, h, pad);
+                if cw == 0 || ch == 0 || cw * ch < s.roi_min_area_px {
+                    return (i, String::new());
+                }
+                let crop = image::imageops::crop_imm(img, x, y, cw, ch).to_image();
+                let text = if let Some(ocr) = local {
+                    let c = crop.clone();
+                    tokio::task::spawn_blocking(move || ocr.recognize(&c))
+                        .await
+                        .map_err(|e| anyhow!("OCR task failed: {e}"))
+                        .and_then(|r| r)
+                } else {
+                    let mut crop = crop;
+                    let (cw, ch) = crop.dimensions();
+                    let shortest = cw.min(ch);
+                    if shortest < s.roi_min_side_px && shortest > 0 {
+                        let f = s.roi_min_side_px as f32 / shortest as f32;
+                        crop = image::imageops::resize(
+                            &crop,
+                            (cw as f32 * f) as u32,
+                            (ch as f32 * f) as u32,
+                            image::imageops::FilterType::CatmullRom,
+                        );
+                    }
+                    let crop = limit_dimension(&crop, s.roi_max_side);
+                    match attachment(&crop, &format, s) {
+                        Ok(att) => {
+                            if s.ocr_request_delay_ms > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(s.ocr_request_delay_ms)).await;
+                            }
+                            env.call("manga_ocr", &format!("ocr-{i}"), &ocr_prompt, "Image:", vec![att], max_tokens)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                match text {
+                    Ok(t) => (i, t.trim().to_string()),
+                    Err(e) => {
+                        env.log("warn", "manga_ocr", format!("OCR of region {i} failed: {e}"));
+                        (i, String::new())
+                    }
+                }
+            }
+        })
+        .buffer_unordered(concurrency)
+        .collect()
+        .await;
+    let mut out = vec![String::new(); dets.len()];
+    for (i, t) in results {
+        out[i] = if is_unavailable(&t) { String::new() } else { t };
+    }
+    out
+}
+
+/// Translate the read texts. With full page context all segments go in one request (optionally with the
+/// page image); otherwise each segment is its own request.
+async fn translate_texts(env: &PageEnv<'_>, page: &RgbImage, texts: &[String]) -> Result<Vec<String>> {
+    let s = env.settings;
+    let max_tokens = s.output_token_limit(env.config);
+    let language = s.target_language.as_str();
+    let joined: String = texts.join("\n");
+    let glossary_block = if env.config.get_bool_any(&["manga_no_glossary", "no_glossary"], false) {
+        String::new()
+    } else {
+        env.glossary
+            .format_glossary_prompt(env.book_id, &joined, None, 12_000, true)
+            .map(|g| g.prompt_block)
+            .unwrap_or_default()
+    };
+    let main_prompt = env.config.get_str("system_prompt").unwrap_or_default();
+    if s.full_page_context {
+        let mut system = apply_language(&s.full_page_context_prompt, language);
+        if !main_prompt.trim().is_empty() {
+            system.push_str("\n\n");
+            system.push_str(&apply_language(&main_prompt, language));
+        }
+        system.push_str(&glossary_block);
+        let user = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("[{i}] {t}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let images = if s.visual_context {
+            vec![attachment(&limit_dimension(page, s.max_image_dimension), request_format(s), s)?]
+        } else {
+            Vec::new()
+        };
+        let raw = env.call("manga_translate", "page", &system, &user, images, max_tokens).await?;
+        let parsed = parse_indexed(&raw, texts.len());
+        if parsed.iter().all(|p| p.is_none()) && !texts.is_empty() {
+            return Err(anyhow!("the model's reply had no usable [index] translations"));
+        }
+        return Ok(parsed.into_iter().map(|p| p.unwrap_or_default()).collect());
+    }
+    let mut system = apply_language(&main_prompt, language);
+    system.push_str(&glossary_block);
+    let mut out = Vec::with_capacity(texts.len());
+    for (i, t) in texts.iter().enumerate() {
+        if env.cancel.is_cancelled() {
+            return Err(anyhow!("stopped"));
+        }
+        let r = env.call("manga_translate", &format!("seg-{i}"), &system, t, Vec::new(), max_tokens).await?;
+        out.push(glossarion_providers::adapter::strip_thinking_tags(&r).trim().to_string());
+    }
+    Ok(out)
+}
+
+/// Translate one piece of text with the editable `manual_edit.translate_prompt`
+/// (the "translate this text" action; thinking is disabled by `translate_this_text_disable_thinking`).
+pub async fn translate_snippet(env: &PageEnv<'_>, text: &str) -> Result<String> {
+    let s = env.settings;
+    let template = if s.translate_prompt.trim().is_empty() {
+        crate::manga_settings::DEFAULT_MANGA_TRANSLATE_PROMPT
+    } else {
+        s.translate_prompt.as_str()
+    };
+    let language = if s.translate_target_language.trim().is_empty() {
+        s.target_language.as_str()
+    } else {
+        s.translate_target_language.as_str()
+    };
+    let system = crate::manga_settings::format_translate_prompt(template, language);
+    let tokens = if s.translate_this_text_tokens > 0 { Some(s.translate_this_text_tokens) } else { None };
+    let raw = env.call("manga_manual_translate", "snippet", &system, text, Vec::new(), tokens).await?;
+    Ok(glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string())
+}
+
+/// Remove the original text from `img` for every region with a translation.
+async fn clean_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]) -> Result<()> {
+    let s = env.settings;
+    let (w, h) = img.dimensions();
+    for r in regions.iter().filter(|r| !r.translation.trim().is_empty()) {
+        if env.cancel.is_cancelled() {
+            return Err(anyhow!("stopped"));
+        }
+        let iterations = s.dilation_iterations_for(r.det.class_id);
+        let grow = s.mask_dilation + s.inpaint_dilation.min(30) + iterations * (s.dilation_kernel_size / 2).max(1);
+        let rect = int_rect(&r.det, w, h, 0);
+        if rect.2 == 0 || rect.3 == 0 {
+            continue;
+        }
+        let mut mask = GrayImage::new(w, h);
+        text_pixels(img, rect, grow.min(40), &mut mask);
+        if let Some(inp) = env.models.inpainter.clone() {
+            let margin = s.hd_strategy_crop_margin.clamp(16, 512) as i32;
+            let (cx, cy, cw, ch) = int_rect(&r.det, w, h, margin);
+            let crop_img = image::imageops::crop_imm(img, cx, cy, cw, ch).to_image();
+            let crop_mask = image::imageops::crop_imm(&mask, cx, cy, cw, ch).to_image();
+            let passes = s.inpaint_passes.clamp(1, 4);
+            let done = tokio::task::spawn_blocking(move || -> Result<RgbImage> {
+                let mut cur = crop_img;
+                for _ in 0..passes {
+                    cur = inp.inpaint(&cur, &crop_mask)?;
+                }
+                Ok(cur)
+            })
+            .await
+            .map_err(|e| anyhow!("inpaint task failed: {e}"))??;
+            for py in 0..ch {
+                for px in 0..cw {
+                    img.put_pixel(cx + px, cy + py, *done.get_pixel(px, py));
+                }
+            }
+        } else {
+            // No local inpainter: paint the text pixels with the region's surrounding color.
+            let fill = median_color(img, rect);
+            for py in rect.1..rect.1 + rect.3 {
+                for px in rect.0..rect.0 + rect.2 {
+                    if mask.get_pixel(px, py)[0] > 127 {
+                        img.put_pixel(px, py, fill);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Typeset every translation into its region.
+fn render_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]) -> Result<()> {
+    let s = env.settings;
+    let Some(font) = render::load_font(s, env.data_dir) else {
+        env.log(
+            "warn",
+            "manga_font",
+            format!(
+                "no usable font found; put a .ttf in {} or choose one in the Manga font setting. The page is cleaned but no text was drawn.",
+                render::custom_fonts_dir(env.data_dir).display()
+            ),
+        );
+        return Ok(());
+    };
+    let (w, h) = img.dimensions();
+    for r in regions.iter().filter(|r| !r.translation.trim().is_empty()) {
+        let margin = (r.det.width().min(r.det.height()) * 0.06).round() as i32;
+        let (x, y, bw, bh) = int_rect(&r.det, w, h, 0);
+        let rect = (x as i32 + margin, y as i32 + margin, bw as i32 - 2 * margin, bh as i32 - 2 * margin);
+        if rect.2 < 8 || rect.3 < 8 {
+            continue;
+        }
+        let layout = render::fit_layout(&r.translation, rect.2 as f32, rect.3 as f32, s, |t, size| {
+            render::measure(&font, size, t)
+        });
+        let mut settings = s.clone();
+        // keep the text readable when the box is dark and the chosen color is dark too
+        let bg = render::mean_luma(img, rect);
+        let text_l = 0.299 * s.text_color[0] as f32 + 0.587 * s.text_color[1] as f32 + 0.114 * s.text_color[2] as f32;
+        if bg < 90.0 && text_l < 90.0 {
+            settings.text_color = [255, 255, 255];
+        }
+        render::draw_layout(img, &font, &layout, rect, &settings, r.det.class_id == 2);
+    }
+    Ok(())
+}
+
+/// Where the translated page image goes: `translated/<name>` next to the pages, or `<name>_translated`
+/// beside the page when subfolders are off. The extension follows the compression format.
+pub fn output_image_path(page: &Path, out_dir: &Path, s: &MangaSettings) -> PathBuf {
+    let stem = page.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "page".into());
+    let src_ext = page.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "png".into());
+    let ext = if s.compression_enabled {
+        match s.compression_format.to_ascii_lowercase().as_str() {
+            "jpeg" | "jpg" => "jpg".to_string(),
+            "webp" => "webp".to_string(),
+            _ => "png".to_string(),
+        }
+    } else {
+        match src_ext.as_str() {
+            "jpg" | "jpeg" => "jpg".to_string(),
+            "webp" => "webp".to_string(),
+            _ => "png".to_string(),
+        }
+    };
+    if s.create_subfolder {
+        out_dir.join(format!("{stem}.{ext}"))
+    } else {
+        page.with_file_name(format!("{stem}_translated.{ext}"))
+    }
+}
+
+pub struct PageOutcome {
+    pub translation: MangaPageTranslation,
+    pub output_image: Option<PathBuf>,
+}
+
+/// Run the whole pipeline for one page image and write the translated image to `out_dir`.
+pub async fn translate_page(env: &PageEnv<'_>, page: &Path, out_dir: &Path) -> Result<PageOutcome> {
+    let s = env.settings;
+    let mut img = image::open(page)
+        .map_err(|e| anyhow!("cannot read {}: {e}", page.display()))?
+        .to_rgb8();
+    let (w, h) = img.dimensions();
+    if s.max_image_pixels > 0 && (w as u64 * h as u64) > s.max_image_pixels {
+        return Err(anyhow!(
+            "{w}x{h} is above the max image pixels setting ({})",
+            s.max_image_pixels
+        ));
+    }
+    let mut dets = detect(env, &img).await?;
+    sort_reading_order(&mut dets, w, h, s.is_webtoon(w, h));
+    let texts = read_regions(env, &img, &dets).await;
+
+    // keep regions that have text and pass the text filters
+    let mut regions: Vec<Region> = Vec::new();
+    for (d, t) in dets.iter().zip(texts.into_iter()) {
+        let t = t.trim().to_string();
+        if t.is_empty() || t.chars().count() < s.min_text_length {
+            continue;
+        }
+        if s.exclude_english_text && mostly_english(&t, s.english_exclude_threshold, s.english_exclude_min_chars) {
+            continue;
+        }
+        regions.push(Region {
+            det: *d,
+            source: t,
+            translation: String::new(),
+        });
+    }
+    if regions.is_empty() {
+        env.log("info", "manga_empty", format!("no text found on {}", page.display()));
+        return Ok(PageOutcome {
+            translation: MangaPageTranslation {
+                text: String::new(),
+                bubbles: Vec::new(),
+            },
+            output_image: None,
+        });
+    }
+    let sources: Vec<String> = regions.iter().map(|r| r.source.clone()).collect();
+    let translated = translate_texts(env, &img, &sources).await?;
+    for (r, t) in regions.iter_mut().zip(translated.into_iter()) {
+        r.translation = t;
+    }
+
+    clean_regions(env, &mut img, &regions).await?;
+    render_regions(env, &mut img, &regions)?;
+
+    let out_path = output_image_path(page, out_dir, s);
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let format = out_path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
+    let (bytes, _) = encode_image(&img, &format, s)?;
+    std::fs::write(&out_path, bytes)?;
+
+    let bubbles: Vec<MangaBubble> = regions
+        .iter()
+        .map(|r| MangaBubble {
+            box_norm: Some([r.det.x1 / w as f32, r.det.y1 / h as f32, r.det.x2 / w as f32, r.det.y2 / h as f32]),
+            speaker: String::new(),
+            source: r.source.clone(),
+            translation: r.translation.clone(),
+        })
+        .collect();
+    let text = regions
+        .iter()
+        .map(|r| r.translation.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(PageOutcome {
+        translation: MangaPageTranslation { text, bubbles },
+        output_image: Some(out_path),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_json_replies_keyed_by_index() {
+        let raw = "```json\n{\"[0] こんにちは\": \"Hello\", \"[1] ありがとう\": \"Thank you\"}\n```";
+        let p = parse_indexed(raw, 3);
+        assert_eq!(p, vec![Some("Hello".into()), Some("Thank you".into()), None]);
+    }
+
+    #[test]
+    fn parses_line_replies_when_the_json_is_broken() {
+        let p = parse_indexed("[0] Hi there\n[1] Bye", 2);
+        assert_eq!(p, vec![Some("Hi there".into()), Some("Bye".into())]);
+    }
+
+    #[test]
+    fn ignores_indexes_out_of_range() {
+        let p = parse_indexed("{\"[5] x\": \"y\"}", 2);
+        assert_eq!(p, vec![None, None]);
+    }
+
+    #[test]
+    fn english_exclusion_needs_enough_letters() {
+        assert!(mostly_english("Hello world", 0.7, 4));
+        assert!(!mostly_english("こんにちは", 0.7, 2));
+        assert!(!mostly_english("Hi", 0.7, 4));
+    }
+
+    #[test]
+    fn language_placeholders_are_replaced() {
+        assert_eq!(apply_language("to {language} / {target_lang}", "French"), "to French / French");
+    }
+
+    #[test]
+    fn unavailable_marker_is_detected() {
+        assert!(is_unavailable("[AI RESPONSE UNAVAILABLE]"));
+        assert!(!is_unavailable("hello"));
+    }
+
+    #[test]
+    fn dilate_grows_a_dot() {
+        let mut m = GrayImage::new(9, 9);
+        m.put_pixel(4, 4, Luma([255]));
+        let g = dilate(&m, 2);
+        assert_eq!(g.get_pixel(2, 2)[0], 255);
+        assert_eq!(g.get_pixel(6, 6)[0], 255);
+        assert_eq!(g.get_pixel(1, 1)[0], 0);
+    }
+
+    #[test]
+    fn text_pixels_find_dark_text_on_white() {
+        let mut img = RgbImage::from_pixel(20, 20, Rgb([255, 255, 255]));
+        for x in 8..12 {
+            img.put_pixel(x, 10, Rgb([0, 0, 0]));
+        }
+        let mut mask = GrayImage::new(20, 20);
+        text_pixels(&img, (0, 0, 20, 20), 0, &mut mask);
+        assert_eq!(mask.get_pixel(9, 10)[0], 255);
+        assert_eq!(mask.get_pixel(0, 0)[0], 0);
+    }
+
+    #[test]
+    fn reading_order_is_right_to_left_for_manga_and_top_down_for_webtoons() {
+        let d = |x1: f32, y1: f32| Detection {
+            class_id: 1,
+            score: 1.0,
+            x1,
+            y1,
+            x2: x1 + 10.0,
+            y2: y1 + 10.0,
+        };
+        let mut manga = vec![d(0.0, 0.0), d(80.0, 0.0), d(40.0, 0.0)];
+        sort_reading_order(&mut manga, 100, 100, false);
+        assert_eq!(manga.iter().map(|m| m.x1 as i32).collect::<Vec<_>>(), vec![80, 40, 0]);
+        let mut web = vec![d(0.0, 50.0), d(0.0, 5.0)];
+        sort_reading_order(&mut web, 100, 100, true);
+        assert_eq!(web[0].y1 as i32, 5);
+    }
+
+    #[test]
+    fn output_names_follow_compression_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap();
+        let mut s = MangaSettings::load(&ConfigStore::new(db));
+        s.compression_enabled = true;
+        s.compression_format = "jpeg".into();
+        s.create_subfolder = true;
+        let p = output_image_path(Path::new("/a/page01.png"), Path::new("/a/translated"), &s);
+        assert!(p.ends_with("page01.jpg"));
+        s.create_subfolder = false;
+        let p = output_image_path(Path::new("/a/page01.png"), Path::new("/a/translated"), &s);
+        assert!(p.to_string_lossy().ends_with("page01_translated.jpg"));
+    }
+
+    #[test]
+    fn encodes_png_and_jpeg() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap();
+        let s = MangaSettings::load(&ConfigStore::new(db));
+        let img = RgbImage::from_pixel(4, 4, Rgb([10, 20, 30]));
+        assert_eq!(encode_image(&img, "png", &s).unwrap().1, "image/png");
+        assert_eq!(encode_image(&img, "jpeg", &s).unwrap().1, "image/jpeg");
+        assert_eq!(encode_image(&img, "webp", &s).unwrap().1, "image/webp");
+    }
+}

@@ -151,7 +151,29 @@ export interface ProviderManifest {
     | "authgpt"
     | "authnd"
     | "opera"
-    | "google_translate_free";
+    | "google_translate_free"
+    | "xai"
+    | "azure"
+    | "vertex"
+    | "cohere"
+    | "ai21"
+    | "replicate"
+    | "alephalpha"
+    | "huggingface"
+    | "deepl"
+    | "google_translate"
+    | "ollama_pull"
+    | "kobold_pull"
+    | "authds"
+    | "authchatgpt"
+    | "authgrok"
+    | "authnan"
+    | "authgem_vertex"
+    | "antigravity"
+    | "authza"
+    | "ocagy"
+    | "autharena"
+    | "search_gemini";
   base_url: string;
   models_endpoint?: string;
   api_key_header?: string;
@@ -166,6 +188,11 @@ export interface ProviderManifest {
   requires_api_key?: boolean;
   enabled?: boolean;
   builtin?: boolean;
+  /** Always streams the chat, even with streaming off (NanoGPT). */
+  force_stream?: boolean;
+  /** Set on a numbered sign-in (authgpt2): the provider it was added from. */
+  account_of?: string;
+  account_number?: number | null;
 }
 
 export interface AuthStatus {
@@ -179,6 +206,13 @@ export interface AuthStatus {
   has_refresh_token?: boolean;
   token_path?: string;
   error?: string;
+  /** Grok device login: a code is waiting for approval. */
+  pending?: boolean;
+  login_error?: string | null;
+  user_code?: string;
+  verification_uri?: string;
+  auth_url?: string;
+  expires_in?: number;
 }
 
 export interface AuthStart {
@@ -188,7 +222,13 @@ export interface AuthStart {
   manual_url?: string | null;
   state?: string;
   redirect_uri?: string;
+  user_code?: string;
+  verification_uri?: string;
+  expires_in?: number;
+  pending?: boolean;
   token?: string;
+  /** What a browser sign-in (AuthGem Google Login) reports when it ends. */
+  message?: string;
   status?: AuthStatus;
   error?: string;
 }
@@ -289,19 +329,6 @@ export interface LogsResponse {
   latest_seq?: number;
 }
 
-export interface DirectTextResult {
-  ok: boolean;
-  text: string;
-  thinking_text?: string;
-  model: string;
-  input_tokens: number;
-  output_tokens: number;
-  reasoning_tokens: number;
-  cached_tokens: number;
-  finish_reason: string;
-  ttft_ms?: number | null;
-}
-
 export interface SdlxliffSegment {
   id: string;
   source: string;
@@ -349,6 +376,85 @@ export interface SdlxliffPieceDetail extends SdlxliffPieceSummary {
   notepad_html: string;
   notepad_text: string;
   rows: SdlxliffReviewRow[];
+}
+
+/** What every row action of the SDLXLIFF review answers: the status line text, the chapter's sidebar row and the reloaded chapter. */
+export interface SdlxliffPieceResponse {
+  status: string;
+  message?: string;
+  summary: SdlxliffPieceSummary;
+  piece: SdlxliffPieceDetail;
+  result?: { translated: number; error: string; message: string };
+}
+
+export interface RelationsNode {
+  id: string;
+  raw_name: string;
+  label: string;
+  gender: string;
+  degree: number;
+  listed: boolean;
+  gender_only: boolean;
+}
+
+export interface RelationsEdge {
+  a: string;
+  b: string;
+  label_ab: string;
+  label_ba: string;
+  former_ab: string[];
+  former_ba: string[];
+  changed: boolean;
+  since: number | string | null;
+}
+
+export interface RelationsGraph {
+  found: boolean;
+  message?: string;
+  nodes: RelationsNode[];
+  edges: RelationsEdge[];
+  chapters: [number | null, number | null];
+  mode?: string;
+  has_gender_tracker?: boolean;
+}
+
+export interface RelationsHistory {
+  found: boolean;
+  raw_name?: string;
+  relations: Array<{
+    target: string;
+    target_raw: string;
+    target_translated: string;
+    runs: Array<{ label: string; from_chapter: number | null; to_chapter: number | null; count: number }>;
+  }>;
+  descriptions: Array<{ chapter_num: number | null; chapter_file: string; text: string }>;
+  gender: {
+    current: string;
+    source: string;
+    timeline: Array<{ gender: string; span: string; count: number }>;
+  } | null;
+}
+
+export interface SdlxliffMtSettings {
+  provider: string;
+  providers: Array<{ id: string; label: string }>;
+  threshold: number;
+  default_threshold: number;
+  has_deepl_key: boolean;
+  has_bing_key: boolean;
+  bing_region: string;
+  has_yandex_key: boolean;
+  yandex_folder_id: string;
+}
+
+export interface SdlxliffMtSettingsPatch {
+  provider?: string;
+  threshold?: number;
+  deepl_api_key?: string;
+  bing_api_key?: string;
+  bing_region?: string;
+  yandex_api_key?: string;
+  yandex_folder_id?: string;
 }
 
 export interface SdlxliffOpenResponse {
@@ -572,6 +678,8 @@ export interface MangaPageItem {
   translation?: string;
   bubbles?: MangaBubble[];
   translated?: boolean;
+  /** Path of the typeset page image written by the pipeline, when there is one. */
+  translated_image?: string;
 }
 
 export interface MangaPagesData {
@@ -596,6 +704,39 @@ export interface MangaModelsView {
   models_dir: string;
   installed_mb: number;
   models: MangaModelInfo[];
+}
+
+/** One runtime dependency of the manga pipeline (ONNX Runtime or a default model). */
+export interface MangaDepItem {
+  id: string;
+  name: string;
+  description: string;
+  installed: boolean;
+  /** Bytes still to download (0 when installed). */
+  download_bytes: number;
+}
+
+export interface MangaDepsProgress {
+  running: boolean;
+  item: string;
+  phase: string;
+  done_bytes: number;
+  total_bytes: number;
+  error: string | null;
+  cancelled: boolean;
+}
+
+/** ONNX Runtime + the default manga models, downloaded at runtime (engine: manga_deps.rs). */
+export interface MangaDepsStatus {
+  installed: boolean;
+  supported: boolean;
+  platform: string;
+  ort_version: string;
+  deps_dir: string;
+  models_dir: string;
+  items: MangaDepItem[];
+  download_bytes: number;
+  progress: MangaDepsProgress;
 }
 
 export class ApiError extends Error {
@@ -653,7 +794,7 @@ export class Api {
       settings: Record<string, unknown>;
     }>(`/api/config/export${redact ? "?redact=1" : ""}`);
   importConfig = (bundle: Record<string, unknown>) =>
-    this.request<{ imported: number; backup: string }>("/api/config/import", {
+    this.request<{ imported: number; backup: string; skipped_encrypted?: string[] }>("/api/config/import", {
       method: "POST",
       body: JSON.stringify(bundle),
     });
@@ -669,6 +810,12 @@ export class Api {
     this.request<{ providers: ProviderManifest[] }>(`/api/providers/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
+  /** Add another sign-in of authgpt / authcd / authnd (authgpt2, authgpt3 ...). */
+  addProviderAccount = (id: string, number?: number) =>
+    this.request<{ ok: boolean; account: ProviderManifest; providers: ProviderManifest[] }>(
+      `/api/providers/${encodeURIComponent(id)}/accounts`,
+      { method: "POST", body: JSON.stringify(number ? { number } : {}) },
+    );
   authStatus = (id: string) =>
     this.request<AuthStatus>(`/api/auth/${encodeURIComponent(id)}`);
   authLogin = (id: string, openBrowser = false) =>
@@ -795,34 +942,56 @@ export class Api {
       `/api/sdlxliff/piece?folder=${encodeURIComponent(folder)}&index=${index}`,
     );
   sdlxliffSaveRow = (folder: string, piece_index: number, row_index: number, text: string) =>
-    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/save-row", {
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/save-row", {
       method: "POST",
       body: JSON.stringify({ folder, piece_index, row_index, text }),
     });
   sdlxliffUndoRow = (folder: string, piece_index: number, row_index: number) =>
-    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/undo-row", {
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/undo-row", {
       method: "POST",
       body: JSON.stringify({ folder, piece_index, row_index }),
     });
   sdlxliffSaveNotepad = (folder: string, piece_index: number, notepad_text: string) =>
-    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/save-notepad", {
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/save-notepad", {
       method: "POST",
       body: JSON.stringify({ folder, piece_index, notepad_text }),
     });
   sdlxliffMtPreview = (folder: string, piece_index: number, row_index?: number) =>
-    this.request<{ result: { translated: number; error: string; message: string }; status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>(
-      "/api/sdlxliff/mt-preview",
-      { method: "POST", body: JSON.stringify({ folder, piece_index, row_index }) },
-    );
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/mt-preview", {
+      method: "POST",
+      body: JSON.stringify({ folder, piece_index, row_index }),
+    });
   sdlxliffMtInject = (folder: string, piece_index: number, row_index: number) =>
-    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/mt-inject", {
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/mt-inject", {
       method: "POST",
       body: JSON.stringify({ folder, piece_index, row_index }),
     });
   sdlxliffFlagInaccurate = (folder: string, piece_index: number) =>
-    this.request<{ status: string; summary: SdlxliffPieceSummary; piece: SdlxliffPieceDetail }>("/api/sdlxliff/flag-inaccurate", {
+    this.request<SdlxliffPieceResponse>("/api/sdlxliff/flag-inaccurate", {
       method: "POST",
       body: JSON.stringify({ folder, piece_index }),
+    });
+  sdlxliffMtSettings = () => this.request<SdlxliffMtSettings>("/api/sdlxliff/mt-settings");
+  sdlxliffSetMtSettings = (patch: SdlxliffMtSettingsPatch) =>
+    this.request<SdlxliffMtSettings>("/api/sdlxliff/mt-settings", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    });
+  relationsGraph = (body: {
+    folder: string;
+    up_to_chapter?: number | null;
+    show_unlisted?: boolean;
+    show_gender?: boolean;
+    mode?: "previous" | "full" | "current";
+  }) =>
+    this.request<RelationsGraph>("/api/relations/graph", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  relationsHistory = (body: { folder: string; raw_name: string; up_to_chapter?: number | null }) =>
+    this.request<RelationsHistory>("/api/relations/history", {
+      method: "POST",
+      body: JSON.stringify(body),
     });
   glossarySummary = (book?: string) =>
     this.request<GlossarySummary>(`/api/glossary/summary${book ? `?book=${encodeURIComponent(book)}` : ""}`);
@@ -940,11 +1109,6 @@ export class Api {
       method: "POST",
       body: JSON.stringify(jobId ? { job_id: jobId } : {}),
     });
-  directText = (text: string, systemPrompt?: string) =>
-    this.request<DirectTextResult>("/api/translate/text", {
-      method: "POST",
-      body: JSON.stringify({ text, ...(systemPrompt ? { system_prompt: systemPrompt } : {}) }),
-    });
 
   glossary = (path?: string, book?: string) => {
     const qs = new URLSearchParams();
@@ -1040,6 +1204,9 @@ export class Api {
       body: JSON.stringify({ path: pagePath, folder }),
     });
   mangaModels = () => this.request<MangaModelsView>("/api/manga/models");
+  mangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps");
+  downloadMangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps/download", { method: "POST", body: "{}" });
+  cancelMangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps/cancel", { method: "POST", body: "{}" });
   downloadMangaModel = (id: string) =>
     this.request<MangaModelsView>("/api/manga/models/download", {
       method: "POST",
@@ -1049,4 +1216,143 @@ export class Api {
     this.request<MangaModelsView>(`/api/manga/models/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
+
+  // Share hosting, Google Drive sync and read-aloud (engine/crates/glossarion-server/src/extras.rs)
+  /** Open a sharing-service link in the browser (the engine only accepts https links on those hosts). */
+  openLink = (url: string) =>
+    this.request<{ ok: boolean }>("/api/extras/open", { method: "POST", body: JSON.stringify({ url }) });
+  shareState = () => this.request<ShareState>("/api/extras/share");
+  shareSettings = (body: ShareSettingsBody) =>
+    this.request<ShareState>("/api/extras/share/settings", { method: "POST", body: JSON.stringify(body) });
+  shareConsent = (provider: string, file = "", size?: number) => {
+    const qs = new URLSearchParams({ provider, file });
+    if (size !== undefined) qs.set("size", String(size));
+    return this.request<ShareConsent>(`/api/extras/share/consent?${qs.toString()}`);
+  };
+  shareUpload = (provider: string, path: string, book = "") =>
+    this.request<ShareUploadResult>("/api/extras/share/upload", {
+      method: "POST",
+      body: JSON.stringify({ provider, path, book }),
+    });
+  shareDelete = (id: string, forget = false) =>
+    this.request<ShareState>("/api/extras/share/delete", { method: "POST", body: JSON.stringify({ id, forget }) });
+  shareTransferIt = (path: string, text: string, book = "") =>
+    this.request<ShareUploadResult>("/api/extras/share/transferit", {
+      method: "POST",
+      body: JSON.stringify({ path, text, book }),
+    });
+  sharePixeldrainCheck = () =>
+    this.request<{ valid: boolean }>("/api/extras/share/pixeldrain-check", { method: "POST", body: "{}" });
+
+  driveState = () => this.request<DriveState>("/api/extras/drive");
+  driveSettings = (body: Partial<{
+    enabled: boolean; mode: string; folder: string; use_own_client: boolean;
+    own_client_id: string; own_client_secret: string;
+  }>) => this.request<DriveState>("/api/extras/drive/settings", { method: "POST", body: JSON.stringify(body) });
+  driveSignIn = () => this.request<DriveState>("/api/extras/drive/signin", { method: "POST", body: "{}" });
+  driveSignOut = () => this.request<DriveState>("/api/extras/drive/signout", { method: "POST", body: "{}" });
+  driveSync = (book: string, mode?: string) =>
+    this.request<{ summary: string; state: DriveState }>("/api/extras/drive/sync", {
+      method: "POST",
+      body: JSON.stringify({ book, mode }),
+    });
+
+  ttsState = () => this.request<TtsState>("/api/extras/tts");
+  /** One clip of read-aloud audio (an object-URL-ready Blob). */
+  ttsSynthesize = async (text: string, voice?: string, instructions?: string): Promise<Blob> => {
+    const res = await fetch(`${this.conn.baseUrl}/api/extras/tts/synthesize`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.conn.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ text, voice, instructions }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new ApiError(res.status, (data as { error?: string }).error ?? res.statusText);
+    }
+    return res.blob();
+  };
+}
+
+export interface ShareProvider {
+  id: string;
+  label: string;
+  operator: string;
+  country: string;
+  site: string;
+  e2ee: boolean;
+  direct: boolean;
+  needs_api_key: boolean;
+  can_delete: boolean;
+  max_bytes: number | null;
+  retention: string;
+  enabled: boolean;
+  consented: boolean;
+  configured: boolean;
+  ready: boolean;
+}
+export interface ShareLink {
+  id: string;
+  book: string;
+  file_name: string;
+  provider: string;
+  url: string;
+  can_delete: boolean;
+  expires: number | null;
+  downloads_limit: number | null;
+  created: number;
+}
+export interface ShareState {
+  providers: ShareProvider[];
+  links: ShareLink[];
+  settings: { litterbox_time: string; send_expire: number; send_downloads: number; pixeldrain_key_set: boolean };
+  litterbox_times: Array<[string, string]>;
+  send_expiry_choices: number[];
+  send_download_choices: number[];
+  transferit_start_url: string;
+}
+export interface ShareSettingsBody {
+  provider?: string;
+  enabled?: boolean;
+  consent?: boolean;
+  pixeldrain_api_key?: string;
+  litterbox_time?: string;
+  send_expire?: number;
+  send_downloads?: number;
+}
+export interface ShareConsent {
+  provider: string;
+  version: number;
+  title: string;
+  lines: string[];
+  checkbox: string;
+  confirm: string;
+  terms_url: string;
+}
+export interface ShareUploadResult {
+  link?: ShareLink;
+  handoff?: boolean;
+  url?: string;
+  hint?: string;
+  file_name?: string;
+  state?: ShareState;
+}
+export interface DriveState {
+  signed_in: boolean;
+  enabled: boolean;
+  mode: string;
+  modes: Array<[string, string]>;
+  folder: { value: string; default: string; note: string };
+  use_own_client: boolean;
+  own_client_id: string;
+  own_client_secret_set: boolean;
+  last_sync: { time: number; ok: boolean; summary: string; label: string } | null;
+  signin: { phase: "idle" | "waiting" | "done" | "error"; message: string; auth_url: string };
+}
+export interface TtsState {
+  ok: boolean;
+  error: string;
+  setup: { source: string; provider: string; model: string; voice: string; extension: string } | null;
+  speeds: number[];
+  provider_choices: string[];
+  pool_enabled: boolean;
 }

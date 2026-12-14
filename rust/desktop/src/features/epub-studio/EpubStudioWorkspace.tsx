@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   BookOpen, CheckCircle2, ChevronLeft, ChevronRight, FileDown, FileText, PanelRightClose, PanelRightOpen, X,
@@ -6,6 +6,7 @@ import {
 import { Segmented, SelectDropdown, Toggle } from "../../components/controls";
 import type { EpubPreviewData } from "../../lib/api";
 import { useSettings } from "../../state/settings";
+import { ReadAloudBar } from "./ReadAloudBar";
 import { useWorkspace } from "../../state/workspace";
 
 type StudioMode = "reader" | "toc" | "illustrations";
@@ -141,8 +142,9 @@ export function EpubStudioWorkspace() {
     }
   };
 
-  const ncxOnly = Boolean(config.force_ncx_only ?? false);
-  const interactiveImages = Boolean(config.interactive_css_enabled ?? true);
+  // defaults match the engine (EpubBuildOptions): NCX-only navigation on, interactive styles off
+  const ncxOnly = Boolean(config.force_ncx_only ?? true);
+  const interactiveImages = Boolean(config.interactive_css_enabled ?? false);
   const themeStyle = READER_THEME_STYLES[readerTheme];
 
   const assetUrl = (name: string) => {
@@ -174,6 +176,14 @@ export function EpubStudioWorkspace() {
   }, [data?.html]);
 
   const currentChapter = data?.chapters[safeChapterIdx];
+
+  // Read-aloud: the block being spoken is highlighted and kept in view.
+  const [readingBlock, setReadingBlock] = useState<number | null>(null);
+  const onReading = useCallback((block: number | null) => {
+    setReadingBlock(block);
+    if (block !== null) document.getElementById(`read-block-${block}`)?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, []);
+  const readingCls = (idx: number) => (readingBlock === idx ? "rounded-[6px] bg-accent-soft" : "");
 
   return (
     <div className="flex h-full flex-col bg-canvas">
@@ -287,6 +297,15 @@ export function EpubStudioWorkspace() {
             </div>
           )}
 
+          {mode === "reader" && cleanBlocks.length > 0 && (
+            <ReadAloudBar
+              api={api}
+              blocks={cleanBlocks}
+              chapterKey={`${activeFolder ?? ""}|${safeChapterIdx}|${sourceMode}`}
+              onReading={onReading}
+            />
+          )}
+
           {mode === "reader" && totalChapters > 0 && (
             <div className="h-[2px] w-full bg-hairline">
               <div
@@ -316,7 +335,7 @@ export function EpubStudioWorkspace() {
                   <article style={{ lineHeight, fontSize: `${fontSize}px`, textAlign }}>
                     {cleanBlocks.map((b, idx) =>
                       b.kind === "heading" ? (
-                        <h2 key={idx} className="mb-7 text-center text-[1.4em] font-semibold tracking-tight">
+                        <h2 key={idx} id={`read-block-${idx}`} className={`mb-7 text-center text-[1.4em] font-semibold tracking-tight ${readingCls(idx)}`}>
                           {b.text}
                         </h2>
                       ) : b.kind === "img" && b.src ? (
@@ -331,7 +350,8 @@ export function EpubStudioWorkspace() {
                       ) : (
                         <p
                           key={idx}
-                          className={`mb-5 ${
+                          id={`read-block-${idx}`}
+                          className={`mb-5 ${readingCls(idx)} ${
                             dropCaps && idx === 1
                               ? "first-letter:float-left first-letter:mr-2.5 first-letter:text-[2.8em] first-letter:font-bold first-letter:leading-none"
                               : ""

@@ -9,11 +9,14 @@ anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 dirs.workspace = true
 futures.workspace = true
 open.workspace = true
+p256.workspace = true
 rand.workspace = true
 regex.workspace = true
+ring = "0.17"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,6 +27,7 @@ tokio-tungstenite.workspace = true
 toml.workspace = true
 tracing.workspace = true
 url.workspace = true
+zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

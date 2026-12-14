@@ -3,14 +3,201 @@ use anyhow::{anyhow, Result};
 use glossarion_core::config::ConfigStore;
 use glossarion_core::profiles;
 use glossarion_providers::{
-    build_adapter, detect_refusal, CompletionRequest, CompletionResponse, KeyContext, KeyPoolEntry,
+    build_adapter, detect_refusal, AdapterKind, CompletionRequest, CompletionResponse, KeyContext, KeyPoolEntry,
     KeyRotator, PoolPick, ProviderRegistry, StreamCallback, StreamDelta,
 };
-use serde_json::json;
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+// ---------------------------------------------------------------------------------------------
+// API call delay (the `delay` / `delay_max` settings; SEND_INTERVAL_SECONDS in Glossarion).
+//
+// Like `unified_api_client._apply_api_call_stagger`: every API call waits the delay counted from
+// when the previous call FINISHED, in one shared queue per scope (glossary calls have their own
+// queue, everything else shares "default"). A range ("5-7", or `delay` + `delay_max`) draws a new
+// wait for every call. A key's own delay (`api_call_delay_ms`) replaces the global one. A gap of
+// more than twice the delay since the last call means a new run, so the call goes out at once.
+// ---------------------------------------------------------------------------------------------
+
+/// Default delay of a config without `delay` (settings_rules.DEFAULT_DELAY, the `delay`
+/// default in the Settings screen); without `delay_max` it is fixed.
+const DEFAULT_DELAY_SECS: f64 = 3.0;
+
+static STAGGER_STATE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn stagger_state() -> &'static Mutex<HashMap<String, Instant>> {
+    STAGGER_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `(min, max)` seconds of a delay field's text: "5" -> (5, 5), "5-7" / "5 – 7" -> (5, 7),
+/// "5-" -> (5, 5), "7-5" -> (7, 7). None for blank text, negative numbers or anything else
+/// (settings_rules.parse_delay_range).
+pub fn parse_delay_range_text(text: &str) -> Option<(f64, f64)> {
+    let norm = text.trim().replace(['\u{2013}', '\u{2014}'], "-");
+    if norm.is_empty() {
+        return None;
+    }
+    let (lo_s, hi_s) = match norm.split_once('-') {
+        Some((a, b)) => (a.trim().to_string(), Some(b.trim().to_string())),
+        None => (norm.clone(), None),
+    };
+    let plain = |s: &str| -> Option<f64> {
+        let ok = !s.is_empty()
+            && s.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && s.chars().filter(|c| *c == '.').count() <= 1
+            && s != ".";
+        if ok {
+            s.parse::<f64>().ok().filter(|n| n.is_finite())
+        } else {
+            None
+        }
+    };
+    let lo = plain(&lo_s)?;
+    let hi = match hi_s.as_deref() {
+        Some("") | None => lo,
+        Some(h) => plain(h)?,
+    };
+    Some((lo, hi.max(lo)))
+}
+
+fn delay_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+    .filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+/// The global API call delay `(min, max)` in seconds from the `delay` / `delay_max` settings
+/// (settings_rules.delay_range_for). Without `delay` (a new user) it is the default range; a
+/// saved `delay` without a max is fixed. A text range in `delay` ("5-7") sets both ends.
+pub fn global_delay_range(cfg: &ConfigStore) -> (f64, f64) {
+    let raw = cfg.get("delay").ok().flatten().filter(|v| !v.is_null());
+    let max_raw = cfg.get("delay_max").ok().flatten();
+    let max_num = max_raw.as_ref().and_then(delay_number);
+    match raw {
+        None => {
+            let hi = max_num.unwrap_or(DEFAULT_DELAY_SECS);
+            (DEFAULT_DELAY_SECS, hi.max(DEFAULT_DELAY_SECS))
+        }
+        Some(v) => {
+            let (lo, text_hi) = match &v {
+                Value::String(s) => parse_delay_range_text(s)
+                    .unwrap_or((DEFAULT_DELAY_SECS, DEFAULT_DELAY_SECS)),
+                other => {
+                    let n = delay_number(other).unwrap_or(DEFAULT_DELAY_SECS);
+                    (n, n)
+                }
+            };
+            let hi = match max_num {
+                Some(h) if h > lo => h,
+                _ => text_hi.max(lo),
+            };
+            (lo, hi)
+        }
+    }
+}
+
+/// One call's wait in seconds: a uniform draw from `[lo, hi]`.
+fn draw_delay_secs(lo: f64, hi: f64) -> f64 {
+    if hi > lo {
+        lo + rand::random::<f64>() * (hi - lo)
+    } else {
+        lo
+    }
+}
+
+/// How long a call must wait, and the new queue timestamp, for a queue whose last slot is
+/// `last` (the end of the previous call, or a slot reserved for a queued one).
+fn plan_stagger(last: Option<Instant>, now: Instant, delay: Duration) -> (Duration, Instant) {
+    let Some(last) = last else {
+        return (Duration::ZERO, now);
+    };
+    if now.saturating_duration_since(last) > delay * 2 {
+        return (Duration::ZERO, now);
+    }
+    let next = last + delay;
+    if now < next {
+        (next - now, next)
+    } else {
+        (Duration::ZERO, now)
+    }
+}
+
+/// Pushes the queue timestamp to the end of the call when dropped, so the next call waits the
+/// delay from when this one FINISHED (`_update_stagger_timestamp`).
+struct StaggerGuard {
+    scope: String,
+}
+
+impl Drop for StaggerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = stagger_state().lock() {
+            let now = Instant::now();
+            let slot = map.entry(self.scope.clone()).or_insert(now);
+            if *slot < now {
+                *slot = now;
+            }
+        }
+    }
+}
+
+fn stagger_scope_for(stage: &str) -> String {
+    if stage == "glossary" {
+        "context:glossary".to_string()
+    } else {
+        "default".to_string()
+    }
+}
+
+/// Waits this call's turn in its queue; Err when cancelled while waiting. Hold the returned
+/// guard until the call is finished.
+async fn wait_api_call_turn(
+    ctx: &DispatchContext<'_>,
+    delay_range: (f64, f64),
+) -> Result<StaggerGuard> {
+    let scope = stagger_scope_for(ctx.stage);
+    let delay_secs = draw_delay_secs(delay_range.0, delay_range.1.max(delay_range.0));
+    let wait = if delay_secs > 0.0 && delay_secs.is_finite() {
+        let delay = Duration::from_secs_f64(delay_secs);
+        let mut map = stagger_state()
+            .lock()
+            .map_err(|_| anyhow!("API pacing state poisoned"))?;
+        let now = Instant::now();
+        let (wait, slot) = plan_stagger(map.get(&scope).copied(), now, delay);
+        map.insert(scope.clone(), slot);
+        wait
+    } else {
+        Duration::ZERO
+    };
+    let guard = StaggerGuard { scope };
+    if !wait.is_zero() {
+        if let Some(eb) = ctx.bus {
+            eb.log_stage(
+                ctx.job_id,
+                ctx.book_id,
+                ctx.stage,
+                "info",
+                "pacing",
+                format!(
+                    "⏱️ Queued {} — sending API call in {:.1}s (API call delay)…",
+                    ctx.tag,
+                    wait.as_secs_f64()
+                ),
+                None,
+            );
+        }
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+    Ok(guard)
+}
 
 /// Resolve a fallback single API key for a provider from `provider_keys`, env vars, or global `api_key`.
 pub fn resolve_api_key_for_provider(cfg: &ConfigStore, provider_id: &str) -> String {
@@ -43,7 +230,56 @@ pub fn resolve_api_key_for_provider(cfg: &ConfigStore, provider_id: &str) -> Str
             }
         }
     }
+    // Providers from the built-in catalog name their own key variables (MISTRAL_API_KEY ...).
+    if let Some(m) = glossarion_providers::manifest::builtin_manifests()
+        .into_iter()
+        .find(|m| m.id == provider_id)
+    {
+        for ek in &m.api_key_env {
+            if let Ok(v) = std::env::var(ek) {
+                if !v.trim().is_empty() {
+                    return v.trim().to_string();
+                }
+            }
+        }
+    }
+    // Replicate keeps its token in its own setting (`replicate_api_key`).
+    if provider_id == "replicate" {
+        if let Some(v) = cfg.get_str("replicate_api_key").filter(|v| !v.trim().is_empty()) {
+            return v.trim().to_string();
+        }
+    }
+    // The global key belongs to the provider it was entered for: never send it to a local server,
+    // a sign-in route or a free tier that works without one.
+    if glossarion_providers::keys::is_keyless_provider(provider_id) {
+        return String::new();
+    }
     cfg.get_str("api_key").unwrap_or_default()
+}
+
+/// Settings the provider adapters read (`azure_api_version`, `vertex_ai_location` ...), by key.
+pub fn provider_settings_from_config(
+    cfg: &ConfigStore,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for key in [
+        "azure_api_version",
+        "google_cloud_credentials",
+        "google_vision_credentials",
+        "vertex_ai_location",
+        "replicate_api_key",
+    ] {
+        if let Some(v) = cfg.get_str(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            out.insert(key.to_string(), v);
+        }
+    }
+    // Glossarion falls back to the Vision credentials file for Vertex and Google Translate.
+    if !out.contains_key("google_cloud_credentials") {
+        if let Some(v) = out.get("google_vision_credentials").cloned() {
+            out.insert("google_cloud_credentials".into(), v);
+        }
+    }
+    out
 }
 
 fn raw_entries_to_pool(
@@ -53,11 +289,7 @@ fn raw_entries_to_pool(
 ) -> Vec<KeyPoolEntry> {
     let mut out = Vec::new();
     for item in raw {
-        let p_lc = item.provider.to_ascii_lowercase();
-        let keyless = matches!(
-            p_lc.as_str(),
-            "ollama" | "authcd" | "authgem" | "authgpt" | "authnd" | "opera"
-        );
+        let keyless = glossarion_providers::keys::is_keyless_provider(&item.provider);
         let entry = KeyPoolEntry {
             id: *start_id,
             name: item.name,
@@ -76,6 +308,8 @@ fn raw_entries_to_pool(
             api_call_delay_max_ms: item.api_call_delay_max_ms,
             disabled_contexts: item.disabled_contexts,
             request_parameters: item.request_parameters,
+            disable_schedule: item.disable_schedule,
+            queue_schedule: item.queue_schedule,
             keyless,
             ..Default::default()
         };
@@ -85,6 +319,115 @@ fn raw_entries_to_pool(
         }
     }
     out
+}
+
+/// The main key's Request Queue schedule (request_queue_schedule).
+fn main_queue_schedule(cfg: &ConfigStore) -> Option<serde_json::Value> {
+    cfg.get(glossarion_providers::schedule::MAIN_QUEUE_CONFIG_KEY)
+        .ok()
+        .flatten()
+        .filter(|v| v.is_object() || v.is_string())
+}
+
+#[derive(Default)]
+struct QueueEpisode {
+    waiting: usize,
+    started: Option<std::time::Instant>,
+    announced: HashSet<i64>,
+    last_log: Option<std::time::Instant>,
+}
+
+fn queue_episode() -> &'static Mutex<QueueEpisode> {
+    static E: OnceLock<Mutex<QueueEpisode>> = OnceLock::new();
+    E.get_or_init(|| Mutex::new(QueueEpisode::default()))
+}
+
+/// One start line per target and one progress line per 3 minutes for all waiting requests together.
+struct QueueGuard;
+
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = queue_episode().lock() {
+            g.waiting = g.waiting.saturating_sub(1);
+            if g.waiting == 0 {
+                g.started = None;
+                g.announced.clear();
+                g.last_log = None;
+            }
+        }
+    }
+}
+
+/// Request Queue: block until until (the earliest end of the queue windows), cancel-aware.
+async fn wait_for_queue_window(
+    ctx: &DispatchContext<'_>,
+    until: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    use glossarion_providers::schedule as sched;
+    let log = |msg: String| {
+        if let Some(eb) = ctx.bus {
+            eb.log_stage(ctx.job_id, ctx.book_id, "api", "info", "request_queue", msg, None);
+        }
+    };
+    let now = chrono::Utc::now();
+    if until <= now {
+        return Ok(());
+    }
+    let announce = {
+        let mut g = queue_episode().lock().unwrap();
+        if g.waiting == 0 {
+            g.started = Some(std::time::Instant::now());
+            g.announced.clear();
+            g.last_log = Some(std::time::Instant::now());
+        }
+        g.waiting += 1;
+        g.announced.insert(until.timestamp())
+    };
+    let _guard = QueueGuard;
+    if announce {
+        let secs = (until - now).num_seconds() as f64;
+        log(format!(
+            "⏳ Request Queue ({}): waiting {} — requests start at {} (local) / {} UTC",
+            ctx.tag,
+            sched::format_wait(secs, true),
+            sched::format_clock(until, "local", now),
+            sched::format_clock(until, "UTC", now),
+        ));
+    }
+    loop {
+        let now = chrono::Utc::now();
+        if now >= until {
+            return Ok(());
+        }
+        let line = {
+            let mut g = queue_episode().lock().unwrap();
+            let due = g
+                .last_log
+                .map(|t| t.elapsed().as_secs() >= sched::LOG_INTERVAL_SECONDS)
+                .unwrap_or(true);
+            if due {
+                g.last_log = Some(std::time::Instant::now());
+                let waited = g.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                Some(format!(
+                    "⏳ Request Queue ({}): waited {}, {} left (starts {} local)",
+                    ctx.tag,
+                    sched::format_wait(waited, false),
+                    sched::format_wait((until - now).num_seconds() as f64, true),
+                    sched::format_clock(until, "local", now),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(l) = line {
+            log(l);
+        }
+        let remaining = (until - now).to_std().unwrap_or(Duration::from_millis(500));
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
+            _ = tokio::time::sleep(remaining.min(Duration::from_millis(500))) => {}
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -117,10 +460,12 @@ pub fn build_context_rotators(
         KeyContext::GlossaryExtraction => vec!["glossary", "multi"],
         KeyContext::MultipassRefinement => vec!["refinement", "multi"],
         KeyContext::QaScan => vec!["qa_scan", "multi"],
+        KeyContext::AiTruncation => vec!["ai_truncation_detection", "qa_scan", "multi"],
         KeyContext::Metadata => vec!["metadata", "multi"],
         KeyContext::RollingSummary => vec!["rolling_summary", "multi"],
         KeyContext::TruncationRetry => vec!["truncation_retry", "multi"],
-        KeyContext::Translation | KeyContext::DirectText => vec!["multi"],
+        KeyContext::Translation => vec!["multi"],
+        KeyContext::Inpainter => vec!["inpainter", "multi"],
         KeyContext::Fallback => vec!["fallback"],
     };
 
@@ -161,6 +506,7 @@ pub fn build_context_rotators(
             enabled: true,
             cooldown_secs: 30,
             keyless: !requires_key,
+            queue_schedule: main_queue_schedule(cfg),
             ..Default::default()
         });
         next_id += 1;
@@ -191,6 +537,7 @@ pub fn build_context_rotators(
                 enabled: true,
                 cooldown_secs: 30,
                 keyless: !requires_key,
+                queue_schedule: main_queue_schedule(cfg),
                 ..Default::default()
             });
             next_id += 1;
@@ -366,6 +713,15 @@ pub fn resolve_thinking_params(
                 (None, None)
             }
         }
+        // Grok reasoning cannot be switched off: thinking off is its lowest effort (the adapter
+        // sends `low` when no effort is given), thinking on defaults to `high`.
+        "authgrok" => {
+            if cfg.get_bool_any(&["enable_gpt_thinking"], true) {
+                (cfg_effort_or("gpt_effort", "high"), None)
+            } else {
+                (None, None)
+            }
+        }
         "openai" | "openrouter" | "nvidia" | "authnd" | "literouter" | "authgpt" => {
             if cfg.get_bool_any(&["enable_gpt_thinking"], true) {
                 let eff = if cfg.get_str("gpt_effort").is_some() {
@@ -458,6 +814,11 @@ pub fn served_model_spec(response_model: &str, requested: String) -> String {
 /// - Automatic `truncation_retry` recovery on `finish_reason = length/max_tokens`
 /// - Full verbose stage logging + optional debug payload dumps
 pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchResult> {
+    // Settings the browser/proxy providers read at request time (Vertex location, AuthGem
+    // project, AuthZA access mode).
+    if let Ok(all) = ctx.config.get_all() {
+        glossarion_providers::provider_settings::apply(&all);
+    }
     let attempts = ctx.max_retries.max(1);
     let mut last_err = anyhow!("No attempts executed");
     let mut escalate_to_fallback = false;
@@ -601,19 +962,29 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
             };
 
-        // Optional per-key pacing delay
-        if chosen_entry.api_call_delay_ms > 0 {
-            let delay_ms = if chosen_entry.api_call_delay_max_ms > chosen_entry.api_call_delay_ms {
-                let span = chosen_entry.api_call_delay_max_ms - chosen_entry.api_call_delay_ms;
-                chosen_entry.api_call_delay_ms + (rand::random::<u64>() % (span + 1))
+        // Request Queue: when every usable key of the chosen pool is inside its queue window the
+        // request waits until the earliest window end
+        if !is_fallback {
+            let (queue_rot, queue_ctx) = if pool_tag == "truncation_retry" {
+                (&ctx.rotators.truncation, KeyContext::TruncationRetry)
             } else {
-                chosen_entry.api_call_delay_ms
+                (&ctx.rotators.primary, ctx.rotators.context)
             };
-            tokio::select! {
-                _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
-                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            if let Some(until) = queue_rot.queue_wait_until(Some(queue_ctx)) {
+                wait_for_queue_window(&ctx, until).await?;
             }
         }
+
+        // API call delay: a key's own delay wins over the global `delay` setting. The guard
+        // marks the end of this call for the next one's wait when it goes out of scope.
+        let delay_range = if chosen_entry.api_call_delay_ms > 0 {
+            let lo = chosen_entry.api_call_delay_ms as f64 / 1000.0;
+            let hi = (chosen_entry.api_call_delay_max_ms as f64 / 1000.0).max(lo);
+            (lo, hi)
+        } else {
+            global_delay_range(ctx.config)
+        };
+        let _pacing = wait_api_call_turn(&ctx, delay_range).await?;
 
         // Resolve manifest + model cleanly for THIS key (cross-provider safe!)
         let (manifest, model_id) = {
@@ -624,28 +995,57 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 ctx.default_model_spec,
             )
         };
+        if !ctx.base_req.images.is_empty()
+            && matches!(
+                manifest.adapter,
+                AdapterKind::GoogleTranslateFree | AdapterKind::AuthNd | AdapterKind::Opera
+            )
+        {
+            return Err(anyhow!(
+                "Provider '{}' does not accept image input; pick a vision model (OpenAI, Anthropic, Gemini, OpenRouter, AuthGPT, AuthGem, AuthCD ...) for manga and image translation",
+                manifest.id
+            ));
+        }
         let adapter = build_adapter(manifest.clone());
 
         // Clone a clean request from base_req (ZERO override leakage across attempts!)
         let mut req = ctx.base_req.clone();
         req.model = model_id.clone();
         req.api_key = chosen_entry.api_key.clone();
-        req.stream = enable_streaming && manifest.supports_streaming;
+        // NanoGPT-style providers drop long non-streaming requests: they always stream.
+        req.stream = (enable_streaming && manifest.supports_streaming) || manifest.force_stream;
         req.enable_repetition_watch = ctx.config.get_bool_any(
             &["forced_truncation_enabled", "enable_repetition_watch"],
             true,
         );
+        req.provider_settings = provider_settings_from_config(ctx.config);
 
         if !chosen_entry.custom_endpoint.trim().is_empty() {
             req.base_url_override = Some(chosen_entry.custom_endpoint.trim().to_string());
+        } else if !manifest.base_url_setting.is_empty() {
+            // `groq_base_url`, `fireworks_base_url`: the Settings override of the provider's URL.
+            if let Some(url) = ctx
+                .config
+                .get_str(&manifest.base_url_setting)
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+            {
+                req.base_url_override = Some(url);
+            }
         }
         // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
         // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
         // unless this stage explicitly disabled thinking in Settings.
-        let stage_thinking_disabled = (ctx.stage == "direct_text"
-            && ctx
-                .config
-                .get_bool_any(&["direct_text_disable_thinking"], false))
+        let stage_thinking_disabled = (ctx.stage == "manga_ocr"
+            && ctx.config.get_bool_any(
+                &["manga_settings.ocr.manga_ocr_disable_thinking"],
+                true,
+            ))
+            || (ctx.stage == "manga_manual_translate"
+                && ctx.config.get_bool_any(
+                    &["manga_settings.manual_edit.translate_this_text_disable_thinking"],
+                    true,
+                ))
             || (ctx.stage == "glossary"
                 && ctx.config.get_bool_any(
                     &["disable_glossary_thinking", "glossary_disable_thinking"],
@@ -742,6 +1142,53 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             if tk > 0 {
                 req.top_k = Some(tk as u32);
             }
+        }
+
+        // Block other scripts (sampler-level ban) and the preset logit-bias word lists
+        let mut guard_scripts: Vec<&'static str> = Vec::new();
+        let mut guard_source = String::new();
+        {
+            let ban_base_url = req
+                .base_url_override
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&manifest.base_url)
+                .to_string();
+            let ban_api_key = req.api_key.clone();
+            let source_text = req
+                .messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let input = crate::script_ban::BanInput {
+                config: ctx.config,
+                stage: ctx.stage,
+                tag: ctx.tag,
+                book_id: ctx.book_id,
+                provider_id: &manifest.id,
+                model: &model_id,
+                base_url: &ban_base_url,
+                api_key: &ban_api_key,
+                anti_duplicate: anti_dup_enabled,
+                source_text: &source_text,
+            };
+            guard_scripts = crate::script_ban::request_ban(&input).0;
+            if let Some(extra) = crate::script_ban::logit_bias_for(&input).await {
+                let n = extra.len();
+                let merged = req.logit_bias.get_or_insert_with(serde_json::Map::new);
+                for (k, v) in extra {
+                    merged.insert(k, v);
+                }
+                if let Some(eb) = ctx.bus {
+                    let msg = format!("🔤 Block other scripts / logit bias: {n} tokens for {model_id}");
+                    if crate::script_ban::log_once(&msg) {
+                        eb.log_stage(ctx.job_id, ctx.book_id, ctx.stage, "info", "logit_bias", msg, None);
+                    }
+                }
+            }
+            guard_source = source_text;
         }
 
         let key_label = if is_fallback {
@@ -1037,6 +1484,32 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     continue;
                 }
 
+                // Output guard: foreign-script characters in an answer that should not have them
+                if !guard_scripts.is_empty() {
+                    let allow = ctx.config.get_bool_any(&["script_ban_allow_kaomoji"], false);
+                    if let Some(leak) = crate::script_ban::foreign_script_leak(
+                        &resp.text,
+                        &guard_scripts,
+                        &guard_source,
+                        allow,
+                    ) {
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                ctx.stage,
+                                "warn",
+                                "foreign_script_leak",
+                                format!(
+                                    "⚠️ [{}] The answer holds {} character(s) of a blocked script: {}",
+                                    ctx.tag, leak.chars, leak.sample
+                                ),
+                                None,
+                            );
+                        }
+                    }
+                }
+
                 // Success!
                 if is_fallback {
                     ctx.rotators.fallback.record_success(chosen_entry.id);
@@ -1114,6 +1587,9 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             }
             Err(e) => {
                 let msg = e.to_string();
+                // authgem/ errors say themselves whether a retry can help (Glossarion's
+                // GeminiWebError kinds: only api_error is retried, a 400 included).
+                let route_retryable = glossarion_providers::authgem_error_retryable(&e);
                 last_err = e;
                 if ctx.cancel.is_cancelled() {
                     return Err(anyhow!("Cancelled"));
@@ -1148,7 +1624,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     return Err(last_err);
                 }
 
-                if !is_retryable_error(&msg) {
+                if !route_retryable.unwrap_or_else(|| is_retryable_error(&msg)) {
                     if !is_fallback && !ctx.rotators.fallback.is_empty() {
                         escalate_to_fallback = true;
                         if let Some(eb) = ctx.bus {
@@ -1321,6 +1797,69 @@ mod tests {
     }
     use glossarion_core::db::Db;
     use serde_json::Map;
+
+    #[test]
+    fn delay_range_text_parses_like_python() {
+        assert_eq!(parse_delay_range_text("5"), Some((5.0, 5.0)));
+        assert_eq!(parse_delay_range_text("5-7"), Some((5.0, 7.0)));
+        assert_eq!(parse_delay_range_text("5 \u{2013} 7"), Some((5.0, 7.0)));
+        assert_eq!(parse_delay_range_text("5-"), Some((5.0, 5.0)));
+        assert_eq!(parse_delay_range_text("7-5"), Some((7.0, 7.0)));
+        assert_eq!(parse_delay_range_text("0.5"), Some((0.5, 0.5)));
+        assert_eq!(parse_delay_range_text(""), None);
+        assert_eq!(parse_delay_range_text("-3"), None);
+        assert_eq!(parse_delay_range_text("abc"), None);
+    }
+
+    #[test]
+    fn global_delay_follows_delay_and_delay_max_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("cfg.db")).unwrap();
+        let cfg = ConfigStore::new(db);
+        // a new user: the Settings screen's default, fixed
+        assert_eq!(global_delay_range(&cfg), (3.0, 3.0));
+        let mut up = Map::new();
+        up.insert("delay".into(), json!(0.5));
+        cfg.patch(&up).unwrap();
+        assert_eq!(global_delay_range(&cfg), (0.5, 0.5));
+        let mut up = Map::new();
+        up.insert("delay".into(), json!(2.0));
+        up.insert("delay_max".into(), json!(4.0));
+        cfg.patch(&up).unwrap();
+        assert_eq!(global_delay_range(&cfg), (2.0, 4.0));
+        let mut up = Map::new();
+        up.insert("delay".into(), json!("5-7"));
+        up.insert("delay_max".into(), json!(""));
+        cfg.patch(&up).unwrap();
+        assert_eq!(global_delay_range(&cfg), (5.0, 7.0));
+        let mut up = Map::new();
+        up.insert("delay".into(), json!(0));
+        up.insert("delay_max".into(), json!(null));
+        cfg.patch(&up).unwrap();
+        assert_eq!(global_delay_range(&cfg), (0.0, 0.0));
+    }
+
+    #[test]
+    fn stagger_counts_the_delay_from_the_previous_call() {
+        let t0 = Instant::now();
+        let d = Duration::from_secs(3);
+        // first call of a run goes out at once
+        assert_eq!(plan_stagger(None, t0, d), (Duration::ZERO, t0));
+        // a call 1s after the previous one finished waits the remaining 2s
+        let (wait, slot) = plan_stagger(Some(t0), t0 + Duration::from_secs(1), d);
+        assert_eq!(wait, Duration::from_secs(2));
+        assert_eq!(slot, t0 + d);
+        // a second queued call gets the next slot, not the same one
+        let (wait2, slot2) = plan_stagger(Some(slot), t0 + Duration::from_secs(1), d);
+        assert_eq!(wait2, Duration::from_secs(5));
+        assert_eq!(slot2, t0 + d * 2);
+        // after the delay has passed: no wait
+        let now = t0 + Duration::from_secs(4);
+        assert_eq!(plan_stagger(Some(t0), now, d), (Duration::ZERO, now));
+        // a gap of more than twice the delay is a new run
+        let now = t0 + Duration::from_secs(7);
+        assert_eq!(plan_stagger(Some(t0), now, d), (Duration::ZERO, now));
+    }
 
     #[test]
     fn resolve_thinking_params_honors_taxonomy_defaults_and_explicit_disable() {

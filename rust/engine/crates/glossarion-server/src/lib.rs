@@ -1,4 +1,8 @@
+mod extras;
 mod parity;
+mod relations_view;
+mod sdlxliff_review;
+mod sdlxliff_text;
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -13,7 +17,7 @@ use futures::{SinkExt, StreamExt};
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db, LogQuery};
 use glossarion_core::epub::{
-    default_output_folder_for, extract_html_heading, inspect_epub, is_generic_chapter_stem,
+    extract_html_heading, inspect_epub, is_generic_chapter_stem,
     read_epub_chapter_html, read_epub_entry_bytes, sanitize_chapter_filename,
 };
 use glossarion_core::glossary::{GlossaryStore, GlossaryTerm, NewGlossaryTerm};
@@ -25,8 +29,10 @@ use glossarion_providers::auth::{
 };
 use glossarion_providers::manifest::AuthKind;
 use glossarion_providers::{
-    authgem_has_session, authgem_login, authgem_logout, build_adapter, AdapterKind,
-    ProviderManifest, ProviderRegistry,
+    authchatgpt_has_login, authds_has_session, authds_login, authds_logout, authgem_has_session,
+    authgem_login, authgem_logout, authgrok_begin_login, authgrok_has_login, authgrok_login_state,
+    authgrok_logout, authgrok_refresh, authnan_begin_login, authnan_complete, authnan_has_login,
+    authnan_logout, build_adapter, AdapterKind, ProviderManifest, ProviderRegistry,
 };
 use glossarion_translator::{EventBus, JobEngine, PipelineOptions};
 use serde::{Deserialize, Serialize};
@@ -186,7 +192,8 @@ impl AppState {
             progress.clone(),
             providers.clone(),
             bus.clone(),
-        );
+        )
+        .with_data_dir(paths.data_dir.clone());
         let ttl_secs = config.get_u64_any(&["model_poll_cache_ttl_secs"], DEFAULT_POLL_CACHE_TTL_SECS);
         let initial_poll_cache = PollCache::load(&paths.data_dir, ttl_secs);
         Ok(Self {
@@ -268,6 +275,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/config", get(get_config).patch(patch_config))
         .route("/api/providers", get(list_providers).post(save_provider))
         .route("/api/providers/{id}", delete(delete_provider))
+        .route("/api/providers/{id}/accounts", post(add_provider_account))
         .route("/api/models", get(list_models))
         .route("/api/models/poll", post(poll_models))
         .route("/api/auth/{id}", get(get_auth_status))
@@ -297,11 +305,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/logs", get(get_logs))
         .route("/api/logs/export", get(export_logs))
         .route("/api/logs/clear", post(clear_logs))
-        .route("/api/tools/direct-text", post(direct_text_translate))
         .route("/ws", get(ws_handler))
         .route("/ws/events", get(ws_handler));
 
-    parity::attach_parity_routes(router)
+    let router = parity::attach_parity_routes(router);
+    extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(router)))
         .layer(cors)
         .with_state(state)
 }
@@ -313,8 +321,9 @@ pub async fn start_server(
     token: String,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
     let state = AppState::open(data_dir, token)?;
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let listener = TcpListener::bind(bind_addr).await?;
+    extras::start_background(state);
     let local_addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
         axum::serve(listener, app).await?;
@@ -416,11 +425,54 @@ async fn delete_provider(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
+    // Removing a numbered sign-in (`authgpt2`) also forgets its saved login.
+    let account_login = st
+        .providers
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|m| !m.account_of.is_empty())
+        .cloned();
+    if let Some(m) = account_login {
+        if let Some(auth) = m.auth.as_ref() {
+            if auth.kind == AuthKind::GeminiWeb {
+                let _ = authgem_logout(&m).await;
+            } else if let Ok(path) = token_store::token_path(&m, auth) {
+                let _ = token_store::remove_tokens(&path);
+            }
+        }
+    }
     let res = st.providers.lock().unwrap().delete_manifest(&id);
     match res {
         Ok(_) => {
             let list = st.providers.lock().unwrap().list();
             Json(json!({ "providers": list })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+    }
+}
+
+/// Add another sign-in of a provider that supports several (`authgpt`, `authcd`, `authnd`):
+/// `authgpt2`, `authgpt3` ... Each has its own token file, like Glossarion's `authgptN/` routes.
+async fn add_provider_account(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let number = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("number"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(u32::MAX as u64) as u32);
+    let res = st.providers.lock().unwrap().add_numbered_account(&id, number);
+    match res {
+        Ok(account) => {
+            let list = st.providers.lock().unwrap().list();
+            Json(json!({ "ok": true, "account": account, "providers": list })).into_response()
         }
         Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
     }
@@ -466,43 +518,28 @@ fn format_model_id(p: &ProviderManifest, raw: &str) -> String {
     format!("{}/{trimmed}", p.id)
 }
 
+/// Hand the settings browser/proxy providers read at request time (Vertex location, the AuthGem
+/// GCP project, the AuthZA access mode) to the provider crate.
+fn apply_provider_settings(st: &AppState) {
+    if let Ok(all) = st.config.get_all() {
+        glossarion_providers::provider_settings::apply(&all);
+    }
+}
+
 fn resolve_provider_key(st: &AppState, provider_id: &str) -> String {
+    // Sign-in routes and local servers (including numbered accounts) never use a key string;
+    // a key set on OpenCode / Vertex / Google Translate is still honoured below.
     if matches!(
         provider_id,
-        "authcd" | "authgem" | "authgpt" | "authnd" | "opera"
-    ) {
+        "authcd" | "authgem" | "authgpt" | "authnd" | "opera" | "lmstudio" | "local"
+            | "ollamapull" | "koboldpull" | "authds" | "authchatgpt" | "authgrok" | "authnan" | "authgem-vertex" | "antigravity" | "authza" | "ocagy" | "autharena" | "search-gemini"
+    ) || glossarion_providers::manifest::parse_numbered_account(provider_id)
+        .map(|(_, _, len)| len == provider_id.len())
+        .unwrap_or(false)
+    {
         return String::new();
     }
-    if let Ok(all) = st.config.get_all() {
-        if let Some(pk) = all
-            .get("provider_keys")
-            .and_then(|v| v.as_object())
-            .and_then(|m| m.get(provider_id))
-            .and_then(|v| v.as_str())
-        {
-            if !pk.trim().is_empty() {
-                return pk.trim().to_string();
-            }
-        }
-    }
-    let env_keys: &[&str] = match provider_id {
-        "openai" => &["OPENAI_API_KEY"],
-        "anthropic" => &["ANTHROPIC_API_KEY"],
-        "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        "openrouter" => &["OPENROUTER_API_KEY"],
-        "literouter" => &["LITEROUTER_API_KEY"],
-        "deepseek" => &["DEEPSEEK_API_KEY"],
-        "nvidia" => &["NVIDIA_API_KEY"],
-        _ => &[],
-    };
-    for ek in env_keys {
-        if let Ok(v) = std::env::var(ek) {
-            if !v.trim().is_empty() {
-                return v.trim().to_string();
-            }
-        }
-    }
-    st.config.get_str("api_key").unwrap_or_default()
+    glossarion_translator::dispatch::resolve_api_key_for_provider(&st.config, provider_id)
 }
 
 pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> Value {
@@ -556,8 +593,16 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
             }
         }
 
-        // 2. Built-in / manifest default models
-        for raw_id in &p.default_models {
+        // 2. Built-in / manifest default models. authgem/: the account's live picker list replaces
+        // them (as in Glossarion), so a model the plan lacks (a locked 4 Carbon) is not offered.
+        let live_replaces_defaults = matches!(p.adapter, AdapterKind::AuthGem)
+            && cached_models.get(&p.id).is_some_and(|live| !live.is_empty());
+        let defaults: &[String] = if live_replaces_defaults {
+            &[]
+        } else {
+            &p.default_models
+        };
+        for raw_id in defaults {
             let id = format_model_id(p, raw_id);
             if seen.insert(id.clone()) {
                 models.push(json!({
@@ -572,11 +617,22 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
 
         let has_key = !resolve_provider_key(st, &p.id).is_empty();
         let status = cached_statuses.get(&p.id).cloned().unwrap_or_else(|| {
-            if p.id == "ollama" {
+            if matches!(p.id.as_str(), "ollama" | "lmstudio" | "local") {
                 "Local".into()
             } else if !p.requires_api_key {
                 match p.adapter {
-                    AdapterKind::AuthClaude | AdapterKind::AuthGpt => {
+                    AdapterKind::OllamaPull | AdapterKind::KoboldPull => "Managed local".into(),
+                    AdapterKind::Vertex | AdapterKind::GoogleTranslate => {
+                        "Google credentials file".into()
+                    }
+                    _ if matches!(p.id.as_str(), "opencode" | "ocz") => {
+                        if has_key { "Key set".into() } else { "Free tier".into() }
+                    }
+                    AdapterKind::Antigravity
+                    | AdapterKind::AuthZa
+                    | AdapterKind::Ocagy
+                    | AdapterKind::AuthArena => glossarion_providers::managed_auth::status_text(p),
+                    AdapterKind::AuthClaude | AdapterKind::AuthGpt | AdapterKind::AuthGemVertex => {
                         let signed_in = p
                             .auth
                             .as_ref()
@@ -596,7 +652,7 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
                             "Sign in required".into()
                         }
                     }
-                    AdapterKind::AuthGem => {
+                    AdapterKind::AuthGem | AdapterKind::SearchGemini => {
                         if authgem_has_session(p) {
                             "Signed in".into()
                         } else {
@@ -605,6 +661,35 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
                     }
                     AdapterKind::AuthNd => "Browser CAPTCHA".into(),
                     AdapterKind::Opera => "Opera CDP".into(),
+                    AdapterKind::AuthDs => {
+                        if authds_has_session(p) {
+                            "Signed in".into()
+                        } else {
+                            "Sign in required".into()
+                        }
+                    }
+                    // Works without a login: logged-out chatgpt.com answers guests.
+                    AdapterKind::AuthChatGpt => {
+                        if authchatgpt_has_login(p) {
+                            "Signed in".into()
+                        } else {
+                            "Guest (logged out)".into()
+                        }
+                    }
+                    AdapterKind::AuthGrok => {
+                        if authgrok_has_login(p) {
+                            "Signed in".into()
+                        } else {
+                            "Sign in required".into()
+                        }
+                    }
+                    AdapterKind::AuthNan => {
+                        if authnan_has_login(p) {
+                            "Signed in".into()
+                        } else {
+                            "Sign in required".into()
+                        }
+                    }
                     _ => "No key".into(),
                 }
             } else if has_key {
@@ -735,9 +820,20 @@ async fn poll_models(
         }
     };
 
+    apply_provider_settings(&st);
     let mut join_set = tokio::task::JoinSet::new();
     for manifest in targets {
         let key = resolve_provider_key(&st, &manifest.id);
+        if glossarion_providers::managed_auth::handles(&manifest)
+            && !glossarion_providers::managed_auth::status(&manifest).0
+        {
+            st.poll_cache
+                .lock()
+                .unwrap()
+                .statuses
+                .insert(manifest.id.clone(), "Sign in required".into());
+            continue;
+        }
         let public_catalog = matches!(manifest.id.as_str(), "openrouter" | "literouter" | "ollama");
         if manifest.requires_api_key && key.is_empty() && !public_catalog {
             st.poll_cache
@@ -749,11 +845,16 @@ async fn poll_models(
         }
         if let Some(auth) = manifest.auth.as_ref() {
             let missing_auth = match auth.kind {
+                // ChatGPT web works logged out: its model list is read as a guest too.
+                AuthKind::Oauth if manifest.adapter == AdapterKind::AuthChatGpt => false,
                 AuthKind::Oauth => token_store::load_any_tokens(&manifest, auth)
                     .ok()
                     .flatten()
                     .is_none(),
                 AuthKind::GeminiWeb => !authgem_has_session(&manifest),
+                AuthKind::DeepseekWeb => !authds_has_session(&manifest),
+                AuthKind::NanoKey => !authnan_has_login(&manifest),
+                // Grok may also sign in from the Grok CLI's login or the environment.
                 _ => false,
             };
             if missing_auth {
@@ -765,9 +866,15 @@ async fn poll_models(
                 continue;
             }
         }
+        // `groq_base_url` / `fireworks_base_url`: polling honours the Settings override too.
+        let base_override = (!manifest.base_url_setting.is_empty())
+            .then(|| st.config.get_str(&manifest.base_url_setting))
+            .flatten()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
         join_set.spawn(async move {
             let adapter = build_adapter(manifest.clone());
-            let res = adapter.list_models(&key, None).await;
+            let res = adapter.list_models(&key, base_override.as_deref()).await;
             (manifest, res)
         });
     }
@@ -837,7 +944,26 @@ async fn poll_models(
 // ---------------------------------------------------------------------------
 // Subscription / browser auth
 // ---------------------------------------------------------------------------
+/// Status of a managed (local proxy / CLI) provider, in the shape the Settings screen reads.
+fn managed_status_value(manifest: &ProviderManifest) -> Value {
+    let (logged_in, account) = glossarion_providers::managed_auth::status(manifest);
+    json!({
+        "ok": true,
+        "provider": manifest.id,
+        "kind": "managed",
+        "logged_in": logged_in,
+        "needs_login": !logged_in,
+        "account": account,
+        "expires_at": Value::Null,
+        "has_refresh_token": false,
+        "token_path": "",
+    })
+}
+
 fn auth_status_value(manifest: &ProviderManifest) -> Value {
+    if glossarion_providers::managed_auth::handles(manifest) {
+        return managed_status_value(manifest);
+    }
     let Some(auth) = manifest.auth.as_ref() else {
         return json!({ "ok": false, "error": "Provider has no auth configuration" });
     };
@@ -846,6 +972,9 @@ fn auth_status_value(manifest: &ProviderManifest) -> Value {
         AuthKind::GeminiWeb => "gemini_web",
         AuthKind::OperaCdp => "opera_cdp",
         AuthKind::NvidiaHcaptcha => "nvidia_hcaptcha",
+        AuthKind::DeepseekWeb => "deepseek_web",
+        AuthKind::GrokDevice => "grok_device",
+        AuthKind::NanoKey => "nano_key",
     };
     let token_path = token_store::token_path(manifest, auth)
         .ok()
@@ -869,6 +998,26 @@ fn auth_status_value(manifest: &ProviderManifest) -> Value {
                 .or_else(|| signed_in.then(|| "Google (gemini.google.com)".to_string()));
             (signed_in, !signed_in, label, None, false)
         }
+        AuthKind::DeepseekWeb => {
+            let signed_in = authds_has_session(manifest);
+            (
+                signed_in,
+                !signed_in,
+                signed_in.then(|| "DeepSeek (chat.deepseek.com)".to_string()),
+                None,
+                false,
+            )
+        }
+        AuthKind::NanoKey => {
+            let signed_in = authnan_has_login(manifest);
+            (
+                signed_in,
+                !signed_in,
+                tokens.as_ref().and_then(|t| t.account_label()),
+                tokens.as_ref().and_then(|t| t.expires_at),
+                false,
+            )
+        }
         _ => {
             let has_refresh = tokens
                 .as_ref()
@@ -889,7 +1038,7 @@ fn auth_status_value(manifest: &ProviderManifest) -> Value {
         }
     };
 
-    json!({
+    let mut status = json!({
         "ok": true,
         "provider": manifest.id,
         "kind": kind,
@@ -899,7 +1048,21 @@ fn auth_status_value(manifest: &ProviderManifest) -> Value {
         "expires_at": expires_at,
         "has_refresh_token": has_refresh,
         "token_path": token_path,
-    })
+    });
+    // Grok's device login: the code to approve, while one is open.
+    if auth.kind == AuthKind::GrokDevice {
+        if let Some(state) = authgrok_login_state(manifest) {
+            status["pending"] = json!(state.pending);
+            status["login_error"] = json!(state.error);
+            if state.pending {
+                status["user_code"] = json!(state.login.user_code);
+                status["verification_uri"] = json!(state.login.verification_uri);
+                status["auth_url"] = json!(state.login.open_url);
+                status["expires_in"] = json!(state.login.expires_in);
+            }
+        }
+    }
+    status
 }
 
 async fn get_auth_status(
@@ -910,7 +1073,7 @@ async fn get_auth_status(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let manifest = st.providers.lock().unwrap().get(&id).cloned();
+    let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     match manifest {
         Some(manifest) => Json(auth_status_value(&manifest)).into_response(),
         None => err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'")),
@@ -926,10 +1089,26 @@ async fn start_auth_login(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let manifest = st.providers.lock().unwrap().get(&id).cloned();
+    let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
+    apply_provider_settings(&st);
+    if glossarion_providers::managed_auth::handles(&manifest) {
+        return match glossarion_providers::managed_auth::login(&manifest).await {
+            Ok(message) => {
+                st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+                Json(json!({
+                    "ok": true,
+                    "provider": manifest.id,
+                    "message": message,
+                    "status": managed_status_value(&manifest),
+                }))
+                .into_response()
+            }
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        };
+    }
     let Some(auth) = manifest.auth.as_ref() else {
         return err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -961,12 +1140,13 @@ async fn start_auth_login(
             Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         },
         AuthKind::GeminiWeb => match authgem_login(&manifest).await {
-            Ok(account) => {
+            Ok(message) => {
                 st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
                 Json(json!({
                     "ok": true,
                     "provider": manifest.id,
-                    "account": account,
+                    "account": message,
+                    "message": message,
                     "status": auth_status_value(&manifest),
                 }))
                 .into_response()
@@ -989,6 +1169,59 @@ async fn start_auth_login(
             "status": auth_status_value(&manifest),
         }))
         .into_response(),
+        // A visible DeepSeek window on the route's own browser profile; returns once signed in.
+        AuthKind::DeepseekWeb => match authds_login(&manifest).await {
+            Ok(account) => {
+                st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+                Json(json!({
+                    "ok": true,
+                    "provider": manifest.id,
+                    "account": account,
+                    "status": auth_status_value(&manifest),
+                }))
+                .into_response()
+            }
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        },
+        // xAI device login: the code to approve and the page to open; the approval is polled in
+        // the background and the status route shows when it is done.
+        AuthKind::GrokDevice => match authgrok_begin_login(&manifest).await {
+            Ok(login) => {
+                if open_browser {
+                    glossarion_providers::auth::oauth::open_url(&login.open_url);
+                }
+                st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+                Json(json!({
+                    "ok": true,
+                    "provider": manifest.id,
+                    "auth_url": login.open_url,
+                    "manual_url": login.verification_uri,
+                    "user_code": login.user_code,
+                    "verification_uri": login.verification_uri,
+                    "expires_in": login.expires_in,
+                    "pending": true,
+                }))
+                .into_response()
+            }
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        },
+        AuthKind::NanoKey => match authnan_begin_login(&manifest).await {
+            Ok(start) => {
+                if open_browser {
+                    glossarion_providers::auth::oauth::open_url(&start.auth_url);
+                }
+                Json(json!({
+                    "ok": true,
+                    "provider": manifest.id,
+                    "auth_url": start.auth_url,
+                    "manual_url": start.manual_url,
+                    "state": start.state,
+                    "redirect_uri": start.redirect_uri,
+                }))
+                .into_response()
+            }
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        },
     }
 }
 
@@ -1001,7 +1234,7 @@ async fn complete_auth_login(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let manifest = st.providers.lock().unwrap().get(&id).cloned();
+    let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
@@ -1015,7 +1248,17 @@ async fn complete_auth_login(
     if input.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "Missing authorization code");
     }
-    match complete_login(&manifest, input).await {
+    let completed = match manifest.adapter {
+        AdapterKind::AuthNan => authnan_complete(&manifest, input).await,
+        AdapterKind::AuthGrok => Err(anyhow::anyhow!(
+            "Grok sign-in finishes by itself once you approve the code on accounts.x.ai"
+        )),
+        AdapterKind::AuthDs => Err(anyhow::anyhow!(
+            "DeepSeek sign-in is done in its own browser window"
+        )),
+        _ => complete_login(&manifest, input).await,
+    };
+    match completed {
         Ok(tokens) => Json(json!({
             "ok": true,
             "provider": manifest.id,
@@ -1036,18 +1279,33 @@ async fn refresh_auth_login(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let manifest = st.providers.lock().unwrap().get(&id).cloned();
+    let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
+    if glossarion_providers::managed_auth::handles(&manifest) {
+        apply_provider_settings(&st);
+        st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+        return Json(json!({
+            "ok": true,
+            "provider": manifest.id,
+            "status": managed_status_value(&manifest),
+        }))
+        .into_response();
+    }
     let Some(auth) = manifest.auth.clone() else {
         return err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Provider has no auth configuration",
         );
     };
+    // The ChatGPT web route refreshes the shared authgpt login under authgpt's own lock.
+    let mut refresh_manifest = manifest.clone();
+    if manifest.adapter == AdapterKind::AuthChatGpt {
+        refresh_manifest.id = "authgpt".into();
+    }
     match auth.kind {
-        AuthKind::Oauth => match refresh_tokens(&manifest, &auth).await {
+        AuthKind::Oauth => match refresh_tokens(&refresh_manifest, &auth).await {
             Ok(tokens) => Json(json!({
                 "ok": true,
                 "provider": manifest.id,
@@ -1079,6 +1337,24 @@ async fn refresh_auth_login(
             "status": auth_status_value(&manifest),
         }))
         .into_response(),
+        // The DeepSeek session lives in the browser profile and a NanoGPT key has no refresh
+        // token: nothing to refresh.
+        AuthKind::DeepseekWeb | AuthKind::NanoKey => Json(json!({
+            "ok": true,
+            "provider": manifest.id,
+            "status": auth_status_value(&manifest),
+        }))
+        .into_response(),
+        AuthKind::GrokDevice => match authgrok_refresh(&manifest).await {
+            Ok(account) => Json(json!({
+                "ok": true,
+                "provider": manifest.id,
+                "account": account,
+                "status": auth_status_value(&manifest),
+            }))
+            .into_response(),
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        },
     }
 }
 
@@ -1090,10 +1366,25 @@ async fn logout_auth(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let manifest = st.providers.lock().unwrap().get(&id).cloned();
+    let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
+    if glossarion_providers::managed_auth::handles(&manifest) {
+        apply_provider_settings(&st);
+        let result = glossarion_providers::managed_auth::logout(&manifest).await;
+        st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+        return match result {
+            Ok(message) => Json(json!({
+                "ok": true,
+                "provider": manifest.id,
+                "message": message,
+                "status": managed_status_value(&manifest),
+            }))
+            .into_response(),
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        };
+    }
     let Some(auth) = manifest.auth.as_ref() else {
         return err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1109,6 +1400,36 @@ async fn logout_auth(
             "status": auth_status_value(&manifest),
         }))
         .into_response();
+    }
+    if auth.kind == AuthKind::DeepseekWeb {
+        let result = authds_logout(&manifest).await;
+        st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+        return match result {
+            Ok(()) => Json(json!({
+                "ok": true,
+                "provider": manifest.id,
+                "status": auth_status_value(&manifest),
+            }))
+            .into_response(),
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        };
+    }
+    if matches!(auth.kind, AuthKind::GrokDevice | AuthKind::NanoKey) {
+        let result = if auth.kind == AuthKind::GrokDevice {
+            authgrok_logout(&manifest)
+        } else {
+            authnan_logout(&manifest)
+        };
+        st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+        return match result {
+            Ok(_) => Json(json!({
+                "ok": true,
+                "provider": manifest.id,
+                "status": auth_status_value(&manifest),
+            }))
+            .into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
     }
     match token_store::token_path(&manifest, auth) {
         Ok(path) => {
@@ -1327,6 +1648,38 @@ async fn import_library(
     }
 
     for raw_path in all_paths {
+        let mut raw_path = raw_path;
+        // HTML files, HTML / image ZIP archives and CBZ are wrapped into an EPUB first (as Glossarion
+        // does) and then imported like any EPUB; the results stay in the original file's output folder.
+        let mut out_override: Option<std::path::PathBuf> = None;
+        {
+            let orig = std::path::PathBuf::from(&raw_path);
+            let orig_ext = glossarion_core::book_formats::ext_of(&orig);
+            if orig.is_file() && glossarion_core::book_formats::is_packaged_epub_ext(&orig_ext) {
+                let folder = extras::output_folder_for(&st, &orig);
+                let epub_out = glossarion_core::book_formats::packaged_epub_path(&orig, &folder);
+                if !epub_out.is_file() {
+                    let (o, e) = (orig.clone(), epub_out.clone());
+                    let packed = tokio::task::spawn_blocking(move || {
+                        glossarion_core::book_formats::package_as_epub(&o, &e)
+                    })
+                    .await;
+                    match packed {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            errors.push(format!("{raw_path}: {e}"));
+                            continue;
+                        }
+                        Err(e) => {
+                            errors.push(format!("{raw_path}: {e}"));
+                            continue;
+                        }
+                    }
+                }
+                raw_path = epub_out.to_string_lossy().into_owned();
+                out_override = Some(folder);
+            }
+        }
         let p = Path::new(&raw_path);
         if !p.is_file() {
             errors.push(format!("File not found: {raw_path}"));
@@ -1345,7 +1698,9 @@ async fn import_library(
             match inspect_epub(p) {
                 Ok(meta) => {
                     let book_id = Uuid::new_v4().to_string();
-                    let out_folder = default_output_folder_for(p);
+                    let out_folder = out_override
+                        .clone()
+                        .unwrap_or_else(|| extras::output_folder_for(&st, p));
                     let record = BookRecord {
                         id: book_id.clone(),
                         title: meta.title.clone(),
@@ -1383,18 +1738,16 @@ async fn import_library(
                 }
                 Err(e) => errors.push(format!("{raw_path}: {e}")),
             }
-        } else if matches!(ext.as_str(), "srt" | "vtt") {
+        } else if glossarion_core::book_formats::is_cue_book_ext(&ext) {
             if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
                 selected_path = Some(existing.source_path);
                 skipped.push(raw_path);
                 continue;
             }
-            match std::fs::read_to_string(p) {
-                Ok(raw_sub) => {
-                    let doc = glossarion_core::srt::parse_subtitles(&raw_sub);
-                    let batches = glossarion_core::srt::cues_to_html_batches(&doc, 40);
+            match glossarion_core::book_formats::cue_batches(p) {
+                Ok(batches) => {
                     let book_id = Uuid::new_v4().to_string();
-                    let out_folder = default_output_folder_for(p);
+                    let out_folder = extras::output_folder_for(&st, p);
                     let src_cache_dir = out_folder.join(".source_chapters");
                     let _ = std::fs::create_dir_all(&src_cache_dir);
                     let title = p
@@ -1439,6 +1792,67 @@ async fn import_library(
                 }
                 Err(e) => errors.push(format!("{raw_path}: {e}")),
             }
+        } else if ext == "pdf" {
+            if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
+                selected_path = Some(existing.source_path);
+                skipped.push(raw_path);
+                continue;
+            }
+            let use_sections = st.config.get_bool_any(&["pdf_use_toc_sections"], true);
+            let pdf_path = p.to_path_buf();
+            let extracted = tokio::task::spawn_blocking(move || {
+                glossarion_core::book_formats::pdf_chapters(&pdf_path, use_sections)
+            })
+            .await;
+            match extracted {
+                Ok(Ok(chs)) => {
+                    let book_id = Uuid::new_v4().to_string();
+                    let out_folder = extras::output_folder_for(&st, p);
+                    let src_cache_dir = out_folder.join(".source_chapters");
+                    let _ = std::fs::create_dir_all(&src_cache_dir);
+                    let title = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Untitled".into());
+                    let record = BookRecord {
+                        id: book_id.clone(),
+                        title,
+                        translated_title: None,
+                        author: String::new(),
+                        source_path: raw_path.clone(),
+                        output_folder: out_folder.to_string_lossy().to_string(),
+                        cover_href: None,
+                        accent: "#ef4444".into(),
+                        total_chapters: chs.len() as i64,
+                        completed_chapters: 0,
+                        status: "ready".into(),
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    if let Err(e) = st.db.upsert_book(&record) {
+                        errors.push(e.to_string());
+                        continue;
+                    }
+                    for (i, (ch_title, ch_html)) in chs.iter().enumerate() {
+                        let key = format!("{}", i + 1);
+                        let src_file = src_cache_dir.join(format!("ch_{:04}.html", i + 1));
+                        let _ = std::fs::write(&src_file, ch_html);
+                        let _ = st.progress.upsert_chapter(&make_chapter_row(
+                            book_id.clone(),
+                            key,
+                            i as i64,
+                            ch_title.clone(),
+                            format!("ch_{:04}.html", i + 1),
+                            src_file.to_string_lossy().to_string(),
+                            format!("chapter_{:04}.html", i + 1),
+                        ));
+                    }
+                    selected_path = Some(raw_path.clone());
+                    imported.push(raw_path);
+                }
+                Ok(Err(e)) => errors.push(format!("{raw_path}: {e}")),
+                Err(e) => errors.push(format!("{raw_path}: {e}")),
+            }
         } else if matches!(ext.as_str(), "txt" | "md") {
             if let Ok(Some(existing)) = st.db.get_book(&raw_path) {
                 selected_path = Some(existing.source_path);
@@ -1448,7 +1862,7 @@ async fn import_library(
             match glossarion_core::txt::split_text_file(p) {
                 Ok(chs) => {
                     let book_id = Uuid::new_v4().to_string();
-                    let out_folder = default_output_folder_for(p);
+                    let out_folder = extras::output_folder_for(&st, p);
                     let src_cache_dir = out_folder.join(".source_chapters");
                     let _ = std::fs::create_dir_all(&src_cache_dir);
                     let title = p
@@ -2889,7 +3303,14 @@ async fn submit_job(
                 .to_string();
             st.jobs.submit_qa_scan(target, mode)
         }
-        "compile" => st.jobs.submit_compile_epub(target),
+        "compile" => {
+            let pdf_after_epub = body
+                .params
+                .get("pdf_after_epub")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            st.jobs.submit_compile_epub(target, pdf_after_epub)
+        }
         "metadata" => st.jobs.submit_metadata_job(target),
         "translate_headers" => {
             let force = body
@@ -3061,43 +3482,6 @@ async fn clear_logs(
     match st.db.clear_logs(job_id.as_deref()) {
         Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-#[derive(Deserialize)]
-struct DirectTextBody {
-    text: String,
-    #[serde(default)]
-    system_prompt: Option<String>,
-}
-
-async fn direct_text_translate(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<DirectTextBody>,
-) -> Response {
-    if !st.authorized(&headers, None) {
-        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
-    }
-    match st
-        .jobs
-        .translate_direct_text(&body.text, body.system_prompt.as_deref())
-        .await
-    {
-        Ok(resp) => Json(json!({
-            "ok": true,
-            "text": resp.text,
-            "thinking_text": resp.thinking_text,
-            "model": resp.model,
-            "input_tokens": resp.input_tokens,
-            "output_tokens": resp.output_tokens,
-            "reasoning_tokens": resp.reasoning_tokens,
-            "cached_tokens": resp.cached_tokens,
-            "finish_reason": resp.finish_reason,
-            "ttft_ms": resp.ttft_ms,
-        }))
-        .into_response(),
-        Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
     }
 }
 
@@ -3441,7 +3825,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(pools["pools"].as_array().unwrap().len(), 9);
+        assert_eq!(pools["pools"].as_array().unwrap().len(), 11);
 
         let qa: serde_json::Value = client
             .get(format!("{base}/api/qa/chapters"))

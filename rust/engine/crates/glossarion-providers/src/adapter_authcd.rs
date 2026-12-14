@@ -386,7 +386,8 @@ impl AuthClaudeAdapter {
             ));
         }
         let mut token = ensure_access_token(&self.manifest, false).await?;
-        let messages = convert_messages(&req.messages);
+        let mut messages = convert_messages(&req.messages);
+        crate::adapter::attach_images_anthropic(&mut messages, &req.images);
         let mut use_temperature = req.temperature.is_some()
             && req.thinking_budget.is_none()
             && !model_rejects_temperature(&req.model);

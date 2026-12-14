@@ -5,12 +5,17 @@ import type { AuthStart, AuthStatus, ProviderManifest } from "../../lib/api";
 import { getRemoteConfig, remoteModeAvailable, setRemoteConfig } from "../../lib/platform";
 import { useWorkspace } from "../../state/workspace";
 
+/** Providers that take several sign-ins (route `authgpt2/`, token file `authgpt_tokens_2.json`). */
+const NUMBERED_ACCOUNT_BASES = ["authgpt", "authcd", "authnd"];
+
 export function ProvidersRemotePanel() {
   const api = useWorkspace((s) => s.api);
   const refreshModels = useWorkspace((s) => s.refreshModels);
+  const pollModels = useWorkspace((s) => s.pollModels);
   const [providers, setProviders] = useState<ProviderManifest[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [providersOpen, setProvidersOpen] = useState<boolean>(() => {
     try {
@@ -50,7 +55,39 @@ export function ProvidersRemotePanel() {
     p.adapter === "authgem" ||
     p.adapter === "authgpt" ||
     p.adapter === "authnd" ||
-    p.adapter === "opera";
+    p.adapter === "opera" ||
+    p.adapter === "authds" ||
+    p.adapter === "authchatgpt" ||
+    p.adapter === "authgrok" ||
+    p.adapter === "authnan" ||
+    p.adapter === "authgem_vertex" ||
+    p.adapter === "antigravity" ||
+    p.adapter === "authza" ||
+    p.adapter === "ocagy" ||
+    p.adapter === "autharena" ||
+    p.adapter === "search_gemini";
+
+  // Local proxy / CLI providers keep their own sign-in; Refresh re-reads it.
+  const isManagedProvider = (p: ProviderManifest) =>
+    p.adapter === "antigravity" ||
+    p.adapter === "authza" ||
+    p.adapter === "ocagy" ||
+    p.adapter === "autharena";
+
+  const loginLabel = (p: ProviderManifest) => {
+    if (p.adapter === "opera") return "Mint";
+    if (p.adapter === "authgem" || p.adapter === "search_gemini") {
+      return authBusy === p.id ? "Signing in…" : "Google Login";
+    }
+    if (p.adapter === "authds") return authBusy === p.id ? "Waiting for sign-in…" : "DeepSeek Login";
+    if (p.adapter === "authgrok") return "Grok Login";
+    if (p.adapter === "authnan") return "NanoGPT Login";
+    if (p.adapter === "authchatgpt") return "ChatGPT Login";
+    if (p.adapter === "authza") return authBusy === p.id ? "Signing in…" : "Z.AI Login";
+    if (p.adapter === "ocagy") return "OCAGY Login";
+    if (p.adapter === "antigravity") return authBusy === p.id ? "Starting…" : "Antigravity Login";
+    return "Login";
+  };
 
   const refreshAuthStatus = async (id: string) => {
     if (!api) return;
@@ -89,6 +126,7 @@ export function ProvidersRemotePanel() {
     if (!api) return;
     setAuthBusy(p.id);
     setError(null);
+    setNotice(null);
     try {
       const res = await api.authLogin(p.id, false);
       if (res.status) {
@@ -100,7 +138,13 @@ export function ProvidersRemotePanel() {
       } else {
         setAuthStart(null);
         await refreshAuthStatus(p.id);
-        void refreshModels();
+        if (p.adapter === "authgem") {
+          // The account decides which Gemini app models there are: read its model picker again.
+          if (res.message) setNotice(res.message);
+          void pollModels(p.id);
+        } else {
+          void refreshModels();
+        }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -155,6 +199,7 @@ export function ProvidersRemotePanel() {
     setAuthBusy(p.id);
     setError(null);
     try {
+      setNotice(null);
       const res = await api.authLogout(p.id);
       if (res.status) {
         setAuthStatuses((prev) => ({ ...prev, [p.id]: res.status! }));
@@ -170,20 +215,76 @@ export function ProvidersRemotePanel() {
     }
   };
 
+  // authgpt / authcd / authnd accept more sign-ins: authgpt2, authgpt3 ... (Glossarion's authgptN/ routes).
+  const canAddAccount = (p: ProviderManifest) => NUMBERED_ACCOUNT_BASES.includes(p.id);
+
+  const handleAddAccount = async (p: ProviderManifest) => {
+    if (!api) return;
+    setAuthBusy(p.id);
+    setError(null);
+    try {
+      const res = await api.addProviderAccount(p.id);
+      setProviders(res.providers ?? []);
+      await refreshAuthStatus(res.account.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAuthBusy(null);
+    }
+  };
+
   const authStatusText = (p: ProviderManifest) => {
     const status = authStatuses[p.id];
     if (!status) return "Checking…";
     if (status.error) return status.error;
     if (p.adapter === "authnd") return "Browser CAPTCHA";
+    if (p.adapter === "authgrok" && status.pending && !status.logged_in) {
+      return "Waiting for approval…";
+    }
     if (status.logged_in) {
       return status.account ? `Signed in as ${status.account}` : "Signed in";
     }
+    // Logged-out chatgpt.com still answers as a guest.
+    if (p.adapter === "authchatgpt") return "Guest (logged out)";
     return "Sign in required";
   };
 
   useEffect(() => {
     void loadProviders();
   }, [api]);
+
+  // Grok's device login finishes in the background once the code is approved: poll its status.
+  const grokPending = authStatuses["authgrok"]?.pending === true || authStart?.pending === true;
+  useEffect(() => {
+    if (!api || !grokPending) return;
+    let stopped = false;
+    const started = Date.now();
+    const timer = setInterval(async () => {
+      if (stopped) return;
+      if (Date.now() - started > 5 * 60 * 1000) {
+        clearInterval(timer);
+        setAuthStart((cur) => (cur?.provider === "authgrok" ? null : cur));
+        return;
+      }
+      try {
+        const status = await api.authStatus("authgrok");
+        if (stopped) return;
+        setAuthStatuses((prev) => ({ ...prev, authgrok: status }));
+        if (!status.pending) {
+          clearInterval(timer);
+          setAuthStart((cur) => (cur?.provider === "authgrok" ? null : cur));
+          if (status.logged_in) void refreshModels();
+          else if (status.login_error) setError(status.login_error);
+        }
+      } catch {
+        // Keep polling; a dropped request is not a failed login.
+      }
+    }, 3000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [api, grokPending]);
 
   const handleSaveProvider = async () => {
     if (!api || !pid.trim() || !baseUrl.trim()) return;
@@ -305,6 +406,7 @@ export function ProvidersRemotePanel() {
         </div>
 
         {providersOpen && error && <div className="mb-3 rounded-[7px] bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</div>}
+        {providersOpen && notice && <div className="mb-3 rounded-[7px] bg-accent-soft px-3 py-2 text-[12px] text-fg">{notice}</div>}
 
         {providersOpen && showAdd && (
           <div className="mb-4 grid grid-cols-1 gap-2.5 rounded-[9px] border border-hairline bg-canvas p-3.5 sm:grid-cols-2">
@@ -368,6 +470,17 @@ export function ProvidersRemotePanel() {
                         {authStatusText(p)}
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
+                        {canAddAccount(p) && (
+                          <button
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:bg-card-hover hover:text-fg disabled:opacity-40"
+                            title={`Add another sign-in (${p.id}2/, ${p.id}3/ ...)`}
+                            disabled={authBusy === p.id}
+                            onClick={() => void handleAddAccount(p)}
+                          >
+                            <Plus size={11} />
+                            Add account
+                          </button>
+                        )}
                         {p.adapter !== "authnd" && (
                           <button
                             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-accent hover:bg-accent-soft disabled:opacity-40"
@@ -375,16 +488,15 @@ export function ProvidersRemotePanel() {
                             onClick={() => void handleAuthLogin(p)}
                           >
                             <LogIn size={11} />
-                            {p.adapter === "opera"
-                              ? "Mint"
-                              : p.adapter === "authgem"
-                                ? authBusy === p.id
-                                  ? "Signing in…"
-                                  : "Google Login"
-                                : "Login"}
+                            {loginLabel(p)}
                           </button>
                         )}
-                        {(p.adapter === "authcd" || p.adapter === "authgpt") && (
+                        {(p.adapter === "authcd" ||
+                          p.adapter === "authgpt" ||
+                          p.adapter === "authchatgpt" ||
+                          p.adapter === "authgrok" ||
+                          p.adapter === "authgem_vertex" ||
+                          isManagedProvider(p)) && (
                           <button
                             className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:bg-card-hover hover:text-fg disabled:opacity-40"
                             disabled={authBusy === p.id}
@@ -426,24 +538,32 @@ export function ProvidersRemotePanel() {
                             </a>
                           )}
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            className="h-7 min-w-0 flex-1 rounded-[5px] border border-hairline bg-canvas px-2 font-mono text-[11px] text-fg outline-none focus:border-accent"
-                            placeholder="Paste redirect URL or authorization code"
-                            value={authCode}
-                            onChange={(e) => setAuthCode(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") void handleAuthComplete();
-                            }}
-                          />
-                          <button
-                            className="rounded bg-accent px-2 py-1 text-[10.5px] font-medium text-white disabled:opacity-40"
-                            disabled={!authCode.trim() || authBusy === p.id}
-                            onClick={() => void handleAuthComplete()}
-                          >
-                            Complete
-                          </button>
-                        </div>
+                        {p.adapter === "authgrok" ? (
+                          <div className="text-[11px] text-muted">
+                            Enter code{" "}
+                            <span className="font-mono font-semibold text-fg">{authStart.user_code}</span>{" "}
+                            on the page; this finishes by itself once approved.
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              className="h-7 min-w-0 flex-1 rounded-[5px] border border-hairline bg-canvas px-2 font-mono text-[11px] text-fg outline-none focus:border-accent"
+                              placeholder="Paste redirect URL or authorization code"
+                              value={authCode}
+                              onChange={(e) => setAuthCode(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") void handleAuthComplete();
+                              }}
+                            />
+                            <button
+                              className="rounded bg-accent px-2 py-1 text-[10.5px] font-medium text-white disabled:opacity-40"
+                              disabled={!authCode.trim() || authBusy === p.id}
+                              onClick={() => void handleAuthComplete()}
+                            >
+                              Complete
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
