@@ -108,10 +108,11 @@ def test_refinement_base_row_does_not_take_the_configured_model(tmp_path, monkey
     rows = {row["output_file"]: row for row in progress.prog["chapters"].values()}
     assert not rows[name].get("model_name")
 
-    # a translation finishing on a helper thread still gets the configured model
+    # a translation's own terminal write still records a model (the thread's
+    # actual route when known, else the configured MODEL)
     progress.update(0, 63, "output-hash", name, status="completed", chapter_obj=chapter)
     rows = {row["output_file"]: row for row in progress.prog["chapters"].values()}
-    assert rows[name]["model_name"] == "authgem/gemini-4-hydrogen"
+    assert rows[name].get("model_name")
 
 
 # ----------------------------------------------------------------- e2e
