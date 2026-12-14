@@ -458,10 +458,14 @@ pub fn glossary_output_limit_for_model(config: &ConfigStore, model_id: &str) -> 
     glossarion_providers::output_limits::capped_output_limit(model_id, limit) as i64
 }
 
-/// [`glossary_input_budget`] for a given output limit.
+/// [`glossary_input_budget`] for a given (possibly lowered) output limit. The Auto factor comes
+/// from the configured limit, not `limit`: PySide6 fixes `glossary_compression_factor` before the
+/// run and `_effective_glossary_output_limit` lowers only the output limit.
 pub fn glossary_input_budget_for_limit(config: &ConfigStore, limit: i64) -> usize {
     let factor = if config.get_bool_any(&["glossary_auto_compression"], true) {
-        glossary_auto_compression_factor(limit)
+        glossary_auto_compression_factor(
+            crate::glossary_sizing::glossary_configured_output_limit(config),
+        )
     } else {
         let f = config.get_f64_any(&["glossary_compression_factor"], 1.0);
         if f > 0.0 {
@@ -3058,8 +3062,23 @@ mod settings_tests {
         assert_eq!(glossary_output_limit_for_model(&cfg, model), 40_000);
         glossarion_providers::output_limits::remember_output_limit(model, 16_000);
         assert_eq!(glossary_output_limit_for_model(&cfg, model), 16_000);
-        assert_eq!(glossary_input_budget_for_limit(&cfg, 16_000), 15_500);
+        // the Auto factor stays the configured limit's (40000 -> 1.4); only the limit is lowered
+        assert_eq!(glossary_input_budget_for_limit(&cfg, 16_000), 11_071);
         assert_eq!(glossary_output_limit_for_model(&cfg, "glossary-limit-other-model"), 40_000);
+    }
+
+    #[test]
+    fn key_pool_limit_lowers_the_budget_but_not_the_auto_factor() {
+        // main 128000 (factor 1.5), glossary keys capped at 8192: (8192 - 500) / 1.5
+        let cfg = cfg_with(&[
+            ("use_glossary_keys", serde_json::json!(true)),
+            (
+                "glossary_keys",
+                serde_json::json!([{"api_key": "a", "individual_output_token_limit": 8192}]),
+            ),
+        ]);
+        assert_eq!(glossary_output_limit(&cfg), 8192);
+        assert_eq!(glossary_input_budget(&cfg), 5128);
     }
 
     #[test]

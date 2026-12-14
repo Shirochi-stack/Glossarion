@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::chapter_rules::special_file_flags;
+
 pub const DEFAULT_PARALLEL_EPUB_PROFILE: &str = "Parallel EPUB Glossary";
 pub const PARALLEL_EPUB_SELECTION_CONFIG_KEY: &str = "parallel_epub_pair_selection";
 
@@ -133,24 +135,15 @@ fn nonpositive_layout(docs: &[Document]) -> Vec<usize> {
     layout
 }
 
-/// `special_file_flags`: with `protect_interior`, documents between the first and last non-special
-/// ones are never special, nor a trailing one with a digit in its name.
-pub fn special_file_flags(filenames: &[String], predicate: &dyn Fn(&str) -> bool, protect_interior: bool) -> Vec<bool> {
-    let mut flags: Vec<bool> = filenames.iter().map(|f| predicate(f)).collect();
-    if protect_interior {
-        if let Some(first) = flags.iter().position(|f| !f) {
-            let last = (first..flags.len()).rev().find(|i| !flags[*i]).unwrap_or(first);
-            for f in flags.iter_mut().take(last + 1).skip(first) {
-                *f = false;
-            }
-            for i in last + 1..flags.len() {
-                if file_stem(&filenames[i]).chars().any(|c| c.is_ascii_digit()) {
-                    flags[i] = false;
-                }
-            }
-        }
+/// The extraction mode of a Parallel EPUB Glossary run: `full` stays Full, anything else (Minimal
+/// included) is Balanced. PySide6 sends the pair prompt as GLOSSARY_SYSTEM_PROMPT through
+/// `extract_glossary_from_epub.build_prompt`, the Balanced/Full builder; the Minimal builder and its
+/// smart filter never touch the wrapped pair files.
+pub fn extraction_mode(glossary_mode: Option<&str>) -> String {
+    match glossary_mode.map(|m| m.trim().to_ascii_lowercase()) {
+        Some(m) if m == "full" => "full".into(),
+        _ => "balanced".into(),
     }
-    flags
 }
 
 /// `_chapter_special_flags`: the flags of the readable documents, taken from the whole reading order.
@@ -631,6 +624,15 @@ mod tests {
         assert_eq!(m[0].translated_index, Some(0));
         assert_eq!(m[0].strategy, "Reading order");
         assert_eq!(m[1].translated_index, Some(1));
+    }
+
+    #[test]
+    fn pair_runs_never_use_the_minimal_builder() {
+        assert_eq!(extraction_mode(Some("minimal")), "balanced");
+        assert_eq!(extraction_mode(Some("auto")), "balanced");
+        assert_eq!(extraction_mode(Some("balanced")), "balanced");
+        assert_eq!(extraction_mode(Some("Full")), "full");
+        assert_eq!(extraction_mode(None), "balanced");
     }
 
     #[test]

@@ -41,11 +41,17 @@ fn positive_int(v: Option<&Value>) -> Option<i64> {
 
 /// `_pool_output_limit_override`: the smallest output limit of the enabled keys (a key without its
 /// own `individual_output_token_limit` counts as `global_limit`); None when no key is enabled.
+/// A key added in this app's key editor keeps its limit as `max_output_tokens`
+/// (`profiles::add_pool_key`), read the same way as in `tsettings::translation_output_routes`.
 pub fn pool_output_limit_override(keys: &[Value], global_limit: i64) -> Option<i64> {
     keys.iter()
         .filter(|k| k.is_object())
         .filter(|k| k.get("enabled").and_then(Value::as_bool).unwrap_or(true))
-        .map(|k| positive_int(k.get("individual_output_token_limit")).unwrap_or(global_limit))
+        .map(|k| {
+            positive_int(k.get("individual_output_token_limit"))
+                .or_else(|| positive_int(k.get("max_output_tokens")))
+                .unwrap_or(global_limit)
+        })
         .min()
 }
 
@@ -59,13 +65,24 @@ fn main_output_limit(config: &ConfigStore) -> i64 {
     }
 }
 
+/// The configured glossary output limit, before any key pool or provider lowers it:
+/// `glossary_max_output_tokens` when positive, else the main output limit. PySide6 picks the Auto
+/// glossary compression factor from this limit (`settings_rules.apply_glossary_auto_compression`).
+pub fn glossary_configured_output_limit(config: &ConfigStore) -> i64 {
+    let own = Settings::new(config).int("glossary_max_output_tokens", -1);
+    if own > 0 {
+        own
+    } else {
+        main_output_limit(config)
+    }
+}
+
 /// `_effective_glossary_output_limit`: `glossary_max_output_tokens` when positive, else the main
 /// output limit; then, with "Use glossary keys" on, the glossary pool's limit, else with the
 /// multi-key pool on, that pool's limit.
 pub fn glossary_output_limit(config: &ConfigStore) -> i64 {
     let s = Settings::new(config);
-    let own = s.int("glossary_max_output_tokens", -1);
-    let effective = if own > 0 { own } else { main_output_limit(config) };
+    let effective = glossary_configured_output_limit(config);
     let pool = if s.boolean("use_glossary_keys", false) {
         pool_output_limit_override(&key_pool(config, "glossary_keys"), effective)
     } else if s.boolean("use_multi_api_keys", false) {
@@ -106,7 +123,10 @@ pub fn refinement_sizing(config: &ConfigStore) -> (i64, usize, f64) {
 }
 
 /// `_partial_b2_entries_per_request`: `partial_b2_entries_per_request` when positive, else
-/// automatic: `max(10, (output limit / compression factor) // 50)`.
+/// automatic: `max(10, (effective output limit / compression factor) // 50)`. The output limit is
+/// `get_effective_output_limit` (the smallest per-key limit of the translation routes, lowered to a
+/// limit a provider reported); a stored factor of 0 or less becomes 1e-12, as
+/// `get_effective_compression_factor` returns it.
 pub fn partial_b2_entries_per_request(config: &ConfigStore) -> usize {
     let s = Settings::new(config);
     let configured = s.int("partial_b2_entries_per_request", -1);
@@ -114,7 +134,7 @@ pub fn partial_b2_entries_per_request(config: &ConfigStore) -> usize {
         return configured as usize;
     }
     let max_out = {
-        let m = s.int("max_output_tokens", 128_000);
+        let m = crate::tsettings::effective_output_limit(config) as i64;
         if m <= 0 {
             8192
         } else {
@@ -124,7 +144,7 @@ pub fn partial_b2_entries_per_request(config: &ConfigStore) -> usize {
     let cf = {
         let f = effective_compression_factor(config);
         if f <= 0.0 {
-            3.0
+            0.000_000_000_001
         } else {
             f
         }
@@ -291,6 +311,12 @@ mod tests {
         assert_eq!(glossary_output_limit(&c), 4000);
         let c = cfg(&[("use_multi_api_keys", json!(true)), ("multi_api_keys", json!([]))]);
         assert_eq!(glossary_output_limit(&c), 128_000);
+        // a key saved by this app's key editor keeps its limit as max_output_tokens
+        let c = cfg(&[
+            ("use_glossary_keys", json!(true)),
+            ("glossary_keys", json!([{"api_key": "a", "max_output_tokens": 6000}])),
+        ]);
+        assert_eq!(glossary_output_limit(&c), 6000);
     }
 
     #[test]
@@ -331,6 +357,22 @@ mod tests {
         assert_eq!(partial_b2_entries_per_request(&c), 10);
         let c = cfg(&[("partial_b2_entries_per_request", json!(120))]);
         assert_eq!(partial_b2_entries_per_request(&c), 120);
+        // get_effective_output_limit: the Multi API Keys' smallest limit (16000), factor still from
+        // the main 128000 (3.0): 5333 / 50 = 106
+        let c = cfg(&[
+            ("use_multi_api_keys", json!(true)),
+            (
+                "multi_api_keys",
+                json!([{"api_key": "a", "model": "openai/gpt-4o", "individual_output_token_limit": 16000}]),
+            ),
+        ]);
+        assert_eq!(partial_b2_entries_per_request(&c), 106);
+        // a stored factor of 0 drops out (1e-12), it does not become 3.0
+        let c = cfg(&[
+            ("auto_compression_factor", json!(false)),
+            ("compression_factor", json!(0.0)),
+        ]);
+        assert!(partial_b2_entries_per_request(&c) > 1_000_000);
     }
 
     #[test]

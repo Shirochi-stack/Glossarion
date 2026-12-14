@@ -5175,9 +5175,12 @@ impl JobEngine {
         let engine = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
-            let mode = glossarion_core::glossary_rules::auto_glossary_mode(&engine.config)
-                .filter(|m| matches!(m.as_str(), "minimal" | "balanced" | "full"))
-                .unwrap_or_else(|| "balanced".into());
+            // The pair prompt always goes through the Balanced/Full builder (PySide6 puts it in
+            // GLOSSARY_SYSTEM_PROMPT for extract_glossary_from_epub.build_prompt), so Minimal runs
+            // as Balanced: no Minimal builder, no smart filter cutting up the wrapped pair files.
+            let mode = crate::parallel_epub::extraction_mode(
+                glossarion_core::glossary_rules::auto_glossary_mode(&engine.config).as_deref(),
+            );
             let res = crate::glossary_engine::run_glossary_extraction_with_prompt(
                 &engine.config,
                 &engine.glossary,
