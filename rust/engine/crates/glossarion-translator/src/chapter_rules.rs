@@ -84,7 +84,8 @@ impl SpecialFileRule {
         let ex = s.string("special_file_exact", "");
         Self {
             translate_special: s.boolean("translate_special_files", false),
-            translate_all_numbered: s.boolean("translate_all_numbered_html", false),
+            // PySide6's default is on (pyside6_defaults.json)
+            translate_all_numbered: s.boolean("translate_all_numbered_html", true),
             keywords: if kw.is_empty() {
                 DEFAULT_SPECIAL_KEYWORDS.iter().map(|s| s.to_string()).collect()
             } else {
