@@ -539,8 +539,7 @@ impl MangaSettings {
         if self.manga_output_token_limit > 0 {
             return Some(self.manga_output_token_limit as u32);
         }
-        let main = cfg.get_u64_any(&["max_output_tokens"], 0);
-        (main > 0).then_some(main as u32)
+        Some(crate::tsettings::max_output_tokens(cfg))
     }
 
     /// Reading order for a page of this shape: `webtoon` reads top to bottom, `manga` right to left.

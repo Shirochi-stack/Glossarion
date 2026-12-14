@@ -406,10 +406,7 @@ where
         .unwrap_or_else(|| "English".into());
     let ref_temp =
         config.get_f64_any(&["refinement_temperature", "translation_temperature"], 0.3) as f32;
-    let max_tokens = {
-        let v = config.get_u64_any(&["max_output_tokens"], 0);
-        (v > 0).then_some(v as u32)
-    };
+    let max_tokens = Some(crate::tsettings::max_output_tokens(config));
     let max_retries = config.get_u64_any(&["max_retries"], 7).clamp(1, 8) as usize;
     let write_sdlxliff = config.get_bool_any(&["output_sdlxliff", "write_sdlxliff"], true);
     let remove_ai_artifacts = crate::output_cleanup::ai_artifacts_level(config);

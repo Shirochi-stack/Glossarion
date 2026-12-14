@@ -1519,7 +1519,7 @@ export function TranslateWorkspace() {
                           type="number"
                           min={0}
                           step={1024}
-                          placeholder="Auto"
+                          placeholder="128000"
                           value={config.max_output_tokens ? String(config.max_output_tokens) : ""}
                           onChange={(e) => setValue("max_output_tokens", e.target.value ? Number(e.target.value) : 0)}
                           className="mt-1 h-8 w-full rounded-[6px] border border-hairline bg-field px-2 font-mono text-[12px] text-fg outline-none focus:border-accent"

@@ -389,10 +389,7 @@ impl ApiAdapter {
         );
         status_cb(&on_delta, format!("Vertex AI request to {loc} ({model})"));
         let t0 = Instant::now();
-        let b = self
-            .timeout(&req, self.client.post(&url).json(&body))
-            .bearer_auth(token);
-        let (val, raw) = self.send(b).await.map_err(|e| {
+        let vertex_error = |e: anyhow::Error| {
             let s = e.to_string();
             if s.contains("HTTP 404") {
                 anyhow!("Model {model} not found in region {loc} (Claude models are typically in us-east5): {s}")
@@ -403,48 +400,88 @@ impl ApiAdapter {
             } else {
                 anyhow!("Vertex AI error: {s}")
             }
-        })?;
-        let mut out;
-        if claude {
-            let text: String = val
-                .get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                .collect();
-            out = self.response(&req, text, raw, t0);
-            out.finish_reason = val.get("stop_reason").and_then(Value::as_str).map(String::from).or(out.finish_reason);
-            out.input_tokens = val.pointer("/usage/input_tokens").and_then(Value::as_u64);
-            out.output_tokens = val.pointer("/usage/output_tokens").and_then(Value::as_u64);
-        } else {
-            let mut text = String::new();
-            let mut thinking = String::new();
-            for part in val
-                .pointer("/candidates/0/content/parts")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(t) = part.get("text").and_then(Value::as_str) {
-                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                        thinking.push_str(t);
-                    } else {
-                        text.push_str(t);
-                    }
+        };
+        let b = self
+            .timeout(&req, self.client.post(&url).json(&body))
+            .bearer_auth(&token);
+        let (val, raw) = self.send(b).await.map_err(vertex_error)?;
+        if !claude {
+            // Long Decode (Gemini 4) on Vertex AI: follow the continuation token across hops.
+            let (long_decode, reason) = crate::long_decode::for_request(&req);
+            if let (true, Some(reason)) = (long_decode, reason.as_ref()) {
+                status_cb(
+                    &on_delta,
+                    format!("🧵 Vertex AI Long Decode on for {model}: {reason}; continuing past {} output tokens", crate::long_decode::HOP_TOKENS),
+                );
+            }
+            let mut out = self.vertex_gemini_response(&req, &val, raw, t0);
+            let mut next = crate::long_decode::next_token(
+                out.finish_reason.as_deref(),
+                val.pointer("/candidates/0/continuationToken").and_then(Value::as_str),
+                None,
+            );
+            let mut body = body;
+            while long_decode {
+                let Some(hop_token) = next.take() else {
+                    break;
+                };
+                body["continuationToken"] = json!(hop_token);
+                let b = self
+                    .timeout(&req, self.client.post(&url).json(&body))
+                    .bearer_auth(&token);
+                let (val, raw) = self.send(b).await.map_err(vertex_error)?;
+                let hop = self.vertex_gemini_response(&req, &val, raw, t0);
+                next = crate::long_decode::next_token(
+                    val.pointer("/candidates/0/finishReason").and_then(Value::as_str),
+                    val.pointer("/candidates/0/continuationToken").and_then(Value::as_str),
+                    Some(hop_token.as_str()),
+                );
+                crate::long_decode::merge_hop(&mut out, hop, false);
+            }
+            return Ok(out);
+        }
+        let text: String = val
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect();
+        let mut out = self.response(&req, text, raw, t0);
+        out.finish_reason = val.get("stop_reason").and_then(Value::as_str).map(String::from).or(out.finish_reason);
+        out.input_tokens = val.pointer("/usage/input_tokens").and_then(Value::as_u64);
+        out.output_tokens = val.pointer("/usage/output_tokens").and_then(Value::as_u64);
+        Ok(out)
+    }
+
+    /// The answer of one Gemini-on-Vertex `generateContent` call.
+    fn vertex_gemini_response(&self, req: &CompletionRequest, val: &Value, raw: String, t0: Instant) -> CompletionResponse {
+        let mut text = String::new();
+        let mut thinking = String::new();
+        for part in val
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    thinking.push_str(t);
+                } else {
+                    text.push_str(t);
                 }
             }
-            out = self.response(&req, text, raw, t0);
-            out.thinking_text = thinking;
-            out.finish_reason = val
-                .pointer("/candidates/0/finishReason")
-                .and_then(Value::as_str)
-                .map(|f| if f == "MAX_TOKENS" { "length".to_string() } else { f.to_ascii_lowercase() })
-                .or(out.finish_reason);
-            out.input_tokens = val.pointer("/usageMetadata/promptTokenCount").and_then(Value::as_u64);
-            out.output_tokens = val.pointer("/usageMetadata/candidatesTokenCount").and_then(Value::as_u64);
         }
-        Ok(out)
+        let mut out = self.response(req, text, raw, t0);
+        out.thinking_text = thinking;
+        out.finish_reason = val
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .map(|f| if f == "MAX_TOKENS" { "length".to_string() } else { f.to_ascii_lowercase() })
+            .or(out.finish_reason);
+        out.input_tokens = val.pointer("/usageMetadata/promptTokenCount").and_then(Value::as_u64);
+        out.output_tokens = val.pointer("/usageMetadata/candidatesTokenCount").and_then(Value::as_u64);
+        out
     }
 
     // ---- Cohere --------------------------------------------------------------------------------

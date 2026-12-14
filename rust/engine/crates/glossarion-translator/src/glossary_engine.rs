@@ -1541,10 +1541,7 @@ fn parse_refinement_response(
 }
 
 fn is_truncated_finish(finish_reason: Option<&str>) -> bool {
-    matches!(
-        finish_reason.unwrap_or("").trim().to_ascii_lowercase().as_str(),
-        "length" | "max_tokens" | "max_output_tokens"
-    )
+    crate::dispatch::is_truncated_finish_reason(finish_reason)
 }
 
 /// Real LLM-driven Glossary Refinement pass matching Legacy `glossary_refinement.py`:

@@ -296,6 +296,8 @@ pub fn provider_settings_from_config(
         "openrouter_preferred_provider".into(),
         s.string("openrouter_preferred_provider", "Auto"),
     );
+    // Long Decode (Gemini 4): auto / off / on (`gemini_long_decode`, GEMINI_LONG_DECODE).
+    out.insert("gemini_long_decode".into(), s.string("gemini_long_decode", "auto"));
     if let Some(Value::Object(map)) = s.value("gemini_safety_category_thresholds") {
         if !map.is_empty() {
             out.insert(
@@ -723,9 +725,10 @@ pub fn is_truncated_finish_reason(fr: Option<&str>) -> bool {
     let Some(raw) = fr else {
         return false;
     };
+    // "continuation": a Gemini 4 decode hop that ended at 65,536 tokens with Long Decode off
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
-        "length" | "max_tokens" | "max_output_tokens"
+        "length" | "max_tokens" | "max_output_tokens" | "continuation"
     )
 }
 
@@ -1265,6 +1268,11 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
 
         // Clone a clean request from base_req (ZERO override leakage across attempts!)
         let mut req = ctx.base_req.clone();
+        // `_normalize_token_params`: a request without its own limit gets the Output Token Limit
+        // (MAX_OUTPUT_TOKENS, default 128000).
+        if req.max_tokens.is_none() {
+            req.max_tokens = Some(crate::tsettings::max_output_tokens(ctx.config));
+        }
         req.model = model_id.clone();
         req.api_key = chosen_entry.api_key.clone();
         // NanoGPT-style providers drop long non-streaming requests: they always stream.
