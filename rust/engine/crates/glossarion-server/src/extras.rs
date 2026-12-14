@@ -39,6 +39,7 @@ pub fn attach_extras_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/extras/share/delete", post(share_delete))
         .route("/api/extras/share/transferit", post(share_transferit))
         .route("/api/extras/share/pixeldrain-check", post(share_pixeldrain_check))
+        .route("/api/extras/open", post(open_link))
         .route("/api/extras/drive", get(drive_get))
         .route("/api/extras/drive/settings", post(drive_settings))
         .route("/api/extras/drive/signin", post(drive_signin))
@@ -731,6 +732,44 @@ async fn share_pixeldrain_check(State(st): State<AppState>, headers: HeaderMap) 
         Ok(valid) => Json(json!({ "valid": valid })).into_response(),
         Err(e) => bad(e.to_string()),
     }
+}
+
+/// Hosts a share link or a hand-off page can be on. The UI may only open https links on these.
+const OPENABLE_HOSTS: &[&str] = &[
+    "transfer.it",
+    "litter.catbox.moe",
+    "gofile.io",
+    "pixeldrain.com",
+    "send.vis.ee",
+    "drive.google.com",
+    "docs.google.com",
+];
+
+pub(crate) fn is_openable_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw.trim()) else { return false };
+    if u.scheme() != "https" {
+        return false;
+    }
+    match u.host_str() {
+        Some(h) => OPENABLE_HOSTS.iter().any(|ok| h == *ok || h.ends_with(&format!(".{ok}"))),
+        None => false,
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenBody {
+    url: String,
+}
+
+async fn open_link(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<OpenBody>) -> Response {
+    if let Some(r) = deny(&st, &headers) {
+        return r;
+    }
+    if !is_openable_url(&body.url) {
+        return bad("That link is not one of the sharing services.");
+    }
+    glossarion_providers::auth::oauth::open_url(body.url.trim());
+    Json(json!({ "ok": true })).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1507,6 +1546,16 @@ mod tests {
         assert!(!dir.path().join("b.json").exists());
         assert!(dir.path().join("c.json").exists());
         assert!(dir.path().join("summary.html").exists());
+    }
+
+    #[test]
+    fn only_sharing_hosts_over_https_can_be_opened() {
+        assert!(is_openable_url("https://gofile.io/d/abc"));
+        assert!(is_openable_url("https://send.vis.ee/download/x/#y"));
+        assert!(!is_openable_url("http://gofile.io/d/abc"));
+        assert!(!is_openable_url("https://evilgofile.io/d/abc"));
+        assert!(!is_openable_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_openable_url("javascript:alert(1)"));
     }
 
     #[test]

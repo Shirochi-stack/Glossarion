@@ -7,6 +7,7 @@ import { isMacTauri, openFile, revealPath } from "../../lib/platform";
 import { filterSettings, groupSettings, relativeTime, type FlatSetting } from "../../lib/settings";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
+import { CloudSharingPanel } from "../tools/CloudSharingPanel";
 import { KeyPoolsPanel } from "../tools/KeyPoolsPanel";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
@@ -368,6 +369,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
   const showModelPanel = !results && ((cat.id === "models" && sub?.title === "Model & Run") || (cat.id === "model" && sub?.title === "Model & API"));
   const showProvidersPanel = !results && (cat.id === "model" || cat.id === "models") && (sub?.title === "Model & API" || sub?.title === "Model & Run");
   const showKeyPoolsPanel = !results && ((cat.id === "network" && sub?.title === "Keys & Endpoints") || (cat.id === "model" && sub?.title === "Generation"));
+  const showCloudPanel = !results && cat.id === "general" && sub?.title === "Library & Tools";
   const showPayloadsPanel = !results && ((cat.id === "network" && sub?.title === "Payloads & Debug") || (cat.id === "output" && sub?.title === "EPUB & Diagnostics"));
   const showContextModePanel = !results && cat.id === "context" && sub?.title === "Rolling Summary";
   const currentContextMode =
@@ -484,6 +486,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
                 <ProvidersRemotePanel />
               </div>
             )}
+            {showCloudPanel && <div className="mb-5"><CloudSharingPanel /></div>}
             {showKeyPoolsPanel && (
               <section className="surface-card mb-5 rounded-[12px] p-5">
                 <KeyPoolsPanel />
