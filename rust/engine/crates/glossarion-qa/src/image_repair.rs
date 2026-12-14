@@ -192,9 +192,9 @@ mod tests {
 
     #[test]
     fn flags_pages_with_changed_images_or_links() {
-        let src = r#"<p><img src="../Images/a.jpg"/></p><a href="#n1">1</a>"#;
-        assert!(!page_needs_repair(src, r#"<p><img src="../Images/a.jpg"/></p><a href="#n1">1</a>"#, true));
-        assert!(page_needs_repair(src, r#"<p><img src="images/b.jpg"/></p><a href="#n1">1</a>"#, false));
+        let src = r##"<p><img src="../Images/a.jpg"/></p><a href="#n1">1</a>"##;
+        assert!(!page_needs_repair(src, r##"<p><img src="../Images/a.jpg"/></p><a href="#n1">1</a>"##, true));
+        assert!(page_needs_repair(src, r##"<p><img src="images/b.jpg"/></p><a href="#n1">1</a>"##, false));
         let lost_link = r#"<p><img src="../Images/a.jpg"/></p>1"#;
         assert!(page_needs_repair(src, lost_link, true));
         assert!(!page_needs_repair(src, lost_link, false));
