@@ -746,6 +746,7 @@ pub fn to_new_term(t: &GlossaryTerm) -> NewGlossaryTerm {
         aliases: t.aliases.clone(),
         note: t.note.clone(),
         auto_inject: true,
+        extra: t.extra.clone(),
     }
 }
 
@@ -763,6 +764,7 @@ mod tests {
             aliases: vec![],
             note: String::new(),
             auto_inject: true,
+            extra: Default::default(),
         }
     }
 
