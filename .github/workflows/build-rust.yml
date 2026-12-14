@@ -15,6 +15,10 @@
 #   R_Glossarion_Rust_v<ver>_MAC.dmg           artifact R_Glossarion-Rust-MAC (universal .app)
 #   R_Glossarion_Rust_v<ver>_Linux.zip         artifact R_Glossarion-Rust-Linux (the AppImage, glibc 2.35+)
 #
+# Heavy feature dependencies are never packaged: the manga pipeline's ONNX Runtime library and models download
+# at runtime (engine manga_deps.rs, ort's load-dynamic). Each platform job fails if a bundle carries an
+# onnxruntime library, an .onnx model or a statically linked ONNX Runtime.
+#
 # A dispatch with rebuild N (1-99) names the files R_Glossarion_Rust_v<ver>_hotfixN_<platform> (the owner's
 # hotfix convention, as Flet Mini) and builds N into the app (GLOSSARION_RUST_HOTFIX), so its own updater
 # (src-tauri/src/updater.rs + engine/crates/glossarion-update) offers newer hotfixes of the same release.
@@ -238,6 +242,10 @@ jobs:
           (cd dist-rust && 7z a -tzip -mx=9 "$ASSET" Glossarion_Rust >/dev/null)
           ls -la dist-rust
           7z l "dist-rust/$ASSET"
+          # no ONNX Runtime and no models in the release file (they download at runtime)
+          if 7z l "dist-rust/$ASSET" | grep -Ei 'onnxruntime|\.onnx'; then echo "::error::the zip carries ONNX Runtime or a model"; exit 1; fi
+          if grep -aq 'inference_session\.cc' "$exe"; then echo "::error::ONNX Runtime is linked into the exe"; exit 1; fi
+          echo "No ONNX Runtime or models inside ($(stat -c %s "dist-rust/$ASSET") bytes)"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -305,6 +313,18 @@ jobs:
           lipo -archs rust/desktop/src-tauri/target/universal-apple-darwin/release/glossarion-rust | grep -q arm64
           lipo -archs rust/desktop/src-tauri/target/universal-apple-darwin/release/glossarion-rust | grep -q x86_64
           ls -la dist-rust
+          # no ONNX Runtime and no models in the dmg (they download at runtime)
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist-rust/$ASSET" >/dev/null
+          { find "$mnt" -print 2>/dev/null || true; } | sed "s|^$mnt|dmg:|"
+          bad="$(find "$mnt" \( -iname '*onnxruntime*' -o -iname '*.onnx' \) -print 2>/dev/null || true)"
+          app_bin="$( (find "$mnt" -path '*/Contents/MacOS/*' -type f 2>/dev/null || true) | sed -n 1p)"
+          linked=0
+          if [ -n "$app_bin" ] && grep -aq 'inference_session\.cc' "$app_bin"; then linked=1; fi
+          hdiutil detach "$mnt" >/dev/null
+          if [ -n "$bad" ]; then echo "::error::the dmg carries ONNX Runtime or a model: $bad"; exit 1; fi
+          if [ "$linked" = 1 ]; then echo "::error::ONNX Runtime is linked into the app binary"; exit 1; fi
+          echo "No ONNX Runtime or models inside ($(stat -f %z "dist-rust/$ASSET") bytes)"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -377,6 +397,14 @@ jobs:
           (cd dist-rust/stage && zip -9 "../$ASSET" Glossarion_Rust-x86_64.AppImage)
           ls -la dist-rust
           unzip -Z "dist-rust/$ASSET"
+          # no ONNX Runtime and no models inside the AppImage (they download at runtime)
+          (cd dist-rust && ./stage/Glossarion_Rust-x86_64.AppImage --appimage-extract >/dev/null)
+          find dist-rust/squashfs-root -type f | sed 's|^dist-rust/squashfs-root|AppImage:|' | sort
+          bad="$(find dist-rust/squashfs-root \( -iname '*onnxruntime*' -o -iname '*.onnx' \) -print)"
+          if [ -n "$bad" ]; then echo "::error::the AppImage carries ONNX Runtime or a model: $bad"; exit 1; fi
+          if grep -aq 'inference_session\.cc' dist-rust/squashfs-root/usr/bin/*; then echo "::error::ONNX Runtime is linked into the binary"; exit 1; fi
+          rm -rf dist-rust/squashfs-root
+          echo "No ONNX Runtime or models inside ($(stat -c %s "dist-rust/$ASSET") bytes)"
 
       # The app must start and its embedded engine come up (no crash) within a few seconds.
       - name: Smoke run (xvfb)

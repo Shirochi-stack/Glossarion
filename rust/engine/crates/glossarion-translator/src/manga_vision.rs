@@ -101,6 +101,10 @@ fn build_session(path: &Path) -> Result<Session> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().min(8))
         .unwrap_or(4);
+    // Without the downloaded library `ort` would look for a system one and abort the app.
+    if !crate::manga_deps::ort_ready() {
+        return Err(anyhow!("{}", crate::manga_deps::NOT_INSTALLED));
+    }
     let session = Session::builder()
         .map_err(|e| anyhow!("ONNX Runtime unavailable: {e}"))?
         .with_intra_threads(threads)

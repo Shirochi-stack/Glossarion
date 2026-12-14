@@ -2,11 +2,9 @@
 //! The page pipeline itself (detection, OCR, translation, cleaning, typesetting) is in `manga_pipeline`.
 
 use anyhow::{anyhow, Result};
-use futures::StreamExt;
-use glossarion_providers::adapter::{shared_http_client, strip_thinking_tags};
+use glossarion_providers::adapter::strip_thinking_tags;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MangaModelInfo {
@@ -22,10 +20,13 @@ pub struct MangaModelInfo {
     pub path: String,
 }
 
-/// One downloadable file of a local model.
+/// One downloadable file of a local model, with its size and the SHA-256 Hugging Face publishes for
+/// it (LFS object id; empty for small non-LFS files).
 struct ModelFile {
     filename: &'static str,
     url: &'static str,
+    size: u64,
+    sha256: &'static str,
 }
 
 struct ModelSpec {
@@ -43,10 +44,12 @@ const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
         name: "RT-DETR Speech Bubble Detector",
         role: "detector",
         description: "Detects manga speech bubbles, text bubbles and free text (ONNX).",
-        approx_mb: 38,
+        approx_mb: 161,
         files: &[ModelFile {
             filename: "rtdetr_bubble_v1.onnx",
             url: "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector.onnx",
+            size: 168_481_531,
+            sha256: "065744e91c0594ad8663aa8b870ce3fb27222942eded5a3cc388ce23421bd195",
         }],
     },
     ModelSpec {
@@ -54,10 +57,12 @@ const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
         name: "LaMa Manga Inpainter (anime / manga)",
         role: "inpaint",
         description: "Erases the original text and redraws the bubble or art behind it (ONNX, any size). Used for the anime / manga cleaning method.",
-        approx_mb: 200,
+        approx_mb: 197,
         files: &[ModelFile {
             filename: "lama-manga-dynamic.onnx",
             url: "https://huggingface.co/ogkalu/lama-manga-onnx-dynamic/resolve/main/lama-manga-dynamic.onnx",
+            size: 206_291_843,
+            sha256: "de31ffa5ba26916b8ea35319f6c12151ff9654d4261bccf0583a69bb095315f9",
         }],
     },
     ModelSpec {
@@ -65,10 +70,12 @@ const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
         name: "LaMa Inpainter (Carve, 512 x 512)",
         role: "inpaint",
         description: "General LaMa text inpainter (ONNX, fixed 512 x 512). Used for the lama cleaning method.",
-        approx_mb: 200,
+        approx_mb: 199,
         files: &[ModelFile {
             filename: "lama_fp32.onnx",
             url: "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+            size: 208_044_816,
+            sha256: "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
         }],
     },
     ModelSpec {
@@ -76,19 +83,25 @@ const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
         name: "MangaOCR Local Model",
         role: "ocr",
         description: "Offline Japanese manga OCR (ONNX encoder, decoder and vocabulary). Used when the OCR provider is manga-ocr.",
-        approx_mb: 450,
+        approx_mb: 440,
         files: &[
             ModelFile {
                 filename: "manga_ocr_encoder.onnx",
                 url: "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/encoder_model.onnx",
+                size: 343_454_249,
+                sha256: "15fa8155fe9bc1a7d25d9bb353debaa4def033d0174e907dbd2dd6d995def85f",
             },
             ModelFile {
                 filename: "manga_ocr_decoder.onnx",
                 url: "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/decoder_model.onnx",
+                size: 117_480_262,
+                sha256: "ef7765261e9d1cdc34d89356986c2bbc2a082897f753a89605ae80fdfa61f5e8",
             },
             ModelFile {
                 filename: "manga_ocr_vocab.txt",
                 url: "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/vocab.txt",
+                size: 30_216,
+                sha256: "",
             },
         ],
     },
@@ -150,42 +163,53 @@ pub fn list_manga_models(data_dir: &Path) -> Vec<MangaModelInfo> {
     MANGA_MODEL_CATALOG.iter().map(|s| spec_info(&dir, s)).collect()
 }
 
-/// Download a specific on-demand Manga model atomically (`.part` -> final filename), streaming to disk.
+/// Size of a model's missing files (a resumed `.part` file counts as not yet downloaded).
+pub fn model_download_bytes(data_dir: &Path, model_id: &str) -> u64 {
+    let Some(spec) = MANGA_MODEL_CATALOG.iter().find(|m| m.id == model_id) else {
+        return 0;
+    };
+    let dir = manga_models_dir(data_dir);
+    spec.files
+        .iter()
+        .filter(|f| !std::fs::metadata(dir.join(f.filename)).map(|m| m.len() > 0).unwrap_or(false))
+        .map(|f| f.size)
+        .sum()
+}
+
+/// Download a specific on-demand Manga model (resumable `.part` files, size and SHA-256 checked,
+/// renamed to the final name only when whole).
 pub async fn download_manga_model(data_dir: &Path, model_id: &str) -> Result<MangaModelInfo> {
+    let client = crate::manga_deps::download_client();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    download_manga_model_with(&client, data_dir, model_id, &cancel, &mut |_| {}).await
+}
+
+/// [`download_manga_model`] with a cancel token and a progress callback (bytes of this model so far).
+pub async fn download_manga_model_with(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    model_id: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+    on_bytes: &mut (dyn FnMut(u64) + Send),
+) -> Result<MangaModelInfo> {
     let spec = MANGA_MODEL_CATALOG
         .iter()
         .find(|m| m.id == model_id)
         .ok_or_else(|| anyhow!("Unknown manga model '{model_id}'"))?;
     let dir = manga_models_dir(data_dir);
     std::fs::create_dir_all(&dir)?;
-    let client = shared_http_client();
+    let mut done_before: u64 = 0;
     for file in spec.files {
         let final_path = dir.join(file.filename);
         if std::fs::metadata(&final_path).map(|m| m.len() > 0).unwrap_or(false) {
             continue;
         }
-        let part_path = dir.join(format!("{}.part", file.filename));
-        let resp = client.get(file.url).send().await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "HTTP {} downloading {} from {}",
-                resp.status(),
-                file.filename,
-                file.url
-            ));
-        }
-        let mut out = std::fs::File::create(&part_path)?;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| {
-                let _ = std::fs::remove_file(&part_path);
-                anyhow!("download of {} interrupted: {e}", file.filename)
-            })?;
-            out.write_all(&chunk)?;
-        }
-        out.flush()?;
-        drop(out);
-        std::fs::rename(&part_path, &final_path)?;
+        let base = done_before;
+        let size = (file.size > 0).then_some(file.size);
+        let sha = (!file.sha256.is_empty()).then_some(file.sha256);
+        crate::manga_deps::download_verified(client, file.url, &final_path, size, sha, cancel, &mut |n| on_bytes(base + n))
+            .await?;
+        done_before += file.size;
     }
     list_manga_models(data_dir)
         .into_iter()

@@ -6,9 +6,19 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import type { MangaModelsView, MangaPagesData } from "../../lib/api";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
+import { MangaDepsGate } from "./MangaDepsGate";
 import { useWorkspace } from "../../state/workspace";
 
+/** The Manga tab: the studio, or the dependency download screen until ONNX Runtime and the models are installed. */
 export function MangaWorkspace() {
+  return (
+    <MangaDepsGate>
+      <MangaStudio />
+    </MangaDepsGate>
+  );
+}
+
+function MangaStudio() {
   const { api, books, activeBookPath, currentJob, runJob, importPickedFiles } = useWorkspace(
     useShallow((s) => ({
       api: s.api,

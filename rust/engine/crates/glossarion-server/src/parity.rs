@@ -102,6 +102,10 @@ pub fn attach_parity_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/manga/models", get(manga_models_list))
         .route("/api/manga/models/download", post(manga_models_download))
         .route("/api/manga/models/{id}", delete(manga_models_delete))
+        // Runtime dependencies (ONNX Runtime + default models), downloaded only when the user asks
+        .route("/api/manga/deps", get(manga_deps_status))
+        .route("/api/manga/deps/download", post(manga_deps_download))
+        .route("/api/manga/deps/cancel", post(manga_deps_cancel))
         // Interactive job answer hook
         .route("/api/jobs/{id}/answer", post(answer_job))
 }
@@ -1946,6 +1950,29 @@ async fn manga_models_download(
         }
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, e.to_string()),
     }
+}
+
+async fn manga_deps_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(glossarion_translator::manga_deps::status(&st.paths.data_dir)).into_response()
+}
+
+async fn manga_deps_download(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    glossarion_translator::manga_deps::start_install(&st.paths.data_dir);
+    Json(glossarion_translator::manga_deps::status(&st.paths.data_dir)).into_response()
+}
+
+async fn manga_deps_cancel(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    glossarion_translator::manga_deps::cancel_install(&st.paths.data_dir);
+    Json(glossarion_translator::manga_deps::status(&st.paths.data_dir)).into_response()
 }
 
 async fn manga_models_delete(

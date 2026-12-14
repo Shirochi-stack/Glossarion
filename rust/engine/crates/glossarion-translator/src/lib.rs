@@ -7,6 +7,7 @@ pub mod glossary_engine;
 pub mod headers;
 pub mod image_translate;
 pub mod manga;
+pub mod manga_deps;
 pub mod manga_pipeline;
 pub mod manga_render;
 pub mod manga_settings;

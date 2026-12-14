@@ -113,6 +113,14 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
         models.notes.push("no data folder, local manga models are unavailable".into());
         return models;
     }
+    // ONNX Runtime is downloaded at runtime (Manga tab > Download dependencies), never bundled.
+    let wants_any = s.bubble_detection_enabled || !s.skip_inpainting || s.ocr_provider.to_ascii_lowercase().contains("manga");
+    if wants_any {
+        if let Err(e) = crate::manga_deps::ensure_ort(data_dir) {
+            models.notes.push(format!("local manga models are unavailable: {e}"));
+            return models;
+        }
+    }
     let dir = crate::manga::manga_models_dir(data_dir);
     if s.bubble_detection_enabled {
         let custom = PathBuf::from(s.bubble_model_path.trim());

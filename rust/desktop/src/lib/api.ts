@@ -706,6 +706,39 @@ export interface MangaModelsView {
   models: MangaModelInfo[];
 }
 
+/** One runtime dependency of the manga pipeline (ONNX Runtime or a default model). */
+export interface MangaDepItem {
+  id: string;
+  name: string;
+  description: string;
+  installed: boolean;
+  /** Bytes still to download (0 when installed). */
+  download_bytes: number;
+}
+
+export interface MangaDepsProgress {
+  running: boolean;
+  item: string;
+  phase: string;
+  done_bytes: number;
+  total_bytes: number;
+  error: string | null;
+  cancelled: boolean;
+}
+
+/** ONNX Runtime + the default manga models, downloaded at runtime (engine: manga_deps.rs). */
+export interface MangaDepsStatus {
+  installed: boolean;
+  supported: boolean;
+  platform: string;
+  ort_version: string;
+  deps_dir: string;
+  models_dir: string;
+  items: MangaDepItem[];
+  download_bytes: number;
+  progress: MangaDepsProgress;
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -1171,6 +1204,9 @@ export class Api {
       body: JSON.stringify({ path: pagePath, folder }),
     });
   mangaModels = () => this.request<MangaModelsView>("/api/manga/models");
+  mangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps");
+  downloadMangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps/download", { method: "POST", body: "{}" });
+  cancelMangaDeps = () => this.request<MangaDepsStatus>("/api/manga/deps/cancel", { method: "POST", body: "{}" });
   downloadMangaModel = (id: string) =>
     this.request<MangaModelsView>("/api/manga/models/download", {
       method: "POST",

@@ -548,6 +548,7 @@ describe("Phase 3 Workspaces (Translate, Library, Command Palette)", () => {
     (api as unknown as Record<string, unknown>).saveMangaTranslation = saveMangaSpy;
     (api as unknown as Record<string, unknown>).translateMangaPage = translatePageSpy;
     (api as unknown as Record<string, unknown>).assetUrl = (p: string) => `http://localhost${p}`;
+    (api as unknown as Record<string, unknown>).mangaDeps = async () => depsStatus(true);
 
     await useSettings.getState().init(api);
     await useWorkspace.getState().initWorkspace(api);
@@ -573,4 +574,67 @@ describe("Phase 3 Workspaces (Translate, Library, Command Palette)", () => {
     fireEvent.click(screen.getByRole("button", { name: /Translate All Pages/i }));
     await waitFor(() => expect(submitJob).toHaveBeenCalledWith("manga", ["/books/novel_cn.epub"], {}));
   });
+
+  it("replaces the Manga tab with the dependency download until ONNX Runtime and the models are installed", async () => {
+    const { api } = makeFakeApi();
+    let status = depsStatus(false);
+    const download = vi.fn(async () => {
+      status = { ...status, progress: { ...status.progress, running: true, item: "ONNX Runtime 1.22.0", phase: "downloading", total_bytes: status.download_bytes } };
+      return status;
+    });
+    const cancel = vi.fn(async () => {
+      status = { ...status, progress: { ...status.progress, running: false, cancelled: true } };
+      return status;
+    });
+    const pages = vi.fn(async () => ({ folder: "/out/novel_cn", pages: [] }));
+    (api as unknown as Record<string, unknown>).mangaDeps = async () => status;
+    (api as unknown as Record<string, unknown>).downloadMangaDeps = download;
+    (api as unknown as Record<string, unknown>).cancelMangaDeps = cancel;
+    (api as unknown as Record<string, unknown>).mangaPages = pages;
+
+    await useSettings.getState().init(api);
+    await useWorkspace.getState().initWorkspace(api);
+    render(<AppShell />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Manga" }));
+    await waitFor(() => expect(screen.getByText("Manga needs a few downloads first")).toBeTruthy());
+    expect(screen.getByText("~161 MB")).toBeTruthy();
+    expect(screen.getByText("430 MB")).toBeTruthy();
+    // The studio (and its page list) is not shown, and nothing downloads before the click.
+    expect(screen.queryByText("Translate All Pages")).toBeNull();
+    expect(download).not.toHaveBeenCalled();
+    expect(pages).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Download dependencies/i }));
+    await waitFor(() => expect(download).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByRole("progressbar")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: /Cancel/i }));
+    await waitFor(() => expect(cancel).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText(/Download cancelled/)).toBeTruthy());
+
+    // Retry resumes; once the engine reports everything installed the normal workspace appears.
+    fireEvent.click(screen.getByRole("button", { name: /Download dependencies/i }));
+    await waitFor(() => expect(download).toHaveBeenCalledTimes(2));
+    status = depsStatus(true);
+    await waitFor(() => expect(screen.getByText(/Translate All Pages/)).toBeTruthy(), { timeout: 3000 });
+    expect(pages).toHaveBeenCalled();
+  });
 });
+
+function depsStatus(installed: boolean) {
+  const mb = 1024 * 1024;
+  const item = (id: string, name: string, bytes: number) => ({ id, name, description: "", installed, download_bytes: installed ? 0 : bytes });
+  const items = [item("onnxruntime", "ONNX Runtime 1.22.0", 72 * mb), item("rtdetr_bubble_v1", "Detector", 161 * mb), item("lama_manga_onnx", "LaMa", 197 * mb)];
+  return {
+    installed,
+    supported: true,
+    platform: "windows x86_64",
+    ort_version: "1.22.0",
+    deps_dir: "/data/deps",
+    models_dir: "/data/models/manga",
+    items,
+    download_bytes: items.reduce((n, i) => n + i.download_bytes, 0),
+    progress: { running: false, item: "", phase: "", done_bytes: 0, total_bytes: 0, error: null, cancelled: false },
+  };
+}
