@@ -1,0 +1,908 @@
+//! Glossary settings that decide which entries are sent and which entries are duplicates, read the
+//! way Glossarion (PySide6) reads them:
+//!
+//! - Compression (`compress_glossary_*`): `glossary_compressor.py` / `glossary_matching.py`.
+//! - Duplicate detection (`glossary_duplicate_algorithm`, honorifics filter, alias-aware matching):
+//!   `duplicate_detection_config.py` and `extract_glossary_from_epub.py` (`skip_duplicate_entries`).
+//! - Entry types (`custom_entry_types`, `glossary_entry_type_filter_mode`) and the CJK script filter:
+//!   `extract_glossary_from_epub.py`.
+
+use crate::config::ConfigStore;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+// ─── Entry types ────────────────────────────────────────────────────────────────────────────────
+
+/// `custom_entry_types` (name -> enabled / has_gender). Empty or missing means Glossarion's
+/// `DEFAULT_CUSTOM_ENTRY_TYPES`, as `get_custom_entry_types()` returns.
+#[derive(Debug, Clone)]
+pub struct EntryTypes {
+    pub types: BTreeMap<String, (bool, bool)>,
+}
+
+impl Default for EntryTypes {
+    fn default() -> Self {
+        let mut types = BTreeMap::new();
+        for (name, gender) in [
+            ("character", true),
+            ("term", false),
+            ("surnames", false),
+            ("titles", true),
+            ("locations", false),
+            ("nicknames", true),
+        ] {
+            types.insert(name.to_string(), (true, gender));
+        }
+        Self { types }
+    }
+}
+
+impl EntryTypes {
+    pub fn from_value(v: Option<&Value>) -> Self {
+        let Some(obj) = v.and_then(|v| v.as_object()) else {
+            return Self::default();
+        };
+        if obj.is_empty() {
+            return Self::default();
+        }
+        let mut types = BTreeMap::new();
+        for (name, cfg) in obj {
+            let enabled = cfg.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
+            let gender = cfg.get("has_gender").and_then(|b| b.as_bool()).unwrap_or(false);
+            types.insert(name.clone(), (enabled, gender));
+        }
+        Self { types }
+    }
+
+    pub fn from_config(cfg: &ConfigStore) -> Self {
+        Self::from_value(cfg.get("custom_entry_types").ok().flatten().as_ref())
+    }
+
+    fn lookup(&self, entry_type: &str) -> Option<(bool, bool)> {
+        let t = entry_type.trim();
+        self.types.get(t).copied().or_else(|| {
+            let lc = t.to_lowercase();
+            self.types
+                .iter()
+                .find(|(k, _)| k.to_lowercase() == lc)
+                .map(|(_, v)| *v)
+        })
+    }
+
+    /// Lower-cased names of the enabled types.
+    pub fn enabled(&self) -> Vec<String> {
+        self.types
+            .iter()
+            .filter(|(_, (en, _))| *en)
+            .map(|(k, _)| k.trim().to_lowercase())
+            .collect()
+    }
+
+    /// `_entry_type_has_gender`: the type's `has_gender` flag.
+    pub fn has_gender(&self, entry_type: &str) -> bool {
+        match self.lookup(entry_type) {
+            Some((_, g)) => g,
+            None => false,
+        }
+    }
+
+    /// `_entry_type_has_active_gender`: an enabled type with gender.
+    pub fn has_active_gender(&self, entry_type: &str) -> bool {
+        matches!(self.lookup(entry_type), Some((true, true)))
+    }
+
+    /// `_entry_type_is_active`: enabled; an unknown type counts when it is character / term(s).
+    pub fn is_active(&self, entry_type: &str) -> bool {
+        match self.lookup(entry_type) {
+            Some((en, _)) => en,
+            None => matches!(
+                entry_type.trim().to_lowercase().as_str(),
+                "character" | "term" | "terms"
+            ),
+        }
+    }
+
+    /// The matcher's "gender-enabled entry": its type has gender on, or the row carries a gender
+    /// (`is_gender_entry_type`). Section names are plural (CHARACTERS) and rows singular, so both
+    /// spellings are tried.
+    pub fn is_gender_entry(&self, entry_type: &str, gender: &str) -> bool {
+        if !gender.trim().is_empty() {
+            return true;
+        }
+        let t = entry_type.trim().to_lowercase();
+        if self.has_gender(&t) {
+            return true;
+        }
+        let alt = if let Some(s) = t.strip_suffix('s') {
+            s.to_string()
+        } else {
+            format!("{t}s")
+        };
+        self.has_gender(&alt)
+    }
+}
+
+/// `_normalize_entry_type`: map a plural / possessive / -ies spelling onto an enabled type.
+pub fn normalize_entry_type(entry_type: &str, enabled: &[String]) -> String {
+    let has = |s: &str| enabled.iter().any(|e| e == s);
+    if entry_type.is_empty() || has(entry_type) {
+        return entry_type.to_string();
+    }
+    let cleaned = entry_type.replace("'s", "").replace("\u{2019}s", "");
+    if has(&cleaned) {
+        return cleaned;
+    }
+    if let Some(singular) = cleaned.strip_suffix('s') {
+        if !singular.is_empty() && has(singular) {
+            return singular.to_string();
+        }
+    }
+    if let Some(stem) = cleaned.strip_suffix("ies") {
+        let y = format!("{stem}y");
+        if has(&y) {
+            return y;
+        }
+    }
+    let plural = format!("{cleaned}s");
+    if has(&plural) {
+        return plural;
+    }
+    if let Some(stem) = cleaned.strip_suffix('y') {
+        let ies = format!("{stem}ies");
+        if has(&ies) {
+            return ies;
+        }
+    }
+    let ies = format!("{cleaned}ies");
+    if has(&ies) {
+        return ies;
+    }
+    entry_type.to_string()
+}
+
+/// `_is_entry_type_accepted` with `glossary_entry_type_filter_mode` (strict / loose / none).
+pub fn entry_type_accepted(mode: &str, entry_type: &str, enabled: &[String]) -> bool {
+    let mode = mode.trim().to_lowercase();
+    if mode == "none" || mode.is_empty() {
+        return true;
+    }
+    let t = entry_type.trim().to_lowercase();
+    if mode == "strict" {
+        return enabled.iter().any(|e| *e == t);
+    }
+    let n = normalize_entry_type(&t, enabled);
+    enabled.iter().any(|e| *e == n)
+}
+
+// ─── CJK script filter ──────────────────────────────────────────────────────────────────────────
+
+/// `_contains_cjk`.
+pub fn contains_cjk(s: &str) -> bool {
+    s.chars().any(is_cjk_char)
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(ch as u32,
+        0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F | 0x4E00..=0x9FFF
+        | 0x3400..=0x4DBF | 0x20000..=0x2A6DF | 0xF900..=0xFAFF | 0x3040..=0x309F
+        | 0x30A0..=0x30FF)
+}
+
+/// `_is_known_non_cjk_output_language`: the CJK filter only fires for these output languages.
+pub fn is_known_non_cjk_language(lang: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "english", "spanish", "french", "german", "italian", "portuguese", "dutch", "russian",
+        "polish", "swedish", "norwegian", "danish", "finnish", "czech", "hungarian", "romanian",
+        "turkish", "greek", "arabic", "hebrew", "hindi", "thai", "vietnamese", "bahasa indonesia",
+        "indonesian", "malay", "tagalog", "filipino", "ukrainian", "bulgarian", "croatian",
+        "serbian", "slovak", "slovenian", "latvian", "lithuanian", "estonian", "persian", "farsi",
+        "urdu", "bengali", "marathi", "punjabi", "gujarati", "tamil", "telugu", "kannada",
+        "malayalam", "swahili", "amharic", "hausa", "yoruba", "zulu", "catalan", "galician",
+        "basque", "icelandic", "albanian", "macedonian", "georgian", "armenian", "azerbaijani",
+        "kazakh", "uzbek", "mongolian", "nepali", "sinhala", "burmese", "khmer", "lao",
+        "afrikaans", "brazilian portuguese", "latin american spanish",
+    ];
+    let l = lang.trim().to_lowercase();
+    KNOWN.contains(&l.as_str())
+}
+
+/// Whether a text sample is mostly CJK (Hangul / Han / Kana) among its letters.
+pub fn sample_is_cjk(sample: &str) -> bool {
+    let mut cjk = 0usize;
+    let mut other = 0usize;
+    for ch in sample.chars() {
+        if is_cjk_char(ch) {
+            cjk += 1;
+        } else if ch.is_alphabetic() {
+            other += 1;
+        }
+    }
+    cjk > 0 && cjk >= other
+}
+
+/// "Filter CJK script entries": the reason an entry is rejected, or None to keep it.
+/// `cjk_source` = the source was detected as CJK. A `book` entry (the book title) always stays.
+pub fn cjk_filter_reject(
+    entry_type: &str,
+    raw: &str,
+    translated: &str,
+    cjk_source: bool,
+) -> Option<&'static str> {
+    if entry_type.trim().eq_ignore_ascii_case("book") {
+        return None;
+    }
+    let raw = raw.trim();
+    let tr = translated.trim();
+    if !tr.is_empty() && contains_cjk(tr) {
+        return Some("CJK in translated name");
+    }
+    if !raw.is_empty() && cjk_source && !contains_cjk(raw) {
+        return Some("no CJK in raw name");
+    }
+    None
+}
+
+// ─── Duplicate detection ────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DupAlgo {
+    Basic,
+    TokenSort,
+    Partial,
+    JaroWinkler,
+}
+
+/// `get_duplicate_detection_config()` for `glossary_duplicate_algorithm`.
+#[derive(Debug, Clone)]
+pub struct DuplicateConfig {
+    pub mode: String,
+    pub algorithms: Vec<DupAlgo>,
+    pub threshold: f64,
+    pub partial_weight: f64,
+}
+
+/// Glossarion's default "Partial ratio weight" (`GLOSSARY_PARTIAL_RATIO_WEIGHT`).
+pub const DEFAULT_PARTIAL_RATIO_WEIGHT: f64 = 0.45;
+
+impl DuplicateConfig {
+    pub fn new(mode: &str, base_threshold: f64, partial_weight: f64) -> Self {
+        use DupAlgo::*;
+        let mode = mode.trim().to_lowercase();
+        let (algorithms, threshold, mode) = match mode.as_str() {
+            "strict" => (vec![Basic], base_threshold.max(0.95), "strict"),
+            "balanced" => (vec![TokenSort, Partial], base_threshold, "balanced"),
+            "aggressive" => (
+                vec![Basic, TokenSort, Partial, JaroWinkler],
+                base_threshold.min(0.80),
+                "aggressive",
+            ),
+            "basic" => (vec![Basic], base_threshold, "basic"),
+            _ => (vec![Basic, TokenSort, Partial, JaroWinkler], base_threshold, "auto"),
+        };
+        let partial_weight = partial_weight.clamp(0.0, 1.0);
+        let mut algorithms: Vec<DupAlgo> = algorithms;
+        if partial_weight <= 0.0 {
+            algorithms.retain(|a| *a != Partial);
+        }
+        if algorithms.is_empty() {
+            algorithms.push(Basic);
+        }
+        Self {
+            mode: mode.to_string(),
+            algorithms,
+            threshold,
+            partial_weight,
+        }
+    }
+
+    pub fn from_config(cfg: &ConfigStore, base_threshold: f64) -> Self {
+        let mode = cfg
+            .get_str("glossary_duplicate_algorithm")
+            .unwrap_or_else(|| "auto".into());
+        Self::new(&mode, base_threshold, DEFAULT_PARTIAL_RATIO_WEIGHT)
+    }
+
+    /// `calculate_similarity_with_config`: the best score of the configured algorithms.
+    pub fn similarity(&self, a: &str, b: &str) -> f64 {
+        if a.is_empty() || b.is_empty() {
+            return 0.0;
+        }
+        let al = a.to_lowercase();
+        let bl = b.to_lowercase();
+        if al == bl {
+            return 1.0;
+        }
+        let mut best: f64 = 0.0;
+        for algo in &self.algorithms {
+            let s = match algo {
+                DupAlgo::Basic => fuzz_ratio(&al, &bl),
+                DupAlgo::TokenSort => token_sort_ratio(&al, &bl),
+                DupAlgo::Partial => partial_ratio(&al, &bl) * self.partial_weight,
+                DupAlgo::JaroWinkler => jaro_winkler(a, b),
+            };
+            best = best.max(s);
+        }
+        best
+    }
+}
+
+fn lcs_len(a: &[char], b: &[char]) -> usize {
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    let mut prev = vec![0usize; b.len() + 1];
+    let mut cur = vec![0usize; b.len() + 1];
+    for &ca in a {
+        for (j, &cb) in b.iter().enumerate() {
+            cur[j + 1] = if ca == cb {
+                prev[j] + 1
+            } else {
+                prev[j + 1].max(cur[j])
+            };
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn ratio_chars(a: &[char], b: &[char]) -> f64 {
+    let total = a.len() + b.len();
+    if total == 0 {
+        return 1.0;
+    }
+    2.0 * lcs_len(a, b) as f64 / total as f64
+}
+
+/// RapidFuzz `fuzz.ratio` / 100 (normalized Indel similarity).
+pub fn fuzz_ratio(a: &str, b: &str) -> f64 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    ratio_chars(&a, &b)
+}
+
+/// RapidFuzz `fuzz.token_sort_ratio` / 100.
+pub fn token_sort_ratio(a: &str, b: &str) -> f64 {
+    let sort = |s: &str| {
+        let mut t: Vec<&str> = s.split_whitespace().collect();
+        t.sort_unstable();
+        t.join(" ")
+    };
+    fuzz_ratio(&sort(a), &sort(b))
+}
+
+/// RapidFuzz `fuzz.partial_ratio` / 100: the best ratio of the shorter string against every
+/// window (and edge window) of the longer one.
+pub fn partial_ratio(a: &str, b: &str) -> f64 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if s.is_empty() {
+        return 0.0;
+    }
+    let m = s.len();
+    let n = l.len();
+    let mut best = 0.0f64;
+    for k in 1..m.min(n + 1) {
+        best = best.max(ratio_chars(&s, &l[..k]));
+        best = best.max(ratio_chars(&s, &l[n - k..]));
+    }
+    if n >= m {
+        for i in 0..=(n - m) {
+            best = best.max(ratio_chars(&s, &l[i..i + m]));
+            if best >= 1.0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Jaro-Winkler similarity (jellyfish: prefix scale 0.1, at most 4 prefix characters, the boost
+/// only above 0.7).
+pub fn jaro_winkler(a: &str, b: &str) -> f64 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    let range = (a.len().max(b.len()) / 2).saturating_sub(1);
+    let mut a_flags = vec![false; a.len()];
+    let mut b_flags = vec![false; b.len()];
+    let mut common = 0usize;
+    for (i, &ca) in a.iter().enumerate() {
+        let lo = i.saturating_sub(range);
+        let hi = (i + range + 1).min(b.len());
+        for j in lo..hi {
+            if !b_flags[j] && b[j] == ca {
+                a_flags[i] = true;
+                b_flags[j] = true;
+                common += 1;
+                break;
+            }
+        }
+    }
+    if common == 0 {
+        return 0.0;
+    }
+    let mut trans = 0usize;
+    let mut k = 0usize;
+    for (i, &ca) in a.iter().enumerate() {
+        if a_flags[i] {
+            while !b_flags[k] {
+                k += 1;
+            }
+            if ca != b[k] {
+                trans += 1;
+            }
+            k += 1;
+        }
+    }
+    let c = common as f64;
+    let jaro = (c / a.len() as f64 + c / b.len() as f64 + (c - (trans / 2) as f64) / c) / 3.0;
+    if jaro <= 0.7 {
+        return jaro;
+    }
+    let prefix = a
+        .iter()
+        .zip(b.iter())
+        .take(4)
+        .take_while(|(x, y)| x == y)
+        .count();
+    jaro + prefix as f64 * 0.1 * (1.0 - jaro)
+}
+
+/// `_alias_raw_key`: honorific-free, casefolded, without spaces / dashes / dots / middle dots.
+pub fn alias_raw_key(value_without_honorific: &str) -> String {
+    value_without_honorific
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(c, '-' | '_' | '.' | '\'' | '\u{2019}' | '\u{00B7}' | '\u{30FB}' | '\u{FF65}')
+        })
+        .collect()
+}
+
+/// `_raw_alias_relation` on two alias keys: which one is the shorter alias and whether it is the
+/// longer name's start (`prefix`) or end (`suffix`). `None` when they are not given-name /
+/// full-name aliases.
+pub fn alias_relation(a_key: &str, b_key: &str) -> Option<(bool, &'static str)> {
+    if a_key.is_empty() || b_key.is_empty() || a_key == b_key {
+        return None;
+    }
+    let a_short = a_key.chars().count() < b_key.chars().count();
+    let (short, long) = if a_short { (a_key, b_key) } else { (b_key, a_key) };
+    let min_len = if short.is_ascii() { 4 } else { 2 };
+    if short.chars().count() < min_len {
+        return None;
+    }
+    let pos = if long.ends_with(short) {
+        "suffix"
+    } else if long.starts_with(short) {
+        "prefix"
+    } else {
+        return None;
+    };
+    Some((a_short, pos))
+}
+
+/// `_translation_similarity`: ratio of the ASCII-alphanumeric, casefolded translations.
+pub fn translation_similarity(a: &str, b: &str) -> f64 {
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+    };
+    let (a, b) = (norm(a), norm(b));
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    fuzz_ratio(&a, &b)
+}
+
+/// `_align_alias_variant_translation` for the shorter entry: the translation it should get from
+/// the longer entry's translation, or None to leave it.
+pub fn aligned_alias_translation(
+    short_translation: &str,
+    long_translation: &str,
+    position: &str,
+) -> Option<String> {
+    let parts: Vec<&str> = long_translation.split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let alias = match position {
+        "suffix" => parts[1..].join(" "),
+        "prefix" => parts[..parts.len() - 1].join(" "),
+        _ => return None,
+    };
+    let alias = alias.trim().to_string();
+    if alias.is_empty() {
+        return None;
+    }
+    let short = short_translation.trim();
+    if !short.is_empty() && translation_similarity(short, &alias) < 0.60 {
+        return None;
+    }
+    if short == alias {
+        return None;
+    }
+    Some(alias)
+}
+
+/// Settings of the duplicate check, read once per upsert.
+#[derive(Debug, Clone)]
+pub struct DedupSettings {
+    pub disable_honorifics_filter: bool,
+    pub alias_aware: bool,
+    pub alias_gender_only: bool,
+    pub types: EntryTypes,
+}
+
+impl DedupSettings {
+    pub fn from_config(cfg: &ConfigStore) -> Self {
+        Self {
+            disable_honorifics_filter: cfg
+                .get_bool_any(&["glossary_disable_honorifics_filter"], false),
+            alias_aware: cfg.get_bool_any(&["glossary_alias_aware_name_matching"], false),
+            alias_gender_only: cfg.get_bool_any(&["glossary_alias_aware_gender_only"], true),
+            types: EntryTypes::from_config(cfg),
+        }
+    }
+
+    /// `_alias_entry_allowed`.
+    pub fn alias_allowed(&self, entry_type: &str) -> bool {
+        if self.alias_gender_only {
+            self.types.has_active_gender(entry_type)
+        } else {
+            self.types.is_active(entry_type)
+        }
+    }
+}
+
+// ─── Compression (which entries are sent) ───────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchEngine {
+    /// Precise Term Matching (Glossarion's tiered matcher).
+    New,
+    /// Legacy decides; both run and their disagreements are logged.
+    Shadow,
+    /// Plain substring matching.
+    Legacy,
+}
+
+/// Which entries Precise Term Matching requires whole (`parse_strict_scope`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictScope {
+    All,
+    Gender,
+    Custom(HashSet<String>),
+    None,
+}
+
+pub fn parse_strict_scope(mode: &str, custom: &[String]) -> StrictScope {
+    let m = mode.trim().to_lowercase().replace(' ', "_");
+    let m = match m.as_str() {
+        "characters" | "character" | "gendered" | "gender_entries" => "gender",
+        "all_fields" | "everything" | "" => "all",
+        "off" => "none",
+        other => other,
+    };
+    let mut allowed = HashSet::new();
+    for item in custom {
+        let name = item.trim().to_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let alt = match name.strip_suffix('s') {
+            Some(s) => s.to_string(),
+            None => format!("{name}s"),
+        };
+        allowed.insert(name);
+        allowed.insert(alt);
+    }
+    match m {
+        "gender" => StrictScope::Gender,
+        "none" => StrictScope::None,
+        "custom" if !allowed.is_empty() => StrictScope::Custom(allowed),
+        _ => StrictScope::All,
+    }
+}
+
+impl StrictScope {
+    /// `in_strict_scope`: must this entry appear as a whole term?
+    pub fn covers(&self, entry_type: &str, is_gender_entry: bool) -> bool {
+        match self {
+            StrictScope::All => true,
+            StrictScope::None => false,
+            StrictScope::Custom(set) => set.contains(&entry_type.trim().to_lowercase()),
+            StrictScope::Gender => is_gender_entry,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            StrictScope::All => "all",
+            StrictScope::Gender => "gender",
+            StrictScope::Custom(_) => "custom",
+            StrictScope::None => "none",
+        }
+    }
+}
+
+/// The compression settings of one request.
+#[derive(Debug, Clone)]
+pub struct CompressionSettings {
+    /// `compress_glossary_prompt`: only entries that appear in the source are sent.
+    pub compress: bool,
+    pub engine: MatchEngine,
+    pub scope: StrictScope,
+    /// `compress_glossary_consider_translated_column`.
+    pub consider_translated: bool,
+    pub types: EntryTypes,
+}
+
+impl Default for CompressionSettings {
+    fn default() -> Self {
+        Self {
+            compress: true,
+            engine: MatchEngine::New,
+            scope: StrictScope::All,
+            consider_translated: false,
+            types: EntryTypes::default(),
+        }
+    }
+}
+
+impl CompressionSettings {
+    pub fn from_config(cfg: &ConfigStore) -> Self {
+        let precise = cfg.get_bool_any(&["compress_glossary_precise_matching"], true);
+        let shadow = cfg.get_bool_any(&["compress_glossary_shadow_log"], false);
+        let engine = if precise {
+            MatchEngine::New
+        } else if shadow {
+            MatchEngine::Shadow
+        } else {
+            MatchEngine::Legacy
+        };
+        let mode = cfg
+            .get_str("compress_glossary_strict_matching_mode")
+            .unwrap_or_else(|| "all".into());
+        let custom: Vec<String> = match cfg
+            .get("compress_glossary_strict_matching_custom_types")
+            .ok()
+            .flatten()
+        {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
+            Some(Value::String(s)) => {
+                let s = s.trim();
+                if s.starts_with('[') {
+                    serde_json::from_str::<Vec<String>>(s).unwrap_or_default()
+                } else {
+                    s.split(',').map(String::from).collect()
+                }
+            }
+            _ => Vec::new(),
+        };
+        Self {
+            compress: cfg.get_bool_any(&["compress_glossary_prompt"], true),
+            engine,
+            scope: parse_strict_scope(&mode, &custom),
+            consider_translated: cfg
+                .get_bool_any(&["compress_glossary_consider_translated_column"], false),
+            types: EntryTypes::from_config(cfg),
+        }
+    }
+}
+
+/// `legacy_text_contains_term`: substring in every script, plus a whitespace-token fallback whose
+/// minimum token length drops to 1 for gender-enabled entries.
+pub fn legacy_text_contains_term(text: &str, term: &str, is_character: bool) -> bool {
+    if term.is_empty() || text.is_empty() {
+        return false;
+    }
+    if text.contains(term) {
+        return true;
+    }
+    let min_len = if is_character { 1 } else { 2 };
+    if term.contains(' ') {
+        for token in term.split_whitespace() {
+            if token.chars().count() >= min_len && text.contains(token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The separately usable parts of a multi-part name (`name_parts`).
+pub fn name_parts(term: &str) -> Vec<&str> {
+    term.split(|c: char| {
+        c.is_whitespace() || matches!(c, '\u{30FB}' | '\u{00B7}' | '\u{2022}' | '\u{2027}' | '=')
+    })
+    .filter(|p| !p.is_empty())
+    .collect()
+}
+
+/// `GlossaryNameIndex`: may one part of a gender-enabled entry's name stand for the entry?
+#[derive(Debug, Default)]
+pub struct NameIndex {
+    own: HashSet<String>,
+    share: HashMap<String, usize>,
+}
+
+impl NameIndex {
+    pub const SHARED_LIMIT: usize = 3;
+
+    pub fn add(&mut self, raw: &str) {
+        let folded = raw.trim().to_lowercase();
+        if folded.is_empty() {
+            return;
+        }
+        let parts: HashSet<&str> = name_parts(&folded).into_iter().collect();
+        if parts.len() > 1 {
+            for p in &parts {
+                *self.share.entry(p.to_string()).or_insert(0) += 1;
+            }
+        }
+        self.own.insert(folded);
+    }
+
+    /// Not an entry of its own, no digits (ranks, numbers), not a form of address, and not shared
+    /// by `SHARED_LIMIT` or more entries.
+    pub fn is_name_part(&self, part: &str, address_terms: &[&str]) -> bool {
+        let p = part.trim().to_lowercase();
+        if p.is_empty() || self.own.contains(&p) {
+            return false;
+        }
+        if p.chars().any(|c| c.is_numeric()) {
+            return false;
+        }
+        let bare = p.trim_start_matches('-');
+        if address_terms.iter().any(|a| a.trim_start_matches('-') == bare) {
+            return false;
+        }
+        self.share.get(&p).copied().unwrap_or(0) < Self::SHARED_LIMIT
+    }
+}
+
+/// Where "Log Match Differences" writes: `<logs>/glossary_match_shadow/<run>.jsonl`.
+pub fn shadow_log_file(logs_dir: Option<&std::path::Path>) -> PathBuf {
+    static RUN_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let run = RUN_ID.get_or_init(|| chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string());
+    let base = logs_dir
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("logs"));
+    base.join("glossary_match_shadow").join(format!("{run}.jsonl"))
+}
+
+/// `auto_glossary_mode`, falling back on the older `enable_auto_glossary` switch when the mode
+/// was never saved (Glossarion's migration: on -> "minimal", off -> "off").
+pub fn auto_glossary_mode(cfg: &ConfigStore) -> Option<String> {
+    if let Some(mode) = cfg
+        .get_str("auto_glossary_mode")
+        .filter(|m| !m.trim().is_empty())
+    {
+        return Some(mode);
+    }
+    let legacy = cfg.get("enable_auto_glossary").ok().flatten()?;
+    let on = legacy
+        .as_bool()
+        .or_else(|| legacy.as_str().map(|s| matches!(s.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on")))
+        .unwrap_or(false);
+    Some(if on { "minimal" } else { "off" }.to_string())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_algorithms_follow_the_presets() {
+        let strict = DuplicateConfig::new("strict", 0.9, DEFAULT_PARTIAL_RATIO_WEIGHT);
+        assert_eq!(strict.algorithms, vec![DupAlgo::Basic]);
+        assert!((strict.threshold - 0.95).abs() < 1e-9);
+        let aggressive = DuplicateConfig::new("aggressive", 0.9, DEFAULT_PARTIAL_RATIO_WEIGHT);
+        assert!((aggressive.threshold - 0.80).abs() < 1e-9);
+        assert_eq!(aggressive.algorithms.len(), 4);
+        let balanced = DuplicateConfig::new("balanced", 0.9, DEFAULT_PARTIAL_RATIO_WEIGHT);
+        assert_eq!(balanced.algorithms, vec![DupAlgo::TokenSort, DupAlgo::Partial]);
+        assert_eq!(DuplicateConfig::new("bogus", 0.9, 0.45).mode, "auto");
+
+        // Word order: token sort sees "Park Ji-sung" and "Ji-sung Park" as one name, basic does not.
+        let basic = DuplicateConfig::new("basic", 0.9, DEFAULT_PARTIAL_RATIO_WEIGHT);
+        assert!(basic.similarity("Park Ji-sung", "Ji-sung Park") < 0.9);
+        assert!(balanced.similarity("Park Ji-sung", "Ji-sung Park") >= 0.99);
+    }
+
+    #[test]
+    fn similarity_primitives_match_rapidfuzz_and_jellyfish() {
+        assert!((fuzz_ratio("kitten", "sitting") - 0.6153846).abs() < 1e-6);
+        assert!((partial_ratio("abc", "xxabcxx") - 1.0).abs() < 1e-9);
+        assert!((jaro_winkler("MARTHA", "MARHTA") - 0.9611111).abs() < 1e-6);
+        assert!((jaro_winkler("DIXON", "DICKSONX") - 0.8133333).abs() < 1e-6);
+    }
+
+    #[test]
+    fn entry_type_filter_modes() {
+        let enabled = EntryTypes::default().enabled();
+        assert!(entry_type_accepted("none", "whatever", &enabled));
+        assert!(entry_type_accepted("loose", "characters", &enabled));
+        assert!(!entry_type_accepted("strict", "terms", &enabled));
+        assert!(entry_type_accepted("strict", "term", &enabled));
+        assert!(!entry_type_accepted("loose", "wait but", &enabled));
+        assert_eq!(normalize_entry_type("abilities", &["ability".into()]), "ability");
+    }
+
+    #[test]
+    fn cjk_filter_rules() {
+        assert_eq!(
+            cjk_filter_reject("character", "김상현", "김상현", true),
+            Some("CJK in translated name")
+        );
+        assert_eq!(
+            cjk_filter_reject("term", "Mana", "Mana", true),
+            Some("no CJK in raw name")
+        );
+        assert_eq!(cjk_filter_reject("character", "김상현", "Kim Sang-hyun", true), None);
+        assert_eq!(cjk_filter_reject("book", "책", "책", true), None);
+        assert!(is_known_non_cjk_language("English"));
+        assert!(!is_known_non_cjk_language("Japanese"));
+    }
+
+    #[test]
+    fn strict_scope_parsing() {
+        assert_eq!(parse_strict_scope("characters", &[]), StrictScope::Gender);
+        assert_eq!(parse_strict_scope("custom", &[]), StrictScope::All);
+        let s = parse_strict_scope("custom", &["Locations".into()]);
+        assert!(s.covers("location", false));
+        assert!(!s.covers("term", false));
+        assert!(!parse_strict_scope("off", &[]).covers("term", true));
+    }
+
+    #[test]
+    fn auto_glossary_mode_falls_back_on_enable_auto_glossary() {
+        let cfg = ConfigStore::new(crate::db::Db::open_in_memory().unwrap());
+        assert_eq!(auto_glossary_mode(&cfg), None);
+        let mut m = serde_json::Map::new();
+        m.insert("enable_auto_glossary".into(), serde_json::json!(true));
+        cfg.patch(&m).unwrap();
+        assert_eq!(auto_glossary_mode(&cfg).as_deref(), Some("minimal"));
+        m.insert("auto_glossary_mode".into(), serde_json::json!("full"));
+        cfg.patch(&m).unwrap();
+        assert_eq!(auto_glossary_mode(&cfg).as_deref(), Some("full"));
+    }
+
+    #[test]
+    fn legacy_matcher_is_substring_with_token_fallback() {
+        // The token fallback is what rescues a spaced name written run together.
+        assert!(legacy_text_contains_term("미샤랄토스가 왔다", "미샤 랄토스", false));
+        assert!(!legacy_text_contains_term("랄가 왔다", "미샤 랄토스", false));
+        assert!(legacy_text_contains_term("미샤가 왔다", "미샤 랄토스", false));
+        assert!(legacy_text_contains_term("미 왔다", "미 랄토스", true));
+        assert!(!legacy_text_contains_term("미 왔다", "미 랄토스", false));
+    }
+
+    #[test]
+    fn alias_relations() {
+        assert_eq!(alias_relation("상현", "김상현"), Some((true, "suffix")));
+        assert_eq!(alias_relation("kimsanghyun", "kim"), None);
+        assert_eq!(
+            aligned_alias_translation("Sanghyeon", "Kim Sang-hyun", "suffix"),
+            Some("Sang-hyun".into())
+        );
+        assert_eq!(aligned_alias_translation("Dragon", "Kim Sang-hyun", "suffix"), None);
+    }
+}

@@ -771,6 +771,8 @@ pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
 #[derive(Clone)]
 pub struct GlossaryStore {
     db: Db,
+    /// The app's logs folder ("Log Match Differences" writes under it).
+    logs_dir: Option<std::path::PathBuf>,
 }
 
 /// Compute Legacy-compatible `raw-name-v2` SHA-256 identity hash for a glossary entry type.
@@ -831,9 +833,275 @@ pub struct GlossaryRefinementProgress {
     pub updated_at: i64,
 }
 
+const NO_ALIASES: &[String] = &[];
+
+/// "Enable Automatic Backups Before Modifications" (`glossary_auto_backup`, default on): copy the
+/// book's `glossary.json` to `Backups/glossary_<operation>_<YYYYMMDD_HHMMSS>.json` before an
+/// editor operation changes it, keeping the newest `glossary_max_backups` (50) automatic ones.
+/// Returns the backup written, if any.
+pub fn auto_backup_glossary_file(
+    cfg: &crate::config::ConfigStore,
+    output_folder: &Path,
+    operation: &str,
+) -> Option<std::path::PathBuf> {
+    if !cfg.get_bool_any(&["glossary_auto_backup"], true) {
+        return None;
+    }
+    let src = output_folder.join("glossary.json");
+    let data = std::fs::read(&src).ok().filter(|d| !d.is_empty())?;
+    let dir = output_folder.join("Backups");
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let path = dir.join(format!("glossary_{operation}_{stamp}.json"));
+    std::fs::write(&path, data).ok()?;
+    let limit = cfg.get_u64_any(&["glossary_max_backups"], 50) as usize;
+    if limit > 0 {
+        // Automatic backups only (a manual one is `glossary_manual_<stamp>.json`), oldest first by
+        // the time in the name.
+        let mut autos: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        let rest = name.strip_prefix("glossary_")?.strip_suffix(".json")?;
+                        if rest.len() < 16 || !rest.is_char_boundary(rest.len() - 16) {
+                            return None;
+                        }
+                        let (op, ts) = rest.split_at(rest.len() - 16);
+                        if op.is_empty() || op == "manual" || !ts.starts_with('_') {
+                            return None;
+                        }
+                        Some((ts.to_string(), e.path()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        autos.sort();
+        while autos.len() > limit {
+            let (_, old) = autos.remove(0);
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Some(path)
+}
+
+/// The glossary extension file's entries (CSV / JSON, or a TXT / MD list), cached by path and
+/// modification time so each request does not re-read it.
+pub fn load_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
+    type Cache = std::sync::Mutex<HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<GlossaryTerm>)>>;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    let stamp = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((s, terms)) = cache.lock().unwrap().get(path) {
+        if *s == stamp {
+            return terms.clone();
+        }
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let parsed: Vec<NewGlossaryTerm> = match ext.as_str() {
+        "csv" | "json" => parse_glossary_file_items(path)
+            .map(|v| v.into_iter().map(|(t, _)| t).collect())
+            .unwrap_or_default(),
+        _ => std::fs::read_to_string(path)
+            .map(|s| parse_extraction_response(&s).terms)
+            .unwrap_or_default(),
+    };
+    let terms: Vec<GlossaryTerm> = parsed
+        .into_iter()
+        .filter(|t| !t.source.trim().is_empty() && !t.translation.trim().is_empty())
+        .map(|t| GlossaryTerm {
+            id: -1,
+            book_id: "glossary_extension".into(),
+            source: t.source.trim().to_string(),
+            translation: t.translation.trim().to_string(),
+            category: t.category,
+            gender: t.gender,
+            aliases: t.aliases,
+            note: t.note,
+            auto_inject: t.auto_inject,
+            occurrences: 1,
+            first_chapter: String::new(),
+        })
+        .collect();
+    cache
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), (stamp, terms.clone()));
+    terms
+}
+
+/// One chapter's text, prepared once for matching many glossary entries.
+struct Haystack {
+    text: String,
+    lower: String,
+    despaced: String,
+    cjk_counts: HashMap<char, usize>,
+}
+
+impl Haystack {
+    fn new(plain: &str) -> Self {
+        let mut cjk_counts = HashMap::new();
+        for c in plain.chars() {
+            if is_cjk_char(c) {
+                *cjk_counts.entry(c).or_insert(0) += 1;
+            }
+        }
+        Self {
+            text: plain.to_string(),
+            lower: plain.to_lowercase(),
+            despaced: despaced(plain),
+            cjk_counts,
+        }
+    }
+}
+
+/// The whole-term tiers: 5 exact, 4 casefolded, 3 without spaces (CJK), 2 without a name
+/// honorific.
+fn whole_term_tier(h: &Haystack, src: &str) -> Option<u8> {
+    let src = src.trim();
+    if src.is_empty() {
+        return None;
+    }
+    let src_lc = src.to_lowercase();
+    if is_ascii_word_term(src) {
+        if contains_ascii_word(&h.text, src) {
+            return Some(5);
+        }
+        return contains_ascii_word(&h.lower, &src_lc).then_some(4);
+    }
+    if h.text.contains(src) {
+        return Some(5);
+    }
+    if h.lower.contains(&src_lc) {
+        return Some(4);
+    }
+    let src_desp = despaced(src);
+    if src_desp.chars().count() >= 2 && h.despaced.contains(&src_desp) {
+        return Some(3);
+    }
+    let stripped = strip_honorifics(src);
+    let stripped_desp = despaced(&stripped);
+    if stripped != src && stripped_desp.chars().count() >= 2 && h.despaced.contains(&stripped_desp)
+    {
+        return Some(2);
+    }
+    None
+}
+
+fn part_present(h: &Haystack, part: &str) -> bool {
+    let lc = part.to_lowercase();
+    if is_ascii_word_term(part) {
+        contains_ascii_word(&h.lower, &lc)
+    } else {
+        h.text.contains(part) || h.lower.contains(&lc)
+    }
+}
+
+/// Precise Term Matching for one term: the tier it is present at, or None. `translated` is the
+/// entry's translation (None when `term` is itself the translation: then only the whole term
+/// counts). Entries in the whole-term scope must appear whole, except that one part of a
+/// gender-enabled entry's name may stand for it when it is a name (`NameIndex`). Out of scope, any
+/// part of two or more characters counts, and a single CJK character of a gender-enabled entry
+/// when it occurs at most three times in the chapter.
+#[allow(clippy::too_many_arguments)]
+fn tiered_match(
+    h: &Haystack,
+    term: &str,
+    aliases: &[String],
+    is_gender: bool,
+    entry_type: &str,
+    translated: Option<&str>,
+    scope: &crate::glossary_rules::StrictScope,
+    index: &crate::glossary_rules::NameIndex,
+    address_terms: &[&str],
+) -> Option<u8> {
+    let term = term.trim();
+    if term.is_empty() {
+        return None;
+    }
+    if let Some(t) = whole_term_tier(h, term) {
+        return Some(t);
+    }
+    // An alias is a whole alternative name of the entry.
+    if aliases
+        .iter()
+        .any(|a| !a.trim().is_empty() && whole_term_tier(h, a).is_some())
+    {
+        return Some(1);
+    }
+    let folded = term.to_lowercase();
+    let parts = crate::glossary_rules::name_parts(&folded);
+    if parts.len() < 2 {
+        return None;
+    }
+    if !scope.covers(entry_type, is_gender) {
+        for part in parts {
+            let n = part.chars().count();
+            if n >= 2 {
+                if part_present(h, part) {
+                    return Some(1);
+                }
+            } else if is_gender {
+                if let Some(c) = part.chars().next() {
+                    let hits = h.cjk_counts.get(&c).copied().unwrap_or(0);
+                    if is_cjk_char(c) && (1..=3).contains(&hits) {
+                        return Some(0);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if is_gender && translated.is_some() {
+        for part in parts {
+            if part.chars().count() >= 2
+                && part_present(h, part)
+                && index.is_name_part(part, address_terms)
+            {
+                return Some(1);
+            }
+        }
+    }
+    None
+}
+
+/// Up to 40 characters either side of the term's first occurrence ("Log Match Differences").
+fn shadow_context(plain: &str, term: &str) -> String {
+    let Some(pos) = plain.find(term) else {
+        return String::new();
+    };
+    let before: String = plain[..pos]
+        .chars()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let after: String = plain[pos..].chars().take(term.chars().count() + 40).collect();
+    format!("{before}{after}").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 impl GlossaryStore {
     pub fn new(db: Db) -> Self {
-        Self { db }
+        Self { db, logs_dir: None }
+    }
+
+    pub fn with_logs_dir(mut self, logs_dir: std::path::PathBuf) -> Self {
+        self.logs_dir = Some(logs_dir);
+        self
+    }
+
+    /// The Settings store of the same database: the glossary settings (compression, duplicate
+    /// detection, the glossary extension) apply wherever the glossary is used.
+    pub fn settings(&self) -> crate::config::ConfigStore {
+        crate::config::ConfigStore::new(self.db.clone())
     }
 
     pub fn list(&self, book_id: &str) -> Result<Vec<GlossaryTerm>> {
@@ -927,7 +1195,19 @@ impl GlossaryStore {
             return Ok(UpsertOutcome::Skipped);
         }
         let existing = self.list(book_id)?;
-        let norm_new = despaced(&strip_honorifics(src));
+        let cfg = self.settings();
+        let dedup = crate::glossary_rules::DedupSettings::from_config(&cfg);
+        let dup_cfg = crate::glossary_rules::DuplicateConfig::from_config(&cfg, fuzzy_threshold);
+        // "Disable honorifics filtering": names are compared with their honorifics.
+        let clean = |s: &str| -> String {
+            if dedup.disable_honorifics_filter {
+                s.trim().to_string()
+            } else {
+                strip_honorifics(s)
+            }
+        };
+        let clean_new = clean(src);
+        let norm_new = despaced(&clean_new);
 
         let mut matched: Option<&GlossaryTerm> = None;
         for ex in &existing {
@@ -935,20 +1215,67 @@ impl GlossaryStore {
                 matched = Some(ex);
                 break;
             }
-            let norm_ex = despaced(&strip_honorifics(&ex.source));
+            let norm_ex = despaced(&clean(&ex.source));
             if !norm_new.is_empty() && norm_new == norm_ex {
                 matched = Some(ex);
                 break;
             }
-            if fuzzy_threshold < 1.0
-                && norm_new.chars().count() >= 2
-                && norm_ex.chars().count() >= 2
-                && normalized_similarity(&norm_new, &norm_ex) >= fuzzy_threshold
-            {
-                matched = Some(ex);
+        }
+
+        // Alias-aware name matching: a given name and the full name it is part of are kept as two
+        // entries (not merged as near-duplicates); the shorter one takes the matching part of the
+        // full name's translation.
+        let mut term = term.clone();
+        let mut alias_kept = false;
+        if matched.is_none() && dedup.alias_aware && dedup.alias_allowed(&term.category) {
+            let new_key = crate::glossary_rules::alias_raw_key(&clean_new);
+            for ex in &existing {
+                if !dedup.alias_allowed(&ex.category) {
+                    continue;
+                }
+                let ex_key = crate::glossary_rules::alias_raw_key(&clean(&ex.source));
+                let Some((new_is_short, pos)) =
+                    crate::glossary_rules::alias_relation(&new_key, &ex_key)
+                else {
+                    continue;
+                };
+                alias_kept = true;
+                if new_is_short {
+                    if let Some(t) = crate::glossary_rules::aligned_alias_translation(
+                        &term.translation,
+                        &ex.translation,
+                        pos,
+                    ) {
+                        term.translation = t;
+                    }
+                } else if let Some(t) = crate::glossary_rules::aligned_alias_translation(
+                    &ex.translation,
+                    &term.translation,
+                    pos,
+                ) {
+                    let mut patch = serde_json::Map::new();
+                    patch.insert("translation".into(), serde_json::Value::String(t));
+                    self.update(ex.id, &patch)?;
+                }
                 break;
             }
         }
+
+        // Near-duplicates by "Duplicate Detection Algorithm" (`glossary_duplicate_algorithm`).
+        if matched.is_none() && !alias_kept {
+            let cmp_new = clean_new.trim();
+            for ex in &existing {
+                let cmp_ex = clean(&ex.source);
+                if cmp_new.chars().count() >= 2
+                    && cmp_ex.trim().chars().count() >= 2
+                    && dup_cfg.similarity(cmp_new, cmp_ex.trim()) >= dup_cfg.threshold
+                {
+                    matched = Some(ex);
+                    break;
+                }
+            }
+        }
+        let term = &term;
 
         if let Some(ex) = matched {
             let now = Utc::now().timestamp();
@@ -1137,25 +1464,46 @@ impl GlossaryStore {
 
     pub fn deduplicate_fuzzy(&self, book_id: &str, threshold: f64) -> Result<usize> {
         let all = self.list(book_id)?;
-        let mut kept: Vec<(String, GlossaryTerm)> = Vec::new();
+        let cfg = self.settings();
+        let dedup = crate::glossary_rules::DedupSettings::from_config(&cfg);
+        let dup_cfg = crate::glossary_rules::DuplicateConfig::from_config(&cfg, threshold);
+        let mut kept: Vec<(String, String, GlossaryTerm)> = Vec::new();
         let mut to_delete = Vec::new();
         for t in all {
-            let norm = despaced(&strip_honorifics(&t.source));
+            let cleaned = if dedup.disable_honorifics_filter {
+                t.source.trim().to_string()
+            } else {
+                strip_honorifics(&t.source)
+            };
+            let norm = despaced(&cleaned);
             if norm.is_empty() {
                 to_delete.push(t.id);
                 continue;
             }
-            let dup = kept.iter().any(|(kn, _)| {
-                kn == &norm
-                    || (threshold < 1.0
-                        && norm.chars().count() >= 2
-                        && kn.chars().count() >= 2
-                        && normalized_similarity(kn, &norm) >= threshold)
+            let alias_key = crate::glossary_rules::alias_raw_key(&cleaned);
+            let dup = kept.iter().any(|(kn, kc, kt)| {
+                if kn == &norm {
+                    return true;
+                }
+                if dedup.alias_aware
+                    && dedup.alias_allowed(&t.category)
+                    && dedup.alias_allowed(&kt.category)
+                    && crate::glossary_rules::alias_relation(
+                        &alias_key,
+                        &crate::glossary_rules::alias_raw_key(kc),
+                    )
+                    .is_some()
+                {
+                    return false;
+                }
+                cleaned.trim().chars().count() >= 2
+                    && kc.trim().chars().count() >= 2
+                    && dup_cfg.similarity(kc.trim(), cleaned.trim()) >= dup_cfg.threshold
             });
             if dup {
                 to_delete.push(t.id);
             } else {
-                kept.push((norm, t));
+                kept.push((norm, cleaned, t));
             }
         }
         self.delete_many(&to_delete)
@@ -1183,111 +1531,143 @@ impl GlossaryStore {
         if total == 0 {
             return Ok((Vec::new(), 0, false));
         }
+        let settings = crate::glossary_rules::CompressionSettings::from_config(&self.settings());
+        let (matches, relaxed) = self.select_terms(&combined, source_html_or_text, &settings);
+        Ok((matches, total, relaxed))
+    }
 
-        let plain = strip_html_to_text(source_html_or_text);
-        let plain_lc = plain.to_lowercase();
-        let plain_despaced = despaced(&plain);
-
-        let mut matches = Vec::new();
-        for t in &combined {
-            if !t.auto_inject || t.source.trim().is_empty() {
-                continue;
-            }
-            let src = t.source.trim();
-            let src_lc = src.to_lowercase();
-
-            // Tier 5: Exact match (ASCII word-boundary guarded)
-            let tier = if is_ascii_word_term(src) {
-                if contains_ascii_word(&plain_lc, &src_lc) {
-                    Some(5)
-                } else {
-                    None
-                }
-            } else if plain.contains(src) {
-                Some(5)
-            } else if plain_lc.contains(&src_lc) {
-                // Tier 4: Casefolded match
-                Some(4)
-            } else {
-                // Tier 3: Despaced match (handles spaces & CJK middle dots)
-                let src_desp = despaced(src);
-                if src_desp.chars().count() >= 2 && plain_despaced.contains(&src_desp) {
-                    Some(3)
-                } else {
-                    // Tier 2: Honorific-stripped match
-                    let stripped = strip_honorifics(src);
-                    let stripped_desp = despaced(&stripped);
-                    if stripped != src
-                        && stripped_desp.chars().count() >= 2
-                        && plain_despaced.contains(&stripped_desp)
-                    {
-                        Some(2)
-                    } else {
-                        // Tier 1: Alias match or multi-word character name-part match
-                        let alias_hit = t.aliases.iter().any(|a| {
-                            let a_t = a.trim();
-                            if a_t.is_empty() {
-                                return false;
-                            }
-                            if is_ascii_word_term(a_t) {
-                                contains_ascii_word(&plain_lc, &a_t.to_lowercase())
-                            } else {
-                                plain.contains(a_t) || plain_despaced.contains(&despaced(a_t))
-                            }
-                        });
-                        if alias_hit {
-                            Some(1)
-                        } else if t.category.eq_ignore_ascii_case("character") {
-                            let part_hit = src
-                                .split(|c: char| c.is_whitespace() || matches!(c, '・' | '·'))
-                                .any(|part| {
-                                    let p = part.trim();
-                                    p.chars().count() >= 2
-                                        && if is_ascii_word_term(p) {
-                                            p.len() >= 3
-                                                && contains_ascii_word(&plain_lc, &p.to_lowercase())
-                                        } else {
-                                            plain.contains(p)
-                                        }
-                                });
-                            if part_hit {
-                                Some(1)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                }
-            };
-
-            if let Some(tier) = tier {
-                matches.push(GlossaryMatchResult {
+    /// Which of `terms` are sent with this source text, by the compression settings
+    /// ("Compress Glossary Prompt", "Precise Term Matching" and its whole-term scope, "Consider
+    /// Translated Column", "Log Match Differences"), highest tier first.
+    pub fn select_terms(
+        &self,
+        terms: &[GlossaryTerm],
+        source_html_or_text: &str,
+        settings: &crate::glossary_rules::CompressionSettings,
+    ) -> (Vec<GlossaryMatchResult>, bool) {
+        use crate::glossary_rules::{MatchEngine, NameIndex, StrictScope};
+        let active: Vec<&GlossaryTerm> = terms
+            .iter()
+            .filter(|t| t.auto_inject && !t.source.trim().is_empty())
+            .collect();
+        if !settings.compress {
+            // Compression off: the whole glossary is sent.
+            let matches = active
+                .into_iter()
+                .map(|t| GlossaryMatchResult {
                     term: t.clone(),
-                    tier,
-                });
-            }
+                    tier: 5,
+                })
+                .collect();
+            return (matches, false);
         }
 
-        // Zero-match relaxation fallback
-        let mut relaxed = false;
-        if matches.is_empty() {
-            for t in &combined {
-                if !t.auto_inject || t.source.trim().is_empty() {
-                    continue;
+        let plain = strip_html_to_text(source_html_or_text);
+        let hay = Haystack::new(&plain);
+        let mut index = NameIndex::default();
+        if settings.scope != StrictScope::None {
+            for t in &active {
+                index.add(t.source.trim());
+            }
+        }
+        let address: Vec<&str> = HONORIFIC_SUFFIXES.to_vec();
+
+        let run = |scope: &StrictScope, shadow: bool| -> Vec<GlossaryMatchResult> {
+            let mut out = Vec::new();
+            let mut shadow_rows: Vec<serde_json::Value> = Vec::new();
+            for t in &active {
+                let is_gender = settings.types.is_gender_entry(&t.category, &t.gender);
+                let decide = |term: &str, translated: Option<&str>| -> Option<u8> {
+                    match settings.engine {
+                        MatchEngine::New => tiered_match(
+                            &hay,
+                            term,
+                            if translated.is_some() { t.aliases.as_slice() } else { NO_ALIASES },
+                            is_gender,
+                            &t.category,
+                            translated,
+                            scope,
+                            &index,
+                            &address,
+                        ),
+                        MatchEngine::Legacy | MatchEngine::Shadow => {
+                            crate::glossary_rules::legacy_text_contains_term(&plain, term, is_gender)
+                                .then_some(5)
+                        }
+                    }
+                };
+                let src = t.source.trim();
+                let tr = t.translation.trim();
+                let mut tier = decide(src, Some(tr));
+                let hit = tier.is_some();
+                if shadow && settings.engine == MatchEngine::Shadow {
+                    let new_tier = tiered_match(
+                        &hay, src, &t.aliases, is_gender, &t.category, Some(tr), scope, &index,
+                        &address,
+                    );
+                    if new_tier.is_some() != hit {
+                        shadow_rows.push(serde_json::json!({
+                            "ts": Utc::now().timestamp(),
+                            "entry_type": t.category,
+                            "raw_name": src,
+                            "translated_name": tr,
+                            "is_character": is_gender,
+                            "legacy": hit,
+                            "new": new_tier.is_some(),
+                            "new_tier": new_tier.map(|x| x as i64).unwrap_or(-1),
+                            "context": shadow_context(&plain, src),
+                        }));
+                    }
                 }
-                let src_lc = t.source.trim().to_lowercase();
-                if plain_lc.contains(&src_lc) {
-                    matches.push(GlossaryMatchResult {
-                        term: t.clone(),
-                        tier: 0,
+                if tier.is_none() && settings.consider_translated && !tr.is_empty() && tr != src {
+                    tier = decide(tr, None);
+                }
+                if let Some(tier) = tier {
+                    out.push(GlossaryMatchResult {
+                        term: (*t).clone(),
+                        tier,
                     });
                 }
             }
-            if !matches.is_empty() {
-                relaxed = true;
+            if !shadow_rows.is_empty() {
+                let path = crate::glossary_rules::shadow_log_file(self.logs_dir.as_deref());
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                {
+                    use std::io::Write;
+                    for row in shadow_rows {
+                        let _ = writeln!(f, "{row}");
+                    }
+                }
             }
+            out
+        };
+
+        let mut matches = run(&settings.scope, true);
+
+        // Zero-match relaxation (Precise Term Matching only): first a part of a multi-word entry
+        // counts again, then any casefolded substring.
+        let mut relaxed = false;
+        if matches.is_empty() && settings.engine == MatchEngine::New {
+            if settings.scope != StrictScope::None {
+                matches = run(&StrictScope::None, false);
+            }
+            if matches.is_empty() {
+                for t in &active {
+                    if hay.lower.contains(&t.source.trim().to_lowercase()) {
+                        matches.push(GlossaryMatchResult {
+                            term: (*t).clone(),
+                            tier: 0,
+                        });
+                    }
+                }
+            }
+            relaxed = !matches.is_empty();
         }
 
         // Sort highest tier first, then longest source first
@@ -1301,7 +1681,39 @@ impl GlossaryStore {
             })
         });
 
-        Ok((matches, total, relaxed))
+        (matches, relaxed)
+    }
+
+    /// The glossary extension's entries for this source text ("Add Additional Glossary" with
+    /// "Additional Glossary Path"), empty when it is off or the file cannot be read.
+    pub fn extension_matches(&self, book_id: &str, source_html: &str) -> Vec<GlossaryMatchResult> {
+        let cfg = self.settings();
+        if !cfg.get_bool_any(&["add_additional_glossary"], false) {
+            return Vec::new();
+        }
+        let Some(path) = cfg
+            .get_str("additional_glossary_path")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return Vec::new();
+        };
+        let terms = load_extension_terms(Path::new(&path));
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let own: HashSet<String> = self
+            .list(book_id)
+            .unwrap_or_default()
+            .iter()
+            .map(|t| t.source.trim().to_lowercase())
+            .collect();
+        let terms: Vec<GlossaryTerm> = terms
+            .into_iter()
+            .filter(|t| !own.contains(&t.source.trim().to_lowercase()))
+            .collect();
+        let settings = crate::glossary_rules::CompressionSettings::from_config(&cfg);
+        self.select_terms(&terms, source_html, &settings).0
     }
 
     /// Legacy-compatible convenience wrapper returning matched terms.
@@ -1321,8 +1733,12 @@ impl GlossaryStore {
         max_chars_budget: usize,
         include_global: bool,
     ) -> Result<GlossaryInjection> {
-        let (matched, total_in_glossary, relaxed) =
+        let (mut matched, total_in_glossary, relaxed) =
             self.match_terms_for_text(book_id, source_html, include_global)?;
+        // "Add Additional Glossary": the glossary extension is sent alongside, filtered by the
+        // same compression settings, without the raw names the book's glossary already has.
+        let ext = self.extension_matches(book_id, source_html);
+        matched.extend(ext);
         let matched_count = matched.len();
         if matched.is_empty() {
             return Ok(GlossaryInjection {
@@ -2064,6 +2480,15 @@ impl GlossaryStore {
     /// Reads CSV headers dynamically (supporting custom categories like `Epithet`, `Species`,
     /// `Rank`, `Surname`, `Term`, etc.) and commits all entries in a single fast SQLite transaction.
     pub fn import_file(&self, book_id: &str, path: &Path) -> Result<usize> {
+        let items = parse_glossary_file_items(path)?;
+        let (added, merged) = self.bulk_upsert_terms_detailed(book_id, &items)?;
+        Ok(added + merged)
+    }
+}
+
+/// Read a CSV or JSON glossary file (headers, custom categories, headerless rows) into entries.
+pub fn parse_glossary_file_items(path: &Path) -> Result<Vec<(NewGlossaryTerm, String)>> {
+    {
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -2151,7 +2576,7 @@ impl GlossaryStore {
                 .from_path(path)?;
             let mut records_iter = rdr.records().flatten();
             let Some(first_rec) = records_iter.next() else {
-                return Ok(0);
+                return Ok(items);
             };
             let header_map = detect_csv_header_map(&first_rec);
             let mut push_record = |rec: &csv::StringRecord| {
@@ -2259,8 +2684,7 @@ impl GlossaryStore {
                 push_record(&rec);
             }
         }
-        let (added, merged) = self.bulk_upsert_terms_detailed(book_id, &items)?;
-        Ok(added + merged)
+        Ok(items)
     }
 }
 
@@ -2622,5 +3046,219 @@ mod tests {
         assert_eq!(after[0].occurrences, 2);
         assert_eq!(after[0].first_chapter, "Chapter 1");
         assert_eq!(after[0].note, "Refined protagonist");
+    }
+
+    fn set(store: &GlossaryStore, pairs: &[(&str, serde_json::Value)]) {
+        let mut m = serde_json::Map::new();
+        for (k, v) in pairs {
+            m.insert((*k).to_string(), v.clone());
+        }
+        store.settings().patch(&m).unwrap();
+    }
+
+    fn term(source: &str, translation: &str, category: &str) -> NewGlossaryTerm {
+        NewGlossaryTerm {
+            source: source.into(),
+            translation: translation.into(),
+            category: category.into(),
+            gender: String::new(),
+            aliases: vec![],
+            note: String::new(),
+            auto_inject: true,
+        }
+    }
+
+    fn matched_sources(store: &GlossaryStore, text: &str) -> Vec<String> {
+        let (m, _, _) = store.match_terms_for_text("b1", text, false).unwrap();
+        let mut v: Vec<String> = m.into_iter().map(|r| r.term.source).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn compress_glossary_prompt_off_sends_every_entry() {
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        store.add("b1", &term("성좌", "Constellation", "term")).unwrap();
+        store.add("b1", &term("마왕", "Demon King", "term")).unwrap();
+        assert_eq!(matched_sources(&store, "성좌가 빛났다"), vec!["성좌"]);
+        set(&store, &[("compress_glossary_prompt", serde_json::json!(false))]);
+        assert_eq!(matched_sources(&store, "성좌가 빛났다").len(), 2);
+    }
+
+    #[test]
+    fn precise_matching_off_uses_the_legacy_substring_matcher() {
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        // A multi-word term: Precise Term Matching (scope "all") wants it whole; the legacy
+        // matcher keeps it on one word.
+        store.add("b1", &term("모노크롬 넥서스", "Monochrome Nexus", "term")).unwrap();
+        store.add("b1", &term("넥서스 파일럿", "Nexus Pilot", "term")).unwrap();
+        store.add("b1", &term("성좌", "Constellation", "term")).unwrap();
+        let text = "넥서스가 움직였다. 성좌가 빛났다.";
+        assert_eq!(matched_sources(&store, text), vec!["성좌"]);
+        set(&store, &[("compress_glossary_precise_matching", serde_json::json!(false))]);
+        assert_eq!(matched_sources(&store, text).len(), 3);
+    }
+
+    #[test]
+    fn strict_matching_scope_decides_which_entries_must_be_whole() {
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        store.add("b1", &term("모노크롬 넥서스", "Monochrome Nexus", "term")).unwrap();
+        store.add("b1", &term("성좌", "Constellation", "term")).unwrap();
+        let text = "넥서스가 움직였다. 성좌가 빛났다.";
+        set(&store, &[("compress_glossary_strict_matching_mode", serde_json::json!("none"))]);
+        assert_eq!(matched_sources(&store, text).len(), 2);
+        set(&store, &[("compress_glossary_strict_matching_mode", serde_json::json!("gender"))]);
+        assert_eq!(matched_sources(&store, text).len(), 2);
+        set(
+            &store,
+            &[
+                ("compress_glossary_strict_matching_mode", serde_json::json!("custom")),
+                ("compress_glossary_strict_matching_custom_types", serde_json::json!(["terms"])),
+            ],
+        );
+        assert_eq!(matched_sources(&store, text), vec!["성좌"]);
+    }
+
+    #[test]
+    fn consider_translated_column_matches_the_translation_too() {
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        store.add("b1", &term("성좌", "Constellation", "term")).unwrap();
+        store.add("b1", &term("마왕", "Demon King", "term")).unwrap();
+        let text = "The Constellation shone. 마왕이 웃었다.";
+        assert_eq!(matched_sources(&store, text), vec!["마왕"]);
+        set(&store, &[("compress_glossary_consider_translated_column", serde_json::json!(true))]);
+        assert_eq!(matched_sources(&store, text), vec!["마왕", "성좌"]);
+    }
+
+    #[test]
+    fn shadow_log_records_disagreements_and_legacy_decides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap())
+            .with_logs_dir(tmp.path().to_path_buf());
+        store.add("b1", &term("모노크롬 넥서스", "Monochrome Nexus", "term")).unwrap();
+        set(
+            &store,
+            &[
+                ("compress_glossary_precise_matching", serde_json::json!(false)),
+                ("compress_glossary_shadow_log", serde_json::json!(true)),
+            ],
+        );
+        assert_eq!(matched_sources(&store, "넥서스가 움직였다").len(), 1);
+        let dir = tmp.path().join("glossary_match_shadow");
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1);
+        let log = std::fs::read_to_string(files[0].path()).unwrap();
+        assert!(log.contains("\"legacy\":true"));
+        assert!(log.contains("\"new\":false"));
+    }
+
+    #[test]
+    fn glossary_extension_is_sent_alongside_without_book_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ext = tmp.path().join("extension.csv");
+        std::fs::write(
+            &ext,
+            "type,raw_name,translated_name\nterm,성좌,Star Lord\nterm,마왕,Demon King\n",
+        )
+        .unwrap();
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        store.add("b1", &term("성좌", "Constellation", "term")).unwrap();
+        let text = "<p>성좌와 마왕</p>";
+        let inj = store.format_glossary_prompt("b1", text, None, 8000, false).unwrap();
+        assert!(!inj.prompt_block.contains("Demon King"));
+        set(
+            &store,
+            &[
+                ("add_additional_glossary", serde_json::json!(true)),
+                ("additional_glossary_path", serde_json::json!(ext.to_string_lossy())),
+            ],
+        );
+        let inj = store.format_glossary_prompt("b1", text, None, 8000, false).unwrap();
+        assert!(inj.prompt_block.contains("Demon King"));
+        assert!(inj.prompt_block.contains("Constellation"));
+        assert!(!inj.prompt_block.contains("Star Lord"));
+    }
+
+    #[test]
+    fn duplicate_algorithm_honorifics_and_alias_aware_merging() {
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        // Word order differs: only token-sort (auto / balanced) sees one name.
+        set(&store, &[("glossary_duplicate_algorithm", serde_json::json!("basic"))]);
+        store.upsert_or_merge("b1", &term("Park Jisung", "Park Jisung", "character"), "c1", 0.9).unwrap();
+        let out = store
+            .upsert_or_merge("b1", &term("Jisung Park", "Jisung Park", "character"), "c1", 0.9)
+            .unwrap();
+        assert!(matches!(out, UpsertOutcome::Added(_)));
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        set(&store, &[("glossary_duplicate_algorithm", serde_json::json!("balanced"))]);
+        store.upsert_or_merge("b1", &term("Park Jisung", "Park Jisung", "character"), "c1", 0.9).unwrap();
+        let out = store
+            .upsert_or_merge("b1", &term("Jisung Park", "Jisung Park", "character"), "c1", 0.9)
+            .unwrap();
+        assert!(matches!(out, UpsertOutcome::Merged(_)));
+        // Honorifics: 유카리님 is 유카리 unless the filter is disabled.
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        set(&store, &[("glossary_duplicate_algorithm", serde_json::json!("strict"))]);
+        store.upsert_or_merge("b1", &term("유카리", "Yukari", "character"), "c1", 0.9).unwrap();
+        let out = store
+            .upsert_or_merge("b1", &term("유카리님", "Lady Yukari", "character"), "c1", 0.9)
+            .unwrap();
+        assert!(matches!(out, UpsertOutcome::Merged(_)));
+        set(&store, &[("glossary_disable_honorifics_filter", serde_json::json!(true))]);
+        let out = store
+            .upsert_or_merge("b1", &term("유카리씨", "Yukari-ssi", "character"), "c1", 0.9)
+            .unwrap();
+        assert!(matches!(out, UpsertOutcome::Added(_)));
+
+        // Alias-aware: the given name is kept and takes the full name's romanization.
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        set(
+            &store,
+            &[
+                ("glossary_duplicate_algorithm", serde_json::json!("aggressive")),
+                ("glossary_alias_aware_name_matching", serde_json::json!(true)),
+            ],
+        );
+        store.upsert_or_merge("b1", &term("김상현", "Kim Sang-hyun", "character"), "c1", 0.9).unwrap();
+        let out = store
+            .upsert_or_merge("b1", &term("상현", "Sanghyeon", "character"), "c1", 0.9)
+            .unwrap();
+        assert!(matches!(out, UpsertOutcome::Added(_)));
+        let all = store.list("b1").unwrap();
+        assert!(all.iter().any(|t| t.source == "상현" && t.translation == "Sang-hyun"));
+        // Gender-only (default): a non-gendered type gets no alias treatment.
+        let out = store
+            .upsert_or_merge("b1", &term("김상", "Kim Sang", "term"), "c1", 0.9)
+            .unwrap();
+        assert!(matches!(out, UpsertOutcome::Merged(_)));
+    }
+
+    #[test]
+    fn auto_backup_copies_glossary_json_unless_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        let cfg = store.settings();
+        assert!(auto_backup_glossary_file(&cfg, tmp.path(), "before_clean").is_none());
+        std::fs::write(tmp.path().join("glossary.json"), "[]").unwrap();
+        let made = auto_backup_glossary_file(&cfg, tmp.path(), "before_clean").unwrap();
+        let name = made.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("glossary_before_clean_") && name.ends_with(".json"));
+        // Pruned to the limit, manual backups left alone.
+        let dir = tmp.path().join("Backups");
+        std::fs::write(dir.join("glossary_manual_20200101_000000.json"), "[]").unwrap();
+        std::fs::write(dir.join("glossary_before_save_20200101_000000.json"), "[]").unwrap();
+        set(&store, &[("glossary_max_backups", serde_json::json!(1))]);
+        auto_backup_glossary_file(&store.settings(), tmp.path(), "before_delete_2").unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.iter().any(|n| n.starts_with("glossary_manual_")));
+        assert!(names.iter().any(|n| n.starts_with("glossary_before_delete_2_")));
+        set(&store, &[("glossary_auto_backup", serde_json::json!(false))]);
+        assert!(auto_backup_glossary_file(&store.settings(), tmp.path(), "before_save").is_none());
     }
 }

@@ -417,8 +417,7 @@ where
         .unwrap_or_else(|| "medium".into());
     let exclude_applied_glossary =
         config.get_bool_any(&["compress_glossary_multipass_exclude_matching"], true);
-    let no_glossary = config
-        .get_str("auto_glossary_mode")
+    let no_glossary = glossarion_core::glossary_rules::auto_glossary_mode(config)
         .map(|s| s.eq_ignore_ascii_case("no_glossary"))
         .unwrap_or(false);
 

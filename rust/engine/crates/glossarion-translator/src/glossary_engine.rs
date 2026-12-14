@@ -98,10 +98,22 @@ pub fn harvest_and_sync_glossary(
     raw_block: &str,
     fuzzy_threshold: f64,
 ) -> (usize, usize, usize, String) {
-    let parsed = parse_extraction_response(raw_block);
+    let mut parsed = parse_extraction_response(raw_block);
     let mut added = 0usize;
     let mut merged = 0usize;
     let mut skipped = parsed.skipped;
+    let existing_raw: Vec<String> = glossary
+        .list(&book.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.source)
+        .collect();
+    skipped += filter_extracted_terms(
+        &glossary.settings(),
+        &mut parsed.terms,
+        &existing_raw,
+        &mut parsed.warnings,
+    );
     let mut preview = Vec::new();
 
     for term in &parsed.terms {
@@ -173,6 +185,155 @@ pub fn harvest_and_sync_glossary(
     (added, merged, total, parsed.format)
 }
 
+/// The parser's entry checks on a new response, as Glossarion's extractor applies them:
+/// "Entry Type Filter Mode" (`glossary_entry_type_filter_mode`: strict / loose / none against the
+/// enabled entry types) and "Filter CJK script entries" (`glossary_cjk_script_filter`: for a
+/// known non-CJK output language and a CJK source, drop untranslated CJK names and raw names
+/// without CJK). Returns how many entries were dropped.
+pub fn filter_extracted_terms(
+    config: &ConfigStore,
+    terms: &mut Vec<NewGlossaryTerm>,
+    existing_raw: &[String],
+    warnings: &mut Vec<String>,
+) -> usize {
+    use glossarion_core::glossary_rules as rules;
+    let before = terms.len();
+    let mode = config
+        .get_str("glossary_entry_type_filter_mode")
+        .unwrap_or_else(|| "none".into());
+    if !mode.trim().eq_ignore_ascii_case("none") {
+        let enabled = rules::EntryTypes::from_config(config).enabled();
+        let mut dropped = Vec::new();
+        terms.retain(|t| {
+            let ok = rules::entry_type_accepted(&mode, &t.category, &enabled);
+            if !ok {
+                dropped.push(t.category.clone());
+            }
+            ok
+        });
+        if !dropped.is_empty() {
+            dropped.sort();
+            dropped.dedup();
+            warnings.push(format!(
+                "Entry type filter ({mode}): rejected entries of type {}",
+                dropped.join(", ")
+            ));
+        }
+    }
+    let target = config
+        .get_str("output_language")
+        .unwrap_or_else(|| "English".into());
+    if config.get_bool_any(&["glossary_cjk_script_filter"], false)
+        && rules::is_known_non_cjk_language(&target)
+    {
+        let sample: Vec<&str> = existing_raw
+            .iter()
+            .map(|s| s.as_str())
+            .chain(terms.iter().map(|t| t.source.as_str()))
+            .take(50)
+            .collect();
+        let cjk_source = rules::sample_is_cjk(&sample.join(" "));
+        let mut rejected = 0usize;
+        terms.retain(|t| {
+            let reject =
+                rules::cjk_filter_reject(&t.category, &t.source, &t.translation, cjk_source)
+                    .is_some();
+            if reject {
+                rejected += 1;
+            }
+            !reject
+        });
+        if rejected > 0 {
+            warnings.push(format!("CJK Filter: {rejected} removed"));
+        }
+    }
+    before - terms.len()
+}
+
+/// Input tokens one glossary request may carry: `(output limit - 500) / compression factor`, at
+/// least 1000, as Glossarion's extractor budgets a chunk. The output limit is
+/// `glossary_max_output_tokens` (-1 or unset: the main output token limit); the factor is the
+/// "Auto" table for that limit when `glossary_auto_compression` is on (default), otherwise
+/// `glossary_compression_factor`.
+pub fn glossary_input_budget(config: &ConfigStore) -> usize {
+    let read_i64 = |k: &str| -> Option<i64> {
+        config.get(k).ok().flatten().and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_f64().map(|f| f as i64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+    };
+    let main = read_i64("max_output_tokens").filter(|v| *v > 0).unwrap_or(65_536);
+    let limit = read_i64("glossary_max_output_tokens")
+        .filter(|v| *v > 0)
+        .unwrap_or(main);
+    let factor = if config.get_bool_any(&["glossary_auto_compression"], true) {
+        glossary_auto_compression_factor(limit)
+    } else {
+        let f = config.get_f64_any(&["glossary_compression_factor"], 1.0);
+        if f > 0.0 {
+            f
+        } else {
+            1e-12
+        }
+    };
+    (((limit - 500) as f64 / factor) as i64).max(1000) as usize
+}
+
+/// Minimal mode's "Filter mode": `all` keeps everything; `only_with_honorifics` keeps character
+/// entries whose raw name carries an honorific; `only_without_honorifics` keeps terms and
+/// character entries without one.
+pub fn minimal_filter_keeps(filter_mode: &str, entry_type: &str, raw_name: &str) -> bool {
+    let t = entry_type.trim().to_lowercase();
+    let raw = raw_name.trim();
+    let has_honorific = glossarion_core::glossary::strip_honorifics(raw).trim() != raw;
+    match filter_mode.trim() {
+        "only_with_honorifics" => t == "character" && has_honorific,
+        "only_without_honorifics" => t == "term" || (t == "character" && !has_honorific),
+        _ => true,
+    }
+}
+
+/// One extraction request's pieces of a merged chapter group: whole when request splitting is
+/// off; Minimal mode with a character threshold cuts the text every `split_chars` characters;
+/// otherwise it is split to the token budget.
+pub fn extraction_chunks(
+    combined_html: &str,
+    chapter_split: bool,
+    split_chars: usize,
+    token_budget: usize,
+) -> Vec<String> {
+    if !chapter_split {
+        return vec![combined_html.to_string()];
+    }
+    if split_chars > 0 {
+        let plain = strip_html_to_text(combined_html);
+        if plain.chars().count() <= split_chars {
+            return vec![combined_html.to_string()];
+        }
+        let chars: Vec<char> = plain.chars().collect();
+        return chars
+            .chunks(split_chars)
+            .map(|c| c.iter().collect::<String>())
+            .collect();
+    }
+    split_html_chunks(combined_html, token_budget)
+}
+
+/// The glossary "Auto" compression factor for an output limit (`glossary_auto_compression_factor`
+/// in Glossarion's settings rules).
+pub fn glossary_auto_compression_factor(limit: i64) -> f64 {
+    if limit < 16_379 {
+        1.0
+    } else if limit < 32_769 {
+        1.2
+    } else if limit < 65_536 {
+        1.4
+    } else {
+        1.5
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractionSummary {
     pub chapters_processed: usize,
@@ -197,11 +358,74 @@ pub async fn run_glossary_extraction<F>(
     mode: &str,
     cancel: &CancellationToken,
     soft_stop: &AtomicBool,
+    on_progress: F,
+) -> Result<ExtractionSummary>
+where
+    F: FnMut(usize, usize),
+{
+    let mode_lc = mode.trim().to_ascii_lowercase();
+    // "Add minimal glossary pass": Balanced / Full run the Minimal extractor first; its entries
+    // merge into the same glossary. Its chapter progress is kept apart (`minimal_pass:` keys) so
+    // the main pass still extracts every chapter.
+    if matches!(mode_lc.as_str(), "balanced" | "full")
+        && config.get_bool_any(&["glossary_add_minimal_pass"], false)
+        && !cancel.is_cancelled()
+        && !soft_stop.load(Ordering::SeqCst)
+    {
+        bus.log_stage(
+            job_id,
+            &book.id,
+            "glossary",
+            "info",
+            "glossary_minimal_pass",
+            "➕ Add minimal glossary pass: running the Minimal extractor first".to_string(),
+            None,
+        );
+        extraction_pass(
+            config,
+            glossary,
+            providers,
+            bus,
+            job_id,
+            book,
+            chapters,
+            "minimal",
+            MINIMAL_PASS_KEY_PREFIX,
+            cancel,
+            soft_stop,
+            |_, _| {},
+        )
+        .await?;
+    }
+    extraction_pass(
+        config, glossary, providers, bus, job_id, book, chapters, mode, "", cancel, soft_stop,
+        on_progress,
+    )
+    .await
+}
+
+/// Chapter progress keys of the "Add minimal glossary pass" pre-pass.
+pub const MINIMAL_PASS_KEY_PREFIX: &str = "minimal_pass:";
+
+#[allow(clippy::too_many_arguments)]
+async fn extraction_pass<F>(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapters: &[ChapterProgress],
+    mode: &str,
+    key_prefix: &str,
+    cancel: &CancellationToken,
+    soft_stop: &AtomicBool,
     mut on_progress: F,
 ) -> Result<ExtractionSummary>
 where
     F: FnMut(usize, usize),
 {
+    let progress_key = |key: &str| format!("{key_prefix}{key}");
     let mode_lc = mode.trim().to_ascii_lowercase();
     let model_spec = config
         .get_str_any(&["glossary_model", "model"])
@@ -254,9 +478,20 @@ where
             .get_u64_any(&["glossary_request_merge_count"], 1)
             .clamp(1, 20) as usize
     };
-    let chunk_token_budget = config
-        .get_u64_any(&["manual_context_limit", "manual_chunk_size"], 12_000)
-        .clamp(2_000, 60_000) as usize;
+    // "Dynamic request splitting" (`glossary_enable_chapter_split`, default on): a request larger
+    // than the extraction input budget is split; off, each merged group is sent whole.
+    let chapter_split = config.get_bool_any(&["glossary_enable_chapter_split"], true);
+    let chunk_token_budget = glossary_input_budget(config);
+    // Minimal mode's "Chapter Split Threshold": split at this many characters (0 = by tokens).
+    let minimal_split_chars = if mode_lc == "minimal" {
+        config.get_u64_any(&["glossary_chapter_split_threshold"], 0) as usize
+    } else {
+        0
+    };
+    // "Disable Glossary History" (default on): no earlier extraction results are sent as
+    // conversation memory. Off, they are sent when contextual translation is on.
+    let send_history = !config.get_bool_any(&["disable_glossary_history"], true)
+        && config.get_bool_any(&["contextual"], false);
 
     let active_gprof = profiles::list_glossary_profiles(config).ok();
     let target_bucket_key = if mode_lc == "minimal" {
@@ -310,7 +545,7 @@ where
     let pending_chapters: Vec<&ChapterProgress> = target_chapters
         .iter()
         .copied()
-        .filter(|ch| !already_done.contains(&ch.key))
+        .filter(|ch| !already_done.contains(&progress_key(&ch.key)))
         .collect();
 
     let total_selected = target_chapters.len();
@@ -391,7 +626,7 @@ where
         let existing_terms = glossary.list(&book.id).unwrap_or_default();
         let wave_prompt = g_system_prompt.clone();
         // Glossarion sends earlier entries as one assistant memory message, never inside the system prompt.
-        let existing_memory: Option<ChatMessage> = if existing_terms.is_empty() {
+        let existing_memory: Option<ChatMessage> = if existing_terms.is_empty() || !send_history {
             None
         } else {
             let listing: String = existing_terms
@@ -433,7 +668,7 @@ where
                     if plain.trim().is_empty() {
                         let _ = glossary.mark_chapter_extracted(
                             &book.id,
-                            &ch.key,
+                            &progress_key(&ch.key),
                             "completed",
                             &model_spec,
                             "",
@@ -456,7 +691,12 @@ where
                     return Ok((0, 0));
                 }
 
-                let chunks = split_html_chunks(&combined_html, chunk_token_budget);
+                let chunks = extraction_chunks(
+                    &combined_html,
+                    chapter_split,
+                    minimal_split_chars,
+                    chunk_token_budget,
+                );
                 let batch_tag = if batch.len() == 1 {
                     batch[0].title.clone()
                 } else {
@@ -533,7 +773,7 @@ where
                             for ch in &batch {
                                 let _ = glossary.mark_chapter_extracted(
                                     &book.id,
-                                    &ch.key,
+                                    &progress_key(&ch.key),
                                     "failed",
                                     &model_spec,
                                     "",
@@ -581,7 +821,7 @@ where
                     for ch in &batch {
                         let _ = glossary.mark_chapter_extracted(
                             &book.id,
-                            &ch.key,
+                            &progress_key(&ch.key),
                             "completed",
                             &batch_model_used,
                             &batch_key_used,
@@ -607,6 +847,36 @@ where
     }
 
     processed = processed_atomic.load(Ordering::SeqCst);
+
+    // Minimal mode's "Filter mode" (`glossary_filter_mode`) on the final glossary.
+    if mode_lc == "minimal" {
+        let filter_mode = config
+            .get_str("glossary_filter_mode")
+            .unwrap_or_else(|| "all".into());
+        if let Ok(all_terms) = glossary.list(&book.id) {
+            let drop: Vec<i64> = all_terms
+                .iter()
+                .filter(|t| !minimal_filter_keeps(&filter_mode, &t.category, &t.source))
+                .map(|t| t.id)
+                .collect();
+            if !drop.is_empty() {
+                let _ = glossary.delete_many(&drop);
+                bus.log_stage(
+                    job_id,
+                    &book.id,
+                    "glossary",
+                    "info",
+                    "glossary_filter_mode",
+                    format!(
+                        "📑 Filter '{filter_mode}': {} entries kept from {}",
+                        all_terms.len() - drop.len(),
+                        all_terms.len()
+                    ),
+                    None,
+                );
+            }
+        }
+    }
 
     let final_total = glossary
         .export_book_files(&book.id, Path::new(&book.output_folder))
@@ -1950,5 +2220,93 @@ mod refinement_tests {
             let toks = count_tokens(&serialize_refinement_rows(part, &cols, ','));
             assert!(toks <= budget, "chunk exceeded token budget: {toks} > {budget}");
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use glossarion_core::db::Db;
+    use serde_json::Value;
+
+    fn cfg_with(entries: &[(&str, Value)]) -> ConfigStore {
+        let cfg = ConfigStore::new(Db::open_in_memory().unwrap());
+        let mut map = serde_json::Map::new();
+        for (k, v) in entries {
+            map.insert((*k).to_string(), v.clone());
+        }
+        cfg.patch(&map).unwrap();
+        cfg
+    }
+
+    fn nt(cat: &str, src: &str, tr: &str) -> NewGlossaryTerm {
+        NewGlossaryTerm {
+            source: src.into(),
+            translation: tr.into(),
+            category: cat.into(),
+            gender: String::new(),
+            aliases: vec![],
+            note: String::new(),
+            auto_inject: true,
+        }
+    }
+
+    #[test]
+    fn input_budget_follows_auto_compression_and_factor() {
+        // Default: glossary limit inherits 65536, auto factor 1.5.
+        let cfg = cfg_with(&[]);
+        assert_eq!(glossary_input_budget(&cfg), ((65_536 - 500) as f64 / 1.5) as usize);
+        let cfg = cfg_with(&[("glossary_max_output_tokens", serde_json::json!(16_000))]);
+        assert_eq!(glossary_input_budget(&cfg), 15_500);
+        let cfg = cfg_with(&[
+            ("glossary_max_output_tokens", serde_json::json!(16_000)),
+            ("glossary_auto_compression", serde_json::json!(false)),
+            ("glossary_compression_factor", serde_json::json!(2.0)),
+        ]);
+        assert_eq!(glossary_input_budget(&cfg), 7_750);
+        assert_eq!(glossary_auto_compression_factor(20_000), 1.2);
+        assert_eq!(glossary_auto_compression_factor(40_000), 1.4);
+    }
+
+    #[test]
+    fn chapter_split_switch_and_minimal_threshold() {
+        let html = format!("<p>{}</p>", "가".repeat(250));
+        assert_eq!(extraction_chunks(&html, false, 100, 10).len(), 1);
+        assert_eq!(extraction_chunks(&html, true, 100, 100_000).len(), 3);
+        assert_eq!(extraction_chunks(&html, true, 0, 100_000).len(), 1);
+    }
+
+    #[test]
+    fn minimal_filter_mode_keeps_by_honorific() {
+        assert!(minimal_filter_keeps("all", "location", "서울"));
+        assert!(minimal_filter_keeps("only_with_honorifics", "character", "유카리님"));
+        assert!(!minimal_filter_keeps("only_with_honorifics", "character", "유카리"));
+        assert!(!minimal_filter_keeps("only_with_honorifics", "term", "성좌"));
+        assert!(minimal_filter_keeps("only_without_honorifics", "term", "성좌"));
+        assert!(minimal_filter_keeps("only_without_honorifics", "character", "유카리"));
+        assert!(!minimal_filter_keeps("only_without_honorifics", "character", "유카리님"));
+        assert!(!minimal_filter_keeps("only_without_honorifics", "location", "서울"));
+    }
+
+    #[test]
+    fn entry_type_and_cjk_filters_drop_entries() {
+        let mut warnings = Vec::new();
+        let cfg = cfg_with(&[("glossary_entry_type_filter_mode", serde_json::json!("strict"))]);
+        let mut terms = vec![nt("character", "성좌", "Seongjwa"), nt("weapon", "검", "Sword")];
+        assert_eq!(filter_extracted_terms(&cfg, &mut terms, &[], &mut warnings), 1);
+        assert_eq!(terms.len(), 1);
+
+        let cfg = cfg_with(&[("glossary_cjk_script_filter", serde_json::json!(true))]);
+        let mut terms = vec![
+            nt("term", "성좌", "Constellation"),
+            nt("term", "마왕", "마왕"),
+            nt("term", "Sword", "Sword"),
+        ];
+        assert_eq!(filter_extracted_terms(&cfg, &mut terms, &[], &mut warnings), 2);
+        assert_eq!(terms[0].source, "성좌");
+        // Off by default.
+        let cfg = cfg_with(&[]);
+        let mut terms = vec![nt("term", "마왕", "마왕")];
+        assert_eq!(filter_extracted_terms(&cfg, &mut terms, &[], &mut warnings), 0);
     }
 }
