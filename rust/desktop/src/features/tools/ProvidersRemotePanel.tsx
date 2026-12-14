@@ -50,7 +50,31 @@ export function ProvidersRemotePanel() {
     p.adapter === "authgem" ||
     p.adapter === "authgpt" ||
     p.adapter === "authnd" ||
-    p.adapter === "opera";
+    p.adapter === "opera" ||
+    p.adapter === "authgem_vertex" ||
+    p.adapter === "antigravity" ||
+    p.adapter === "authza" ||
+    p.adapter === "ocagy" ||
+    p.adapter === "autharena" ||
+    p.adapter === "search_gemini";
+
+  // Local proxy / CLI providers keep their own sign-in; Refresh re-reads it.
+  const isManagedProvider = (p: ProviderManifest) =>
+    p.adapter === "antigravity" ||
+    p.adapter === "authza" ||
+    p.adapter === "ocagy" ||
+    p.adapter === "autharena";
+
+  const loginLabel = (p: ProviderManifest) => {
+    if (p.adapter === "opera") return "Mint";
+    if (p.adapter === "authgem" || p.adapter === "search_gemini") {
+      return authBusy === p.id ? "Signing in…" : "Google Login";
+    }
+    if (p.adapter === "authza") return authBusy === p.id ? "Signing in…" : "Z.AI Login";
+    if (p.adapter === "ocagy") return "OCAGY Login";
+    if (p.adapter === "antigravity") return authBusy === p.id ? "Starting…" : "Antigravity Login";
+    return "Login";
+  };
 
   const refreshAuthStatus = async (id: string) => {
     if (!api) return;
@@ -375,16 +399,13 @@ export function ProvidersRemotePanel() {
                             onClick={() => void handleAuthLogin(p)}
                           >
                             <LogIn size={11} />
-                            {p.adapter === "opera"
-                              ? "Mint"
-                              : p.adapter === "authgem"
-                                ? authBusy === p.id
-                                  ? "Signing in…"
-                                  : "Google Login"
-                                : "Login"}
+                            {loginLabel(p)}
                           </button>
                         )}
-                        {(p.adapter === "authcd" || p.adapter === "authgpt") && (
+                        {(p.adapter === "authcd" ||
+                          p.adapter === "authgpt" ||
+                          p.adapter === "authgem_vertex" ||
+                          isManagedProvider(p)) && (
                           <button
                             className="rounded px-1.5 py-0.5 text-[10.5px] font-medium text-muted hover:bg-card-hover hover:text-fg disabled:opacity-40"
                             disabled={authBusy === p.id}

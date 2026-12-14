@@ -233,6 +233,20 @@ pub fn build_adapter(manifest: ProviderManifest) -> Box<dyn ModelProvider> {
         AdapterKind::GoogleTranslateFree => Box::new(
             crate::adapter_google_translate_free::GoogleTranslateFreeAdapter { manifest, client },
         ),
+        AdapterKind::AuthGemVertex => {
+            Box::new(crate::adapter_authgem_vertex::AuthGemVertexAdapter { manifest })
+        }
+        AdapterKind::Antigravity => {
+            Box::new(crate::adapter_antigravity::AntigravityAdapter { manifest })
+        }
+        AdapterKind::AuthZa => Box::new(crate::adapter_authza::AuthZaAdapter { manifest }),
+        AdapterKind::Ocagy => Box::new(crate::adapter_ocagy::OcagyAdapter { manifest }),
+        AdapterKind::AuthArena => {
+            Box::new(crate::adapter_autharena::AuthArenaAdapter { manifest })
+        }
+        AdapterKind::SearchGemini => {
+            Box::new(crate::adapter_search_gemini::SearchGeminiAdapter { manifest })
+        }
     }
 }
 
@@ -1313,11 +1327,15 @@ impl ModelProvider for GeminiNativeAdapter {
         };
         let body = self.build_request_body(&req);
 
-        let mut builder = self
-            .client
-            .post(&url)
-            .header("x-goog-api-key", &req.api_key)
-            .json(&body);
+        let mut builder = self.client.post(&url).json(&body);
+        // OAuth routes (authgem-vertex/) send no API key and bring an Authorization header
+        // through the manifest's extra headers instead.
+        if !req.api_key.trim().is_empty() {
+            builder = builder.header("x-goog-api-key", &req.api_key);
+        }
+        for (name, value) in &self.manifest.extra_headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
         if let Some(timeout_s) = req.read_timeout_secs.filter(|&s| s > 0) {
             builder = builder.timeout(Duration::from_secs(timeout_s));
         }

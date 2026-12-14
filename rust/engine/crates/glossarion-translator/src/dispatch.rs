@@ -56,7 +56,18 @@ fn raw_entries_to_pool(
         let p_lc = item.provider.to_ascii_lowercase();
         let keyless = matches!(
             p_lc.as_str(),
-            "ollama" | "authcd" | "authgem" | "authgpt" | "authnd" | "opera"
+            "ollama"
+                | "authcd"
+                | "authgem"
+                | "authgpt"
+                | "authnd"
+                | "opera"
+                | "authgem-vertex"
+                | "antigravity"
+                | "authza"
+                | "ocagy"
+                | "autharena"
+                | "search-gemini"
         );
         let entry = KeyPoolEntry {
             id: *start_id,
@@ -440,6 +451,11 @@ pub struct DispatchResult {
 /// - Automatic `truncation_retry` recovery on `finish_reason = length/max_tokens`
 /// - Full verbose stage logging + optional debug payload dumps
 pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchResult> {
+    // Settings the browser/proxy providers read at request time (Vertex location, AuthGem
+    // project, AuthZA access mode).
+    if let Ok(all) = ctx.config.get_all() {
+        glossarion_providers::provider_settings::apply(&all);
+    }
     let attempts = ctx.max_retries.max(1);
     let mut last_err = anyhow!("No attempts executed");
     let mut escalate_to_fallback = false;

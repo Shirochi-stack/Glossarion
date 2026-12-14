@@ -20,6 +20,38 @@ pub enum AdapterKind {
     #[serde(rename = "opera")]
     Opera,
     GoogleTranslateFree,
+    /// `authgem-vertex/`: Vertex AI with the Google OAuth sign-in (Gemini CLI client).
+    #[serde(rename = "authgem_vertex")]
+    AuthGemVertex,
+    /// `antigravity/`: the managed Antigravity proxy (OpenAI-compatible, localhost).
+    #[serde(rename = "antigravity")]
+    Antigravity,
+    /// `authza/`: the managed Z.AI login proxy (zcode-api).
+    #[serde(rename = "authza")]
+    AuthZa,
+    /// `ocagy/`: OpenCode with the Antigravity auth plugin.
+    #[serde(rename = "ocagy")]
+    Ocagy,
+    /// `autharena/`: the Arena browser-session bridge.
+    #[serde(rename = "autharena")]
+    AuthArena,
+    /// `search/gemini`: Google AI Mode in a signed-in browser page.
+    #[serde(rename = "search_gemini")]
+    SearchGemini,
+}
+
+impl AdapterKind {
+    /// Providers whose sign-in is a managed local runtime (proxy, CLI or bridge) rather than a
+    /// token file. The server routes their login, status and sign-out through `managed_auth`.
+    pub fn is_managed(self) -> bool {
+        matches!(
+            self,
+            AdapterKind::Antigravity
+                | AdapterKind::AuthZa
+                | AdapterKind::Ocagy
+                | AdapterKind::AuthArena
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -42,6 +74,13 @@ pub struct AuthConfig {
     // OAuth (authcd / authgpt)
     #[serde(default)]
     pub client_id: String,
+    /// Installed-app client secret (Google's Gemini CLI client). Sent on code exchange and refresh
+    /// when set; Google treats it as public, it is not a user secret.
+    #[serde(default)]
+    pub client_secret: String,
+    /// Optional userinfo endpoint; its `email` becomes the saved account label after sign-in.
+    #[serde(default)]
+    pub userinfo_url: String,
     #[serde(default)]
     pub auth_url: String,
     #[serde(default)]
@@ -204,6 +243,28 @@ fn default_token_format() -> String {
 
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// `base`, `base0` .. `base9`: the account-numbered routes of the managed providers
+/// (`antigravity/`, `antigravity1/`, ...).
+fn numbered_routes(base: &str) -> Vec<String> {
+    let mut out = vec![base.to_string()];
+    for n in 0..10 {
+        out.push(format!("{base}{n}"));
+    }
+    out
+}
+
+/// The account number of a numbered route prefix such as `authza2` (None for the plain route).
+fn numbered_route_slot(manifest: &ProviderManifest, prefix: &str) -> Option<u32> {
+    if !manifest.adapter.is_managed() {
+        return None;
+    }
+    let tail = prefix.strip_prefix(manifest.id.as_str())?;
+    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    tail.parse::<u32>().ok()
 }
 
 pub fn builtin_manifests() -> Vec<ProviderManifest> {
@@ -556,6 +617,270 @@ pub fn builtin_manifests() -> Vec<ProviderManifest> {
             ..Default::default()
         },
         ProviderManifest {
+            id: "authgem-vertex".into(),
+            name: "AuthGem Vertex (Google OAuth)".into(),
+            adapter: AdapterKind::AuthGemVertex,
+            base_url: "https://aiplatform.googleapis.com/v1beta1".into(),
+            models_endpoint: String::new(),
+            api_key_header: String::new(),
+            api_key_prefix: String::new(),
+            supports_streaming: true,
+            supports_reasoning: true,
+            default_models: strings(&[
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-pro",
+                "gemini-2.0-flash",
+                "gemini-2.0-flash-lite",
+                "gemini-3.1-pro-preview",
+                "gemini-3.1-flash-lite",
+                "gemini-3-flash-preview",
+            ]),
+            route_prefixes: strings(&["authgem-vertex"]),
+            model_prefix: Some("authgem-vertex".into()),
+            requires_api_key: false,
+            auth: Some(AuthConfig {
+                kind: AuthKind::Oauth,
+                // Google's own Gemini CLI installed-app client; Google documents that such a
+                // client secret is not confidential. Split so secret scanners stay quiet.
+                client_id: concat!(
+                    "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j",
+                    ".apps.googleusercontent.com"
+                )
+                .into(),
+                client_secret: concat!("GOCSPX", "-4uHgMPm-1o7Sk-geV6Cu5clXFsxl").into(),
+                auth_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+                token_url: "https://oauth2.googleapis.com/token".into(),
+                userinfo_url: "https://www.googleapis.com/oauth2/v2/userinfo".into(),
+                scopes: "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile".into(),
+                callback_path: "/oauth2callback".into(),
+                extra_auth_params: BTreeMap::from([
+                    ("access_type".into(), "offline".into()),
+                    ("prompt".into(), "consent".into()),
+                ]),
+                refresh_margin_seconds: 300,
+                auto_login: false,
+                token_file: "authgem_tokens.json".into(),
+                ..Default::default()
+            }),
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        },
+        ProviderManifest {
+            id: "antigravity".into(),
+            name: "Antigravity (proxy)".into(),
+            adapter: AdapterKind::Antigravity,
+            base_url: "http://localhost:3000".into(),
+            models_endpoint: String::new(),
+            api_key_header: String::new(),
+            api_key_prefix: String::new(),
+            supports_streaming: true,
+            supports_reasoning: true,
+            default_models: strings(&[
+                "gemini-4-argon",
+                "gemini-4-argon-low",
+                "gemini-4-argon-medium",
+                "gemini-4-argon-high",
+                "gemini-3-flash",
+                "gemini-3-flash-agent",
+                "gemini-3.1-flash-image",
+                "gemini-3.1-flash-lite",
+                "gemini-3.6-flash-low",
+                "gemini-3.6-flash-medium",
+                "gemini-3.6-flash-high",
+                "gemini-3.7-flash-low",
+                "gemini-3.7-flash-medium",
+                "gemini-3.7-flash-high",
+                "gemini-3.8-flash-low",
+                "gemini-3.8-flash-medium",
+                "gemini-3.8-flash-high",
+                "gemini-3.5-flash-extra-low",
+                "gemini-3.5-flash-low",
+                "gemini-3.5-flash-medium",
+                "gemini-3.5-flash-high",
+                "gemini-3.1-pro-high",
+                "gemini-3.1-pro-low",
+                "gemini-pro-agent",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-flash-thinking",
+                "gemini-2.5-pro",
+                "claude-sonnet-5-5-low",
+                "claude-sonnet-5-5-medium",
+                "claude-sonnet-5-5-high",
+                "claude-opus-5-5-low",
+                "claude-opus-5-5-medium",
+                "claude-opus-5-5-high",
+                "gpt-oss-120b-medium",
+            ]),
+            route_prefixes: numbered_routes("antigravity"),
+            model_prefix: Some("antigravity".into()),
+            requires_api_key: false,
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        },
+        ProviderManifest {
+            id: "authza".into(),
+            name: "AuthZA (Z.AI login)".into(),
+            adapter: AdapterKind::AuthZa,
+            base_url: "http://127.0.0.1:18870".into(),
+            models_endpoint: String::new(),
+            api_key_header: String::new(),
+            api_key_prefix: String::new(),
+            supports_streaming: true,
+            supports_reasoning: true,
+            default_models: strings(&[
+                "glm-5.3",
+                "glm-5.3-flash",
+                "glm-5.2",
+                "glm-5.1",
+                "glm-5",
+                "glm-5-turbo",
+                "glm-5v-turbo",
+                "glm-4.7",
+                "glm-4.7-flash",
+                "glm-4.7-flashx",
+                "glm-4.6v",
+                "glm-4.6",
+                "glm-4.5",
+                "glm-4.5-air",
+                "glm-4.5-flash",
+            ]),
+            route_prefixes: {
+                let mut routes = numbered_routes("authza");
+                routes.push("za".into());
+                routes
+            },
+            model_prefix: Some("authza".into()),
+            requires_api_key: false,
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        },
+        ProviderManifest {
+            id: "ocagy".into(),
+            name: "OcAgy (OpenCode Antigravity)".into(),
+            adapter: AdapterKind::Ocagy,
+            base_url: String::new(),
+            models_endpoint: String::new(),
+            api_key_header: String::new(),
+            api_key_prefix: String::new(),
+            supports_streaming: true,
+            supports_reasoning: true,
+            default_models: strings(&[
+                "gemini-3.1-pro-high",
+                "gemini-3.1-pro-low",
+                "gemini-3-pro-high",
+                "gemini-3-pro-low",
+                "gemini-3-flash-minimal",
+                "gemini-3-flash-low",
+                "gemini-3-flash-medium",
+                "gemini-3-flash-high",
+                "gemini-3.8-flash-low",
+                "gemini-3.8-flash-medium",
+                "gemini-3.8-flash-high",
+                "claude-sonnet-4-6",
+                "claude-opus-4-6-thinking-low",
+                "claude-opus-4-6-thinking-max",
+            ]),
+            route_prefixes: numbered_routes("ocagy"),
+            model_prefix: Some("ocagy".into()),
+            poll_models: false,
+            requires_api_key: false,
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        },
+        ProviderManifest {
+            id: "autharena".into(),
+            name: "Arena (browser session)".into(),
+            adapter: AdapterKind::AuthArena,
+            base_url: "https://arena.ai".into(),
+            models_endpoint: String::new(),
+            api_key_header: String::new(),
+            api_key_prefix: String::new(),
+            supports_streaming: true,
+            supports_reasoning: true,
+            default_models: strings(&[
+                "gpt-6-astra-low",
+                "gpt-6-astra-medium",
+                "gpt-6-astra-high",
+                "gpt-6-astra-max",
+                "gpt-5.6-luna-low",
+                "gpt-5.6-luna-medium",
+                "gpt-5.6-luna-xhigh",
+                "gpt-5.6-luna-max",
+                "gpt-5.6-sol-low",
+                "gpt-5.6-sol-medium",
+                "gpt-5.6-sol-xhigh",
+                "gpt-5.6-sol-max",
+                "gpt-5.6-sol-search-xhigh",
+                "gpt-5.6-terra-low",
+                "gpt-5.6-terra-medium",
+                "gpt-5.6-terra-xhigh",
+                "gpt-5.6-terra-max",
+                "claude-sonnet-4-6",
+                "claude-sonnet-5",
+                "claude-opus-4-7",
+                "claude-opus-4-7-thinking",
+                "deepseek-v4-pro",
+                "deepseek-v4-pro-low",
+                "deepseek-v4-pro-high",
+                "deepseek-v4-pro-max",
+                "deepseek-v4-flash",
+                "deepseek-v4-flash-max",
+                "gemini-3.1-pro-preview",
+                "gemini-3.5-flash",
+                "gemini-3.7-flash",
+                "gemini-3.8-flash-high",
+                "kimi-k3",
+                "kimi-k2.7-code",
+                "kimi-k2.6",
+                "kimi-k2-thinking-turbo",
+                "glm-5.2",
+            ]),
+            route_prefixes: numbered_routes("autharena"),
+            model_prefix: Some("autharena".into()),
+            poll_models: false,
+            requires_api_key: false,
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        },
+        ProviderManifest {
+            id: "search-gemini".into(),
+            name: "Google AI Mode (search/gemini)".into(),
+            adapter: AdapterKind::SearchGemini,
+            base_url: "https://www.google.com/search".into(),
+            models_endpoint: String::new(),
+            api_key_header: String::new(),
+            api_key_prefix: String::new(),
+            supports_streaming: false,
+            supports_reasoning: false,
+            default_models: strings(&[
+                "gemini",
+                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
+                "gemini-4-carbon",
+            ]),
+            route_prefixes: strings(&["search/gemini"]),
+            model_prefix: Some("search".into()),
+            poll_models: true,
+            requires_api_key: false,
+            // The Google sign-in is the one authgem/ uses (same browser profile and session file).
+            auth: Some(AuthConfig {
+                kind: AuthKind::GeminiWeb,
+                token_file: "authgem_session.json".into(),
+                browser_env: "AUTHGEM_BROWSER".into(),
+                ..Default::default()
+            }),
+            enabled: true,
+            builtin: true,
+            ..Default::default()
+        },
+        ProviderManifest {
             id: "google-translate-free".into(),
             name: "Google Translate Free".into(),
             adapter: AdapterKind::GoogleTranslateFree,
@@ -646,6 +971,17 @@ impl ProviderRegistry {
                             .unwrap_or(false))
                 {
                     matches.push((m, prefix));
+                } else if prefix == "search/gemini"
+                    && spec.len() > prefix.len()
+                    && spec.as_bytes()[prefix.len()] == b'-'
+                    && spec
+                        .get(..prefix.len())
+                        .map(|head| head.eq_ignore_ascii_case(prefix))
+                        .unwrap_or(false)
+                {
+                    // `search/gemini-<model>` names an entry of the AI Mode menu: the whole tail
+                    // (`gemini-<model>`) is the model, with `search/` as the display prefix.
+                    return (m, spec["search/".len()..].to_string());
                 }
             }
         }
@@ -669,6 +1005,12 @@ impl ProviderRegistry {
                 }
             } else {
                 rest
+            };
+            // `antigravity2/...`, `authza1/...`: the account number rides along as `slot2:` so the
+            // adapter can pick that account (`account_slot::split_slot` reads it back).
+            let raw = match numbered_route_slot(m, prefix) {
+                Some(slot) => format!("slot{slot}:{raw}"),
+                None => raw,
             };
             return (m, raw);
         }

@@ -106,7 +106,18 @@ impl KeyPoolEntry {
             let p = self.provider.to_ascii_lowercase();
             let is_local_or_auth = matches!(
                 p.as_str(),
-                "ollama" | "authcd" | "authgem" | "authgpt" | "authnd" | "opera"
+                "ollama"
+                    | "authcd"
+                    | "authgem"
+                    | "authgpt"
+                    | "authnd"
+                    | "opera"
+                    | "authgem-vertex"
+                    | "antigravity"
+                    | "authza"
+                    | "ocagy"
+                    | "autharena"
+                    | "search-gemini"
             );
             if !is_local_or_auth {
                 return false;

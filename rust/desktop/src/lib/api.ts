@@ -151,6 +151,12 @@ export interface ProviderManifest {
     | "authgpt"
     | "authnd"
     | "opera"
+    | "authgem_vertex"
+    | "antigravity"
+    | "authza"
+    | "ocagy"
+    | "autharena"
+    | "search_gemini"
     | "google_translate_free";
   base_url: string;
   models_endpoint?: string;

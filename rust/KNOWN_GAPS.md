@@ -1123,8 +1123,8 @@ The Rust app has these built-in providers (`glossarion-providers/src/manifest.rs
 | 51 | DeepL, paid Google Translate (`google-translate`) | missing |
 | 52 | `lmstudio/`, `local/`, `ollamapull/`, `koboldpull/` | missing. Only `ollama` exists. |
 | 53 | `opencode/`, `ocz/` (OpenCode, OpenCode Zen) | missing |
-| 54 | `authds/`, `authchatgpt/`, `authnan/`, `authgrok/`, `authgem-key/`, `authgem-vertex/`, `ocagy/`, `autharena`, `antigravity/`, `authza/` and `za/` | missing |
-| 55 | `search/gemini` (Google AI Mode) | missing. Only `search/opera` exists. |
+| 54 | `authds/`, `authchatgpt/`, `authnan/`, `authgrok/`, `authgem-key/`, `authgem-vertex/`, `ocagy/`, `autharena`, `antigravity/`, `authza/` and `za/` | `authgem-vertex/`, `antigravity/`, `authza/`, `za/` and `ocagy/` are ported (numbered `antigravityN/`, `authzaN/`, `ocagyN/` routes included). `autharena` is registered but answers with a "not available yet" message (needs LMArenaBridge plus an in-app browser relay). The others in this row are not part of this change. |
+| 55 | `search/gemini` (Google AI Mode) | ported (headless Chrome, shared AuthGem profile). Not ported: the second "send as HTML file" request and reading AI Mode's generated answer files. |
 | 56 | Numbered accounts (`authgpt2/`, `authgem3/`, `authcd2/`, ...) | missing. Rust has one sign-in per auth provider. |
 
 No `TODO`, `todo!()`, `unimplemented!()` or `#[allow(dead_code)]` remain in the Rust or TypeScript sources. The gaps above are wired-up buttons and routes that do less than they say.

@@ -264,10 +264,42 @@ fn token_payload_code(
     payload.insert("redirect_uri".into(), json!(redirect_uri));
     payload.insert("client_id".into(), json!(auth.client_id));
     payload.insert("code_verifier".into(), json!(verifier));
+    if !auth.client_secret.trim().is_empty() {
+        payload.insert("client_secret".into(), json!(auth.client_secret.trim()));
+    }
     if auth.token_format.eq_ignore_ascii_case("json") && !state.is_empty() {
         payload.insert("state".into(), json!(state));
     }
     payload
+}
+
+/// Save the signed-in account's email next to the tokens when the provider has a userinfo
+/// endpoint (Google), so the status line can say who is signed in. Never fails the sign-in.
+async fn attach_account_label(client: &Client, auth: &AuthConfig, tokens: &mut TokenFile) {
+    let url = auth.userinfo_url.trim();
+    if url.is_empty() || tokens.extra.contains_key("account") {
+        return;
+    }
+    let resp = match client.get(url).bearer_auth(&tokens.access_token).send().await {
+        Ok(resp) if resp.status().is_success() => resp,
+        _ => return,
+    };
+    let Ok(info) = resp.json::<Value>().await else {
+        return;
+    };
+    for key in ["email", "name", "id"] {
+        if let Some(label) = info
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tokens
+                .extra
+                .insert("account".to_string(), Value::String(label.to_string()));
+            return;
+        }
+    }
 }
 
 pub async fn exchange_code(
@@ -279,7 +311,9 @@ pub async fn exchange_code(
     state: &str,
 ) -> Result<TokenFile> {
     let payload = token_payload_code(auth, code, verifier, redirect_uri, state);
-    post_token_request(client, auth, payload).await
+    let mut tokens = post_token_request(client, auth, payload).await?;
+    attach_account_label(client, auth, &mut tokens).await;
+    Ok(tokens)
 }
 
 pub async fn refresh_tokens(manifest: &ProviderManifest, auth: &AuthConfig) -> Result<TokenFile> {
@@ -305,6 +339,9 @@ async fn refresh_tokens_inner(manifest: &ProviderManifest, auth: &AuthConfig) ->
     payload.insert("grant_type".into(), json!("refresh_token"));
     payload.insert("refresh_token".into(), json!(refresh));
     payload.insert("client_id".into(), json!(auth.client_id));
+    if !auth.client_secret.trim().is_empty() {
+        payload.insert("client_secret".into(), json!(auth.client_secret.trim()));
+    }
     if !auth.refresh_scope.trim().is_empty() && auth.token_format.eq_ignore_ascii_case("json") {
         payload.insert("scope".into(), json!(auth.refresh_scope.trim()));
     }
@@ -329,6 +366,11 @@ async fn refresh_tokens_inner(manifest: &ProviderManifest, auth: &AuthConfig) ->
     }
     if merged.id_token.is_none() {
         merged.id_token = current.id_token.clone();
+    }
+    if !merged.extra.contains_key("account") {
+        if let Some(account) = current.extra.get("account") {
+            merged.extra.insert("account".to_string(), account.clone());
+        }
     }
     token_store::write_tokens(&path, &merged)?;
     Ok(merged)
