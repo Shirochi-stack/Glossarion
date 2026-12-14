@@ -285,10 +285,11 @@ impl EventBus {
         );
     }
 
-    /// Write a full request/response debug payload snapshot into `<data_dir>/payloads/`.
-    pub fn record_payload(&self, stage: &str, tag: &str, payload: &Value) {
+    /// Write a full request/response debug payload snapshot into `<data_dir>/payloads/`; the file
+    /// written, if any.
+    pub fn record_payload(&self, stage: &str, tag: &str, payload: &Value) -> Option<PathBuf> {
         let Some(ref dir) = self.payloads_dir else {
-            return;
+            return None;
         };
         let _ = std::fs::create_dir_all(dir);
         let safe_tag: String = tag
@@ -308,9 +309,10 @@ impl EventBus {
             stage,
             safe_tag
         );
-        if let Ok(pretty) = serde_json::to_string_pretty(payload) {
-            let _ = std::fs::write(dir.join(name), pretty);
-        }
+        let path = dir.join(name);
+        let pretty = serde_json::to_string_pretty(payload).ok()?;
+        std::fs::write(&path, pretty).ok()?;
+        Some(path)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EventFrame> {

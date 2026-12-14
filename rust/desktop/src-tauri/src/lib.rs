@@ -1,6 +1,7 @@
 //! Tauri shell: sidecar lifecycle, platform-appropriate window styling, macOS vibrancy/menu,
 //! tray status, safe folder reveal, and logical window geometry persistence.
 
+mod console;
 mod sidecar;
 mod updater;
 
@@ -174,6 +175,12 @@ fn open_file(path: String) -> Result<(), String> {
         return Err("Glossarion Rust does not open programs or scripts".into());
     }
     tauri_plugin_opener::open_path(&target, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// "Show CMD" (`show_cmd`): open or hide the console window and the log echo into it.
+#[tauri::command]
+fn set_show_cmd(enabled: bool) -> bool {
+    console::apply(enabled)
 }
 
 #[tauri::command]
@@ -375,6 +382,7 @@ pub fn run() {
             reveal_path,
             open_file,
             set_minimize_to_tray,
+            set_show_cmd,
             updater::app_info,
             updater::check_for_updates,
             updater::download_update,

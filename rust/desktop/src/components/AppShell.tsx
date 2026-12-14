@@ -5,7 +5,7 @@ import {
   ScanSearch, Search, Settings, Sun, User,
 } from "lucide-react";
 import type { ComponentType } from "react";
-import { clearRemoteConfig, getRemoteConfig, isMacTauri, setMinimizeToTray, subscribeMenuActions } from "../lib/platform";
+import { clearRemoteConfig, getRemoteConfig, isMacTauri, setMinimizeToTray, setShowCmd, showCmdEnabled, subscribeMenuActions } from "../lib/platform";
 import { UpdateBanner, useUpdates } from "../features/updates/UpdatePanel";
 import { CommandPalette } from "../features/command-palette/CommandPalette";
 import { DependencyWelcome } from "../features/deps/DependencyWelcome";
@@ -72,6 +72,10 @@ export function AppShell() {
   useEffect(() => {
     void setMinimizeToTray(Boolean(config.minimize_to_tray ?? config.close_to_tray ?? false));
   }, [config.minimize_to_tray, config.close_to_tray]);
+  useEffect(() => {
+    if (loading) return;
+    void setShowCmd(showCmdEnabled(config));
+  }, [loading, config.show_cmd]);
   const {
     workspace, lastWorkspace, setWorkspace, activeProfile, setPaletteOpen,
     currentJob, runJob, activeBookPath,

@@ -235,9 +235,28 @@ impl OperaAdapter {
             if think {
                 payload["think_harder"] = json!(true);
             }
+            // "Enable TOR Proxy Rotation": the chat POST goes through its own Tor circuit.
+            let tor_route = if crate::tor::enabled() {
+                let route = crate::tor::request_route(on_delta.as_ref())
+                    .await
+                    .map_err(|e| anyhow!("Opera Aria Tor proxy: {e}"))?;
+                if let Some(cb) = on_delta.as_ref() {
+                    cb(StreamDelta::Status(format!(
+                        "🧄 Opera Aria: routing chat POST through Tor (127.0.0.1:{}, fresh circuit identity {})",
+                        route.port,
+                        route.circuit_label()
+                    )));
+                }
+                Some(route)
+            } else {
+                None
+            };
+            let client = tor_route
+                .as_ref()
+                .map(|r| r.client.clone())
+                .unwrap_or_else(|| self.client.clone());
             let req_t0 = std::time::Instant::now();
-            let resp = self
-                .client
+            let resp = client
                 .post(&endpoint)
                 .header("Authorization", format!("Bearer {token}"))
                 .header("Content-Type", "application/json")
@@ -257,6 +276,13 @@ impl OperaAdapter {
                     status.as_u16(),
                     status.canonical_reason().unwrap_or("")
                 )));
+            }
+            if let Some(route) = tor_route.as_ref() {
+                if status == reqwest::StatusCode::FORBIDDEN
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                {
+                    route.notify_block(on_delta.as_ref()).await;
+                }
             }
             if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN

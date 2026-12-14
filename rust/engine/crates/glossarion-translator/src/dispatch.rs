@@ -587,55 +587,6 @@ pub fn build_context_rotators(
     }
 }
 
-/// The saved payload's `anti_duplicate` record for a glossary request, as Glossarion writes it:
-/// the section, whether the Glossary anti-duplicate switch is on and, when it is, the glossary
-/// anti-duplicate settings changed from their defaults (Candidate Count and Custom Stop Sequences
-/// included: they are recorded, not sent). Null for other stages.
-pub fn glossary_anti_duplicate_snapshot(cfg: &ConfigStore, stage: &str, enabled: bool) -> Value {
-    if stage != "glossary" {
-        return Value::Null;
-    }
-    let mut snap = json!({ "section": "glossary", "enabled": enabled });
-    if !enabled {
-        return snap;
-    }
-    const FIELDS: &[(&str, &str, &str)] = &[
-        ("top_p", "glossary_top_p", "1.0"),
-        ("min_p", "glossary_min_p", "0.0"),
-        ("top_k", "glossary_top_k", "0"),
-        ("frequency_penalty", "glossary_frequency_penalty", "0.0"),
-        ("presence_penalty", "glossary_presence_penalty", "0.0"),
-        ("repetition_penalty", "glossary_repetition_penalty", "1.0"),
-        ("candidate_count", "glossary_candidate_count", "1"),
-        ("custom_stop_sequences", "glossary_custom_stop_sequences", ""),
-        ("logit_bias_enabled", "glossary_logit_bias_enabled", "0"),
-    ];
-    let mut settings = serde_json::Map::new();
-    for (name, key, default) in FIELDS {
-        let Some(v) = cfg.get(key).ok().flatten() else {
-            continue;
-        };
-        let text = match &v {
-            Value::Bool(b) => (if *b { "1" } else { "0" }).to_string(),
-            Value::String(s) => s.clone(),
-            Value::Null => continue,
-            other => other.to_string(),
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        let changed = match (text.trim().parse::<f64>(), default.parse::<f64>()) {
-            (Ok(a), Ok(b)) => a != b,
-            _ => text != *default,
-        };
-        if changed {
-            settings.insert((*name).to_string(), Value::String(text));
-        }
-    }
-    snap["settings"] = Value::Object(settings);
-    snap
-}
-
 pub fn is_fatal_auth_error(msg: &str) -> bool {
     let lc = msg.to_ascii_lowercase();
     lc.contains("401")
@@ -711,6 +662,52 @@ pub fn parse_retry_after_secs(msg: &str) -> Option<u64> {
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     let secs = digits.parse::<u64>().ok()?;
     Some(secs.clamp(1, 300))
+}
+
+/// The wait a rate-limited server asked for (`retry_after=Ns` in the error), honoured up to
+/// `RETRY_AFTER_MAX_SECONDS` like Glossarion's `_server_retry_after`.
+pub fn server_retry_after_secs(msg: &str) -> Option<u64> {
+    let idx = msg.find("retry_after=")?;
+    let rest = &msg[idx + "retry_after=".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let secs = digits.parse::<u64>().ok()?;
+    Some(secs.clamp(1, glossarion_providers::http_settings::RETRY_AFTER_MAX_SECONDS))
+}
+
+/// "Use HTTP-only for OpenRouter/NVIDIA (Bypass SDK)": the provider requests that Glossarion then
+/// sends over its direct HTTP path instead of the OpenAI SDK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpOnlyRoute {
+    OpenRouter,
+    Nvidia,
+}
+
+pub fn http_only_route(enabled: bool, provider_id: &str) -> Option<HttpOnlyRoute> {
+    if !enabled {
+        return None;
+    }
+    match provider_id {
+        "openrouter" => Some(HttpOnlyRoute::OpenRouter),
+        "nvidia" => Some(HttpOnlyRoute::Nvidia),
+        _ => None,
+    }
+}
+
+/// The direct HTTP paths answer in one JSON response (no stream); NVIDIA's
+/// (`_send_nvidia_http`) sends only the model, messages, temperature and max_tokens.
+pub fn apply_http_only(req: &mut CompletionRequest, route: HttpOnlyRoute) {
+    req.stream = false;
+    if route == HttpOnlyRoute::Nvidia {
+        req.top_p = None;
+        req.top_k = None;
+        req.frequency_penalty = None;
+        req.presence_penalty = None;
+        req.stop_sequences = None;
+        req.logit_bias = None;
+        req.reasoning_effort = None;
+        req.thinking_budget = None;
+        req.extra_params = None;
+    }
 }
 
 /// Resolve provider-appropriate `(reasoning_effort, thinking_budget)` from `ConfigStore`,
@@ -908,7 +905,15 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
     // project, AuthZA access mode).
     if let Ok(all) = ctx.config.get_all() {
         glossarion_providers::provider_settings::apply(&all);
+        // Settings > HTTP & Proxy: timeouts, pool, Retry-After policy, AuthND helpers, Tor.
+        glossarion_providers::http_settings::apply(&all);
     }
+    let http = glossarion_providers::http_settings::current();
+    let chunk_timeout = http.chunk_timeout();
+    let max_timeout_retries = http.timeout_retries();
+    let mut timeout_retries_used = 0usize;
+    // "Show Debug Buttons" is Glossarion's debug mode: extra retry and payload notices in the log.
+    let debug_mode = ctx.config.get_bool_any(&["show_debug_buttons"], false);
     let attempts = ctx.max_retries.max(1);
     let mut last_err = anyhow!("No attempts executed");
     let mut escalate_to_fallback = false;
@@ -947,7 +952,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
     let mut shuffle_exhausted = false;
 
     let total_budget_attempts =
-        attempts + ctx.rotators.fallback.len() * 2 + max_trunc_retries + 2;
+        attempts + ctx.rotators.fallback.len() * 2 + max_trunc_retries + max_timeout_retries + 2;
 
     for attempt in 0..total_budget_attempts {
         if ctx.cancel.is_cancelled() {
@@ -1186,6 +1191,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         req.api_key = chosen_entry.api_key.clone();
         // NanoGPT-style providers drop long non-streaming requests: they always stream.
         req.stream = (enable_streaming && manifest.supports_streaming) || manifest.force_stream;
+        let http_only = http_only_route(http.openrouter_use_http_only, &manifest.id);
         req.enable_repetition_watch = ctx.config.get_bool_any(
             &["forced_truncation_enabled", "enable_repetition_watch"],
             false,
@@ -1450,6 +1456,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             crate::request_settings::merge_system_into_user(&mut req);
         }
 
+        if let Some(route) = http_only {
+            apply_http_only(&mut req, route);
+        }
+
         let key_label = if is_fallback {
             format!("fallback:{}", chosen_entry.name)
         } else if is_trunc {
@@ -1579,11 +1589,28 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             Duration::from_secs(90),
         );
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // "Timeout After" with "Auto-retry Slow Processing" on: the whole request may take that
+        // long, then it is abandoned and sent again (Timeout Attempts).
+        let request_deadline = async move {
+            match chunk_timeout {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(request_deadline);
+        let mut request_timed_out = false;
 
         let res = loop {
             tokio::select! {
                 _ = ctx.cancel.cancelled() => break Err(anyhow!("Cancelled")),
                 r = &mut fut => break r,
+                _ = &mut request_deadline => {
+                    request_timed_out = true;
+                    break Err(anyhow!(
+                        "API call timed out after {} seconds",
+                        chunk_timeout.map(|d| d.as_secs()).unwrap_or(0)
+                    ));
+                }
                 _ = heartbeat.tick() => {
                     if let Some(eb) = ctx.bus {
                         let secs = call_t0.elapsed().as_secs();
@@ -1624,23 +1651,40 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 };
-                eb.record_payload(
-                    ctx.stage,
-                    ctx.tag,
-                    &json!({
-                        "stage": ctx.stage,
-                        "tag": ctx.tag,
-                        "provider": manifest.id,
-                        "model": model_id,
-                        "key": key_label,
-                        "elapsed_secs": elapsed,
-                        "system_prompt": req.system_prompt,
-                        "messages": req.messages,
-                        "anti_duplicate": crate::request_settings::anti_duplicate_snapshot(ctx.config, ctx.stage, &req),
-                        "response": resp_val,
-                        "anti_duplicate": glossary_anti_duplicate_snapshot(ctx.config, ctx.stage, anti_dup_enabled),
-                    }),
-                );
+                let mut record = json!({
+                    "stage": ctx.stage,
+                    "tag": ctx.tag,
+                    "provider": manifest.id,
+                    "model": model_id,
+                    "key": key_label,
+                    "elapsed_secs": elapsed,
+                    "system_prompt": req.system_prompt,
+                    "messages": req.messages,
+                    "response": resp_val,
+                    "anti_duplicate": crate::request_settings::anti_duplicate_snapshot(ctx.config, ctx.stage, &req),
+                });
+                if !req.images.is_empty() {
+                    // The request's inline images, as sent (the payload summary can decode them).
+                    record["images"] = json!(req
+                        .images
+                        .iter()
+                        .map(|img| json!({ "mime": img.mime, "data_b64": img.data_b64 }))
+                        .collect::<Vec<_>>());
+                }
+                let saved = eb.record_payload(ctx.stage, ctx.tag, &record);
+                if debug_mode {
+                    if let Some(path) = saved {
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            ctx.stage,
+                            "info",
+                            "payload_saved",
+                            format!("📁 Saved payload: {}", path.display()),
+                            None,
+                        );
+                    }
+                }
             }
         }
 
@@ -1868,6 +1912,43 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 if ctx.cancel.is_cancelled() {
                     return Err(anyhow!("Cancelled"));
                 }
+                if request_timed_out {
+                    // Glossarion's timeout retries: their own budget (Timeout Attempts), the same
+                    // key again after the usual API call delay.
+                    if timeout_retries_used < max_timeout_retries {
+                        timeout_retries_used += 1;
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                ctx.stage,
+                                "warn",
+                                "timeout_retry",
+                                format!(
+                                    "⚠️ [{}] {msg}, retrying ({timeout_retries_used}/{max_timeout_retries})...",
+                                    ctx.tag
+                                ),
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(eb) = ctx.bus {
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            ctx.stage,
+                            "error",
+                            "timeout_retry",
+                            format!(
+                                "❌ [{}] Max timeout retries ({max_timeout_retries}) reached - marking chunk as failed",
+                                ctx.tag
+                            ),
+                            None,
+                        );
+                    }
+                    return Err(last_err);
+                }
                 if is_fallback {
                     ctx.rotators.fallback.record_error(chosen_entry.id, &msg);
                     tried_fallback_ids.insert(chosen_entry.id);
@@ -1918,7 +1999,13 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
 
                 let rate_limited = is_rate_limit_error(&msg);
-                let retry_after = parse_retry_after_secs(&msg);
+                // "Respect Provider Wait Time (Retry-After)" / "Ignore provider wait time": without
+                // it a 429 uses the key cooldown and the local backoff.
+                let retry_after = if http.respect_retry_after_enabled() {
+                    server_retry_after_secs(&msg)
+                } else {
+                    None
+                };
                 let pool_has_multiple_keys = !is_fallback && ctx.rotators.primary.len() > 1;
 
                 // ONLY rate-limit (429/quota) errors cool down a key — NEVER cool down on a
@@ -2034,6 +2121,22 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                         ),
                         None,
                     );
+                    if debug_mode {
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            "api",
+                            "info",
+                            "debug",
+                            format!(
+                                "    [DEBUG] HTTP retry attempt {}/{}, max_tokens in payload: {}",
+                                attempt + 2,
+                                attempts,
+                                req.max_tokens.map(|m| m.to_string()).unwrap_or_else(|| "None".into())
+                            ),
+                            None,
+                        );
+                    }
                 }
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
@@ -2050,21 +2153,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glossary_payload_records_changed_anti_duplicate_settings() {
-        let cfg = ConfigStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
-        let mut m = serde_json::Map::new();
-        m.insert("glossary_candidate_count".into(), json!(3));
-        m.insert("glossary_custom_stop_sequences".into(), json!("END"));
-        m.insert("glossary_top_k".into(), json!(0));
-        cfg.patch(&m).unwrap();
-        assert_eq!(glossary_anti_duplicate_snapshot(&cfg, "translation", true), Value::Null);
-        let off = glossary_anti_duplicate_snapshot(&cfg, "glossary", false);
-        assert_eq!(off, json!({"section": "glossary", "enabled": false}));
-        let on = glossary_anti_duplicate_snapshot(&cfg, "glossary", true);
-        assert_eq!(
-            on["settings"],
-            json!({"candidate_count": "3", "custom_stop_sequences": "END"})
-        );
+    fn respected_retry_after_waits_up_to_an_hour() {
+        assert_eq!(server_retry_after_secs("HTTP 429 (retry_after=12s): slow down"), Some(12));
+        assert_eq!(server_retry_after_secs("HTTP 429 (retry_after=86400s)"), Some(3600));
+        assert_eq!(server_retry_after_secs("HTTP 429 rate limit"), None);
+    }
+
+    #[test]
+    fn http_only_sends_openrouter_and_nvidia_without_a_stream() {
+        assert_eq!(http_only_route(false, "openrouter"), None);
+        assert_eq!(http_only_route(true, "openai"), None);
+        let mut req = CompletionRequest {
+            stream: true,
+            temperature: Some(0.3),
+            max_tokens: Some(1000),
+            top_p: Some(0.9),
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let mut openrouter = req.clone();
+        apply_http_only(&mut openrouter, http_only_route(true, "openrouter").unwrap());
+        assert!(!openrouter.stream);
+        assert_eq!(openrouter.top_p, Some(0.9));
+        assert_eq!(openrouter.reasoning_effort.as_deref(), Some("high"));
+        apply_http_only(&mut req, http_only_route(true, "nvidia").unwrap());
+        assert!(!req.stream);
+        assert_eq!((req.temperature, req.max_tokens), (Some(0.3), Some(1000)));
+        assert_eq!((req.top_p, req.reasoning_effort), (None, None));
     }
 
     #[test]

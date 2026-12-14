@@ -117,7 +117,7 @@ pub async fn read_sse_body_streaming_with_timeout(
 ) -> anyhow::Result<(String, Option<u64>, bool)> {
     let started = Instant::now();
     let chunk_timeout =
-        std::time::Duration::from_secs(read_timeout_secs.unwrap_or(180).clamp(15, 600));
+        crate::http_settings::stall_timeout(read_timeout_secs);
     if on_delta.is_none() {
         let raw = tokio::time::timeout(chunk_timeout, resp.text())
             .await

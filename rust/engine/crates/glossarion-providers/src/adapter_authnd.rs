@@ -872,7 +872,7 @@ impl AuthNdAdapter {
                 &on_delta,
                 format!("🌐 AuthND: opening browser token flow for {page_url}"),
             );
-            let captcha = captcha_token(&page_url, &sitekey).await?;
+            let captcha = captcha_token(&page_url, &sitekey, &on_delta).await?;
             emit_status(
                 &on_delta,
                 "📨 AuthND: captcha token acquired; sending NVIDIA request",
@@ -1107,7 +1107,11 @@ impl ModelProvider for AuthNdAdapter {
     }
 }
 
-async fn captcha_token(page_url: &str, sitekey: &str) -> Result<String> {
+async fn captcha_token(
+    page_url: &str,
+    sitekey: &str,
+    on_delta: &Option<StreamCallback>,
+) -> Result<String> {
     for name in ["AUTHND_CAPTCHA_TOKEN", "NV_CAPTCHA_TOKEN"] {
         if let Ok(value) = std::env::var(name) {
             let value = value.trim();
@@ -1116,11 +1120,31 @@ async fn captcha_token(page_url: &str, sitekey: &str) -> Result<String> {
             }
         }
     }
+    // Token Concurrency / Auto Token Helper Limits: at most that many browser token flows at once
+    // (`_get_captcha_token_for_request`); AuthND Token Timeout is one deadline for the whole flow.
+    let settings = crate::http_settings::current();
+    let (token_limit, _) = settings.authnd_token_limits();
+    let gate = crate::http_settings::configured_gate("authnd_token", token_limit);
+    let _permit = match gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            emit_status(on_delta, "⏳ AuthND: waiting for browser token slot");
+            gate.acquire_owned()
+                .await
+                .map_err(|_| anyhow!("AuthND token gate closed"))?
+        }
+    };
+    let deadline = settings.authnd_token_timeout();
     let provider: Arc<dyn BrowserTokenProvider> =
         browser_token_provider().unwrap_or_else(|| Arc::new(ChromiumTokenProvider));
-    provider
-        .mint_hcaptcha_token(page_url, sitekey)
+    tokio::time::timeout(deadline, provider.mint_hcaptcha_token(page_url, sitekey))
         .await
+        .unwrap_or_else(|_| {
+            Err(anyhow!(
+                "timeout waiting for hCaptcha after {}s (AuthND Token Timeout)",
+                deadline.as_secs()
+            ))
+        })
         .map_err(|err| {
             anyhow!(
                 "AuthND captcha failed: {err}. Install Chrome/Chromium/Edge or set \

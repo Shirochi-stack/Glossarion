@@ -27,12 +27,7 @@ const CAPTCHA_MAX_ATTEMPTS: usize = 3;
 const CAPTCHA_DOCUMENT_STABLE: Duration = Duration::from_millis(1500);
 const OPERA_ARIA_DEFAULT_EXTENSION_ID: &str = "jifbgnmbgbdiedhdecealmlgmekpagde";
 
-static AUTHND_MINT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static OPERA_MINT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-
-fn authnd_mint_lock() -> &'static tokio::sync::Mutex<()> {
-    AUTHND_MINT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
 
 fn opera_mint_lock() -> &'static tokio::sync::Mutex<()> {
     OPERA_MINT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -76,11 +71,18 @@ impl BrowserTokenProvider for ChromiumTokenProvider {
                  AUTHND_BROWSER to its executable."
             )
         })?;
-        let _guard = authnd_mint_lock().lock().await;
-        let profile =
-            std::env::temp_dir().join(format!("glossarion_authnd_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&profile);
+        // Token Subprocess Limit / Auto Token Helper Limits: at most that many helper browsers at
+        // once (`_get_configured_gate(AUTHND_TOKEN_SUBPROCESS_CONCURRENCY)`); each one gets its own
+        // profile folder so parallel token flows never share one.
+        let (_, subprocess_limit) = crate::http_settings::current().authnd_token_limits();
+        let _helper = crate::http_settings::configured_gate("authnd_token_subprocess", subprocess_limit)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow!("AuthND helper gate closed"))?;
         let port = free_port()?;
+        let profile = std::env::temp_dir()
+            .join(format!("glossarion_authnd_{}_{port}", std::process::id()));
+        let _ = std::fs::create_dir_all(&profile);
         let headless = std::env::var("AUTHND_BROWSER_HEADLESS")
             .map(|value| value.trim() != "0" && !value.trim().eq_ignore_ascii_case("false"))
             .unwrap_or(true);
