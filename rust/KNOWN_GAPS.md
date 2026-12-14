@@ -4,29 +4,32 @@ What does not work, or works differently from Glossarion, in the Rust app (`rust
 
 ## Summary
 
-- **Works:** importing EPUB, TXT/MD, SRT/VTT, PDF, HTML, ZIP/CBZ, SDLXLIFF and the other subtitle formats; translating them (HTML-tree chunking, batch concurrency, contextual history or rolling summary with their prompt settings, glossary injection, multipass refinement, header and metadata translation, script ban); glossary extraction and LLM refinement; the QA scan in all four modes (Quick, Deep, AI Hunter, Custom) plus AI truncation detection; EPUB, PDF, MD/TXT output; SDLXLIFF review with machine translation; image translation and vision OCR; the manga pipeline (ONNX bubble detector, OCR, LaMa cleaning, typesetting); RPG Maker; text-to-speech, Google Drive sync, sharing hosts, the relations diagram, request scheduling; key pools with rotation, fallback and truncation-retry keys; most providers (rows 19-25 below); updates.
-- **Still missing:** AI image review in the QA scan, the book review generator, `autharena/` (answers with a "not available" message), Async Batch for Mistral and Groq, scanned-PDF OCR, `.mp4` and single-image input, and the Python-only manga settings (see section 1).
-- **Settings:** after the settings PR (#375), 80 of the 919 settings in taxonomy.json are shown (or edited in their own panel) and read by nothing, so changing them does nothing (down from 486). 34 more not-read settings are in the hidden list, each with its reason. 35 read settings still behave differently from PySide6 (section 1).
+- **Works:** importing EPUB, TXT/MD, SRT/VTT, PDF, HTML, ZIP/CBZ, SDLXLIFF and the other subtitle formats; translating them (HTML-tree chunking, batch concurrency, contextual history or rolling summary with their prompt settings, glossary injection, multipass refinement, header and metadata translation, script ban); glossary extraction and LLM refinement; the QA scan in all four modes (Quick, Deep, AI Hunter, Custom) plus AI truncation detection; EPUB, PDF, MD/TXT output; SDLXLIFF review with machine translation; image translation and vision OCR; the manga pipeline (ONNX bubble detector, OCR, LaMa cleaning, typesetting); RPG Maker; text-to-speech, Google Drive sync, sharing hosts, the relations diagram, the book review generator, request scheduling; key pools with rotation, fallback and truncation-retry keys; most providers (rows 19-25 below); updates.
+- **Still missing:** AI image review in the QA scan, `autharena/` (answers with a "not available" message), Async Batch for Mistral and Groq, scanned-PDF OCR, `.mp4` and single-image input, and the Python-only manga settings (see section 1).
+- **Settings:** after the settings PR (#375), 74 of the 919 settings in taxonomy.json are shown (or edited in their own panel) and read by nothing, so changing them does nothing (down from 486; 80 before the second settings round). 32 more not-read settings are in the hidden list. 34 read settings still behave differently from PySide6 (section 1).
 - **Prompts:** the built-in prompt texts that no setting can change are listed in section 3.
 
 ## 1. Settings that do nothing
 
 Glossarion Rust shows every setting in `rust/engine/crates/glossarion-core/src/taxonomy.json` (served as-is by `GET /api/taxonomy`, `glossarion-server/src/parity.rs`). The Settings screen draws them generically (`rust/desktop/src/features/settings/SettingsWorkspace.tsx`, `rust/desktop/src/lib/settings.ts`). It skips settings that have `managed_by` set (those are edited in their own panels), and it never shows the taxonomy's top-level `hidden` list.
 
-| | main before #375 | after #375 |
-|---|---|---|
-| Settings in taxonomy.json (categories plus `hidden`) | 919 | **919** (282 nested under `manga_settings`, `qa_scanner_settings` and `ai_hunter_config`) |
-| Read by the engine (script) | 446 | **785** |
-| Not read (script) | 473 | **134** |
-| Shown in the Settings screen and not read (script) | 447 | **98** |
-| Of those 98, read another way (see below) | | 20 |
-| **Shown or managed, and read by nothing** | | **80** (78 shown, 2 managed) |
-| Not read and hidden (taxonomy `hidden`, with a reason) | | 34 |
+| | main before #375 | after #375 | after round 2 |
+|---|---|---|---|
+| Settings in taxonomy.json (categories plus `hidden`) | 919 | 919 (282 nested under `manga_settings`, `qa_scanner_settings` and `ai_hunter_config`) | **919** |
+| Read by the engine (script) | 446 | 785 | **791** |
+| Read by the desktop app only (script) | | | **19** |
+| Not read (script) | 473 | 134 | **109** |
+| Shown in the Settings screen and not read (script) | 447 | 98 | **75** |
+| Of those, read another way (see below) | | 20 | 3 |
+| **Shown or managed, and read by nothing** | | 80 (78 shown, 2 managed) | **74** (72 shown, 2 managed) |
+| Not read and hidden (taxonomy `hidden`) | | 34 | 32 |
 
 **How this was counted.** A script lists every key in taxonomy.json (categories and `hidden`) and searches the engine's Rust code (`rust/engine/**/*.rs` and `rust/desktop/src-tauri/src/*.rs`, excluding `config.rs`, `#[cfg(test)]` modules and `tests/`) for the quoted key. That finds every config getter (`get_str("k")`, `get_bool_any(&["k", ...])`, `get_u64_any`, `get_f64_any`, `cfg.get("k")`). Nested keys only count when the full dotted key appears, because the store keeps them flat; the QA scanner and AI Hunter read theirs by full name. A key only mentioned in `config.rs` doesn't count; a key counts when the engine reads its alias (`config.rs` `ALIAS_PAIRS`). `enabled` and `temperature` always count as not read, because the engine quotes them as request-body and key-pool fields.
 
-The script does not search the desktop frontend, so 20 of its 98 shown keys do work and are not listed below:
-- Read by the desktop app (17): `auto_dpi_scale`, `gui_font_scale`, `gui_scale_factor`, `model_mousewheel_locked`, `profile_mousewheel_locked`, `multi_api_key_tree_font_size`, `epub_library_sort`, `epub_library_card_size`, `sdlxliff_one_column_layout`, `sdlxliff_one_row_layout`, `sdlxliff_two_column_layout`, `retranslation_show_model_info`, `profile_name_autofill`, `auto_update_check`, `qa_auto_search_output`, `show_cmd`, `glossary_editor_tree_font_size`.
+Since round 2 the script also searches the desktop frontend (`rust/desktop/src/**/*.ts` and `*.tsx`, excluding `*.test.*` files) for the quoted key or a property read of it (`config.key`). A key the engine doesn't read but the frontend does counts as "read by the desktop app".
+
+The keys read by the desktop app (19) are the 17 shown ones, plus two hidden ones the app keeps as state (`last_update_check_time`, `multi_api_key_tree_heights`). Three of the 75 shown keys do work another way and are not listed below:
+- Read by the desktop app (17 shown): `auto_dpi_scale`, `gui_font_scale`, `gui_scale_factor`, `model_mousewheel_locked`, `profile_mousewheel_locked`, `multi_api_key_tree_font_size`, `epub_library_sort`, `epub_library_card_size`, `sdlxliff_one_column_layout`, `sdlxliff_one_row_layout`, `sdlxliff_two_column_layout`, `retranslation_show_model_info`, `profile_name_autofill`, `auto_update_check`, `qa_auto_search_output`, `show_cmd`, `glossary_editor_tree_font_size`.
 - Read through a built name (2): `glossary_candidate_count` and `glossary_custom_stop_sequences`, recorded in the payload's anti-duplicate snapshot as PySide6 records them.
 - `temperature`, read as the translation temperature.
 
@@ -39,34 +42,27 @@ The script does not search the desktop frontend, so 20 of its 98 shown keys do w
 - `custom_entry_types` / `custom_glossary_fields`: used for export columns and the entry-type filter; the extraction prompt placeholders keep PySide6's default texts.
 - `glossary_placeholder_texts`: only the Glossary Refinement's `{surname_tracking_instruction}` text and conditions are read; the extraction prompt overrides are not.
 - `interactive_images_include_gender`: uses glossary genders only.
-- `epub_reader_layout`: `single_page` looks like scroll.
 - `pdf_fast_rendering`: only converts images the PDF writer cannot embed.
 
-**Hidden, with reasons.** The 34 hidden settings that nothing reads have their reason in the taxonomy's `hidden` list (`readonly` field). In short: Rust has no PyTorch, Python worker processes or Qt event loop (Qwen2-VL OCR, torch precision, ONNX conversion, worker RAM caps, model-pool cleanup, YOLO limits, the GUI yield, the thread-executor switch), pdf-extract reads a PDF in one pass (`pdf_extraction_workers`, `pdf_async_page_threshold`, `pdf_render_mode`), reqwest has no host-pool count (`http_pool_connections`), PySide6 never reads them either (`glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling`, the five `*_trim_count` fields, `glossary_translation_prompt`, `use_thread_pool_extraction`, `context_window_size`, `use_header_as_output`), or Rust keeps them elsewhere (`active_glossary_prompt_profiles`, `enabled`).
+**Hidden, with reasons.** The 32 hidden settings that nothing reads mostly have their reason in the taxonomy's `hidden` list (`readonly` field). In short: Rust has no PyTorch, Python worker processes or Qt event loop (Qwen2-VL OCR, torch precision, ONNX conversion, worker RAM caps, model-pool cleanup, YOLO limits, the GUI yield, the thread-executor switch), pdf-extract reads a PDF in one pass (`pdf_extraction_workers`, `pdf_async_page_threshold`, `pdf_render_mode`), reqwest has no host-pool count (`http_pool_connections`), PySide6 never reads them either (`glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling`, the five `*_trim_count` fields, `glossary_translation_prompt`, `use_thread_pool_extraction`, `context_window_size`, `use_header_as_output`), or Rust keeps them elsewhere (`active_glossary_prompt_profiles`, `enabled`). PySide6 main-window state has no webview equivalent: `glossary_mode_dialog_shown` marks PySide6's Welcome guide as seen, which explains PySide6's own widgets (Rust's first-run screen is the dependency welcome, with its own flag). `last_epub_path`, `last_input_files` and `selected_files` are PySide6's file-field and file-dialog selection; the Rust app lists files in the Library and reopens the last book from its own state.
 
 The descriptions come from the setting's tooltip, or else Glossarion's tooltip in `src/settings_schema_data.py`. A `*` means neither app has a tooltip, so the description is the label and group. "Python use" names the `src/` module(s) that read the setting.
 
-What the 80 are, in short:
+What the 74 are, in short:
 - Glossary: the unified cross-book glossary, fuzzy auto mapping, the Minimal smart sentence filter, the gender tracker, manual editor backups, `include_description` (needs prompt texts that don't exist yet), `manual_glossary_path`, the legacy `manual_glossary_prompt`, `save_glossary_in_output`, the Parallel EPUB Glossary tool, `append_glossary_auto_load` and `manual_glossary_map`.
 - Chapter numbering (`chapter_number_offset`, `disable_zero_detection`, `enable_decimal_chapters`; Rust numbers by spine position), `never_consider_in_between_files_as_special`, and the Glossary Name Check (10 keys, not ported).
-- The book review generator (6 keys), `manual_custom_fields`, the image/video/audio/refinement output modes, the NanoGPT video and GTool prompts, `vision_ocr_source_prepass`.
+- `manual_custom_fields`, the image/video/audio/refinement output modes, the NanoGPT video and GTool prompts, `vision_ocr_source_prepass`.
 - QA: AI image review (5 keys), `check_glossary_names`, `auto_repair_image_links`, and two cache keys PySide6 doesn't use either.
 - Settings PySide6 also ignores (`glossary_max_text_size`, `process_webnovel_images`, `target_image_tokens`, `lang_prompt_behavior`, `forced_source_lang`, `synthetic_merge_headers`, four manga keys).
 - `use_sorted_fallback`, `skip_non_spine_special_files`, `epub_details_show_special_files`, `skip_image_title_translation`, `allow_ai_markdown_headers`, `gemini_long_decode` (needs google-genai's client-side continuation), `preserve_asterisk_separator_lines`.
 
 ### Dead settings by Settings section
 
-#### General > Library & Tools (7)
+#### General > Library & Tools (1)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
 | Manual Custom Fields | `manual_custom_fields` | * Library & Retranslation: Manual Custom Fields | `glossary_progress_core.py`, `manga_env.py` |
-| Review Chunk Mode | `review_chunk_mode` | * Review & SDLXLIFF: Review Chunk Mode | `review_dialog.py` |
-| Review Chunk Wrap | `review_chunk_wrap` | * Review & SDLXLIFF: Review Chunk Wrap | `review_dialog.py` |
-| Review Final Prompt | `review_final_prompt` | * Review & SDLXLIFF: Review Final Prompt | `review_generator.py` |
-| Review Spoiler Mode | `review_spoiler_mode` | * Review & SDLXLIFF: Review Spoiler Mode | `review_dialog.py` |
-| Review System Prompt | `review_system_prompt` | * Review & SDLXLIFF: Review System Prompt | `review_generator.py` |
-| Review Volume Mode | `review_volume_mode` | * Review & SDLXLIFF: Review Volume Mode | `review_dialog.py` |
 
 #### Models & Thinking > Model & Run (2)
 
@@ -242,7 +238,7 @@ Status: **partial**: some of it works; **missing**: not in the Rust app at all; 
 |---|---|---|---|
 | 12 | single image and `.mp4` input | missing | Single images and videos can't be imported (`.mp4` needs ffmpeg, a system library). Scanned PDFs have no text layer and need OCR, which is not ported (nor is image extraction from PDFs, nor the rapid parallel compiler, `pdf_workspace_compiler.py`). |
 | 13 | `interactive_images_*.py` | partial | Picture generation works (`glossarion-translator/src/interactive_images.rs`: planner, character profiles and reference pictures, Gemini and OpenAI-compatible image models, the 18 Interactive Images settings), from Translate > Run > Interactive Images or after each translation. Not ported: the Relations & Gender Tracker as a gender source (the glossary gender is used), the art-style book picture, CSS style classes from the planner, the per-chapter media extras (GIF, narration) and the editor dialogs (profiles, references, prompts). |
-| 14 | `review_generator.py`, `review_dialog.py` | missing | No book review generator. |
+| 14 | `review_generator.py`, `review_dialog.py` | ported | Translate > Run > Generate Review… (`glossarion-translator/src/review.rs`, the "review" job; `glossarion-server/src/book_review.rs` for Save, Delete and Restore): 50/50 Split Mode, Full Review Mode with Wrap Chunks and the Final Prompt, Volume Mode, Review all Files, and PySide6's two prompts. The panel lists Library books instead of the dialog's file combo, orders volumes by numerical file name (no drag-and-drop File Order dialog), and has no font settings or prompt profiles. |
 | 15 | `tts_core.py`, `reader_tts_ui.py` | partial | Text-to-speech uses Inworld, Gemini TTS and OpenAI-compatible `/audio/speech`. The local Halgakos voice, KoboldCpp voices and Google Cloud TTS are not in Rust. |
 | 16 | `ollamapull.py`, `koboldpull.py` | partial | `ollamapull/<model>` and `koboldpull/hf.co/<user>/<repo>/<file.gguf>` are ported (`glossarion-providers/src/local_models.rs`). Not ported: installing or updating Ollama itself, the split-GGUF pull into Ollama, Ollama's token-ban llama.cpp server, a download confirmation dialog, and KoboldCpp voice and image models. |
 | 17 | `google_drive_core.py` | different | Drive sync uses the `drive.file` scope, so the app only sees files and folders it created. Nothing is ever deleted on Drive. |

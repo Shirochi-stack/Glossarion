@@ -4702,6 +4702,281 @@ impl JobEngine {
         Ok(info)
     }
 
+    /// The book review generator (`review_generator.py`, `review_dialog.py`). `inputs` are the selected
+    /// books in their order. Volume Mode (`review_volume_mode`) reviews them as one book; otherwise
+    /// `all` reviews each one ("Review all Files"), else only the first ("Start Review").
+    pub fn submit_review_job(&self, inputs: Vec<String>, all: bool) -> Result<JobInfo> {
+        let mut books: Vec<BookRecord> = Vec::new();
+        for input in &inputs {
+            let book = self
+                .db
+                .get_book(input)?
+                .ok_or_else(|| anyhow!("Book not found: {input}"))?;
+            if !books.iter().any(|b| b.id == book.id) {
+                books.push(book);
+            }
+        }
+        if books.is_empty() {
+            return Err(anyhow!("No file selected to review"));
+        }
+        let settings = crate::review::ReviewSettings::from_config(&self.config);
+        let rules = crate::review::SpecialFileRules::from_config(&self.config);
+        // _on_generate_all: Volume Mode (or a single input) runs the one review of Start Review
+        let each = !settings.volume_mode && all && books.len() > 1;
+        if !settings.volume_mode && !each {
+            books.truncate(1);
+        }
+        let total = if each { books.len() } else { 1 };
+        let job_id = Uuid::new_v4().to_string();
+        let info = JobInfo {
+            id: job_id.clone(),
+            kind: "review".into(),
+            state: "running".into(),
+            phase: if settings.volume_mode { "Generating Volume Review" } else { "Generating Review" }.into(),
+            inputs: books.iter().map(|b| b.source_path.clone()).collect(),
+            progress: JobProgress {
+                completed: 0,
+                total,
+                failed: 0,
+                percent: 0.0,
+                eta_seconds: None,
+            },
+            started: Utc::now().timestamp_millis() as f64 / 1000.0,
+            finished: None,
+            error: None,
+            outputs: Vec::new(),
+            question: None,
+        };
+        let (cancel, soft_stop, _) = self.register_run(info.clone())?;
+        let engine = self.clone();
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            let res = engine
+                .run_review_inline(&jid, books, settings, rules, each, cancel, soft_stop)
+                .await;
+            engine.finish_job(&jid, res);
+        });
+        Ok(info)
+    }
+
+    /// One review request through the Translation key pool (PySide6's review client:
+    /// `create_client_with_multi_key_support(..., context='review')`).
+    fn review_sender(
+        &self,
+        rotators: crate::dispatch::ContextRotators,
+        model_spec: String,
+        base_req: CompletionRequest,
+        cancel: CancellationToken,
+        job_id: String,
+        book_id: String,
+    ) -> impl Fn(String, String) -> futures::future::BoxFuture<'static, Result<crate::review::ReviewReply>>
+           + Send
+           + Sync
+           + 'static {
+        let engine = self.clone();
+        move |system: String, user: String| {
+            let engine = engine.clone();
+            let rotators = rotators.clone();
+            let model_spec = model_spec.clone();
+            let cancel = cancel.clone();
+            let job_id = job_id.clone();
+            let book_id = book_id.clone();
+            let mut req = base_req.clone();
+            req.system_prompt = system;
+            req.messages = vec![ChatMessage { role: "user".into(), content: user }];
+            let fut: futures::future::BoxFuture<'static, Result<crate::review::ReviewReply>> = Box::pin(async move {
+                let res = dispatch_completion(DispatchContext {
+                    config: &engine.config,
+                    providers: &engine.providers,
+                    rotators: &rotators,
+                    default_model_spec: &model_spec,
+                    base_req: &req,
+                    max_retries: 2,
+                    cancel: &cancel,
+                    bus: Some(&engine.bus),
+                    job_id: &job_id,
+                    book_id: &book_id,
+                    stage: "review",
+                    tag: "review",
+                    chapter_key: "review",
+                    allow_streaming: true,
+                    check_refusals: false,
+                    retry_truncated: false,
+                })
+                .await?;
+                Ok(crate::review::ReviewReply {
+                    text: res.response.text,
+                    finish_reason: res.response.finish_reason.unwrap_or_else(|| "stop".into()),
+                    elapsed_secs: res.elapsed_secs,
+                })
+            });
+            fut
+        }
+    }
+
+    fn review_log(&self, job_id: &str, book_id: &str, text: String) {
+        let level = if text.contains('❌') {
+            "error"
+        } else if text.contains('⚠') {
+            "warn"
+        } else {
+            "info"
+        };
+        self.bus.log_stage(job_id, book_id, "review", level, "review", text, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_review_inline(
+        &self,
+        job_id: &str,
+        books: Vec<BookRecord>,
+        settings: crate::review::ReviewSettings,
+        rules: crate::review::SpecialFileRules,
+        each: bool,
+        cancel: CancellationToken,
+        soft_stop: Arc<AtomicBool>,
+    ) -> Result<()> {
+        use crate::review::{review_log_prefix, review_paths_for, run_review, ReviewIo};
+        use futures::StreamExt;
+
+        let model_spec = self
+            .config
+            .get_str("model")
+            .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
+        let rotators = build_context_rotators(&self.config, &self.providers, KeyContext::Translation, &model_spec);
+        let provider_id = {
+            let reg = self.providers.lock().unwrap();
+            reg.resolve_model(&model_spec).0.id.clone()
+        };
+        let (reasoning_effort, thinking_budget) = resolve_thinking_params(&self.config, &provider_id);
+        let base_req = CompletionRequest {
+            model: model_spec.clone(),
+            temperature: Some(settings.temperature as f32),
+            max_tokens: {
+                let v = crate::tsettings::Settings::new(&self.config).int("max_output_tokens", 0);
+                (v > 0).then_some(v.min(u32::MAX as i64) as u32)
+            },
+            reasoning_effort,
+            thinking_budget,
+            ..Default::default()
+        };
+        let pool_keys = (rotators.primary_pool_name == "multi").then(|| rotators.primary.len());
+        let stopped = {
+            let cancel = cancel.clone();
+            let soft = soft_stop.clone();
+            move || cancel.is_cancelled() || soft.load(Ordering::SeqCst)
+        };
+        let total = if each { books.len() } else { 1 };
+        let progress = |done: usize, failed: usize| {
+            self.update_job_progress(
+                job_id,
+                JobProgress {
+                    completed: done,
+                    total,
+                    failed,
+                    percent: if total > 0 { done as f64 / total as f64 * 100.0 } else { 100.0 },
+                    eta_seconds: None,
+                },
+            )
+        };
+
+        if !each {
+            // Start Review / Start Volume Review: one review of the first book, or of every volume
+            let book_id = books[0].id.clone();
+            let paths: Vec<PathBuf> = books.iter().map(|b| PathBuf::from(&b.source_path)).collect();
+            let folders: Vec<PathBuf> = books.iter().map(|b| PathBuf::from(&b.output_folder)).collect();
+            let out_paths = review_paths_for(&folders, settings.volume_mode);
+            let send = self.review_sender(
+                rotators.clone(),
+                model_spec.clone(),
+                base_req.clone(),
+                cancel.clone(),
+                job_id.to_string(),
+                book_id.clone(),
+            );
+            let log = |m: String| self.review_log(job_id, &book_id, review_log_prefix(&m));
+            let io = ReviewIo { send: &send, log: &log, stopped: &stopped, model: model_spec.clone(), pool_keys };
+            let result = run_review(&paths, &rules, &settings, settings.chunk_workers(), &out_paths, &io).await;
+            return match result {
+                Some(_) => {
+                    for p in &out_paths {
+                        self.push_job_output(job_id, p.to_string_lossy().into_owned());
+                    }
+                    progress(1, 0);
+                    Ok(())
+                }
+                None if stopped() => Ok(()),
+                None => {
+                    progress(0, 1);
+                    Err(anyhow!("No review was generated (see the log)"))
+                }
+            };
+        }
+
+        // Review all Files (run_all_reviews): one review per book, batch size at a time
+        let sep = "═".repeat(50);
+        let workers = settings.batch_size.min(total).max(1);
+        if workers > 1 {
+            self.review_log(job_id, "", format!("🔄 Running {workers} reviews in parallel...\n"));
+        }
+        let run_one = |idx: usize, book: BookRecord| {
+            let (send, sep, model_spec) = (
+                self.review_sender(
+                    rotators.clone(),
+                    model_spec.clone(),
+                    base_req.clone(),
+                    cancel.clone(),
+                    job_id.to_string(),
+                    book.id.clone(),
+                ),
+                sep.clone(),
+                model_spec.clone(),
+            );
+            let (settings, rules, stopped) = (&settings, &rules, &stopped);
+            async move {
+                let path = PathBuf::from(&book.source_path);
+                let basename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.review_log(job_id, &book.id, format!("\n{sep}\n📖 [{}/{total}] {basename}\n{sep}", idx + 1));
+                if stopped() {
+                    self.review_log(job_id, &book.id, format!("⏹️ Skipped (stopped): {basename}"));
+                    return (idx, None, Vec::new());
+                }
+                let out_paths = review_paths_for(&[PathBuf::from(&book.output_folder)], false);
+                let log = |m: String| self.review_log(job_id, &book.id, format!("[{basename}] {m}"));
+                let io = ReviewIo { send: &send, log: &log, stopped, model: model_spec, pool_keys };
+                let result = run_review(&[path.clone()], rules, settings, settings.batch_size, &out_paths, &io).await;
+                self.review_log(job_id, &book.id, format!("✅ Done: {basename}"));
+                (idx, result, out_paths)
+            }
+        };
+        let mut completed = 0usize;
+        let mut errors = 0usize;
+        {
+            let mut stream = futures::stream::iter(books.into_iter().enumerate().map(|(i, b)| run_one(i, b)))
+                .buffer_unordered(workers);
+            while let Some((_idx, result, out_paths)) = stream.next().await {
+                completed += 1;
+                if result.is_some() {
+                    for p in &out_paths {
+                        self.push_job_output(job_id, p.to_string_lossy().into_owned());
+                    }
+                } else if !stopped() {
+                    errors += 1;
+                }
+                progress(completed, errors);
+                if stopped() {
+                    break;
+                }
+            }
+        }
+        self.review_log(
+            job_id,
+            "",
+            format!("\n{sep}\n📊 Finished: {completed}/{total} reviews ({errors} errors)\n{sep}"),
+        );
+        Ok(())
+    }
+
     pub fn submit_translate_headers_job(
         &self,
         book_id_or_path: String,

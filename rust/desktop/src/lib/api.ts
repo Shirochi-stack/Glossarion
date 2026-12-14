@@ -440,6 +440,18 @@ export interface RelationsHistory {
   } | null;
 }
 
+/** The Review panel's view of the selection's review files (/api/review/*). */
+export interface ReviewState {
+  paths: string[];
+  text: string | null;
+  latest_backup: string | null;
+  volume_mode: boolean;
+  tokens: number | null;
+  default_system_prompt: string;
+  default_final_prompt: string;
+  backup?: string | null;
+}
+
 export interface SdlxliffMtSettings {
   provider: string;
   providers: Array<{ id: string; label: string }>;
@@ -1060,6 +1072,14 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ folder, piece_index }),
     });
+  reviewState = (inputs: string[], tokens = false) =>
+    this.request<ReviewState>("/api/review/state", { method: "POST", body: JSON.stringify({ inputs, tokens }) });
+  reviewSave = (inputs: string[], text: string) =>
+    this.request<ReviewState>("/api/review/save", { method: "POST", body: JSON.stringify({ inputs, text }) });
+  reviewDelete = (inputs: string[]) =>
+    this.request<ReviewState>("/api/review/delete", { method: "POST", body: JSON.stringify({ inputs }) });
+  reviewRestore = (inputs: string[]) =>
+    this.request<ReviewState>("/api/review/restore", { method: "POST", body: JSON.stringify({ inputs }) });
   sdlxliffMtSettings = () => this.request<SdlxliffMtSettings>("/api/sdlxliff/mt-settings");
   sdlxliffSetMtSettings = (patch: SdlxliffMtSettingsPatch) =>
     this.request<SdlxliffMtSettings>("/api/sdlxliff/mt-settings", {

@@ -16,6 +16,7 @@ import { configModel, DEFAULT_DELAY, DEFAULT_DELAY_MAX, DEFAULT_TEMPERATURE, pos
 import { useWorkspace } from "../../state/workspace";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { Modal } from "../../components/Modal";
+import { ReviewModal } from "../review/ReviewModal";
 
 type PillKey = "lang" | "chunk" | "context" | "glossary" | "temp" | "multipass" | "batch" | "run_menu" | "run_opts" | "log_menu" | null;
 
@@ -294,6 +295,7 @@ export function TranslateWorkspace() {
     });
   };
   const [modelModalOpen, setModelModalOpen] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
   const [savingAs, setSavingAs] = useState(false);
   const [newProfileName, setNewProfileName] = useState("");
   const logParentRef = useRef<HTMLDivElement>(null);
@@ -354,6 +356,8 @@ export function TranslateWorkspace() {
             ? "Retranslating Flagged"
             : jobKind === "metadata"
               ? "Translating Metadata"
+              : jobKind === "review"
+                ? "Generating Review"
               : jobKind === "qa"
                 ? "QA Scanning"
                 : jobKind === "compile"
@@ -361,7 +365,7 @@ export function TranslateWorkspace() {
                   : jobKind === "interactive_images"
                     ? "Interactive Images"
                     : "Translating";
-  const jobUnitLabel = isGlossaryRefineJob ? "Chunk" : jobKind === "metadata" ? "Step" : "Chapter";
+  const jobUnitLabel = isGlossaryRefineJob ? "Chunk" : jobKind === "metadata" ? "Step" : jobKind === "review" ? "Review" : "Chapter";
 
   const jobMatchesActive =
     !!currentJob &&
@@ -751,6 +755,14 @@ export function TranslateWorkspace() {
                     >
                       <span>Interactive Images</span>
                       <span className="text-[11px] text-muted">Pictures</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setOpenPill(null); setReviewOpen(true); }}
+                      className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
+                    >
+                      <span>Generate Review…</span>
+                      <span className="text-[11px] text-muted">Book review</span>
                     </button>
                     <div className="my-1 border-t border-hairline" />
                     <button
@@ -1855,6 +1867,8 @@ export function TranslateWorkspace() {
           </div>
         )}
       </div>
+
+      {reviewOpen && <ReviewModal onClose={() => setReviewOpen(false)} />}
 
       {/* Full Model Selector & Provider Polling Modal */}
       {modelModalOpen && (

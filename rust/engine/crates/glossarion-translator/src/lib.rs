@@ -29,6 +29,7 @@ pub mod postprocess;
 pub mod refinement;
 pub mod request_settings;
 pub mod remote_images;
+pub mod review;
 pub mod rpg_translate;
 pub mod rpgmaker;
 pub mod runner;
