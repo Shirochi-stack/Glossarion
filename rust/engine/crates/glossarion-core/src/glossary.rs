@@ -874,6 +874,17 @@ pub fn load_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
             return terms.clone();
         }
     }
+    let terms = read_extension_terms(path);
+    cache
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), (stamp, terms.clone()));
+    terms
+}
+
+/// [`load_extension_terms`] without the cache: for a file rewritten within one timestamp tick
+/// (the unified glossary), where a cached copy could be stale.
+pub fn read_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -903,10 +914,6 @@ pub fn load_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
             first_chapter: String::new(),
         })
         .collect();
-    cache
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), (stamp, terms.clone()));
     terms
 }
 

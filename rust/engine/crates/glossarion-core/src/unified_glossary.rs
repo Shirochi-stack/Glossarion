@@ -411,14 +411,14 @@ pub fn incremental_merge(cfg: &ConfigStore, book: Vec<GlossaryTerm>, existing: V
 /// The unified glossary's entries (CSV, else JSON).
 pub fn load_unified(csv: &Path) -> Vec<GlossaryTerm> {
     if csv.is_file() {
-        let terms = crate::glossary::load_extension_terms(csv);
+        let terms = crate::glossary::read_extension_terms(csv);
         if !terms.is_empty() {
             return terms;
         }
     }
     let json = csv.with_extension("json");
     if json.is_file() {
-        return crate::glossary::load_extension_terms(&json);
+        return crate::glossary::read_extension_terms(&json);
     }
     Vec::new()
 }
