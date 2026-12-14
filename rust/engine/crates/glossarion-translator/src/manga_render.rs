@@ -103,7 +103,7 @@ pub fn wrap_text<F: Fn(&str) -> f32>(text: &str, max_w: f32, width_of: F, break_
         // Text with no spaces at all (CJK): wrap per character.
         let spaceless = words.len() == 1 && paragraph.chars().count() > 1;
         let mut current = String::new();
-        let mut push_word = |word: &str, current: &mut String, lines: &mut Vec<String>| {
+        let push_word = |word: &str, current: &mut String, lines: &mut Vec<String>| {
             let candidate = if current.is_empty() {
                 word.to_string()
             } else {

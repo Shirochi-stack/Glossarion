@@ -234,14 +234,14 @@ const OCR_SEP: i64 = 3;
 const OCR_MAX_TOKENS: usize = 300;
 
 impl MangaOcr {
-    pub fn load(encoder: &Path, decoder: &Path, vocab: &Path) -> Result<Self> {
+    pub fn load(encoder: &Path, decoder: &Path, vocab_path: &Path) -> Result<Self> {
         let enc = build_session(encoder)?;
         let dec = build_session(decoder)?;
-        let vocab_text = std::fs::read_to_string(vocab)
-            .map_err(|e| anyhow!("cannot read {}: {e}", vocab.display()))?;
+        let vocab_text = std::fs::read_to_string(vocab_path)
+            .map_err(|e| anyhow!("cannot read {}: {e}", vocab_path.display()))?;
         let vocab: Vec<String> = vocab_text.lines().map(|l| l.trim_end_matches('\r').to_string()).collect();
         if vocab.len() < 10 {
-            return Err(anyhow!("MangaOCR vocabulary {} is too small", vocab.display()));
+            return Err(anyhow!("MangaOCR vocabulary file {} is too small", vocab_path.display()));
         }
         let mut ids_name = String::from("input_ids");
         let mut hidden_name = String::from("encoder_hidden_states");
