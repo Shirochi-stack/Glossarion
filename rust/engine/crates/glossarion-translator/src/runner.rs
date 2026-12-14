@@ -2631,7 +2631,7 @@ impl JobEngine {
                 let pdf_out = compiled.with_extension("pdf");
                 let opts =
                     glossarion_core::pdf_writer::PdfOptions::from_config(&eng.config, &b.author);
-                match glossarion_core::pdf_writer::epub_to_pdf(&compiled, &pdf_out, &opts) {
+                let _ = match glossarion_core::pdf_writer::epub_to_pdf(&compiled, &pdf_out, &opts) {
                     Ok(pages) => eng.bus.log_stage(
                         &jid,
                         &b.id,
@@ -2650,7 +2650,7 @@ impl JobEngine {
                         format!("⚠️ PDF output failed: {e}"),
                         None,
                     ),
-                }
+                };
             }
             eng.bus.log_stage(
                 &jid,
