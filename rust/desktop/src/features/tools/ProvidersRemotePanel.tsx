@@ -11,9 +11,11 @@ const NUMBERED_ACCOUNT_BASES = ["authgpt", "authcd", "authnd"];
 export function ProvidersRemotePanel() {
   const api = useWorkspace((s) => s.api);
   const refreshModels = useWorkspace((s) => s.refreshModels);
+  const pollModels = useWorkspace((s) => s.pollModels);
   const [providers, setProviders] = useState<ProviderManifest[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [providersOpen, setProvidersOpen] = useState<boolean>(() => {
     try {
@@ -124,6 +126,7 @@ export function ProvidersRemotePanel() {
     if (!api) return;
     setAuthBusy(p.id);
     setError(null);
+    setNotice(null);
     try {
       const res = await api.authLogin(p.id, false);
       if (res.status) {
@@ -135,7 +138,13 @@ export function ProvidersRemotePanel() {
       } else {
         setAuthStart(null);
         await refreshAuthStatus(p.id);
-        void refreshModels();
+        if (p.adapter === "authgem") {
+          // The account decides which Gemini app models there are: read its model picker again.
+          if (res.message) setNotice(res.message);
+          void pollModels(p.id);
+        } else {
+          void refreshModels();
+        }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -190,6 +199,7 @@ export function ProvidersRemotePanel() {
     setAuthBusy(p.id);
     setError(null);
     try {
+      setNotice(null);
       const res = await api.authLogout(p.id);
       if (res.status) {
         setAuthStatuses((prev) => ({ ...prev, [p.id]: res.status! }));
@@ -396,6 +406,7 @@ export function ProvidersRemotePanel() {
         </div>
 
         {providersOpen && error && <div className="mb-3 rounded-[7px] bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</div>}
+        {providersOpen && notice && <div className="mb-3 rounded-[7px] bg-accent-soft px-3 py-2 text-[12px] text-fg">{notice}</div>}
 
         {providersOpen && showAdd && (
           <div className="mb-4 grid grid-cols-1 gap-2.5 rounded-[9px] border border-hairline bg-canvas p-3.5 sm:grid-cols-2">

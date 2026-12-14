@@ -227,6 +227,8 @@ export interface AuthStart {
   expires_in?: number;
   pending?: boolean;
   token?: string;
+  /** What a browser sign-in (AuthGem Google Login) reports when it ends. */
+  message?: string;
   status?: AuthStatus;
   error?: string;
 }

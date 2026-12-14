@@ -35,7 +35,9 @@ pub use adapter::{
 };
 pub use adapter_authchatgpt::authchatgpt_has_login;
 pub use adapter_authds::{authds_has_session, authds_login, authds_logout};
-pub use adapter_authgem::{authgem_has_session, authgem_login, authgem_logout};
+pub use adapter_authgem::{
+    authgem_error_retryable, authgem_has_session, authgem_login, authgem_logout,
+};
 pub use adapter_authgrok::{
     authgrok_begin_login, authgrok_has_login, authgrok_login_state, authgrok_logout,
     authgrok_refresh, GrokLogin, GrokLoginState,
