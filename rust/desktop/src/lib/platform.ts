@@ -1,5 +1,5 @@
-// Platform adapter: the same UI runs inside Tauri (sidecar spawned by the shell)
-// and in a plain browser tab against a sidecar started with `npm run sidecar`.
+// Platform adapter: the same UI runs inside Tauri (the engine runs in-process in the shell)
+// and in a plain browser tab against an engine server that is already running (`?sidecar=<url>&token=<token>`).
 
 export interface Connection {
   baseUrl: string;

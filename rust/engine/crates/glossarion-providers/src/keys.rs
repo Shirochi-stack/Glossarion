@@ -15,7 +15,6 @@ pub enum KeyContext {
     Metadata,
     RollingSummary,
     TruncationRetry,
-    DirectText,
     Fallback,
 }
 
@@ -30,14 +29,13 @@ impl KeyContext {
             Self::Metadata => "metadata",
             Self::RollingSummary => "rolling_summary",
             Self::TruncationRetry => "truncation_retry",
-            Self::DirectText => "direct_text",
             Self::Fallback => "fallback",
         }
     }
 
     pub fn pool_id(&self) -> &'static str {
         match self {
-            Self::Translation | Self::DirectText => "multi",
+            Self::Translation => "multi",
             Self::GlossaryExtraction => "glossary",
             Self::GlossaryRefinement => "glossary_refinement",
             Self::MultipassRefinement => "refinement",

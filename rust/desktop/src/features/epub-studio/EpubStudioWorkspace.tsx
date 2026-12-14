@@ -141,7 +141,7 @@ export function EpubStudioWorkspace() {
     }
   };
 
-  const ncxOnly = Boolean(config.force_ncx_only ?? false);
+  const ncxOnly = Boolean(config.force_ncx_only ?? true);
   const interactiveImages = Boolean(config.interactive_css_enabled ?? true);
   const themeStyle = READER_THEME_STYLES[readerTheme];
 

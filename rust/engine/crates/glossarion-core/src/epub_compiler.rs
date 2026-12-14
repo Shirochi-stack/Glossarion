@@ -31,6 +31,10 @@ pub struct CompileEpubRequest {
     pub custom_css_path: Option<PathBuf>,
     pub chapters: Vec<CompileChapter>,
     pub output_path: PathBuf,
+    /// NCX Compatibility (`force_ncx_only`): navigation through `toc.ncx` only, with no EPUB 3
+    /// `nav.xhtml` document, for older readers (Glossarion's `FORCE_NCX_ONLY`).
+    #[serde(default)]
+    pub ncx_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,8 +397,10 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
 </html>
 "#
     );
-    zip.start_file("OEBPS/nav.xhtml", deflated)?;
-    zip.write_all(nav_xhtml.as_bytes())?;
+    if !req.ncx_only {
+        zip.start_file("OEBPS/nav.xhtml", deflated)?;
+        zip.write_all(nav_xhtml.as_bytes())?;
+    }
 
     // 7. OEBPS/toc.ncx (EPUB 2 compatibility)
     let uid = uuid::Uuid::new_v4().to_string();
@@ -440,6 +446,11 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
             extra_meta.push_str(&format!("    <dc:subject>{}</dc:subject>\n", xml_escape(s)));
         }
     }
+    let nav_manifest = if req.ncx_only {
+        ""
+    } else {
+        "    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n"
+    };
     let opf = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pub-id">
@@ -451,8 +462,7 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
 {extra_meta}    <meta property="dcterms:modified">{modified}</meta>
 {cover_meta}  </metadata>
   <manifest>
-    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
-    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+{nav_manifest}    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
     <item id="css" href="style.css" media-type="text/css"/>
 {cover_manifest}{asset_manifest}{manifest_items}  </manifest>
   <spine toc="ncx">
@@ -587,5 +597,60 @@ mod tests {
         let parsed = crate::epub::inspect_epub(&out).unwrap();
         assert_eq!(parsed.title, "Test Compiled Novel");
         assert_eq!(parsed.spine.len(), 2);
+    }
+
+    fn archive_names(path: &Path) -> Vec<String> {
+        let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+        (0..zip.len())
+            .map(|i| zip.by_index(i).unwrap().name().to_string())
+            .collect()
+    }
+
+    fn read_entry(path: &Path, name: &str) -> String {
+        use std::io::Read;
+        let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let mut s = String::new();
+        zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn ncx_only_leaves_out_the_epub3_nav_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chapters = vec![CompileChapter {
+            id: "ch1".into(),
+            title: "Chapter 1".into(),
+            html: "<p>Hello world.</p>".into(),
+        }];
+        let with_nav = tmp.path().join("nav.epub");
+        compile_epub(&CompileEpubRequest {
+            title: "T".into(),
+            author: "A".into(),
+            language: "en".into(),
+            chapters: chapters.clone(),
+            output_path: with_nav.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(archive_names(&with_nav).iter().any(|n| n == "OEBPS/nav.xhtml"));
+        assert!(read_entry(&with_nav, "OEBPS/content.opf").contains("properties=\"nav\""));
+
+        let ncx = tmp.path().join("ncx.epub");
+        compile_epub(&CompileEpubRequest {
+            title: "T".into(),
+            author: "A".into(),
+            language: "en".into(),
+            chapters,
+            output_path: ncx.clone(),
+            ncx_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!archive_names(&ncx).iter().any(|n| n == "OEBPS/nav.xhtml"));
+        assert!(archive_names(&ncx).iter().any(|n| n == "OEBPS/toc.ncx"));
+        let opf = read_entry(&ncx, "OEBPS/content.opf");
+        assert!(!opf.contains("nav.xhtml"));
+        assert!(opf.contains("toc.ncx"));
+        assert!(validate_epub_path(&ncx).valid);
     }
 }

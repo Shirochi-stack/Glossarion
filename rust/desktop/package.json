@@ -10,7 +10,6 @@
     "typecheck": "tsc --noEmit",
     "sync-version": "node scripts/sync-version.mjs",
     "test": "vitest run",
-    "sidecar": "cd ../src && \"${GLOSSARION_PYTHON:-${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}}\" -m sidecar.server --port 8765 --token dev || (cd ../src && python3 -m sidecar.server --port 8765 --token dev)",
     "tauri": "tauri"
   },
   "dependencies": {

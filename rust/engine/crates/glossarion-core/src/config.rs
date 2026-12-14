@@ -203,6 +203,56 @@ fn expand_aliases(updates: &Map<String, Value>) -> Map<String, Value> {
     expanded
 }
 
+/// Takes the `ENC:` values out of a Glossarion `config.json` (or a bundle's `settings`).
+///
+/// Glossarion encrypts API keys with a Fernet key kept in its own `.glossarion_key` file
+/// (`src/api_key_encryption.py`), next to the Glossarion install, not in this app's data
+/// folder. This app has no access to that key, so an `ENC:` value cannot be used here. Saving it
+/// as it is would store the cipher text as if it were the key, and every request with it
+/// would fail authentication. A top-level `ENC:` setting is left out. An `ENC:` value inside
+/// another object is left out too. An `ENC:` `api_key` in a key pool entry is emptied, so the
+/// entry (name, model, endpoint) is kept and only the key has to be entered again.
+///
+/// Returns the cleaned settings and the places that were skipped (`api_key`,
+/// `multi_api_keys[0].api_key`, ...).
+pub fn strip_encrypted_values(settings: Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
+    fn is_enc(v: &Value) -> bool {
+        matches!(v, Value::String(s) if s.starts_with("ENC:"))
+    }
+
+    fn clean_object(obj: &mut Map<String, Value>, path: &str, in_array: bool, skipped: &mut Vec<String>) {
+        let keys: Vec<String> = obj.keys().cloned().collect();
+        for k in keys {
+            let here = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+            if obj.get(&k).map(is_enc).unwrap_or(false) {
+                skipped.push(here);
+                if in_array {
+                    obj.insert(k, Value::String(String::new()));
+                } else {
+                    obj.remove(&k);
+                }
+                continue;
+            }
+            match obj.get_mut(&k) {
+                Some(Value::Object(inner)) => clean_object(inner, &here, false, skipped),
+                Some(Value::Array(arr)) => {
+                    for (idx, item) in arr.iter_mut().enumerate() {
+                        if let Value::Object(entry) = item {
+                            clean_object(entry, &format!("{here}[{idx}]"), true, skipped);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut clean = settings;
+    let mut skipped = Vec::new();
+    clean_object(&mut clean, "", false, &mut skipped);
+    (clean, skipped)
+}
+
 /// SQLite-backed key-value settings store with recursive secret masking,
 /// alias synchronization, automatic versioned backups, and legacy JSON import.
 #[derive(Clone)]
@@ -603,44 +653,13 @@ impl ConfigStore {
         }
         let text = std::fs::read_to_string(path)?;
         let parsed: Value = serde_json::from_str(&text)?;
-        let mut encrypted_warnings = Vec::new();
         if let Value::Object(obj) = parsed {
-            let mut clean = Map::new();
-            for (k, v) in obj {
-                if let Value::String(ref s) = v {
-                    if s.starts_with("ENC:") {
-                        encrypted_warnings.push(k.clone());
-                        continue;
-                    }
-                }
-                if POOL_ARRAY_KEYS.iter().any(|&pk| pk == k) {
-                    if let Value::Array(arr) = v {
-                        let mut clean_arr = Vec::with_capacity(arr.len());
-                        for (idx, item) in arr.into_iter().enumerate() {
-                            if let Value::Object(mut entry) = item {
-                                if let Some(Value::String(ak)) = entry.get("api_key") {
-                                    if ak.starts_with("ENC:") {
-                                        encrypted_warnings.push(format!("{k}[{idx}].api_key"));
-                                        entry
-                                            .insert("api_key".into(), Value::String(String::new()));
-                                    }
-                                }
-                                clean_arr.push(Value::Object(entry));
-                            } else {
-                                clean_arr.push(item);
-                            }
-                        }
-                        clean.insert(k, Value::Array(clean_arr));
-                        continue;
-                    }
-                }
-                clean.insert(k, v);
-            }
+            let (clean, encrypted_warnings) = strip_encrypted_values(obj);
             let count = clean.len();
             self.patch(&clean)?;
             return Ok((count, encrypted_warnings));
         }
-        Ok((0, encrypted_warnings))
+        Ok((0, Vec::new()))
     }
 
     /// One-time import from a legacy Glossarion `config.json` file.
@@ -694,6 +713,33 @@ mod tests {
         assert_eq!(raw["api_key"], "sk-main-secret-1234");
         assert_eq!(raw["provider_keys"]["openai"], "sk-oai-9999");
         assert_eq!(raw["multi_api_keys"][0]["api_key"], "sk-pool-7777");
+    }
+
+    #[test]
+    fn strip_encrypted_values_skips_enc_keys_and_keeps_pool_entries() {
+        let input = json!({
+            "model": "gpt-4o",
+            "api_key": "ENC:Z0FBQUFB",
+            "replicate_api_key": "plain-key",
+            "provider_keys": { "openai": "ENC:abc", "gemini": "AIza-plain" },
+            "multi_api_keys": [
+                { "name": "k1", "api_key": "ENC:xyz", "model": "gpt-4o" },
+                { "name": "k2", "api_key": "sk-plain", "model": "gpt-4o" }
+            ]
+        });
+        let (clean, skipped) = strip_encrypted_values(input.as_object().unwrap().clone());
+        assert_eq!(clean["model"], "gpt-4o");
+        assert!(clean.get("api_key").is_none());
+        assert_eq!(clean["replicate_api_key"], "plain-key");
+        assert!(clean["provider_keys"].get("openai").is_none());
+        assert_eq!(clean["provider_keys"]["gemini"], "AIza-plain");
+        assert_eq!(clean["multi_api_keys"][0]["api_key"], "");
+        assert_eq!(clean["multi_api_keys"][0]["name"], "k1");
+        assert_eq!(clean["multi_api_keys"][1]["api_key"], "sk-plain");
+        assert_eq!(skipped.len(), 3);
+        assert!(skipped.contains(&"api_key".to_string()));
+        assert!(skipped.contains(&"provider_keys.openai".to_string()));
+        assert!(skipped.contains(&"multi_api_keys[0].api_key".to_string()));
     }
 
     #[test]

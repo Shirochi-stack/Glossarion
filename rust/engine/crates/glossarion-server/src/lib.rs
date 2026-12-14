@@ -297,7 +297,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/logs", get(get_logs))
         .route("/api/logs/export", get(export_logs))
         .route("/api/logs/clear", post(clear_logs))
-        .route("/api/tools/direct-text", post(direct_text_translate))
         .route("/ws", get(ws_handler))
         .route("/ws/events", get(ws_handler));
 
@@ -3061,43 +3060,6 @@ async fn clear_logs(
     match st.db.clear_logs(job_id.as_deref()) {
         Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-#[derive(Deserialize)]
-struct DirectTextBody {
-    text: String,
-    #[serde(default)]
-    system_prompt: Option<String>,
-}
-
-async fn direct_text_translate(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<DirectTextBody>,
-) -> Response {
-    if !st.authorized(&headers, None) {
-        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
-    }
-    match st
-        .jobs
-        .translate_direct_text(&body.text, body.system_prompt.as_deref())
-        .await
-    {
-        Ok(resp) => Json(json!({
-            "ok": true,
-            "text": resp.text,
-            "thinking_text": resp.thinking_text,
-            "model": resp.model,
-            "input_tokens": resp.input_tokens,
-            "output_tokens": resp.output_tokens,
-            "reasoning_tokens": resp.reasoning_tokens,
-            "cached_tokens": resp.cached_tokens,
-            "finish_reason": resp.finish_reason,
-            "ttft_ms": resp.ttft_ms,
-        }))
-        .into_response(),
-        Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
     }
 }
 

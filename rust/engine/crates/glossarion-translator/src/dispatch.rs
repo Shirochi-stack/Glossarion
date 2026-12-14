@@ -6,11 +6,198 @@ use glossarion_providers::{
     build_adapter, detect_refusal, CompletionRequest, CompletionResponse, KeyContext, KeyPoolEntry,
     KeyRotator, PoolPick, ProviderRegistry, StreamCallback, StreamDelta,
 };
-use serde_json::json;
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+// ---------------------------------------------------------------------------------------------
+// API call delay (the `delay` / `delay_max` settings; SEND_INTERVAL_SECONDS in Glossarion).
+//
+// Like `unified_api_client._apply_api_call_stagger`: every API call waits the delay counted from
+// when the previous call FINISHED, in one shared queue per scope (glossary calls have their own
+// queue, everything else shares "default"). A range ("5-7", or `delay` + `delay_max`) draws a new
+// wait for every call. A key's own delay (`api_call_delay_ms`) replaces the global one. A gap of
+// more than twice the delay since the last call means a new run, so the call goes out at once.
+// ---------------------------------------------------------------------------------------------
+
+/// Default delay of a config without `delay` (settings_rules.DEFAULT_DELAY, the `delay`
+/// default in the Settings screen); without `delay_max` it is fixed.
+const DEFAULT_DELAY_SECS: f64 = 3.0;
+
+static STAGGER_STATE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn stagger_state() -> &'static Mutex<HashMap<String, Instant>> {
+    STAGGER_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `(min, max)` seconds of a delay field's text: "5" -> (5, 5), "5-7" / "5 – 7" -> (5, 7),
+/// "5-" -> (5, 5), "7-5" -> (7, 7). None for blank text, negative numbers or anything else
+/// (settings_rules.parse_delay_range).
+pub fn parse_delay_range_text(text: &str) -> Option<(f64, f64)> {
+    let norm = text.trim().replace(['\u{2013}', '\u{2014}'], "-");
+    if norm.is_empty() {
+        return None;
+    }
+    let (lo_s, hi_s) = match norm.split_once('-') {
+        Some((a, b)) => (a.trim().to_string(), Some(b.trim().to_string())),
+        None => (norm.clone(), None),
+    };
+    let plain = |s: &str| -> Option<f64> {
+        let ok = !s.is_empty()
+            && s.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && s.chars().filter(|c| *c == '.').count() <= 1
+            && s != ".";
+        if ok {
+            s.parse::<f64>().ok().filter(|n| n.is_finite())
+        } else {
+            None
+        }
+    };
+    let lo = plain(&lo_s)?;
+    let hi = match hi_s.as_deref() {
+        Some("") | None => lo,
+        Some(h) => plain(h)?,
+    };
+    Some((lo, hi.max(lo)))
+}
+
+fn delay_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+    .filter(|n| n.is_finite() && *n >= 0.0)
+}
+
+/// The global API call delay `(min, max)` in seconds from the `delay` / `delay_max` settings
+/// (settings_rules.delay_range_for). Without `delay` (a new user) it is the default range; a
+/// saved `delay` without a max is fixed. A text range in `delay` ("5-7") sets both ends.
+pub fn global_delay_range(cfg: &ConfigStore) -> (f64, f64) {
+    let raw = cfg.get("delay").ok().flatten().filter(|v| !v.is_null());
+    let max_raw = cfg.get("delay_max").ok().flatten();
+    let max_num = max_raw.as_ref().and_then(delay_number);
+    match raw {
+        None => {
+            let hi = max_num.unwrap_or(DEFAULT_DELAY_SECS);
+            (DEFAULT_DELAY_SECS, hi.max(DEFAULT_DELAY_SECS))
+        }
+        Some(v) => {
+            let (lo, text_hi) = match &v {
+                Value::String(s) => parse_delay_range_text(s)
+                    .unwrap_or((DEFAULT_DELAY_SECS, DEFAULT_DELAY_SECS)),
+                other => {
+                    let n = delay_number(other).unwrap_or(DEFAULT_DELAY_SECS);
+                    (n, n)
+                }
+            };
+            let hi = match max_num {
+                Some(h) if h > lo => h,
+                _ => text_hi.max(lo),
+            };
+            (lo, hi)
+        }
+    }
+}
+
+/// One call's wait in seconds: a uniform draw from `[lo, hi]`.
+fn draw_delay_secs(lo: f64, hi: f64) -> f64 {
+    if hi > lo {
+        lo + rand::random::<f64>() * (hi - lo)
+    } else {
+        lo
+    }
+}
+
+/// How long a call must wait, and the new queue timestamp, for a queue whose last slot is
+/// `last` (the end of the previous call, or a slot reserved for a queued one).
+fn plan_stagger(last: Option<Instant>, now: Instant, delay: Duration) -> (Duration, Instant) {
+    let Some(last) = last else {
+        return (Duration::ZERO, now);
+    };
+    if now.saturating_duration_since(last) > delay * 2 {
+        return (Duration::ZERO, now);
+    }
+    let next = last + delay;
+    if now < next {
+        (next - now, next)
+    } else {
+        (Duration::ZERO, now)
+    }
+}
+
+/// Pushes the queue timestamp to the end of the call when dropped, so the next call waits the
+/// delay from when this one FINISHED (`_update_stagger_timestamp`).
+struct StaggerGuard {
+    scope: String,
+}
+
+impl Drop for StaggerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = stagger_state().lock() {
+            let now = Instant::now();
+            let slot = map.entry(self.scope.clone()).or_insert(now);
+            if *slot < now {
+                *slot = now;
+            }
+        }
+    }
+}
+
+fn stagger_scope_for(stage: &str) -> String {
+    if stage == "glossary" {
+        "context:glossary".to_string()
+    } else {
+        "default".to_string()
+    }
+}
+
+/// Waits this call's turn in its queue; Err when cancelled while waiting. Hold the returned
+/// guard until the call is finished.
+async fn wait_api_call_turn(
+    ctx: &DispatchContext<'_>,
+    delay_range: (f64, f64),
+) -> Result<StaggerGuard> {
+    let scope = stagger_scope_for(ctx.stage);
+    let delay_secs = draw_delay_secs(delay_range.0, delay_range.1.max(delay_range.0));
+    let wait = if delay_secs > 0.0 && delay_secs.is_finite() {
+        let delay = Duration::from_secs_f64(delay_secs);
+        let mut map = stagger_state()
+            .lock()
+            .map_err(|_| anyhow!("API pacing state poisoned"))?;
+        let now = Instant::now();
+        let (wait, slot) = plan_stagger(map.get(&scope).copied(), now, delay);
+        map.insert(scope.clone(), slot);
+        wait
+    } else {
+        Duration::ZERO
+    };
+    let guard = StaggerGuard { scope };
+    if !wait.is_zero() {
+        if let Some(eb) = ctx.bus {
+            eb.log_stage(
+                ctx.job_id,
+                ctx.book_id,
+                ctx.stage,
+                "info",
+                "pacing",
+                format!(
+                    "⏱️ Queued {} — sending API call in {:.1}s (API call delay)…",
+                    ctx.tag,
+                    wait.as_secs_f64()
+                ),
+                None,
+            );
+        }
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+    Ok(guard)
+}
 
 /// Resolve a fallback single API key for a provider from `provider_keys`, env vars, or global `api_key`.
 pub fn resolve_api_key_for_provider(cfg: &ConfigStore, provider_id: &str) -> String {
@@ -120,7 +307,7 @@ pub fn build_context_rotators(
         KeyContext::Metadata => vec!["metadata", "multi"],
         KeyContext::RollingSummary => vec!["rolling_summary", "multi"],
         KeyContext::TruncationRetry => vec!["truncation_retry", "multi"],
-        KeyContext::Translation | KeyContext::DirectText => vec!["multi"],
+        KeyContext::Translation => vec!["multi"],
         KeyContext::Fallback => vec!["fallback"],
     };
 
@@ -601,19 +788,16 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
             };
 
-        // Optional per-key pacing delay
-        if chosen_entry.api_call_delay_ms > 0 {
-            let delay_ms = if chosen_entry.api_call_delay_max_ms > chosen_entry.api_call_delay_ms {
-                let span = chosen_entry.api_call_delay_max_ms - chosen_entry.api_call_delay_ms;
-                chosen_entry.api_call_delay_ms + (rand::random::<u64>() % (span + 1))
-            } else {
-                chosen_entry.api_call_delay_ms
-            };
-            tokio::select! {
-                _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
-                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
-            }
-        }
+        // API call delay: a key's own delay wins over the global `delay` setting. The guard
+        // marks the end of this call for the next one's wait when it goes out of scope.
+        let delay_range = if chosen_entry.api_call_delay_ms > 0 {
+            let lo = chosen_entry.api_call_delay_ms as f64 / 1000.0;
+            let hi = (chosen_entry.api_call_delay_max_ms as f64 / 1000.0).max(lo);
+            (lo, hi)
+        } else {
+            global_delay_range(ctx.config)
+        };
+        let _pacing = wait_api_call_turn(&ctx, delay_range).await?;
 
         // Resolve manifest + model cleanly for THIS key (cross-provider safe!)
         let (manifest, model_id) = {
@@ -642,15 +826,11 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
         // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
         // unless this stage explicitly disabled thinking in Settings.
-        let stage_thinking_disabled = (ctx.stage == "direct_text"
-            && ctx
-                .config
-                .get_bool_any(&["direct_text_disable_thinking"], false))
-            || (ctx.stage == "glossary"
-                && ctx.config.get_bool_any(
-                    &["disable_glossary_thinking", "glossary_disable_thinking"],
-                    false,
-                ));
+        let stage_thinking_disabled = ctx.stage == "glossary"
+            && ctx.config.get_bool_any(
+                &["disable_glossary_thinking", "glossary_disable_thinking"],
+                false,
+            );
         if !stage_thinking_disabled {
             let (resolved_eff, resolved_bud) = resolve_thinking_params(ctx.config, &manifest.id);
             req.reasoning_effort = resolved_eff;
@@ -1321,6 +1501,69 @@ mod tests {
     }
     use glossarion_core::db::Db;
     use serde_json::Map;
+
+    #[test]
+    fn delay_range_text_parses_like_python() {
+        assert_eq!(parse_delay_range_text("5"), Some((5.0, 5.0)));
+        assert_eq!(parse_delay_range_text("5-7"), Some((5.0, 7.0)));
+        assert_eq!(parse_delay_range_text("5 \u{2013} 7"), Some((5.0, 7.0)));
+        assert_eq!(parse_delay_range_text("5-"), Some((5.0, 5.0)));
+        assert_eq!(parse_delay_range_text("7-5"), Some((7.0, 7.0)));
+        assert_eq!(parse_delay_range_text("0.5"), Some((0.5, 0.5)));
+        assert_eq!(parse_delay_range_text(""), None);
+        assert_eq!(parse_delay_range_text("-3"), None);
+        assert_eq!(parse_delay_range_text("abc"), None);
+    }
+
+    #[test]
+    fn global_delay_follows_delay_and_delay_max_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("cfg.db")).unwrap();
+        let cfg = ConfigStore::new(db);
+        // a new user: the Settings screen's default, fixed
+        assert_eq!(global_delay_range(&cfg), (3.0, 3.0));
+        let mut up = Map::new();
+        up.insert("delay".into(), json!(0.5));
+        cfg.patch(&up).unwrap();
+        assert_eq!(global_delay_range(&cfg), (0.5, 0.5));
+        let mut up = Map::new();
+        up.insert("delay".into(), json!(2.0));
+        up.insert("delay_max".into(), json!(4.0));
+        cfg.patch(&up).unwrap();
+        assert_eq!(global_delay_range(&cfg), (2.0, 4.0));
+        let mut up = Map::new();
+        up.insert("delay".into(), json!("5-7"));
+        up.insert("delay_max".into(), json!(""));
+        cfg.patch(&up).unwrap();
+        assert_eq!(global_delay_range(&cfg), (5.0, 7.0));
+        let mut up = Map::new();
+        up.insert("delay".into(), json!(0));
+        up.insert("delay_max".into(), json!(null));
+        cfg.patch(&up).unwrap();
+        assert_eq!(global_delay_range(&cfg), (0.0, 0.0));
+    }
+
+    #[test]
+    fn stagger_counts_the_delay_from_the_previous_call() {
+        let t0 = Instant::now();
+        let d = Duration::from_secs(3);
+        // first call of a run goes out at once
+        assert_eq!(plan_stagger(None, t0, d), (Duration::ZERO, t0));
+        // a call 1s after the previous one finished waits the remaining 2s
+        let (wait, slot) = plan_stagger(Some(t0), t0 + Duration::from_secs(1), d);
+        assert_eq!(wait, Duration::from_secs(2));
+        assert_eq!(slot, t0 + d);
+        // a second queued call gets the next slot, not the same one
+        let (wait2, slot2) = plan_stagger(Some(slot), t0 + Duration::from_secs(1), d);
+        assert_eq!(wait2, Duration::from_secs(5));
+        assert_eq!(slot2, t0 + d * 2);
+        // after the delay has passed: no wait
+        let now = t0 + Duration::from_secs(4);
+        assert_eq!(plan_stagger(Some(t0), now, d), (Duration::ZERO, now));
+        // a gap of more than twice the delay is a new run
+        let now = t0 + Duration::from_secs(7);
+        assert_eq!(plan_stagger(Some(t0), now, d), (Duration::ZERO, now));
+    }
 
     #[test]
     fn resolve_thinking_params_honors_taxonomy_defaults_and_explicit_disable() {
