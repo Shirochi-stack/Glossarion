@@ -1,22 +1,19 @@
 //! Routes and background work for the features in `glossarion-extras`: share hosting, Google Drive
-//! sync, text-to-speech, the Discord bot, plus the small general settings that have no other home
+//! sync, text-to-speech, plus the small general settings that have no other home
 //! (`output_directory`, `payload_cleanup_limit_mb`, `payload_summary_auto_update`).
 //!
-//! Secrets (the Google refresh token, the Gofile guest token, the pixeldrain key, the Discord bot token)
+//! Secrets (the Google refresh token, the Gofile guest token, the pixeldrain key)
 //! are stored in the settings database under keys that end in `_token` / `_api_key` / `_secret`, so
 //! `GET /api/config` masks them like every other key. Share links (with their delete handles) and the
 //! Drive sync state live in `library_cloud.json` beside the database and are never sent to the UI whole.
 
-use super::{err_resp, AppState, ImportBody};
-use async_trait::async_trait;
+use super::{err_resp, AppState};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use glossarion_extras::discord::{self, BotBackend, BotConfig, BotOutput, BotStatus, JobKind, JobRequest};
 use glossarion_extras::{drive, http_client, send, share, tts};
-use glossarion_translator::PipelineOptions;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -24,7 +21,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::watch;
 use uuid::Uuid;
 
 const STORE_FILE: &str = "library_cloud.json";
@@ -47,10 +43,6 @@ pub fn attach_extras_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/extras/drive/sync", post(drive_sync))
         .route("/api/extras/tts", get(tts_get))
         .route("/api/extras/tts/synthesize", post(tts_synthesize))
-        .route("/api/extras/discord", get(discord_get))
-        .route("/api/extras/discord/settings", post(discord_settings))
-        .route("/api/extras/discord/start", post(discord_start))
-        .route("/api/extras/discord/stop", post(discord_stop))
 }
 
 // ---------------------------------------------------------------------------
@@ -67,8 +59,6 @@ struct SignIn {
 
 struct Runtime {
     signin: Mutex<SignIn>,
-    bot_stop: Mutex<Option<watch::Sender<bool>>>,
-    bot_status: Arc<Mutex<BotStatus>>,
     tts_next: AtomicUsize,
     store_lock: Mutex<()>,
     sync_lock: tokio::sync::Mutex<()>,
@@ -84,8 +74,6 @@ fn runtime(st: &AppState) -> Arc<Runtime> {
         .or_insert_with(|| {
             Arc::new(Runtime {
                 signin: Mutex::new(SignIn { phase: "idle".into(), ..Default::default() }),
-                bot_stop: Mutex::new(None),
-                bot_status: Arc::new(Mutex::new(BotStatus { state: "stopped".into(), ..Default::default() })),
                 tts_next: AtomicUsize::new(0),
                 store_lock: Mutex::new(()),
                 sync_lock: tokio::sync::Mutex::new(()),
@@ -236,7 +224,7 @@ fn trim_payloads(st: &AppState) {
 }
 
 /// Start the work that runs for the life of the server: payload trimming, Drive sync after a job,
-/// the payload summary rebuild, and the Discord bot when its autostart is on.
+/// and the payload summary rebuild.
 pub fn start_background(st: AppState) {
     let rt = runtime(&st);
     if rt.background.swap(true, Ordering::SeqCst) {
@@ -267,9 +255,6 @@ pub fn start_background(st: AppState) {
             }
         }
     });
-    if cfg_b(&st, "discord_bot_autostart", false) && !cfg_s(&st, "discord_bot_token").is_empty() {
-        let _ = start_bot(&st);
-    }
 }
 
 async fn after_job(st: AppState, state: String, job: Value) {
@@ -1208,321 +1193,6 @@ async fn tts_synthesize(State(st): State<AppState>, headers: HeaderMap, Json(bod
     }
 }
 
-// ---------------------------------------------------------------------------
-// Discord bot
-// ---------------------------------------------------------------------------
-
-struct EngineBot {
-    st: AppState,
-}
-
-fn auth_headers(st: &AppState) -> HeaderMap {
-    let mut h = HeaderMap::new();
-    if !st.token.is_empty() {
-        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", st.token)) {
-            h.insert(header::AUTHORIZATION, v);
-        }
-    }
-    h
-}
-
-async fn wait_for_job(st: &AppState, id: &str) -> anyhow::Result<()> {
-    let started = std::time::Instant::now();
-    loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let snap = serde_json::to_value(st.jobs.snapshot())?;
-        let running = snap.pointer("/current/id").and_then(|v| v.as_str()) == Some(id);
-        if running {
-            if started.elapsed() > Duration::from_secs(12 * 3600) {
-                anyhow::bail!("The job ran for more than 12 hours; it was left running in the app.");
-            }
-            continue;
-        }
-        let hist = snap.get("history").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        if let Some(job) = hist.iter().find(|j| j.get("id").and_then(|v| v.as_str()) == Some(id)) {
-            let state = job.get("state").and_then(|v| v.as_str()).unwrap_or("");
-            if state == "done" {
-                return Ok(());
-            }
-            let err = job.get("error").and_then(|v| v.as_str()).unwrap_or("");
-            anyhow::bail!("The job ended as {state}{}", if err.is_empty() { String::new() } else { format!(": {err}") });
-        }
-        if started.elapsed() > Duration::from_secs(30) {
-            anyhow::bail!("The job disappeared from the engine's list.");
-        }
-    }
-}
-
-fn zip_folder(dir: &Path) -> anyhow::Result<Vec<u8>> {
-    use std::io::Write;
-    let mut buf = std::io::Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut buf);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        fn add(
-            zip: &mut zip::ZipWriter<&mut std::io::Cursor<Vec<u8>>>,
-            opts: zip::write::SimpleFileOptions,
-            root: &Path,
-            dir: &Path,
-        ) -> anyhow::Result<()> {
-            use std::io::Write;
-            let mut entries: Vec<_> = std::fs::read_dir(dir)?.flatten().collect();
-            entries.sort_by_key(|e| e.file_name());
-            for e in entries {
-                let p = e.path();
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || glossarion_extras::drive::is_skipped_name(&name) {
-                    continue;
-                }
-                if p.is_dir() {
-                    add(zip, opts, root, &p)?;
-                } else if p.is_file() {
-                    let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-                    zip.start_file(rel, opts)?;
-                    zip.write_all(&std::fs::read(&p)?)?;
-                }
-            }
-            Ok(())
-        }
-        add(&mut zip, opts, dir, dir)?;
-        zip.finish()?;
-    }
-    let _ = buf.flush();
-    Ok(buf.into_inner())
-}
-
-#[async_trait]
-impl BotBackend for EngineBot {
-    async fn run_job(&self, req: JobRequest, progress: &(dyn Fn(String) + Send + Sync)) -> anyhow::Result<BotOutput> {
-        let st = &self.st;
-        let work = st.paths.library_dir.join("discord").join(Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&work)?;
-        let input = work.join(&req.file_name);
-        std::fs::write(&input, &req.bytes)?;
-        let resp = super::import_library(
-            State(st.clone()),
-            auth_headers(st),
-            Json(ImportBody { paths: vec![input.to_string_lossy().into_owned()], files: Vec::new(), book_id: None }),
-        )
-        .await;
-        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024).await?;
-        let v: Value = serde_json::from_slice(&bytes)?;
-        let book_path = match v.get("selected_path").and_then(|p| p.as_str()) {
-            Some(p) => p.to_string(),
-            None => {
-                let err = v
-                    .get("errors")
-                    .and_then(|e| e.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|e| e.as_str())
-                    .unwrap_or("The file could not be imported.");
-                anyhow::bail!("{err}");
-            }
-        };
-        let book = st
-            .db
-            .get_book(&book_path)?
-            .ok_or_else(|| anyhow::anyhow!("The imported book was not found."))?;
-        let out_folder = PathBuf::from(&book.output_folder);
-        progress(format!("Imported {}", book.title));
-        match req.kind {
-            JobKind::Translate => {
-                let job = st.jobs.submit_translation_with_options(
-                    vec![book.id.clone()],
-                    PipelineOptions { mode: "auto".into(), auto_compile: Some(true), ..Default::default() },
-                )?;
-                let id = serde_json::to_value(&job)?.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                wait_for_job(st, &id).await?;
-                let mut compiled = drive::compiled_files_in(&out_folder);
-                compiled.retain(|p| p.extension().map(|e| e.eq_ignore_ascii_case("epub")).unwrap_or(false));
-                compiled.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-                let stem = Path::new(&req.file_name)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "book".into());
-                match compiled.last() {
-                    Some(epub) if !req.send_zip => Ok(BotOutput {
-                        name: epub.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| format!("{stem}.epub")),
-                        bytes: std::fs::read(epub)?,
-                    }),
-                    _ => Ok(BotOutput { name: format!("{stem}_translated.zip"), bytes: zip_folder(&out_folder)? }),
-                }
-            }
-            JobKind::ExtractGlossary => {
-                let job = st.jobs.submit_glossary_job(book.id.clone(), "extract".into(), false)?;
-                let id = serde_json::to_value(&job)?.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                wait_for_job(st, &id).await?;
-                let _ = st.glossary.export_book_files(&book.id, &out_folder);
-                let csv = out_folder.join("glossary.csv");
-                let json_path = out_folder.join("glossary.json");
-                let stem = Path::new(&req.file_name)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "book".into());
-                if req.send_zip {
-                    Ok(BotOutput { name: format!("{stem}_glossary.zip"), bytes: zip_folder(&out_folder)? })
-                } else if csv.is_file() {
-                    Ok(BotOutput { name: format!("{stem}_glossary.csv"), bytes: std::fs::read(&csv)? })
-                } else if json_path.is_file() {
-                    Ok(BotOutput { name: format!("{stem}_glossary.json"), bytes: std::fs::read(&json_path)? })
-                } else {
-                    anyhow::bail!("No glossary was produced.")
-                }
-            }
-        }
-    }
-
-    fn models(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        if let Ok(cache) = self.st.poll_cache.lock() {
-            for list in cache.models.values() {
-                out.extend(list.iter().cloned());
-            }
-        }
-        out.sort();
-        out.dedup();
-        out
-    }
-
-    fn settings_summary(&self) -> String {
-        let st = &self.st;
-        let mut lines = vec!["**Glossarion settings the bot uses**".to_string()];
-        for (label, key) in [
-            ("Model", "model"),
-            ("Temperature", "temperature"),
-            ("Max output tokens", "max_output_tokens"),
-            ("Target language", "target_language"),
-            ("Batch size", "batch_size"),
-        ] {
-            if let Ok(Some(v)) = st.config.get(key) {
-                let text = match &v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                if !text.is_empty() && text != "null" {
-                    lines.push(format!("\u{2022} {label}: `{text}`"));
-                }
-            }
-        }
-        if lines.len() == 1 {
-            lines.push("No settings are saved yet.".into());
-        }
-        lines.join("\n")
-    }
-}
-
-fn bot_config(st: &AppState) -> BotConfig {
-    BotConfig {
-        token: cfg_s(st, "discord_bot_token"),
-        allowed_users: BotConfig::parse_ids(&cfg_s(st, "discord_bot_allowed_users")),
-        allowed_guilds: BotConfig::parse_ids(&cfg_s(st, "discord_bot_allowed_guilds")),
-    }
-}
-
-fn start_bot(st: &AppState) -> Result<(), String> {
-    let cfg = bot_config(st);
-    if cfg.token.is_empty() {
-        return Err("Enter the Discord bot token first.".into());
-    }
-    let rt = runtime(st);
-    let mut slot = rt.bot_stop.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_some() {
-        return Ok(());
-    }
-    let (tx, rx) = watch::channel(false);
-    *slot = Some(tx);
-    drop(slot);
-    let status = rt.bot_status.clone();
-    let backend: Arc<dyn BotBackend> = Arc::new(EngineBot { st: st.clone() });
-    let rt2 = rt.clone();
-    tokio::spawn(async move {
-        discord::run(cfg, backend, status, rx).await;
-        let mut slot = rt2.bot_stop.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = None;
-    });
-    Ok(())
-}
-
-fn discord_payload(st: &AppState) -> Value {
-    let rt = runtime(st);
-    let status = rt.bot_status.lock().map(|s| s.clone()).unwrap_or_default();
-    let running = rt.bot_stop.lock().map(|s| s.is_some()).unwrap_or(false);
-    json!({
-        "status": status,
-        "running": running,
-        "token_set": !cfg_s(st, "discord_bot_token").is_empty(),
-        "autostart": cfg_b(st, "discord_bot_autostart", false),
-        "allowed_users": cfg_s(st, "discord_bot_allowed_users"),
-        "allowed_guilds": cfg_s(st, "discord_bot_allowed_guilds"),
-        "commands": ["/translate", "/extract", "/models", "/settings", "/help"],
-    })
-}
-
-async fn discord_get(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(r) = deny(&st, &headers) {
-        return r;
-    }
-    Json(discord_payload(&st)).into_response()
-}
-
-#[derive(Deserialize, Default)]
-struct DiscordSettingsBody {
-    #[serde(default)]
-    token: Option<String>,
-    #[serde(default)]
-    autostart: Option<bool>,
-    #[serde(default)]
-    allowed_users: Option<String>,
-    #[serde(default)]
-    allowed_guilds: Option<String>,
-}
-
-async fn discord_settings(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<DiscordSettingsBody>) -> Response {
-    if let Some(r) = deny(&st, &headers) {
-        return r;
-    }
-    if let Some(t) = body.token {
-        if !t.starts_with(glossarion_core::config::SECRET_MASK) {
-            cfg_set(&st, vec![("discord_bot_token", json!(t.trim()))]);
-        }
-    }
-    if let Some(a) = body.autostart {
-        cfg_set(&st, vec![("discord_bot_autostart", json!(a))]);
-    }
-    if let Some(u) = body.allowed_users {
-        let ids: Vec<String> = { let mut v: Vec<String> = BotConfig::parse_ids(&u).into_iter().collect(); v.sort(); v };
-        cfg_set(&st, vec![("discord_bot_allowed_users", json!(ids.join(", ")))]);
-    }
-    if let Some(g) = body.allowed_guilds {
-        let ids: Vec<String> = { let mut v: Vec<String> = BotConfig::parse_ids(&g).into_iter().collect(); v.sort(); v };
-        cfg_set(&st, vec![("discord_bot_allowed_guilds", json!(ids.join(", ")))]);
-    }
-    Json(discord_payload(&st)).into_response()
-}
-
-async fn discord_start(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(r) = deny(&st, &headers) {
-        return r;
-    }
-    if let Err(e) = start_bot(&st) {
-        return bad(e);
-    }
-    Json(discord_payload(&st)).into_response()
-}
-
-async fn discord_stop(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(r) = deny(&st, &headers) {
-        return r;
-    }
-    let rt = runtime(&st);
-    if let Ok(slot) = rt.bot_stop.lock() {
-        if let Some(tx) = slot.as_ref() {
-            let _ = tx.send(true);
-        }
-    }
-    Json(discord_payload(&st)).into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1566,20 +1236,5 @@ mod tests {
         assert_eq!(public["can_delete"], json!(true));
         let none = public_link(&json!({ "id": "2", "delete_handle": null }));
         assert_eq!(none["can_delete"], json!(false));
-    }
-
-    #[test]
-    fn zip_folder_skips_hidden_and_temp_files() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.html"), b"a").unwrap();
-        std::fs::write(dir.path().join(".hidden"), b"h").unwrap();
-        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
-        std::fs::write(dir.path().join("sub").join("b.html"), b"b").unwrap();
-        std::fs::write(dir.path().join("x.tmp"), b"t").unwrap();
-        let bytes = zip_folder(dir.path()).unwrap();
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
-        let mut names: Vec<String> = (0..archive.len()).map(|i| archive.by_index(i).unwrap().name().to_string()).collect();
-        names.sort();
-        assert_eq!(names, vec!["a.html", "sub/b.html"]);
     }
 }

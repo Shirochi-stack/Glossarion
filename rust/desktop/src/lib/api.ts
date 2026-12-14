@@ -1181,7 +1181,7 @@ export class Api {
       method: "DELETE",
     });
 
-  // Share hosting, Google Drive sync, read-aloud and the Discord bot (engine/crates/glossarion-server/src/extras.rs)
+  // Share hosting, Google Drive sync and read-aloud (engine/crates/glossarion-server/src/extras.rs)
   /** Open a sharing-service link in the browser (the engine only accepts https links on those hosts). */
   openLink = (url: string) =>
     this.request<{ ok: boolean }>("/api/extras/open", { method: "POST", body: JSON.stringify({ url }) });
@@ -1235,12 +1235,6 @@ export class Api {
     }
     return res.blob();
   };
-
-  discordState = () => this.request<DiscordState>("/api/extras/discord");
-  discordSettings = (body: Partial<{ token: string; autostart: boolean; allowed_users: string; allowed_guilds: string }>) =>
-    this.request<DiscordState>("/api/extras/discord/settings", { method: "POST", body: JSON.stringify(body) });
-  discordStart = () => this.request<DiscordState>("/api/extras/discord/start", { method: "POST", body: "{}" });
-  discordStop = () => this.request<DiscordState>("/api/extras/discord/stop", { method: "POST", body: "{}" });
 }
 
 export interface ShareProvider {
@@ -1325,13 +1319,4 @@ export interface TtsState {
   speeds: number[];
   provider_choices: string[];
   pool_enabled: boolean;
-}
-export interface DiscordState {
-  status: { state: string; message: string; bot_name: string; commands_run: number };
-  running: boolean;
-  token_set: boolean;
-  autostart: boolean;
-  allowed_users: string;
-  allowed_guilds: string;
-  commands: string[];
 }

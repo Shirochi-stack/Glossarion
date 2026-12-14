@@ -1,9 +1,9 @@
-// Google Drive sync, "Share file via link" hosting and the Discord bot (Settings > General > Library & Tools).
+// Google Drive sync and "Share file via link" hosting (Settings > General > Library & Tools).
 // The engine side lives in engine/crates/glossarion-extras and glossarion-server/src/extras.rs.
 import { useCallback, useEffect, useState } from "react";
-import { Cloud, ExternalLink, Link2, MessageSquare, Trash2 } from "lucide-react";
+import { Cloud, ExternalLink, Link2, Trash2 } from "lucide-react";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
-import type { DiscordState, DriveState, ShareConsent, ShareState } from "../../lib/api";
+import type { DriveState, ShareConsent, ShareState } from "../../lib/api";
 import { useWorkspace } from "../../state/workspace";
 
 const inputCls =
@@ -34,7 +34,6 @@ export function CloudSharingPanel() {
   const books = useWorkspace((s) => s.books);
   const [drive, setDrive] = useState<DriveState | null>(null);
   const [share, setShare] = useState<ShareState | null>(null);
-  const [discord, setDiscord] = useState<DiscordState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -45,17 +44,15 @@ export function CloudSharingPanel() {
   const [pasteLink, setPasteLink] = useState("");
   const [pixelKey, setPixelKey] = useState("");
   const [ownSecret, setOwnSecret] = useState("");
-  const [botToken, setBotToken] = useState("");
 
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
 
   const load = useCallback(async () => {
     if (!api) return;
     try {
-      const [d, s, b] = await Promise.all([api.driveState(), api.shareState(), api.discordState()]);
+      const [d, s] = await Promise.all([api.driveState(), api.shareState()]);
       setDrive(d);
       setShare(s);
-      setDiscord(b);
     } catch (e) {
       fail(e);
     }
@@ -69,13 +66,6 @@ export function CloudSharingPanel() {
     const t = setInterval(() => { void api.driveState().then(setDrive).catch(() => undefined); }, 1500);
     return () => clearInterval(t);
   }, [api, drive?.signin.phase]);
-
-  // The bot connects in the background: poll its state while it is starting or online.
-  useEffect(() => {
-    if (!api || !discord?.running) return;
-    const t = setInterval(() => { void api.discordState().then(setDiscord).catch(() => undefined); }, 3000);
-    return () => clearInterval(t);
-  }, [api, discord?.running]);
 
   const run = async (name: string, fn: () => Promise<void>) => {
     setBusy(name);
@@ -249,38 +239,6 @@ export function CloudSharingPanel() {
                 ))}
               </ul>
             )}
-          </div>
-        )}
-      </section>
-
-      <section className="surface-card rounded-[12px] p-5">
-        <h3 className="flex items-center gap-2 text-[14px] font-semibold text-fg"><MessageSquare size={15} className="text-accent" />Discord bot</h3>
-        <p className="mt-0.5 text-[12px] text-muted">Runs inside this app: <span className="font-mono">/translate</span> and <span className="font-mono">/extract</span> take an uploaded file and use your saved settings.</p>
-        {discord && (
-          <div className="mt-3">
-            <Row label="Status" hint={discord.status.message || undefined}>
-              <span className="text-[12.5px] font-medium text-fg">{discord.status.state}{discord.status.bot_name ? ` (${discord.status.bot_name})` : ""}</span>
-              {discord.running ? (
-                <button className={btnCls} disabled={!!busy} onClick={() => void run("bot-stop", async () => setDiscord(await api!.discordStop()))}>Stop</button>
-              ) : (
-                <button className={btnCls} disabled={!!busy || !discord.token_set} onClick={() => void run("bot-start", async () => setDiscord(await api!.discordStart()))}>Start</button>
-              )}
-            </Row>
-            <Row label="Bot token" hint={discord.token_set ? "A token is saved." : "From the Discord developer portal."}>
-              <input className={`${inputCls} w-[240px]`} type="password" value={botToken} aria-label="Discord bot token" placeholder="Bot token" onChange={(e) => setBotToken(e.target.value)} />
-              <button className={btnCls} disabled={!!busy || !botToken} onClick={() => void run("bot-token", async () => { setDiscord(await api!.discordSettings({ token: botToken })); setBotToken(""); })}>Save</button>
-            </Row>
-            <Row label="Start with the app">
-              <Toggle label="Start the bot with the app" checked={discord.autostart} onChange={(v) => void run("bot-auto", async () => setDiscord(await api!.discordSettings({ autostart: v })))} />
-            </Row>
-            <Row label="Allowed user IDs" hint="Comma separated. Leave both lists empty to refuse every command.">
-              <input className={`${inputCls} w-[240px]`} defaultValue={discord.allowed_users} aria-label="Allowed user IDs"
-                onBlur={(e) => void run("bot-users", async () => setDiscord(await api!.discordSettings({ allowed_users: e.target.value })))} />
-            </Row>
-            <Row label="Allowed server IDs">
-              <input className={`${inputCls} w-[240px]`} defaultValue={discord.allowed_guilds} aria-label="Allowed server IDs"
-                onBlur={(e) => void run("bot-guilds", async () => setDiscord(await api!.discordSettings({ allowed_guilds: e.target.value })))} />
-            </Row>
           </div>
         )}
       </section>

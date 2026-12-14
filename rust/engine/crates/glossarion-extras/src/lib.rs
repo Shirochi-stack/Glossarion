@@ -3,11 +3,9 @@
 //! - [`share`] and [`send`]: "Share file via link" uploads (Litterbox, Gofile, pixeldrain, Send, transfer.it).
 //! - [`drive`]: Google Drive sign-in and library sync.
 //! - [`tts`]: text-to-speech for the EPUB reader's read-aloud.
-//! - [`discord`]: the Discord bot.
 //!
 //! The crate holds no settings and no state: `glossarion-server` reads and stores them.
 
-pub mod discord;
 pub mod drive;
 pub mod send;
 pub mod share;
