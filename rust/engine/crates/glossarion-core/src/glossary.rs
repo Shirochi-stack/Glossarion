@@ -835,54 +835,28 @@ pub struct GlossaryRefinementProgress {
 
 const NO_ALIASES: &[String] = &[];
 
-/// "Enable Automatic Backups Before Modifications" (`glossary_auto_backup`, default on): copy the
-/// book's `glossary.json` to `Backups/glossary_<operation>_<YYYYMMDD_HHMMSS>.json` before an
-/// editor operation changes it, keeping the newest `glossary_max_backups` (50) automatic ones.
+/// "Enable Automatic Backups Before Modifications" (`glossary_auto_backup`, default on): before an
+/// editor operation changes the book's glossary, write its entries to
+/// `Backups/glossary_<operation>_<YYYYMMDD_HHMMSS>.json` next to the book's `glossary.csv`, keeping
+/// the newest `glossary_max_backups` automatic ones (`glossary_files::create_glossary_backup`).
 /// Returns the backup written, if any.
 pub fn auto_backup_glossary_file(
-    cfg: &crate::config::ConfigStore,
+    store: &GlossaryStore,
+    book_id: &str,
     output_folder: &Path,
     operation: &str,
 ) -> Option<std::path::PathBuf> {
-    if !cfg.get_bool_any(&["glossary_auto_backup"], true) {
-        return None;
+    let terms = store.list(book_id).ok()?;
+    let data = crate::glossary_files::entries_data(&terms);
+    match crate::glossary_files::create_glossary_backup(
+        &store.settings(),
+        &output_folder.join("glossary.csv"),
+        &data,
+        operation,
+    ) {
+        Ok(crate::glossary_files::BackupOutcome::Written(path, _)) => Some(path),
+        _ => None,
     }
-    let src = output_folder.join("glossary.json");
-    let data = std::fs::read(&src).ok().filter(|d| !d.is_empty())?;
-    let dir = output_folder.join("Backups");
-    std::fs::create_dir_all(&dir).ok()?;
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let path = dir.join(format!("glossary_{operation}_{stamp}.json"));
-    std::fs::write(&path, data).ok()?;
-    let limit = cfg.get_u64_any(&["glossary_max_backups"], 50) as usize;
-    if limit > 0 {
-        // Automatic backups only (a manual one is `glossary_manual_<stamp>.json`), oldest first by
-        // the time in the name.
-        let mut autos: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.flatten()
-                    .filter_map(|e| {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        let rest = name.strip_prefix("glossary_")?.strip_suffix(".json")?;
-                        if rest.len() < 16 || !rest.is_char_boundary(rest.len() - 16) {
-                            return None;
-                        }
-                        let (op, ts) = rest.split_at(rest.len() - 16);
-                        if op.is_empty() || op == "manual" || !ts.starts_with('_') {
-                            return None;
-                        }
-                        Some((ts.to_string(), e.path()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        autos.sort();
-        while autos.len() > limit {
-            let (_, old) = autos.remove(0);
-            let _ = std::fs::remove_file(old);
-        }
-    }
-    Some(path)
 }
 
 /// The glossary extension file's entries (CSV / JSON, or a TXT / MD list), cached by path and
@@ -900,6 +874,17 @@ pub fn load_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
             return terms.clone();
         }
     }
+    let terms = read_extension_terms(path);
+    cache
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), (stamp, terms.clone()));
+    terms
+}
+
+/// [`load_extension_terms`] without the cache: for a file rewritten within one timestamp tick
+/// (the unified glossary), where a cached copy could be stale.
+pub fn read_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -929,10 +914,6 @@ pub fn load_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
             first_chapter: String::new(),
         })
         .collect();
-    cache
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), (stamp, terms.clone()));
     terms
 }
 
@@ -1102,6 +1083,19 @@ impl GlossaryStore {
     /// detection, the glossary extension) apply wherever the glossary is used.
     pub fn settings(&self) -> crate::config::ConfigStore {
         crate::config::ConfigStore::new(self.db.clone())
+    }
+
+    /// Every book that has glossary entries (the unified glossary's inputs).
+    pub fn book_ids(&self) -> Result<Vec<String>> {
+        self.db.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT book_id FROM glossary_terms ORDER BY book_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(rows)
+        })
     }
 
     pub fn list(&self, book_id: &str) -> Result<Vec<GlossaryTerm>> {
@@ -1718,6 +1712,39 @@ impl GlossaryStore {
         self.select_terms(&terms, source_html, &settings).0
     }
 
+    /// The unified glossary's entries that match this text (`unified_glossary.prompt_terms`).
+    pub fn unified_matches(&self, book_id: &str, source_html: &str) -> Vec<GlossaryMatchResult> {
+        let cfg = self.settings();
+        if !crate::unified_glossary::enabled(&cfg) {
+            return Vec::new();
+        }
+        let mut sent: HashSet<String> = self
+            .list(book_id)
+            .unwrap_or_default()
+            .iter()
+            .map(|t| t.source.trim().to_lowercase())
+            .collect();
+        if cfg.get_bool_any(&["add_additional_glossary"], false) {
+            if let Some(path) = cfg
+                .get_str("additional_glossary_path")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                sent.extend(
+                    load_extension_terms(Path::new(&path))
+                        .iter()
+                        .map(|t| t.source.trim().to_lowercase()),
+                );
+            }
+        }
+        let terms = crate::unified_glossary::prompt_terms(&cfg, self, book_id, &sent);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let settings = crate::glossary_rules::CompressionSettings::from_config(&cfg);
+        self.select_terms(&terms, source_html, &settings).0
+    }
+
     /// Legacy-compatible convenience wrapper returning matched terms.
     pub fn terms_for_text(&self, book_id: &str, source_text: &str) -> Result<Vec<GlossaryTerm>> {
         let (matched, _, _) = self.match_terms_for_text(book_id, source_text, true)?;
@@ -1741,6 +1768,9 @@ impl GlossaryStore {
         // same compression settings, without the raw names the book's glossary already has.
         let ext = self.extension_matches(book_id, source_html);
         matched.extend(ext);
+        // "Enable Unified Glossary": the cross-novel glossary is sent after the book's glossary and
+        // the extension, without the raw names those already carry.
+        matched.extend(self.unified_matches(book_id, source_html));
         let matched_count = matched.len();
         if matched.is_empty() {
             return Ok(GlossaryInjection {
@@ -3279,13 +3309,17 @@ mod tests {
     }
 
     #[test]
-    fn auto_backup_copies_glossary_json_unless_disabled() {
+    fn auto_backup_writes_the_book_entries_unless_disabled() {
         let tmp = tempfile::tempdir().unwrap();
         let store = GlossaryStore::new(Db::open_in_memory().unwrap());
-        let cfg = store.settings();
-        assert!(auto_backup_glossary_file(&cfg, tmp.path(), "before_clean").is_none());
-        std::fs::write(tmp.path().join("glossary.json"), "[]").unwrap();
-        let made = auto_backup_glossary_file(&cfg, tmp.path(), "before_clean").unwrap();
+        assert!(auto_backup_glossary_file(&store, "b1", tmp.path(), "before_clean").is_none());
+        store
+            .upsert_or_merge("b1", &term("린", "Lin", "character"), "c1", 0.9)
+            .unwrap();
+        let made = auto_backup_glossary_file(&store, "b1", tmp.path(), "before_clean").unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&made).unwrap()).unwrap();
+        assert_eq!(saved[0]["raw_name"], "린");
         let name = made.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.starts_with("glossary_before_clean_") && name.ends_with(".json"));
         // Pruned to the limit, manual backups left alone.
@@ -3293,7 +3327,7 @@ mod tests {
         std::fs::write(dir.join("glossary_manual_20200101_000000.json"), "[]").unwrap();
         std::fs::write(dir.join("glossary_before_save_20200101_000000.json"), "[]").unwrap();
         set(&store, &[("glossary_max_backups", serde_json::json!(1))]);
-        auto_backup_glossary_file(&store.settings(), tmp.path(), "before_delete_2").unwrap();
+        auto_backup_glossary_file(&store, "b1", tmp.path(), "before_delete_2").unwrap();
         let mut names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -3304,7 +3338,7 @@ mod tests {
         assert!(names.iter().any(|n| n.starts_with("glossary_manual_")));
         assert!(names.iter().any(|n| n.starts_with("glossary_before_delete_2_")));
         set(&store, &[("glossary_auto_backup", serde_json::json!(false))]);
-        assert!(auto_backup_glossary_file(&store.settings(), tmp.path(), "before_save").is_none());
+        assert!(auto_backup_glossary_file(&store, "b1", tmp.path(), "before_save").is_none());
     }
 
     fn g2_term(cat: &str, src: &str, tr: &str, gender: &str) -> NewGlossaryTerm {

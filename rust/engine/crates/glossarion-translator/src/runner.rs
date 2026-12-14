@@ -824,6 +824,25 @@ impl JobEngine {
             .to_ascii_lowercase();
         let no_glossary = auto_glossary_mode == "no_glossary";
         let is_single_pass = auto_glossary_mode == "single_pass";
+
+        // The glossary the user loaded for this file, or the one Auto-Mapping finds in a Glossary
+        // folder (manual_glossary_map / append_glossary_auto_load / manual_glossary_path).
+        crate::glossary_files::apply_run_glossary(
+            &self.config,
+            &self.glossary,
+            &self.bus,
+            job_id,
+            &book,
+            &auto_glossary_mode,
+        );
+        // Non-extracting modes fold the book into the unified glossary at the start of the run
+        // (Balanced / Full / Minimal do it inside the extraction).
+        let extraction_merges = !translate_only
+            && !options.skip_glossary_extract
+            && matches!(auto_glossary_mode.as_str(), "minimal" | "balanced" | "full");
+        if !no_glossary && !extraction_merges {
+            crate::glossary_engine::sync_unified_glossary(&self.config, &self.glossary, &self.bus, job_id, &book, "start");
+        }
         let multipass_enabled = !translate_only
             && !options.skip_multipass
             && (self
@@ -1168,6 +1187,12 @@ impl JobEngine {
             soft_stop,
         )
         .await?;
+
+        // Single Pass builds its glossary while translating: it joins the unified glossary at the
+        // end of translation.
+        if is_single_pass {
+            crate::glossary_engine::sync_unified_glossary(&self.config, &self.glossary, &self.bus, job_id, &book, "end");
+        }
 
         if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
             return Ok(());
@@ -5099,6 +5124,83 @@ impl JobEngine {
                     Err(e) => Err(e),
                 }
             };
+            engine.finish_job(&job_id, res);
+        });
+        Ok(info)
+    }
+
+    /// Parallel EPUB Glossary: extract the glossary of `book_id` (the raw EPUB's book) from the
+    /// wrapped raw / translated pairs (`chapters`, see `parallel_epub::write_pair_documents`) with the
+    /// pair's system prompt.
+    pub fn submit_parallel_epub_glossary_job(
+        &self,
+        book_id_or_path: String,
+        chapters: Vec<glossarion_core::progress::ChapterProgress>,
+        system_prompt: String,
+    ) -> Result<JobInfo> {
+        let book = self
+            .db
+            .get_book(&book_id_or_path)?
+            .ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        let job_id = Uuid::new_v4().to_string();
+        let info = JobInfo {
+            id: job_id.clone(),
+            kind: "glossary".into(),
+            state: "running".into(),
+            phase: "Extracting Glossary (Parallel EPUB)".into(),
+            inputs: vec![book.source_path.clone()],
+            progress: JobProgress {
+                completed: 0,
+                total: chapters.len(),
+                failed: 0,
+                percent: 0.0,
+                eta_seconds: None,
+            },
+            started: Utc::now().timestamp_millis() as f64 / 1000.0,
+            finished: None,
+            error: None,
+            outputs: Vec::new(),
+            question: None,
+        };
+        let (cancel, soft_stop, _) = self.register_run(info.clone())?;
+        let engine = self.clone();
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            let mode = glossarion_core::glossary_rules::auto_glossary_mode(&engine.config)
+                .filter(|m| matches!(m.as_str(), "minimal" | "balanced" | "full"))
+                .unwrap_or_else(|| "balanced".into());
+            let res = crate::glossary_engine::run_glossary_extraction_with_prompt(
+                &engine.config,
+                &engine.glossary,
+                &engine.providers,
+                &engine.bus,
+                &jid,
+                &book,
+                &chapters,
+                &mode,
+                Some(system_prompt.as_str()),
+                &cancel,
+                &soft_stop,
+                |done, total| {
+                    let pct = if total > 0 {
+                        ((done as f64 / total as f64) * 1000.0).round() / 10.0
+                    } else {
+                        100.0
+                    };
+                    engine.update_job_progress(
+                        &jid,
+                        JobProgress {
+                            completed: done,
+                            total,
+                            failed: 0,
+                            percent: pct,
+                            eta_seconds: None,
+                        },
+                    );
+                },
+            )
+            .await
+            .map(|_| ());
             engine.finish_job(&job_id, res);
         });
         Ok(info)

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
-import { Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
+import { Archive, Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
 import { Modal } from "../../components/Modal";
 import type { GlossaryData, GlossaryRow } from "../../lib/api";
@@ -12,6 +12,7 @@ import { useSettings } from "../../state/settings";
 import { glossaryRowHeight, glossaryTreeFontPx, zoomGlossaryTreeFont } from "./treeFont";
 import { useWorkspace } from "../../state/workspace";
 import { GlossaryHistoryModal } from "./GlossaryHistoryModal";
+import { GlossaryFilesModal } from "./GlossaryFilesModal";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
 
 const CATEGORY_PALETTE = [
@@ -52,7 +53,7 @@ function badgeClass(category: string): string {
 
 export function GlossaryWorkspace() {
   const {
-    api, activeBookPath, currentJob, glossaryVersion,
+    api, activeBookPath, books, currentJob, glossaryVersion,
     glossaryProfiles, glossaryProfileItems, glossaryBucket, activeGlossaryProfile, glossaryPromptText,
     switchGlossaryProfile, saveGlossaryProfile, deleteGlossaryProfile,
     runJob, importPathsDirect, importDroppedFiles, setWorkspace,
@@ -60,6 +61,7 @@ export function GlossaryWorkspace() {
     useShallow((s) => ({
       api: s.api,
       activeBookPath: s.activeBookPath,
+      books: s.books,
       currentJob: s.currentJob,
       glossaryVersion: s.glossaryVersion,
       glossaryProfiles: s.glossaryProfiles,
@@ -81,6 +83,9 @@ export function GlossaryWorkspace() {
   const [forceRefine, setForceRefine] = useState(false);
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
+  const activeBook = books.find((b) => b.path === activeBookPath || b.id === activeBookPath);
+  const activeBookSource = activeBook?.source_path || activeBook?.path || undefined;
   const [relationsOpen, setRelationsOpen] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const toolsBtnRef = useRef<HTMLButtonElement>(null);
@@ -703,6 +708,17 @@ export function GlossaryWorkspace() {
                   {diffTrackingEnabled ? "On" : "Off"}
                 </span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setToolsMenuOpen(false);
+                  setFilesOpen(true);
+                }}
+                className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
+              >
+                <Archive size={13} className="text-accent" />
+                <span>Glossary Files…</span>
+              </button>
             </div>,
             document.body,
           )}
@@ -1088,6 +1104,16 @@ export function GlossaryWorkspace() {
           api={api}
           bookRef={activeBookPath || data?.path || ""}
           onClose={() => setRelationsOpen(false)}
+        />
+      )}
+
+      {filesOpen && api && (
+        <GlossaryFilesModal
+          api={api}
+          bookRef={activeBookPath || data?.path || undefined}
+          bookSource={activeBookSource}
+          onClose={() => setFilesOpen(false)}
+          onGlossaryChanged={(next) => (next ? setData(next) : void loadGlossary())}
         />
       )}
 

@@ -842,6 +842,87 @@ export interface TorchStatus {
   progress: MangaDepsProgress;
 }
 
+export interface GlossaryBackupRow {
+  path: string;
+  name: string;
+  kind: "manual" | "auto" | "other" | string;
+  operation: string;
+  label: string;
+  time: number;
+  size: number;
+}
+
+export interface GlossaryBackupsView {
+  book_id: string;
+  glossary_path: string;
+  backup_dir: string;
+  rows: GlossaryBackupRow[];
+  manual: number;
+  auto: number;
+  max_backups: number;
+  max_manual_backups: number;
+  created?: string;
+  restored?: number;
+  glossary?: GlossaryData;
+}
+
+export interface GlossaryMappingPreview {
+  mode: string;
+  auto_load: boolean;
+  fuzzy: boolean;
+  search_dirs: string[];
+  source: string;
+  glossary: string | null;
+  origin: "manual" | "auto-mapped" | null;
+  fuzzy_pct: number | null;
+}
+
+export interface UnifiedGlossaryStatus {
+  enabled: boolean;
+  shared_dir: string | null;
+  location: string;
+  folder_key: string;
+  books: number;
+  folders: Array<{ key: string; path: string; entries: number }>;
+  log?: string[];
+}
+
+export interface ParallelEpubSettings {
+  profiles: Record<string, string>;
+  active_profile: string;
+  default_profile: string;
+  default_system_prompt: string;
+  wrapper_prompt: string;
+  default_wrapper_prompt: string;
+  last_raw_epub: string;
+  last_translated_epub: string;
+  selection: unknown;
+}
+
+export interface ParallelEpubDoc {
+  filename: string;
+  chars: number;
+  preview: string;
+  special: boolean;
+}
+
+export interface ParallelEpubLoad {
+  raw_path: string;
+  translated_path: string;
+  raw: ParallelEpubDoc[];
+  translated: ParallelEpubDoc[];
+  raw_error: string;
+  translated_error: string;
+  auto_mapping: Array<{ raw_index: number; translated_index: number | null; strategy: string; auto_offset: number }>;
+  saved: null | {
+    pairs: Array<[number, number]>;
+    skipped: number;
+    wrapper_prompt: string;
+    system_prompt: string;
+    profile_name: string;
+  };
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -1159,6 +1240,45 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ ...(book ? { book } : {}) }),
     });
+
+  glossaryBackups = (book?: string) =>
+    this.request<GlossaryBackupsView>(`/api/glossary/backups?${new URLSearchParams(book ? { book } : {}).toString()}`);
+  createGlossaryBackup = (book?: string) =>
+    this.request<GlossaryBackupsView>("/api/glossary/backups/create", {
+      method: "POST",
+      body: JSON.stringify({ book: book ?? "" }),
+    });
+  restoreGlossaryBackup = (path: string, book?: string) =>
+    this.request<GlossaryBackupsView>("/api/glossary/backups/restore", {
+      method: "POST",
+      body: JSON.stringify({ book: book ?? "", path }),
+    });
+  glossaryMapping = (book?: string) =>
+    this.request<GlossaryMappingPreview>(`/api/glossary/mapping?${new URLSearchParams(book ? { book } : {}).toString()}`);
+  unifiedGlossary = () => this.request<UnifiedGlossaryStatus>("/api/glossary/unified");
+  rebuildUnifiedGlossary = () =>
+    this.request<UnifiedGlossaryStatus>("/api/glossary/unified/rebuild", { method: "POST", body: "{}" });
+  parallelEpubSettings = () => this.request<ParallelEpubSettings>("/api/glossary/parallel-epub");
+  loadParallelEpub = (raw_path: string, translated_path: string) =>
+    this.request<ParallelEpubLoad>("/api/glossary/parallel-epub/load", {
+      method: "POST",
+      body: JSON.stringify({ raw_path, translated_path }),
+    });
+  runParallelEpub = (payload: {
+    raw_path: string;
+    translated_path: string;
+    mapping: Array<[number, number]>;
+    wrapper_prompt: string;
+    system_prompt: string;
+    profile_name: string;
+    profiles?: Record<string, string>;
+  }) =>
+    this.request<{ job: JobInfo; book_id: string; pairs: number }>("/api/glossary/parallel-epub/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  clearParallelEpub = () =>
+    this.request<ParallelEpubSettings>("/api/glossary/parallel-epub/clear", { method: "POST", body: "{}" });
 
   library = () => this.request<{ books: BookCard[]; library_dir: string }>("/api/library");
   deleteBook = (bookId: string) =>

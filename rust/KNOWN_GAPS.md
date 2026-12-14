@@ -90,32 +90,19 @@ What the 74 are, in short:
 |---|---|---|---|
 | Vision OCR Source Prepass | `vision_ocr_source_prepass` | * Vision OCR Source Prepass; env `VISION_OCR_SOURCE_PREPASS` | `run_env.py` |
 
-#### Extraction & Parsing > Glossary (22)
+#### Extraction & Parsing > Glossary (9)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
 | Bias | `glossary_gender_tracking_bias` | No Bias: suppress a gender variant when it appears at or below the rare-flip percentage. | `glossary_document.py`, `metadata_batch_translator.py` |
-| Combine All Languages | `unified_glossary_combine_all_languages` | Put every source language into one glossary_unified.csv instead of one per language. | `app.py`, `async_batch_core.py` |
 | Dynamic Limit Expansion | `glossary_include_all_characters` | Dynamic Limit Expansion: - Adds one sentence per detected character on top of 'Max sentences'. | `app.py`, `run_env.py` |
-| Enable Unified Glossary | `enable_unified_glossary` | Merge every book's glossary into one deduplicated glossary_unified.csv per language (Glossary/Unified Glossary/-/) and send it alongside the main g... | `app.py`, `async_batch_core.py` |
-| Fuzzy Auto-Mapping | `fuzzy_auto_mapping` | When enabled, auto-mapping will match files with similar names (e.g. | `settings_rules.py`, `GlossaryManager_GUI.py` |
-| Generate Unified Glossary | `generate_unified_glossary` | Rebuild the unified glossary from every book folder under Glossary/ at the start of the next glossary run, reading the files in parallel (Parallel... | `app.py`, `async_batch_core.py` |
 | Glossary Context Window | `glossary_context_window` | * Extraction Settings: Glossary Context Window | `discord_bot.py`, `GlossaryManager_GUI.py` |
 | Glossary Max Sentences | `glossary_max_sentences` | * Extraction Settings: Glossary Max Sentences; env `GLOSSARY_MAX_SENTENCES` | `app.py`, `run_env.py` |
 | Glossary Max Text Size | `glossary_max_text_size` | * Extraction Settings: Glossary Max Text Size; env `GLOSSARY_MAX_TEXT_SIZE` | `app.py`, `discord_bot.py` |
 | Ignore Rare Gender Flips | `glossary_gender_noise_threshold` | * Ignore Rare Gender Flips; env `GLOSSARY_GENDER_NOISE_THRESHOLD` | `glossary_document.py`, `metadata_batch_translator.py` |
 | Include Description Column | `include_description` | Add a description/context field to each glossary entry. | `discord_bot.py`, `run_env.py` |
-| Manual Backups to Keep | `glossary_max_manual_backups` | * Manual Backups to Keep | `glossary_files.py`, `GlossaryManager_GUI.py` |
-| Manual Glossary Path | `manual_glossary_path` | * Manual Glossary Path | `async_batch_core.py`, `direct_text_store.py` |
 | Manual Glossary Prompt | `manual_glossary_prompt` | * Manual Glossary Prompt; env `GLOSSARY_SYSTEM_PROMPT` | `app.py`, `discord_bot.py` |
-| Parallel EPUB Glossary Active Profile | `parallel_epub_glossary_active_profile` | * Parallel EPUB Glossary Active Profile | `parallel_epub_core.py` |
-| Parallel EPUB Glossary Profiles (not shown) | `parallel_epub_glossary_profiles` | * Parallel EPUB Glossary Profiles | `parallel_epub_core.py` |
-| Parallel EPUB Glossary Wrapper Prompt | `parallel_epub_glossary_wrapper_prompt` | * Parallel EPUB Glossary Wrapper Prompt | `parallel_epub_core.py`, `parallel_epub_glossary.py` |
-| Parallel EPUB Pair Selection | `parallel_epub_pair_selection` | * Parallel EPUB Pair Selection | `parallel_epub_core.py`, `translator_gui.py` |
-| Save Glossary Backup in Output | `save_glossary_in_output` | Also save duplicate glossary files in the current output/source folder. | `app.py`, `discord_bot.py` |
-| Similarity | `fuzzy_auto_mapping_threshold` | * Similarity; env `FUZZY_AUTO_MAPPING_THRESHOLD` | `settings_rules.py`, `GlossaryManager_GUI.py` |
 | Smart Filtering (Off: Send the Full Text) | `glossary_use_smart_filter` | Bypass all text filtering and send the entire novel to the extractor. | `run_env.py`, `GlossaryManager_GUI.py` |
-| Unified Glossary Source Language | `unified_glossary_source_language` | * Unified Glossary Source Language; env `UNIFIED_GLOSSARY_SOURCE_LANGUAGE` | `app.py`, `async_batch_core.py` |
 
 #### Extraction & Parsing > QA Scanner (4)
 

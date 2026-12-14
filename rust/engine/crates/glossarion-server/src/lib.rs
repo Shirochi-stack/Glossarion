@@ -1,6 +1,7 @@
 mod book_review;
 mod console_echo;
 mod extras;
+mod glossary_files_routes;
 mod parity;
 mod payload_images;
 mod relations_view;
@@ -150,6 +151,9 @@ pub struct AppState {
 impl AppState {
     pub fn open(data_dir: impl AsRef<Path>, token: String) -> Result<Self> {
         let paths = EnginePaths::new(data_dir)?;
+        // The shared Glossary/ folder (auto-mapping, the unified glossary) lives in the app folder
+        // unless "Default Output Folder Override" is set.
+        glossarion_core::glossary_files::set_app_dir(paths.data_dir.clone());
         let db = Db::open(&paths.db_path)?;
         let config = ConfigStore::with_backups_dir(db.clone(), paths.backups_dir.clone());
         let bus = EventBus::with_persistence(
@@ -319,6 +323,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws/events", get(ws_handler));
 
     let router = parity::attach_parity_routes(router);
+    let router = glossary_files_routes::attach(router);
     // The dependency welcome screen's routes (runtime data downloads + its remembered answer)
     let router = runtime_deps::attach(router);
     extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(book_review::attach(router))))
@@ -2732,7 +2737,7 @@ async fn delete_glossary_entries(
     if let Some(ref dir) = out_dir {
         if !all_ids.is_empty() {
             let op = format!("before_delete_{}", all_ids.len());
-            let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, &op);
+            let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.glossary, &book_id, dir, &op);
         }
     }
     let _ = st.glossary.delete_many(&all_ids);
@@ -2791,7 +2796,7 @@ async fn replace_glossary_entries(
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
     if let Some(ref dir) = out_dir {
-        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_save");
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.glossary, &book_id, dir, "before_save");
     }
     match st.glossary.bulk_replace(
         &book_id,
@@ -2846,7 +2851,7 @@ async fn reset_glossary(
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
     if let (Some(dir), false) = (out_dir.as_deref(), body.progress_only) {
-        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_clean");
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.glossary, &book_id, dir, "before_clean");
     }
     match st
         .glossary
@@ -2893,7 +2898,7 @@ async fn deduplicate_glossary(
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
     if let Some(ref dir) = out_dir {
-        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_remove_dupes");
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.glossary, &book_id, dir, "before_remove_dupes");
     }
     let removed = st.glossary.deduplicate(&book_id).unwrap_or(0);
     if let Some(ref dir) = out_dir {
