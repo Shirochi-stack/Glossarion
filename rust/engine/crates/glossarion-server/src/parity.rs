@@ -1285,6 +1285,7 @@ fn build_qa_diff_with_opts(
     }
     let opts = glossarion_qa::QaScanOptions {
         strict_terms,
+        checks: Some(glossarion_translator::runner::qa_check_settings(&st.config)),
         ..Default::default()
     };
     glossarion_qa::analyze_chapter_diff(

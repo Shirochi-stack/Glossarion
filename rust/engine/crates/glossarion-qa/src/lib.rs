@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub mod ai_checks;
+pub mod checks;
 pub mod hunter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +113,9 @@ pub struct QaScanOptions {
     pub ai_hunter: hunter::AiHunterConfig,
     /// Custom mode settings (qa_scanner_settings.custom_mode_settings.*).
     pub custom: hunter::CustomModeSettings,
+    /// The QA scanner's toggled checks (qa_scanner_settings.check_*). None (internal callers
+    /// such as refinement) keeps the built-in paragraph AI-artifact check and runs none of them.
+    pub checks: Option<checks::QaCheckSettings>,
 }
 
 impl Default for QaScanOptions {
@@ -125,6 +129,7 @@ impl Default for QaScanOptions {
             quick_sample_size: 1000,
             ai_hunter: hunter::AiHunterConfig::default(),
             custom: hunter::CustomModeSettings::default(),
+            checks: None,
         }
     }
 }
@@ -1005,11 +1010,13 @@ pub fn analyze_chapter_diff(
         let para_num = r_idx + 1;
         let mut p_issues = Vec::new();
 
-        // 1. AI Artifacts / Refusals
+        // 1. AI Artifacts / Refusals. With the scanner's settings the AI artifact check is the
+        // Python one (`check_ai_artifacts`, step 6) instead.
         if matches!(
             opts.mode,
             QaScanMode::Quick | QaScanMode::Full | QaScanMode::AiHunter | QaScanMode::Custom
-        ) {
+        ) && opts.checks.is_none()
+        {
             if let Some(m) = ai_artifact_re().find(&tr) {
                 issue_seq += 1;
                 p_issues.push(QaIssue {
@@ -1262,6 +1269,41 @@ pub fn analyze_chapter_diff(
         }
     }
 
+    // 6. The scanner's toggled checks (AI artifacts, encoding, glossary leakage, HTML structure,
+    // all text in one header, custom tags, link targets), reported on the chapter as a whole.
+    if let Some(check_settings) = opts.checks.as_ref() {
+        if opts.mode != QaScanMode::GlossaryOnly {
+            let lower_path = trans_path.to_ascii_lowercase();
+            let html_file = lower_path.is_empty()
+                || [".html", ".xhtml", ".htm"].iter().any(|e| lower_path.ends_with(e));
+            let source = (!source_html.trim().is_empty()).then_some(source_html);
+            for found in checks::chapter_check_issues(
+                translated_html,
+                source,
+                check_settings,
+                opts.mode == QaScanMode::Quick,
+                html_file,
+            ) {
+                issue_seq += 1;
+                let token = if found.example.is_empty() { found.text.clone() } else { found.example };
+                let doc_issue = QaIssue {
+                    id: format!("{}-{issue_seq}", found.class),
+                    paragraph: 1,
+                    category: found.class.to_string(),
+                    label: found.text,
+                    token,
+                    expected: String::new(),
+                    severity: found.severity.to_string(),
+                    reason: String::new(),
+                };
+                all_issues.push(doc_issue.clone());
+                if let Some(first) = paragraphs.first_mut() {
+                    first.issues.push(doc_issue);
+                }
+            }
+        }
+    }
+
     QaDiffData {
         chapter_id: chapter_id.to_string(),
         trans_path: trans_path.to_string(),
@@ -1428,6 +1470,15 @@ pub fn scan_chapters(
         };
         let label = if opts.mode == QaScanMode::AiHunter { "AI Hunter" } else { "Custom scan" };
         for hit in hits {
+            if let Some(n) = hit.non_target_chars {
+                let msg = format!(
+                    "{label}: non-target language detected ({n} characters not in {}, threshold {})",
+                    opts.ai_hunter.resolved_target_language(),
+                    opts.ai_hunter.lang_threshold
+                );
+                push_chapter_issue(&mut reports[hit.index], "duplicate", msg);
+                continue;
+            }
             let msg = format!(
                 "Duplicate of {} ({label}: {:.0}% via {})",
                 inputs[hit.earlier].title,
@@ -2138,5 +2189,47 @@ mod mode_tests {
         let r_off = scan_chapters(&inputs, &[], &off);
         assert!(r_on.chapters[1].issue_classes.iter().any(|c| c == "duplicate"));
         assert!(!r_off.chapters[1].issue_classes.iter().any(|c| c == "duplicate"));
+    }
+
+    #[test]
+    fn scanner_settings_switch_the_toggled_checks_in_a_scan() {
+        let html = "<html><body><p>Sure, here is the translation:</p><h1>One</h1><p>He walked home.</p></body></html>";
+        let input = ChapterScanInput {
+            id: "1".into(),
+            title: "Chapter 1".into(),
+            output_file: "1.html".into(),
+            source_html: "<html><body><h1>One</h1><p>x</p></body></html>".into(),
+            translated_html: html.into(),
+        };
+        // Python default: AI artifact check off, so the paragraph check is off too.
+        let defaults = QaScanOptions { checks: Some(checks::QaCheckSettings::default()), ..Default::default() };
+        let r = scan_chapters(std::slice::from_ref(&input), &[], &defaults);
+        assert!(!r.chapters[0].issue_classes.iter().any(|c| c == "ai_artifact"), "{:?}", r.chapters[0].issues);
+        let mut on = checks::QaCheckSettings::default();
+        on.check_ai_artifacts = true;
+        let r = scan_chapters(
+            std::slice::from_ref(&input),
+            &[],
+            &QaScanOptions { checks: Some(on), ..Default::default() },
+        );
+        assert!(r.chapters[0].issues.iter().any(|i| i.contains("ai_artifact_leading_line")), "{:?}", r.chapters[0].issues);
+        // Internal callers without scanner settings keep the paragraph check.
+        let legacy = analyze_chapter_diff("1", "1.html", &input.source_html, html, &[], &QaScanOptions::default());
+        assert!(legacy.issues.iter().any(|i| i.category == "ai_artifact"));
+        // Header lost in the translation while the source had one: missing_header_tags.
+        let no_header = "<html><body><p>He walked home with a long sentence here.</p></body></html>";
+        let d = analyze_chapter_diff("1", "1.html", &input.source_html, no_header, &[], &defaults);
+        assert!(d.issues.iter().any(|i| i.label == "missing_header_tags"), "{:?}", d.issues);
+        let mut off = checks::QaCheckSettings::default();
+        off.check_missing_header_tags = false;
+        let d = analyze_chapter_diff(
+            "1",
+            "1.html",
+            &input.source_html,
+            no_header,
+            &[],
+            &QaScanOptions { checks: Some(off), ..Default::default() },
+        );
+        assert!(!d.issues.iter().any(|i| i.label == "missing_header_tags"));
     }
 }

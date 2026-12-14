@@ -142,7 +142,44 @@ pub struct AiHunterConfig {
     pub min_length_ratio: f64,
     pub lookback: usize,
     pub max_workers: usize,
+    /// `language_detection.*`: flag a chapter whose non-target-language letters reach
+    /// `lang_threshold` (`_check_non_target_language`).
+    pub lang_detection_enabled: bool,
+    pub target_language: String,
+    pub lang_threshold: usize,
+    /// `language_detection.languages.<name>`: the language codes of each language name. A target
+    /// language given as one of these codes counts as that language.
+    pub languages: Vec<(String, Vec<String>)>,
+    /// `retry_attempts`: how many times a chapter found to be a duplicate is translated again.
+    pub retry_attempts: usize,
+    /// `disable_temperature_change`: keep the temperature on duplicate retries.
+    pub disable_temperature_change: bool,
 }
+
+/// `language_detection.languages` defaults (`default_ai_hunter_config`).
+pub const DEFAULT_LANGUAGES: [(&str, &[&str]); 21] = [
+    ("english", &["en"]),
+    ("japanese", &["ja", "jp"]),
+    ("korean", &["ko", "kr"]),
+    ("chinese", &["zh", "zh-cn", "zh-tw"]),
+    ("spanish", &["es"]),
+    ("french", &["fr"]),
+    ("german", &["de"]),
+    ("russian", &["ru"]),
+    ("arabic", &["ar"]),
+    ("hindi", &["hi"]),
+    ("portuguese", &["pt"]),
+    ("italian", &["it"]),
+    ("dutch", &["nl"]),
+    ("thai", &["th"]),
+    ("vietnamese", &["vi"]),
+    ("turkish", &["tr"]),
+    ("polish", &["pl"]),
+    ("swedish", &["sv"]),
+    ("danish", &["da"]),
+    ("norwegian", &["no"]),
+    ("finnish", &["fi"]),
+];
 
 impl Default for AiHunterConfig {
     fn default() -> Self {
@@ -179,6 +216,15 @@ impl Default for AiHunterConfig {
             min_length_ratio: 0.7,
             lookback: 5,
             max_workers: 0,
+            lang_detection_enabled: false,
+            target_language: "english".into(),
+            lang_threshold: 500,
+            languages: DEFAULT_LANGUAGES
+                .iter()
+                .map(|(n, codes)| (n.to_string(), codes.iter().map(|c| c.to_string()).collect()))
+                .collect(),
+            retry_attempts: 6,
+            disable_temperature_change: false,
         }
     }
 }
@@ -264,7 +310,51 @@ impl AiHunterConfig {
         if let Some(v) = get("duplicate_lookback_chapters").as_ref().and_then(val_f64) {
             c.lookback = v.max(1.0) as usize;
         }
+        if let Some(v) = b("language_detection.enabled") {
+            c.lang_detection_enabled = v;
+        }
+        if let Some(Value::String(s)) = get("ai_hunter_config.language_detection.target_language") {
+            if !s.trim().is_empty() {
+                c.target_language = s.trim().to_string();
+            }
+        }
+        if let Some(v) = f("language_detection.threshold_characters") {
+            c.lang_threshold = v.max(0.0) as usize;
+        }
+        for (name, codes) in c.languages.iter_mut() {
+            match get(&format!("ai_hunter_config.language_detection.languages.{name}")) {
+                Some(Value::Array(a)) => {
+                    *codes = a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect();
+                }
+                Some(Value::String(s)) => {
+                    *codes = s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                }
+                _ => {}
+            }
+        }
+        if let Some(v) = f("retry_attempts") {
+            c.retry_attempts = v.max(0.0) as usize;
+        }
+        if let Some(v) = b("disable_temperature_change") {
+            c.disable_temperature_change = v;
+        }
         c
+    }
+
+    /// The language whose character ranges the language check uses: the target language by
+    /// name, or the language whose `languages` codes list it. Unknown names fall back to English,
+    /// like `language_ranges.get(target_language, language_ranges['english'])`.
+    pub fn resolved_target_language(&self) -> String {
+        let t = self.target_language.trim().to_lowercase();
+        if language_ranges(&t).is_some() {
+            return t;
+        }
+        for (name, codes) in &self.languages {
+            if codes.iter().any(|c| c.trim().eq_ignore_ascii_case(&t)) {
+                return name.clone();
+            }
+        }
+        "english".into()
     }
 
     fn threshold(&self, method: &str) -> f64 {
@@ -364,14 +454,18 @@ fn ws_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\s+").unwrap())
 }
 
-/// `_preprocess_text`. Unicode NFC normalisation is not available without an extra crate; text
-/// that comes from the translator is already composed, so it is left as is.
+/// `_preprocess_text`: tags removed (with or without a space), Unicode NFC normalisation,
+/// whitespace collapsed, lower case.
 pub fn preprocess_text(text: &str, cfg: &AiHunterConfig) -> String {
     let mut t = if cfg.remove_html_spacing {
         tag_re().replace_all(text, " ").into_owned()
     } else {
         tag_re().replace_all(text, "").into_owned()
     };
+    if cfg.normalize_unicode {
+        use unicode_normalization::UnicodeNormalization;
+        t = t.nfc().collect();
+    }
     if cfg.remove_extra_whitespace {
         t = ws_re().replace_all(&t, " ").into_owned();
     }
@@ -381,6 +475,85 @@ pub fn preprocess_text(text: &str, cfg: &AiHunterConfig) -> String {
     } else {
         t
     }
+}
+
+const LATIN: &[(u32, u32)] = &[(0x0000, 0x007F), (0x0080, 0x00FF), (0x0100, 0x017F), (0x0180, 0x024F)];
+
+/// Character ranges of each language (`_check_non_target_language`).
+pub fn language_ranges(language: &str) -> Option<&'static [(u32, u32)]> {
+    Some(match language {
+        "english" => &[
+            (0x0000, 0x007F),
+            (0x0080, 0x00FF),
+            (0x0100, 0x017F),
+            (0x0180, 0x024F),
+            (0x2000, 0x206F),
+            (0x20A0, 0x20CF),
+            (0xFF00, 0xFFEF),
+        ],
+        "japanese" => &[(0x3040, 0x309F), (0x30A0, 0x30FF), (0x4E00, 0x9FAF), (0x3400, 0x4DBF), (0xFF66, 0xFF9F)],
+        "korean" => &[(0xAC00, 0xD7AF), (0x1100, 0x11FF), (0x3130, 0x318F), (0xA960, 0xA97F), (0xD7B0, 0xD7FF)],
+        "chinese" => &[
+            (0x4E00, 0x9FAF),
+            (0x3400, 0x4DBF),
+            (0x20000, 0x2A6DF),
+            (0x2A700, 0x2B73F),
+            (0x2B740, 0x2B81F),
+            (0x3000, 0x303F),
+        ],
+        "arabic" => &[(0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)],
+        "russian" => &[(0x0400, 0x04FF), (0x0500, 0x052F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F)],
+        "thai" => &[(0x0E00, 0x0E7F)],
+        "hindi" => &[(0x0900, 0x097F), (0xA8E0, 0xA8FF)],
+        "vietnamese" => &[(0x0000, 0x007F), (0x0080, 0x00FF), (0x0100, 0x017F), (0x0180, 0x024F), (0x1EA0, 0x1EFF)],
+        "spanish" | "french" | "german" | "portuguese" | "italian" | "dutch" | "turkish" | "polish"
+        | "swedish" | "danish" | "norwegian" | "finnish" => LATIN,
+        _ => return None,
+    })
+}
+
+/// `_check_non_target_language`: `(detected, non-target letter count)`. Whitespace and digits are
+/// not counted; a letter outside every range of the target language is.
+pub fn check_non_target_language(text: &str, cfg: &AiHunterConfig) -> (bool, usize) {
+    let target = cfg.resolved_target_language();
+    let ranges = language_ranges(&target).unwrap_or(LATIN);
+    let count = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_numeric())
+        .filter(|c| {
+            let code = *c as u32;
+            !ranges.iter().any(|(s, e)| *s <= code && code <= *e)
+        })
+        .count();
+    (count >= cfg.lang_threshold, count)
+}
+
+/// What the translator does on the `n`-th duplicate retry of a chapter (1-based), from
+/// `retry_attempts` and `disable_temperature_change` (TransateKRtoEN's duplicate retry):
+/// `None` once the retries are used up, else the temperature to send and whether the
+/// translation history is cleared first.
+pub fn duplicate_retry_step(
+    cfg: &AiHunterConfig,
+    n: usize,
+    original_temp: f64,
+    current_temp: f64,
+    history_purged: bool,
+) -> Option<(f64, bool)> {
+    if n == 0 || n > cfg.retry_attempts {
+        return None;
+    }
+    let keep = cfg.disable_temperature_change;
+    if n >= 3 && !history_purged {
+        return Some((if keep { current_temp } else { original_temp }, true));
+    }
+    if n == 1 {
+        return Some((current_temp, false));
+    }
+    if keep {
+        return Some((current_temp, false));
+    }
+    let step = if history_purged { n as f64 - 3.0 } else { n as f64 - 1.0 };
+    Some(((original_temp + 0.1 * step).min(1.0), false))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -671,6 +844,9 @@ pub struct DuplicateHit {
     pub earlier: usize,
     pub confidence: f64,
     pub methods: Vec<String>,
+    /// Set when the language check flagged the chapter (non-target letters found); `earlier`
+    /// is then the chapter itself.
+    pub non_target_chars: Option<usize>,
 }
 
 fn run_parallel<T: Send, F>(n: usize, workers: usize, f: F) -> Vec<T>
@@ -705,6 +881,18 @@ pub fn ai_hunter_pass(texts: &[String], cfg: &AiHunterConfig) -> Vec<DuplicateHi
     let cleans: Vec<String> = texts.iter().map(|t| preprocess_text(t, cfg)).collect();
     let feats: Vec<HunterFeatures> = cleans.iter().map(|c| extract_features(c)).collect();
     run_parallel(texts.len(), cfg.max_workers, |i| {
+        if cfg.lang_detection_enabled {
+            let (detected, count) = check_non_target_language(&cleans[i], cfg);
+            if detected {
+                return Some(DuplicateHit {
+                    index: i,
+                    earlier: i,
+                    confidence: 1.0,
+                    methods: vec!["language".into()],
+                    non_target_chars: Some(count),
+                });
+            }
+        }
         if cleans[i].chars().count() < cfg.min_text_length {
             return None;
         }
@@ -726,6 +914,7 @@ pub fn ai_hunter_pass(texts: &[String], cfg: &AiHunterConfig) -> Vec<DuplicateHi
                     earlier: p,
                     confidence: conf,
                     methods: methods.into_iter().map(String::from).collect(),
+                    non_target_chars: None,
                 });
             }
         }
@@ -778,7 +967,7 @@ pub fn custom_pass(texts: &[String], custom: &CustomModeSettings, base: &AiHunte
             // A strong text match, or semantic and structural similarity together, confirm a candidate pair.
             if !methods.is_empty() && (text >= custom.similarity || (sem >= custom.semantic && st >= custom.structural)) {
                 let conf = text.max(overlap);
-                return Some(DuplicateHit { index: j, earlier: i, confidence: conf, methods });
+                return Some(DuplicateHit { index: j, earlier: i, confidence: conf, methods, non_target_chars: None });
             }
         }
         None
@@ -869,5 +1058,109 @@ mod tests {
         let hits = custom_pass(&texts, &c, &AiHunterConfig::default());
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].index, 1);
+    }
+
+    fn lookup(pairs: Vec<(&'static str, Value)>) -> impl Fn(&str) -> Option<Value> {
+        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn preprocessing_settings_change_the_cleaned_text() {
+        let raw = "<p>Caf\u{0065}\u{0301}</p><p>ONE   two</p>";
+        let mut cfg = AiHunterConfig::default();
+        assert_eq!(preprocess_text(raw, &cfg), "caf\u{e9} one two");
+        cfg.normalize_unicode = false;
+        assert_eq!(preprocess_text(raw, &cfg), "cafe\u{0301} one two");
+        cfg.ignore_case = false;
+        cfg.remove_html_spacing = false;
+        assert_eq!(preprocess_text(raw, &cfg), "Cafe\u{0301}ONE two");
+        cfg.remove_extra_whitespace = false;
+        assert_eq!(preprocess_text(raw, &cfg), "Cafe\u{0301}ONE   two");
+        let read = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.preprocessing.normalize_unicode", Value::Bool(false)),
+            ("ai_hunter_config.preprocessing.ignore_case", Value::Bool(false)),
+            ("ai_hunter_config.preprocessing.remove_html_spacing", Value::Bool(false)),
+            ("ai_hunter_config.preprocessing.remove_extra_whitespace", Value::Bool(false)),
+        ]));
+        assert_eq!(preprocess_text(raw, &read), "Cafe\u{0301}ONE   two");
+    }
+
+    #[test]
+    fn edge_ratio_and_methods_required_are_read_and_used() {
+        let c = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.edge_filters.max_length_ratio", Value::from(1.1)),
+            ("ai_hunter_config.edge_filters.min_length_ratio", Value::from(0.9)),
+            ("ai_hunter_config.multi_method_requirements.methods_required", Value::from(6)),
+        ]));
+        assert_eq!((c.max_length_ratio, c.min_length_ratio, c.methods_required), (1.1, 0.9, 6));
+        // A chapter twice as long as the earlier one is outside the ratio window: not compared.
+        let body = "\"Where is Marcus?\" Anna asked. Marcus walked in and Marcus bowed. ".repeat(12);
+        let texts = vec![body.clone(), format!("{body}{body}")];
+        let mut cfg = AiHunterConfig { detection_mode: DetectionMode::SingleMethod, ..Default::default() };
+        cfg.max_length_ratio = 2.5;
+        assert!(!ai_hunter_pass(&texts, &cfg).is_empty());
+        cfg.max_length_ratio = 1.3;
+        assert!(ai_hunter_pass(&texts, &cfg).is_empty());
+        // Multi-method: requiring all six methods (pattern/character can't all pass) finds nothing.
+        let same = vec![body.clone(), body.clone()];
+        let mut multi = AiHunterConfig { detection_mode: DetectionMode::MultiMethod, ..Default::default() };
+        multi.methods_required = 2;
+        assert!(!ai_hunter_pass(&same, &multi).is_empty());
+        multi.methods_required = 7;
+        assert!(ai_hunter_pass(&same, &multi).is_empty());
+    }
+
+    #[test]
+    fn language_detection_threshold_and_language_codes() {
+        let korean = "\u{C548}\u{B155}\u{D558}\u{C138}\u{C694} ".repeat(20); // 100 Hangul letters
+        let english = "plain english text ".repeat(40);
+        let mut cfg = AiHunterConfig { lang_detection_enabled: true, lang_threshold: 50, ..Default::default() };
+        assert_eq!(check_non_target_language(&korean, &cfg), (true, 100));
+        let hits = ai_hunter_pass(&[english.clone(), korean.clone()], &cfg);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].non_target_chars, Some(100));
+        cfg.lang_threshold = 500;
+        assert!(!check_non_target_language(&korean, &cfg).0);
+        // Target given as a language code from the `languages` lists.
+        let c = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.language_detection.target_language", Value::from("kr")),
+            ("ai_hunter_config.language_detection.threshold_characters", Value::from(10)),
+        ]));
+        assert_eq!(c.resolved_target_language(), "korean");
+        assert!(!check_non_target_language(&korean, &c).0);
+        assert!(check_non_target_language(&english, &c).0);
+        // Danish's codes list edited: "da" no longer names Danish, so "dk" does.
+        let d = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.language_detection.target_language", Value::from("dk")),
+            ("ai_hunter_config.language_detection.languages.danish", serde_json::json!(["dk"])),
+        ]));
+        assert_eq!(d.resolved_target_language(), "danish");
+        for name in ["dutch", "finnish", "norwegian", "polish", "swedish"] {
+            let code = DEFAULT_LANGUAGES.iter().find(|(n, _)| *n == name).unwrap().1[0];
+            let c = AiHunterConfig { target_language: code.into(), ..Default::default() };
+            assert_eq!(c.resolved_target_language(), name);
+            let key = format!("ai_hunter_config.language_detection.languages.{name}");
+            let custom = AiHunterConfig::from_lookup(&|k: &str| (k == key).then(|| serde_json::json!(["zz"])));
+            let custom = AiHunterConfig { target_language: "zz".into(), ..custom };
+            assert_eq!(custom.resolved_target_language(), name);
+        }
+    }
+
+    #[test]
+    fn duplicate_retry_follows_retry_attempts_and_temperature_setting() {
+        let c = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.retry_attempts", Value::from(4)),
+        ]));
+        assert_eq!(c.retry_attempts, 4);
+        assert_eq!(duplicate_retry_step(&c, 1, 0.3, 0.3, false), Some((0.3, false)));
+        let (t2, _) = duplicate_retry_step(&c, 2, 0.3, 0.3, false).unwrap();
+        assert!((t2 - 0.4).abs() < 1e-9);
+        assert_eq!(duplicate_retry_step(&c, 3, 0.3, 0.4, false), Some((0.3, true)));
+        assert_eq!(duplicate_retry_step(&c, 5, 0.3, 0.3, true), None);
+        let keep = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.disable_temperature_change", Value::Bool(true)),
+        ]));
+        assert_eq!(keep.retry_attempts, 6);
+        assert_eq!(duplicate_retry_step(&keep, 2, 0.3, 0.3, false), Some((0.3, false)));
     }
 }
