@@ -229,11 +229,11 @@ impl Default for AiHunterConfig {
     }
 }
 
-fn val_f64(v: &Value) -> Option<f64> {
+pub(crate) fn val_f64(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
-fn val_bool(v: &Value) -> Option<bool> {
+pub(crate) fn val_bool(v: &Value) -> Option<bool> {
     v.as_bool().or_else(|| {
         v.as_str().map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
     })
@@ -406,7 +406,10 @@ impl CustomModeSettings {
         let f = |k: &str| get(&format!("{p}.{k}")).as_ref().and_then(val_f64);
         // Thresholds are stored as fractions; tolerate percent values (> 1).
         let frac = |v: f64| if v > 1.0 { v / 100.0 } else { v };
-        if let Some(v) = f("thresholds.similarity") {
+        if let Some(v) = get("qa_scanner_settings.custom_mode_settings.thresholds.similarity")
+            .as_ref()
+            .and_then(val_f64)
+        {
             c.similarity = frac(v);
         }
         if let Some(v) = f("thresholds.semantic") {
@@ -418,13 +421,19 @@ impl CustomModeSettings {
         if let Some(v) = f("thresholds.word_overlap") {
             c.word_overlap = frac(v);
         }
-        if let Some(v) = f("thresholds.minhash_threshold") {
+        if let Some(v) = get("qa_scanner_settings.custom_mode_settings.thresholds.minhash_threshold")
+            .as_ref()
+            .and_then(val_f64)
+        {
             c.minhash_threshold = frac(v);
         }
         if let Some(v) = f("consecutive_chapters") {
             c.consecutive_chapters = v.max(1.0) as usize;
         }
-        if let Some(v) = get(&format!("{p}.check_all_pairs")).as_ref().and_then(val_bool) {
+        if let Some(v) = get("qa_scanner_settings.custom_mode_settings.check_all_pairs")
+            .as_ref()
+            .and_then(val_bool)
+        {
             c.check_all_pairs = v;
         }
         if let Some(v) = f("sample_size") {

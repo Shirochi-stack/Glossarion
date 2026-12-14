@@ -12444,28 +12444,6 @@
               "visible_rule": null
             },
             {
-              "key": "qa_scanner_settings.use_thread_executor",
-              "label": "Use threads instead of processes (faster cold start, good for dev mode)",
-              "tooltip": "",
-              "type": "bool",
-              "widget": "bool",
-              "managed_by": "",
-              "default": false,
-              "choices": null,
-              "min": null,
-              "max": null,
-              "category": "extraction",
-              "subtab": "QA Scanner",
-              "section": "qa.settings",
-              "group": "Performance Cache Settings",
-              "sort_rank": 100,
-              "hidden": false,
-              "readonly": "",
-              "secret": false,
-              "lock_rule": null,
-              "visible_rule": null
-            },
-            {
               "key": "ai_hunter_config.language_detection.languages.vietnamese",
               "label": "Vietnamese",
               "tooltip": "",
@@ -22315,6 +22293,29 @@
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
+    },
+    {
+      "key": "qa_scanner_settings.use_thread_executor",
+      "label": "Use threads instead of processes (faster cold start, good for dev mode)",
+      "tooltip": "",
+      "type": "bool",
+      "widget": "bool",
+      "managed_by": "",
+      "default": false,
+      "choices": null,
+      "min": null,
+      "max": null,
+      "category": "extraction",
+      "subtab": "QA Scanner",
+      "section": "qa.settings",
+      "group": "Performance Cache Settings",
+      "sort_rank": 100,
+      "hidden": true,
+      "readonly": "",
+      "secret": false,
+      "lock_rule": null,
+      "visible_rule": null,
+      "hidden_reason": "Glossarion Rust always scans with threads in one process; the PySide6 choice between a thread pool and a process pool does not exist there."
     }
   ],
   "total": 898

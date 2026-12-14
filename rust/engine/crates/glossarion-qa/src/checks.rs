@@ -158,6 +158,35 @@ impl QaCheckSettings {
         if let Some(v) = b("check_missing_beautifulsoup_tags") {
             c.check_missing_beautifulsoup_tags = v;
         }
+        // Settings shared with the per-file checks (file_checks.rs reads them too): the HTML
+        // structure check, the link targets' resource check, the spacing check's minimum length
+        // and the SDLXLIFF tag-count thresholds.
+        if let Some(v) = b("check_missing_html_tag") {
+            c.check_missing_html_tag = v;
+        }
+        if let Some(v) = b("check_translation_artifacts") {
+            c.check_translation_artifacts = v;
+        }
+        if let Some(v) = b("check_missing_images") {
+            c.check_missing_images = v;
+        }
+        let num = |k: &str| {
+            get(&format!("qa_scanner_settings.{k}")).and_then(|v| {
+                v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+        };
+        if let Some(v) = num("min_text_length_for_spacing") {
+            c.min_text_length_for_spacing = v.max(0.0) as usize;
+        }
+        if let Some(v) = num("sdlxliff_tag_retention_threshold") {
+            c.sdlxliff_tag_retention_threshold = v;
+        }
+        if let Some(v) = num("sdlxliff_tag_surplus_tolerance") {
+            c.sdlxliff_tag_surplus_tolerance = v;
+        }
+        if let Some(v) = num("sdlxliff_min_source_paragraph_tags") {
+            c.sdlxliff_min_source_paragraph_tags = v.max(0.0) as usize;
+        }
         c
     }
 }
@@ -674,8 +703,9 @@ pub fn has_no_spacing_or_linebreaks(text: &str, min_text_length: usize) -> bool 
     (spaces as f64 / len.max(1) as f64) < 0.01 && !filtered.contains('\n')
 }
 
-/// The encoding part of the QA scan: replacement / box characters (with the translation
-/// artifacts check on) and text with no spacing or line breaks.
+/// The encoding part of the QA scan: text with no spacing or line breaks. The replacement / box
+/// characters (`encoding_issues: '...'`) are part of the translation-artifact pass in
+/// file_checks.rs, which also follows `check_encoding_issues`.
 pub fn encoding_issues(text: &str, s: &QaCheckSettings) -> Vec<CheckIssue> {
     let mut out = Vec::new();
     if !s.check_encoding_issues {
@@ -683,19 +713,6 @@ pub fn encoding_issues(text: &str, s: &QaCheckSettings) -> Vec<CheckIssue> {
     }
     if has_no_spacing_or_linebreaks(text, s.min_text_length_for_spacing) {
         out.push(issue("encoding", "no_spacing_or_linebreaks".into(), "", "medium"));
-    }
-    if s.check_translation_artifacts {
-        static RE: OnceLock<Regex> = OnceLock::new();
-        let re = RE.get_or_init(|| Regex::new("[\u{FFFD}\u{25A1}\u{25C7}]{2,}").unwrap());
-        let hits: Vec<&str> = re.find_iter(text).map(|m| m.as_str()).collect();
-        if !hits.is_empty() {
-            out.push(issue(
-                "encoding",
-                format!("encoding_issues: '{}'{}", head_chars(hits[0], 20), plus_more(hits.len())),
-                hits[0],
-                "medium",
-            ));
-        }
     }
     out
 }
@@ -1416,12 +1433,6 @@ mod tests {
         assert!(encoding_issues(&text, &QaCheckSettings::default()).is_empty());
         let s = on(|s| s.check_encoding_issues = true);
         assert_eq!(encoding_issues(&text, &s)[0].text, "no_spacing_or_linebreaks");
-        let s2 = on(|s| {
-            s.check_encoding_issues = true;
-            s.check_translation_artifacts = true;
-        });
-        let found = encoding_issues("He said \u{FFFD}\u{FFFD} and left. Then more words here.", &s2);
-        assert!(found.iter().any(|i| i.text.starts_with("encoding_issues")));
     }
 
     #[test]
