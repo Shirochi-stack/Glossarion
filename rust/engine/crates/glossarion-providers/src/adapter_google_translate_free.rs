@@ -39,7 +39,7 @@ pub(crate) fn target_language(system_prompt: &str) -> &str {
     }
 }
 
-pub(crate) fn google_language_code(language: &str) -> String {
+pub fn google_language_code(language: &str) -> String {
     let normalized = language.trim().to_ascii_lowercase().replace('_', "-");
     match normalized.as_str() {
         "english" => "en".into(),
@@ -79,6 +79,35 @@ fn extract_translation(data: &Value) -> String {
         .flatten()
         .filter_map(|part| part.get(0).and_then(Value::as_str))
         .collect()
+}
+
+/// The free Google Translate endpoint (`translate_a/single`, `client=gtx`).
+pub const GOOGLE_TRANSLATE_FREE_URL: &str = "https://translate.googleapis.com/translate_a/single";
+
+/// Translate `text` with the free Google Translate endpoint (what deep_translator's
+/// `GoogleTranslator` calls). `source` and `target` are language names or codes; "auto" detects
+/// the source language. Used by the QA Scanner's silent truncation check.
+pub async fn translate_text(client: &Client, text: &str, source: &str, target: &str) -> Result<String> {
+    let sl = if source.trim().is_empty() || source.trim().eq_ignore_ascii_case("auto") {
+        "auto".to_string()
+    } else {
+        google_language_code(source)
+    };
+    let tl = google_language_code(target);
+    let response = client
+        .get(GOOGLE_TRANSLATE_FREE_URL)
+        .timeout(Duration::from_secs(30))
+        .query(&[("client", "gtx"), ("sl", sl.as_str()), ("tl", tl.as_str()), ("dt", "t"), ("q", text)])
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    if !status.is_success() {
+        return Err(anyhow!("Google Translate request failed ({status}): {body}"));
+    }
+    let data: Value = serde_json::from_str(&body)
+        .map_err(|error| anyhow!("Google Translate returned invalid JSON: {error}"))?;
+    Ok(extract_translation(&data))
 }
 
 impl GoogleTranslateFreeAdapter {

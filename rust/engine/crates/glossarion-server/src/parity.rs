@@ -1243,6 +1243,12 @@ pub(crate) fn build_qa_diff(
     build_qa_diff_with_opts(st, folder, chapter_key, false)
 }
 
+/// A .txt or .pdf source: the QA Scanner checks such books in text file mode.
+fn is_text_source(source_path: &str) -> bool {
+    let lc = source_path.to_ascii_lowercase();
+    lc.ends_with(".txt") || lc.ends_with(".pdf")
+}
+
 fn build_qa_diff_with_opts(
     st: &AppState,
     folder: &str,
@@ -1283,8 +1289,15 @@ fn build_qa_diff_with_opts(
     if terms.is_empty() {
         terms = st.glossary.list("global").unwrap_or_default();
     }
+    // the per-file checks follow the QA Scanner settings (qa_scanner_settings.*)
+    let mut checks =
+        glossarion_qa::file_checks::QaCheckSettings::from_lookup(&|k| st.config.get(k).ok().flatten());
+    if book.as_ref().is_some_and(|b| is_text_source(&b.source_path)) {
+        checks.text_file_mode = true;
+    }
     let opts = glossarion_qa::QaScanOptions {
         strict_terms,
+        checks,
         ..Default::default()
     };
     glossarion_qa::analyze_chapter_diff(

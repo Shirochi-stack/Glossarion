@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub mod ai_checks;
+pub mod file_checks;
 pub mod hunter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +113,8 @@ pub struct QaScanOptions {
     pub ai_hunter: hunter::AiHunterConfig,
     /// Custom mode settings (qa_scanner_settings.custom_mode_settings.*).
     pub custom: hunter::CustomModeSettings,
+    /// Per-file checks of the QA Scanner (qa_scanner_settings.*).
+    pub checks: file_checks::QaCheckSettings,
 }
 
 impl Default for QaScanOptions {
@@ -125,6 +128,7 @@ impl Default for QaScanOptions {
             quick_sample_size: 1000,
             ai_hunter: hunter::AiHunterConfig::default(),
             custom: hunter::CustomModeSettings::default(),
+            checks: file_checks::QaCheckSettings::default(),
         }
     }
 }
@@ -254,17 +258,6 @@ pub fn split_paragraphs(raw: &str) -> Vec<String> {
         }
     }
     out
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x4E00..=0x9FFF
-            | 0x3400..=0x4DBF
-            | 0x3040..=0x309F
-            | 0x30A0..=0x30FF
-            | 0xAC00..=0xD7AF
-    )
 }
 
 fn is_character_category(cat: &str) -> bool {
@@ -879,43 +872,6 @@ fn align_paragraphs(
     rows
 }
 
-fn count_open_tag(html: &str, tag: &str) -> usize {
-    let bytes = html.as_bytes();
-    let needle = format!("<{tag}");
-    let nlen = needle.len();
-    let lc = html.to_ascii_lowercase();
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    while let Some(rel) = lc[pos..].find(&needle) {
-        let idx = pos + rel;
-        let next_idx = idx + nlen;
-        if let Some(&b) = bytes.get(next_idx) {
-            if b == b'>' || b.is_ascii_whitespace() {
-                count += 1;
-            }
-        }
-        pos = next_idx;
-    }
-    count
-}
-
-fn has_unbalanced_tags(html: &str) -> Option<&'static str> {
-    let lc = html.to_ascii_lowercase();
-    for (tag, close, label) in [
-        ("p", "</p>", "<p>"),
-        ("i", "</i>", "<i>"),
-        ("b", "</b>", "<b>"),
-        ("em", "</em>", "<em>"),
-    ] {
-        let o = count_open_tag(html, tag);
-        let c = lc.matches(close).count();
-        if o != c {
-            return Some(label);
-        }
-    }
-    None
-}
-
 /// Build a paragraph-by-paragraph diff and inline issue list for QA Studio.
 /// Uses banded DP alignment (`1:1`, `2:1`, `1:2`) + morphological/alias matching +
 /// tiered strictness + `±1` neighbor window suppression so LLM merges and natural
@@ -998,6 +954,10 @@ pub fn analyze_chapter_diff(
     let mut paragraphs = Vec::with_capacity(aligned.len());
     let mut all_issues = Vec::new();
     let mut issue_seq = 0usize;
+    // Foreign-character filters (target language, excluded characters, emoticons, ruby text).
+    let foreign_filter = file_checks::ForeignFilter::new(&opts.checks);
+    let ruby_texts =
+        if foreign_filter.exclude_ruby { file_checks::ruby_texts(translated_html) } else { Vec::new() };
 
     for (r_idx, row) in aligned.iter().enumerate() {
         let src = row.source.clone();
@@ -1027,10 +987,13 @@ pub fn analyze_chapter_diff(
 
         // 2. Untranslated foreign / CJK characters
         if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom) {
-            let foreign: String = tr.chars().filter(|&c| is_cjk(c)).collect();
-            if foreign.chars().count() >= opts.max_foreign_chars {
+            let mut checked = tr.clone();
+            for ruby in &ruby_texts {
+                checked = checked.replace(ruby.as_str(), " ");
+            }
+            let (foreign_count, preview) = foreign_filter.foreign_chars(&checked);
+            if foreign_count >= opts.max_foreign_chars {
                 issue_seq += 1;
-                let preview: String = foreign.chars().take(16).collect();
                 p_issues.push(QaIssue {
                     id: format!("foreign-{issue_seq}"),
                     paragraph: para_num,
@@ -1170,76 +1133,36 @@ pub fn analyze_chapter_diff(
         });
     }
 
-    // 5. Document-level broken HTML tags, missing images, repetition loops & severe length truncation
-    if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom) {
-        if let Some(tag) = has_unbalanced_tags(translated_html) {
+    // 5. Per-file checks of the QA Scanner (qa_scanner_settings.*): LLM token issues, translation
+    // artifacts, images, punctuation, quotation marks, HTML structure, headers, word-count ratio,
+    // repetition and potential truncation.
+    if opts.mode != QaScanMode::GlossaryOnly {
+        for fi in file_checks::run_file_checks(
+            &opts.checks,
+            source_html,
+            translated_html,
+            trans_path,
+            opts.min_duplicate_words,
+        ) {
             issue_seq += 1;
-            let tag_issue = QaIssue {
-                id: format!("tag-{issue_seq}"),
+            let file_issue = QaIssue {
+                id: format!("file-{issue_seq}"),
                 paragraph: 1,
-                category: "tags".into(),
-                label: format!("Unbalanced {tag} tags"),
-                token: tag.to_string(),
+                category: fi.class.into(),
+                label: fi.code,
+                token: String::new(),
                 expected: String::new(),
                 severity: "high".into(),
-                reason: "Opening and closing HTML tags do not match".into(),
+                reason: "QA Scanner file check".into(),
             };
-            all_issues.push(tag_issue.clone());
+            all_issues.push(file_issue.clone());
             if let Some(first) = paragraphs.first_mut() {
-                first.issues.push(tag_issue);
+                first.issues.push(file_issue);
             }
         }
+    }
 
-        // 5b. Missing <img> tags vs source HTML
-        let img_re = Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#).unwrap();
-        let src_img_count = img_re.captures_iter(source_html).count();
-        let tr_img_count = img_re.captures_iter(translated_html).count();
-        if src_img_count > tr_img_count {
-            issue_seq += 1;
-            let img_issue = QaIssue {
-                id: format!("img-{issue_seq}"),
-                paragraph: 1,
-                category: "missing_image".into(),
-                label: format!("Missing {} image(s)", src_img_count - tr_img_count),
-                token: format!("{tr_img_count}/{src_img_count} images"),
-                expected: format!("{src_img_count} images"),
-                severity: "high".into(),
-                reason: "Translated chapter has fewer <img> tags than source".into(),
-            };
-            all_issues.push(img_issue.clone());
-            if let Some(first) = paragraphs.first_mut() {
-                first.issues.push(img_issue);
-            }
-        }
-
-        // 5c. Degenerate repetition loop (same 30+ char paragraph repeated 3+ times)
-        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for p in &tr_paras {
-            let norm = p.trim().to_ascii_lowercase();
-            if norm.chars().count() >= 30 {
-                let c = counts.entry(norm.clone()).or_insert(0);
-                *c += 1;
-                if *c == 3 {
-                    issue_seq += 1;
-                    let rep_issue = QaIssue {
-                        id: format!("rep-{issue_seq}"),
-                        paragraph: 1,
-                        category: "repetition".into(),
-                        label: "Repetition loop detected".into(),
-                        token: p.chars().take(36).collect(),
-                        expected: String::new(),
-                        severity: "high".into(),
-                        reason: "Identical paragraph repeated 3 or more times".into(),
-                    };
-                    all_issues.push(rep_issue.clone());
-                    if let Some(first) = paragraphs.first_mut() {
-                        first.issues.push(rep_issue);
-                    }
-                    break;
-                }
-            }
-        }
-
+    if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom) {
         // 5d. Chapter-level severe length truncation
         let src_total_chars: usize = src_paras.iter().map(|s| s.chars().count()).sum();
         let tr_total_chars: usize = tr_paras.iter().map(|s| s.chars().count()).sum();
@@ -1319,6 +1242,21 @@ pub fn scan_chapters(
                 chunk
                     .iter()
                     .map(|ch| {
+                        // min_file_length: files with less text are not scanned
+                        if opts.checks.min_file_length > 0
+                            && file_checks::text_length(&ch.translated_html) < opts.checks.min_file_length
+                        {
+                            return QaChapterReport {
+                                id: ch.id.clone(),
+                                title: ch.title.clone(),
+                                output_file: ch.output_file.clone(),
+                                qa_failed: false,
+                                issue_count: 0,
+                                issues: Vec::new(),
+                                issue_classes: Vec::new(),
+                                issue_previews: Vec::new(),
+                            };
+                        }
                         let diff = analyze_chapter_diff(
                             &ch.id,
                             &ch.output_file,
@@ -1336,7 +1274,9 @@ pub fn scan_chapters(
                             .iter()
                             .take(12)
                             .map(|i| {
-                                if i.expected.is_empty() {
+                                if i.token.is_empty() {
+                                    format!("¶{}: {}", i.paragraph, i.label)
+                                } else if i.expected.is_empty() {
                                     format!("¶{}: {} ({})", i.paragraph, i.label, i.token)
                                 } else {
                                     format!(
@@ -1375,6 +1315,11 @@ pub fn scan_chapters(
         let word_sets: Vec<(usize, HashSet<String>)> = inputs
             .iter()
             .map(|ch| {
+                if opts.checks.min_file_length > 0
+                    && file_checks::text_length(&ch.translated_html) < opts.checks.min_file_length
+                {
+                    return (0, HashSet::new());
+                }
                 let mut plain = split_paragraphs(&ch.translated_html).join(" ");
                 if opts.mode == QaScanMode::Quick && opts.quick_sample_size > 0 {
                     plain = plain.chars().take(opts.quick_sample_size as usize).collect();
@@ -1831,11 +1776,57 @@ mod tests {
     fn detects_repetition_loop_and_missing_images() {
         let src = r#"<p>Hello</p><img src="a.jpg"/><img src="b.jpg"/>"#;
         let line = "This exact translated sentence is repeated over and over again.";
-        let tr = format!("<p>{line}</p><p>{line}</p><p>{line}</p><img src=\"a.jpg\"/>");
+        // the QA Scanner flags a sentence repeated 10+ times (has_repeating_sentences)
+        let tr = format!("{}<img src=\"a.jpg\"/>", format!("<p>{line}</p>").repeat(12));
         let diff =
             analyze_chapter_diff("ch1", "ch1.html", src, &tr, &[], &QaScanOptions::default());
-        assert!(diff.issues.iter().any(|i| i.category == "repetition"));
-        assert!(diff.issues.iter().any(|i| i.category == "missing_image"));
+        assert!(diff.issues.iter().any(|i| i.category == "repetition" && i.label == "excessive_repetition"));
+        assert!(diff
+            .issues
+            .iter()
+            .any(|i| i.category == "missing_image" && i.label == "missing_images_1_lost_(1/2)"));
+
+        // both checks follow their qa_scanner_settings switches
+        let mut opts = QaScanOptions::default();
+        opts.checks = file_checks::QaCheckSettings::from_lookup(&|k| match k {
+            "qa_scanner_settings.check_repetition" | "qa_scanner_settings.check_missing_images" => {
+                Some(serde_json::Value::Bool(false))
+            }
+            _ => None,
+        });
+        let diff = analyze_chapter_diff("ch1", "ch1.html", src, &tr, &[], &opts);
+        assert!(!diff.issues.iter().any(|i| i.category == "repetition" || i.category == "missing_image"));
+    }
+
+    #[test]
+    fn scan_reports_file_checks_and_skips_short_files() {
+        let src = "<p>Why? Really!</p>";
+        let inputs = vec![
+            ChapterScanInput {
+                id: "1".into(),
+                title: "One".into(),
+                output_file: "c1.html".into(),
+                source_html: src.into(),
+                translated_html: "<p>Why. Really.</p>".into(),
+            },
+            ChapterScanInput {
+                id: "2".into(),
+                title: "Two".into(),
+                output_file: "c2.html".into(),
+                source_html: src.into(),
+                translated_html: "<p>Hi</p>".into(),
+            },
+        ];
+        let mut opts = QaScanOptions::default();
+        opts.checks.check_punctuation_mismatch = true;
+        let report = scan_chapters(&inputs, &[], &opts);
+        assert!(report.chapters[0].issues.iter().any(|m| m == "¶1: ?_punctuation_100%_lost_(0/1)"), "{:?}", report.chapters[0].issues);
+        assert!(report.chapters[0].issue_classes.iter().any(|c| c == "punctuation"));
+        // min_file_length: files with less visible text are not scanned
+        opts.checks.min_file_length = 5;
+        let report = scan_chapters(&inputs, &[], &opts);
+        assert!(report.chapters[0].qa_failed);
+        assert!(!report.chapters[1].qa_failed && report.chapters[1].issues.is_empty());
     }
 
     #[test]

@@ -183,7 +183,94 @@ fn build_qa_options(
             .unwrap_or(1000),
         ai_hunter: glossarion_qa::hunter::AiHunterConfig::from_lookup(&lookup),
         custom: glossarion_qa::hunter::CustomModeSettings::from_lookup(&lookup),
+        checks: glossarion_qa::file_checks::QaCheckSettings::from_lookup(&lookup),
     }
+}
+
+/// The QA Scanner's name check (`warn_name_mismatch`): with the word-count check on, warn when the
+/// source file name and the output folder name do not look like the same book (output suffixes,
+/// including `custom_output_suffixes`, are ignored).
+fn warn_qa_name_mismatch(
+    eng: &JobEngine,
+    job_id: &str,
+    book: &BookRecord,
+    checks: &glossarion_qa::file_checks::QaCheckSettings,
+) {
+    let source_name = Path::new(&book.source_path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let folder_name = Path::new(&book.output_folder)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if source_name.is_empty() || folder_name.is_empty() {
+        return;
+    }
+    if !glossarion_qa::file_checks::source_folder_names_match(&source_name, &folder_name, &checks.custom_output_suffixes) {
+        eng.bus.log_stage(
+            job_id,
+            &book.id,
+            "qa",
+            "warn",
+            "qa_name_mismatch",
+            format!(
+                "⚠️ The source file '{source_name}' and the output folder '{folder_name}' may not be the same book; word counts are compared against this source."
+            ),
+            None,
+        );
+    }
+}
+
+/// `scan_summary.txt` of the "summary" report format.
+fn qa_summary_text(report: &glossarion_qa::QaScanReport) -> String {
+    let mut types: Vec<(&String, &usize)> = report.issue_counts.iter().collect();
+    types.sort_by(|a, b| b.1.cmp(a.1));
+    let mut out = String::from("QA Scan Summary\n===============\n\n");
+    out.push_str(&format!("Total files scanned: {}\n", report.total_chapters));
+    out.push_str(&format!("Files with issues: {}\n\n", report.flagged_count));
+    out.push_str("Issues by type:\n");
+    for (kind, count) in types {
+        out.push_str(&format!("  - {kind}: {count}\n"));
+    }
+    out
+}
+
+/// The extra reports of the "verbose" format: JSON with a 1000-character text sample per
+/// chapter, and `detailed_report.txt`.
+fn qa_verbose_reports(
+    report: &glossarion_qa::QaScanReport,
+    inputs: &[glossarion_qa::ChapterScanInput],
+) -> (String, String) {
+    let mut rows = Vec::new();
+    let mut text = format!("DETAILED QA SCAN REPORT\n{}\n\n", "=".repeat(80));
+    for rep in &report.chapters {
+        let raw = inputs
+            .iter()
+            .find(|c| c.id == rep.id)
+            .map(|c| glossarion_qa::file_checks::raw_text(&c.translated_html))
+            .unwrap_or_default();
+        let sample: String = raw.chars().take(1000).collect();
+        let preview: String = raw.chars().take(200).collect();
+        rows.push(serde_json::json!({
+            "id": rep.id,
+            "title": rep.title,
+            "output_file": rep.output_file,
+            "qa_failed": rep.qa_failed,
+            "issues": rep.issues,
+            "issue_classes": rep.issue_classes,
+            "text_sample": sample,
+        }));
+        text.push_str(&format!("File: {}\n", rep.output_file));
+        text.push_str(&format!("Chapter: {}\n", rep.title));
+        text.push_str(&format!("Issues: {}\n", rep.issues.len()));
+        for issue in &rep.issues {
+            text.push_str(&format!("  - {issue}\n"));
+        }
+        text.push_str(&format!("Preview: {preview}...\n"));
+        text.push_str(&format!("{}\n\n", "-".repeat(80)));
+    }
+    (serde_json::to_string_pretty(&rows).unwrap_or_default(), text)
 }
 
 #[derive(Default)]
@@ -2378,6 +2465,106 @@ impl JobEngine {
             None,
         );
     }
+    /// Silent truncation detection of the QA Scanner (`run_silent_truncation_check`): the ending of
+    /// each source chapter is back-translated with Google Translate and compared with the ending
+    /// of the translation (text similarity, keyword overlap, length ratio). Up to 4 requests run
+    /// at once, each followed by a 2 s pause, as in the Python scanner.
+    async fn run_silent_truncation_check(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        inputs: &[glossarion_qa::ChapterScanInput],
+        checks: &glossarion_qa::file_checks::QaCheckSettings,
+        report: &mut glossarion_qa::QaScanReport,
+    ) {
+        use futures::StreamExt;
+        let tail_chars = self
+            .config
+            .get_u64_any(&["qa_scanner_settings.ai_truncation_tail_chars"], 400)
+            .max(1) as usize;
+        let jobs: Vec<(usize, String, String)> = inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, ch)| !ch.source_html.trim().is_empty() && !ch.translated_html.trim().is_empty())
+            .filter_map(|(i, ch)| {
+                glossarion_qa::file_checks::silent_truncation_tails(&ch.source_html, &ch.translated_html, tail_chars)
+                    .map(|(raw, tr)| (i, raw, tr))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let workers = jobs.len().min(4);
+        self.bus.log_stage(
+            job_id,
+            &book.id,
+            "qa",
+            "info",
+            "qa_silent_truncation_start",
+            format!("🔍 Running silent truncation detection ({workers} threads)..."),
+            None,
+        );
+        let client = reqwest::Client::new();
+        let results: Vec<(usize, String, anyhow::Result<String>)> = futures::stream::iter(jobs.into_iter().map(
+            |(i, raw, tr)| {
+                let client = client.clone();
+                let source = checks.source_language.clone();
+                let target = checks.target_language.clone();
+                async move {
+                    let head: String = raw.chars().take(4500).collect();
+                    let back = glossarion_providers::adapter_google_translate_free::translate_text(
+                        &client, &head, &source, &target,
+                    )
+                    .await;
+                    if back.is_ok() {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    (i, tr, back)
+                }
+            },
+        ))
+        .buffer_unordered(workers)
+        .collect()
+        .await;
+        for (i, tr, back) in results {
+            let ch = &inputs[i];
+            match back {
+                Ok(back) => {
+                    let (flagged, score, details) =
+                        glossarion_qa::file_checks::silent_truncation_verdict(&back, &tr, checks);
+                    if flagged {
+                        glossarion_qa::add_chapter_issue(
+                            report,
+                            &ch.id,
+                            "truncation",
+                            format!("silent_truncation_suspected (score={score:.2}, {details})"),
+                        );
+                        self.bus.log_stage(
+                            job_id,
+                            &book.id,
+                            "qa",
+                            "warn",
+                            "qa_silent_truncation",
+                            format!("   ⚠️ {}: Silent truncation suspected - {details}", ch.title),
+                            None,
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.bus.log_stage(
+                        job_id,
+                        &book.id,
+                        "qa",
+                        "warn",
+                        "qa_silent_truncation_error",
+                        format!("      ⚠️ Back-translation failed: {e}"),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
     async fn run_qa_scan_inline(
         &self,
         job_id: &str,
@@ -2385,7 +2572,12 @@ impl JobEngine {
         mode_str: &str,
     ) -> Result<glossarion_qa::QaScanReport> {
         let mode = glossarion_qa::QaScanMode::from_str_loose(mode_str);
-        let opts = build_qa_options(&self.config, mode);
+        let mut opts = build_qa_options(&self.config, mode);
+        // a .txt / .pdf source is checked in text file mode (the QA Scanner's auto-detection)
+        let source_lc = book.source_path.to_ascii_lowercase();
+        if source_lc.ends_with(".txt") || source_lc.ends_with(".pdf") {
+            opts.checks.text_file_mode = true;
+        }
         let eng = self.clone();
         let b = book.clone();
         let jid = job_id.to_string();
@@ -2393,6 +2585,9 @@ impl JobEngine {
             let (_, chs) = eng.progress.list_chapters(&b.id)?;
             let source_epub = Path::new(&b.source_path);
             let out_dir = Path::new(&b.output_folder);
+            if opts.checks.warn_name_mismatch && opts.checks.check_word_count_ratio {
+                warn_qa_name_mismatch(&eng, &jid, &b, &opts.checks);
+            }
             let mut scan_inputs = Vec::new();
             for ch in &chs {
                 let out_path = if ch.output_file.is_empty() {
@@ -2419,6 +2614,15 @@ impl JobEngine {
                 terms = eng.glossary.list("global").unwrap_or_default();
             }
             let mut report = glossarion_qa::scan_chapters(&scan_inputs, &terms, &opts);
+            if opts.checks.check_silent_truncation && opts.mode != glossarion_qa::QaScanMode::GlossaryOnly {
+                tokio::runtime::Handle::current().block_on(eng.run_silent_truncation_check(
+                    &jid,
+                    &b,
+                    &scan_inputs,
+                    &opts.checks,
+                    &mut report,
+                ));
+            }
             if eng
                 .config
                 .get_bool_any(&["qa_scanner_settings.check_ai_truncation_detection"], false)
@@ -2447,8 +2651,32 @@ impl JobEngine {
             std::fs::create_dir_all(out_dir)?;
             let report_path = out_dir.join("qa_report.json");
             atomic_write(&report_path, serde_json::to_string_pretty(&report)?)?;
-            let html_report_path = out_dir.join("qa_report.html");
-            atomic_write(&html_report_path, glossarion_qa::render_qa_report_html(&b.title, &report))?;
+            // report_format: "summary" logs the totals and saves scan_summary.txt, "verbose" adds
+            // text samples and a detailed text report; qa_report.json is always written for the UI.
+            let saved = match opts.checks.report_format.as_str() {
+                "summary" => {
+                    let summary = qa_summary_text(&report);
+                    for line in summary.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('=')) {
+                        eng.bus.log_stage(&jid, &b.id, "qa", "info", "qa_summary", format!("   {line}"), None);
+                    }
+                    atomic_write(&out_dir.join("scan_summary.txt"), summary)?;
+                    "scan_summary.txt & qa_report.json"
+                }
+                format => {
+                    atomic_write(
+                        &out_dir.join("qa_report.html"),
+                        glossarion_qa::render_qa_report_html(&b.title, &report),
+                    )?;
+                    if format == "verbose" {
+                        let (verbose_json, detailed) = qa_verbose_reports(&report, &scan_inputs);
+                        atomic_write(&out_dir.join("qa_report_verbose.json"), verbose_json)?;
+                        atomic_write(&out_dir.join("detailed_report.txt"), detailed)?;
+                        "qa_report.html, qa_report.json, qa_report_verbose.json & detailed_report.txt"
+                    } else {
+                        "qa_report.html & qa_report.json"
+                    }
+                }
+            };
             eng.bus.log_stage(
                 &jid,
                 &b.id,
@@ -2456,7 +2684,7 @@ impl JobEngine {
                 "info",
                 "qa_done",
                 format!(
-                    "✅ QA scan ({mode:?}) complete: {} / {} chapters flagged (saved qa_report.html & qa_report.json)",
+                    "✅ QA scan ({mode:?}) complete: {} / {} chapters flagged (saved {saved})",
                     report.flagged_count, report.total_chapters
                 ),
                 None,
@@ -3270,13 +3498,15 @@ impl JobEngine {
                         },
                     );
                     let out_dir = Path::new(&book.output_folder);
-                    engine.push_job_output(
-                        &jid,
-                        out_dir
-                            .join("qa_report.html")
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
+                    if out_dir.join("qa_report.html").is_file() {
+                        engine.push_job_output(
+                            &jid,
+                            out_dir
+                                .join("qa_report.html")
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                    }
                     engine.push_job_output(
                         &jid,
                         out_dir
