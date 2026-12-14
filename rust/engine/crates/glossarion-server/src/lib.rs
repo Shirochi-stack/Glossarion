@@ -1,5 +1,7 @@
+mod console_echo;
 mod extras;
 mod parity;
+mod payload_images;
 mod relations_view;
 mod runtime_deps;
 mod sdlxliff_review;
@@ -17,6 +19,8 @@ use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 /// Call first thing in `main`: PDF imports run in a worker process (pdf-extract panics on malformed files).
 pub use glossarion_core::pdf_book::run_pdf_worker_if_requested;
+/// "Show CMD": echo the run log to standard output while the console window is shown.
+pub use console_echo::set_console_echo;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db, LogQuery};
 use glossarion_core::epub::{
@@ -330,6 +334,7 @@ pub async fn start_server(
     let state = AppState::open(data_dir, token)?;
     let app = build_router(state.clone());
     let listener = TcpListener::bind(bind_addr).await?;
+    console_echo::start(state.bus.clone());
     extras::start_background(state);
     let local_addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
@@ -530,6 +535,7 @@ fn format_model_id(p: &ProviderManifest, raw: &str) -> String {
 fn apply_provider_settings(st: &AppState) {
     if let Ok(all) = st.config.get_all() {
         glossarion_providers::provider_settings::apply(&all);
+        glossarion_providers::http_settings::apply(&all);
     }
 }
 

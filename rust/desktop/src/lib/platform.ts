@@ -226,3 +226,19 @@ export async function setMinimizeToTray(enabled: boolean): Promise<void> {
     /* ignore */
   }
 }
+
+/** "Show CMD" (`show_cmd`): open / hide the console window of the Windows build (Glossarion's
+ *  console_window). Off unless the user turned it on. */
+export function showCmdEnabled(config: Record<string, unknown>): boolean {
+  return config.show_cmd === true;
+}
+
+export async function setShowCmd(enabled: boolean): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("set_show_cmd", { enabled });
+  } catch {
+    /* ignore */
+  }
+}

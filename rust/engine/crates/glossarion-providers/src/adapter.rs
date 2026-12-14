@@ -240,7 +240,7 @@ pub trait ModelProvider: Send + Sync {
     ) -> Result<Vec<ModelEntry>>;
 }
 
-static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+static SHARED_HTTP_CLIENT: OnceLock<Mutex<Option<(HttpClientKey, Client)>>> = OnceLock::new();
 static SHARED_AUTH_CLIENT: OnceLock<Client> = OnceLock::new();
 static TEMP_REJECTED_MODELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -287,18 +287,49 @@ fn claude_uses_adaptive_thinking(model: &str) -> bool {
         || lc.contains("mythos")
 }
 
-/// Shared connection-pooled HTTP client for LLM completions (generous timeout for long streaming).
+/// What the shared completion client is built from (Settings > HTTP & Proxy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HttpClientKey {
+    pub connect: Duration,
+    pub read: Option<Duration>,
+    pub pool_max_idle_per_host: usize,
+}
+
+impl HttpClientKey {
+    pub(crate) fn from_settings(s: &crate::http_settings::HttpSettings) -> Self {
+        let (connect, read) = s.timeouts();
+        Self { connect, read, pool_max_idle_per_host: s.pool_max_idle_per_host() }
+    }
+}
+
+/// Glossarion's pooled `requests.Session`: connect timeout, socket read timeout (also between the
+/// chunks of a stream) and `pool_maxsize` connections per host; no limit on the whole request.
+pub(crate) fn build_http_client(key: &HttpClientKey) -> reqwest::ClientBuilder {
+    let mut builder = Client::builder()
+        .connect_timeout(key.connect)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(key.pool_max_idle_per_host);
+    if let Some(read) = key.read {
+        builder = builder.read_timeout(read);
+    }
+    builder
+}
+
+/// Shared connection-pooled HTTP client for LLM completions, rebuilt when the HTTP settings change.
 pub fn shared_http_client() -> Client {
-    SHARED_HTTP_CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .connect_timeout(Duration::from_secs(20))
-                .timeout(Duration::from_secs(600))
-                .pool_idle_timeout(Duration::from_secs(90))
-                .build()
-                .expect("Failed to build shared reqwest client")
-        })
-        .clone()
+    let key = HttpClientKey::from_settings(&crate::http_settings::current());
+    let cell = SHARED_HTTP_CLIENT.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((built_for, client)) = guard.as_ref() {
+        if *built_for == key {
+            return client.clone();
+        }
+    }
+    let client = build_http_client(&key)
+        .build()
+        .expect("Failed to build shared reqwest client");
+    *guard = Some((key, client.clone()));
+    client
 }
 
 /// Shared connection-pooled HTTP client for OAuth / CDP / control requests (60s timeout).
@@ -501,7 +532,29 @@ impl OpenAiCompatibleAdapter {
         let url = format!("{base}/chat/completions");
         let body = self.build_request_body(req, stream, allow_temp);
 
-        let mut builder = self.client.post(&url).json(&body);
+        // "Enable TOR Proxy Rotation" applies to ocz/ (OpenCode Zen free models): each request
+        // through its own Tor circuit, never a direct fallback.
+        let tor_route = if self.manifest.id == "ocz" && crate::tor::enabled() {
+            let route = crate::tor::request_route(on_delta)
+                .await
+                .map_err(|e| anyhow!("OpenCode Zen Tor proxy: {e}"))?;
+            if let Some(cb) = on_delta {
+                cb(StreamDelta::Status(format!(
+                    "🧄 OpenCode Zen: routing request through Tor (127.0.0.1:{}, fresh circuit identity {})",
+                    route.port,
+                    route.circuit_label()
+                )));
+            }
+            Some(route)
+        } else {
+            None
+        };
+        let client = tor_route
+            .as_ref()
+            .map(|r| r.client.clone())
+            .unwrap_or_else(|| self.client.clone());
+
+        let mut builder = client.post(&url).json(&body);
         if let Some(timeout_s) = req.read_timeout_secs.filter(|&s| s > 0) {
             builder = builder.timeout(Duration::from_secs(timeout_s));
         }
@@ -540,7 +593,13 @@ impl OpenAiCompatibleAdapter {
 
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(format_http_error(status, &headers, &raw_body));
+            let err = format_http_error(status, &headers, &raw_body);
+            if let Some(route) = tor_route.as_ref() {
+                if crate::tor::looks_blocked(&err.to_string()) {
+                    route.notify_block(on_delta).await;
+                }
+            }
+            return Err(err);
         }
 
         // Check if server actually returned SSE (some proxies return JSON even when stream=true)
@@ -626,7 +685,7 @@ impl OpenAiCompatibleAdapter {
             .enable_repetition_watch
             .then(|| RepetitionWatch::new(3, 3.0));
         let chunk_timeout =
-            Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
+            crate::http_settings::stall_timeout(req.read_timeout_secs);
 
         'outer: loop {
             let next_chunk = tokio::time::timeout(chunk_timeout, byte_stream.next()).await;
@@ -1129,7 +1188,7 @@ impl AnthropicNativeAdapter {
             .enable_repetition_watch
             .then(|| RepetitionWatch::new(3, 3.0));
         let chunk_timeout =
-            Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
+            crate::http_settings::stall_timeout(req.read_timeout_secs);
 
         'outer: loop {
             let next_chunk = tokio::time::timeout(chunk_timeout, byte_stream.next()).await;
@@ -1591,7 +1650,7 @@ impl ModelProvider for GeminiNativeAdapter {
             .enable_repetition_watch
             .then(|| RepetitionWatch::new(3, 3.0));
         let chunk_timeout =
-            Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
+            crate::http_settings::stall_timeout(req.read_timeout_secs);
 
         'outer: loop {
             let next_chunk = tokio::time::timeout(chunk_timeout, byte_stream.next()).await;
