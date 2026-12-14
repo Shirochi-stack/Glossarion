@@ -1825,7 +1825,10 @@ impl GlossaryStore {
                 let is_gender_entry =
                     crate::gender_tracking::type_has_gender(types, &t.category) || !gender_text.is_empty();
                 let emitted = ctx.emitted_gender(&t.source, &t.gender, &avail);
-                if is_gender_entry && crate::gender_tracking::BINARY_GENDERS.contains(&emitted.as_str()) {
+                if is_gender_entry && ctx.excluded(&t.source) {
+                    // "Exclude Gender Column": the row is sent without a gender
+                    gender_text.clear();
+                } else if is_gender_entry && crate::gender_tracking::BINARY_GENDERS.contains(&emitted.as_str()) {
                     gender_text = crate::gender_tracking::display_gender(&emitted);
                 }
             }

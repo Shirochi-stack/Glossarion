@@ -1829,6 +1829,8 @@ fn tracker_gender(entry: &Value, chapter: Option<f64>) -> (&'static str, bool) {
     match gt::normalized_decision(Some(entry)).as_str() {
         "male" => return ("male", false),
         "female" => return ("female", false),
+        // "Exclude Gender Column": several people, never one gender
+        gt::EXCLUDE_DECISION => return ("", true),
         _ => {}
     }
     let counts = gt::gender_counts(Some(entry));
@@ -3789,12 +3791,14 @@ mod tests {
             "보": {"decision": "auto", "occurrences": [occ("male", 1), occ("female", 2)]},
             "카이": {"decision": "auto", "occurrences": [occ("male", 1), occ("male", 2), occ("female", 5), occ("female", 6)]},
             "덴": {"decision": "male", "occurrences": [occ("female", 1)]},
+            "경": {"decision": "exclude", "occurrences": [occ("male", 1)]},
         }});
         let entries = vec![
             entry("character", "Mira", "미라", "", ""),
             entry("character", "Bo", "보", "male", ""),
             entry("character", "Kai", "카이", "", ""),
             entry("character", "Den", "덴", "female", ""),
+            entry("character", "Guard", "경", "male", ""),
         ];
         let g = character_genders(&entries, Some(&tracker), Some(6.0));
         // the tracker alone gives Mira a gender
@@ -3807,6 +3811,8 @@ mod tests {
         assert!(!character_genders(&entries, Some(&tracker), Some(3.0)).contains_key("Kai"));
         // the decision disagrees with the glossary: no gender
         assert!(!g.contains_key("Den"));
+        // "Exclude Gender Column": never a gender
+        assert!(!g.contains_key("Guard"));
     }
 
     #[test]

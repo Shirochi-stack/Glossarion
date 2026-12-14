@@ -22,6 +22,16 @@ use crate::glossary_output::EntryTypeConfig;
 
 pub const BINARY_GENDERS: [&str; 2] = ["male", "female"];
 
+/// The "Exclude Gender Column" decision (`EXCLUDE_DECISION`): the name is not one character with
+/// one gender (a title used for several people). Its gender column stays blank and the tracker
+/// never gives it a gender; the occurrences are kept so the decision can be changed back.
+pub const EXCLUDE_DECISION: &str = "exclude";
+
+/// `VALID_DECISIONS`: auto, male, female, exclude.
+fn valid_decision(d: &str) -> bool {
+    d == "auto" || d == EXCLUDE_DECISION || is_binary(d)
+}
+
 static TRACKER_LOCK: Mutex<()> = Mutex::new(());
 
 /// `normalize_gender`: lower case, with the common aliases (m, woman, girl, ...).
@@ -486,7 +496,7 @@ pub fn sync_tracker_file(
     Ok(changed)
 }
 
-/// `set_gender_tracker_decisions`: the Glossary Editor's per-name decision (auto / male / female)
+/// `set_gender_tracker_decisions`: the Glossary Editor's per-name decision (auto / male / female / exclude)
 /// for every chapter, for names the tracker already has. True when the file changed.
 pub fn set_decisions(config: &ConfigStore, glossary_path: &Path, decisions: &[(String, String)]) -> std::io::Result<bool> {
     let path = tracker_path_for_glossary(glossary_path);
@@ -502,7 +512,7 @@ pub fn set_decisions(config: &ConfigStore, glossary_path: &Path, decisions: &[(S
                 continue;
             };
             let mut d = normalize_gender(requested);
-            if is_unknown_gender(&d) || !(d == "auto" || is_binary(&d)) {
+            if is_unknown_gender(&d) || !valid_decision(&d) {
                 d = "auto".into();
             }
             if item.get("decision").and_then(Value::as_str) != Some(d.as_str()) {
@@ -528,11 +538,16 @@ pub fn normalized_decision(entry: Option<&Value>) -> String {
         .and_then(Value::as_str)
         .map(normalize_gender)
         .unwrap_or_else(|| "auto".into());
-    if d == "auto" || is_binary(&d) {
+    if valid_decision(&d) {
         d
     } else {
         "auto".into()
     }
+}
+
+/// `gender_excluded`: the entry's decision is "Exclude Gender Column": no gender, ever.
+pub fn gender_excluded(entry: Option<&Value>) -> bool {
+    normalized_decision(entry) == EXCLUDE_DECISION
 }
 
 /// `normalized_occurrences`: known genders only, one per (gender, chapter, file).
@@ -623,6 +638,9 @@ pub fn resolved_storage_gender(entry: Option<&Value>, existing: &str) -> String 
     if is_binary(&d) {
         return d;
     }
+    if d == EXCLUDE_DECISION {
+        return String::new();
+    }
     automatic_storage_gender(entry, existing)
 }
 
@@ -691,6 +709,10 @@ pub fn effective_gender(
     if is_binary(&d) {
         return d;
     }
+    if d == EXCLUDE_DECISION {
+        // not the stored gender either: that is what the decision excludes
+        return String::new();
+    }
     if let Some(g) = automatic_chapter_gender(entry, chapter_num, chapter_file, threshold, bias) {
         if !g.is_empty() {
             return g;
@@ -741,6 +763,11 @@ impl GenderContext {
         if is_binary(&decision) {
             return actual == decision;
         }
+        if decision == EXCLUDE_DECISION {
+            // one row survives (the most observed gender's), sent without a gender
+            let carrier = automatic_storage_gender(entry, "");
+            return !available.contains(&carrier) || actual == carrier;
+        }
         if self.threshold >= 1.0 && self.bias == "none" {
             return true;
         }
@@ -754,6 +781,12 @@ impl GenderContext {
             return true;
         }
         actual == wanted
+    }
+
+    /// glossary_compressor `_gender_excluded_for`: the name's decision is "Exclude Gender Column",
+    /// so its row is sent without a gender.
+    pub fn excluded(&self, raw_name: &str) -> bool {
+        gender_excluded(tracker_entry(&self.tracker, raw_name))
     }
 
     /// glossary_compressor `_emitted_gender`: the gender a surviving row is sent with (lower case).
@@ -774,6 +807,13 @@ impl GenderContext {
 pub fn resolved_gender_updates(tracker: &Value, rows: &[(i64, String, String)]) -> Vec<(i64, String)> {
     let mut out = Vec::new();
     for (id, raw, stored) in rows {
+        // "Exclude Gender Column": the name's row keeps no gender
+        if gender_excluded(tracker_entry(tracker, raw)) {
+            if !stored.trim().is_empty() {
+                out.push((*id, String::new()));
+            }
+            continue;
+        }
         let g = normalize_gender(stored);
         if !is_binary(&g) {
             continue;
@@ -909,6 +949,30 @@ mod tests {
         assert!(ctx.variant_allowed("린", "female", &both));
         assert!(!ctx.variant_allowed("린", "male", &both));
         assert_eq!(ctx.emitted_gender("unknown name", "Male", &one), "male");
+    }
+
+    #[test]
+    fn the_exclude_decision_keeps_one_row_without_a_gender() {
+        let mut t = tracker_with(&["male", "male", "male", "female"]);
+        t["entries"]["린"]["decision"] = json!("Exclude");
+        let entry = tracker_entry(&t, "린");
+        assert!(gender_excluded(entry));
+        assert_eq!(resolved_storage_gender(entry, "male"), "");
+        assert_eq!(effective_gender(entry, "male", Some(1.0), "", 0.1, "none"), "");
+        let ctx = GenderContext {
+            tracker: t.clone(),
+            threshold: 0.0,
+            bias: "none".into(),
+            chapter_num: Some(4.0),
+            chapter_file: String::new(),
+        };
+        assert!(ctx.excluded("린"));
+        // the most observed gender's row carries the name
+        let both = vec!["male".to_string(), "female".to_string()];
+        assert!(ctx.variant_allowed("린", "male", &both));
+        assert!(!ctx.variant_allowed("린", "female", &both));
+        let rows = vec![(1, "린".to_string(), "Male".to_string()), (2, "수".to_string(), "".to_string())];
+        assert_eq!(resolved_gender_updates(&t, &rows), vec![(1, String::new())]);
     }
 
     #[test]
