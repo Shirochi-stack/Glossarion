@@ -1965,10 +1965,37 @@ class ReviewDialog(QDialog):
 
     # ─── Review generation ───────────────────────────────────────────
 
+    def _main_run_active(self) -> bool:
+        """A translation, glossary, QA, EPUB or PDF run of the main window is going (its Stop would stop a review too)."""
+        check = getattr(self.translator_gui, '_is_any_process_running', None)
+        if check is None:
+            return False
+        try:
+            return bool(check())
+        except Exception:
+            return False
+
+    def _enable_start_buttons(self, enabled: bool = True):
+        """Start Review / Review all Files: enabled only while no main-window run is going."""
+        allowed = bool(enabled) and not self._main_run_active()
+        try:
+            self.start_btn.setEnabled(allowed)
+            if hasattr(self, 'generate_all_btn'):
+                self.generate_all_btn.setEnabled(allowed)
+        except RuntimeError:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._enable_start_buttons(self.start_btn.isEnabled())
+
     def _on_start_review(self):
         """Start the review generation in a background thread."""
         if self._review_thread and self._review_thread.is_alive():
             return  # Already running
+        if self._main_run_active():
+            self._enable_start_buttons(False)
+            return
 
         # Warn only if a saved review file exists on disk
         review_paths = self._get_review_paths()
@@ -2126,6 +2153,9 @@ class ReviewDialog(QDialog):
         """Generate reviews for all selected EPUBs (sequential or parallel)."""
         if self._review_thread and self._review_thread.is_alive():
             return  # Already running
+        if self._main_run_active():
+            self._enable_start_buttons(False)
+            return
 
         if self._is_volume_mode():
             self._on_start_review()
@@ -2274,8 +2304,7 @@ class ReviewDialog(QDialog):
                     self._stop_spinner_timer.stop()
                     self.start_btn.show()
                     self.generate_all_btn.show()
-                    self.start_btn.setEnabled(True)
-                    self.generate_all_btn.setEnabled(True)
+                    self._enable_start_buttons()
                     self.volume_mode_checkbox.setEnabled(True)
                     self._volume_order_btn.setEnabled(True)
                     self.save_btn.setEnabled(True)
@@ -2793,11 +2822,10 @@ class ReviewDialog(QDialog):
         self.stop_btn.hide()
         self._stop_spinner_timer.stop()
         self.start_btn.show()
-        self.start_btn.setEnabled(True)
         if (hasattr(self, 'generate_all_btn') and len(self._all_epub_paths) > 1
                 and not self._is_volume_mode()):
             self.generate_all_btn.show()
-            self.generate_all_btn.setEnabled(True)
+        self._enable_start_buttons()
         self.volume_mode_checkbox.setEnabled(True)
         self._volume_order_btn.setEnabled(True)
 
@@ -2859,13 +2887,7 @@ class ReviewDialog(QDialog):
 
         # SAFETY: Always re-enable buttons after max 3 seconds, even if animation fails
         def _safety_reenable():
-            try:
-                if not self.start_btn.isEnabled():
-                    self.start_btn.setEnabled(True)
-                if hasattr(self, 'generate_all_btn') and not self.generate_all_btn.isEnabled():
-                    self.generate_all_btn.setEnabled(True)
-            except RuntimeError:
-                pass
+            self._enable_start_buttons()
         QTimer.singleShot(3000, _safety_reenable)
 
         opacity_effect = QGraphicsOpacityEffect(self.log_field)
@@ -2903,11 +2925,7 @@ class ReviewDialog(QDialog):
                 pass
             # Re-enable start button ALWAYS (outside try/except)
             def _reenable_btns():
-                try:
-                    self.start_btn.setEnabled(True)
-                    self.generate_all_btn.setEnabled(True)
-                except RuntimeError:
-                    pass
+                self._enable_start_buttons()
             QTimer.singleShot(200, _reenable_btns)
 
         fade_out.finished.connect(_swap_and_fade_in)
@@ -3184,11 +3202,11 @@ class ReviewDialog(QDialog):
 
             # Ensure start button is usable after delete
             self.start_btn.show()
-            self.start_btn.setEnabled(True)
+            self.start_btn.setEnabled(not self._main_run_active())
             if (hasattr(self, 'generate_all_btn') and len(self._all_epub_paths) > 1
                     and not self._is_volume_mode()):
                 self.generate_all_btn.show()
-                self.generate_all_btn.setEnabled(True)
+                self.generate_all_btn.setEnabled(not self._main_run_active())
 
             # Update the review indicator in main GUI
             try:
