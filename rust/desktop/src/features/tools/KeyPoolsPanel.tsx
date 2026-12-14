@@ -22,7 +22,29 @@ import type { KeyPoolsView, PoolKeyEntry, ProviderManifest } from "../../lib/api
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 
-const KEYLESS_PROVIDERS = new Set(["ollama", "authcd", "authgem", "authgpt", "authnd", "opera"]);
+const KEYLESS_PROVIDERS = new Set([
+  "ollama",
+  "authcd",
+  "authgem",
+  "authgpt",
+  "authnd",
+  "opera",
+  "lmstudio",
+  "local",
+  "ollamapull",
+  "koboldpull",
+  "opencode",
+  "ocz",
+  "vertex",
+  "google-translate",
+  "google-translate-free",
+]);
+
+/** `authgpt2`, `authcd3` ...: numbered sign-ins never use a key string. */
+export function isKeylessProviderId(provider: string): boolean {
+  const id = provider.trim().toLowerCase();
+  return KEYLESS_PROVIDERS.has(id) || /^(authgpt|authcd|authnd)[1-9]\d{0,3}$/.test(id);
+}
 
 /** Custom themed autocomplete combobox replacing native <datalist> (avoids dark OS popups on light theme). */
 function ModelOverrideCombobox({
@@ -215,7 +237,7 @@ export function KeyPoolsPanel() {
   const pool = data?.pools.find((p) => p.id === activePoolId) ?? data?.pools[0];
   const selectedProvider = providers.find((p) => p.id === provider);
   const isKeylessProvider =
-    selectedProvider?.requires_api_key === false || KEYLESS_PROVIDERS.has(provider.toLowerCase());
+    selectedProvider?.requires_api_key === false || isKeylessProviderId(provider);
 
   const resetForm = () => {
     setEditingIndex(null);
@@ -786,7 +808,7 @@ export function KeyPoolsPanel() {
                         {providerLabel(entry.provider)}
                       </span>
                       <span className="font-mono text-[11.5px] text-muted">
-                        {entry.api_key_masked || (KEYLESS_PROVIDERS.has((entry.provider || "").toLowerCase()) ? "Keyless" : "No key")}
+                        {entry.api_key_masked || (isKeylessProviderId(entry.provider || "") ? "Keyless" : "No key")}
                       </span>
                       {entry.last_test_ok != null && (
                         <span

@@ -20,6 +20,26 @@ pub enum AdapterKind {
     #[serde(rename = "opera")]
     Opera,
     GoogleTranslateFree,
+    /// xAI Grok: chat completions, plus the Responses API for the multi-agent models.
+    Xai,
+    /// Azure OpenAI deployments (`api-key` header, `?api-version=`).
+    Azure,
+    /// Vertex AI Model Garden (Claude and Gemini through a Google service account).
+    Vertex,
+    Cohere,
+    Ai21,
+    Replicate,
+    #[serde(rename = "alephalpha")]
+    AlephAlpha,
+    #[serde(rename = "huggingface")]
+    HuggingFace,
+    #[serde(rename = "deepl")]
+    DeepL,
+    GoogleTranslate,
+    /// `ollamapull/`: Ollama started and fed by the app.
+    OllamaPull,
+    /// `koboldpull/`: KoboldCpp downloaded and started by the app.
+    KoboldPull,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -146,9 +166,150 @@ pub struct ProviderManifest {
     pub enabled: bool,
     #[serde(default)]
     pub builtin: bool,
+    /// Leading text of a bare model name that routes here, like Glossarion's `startswith` routing
+    /// (`mistral-large-latest` -> `mistral`, `grok-4` -> `xai`). The longest match wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_name_prefixes: Vec<String>,
+    /// Always request the chat as a stream, even with the streaming setting off (NanoGPT drops a
+    /// long non-streaming request after about 340 seconds).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_stream: bool,
+    /// Environment variable that replaces `base_url` (for example `GROQ_API_URL`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_url_env: String,
+    /// Text appended to the environment variable's value (NanoGPT: `/api/v1`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_url_env_suffix: String,
+    /// Settings key (taxonomy) that replaces `base_url`, for example `groq_base_url`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_url_setting: String,
+    /// Environment variables that hold this provider's API key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_key_env: Vec<String>,
+    /// Key sent when none is configured (OpenCode's free tier accepts `public`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_api_key: String,
+    /// Text put in front of the model name unless it already starts with `model_wrap_skip_prefix`
+    /// (Fireworks: `accounts/fireworks/models/`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_wrap_prefix: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_wrap_skip_prefix: String,
+    /// For a numbered sign-in (`authgpt2`): the provider it was cloned from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_of: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_number: Option<u32>,
     /// Data directory used to resolve token files. Runtime-only; never serialized.
     #[serde(skip)]
     pub auth_dir: Option<PathBuf>,
+}
+
+impl ProviderManifest {
+    /// `base_url` after the environment override (`base_url_env` + `base_url_env_suffix`).
+    /// Per-key endpoints and the settings override (`base_url_setting`) win over this.
+    pub fn effective_base_url(&self) -> String {
+        if !self.base_url_env.is_empty() {
+            if let Ok(value) = std::env::var(&self.base_url_env) {
+                let value = value.trim().trim_end_matches('/');
+                if !value.is_empty() {
+                    return format!("{value}{}", self.base_url_env_suffix);
+                }
+            }
+        }
+        self.base_url.clone()
+    }
+
+    /// The model name as the provider's API wants it (see `model_wrap_prefix`).
+    pub fn wire_model(&self, model: &str) -> String {
+        if self.model_wrap_prefix.is_empty() {
+            return model.to_string();
+        }
+        if !self.model_wrap_skip_prefix.is_empty() && model.starts_with(&self.model_wrap_skip_prefix) {
+            return model.to_string();
+        }
+        format!("{}{model}", self.model_wrap_prefix)
+    }
+}
+
+/// Providers with several sign-ins: `authgpt`, `authcd` and `authnd` accept a number
+/// (`authgpt2/gpt-5.5`), exactly like Glossarion's `authgptN/` routes.
+pub const NUMBERED_ACCOUNT_BASES: &[&str] = &["authgpt", "authcd", "authnd"];
+
+/// `(base provider, account number, length of the matched prefix)` when `spec` starts with a
+/// numbered sign-in route such as `authgpt2` or `authcd3/`. The prefix must end the text or be
+/// followed by `/`, and carry one to four digits (as in Glossarion).
+pub fn parse_numbered_account(spec: &str) -> Option<(&'static str, u32, usize)> {
+    let lc = spec.trim().to_ascii_lowercase();
+    for base in NUMBERED_ACCOUNT_BASES {
+        let Some(rest) = lc.strip_prefix(base) else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() || digits.len() > 4 {
+            continue;
+        }
+        let after = &rest[digits.len()..];
+        if !(after.is_empty() || after.starts_with('/')) {
+            continue;
+        }
+        let n: u32 = digits.parse().ok()?;
+        if n == 0 {
+            continue;
+        }
+        return Some((base, n, base.len() + digits.len()));
+    }
+    None
+}
+
+/// A numbered sign-in of `base`: its own id, route and token file (`authgpt_tokens_2.json`).
+pub fn numbered_account_manifest(base: &ProviderManifest, n: u32) -> ProviderManifest {
+    let mut m = base.clone();
+    m.id = format!("{}{n}", base.id);
+    m.name = format!("{} #{n}", base.name);
+    m.route_prefixes = vec![m.id.clone()];
+    m.aliases = Vec::new();
+    m.model_prefix = None;
+    m.model_name_prefixes = Vec::new();
+    m.builtin = false;
+    m.account_of = base.id.clone();
+    m.account_number = Some(n);
+    if let Some(auth) = m.auth.as_mut() {
+        let file = auth.token_file.trim();
+        auth.token_file = if file.is_empty() {
+            String::new()
+        } else {
+            match file.rsplit_once('.') {
+                Some((stem, ext)) => format!("{stem}_{n}.{ext}"),
+                None => format!("{file}_{n}"),
+            }
+        };
+    }
+    m
+}
+
+/// Numbered sign-ins created on the fly (an `authgpt7/` route nobody added in the UI).
+/// They live for the whole run, which is bounded by the few accounts a person has.
+fn leaked_account(base: &ProviderManifest, n: u32) -> &'static ProviderManifest {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static ProviderManifest>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = format!(
+        "{}|{}|{n}",
+        base.auth_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        base.id
+    );
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(found) = guard.get(&key) {
+        return *found;
+    }
+    let leaked: &'static ProviderManifest = Box::leak(Box::new(numbered_account_manifest(base, n)));
+    guard.insert(key, leaked);
+    leaked
 }
 
 impl Default for ProviderManifest {
@@ -173,6 +334,17 @@ impl Default for ProviderManifest {
             auth: None,
             enabled: true,
             builtin: false,
+            model_name_prefixes: Vec::new(),
+            force_stream: false,
+            base_url_env: String::new(),
+            base_url_env_suffix: String::new(),
+            base_url_setting: String::new(),
+            api_key_env: Vec::new(),
+            default_api_key: String::new(),
+            model_wrap_prefix: String::new(),
+            model_wrap_skip_prefix: String::new(),
+            account_of: String::new(),
+            account_number: None,
             auth_dir: None,
         }
     }
@@ -206,7 +378,15 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
 
+/// Every built-in provider: the core set below plus the API-key providers in `catalog.rs`.
 pub fn builtin_manifests() -> Vec<ProviderManifest> {
+    let mut all = core_manifests();
+    crate::catalog::decorate_core_manifests(&mut all);
+    all.extend(crate::catalog::api_provider_manifests());
+    all
+}
+
+fn core_manifests() -> Vec<ProviderManifest> {
     vec![
         ProviderManifest {
             id: "openai".into(),
@@ -624,6 +804,53 @@ impl ProviderRegistry {
         self.manifests.get(id)
     }
 
+    /// The provider `id`, or a numbered sign-in (`authgpt3`) that was never saved as its own provider.
+    pub fn find_or_numbered(&self, id: &str) -> Option<ProviderManifest> {
+        if let Some(m) = self.manifests.get(id) {
+            return Some(m.clone());
+        }
+        let (base, n, len) = parse_numbered_account(id)?;
+        if len != id.trim().len() {
+            return None;
+        }
+        self.manifests
+            .get(base)
+            .map(|b| numbered_account_manifest(b, n))
+    }
+
+    /// Add another sign-in of `base_id` (`authgpt`, `authcd`, `authnd`): the next free number from 2
+    /// (or `number`), saved as its own provider with its own token file (`authgpt_tokens_2.json`).
+    pub fn add_numbered_account(
+        &mut self,
+        base_id: &str,
+        number: Option<u32>,
+    ) -> Result<ProviderManifest> {
+        if !NUMBERED_ACCOUNT_BASES.contains(&base_id) {
+            anyhow::bail!(
+                "{base_id} has no numbered accounts (only {} do)",
+                NUMBERED_ACCOUNT_BASES.join(", ")
+            );
+        }
+        let base = self
+            .manifests
+            .get(base_id)
+            .cloned()
+            .with_context(|| format!("Unknown provider '{base_id}'"))?;
+        let n = match number {
+            Some(n) if n >= 2 && n <= 9999 => n,
+            Some(_) => anyhow::bail!("Account numbers run from 2 to 9999 (the first account has no number)"),
+            None => (2u32..=9999)
+                .find(|n| !self.manifests.contains_key(&format!("{base_id}{n}")))
+                .context("No free account number")?,
+        };
+        if self.manifests.contains_key(&format!("{base_id}{n}")) {
+            anyhow::bail!("{base_id}{n} already exists");
+        }
+        let manifest = numbered_account_manifest(&base, n);
+        self.save_manifest(manifest.clone())?;
+        Ok(self.manifests.get(&manifest.id).cloned().unwrap_or(manifest))
+    }
+
     /// Resolve a `provider/model`, `route/prefix/model`, or plain model name.
     pub fn resolve_model<'a>(&'a self, model_spec: &'a str) -> (&'a ProviderManifest, String) {
         let spec = model_spec.trim();
@@ -673,21 +900,46 @@ impl ProviderRegistry {
             return (m, raw);
         }
 
+        // `authgpt2/model`: a numbered sign-in that was never saved as its own provider.
+        if let Some((base, n, len)) = parse_numbered_account(spec) {
+            if let Some(b) = self.manifests.get(base) {
+                let rest = spec.get(len + 1..).unwrap_or("").to_string();
+                return (leaked_account(b, n), rest);
+            }
+        }
+
+        // `vertex_ai/...` and `...@version` Model Garden names.
         let lc = spec.to_ascii_lowercase();
-        if lc.starts_with("claude") {
-            if let Some(m) = self.manifests.get("anthropic") {
-                return (m, model_spec.to_string());
+        if let Some(rest) = lc
+            .strip_prefix("vertex_ai/")
+            .or_else(|| lc.strip_prefix("vertex/"))
+        {
+            if let Some(m) = self.manifests.get("vertex") {
+                let _ = rest;
+                let cut = spec.find('/').map(|i| i + 1).unwrap_or(0);
+                return (m, spec[cut..].to_string());
             }
         }
-        if lc.starts_with("gemini") {
-            if let Some(m) = self.manifests.get("gemini") {
-                return (m, model_spec.to_string());
+        if spec.contains('@') && !spec.contains('/') {
+            if let Some(m) = self.manifests.get("vertex") {
+                return (m, spec.to_string());
             }
         }
-        if lc.starts_with("deepseek") {
-            if let Some(m) = self.manifests.get("deepseek") {
-                return (m, model_spec.to_string());
+
+        // Bare model names: the longest `model_name_prefixes` entry that starts the name.
+        let mut best: Option<(&ProviderManifest, usize)> = None;
+        for m in self.manifests.values().filter(|m| m.enabled) {
+            for p in &m.model_name_prefixes {
+                if !p.is_empty()
+                    && lc.starts_with(&p.to_ascii_lowercase())
+                    && best.map(|(_, l)| p.len() > l).unwrap_or(true)
+                {
+                    best = Some((m, p.len()));
+                }
             }
+        }
+        if let Some((m, _)) = best {
+            return (m, model_spec.to_string());
         }
         let fallback = self
             .manifests
@@ -732,6 +984,20 @@ impl ProviderRegistry {
                     }
                 }
                 return (m.clone(), clean);
+            }
+            if let Some((base, n, len)) = parse_numbered_account(&hint) {
+                if len == hint.len() {
+                    if let Some(b) = self.manifests.get(base) {
+                        let numbered = numbered_account_manifest(b, n);
+                        let pref = format!("{}/", numbered.id);
+                        let clean = effective_spec
+                            .get(..pref.len())
+                            .filter(|h| h.eq_ignore_ascii_case(&pref))
+                            .map(|_| effective_spec[pref.len()..].to_string())
+                            .unwrap_or_else(|| effective_spec.to_string());
+                        return (numbered, clean);
+                    }
+                }
             }
         }
         let (m, id) = self.resolve_model(effective_spec);
@@ -842,5 +1108,128 @@ mod tests {
         let (google_free, google_model) = reloaded.resolve_model("google-translate-free");
         assert_eq!(google_free.adapter, AdapterKind::GoogleTranslateFree);
         assert_eq!(google_model, "google-translate-free");
+    }
+
+    fn registry() -> (tempfile::TempDir, ProviderRegistry) {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ProviderRegistry::load(dir.path()).unwrap();
+        (dir, reg)
+    }
+
+    #[test]
+    fn api_providers_route_by_prefix_alias_and_bare_name() {
+        let (_dir, reg) = registry();
+        for (spec, id, model) in [
+            ("groq/llama-3.3-70b-versatile", "groq", "llama-3.3-70b-versatile"),
+            ("groq/openai/gpt-oss-120b", "groq", "openai/gpt-oss-120b"),
+            ("eh/gpt-4o", "electronhub", "gpt-4o"),
+            ("nan/deepseek-chat", "nanogpt", "deepseek-chat"),
+            ("sam/Meta-Llama-3.3-70B-Instruct", "sambanova", "Meta-Llama-3.3-70B-Instruct"),
+            ("oc/gpt-5.4", "opencode", "gpt-5.4"),
+            ("ocz/mimo-v2.5-free", "ocz", "mimo-v2.5-free"),
+            ("lmstudio/qwen3", "lmstudio", "qwen3"),
+            ("local/model", "local", "model"),
+            ("chutes/deepseek-ai/DeepSeek-V3.2", "chutes", "deepseek-ai/DeepSeek-V3.2"),
+            ("poe/GPT-4o", "poe", "GPT-4o"),
+            ("vertex/gemini-2.5-pro", "vertex", "gemini-2.5-pro"),
+            ("vertex_ai/claude-sonnet-4@20250514", "vertex", "claude-sonnet-4@20250514"),
+            ("claude-sonnet-4@20250514", "vertex", "claude-sonnet-4@20250514"),
+            ("azure/my-deployment", "azure", "my-deployment"),
+            ("ollamapull/qwen3.5:2b", "ollamapull", "qwen3.5:2b"),
+            ("koboldpull/hf.co/u/r:Q4_K_M", "koboldpull", "hf.co/u/r:Q4_K_M"),
+            ("deepl", "deepl", "deepl"),
+            ("google-translate", "google-translate", "google-translate"),
+            ("mistral-large-latest", "mistral", "mistral-large-latest"),
+            ("command-r-plus", "cohere", "command-r-plus"),
+            ("j2-ultra", "ai21", "j2-ultra"),
+            ("grok-4", "xai", "grok-4"),
+            ("sonar-pro", "perplexity", "sonar-pro"),
+            ("yi-34b-chat", "yi", "yi-34b-chat"),
+            ("qwen-plus", "qwen", "qwen-plus"),
+            ("glm-4.6", "zhipu", "glm-4.6"),
+            ("kimi-k2.6", "moonshot", "kimi-k2.6"),
+            ("claude-opus-4-8", "anthropic", "claude-opus-4-8"),
+            ("gemini-2.5-pro", "gemini", "gemini-2.5-pro"),
+            ("deepseek-chat", "deepseek", "deepseek-chat"),
+            ("gpt-5.4", "openai", "gpt-5.4"),
+        ] {
+            let (m, got) = reg.resolve_model(spec);
+            assert_eq!((m.id.as_str(), got.as_str()), (id, model), "routing {spec}");
+        }
+    }
+
+    #[test]
+    fn unknown_models_still_fall_back_to_openai() {
+        let (_dir, reg) = registry();
+        assert_eq!(reg.resolve_model("totally-unknown-model").0.id, "openai");
+    }
+
+    #[test]
+    fn numbered_accounts_get_their_own_route_and_token_file() {
+        assert_eq!(parse_numbered_account("authgpt2/gpt-5.5"), Some(("authgpt", 2, 8)));
+        assert_eq!(parse_numbered_account("authcd12"), Some(("authcd", 12, 8)));
+        assert_eq!(parse_numbered_account("authnd3/x/y"), Some(("authnd", 3, 7)));
+        assert_eq!(parse_numbered_account("authgpt/gpt-5.5"), None);
+        assert_eq!(parse_numbered_account("authgpt0/x"), None);
+        assert_eq!(parse_numbered_account("authgpt12345/x"), None);
+        assert_eq!(parse_numbered_account("authgptx/x"), None);
+
+        let (_dir, reg) = registry();
+        let (m, model) = reg.resolve_model("authgpt2/gpt-5.5");
+        assert_eq!(m.id, "authgpt2");
+        assert_eq!(m.adapter, AdapterKind::AuthGpt);
+        assert_eq!(model, "gpt-5.5");
+        assert_eq!(m.account_of, "authgpt");
+        assert_eq!(m.account_number, Some(2));
+        let base = reg.get("authgpt").unwrap();
+        let base_file = base.auth.as_ref().unwrap().token_file.clone();
+        let numbered_file = m.auth.as_ref().unwrap().token_file.clone();
+        assert_ne!(base_file, numbered_file);
+        assert!(numbered_file.contains("_2"), "{numbered_file}");
+        assert_eq!(m.auth_dir, base.auth_dir);
+
+        let (via_key, clean) = reg.resolve_for_key("authcd3", "authcd3/claude-sonnet-4-6", "");
+        assert_eq!(via_key.id, "authcd3");
+        assert_eq!(clean, "claude-sonnet-4-6");
+    }
+
+    #[test]
+    fn adding_accounts_takes_the_next_free_number_and_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = ProviderRegistry::load(dir.path()).unwrap();
+        let second = reg.add_numbered_account("authgpt", None).unwrap();
+        assert_eq!(second.id, "authgpt2");
+        let third = reg.add_numbered_account("authgpt", None).unwrap();
+        assert_eq!(third.id, "authgpt3");
+        let cd = reg.add_numbered_account("authcd", Some(5)).unwrap();
+        assert_eq!(cd.auth.as_ref().unwrap().token_file, "authcd_tokens_5.json");
+        assert!(reg.add_numbered_account("authcd", Some(5)).is_err());
+        assert!(reg.add_numbered_account("authcd", Some(1)).is_err());
+        assert!(reg.add_numbered_account("openai", None).is_err());
+
+        let again = ProviderRegistry::load(dir.path()).unwrap();
+        assert_eq!(again.get("authgpt3").unwrap().account_number, Some(3));
+        assert_eq!(again.get("authgpt3").unwrap().adapter, AdapterKind::AuthGpt);
+        // An account nobody added still resolves for login.
+        assert_eq!(again.find_or_numbered("authgpt9").unwrap().id, "authgpt9");
+        assert!(again.find_or_numbered("authgpt9x").is_none());
+        assert!(again.find_or_numbered("openai2").is_none());
+    }
+
+    #[test]
+    fn provider_environment_and_model_wrapping() {
+        let (_dir, reg) = registry();
+        let fw = reg.get("fireworks").unwrap();
+        assert_eq!(
+            fw.wire_model("llama-v3p1-70b-instruct"),
+            "accounts/fireworks/models/llama-v3p1-70b-instruct"
+        );
+        assert_eq!(
+            fw.wire_model("accounts/me/models/custom"),
+            "accounts/me/models/custom"
+        );
+        assert!(reg.get("nanogpt").unwrap().force_stream);
+        assert!(!reg.get("opencode").unwrap().requires_api_key);
+        assert_eq!(reg.get("opencode").unwrap().default_api_key, "public");
     }
 }

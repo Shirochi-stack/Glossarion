@@ -230,7 +230,56 @@ pub fn resolve_api_key_for_provider(cfg: &ConfigStore, provider_id: &str) -> Str
             }
         }
     }
+    // Providers from the built-in catalog name their own key variables (MISTRAL_API_KEY ...).
+    if let Some(m) = glossarion_providers::manifest::builtin_manifests()
+        .into_iter()
+        .find(|m| m.id == provider_id)
+    {
+        for ek in &m.api_key_env {
+            if let Ok(v) = std::env::var(ek) {
+                if !v.trim().is_empty() {
+                    return v.trim().to_string();
+                }
+            }
+        }
+    }
+    // Replicate keeps its token in its own setting (`replicate_api_key`).
+    if provider_id == "replicate" {
+        if let Some(v) = cfg.get_str("replicate_api_key").filter(|v| !v.trim().is_empty()) {
+            return v.trim().to_string();
+        }
+    }
+    // The global key belongs to the provider it was entered for: never send it to a local server,
+    // a sign-in route or a free tier that works without one.
+    if glossarion_providers::keys::is_keyless_provider(provider_id) {
+        return String::new();
+    }
     cfg.get_str("api_key").unwrap_or_default()
+}
+
+/// Settings the provider adapters read (`azure_api_version`, `vertex_ai_location` ...), by key.
+pub fn provider_settings_from_config(
+    cfg: &ConfigStore,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for key in [
+        "azure_api_version",
+        "google_cloud_credentials",
+        "google_vision_credentials",
+        "vertex_ai_location",
+        "replicate_api_key",
+    ] {
+        if let Some(v) = cfg.get_str(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            out.insert(key.to_string(), v);
+        }
+    }
+    // Glossarion falls back to the Vision credentials file for Vertex and Google Translate.
+    if !out.contains_key("google_cloud_credentials") {
+        if let Some(v) = out.get("google_vision_credentials").cloned() {
+            out.insert("google_cloud_credentials".into(), v);
+        }
+    }
+    out
 }
 
 fn raw_entries_to_pool(
@@ -240,11 +289,7 @@ fn raw_entries_to_pool(
 ) -> Vec<KeyPoolEntry> {
     let mut out = Vec::new();
     for item in raw {
-        let p_lc = item.provider.to_ascii_lowercase();
-        let keyless = matches!(
-            p_lc.as_str(),
-            "ollama" | "authcd" | "authgem" | "authgpt" | "authnd" | "opera"
-        );
+        let keyless = glossarion_providers::keys::is_keyless_provider(&item.provider);
         let entry = KeyPoolEntry {
             id: *start_id,
             name: item.name,
@@ -815,14 +860,26 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         let mut req = ctx.base_req.clone();
         req.model = model_id.clone();
         req.api_key = chosen_entry.api_key.clone();
-        req.stream = enable_streaming && manifest.supports_streaming;
+        // NanoGPT-style providers drop long non-streaming requests: they always stream.
+        req.stream = (enable_streaming && manifest.supports_streaming) || manifest.force_stream;
         req.enable_repetition_watch = ctx.config.get_bool_any(
             &["forced_truncation_enabled", "enable_repetition_watch"],
             true,
         );
+        req.provider_settings = provider_settings_from_config(ctx.config);
 
         if !chosen_entry.custom_endpoint.trim().is_empty() {
             req.base_url_override = Some(chosen_entry.custom_endpoint.trim().to_string());
+        } else if !manifest.base_url_setting.is_empty() {
+            // `groq_base_url`, `fireworks_base_url`: the Settings override of the provider's URL.
+            if let Some(url) = ctx
+                .config
+                .get_str(&manifest.base_url_setting)
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+            {
+                req.base_url_override = Some(url);
+            }
         }
         // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
         // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)

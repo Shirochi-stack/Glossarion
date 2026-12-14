@@ -268,6 +268,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/config", get(get_config).patch(patch_config))
         .route("/api/providers", get(list_providers).post(save_provider))
         .route("/api/providers/{id}", delete(delete_provider))
+        .route("/api/providers/{id}/accounts", post(add_provider_account))
         .route("/api/models", get(list_models))
         .route("/api/models/poll", post(poll_models))
         .route("/api/auth/{id}", get(get_auth_status))
@@ -415,11 +416,54 @@ async fn delete_provider(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
+    // Removing a numbered sign-in (`authgpt2`) also forgets its saved login.
+    let account_login = st
+        .providers
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|m| !m.account_of.is_empty())
+        .cloned();
+    if let Some(m) = account_login {
+        if let Some(auth) = m.auth.as_ref() {
+            if auth.kind == AuthKind::GeminiWeb {
+                let _ = authgem_logout(&m).await;
+            } else if let Ok(path) = token_store::token_path(&m, auth) {
+                let _ = token_store::remove_tokens(&path);
+            }
+        }
+    }
     let res = st.providers.lock().unwrap().delete_manifest(&id);
     match res {
         Ok(_) => {
             let list = st.providers.lock().unwrap().list();
             Json(json!({ "providers": list })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+    }
+}
+
+/// Add another sign-in of a provider that supports several (`authgpt`, `authcd`, `authnd`):
+/// `authgpt2`, `authgpt3` ... Each has its own token file, like Glossarion's `authgptN/` routes.
+async fn add_provider_account(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let number = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("number"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(u32::MAX as u64) as u32);
+    let res = st.providers.lock().unwrap().add_numbered_account(&id, number);
+    match res {
+        Ok(account) => {
+            let list = st.providers.lock().unwrap().list();
+            Json(json!({ "ok": true, "account": account, "providers": list })).into_response()
         }
         Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
     }
@@ -466,42 +510,19 @@ fn format_model_id(p: &ProviderManifest, raw: &str) -> String {
 }
 
 fn resolve_provider_key(st: &AppState, provider_id: &str) -> String {
+    // Sign-in routes and local servers (including numbered accounts) never use a key string;
+    // a key set on OpenCode / Vertex / Google Translate is still honoured below.
     if matches!(
         provider_id,
-        "authcd" | "authgem" | "authgpt" | "authnd" | "opera"
-    ) {
+        "authcd" | "authgem" | "authgpt" | "authnd" | "opera" | "lmstudio" | "local"
+            | "ollamapull" | "koboldpull"
+    ) || glossarion_providers::manifest::parse_numbered_account(provider_id)
+        .map(|(_, _, len)| len == provider_id.len())
+        .unwrap_or(false)
+    {
         return String::new();
     }
-    if let Ok(all) = st.config.get_all() {
-        if let Some(pk) = all
-            .get("provider_keys")
-            .and_then(|v| v.as_object())
-            .and_then(|m| m.get(provider_id))
-            .and_then(|v| v.as_str())
-        {
-            if !pk.trim().is_empty() {
-                return pk.trim().to_string();
-            }
-        }
-    }
-    let env_keys: &[&str] = match provider_id {
-        "openai" => &["OPENAI_API_KEY"],
-        "anthropic" => &["ANTHROPIC_API_KEY"],
-        "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        "openrouter" => &["OPENROUTER_API_KEY"],
-        "literouter" => &["LITEROUTER_API_KEY"],
-        "deepseek" => &["DEEPSEEK_API_KEY"],
-        "nvidia" => &["NVIDIA_API_KEY"],
-        _ => &[],
-    };
-    for ek in env_keys {
-        if let Ok(v) = std::env::var(ek) {
-            if !v.trim().is_empty() {
-                return v.trim().to_string();
-            }
-        }
-    }
-    st.config.get_str("api_key").unwrap_or_default()
+    glossarion_translator::dispatch::resolve_api_key_for_provider(&st.config, provider_id)
 }
 
 pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> Value {
@@ -571,10 +592,17 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
 
         let has_key = !resolve_provider_key(st, &p.id).is_empty();
         let status = cached_statuses.get(&p.id).cloned().unwrap_or_else(|| {
-            if p.id == "ollama" {
+            if matches!(p.id.as_str(), "ollama" | "lmstudio" | "local") {
                 "Local".into()
             } else if !p.requires_api_key {
                 match p.adapter {
+                    AdapterKind::OllamaPull | AdapterKind::KoboldPull => "Managed local".into(),
+                    AdapterKind::Vertex | AdapterKind::GoogleTranslate => {
+                        "Google credentials file".into()
+                    }
+                    _ if matches!(p.id.as_str(), "opencode" | "ocz") => {
+                        if has_key { "Key set".into() } else { "Free tier".into() }
+                    }
                     AdapterKind::AuthClaude | AdapterKind::AuthGpt => {
                         let signed_in = p
                             .auth
@@ -764,9 +792,15 @@ async fn poll_models(
                 continue;
             }
         }
+        // `groq_base_url` / `fireworks_base_url`: polling honours the Settings override too.
+        let base_override = (!manifest.base_url_setting.is_empty())
+            .then(|| st.config.get_str(&manifest.base_url_setting))
+            .flatten()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
         join_set.spawn(async move {
             let adapter = build_adapter(manifest.clone());
-            let res = adapter.list_models(&key, None).await;
+            let res = adapter.list_models(&key, base_override.as_deref()).await;
             (manifest, res)
         });
     }
@@ -909,7 +943,7 @@ async fn get_auth_status(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let manifest = st.providers.lock().unwrap().get(&id).cloned();
+    let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     match manifest {
         Some(manifest) => Json(auth_status_value(&manifest)).into_response(),
         None => err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'")),
@@ -925,7 +959,7 @@ async fn start_auth_login(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let manifest = st.providers.lock().unwrap().get(&id).cloned();
+    let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
@@ -1000,7 +1034,7 @@ async fn complete_auth_login(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let manifest = st.providers.lock().unwrap().get(&id).cloned();
+    let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
@@ -1035,7 +1069,7 @@ async fn refresh_auth_login(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let manifest = st.providers.lock().unwrap().get(&id).cloned();
+    let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
@@ -1089,7 +1123,7 @@ async fn logout_auth(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let manifest = st.providers.lock().unwrap().get(&id).cloned();
+    let manifest = st.providers.lock().unwrap().find_or_numbered(&id);
     let Some(manifest) = manifest else {
         return err_resp(StatusCode::NOT_FOUND, format!("Unknown provider '{id}'"));
     };
