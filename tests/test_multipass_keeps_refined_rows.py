@@ -88,6 +88,32 @@ def test_same_number_rows_survive_the_run_start_migration(tmp_path):
     assert rows[v02_file]["model_name"] == "model-b"
 
 
+def test_refinement_base_row_does_not_take_the_configured_model(tmp_path, monkeypatch):
+    """The video's chapters 149-150: an unrefined "(model unknown)" row showed the
+    run's model while still Completed, before its refinement request was sent."""
+    from TransateKRtoEN import FileUtilities, ProgressManager
+
+    monkeypatch.setenv("MODEL", "authgem/gemini-4-hydrogen")
+    progress = ProgressManager(str(tmp_path))
+    chapter = _chapter(2, 63, 152)
+    name = FileUtilities.create_chapter_filename(chapter, 63)
+    progress.prog["chapters"] = {
+        "63": {"actual_num": 63, "content_hash": "src", "output_file": name,
+               "status": "completed", "refinement_status": "not_refined", "last_updated": time.time()},
+    }
+
+    # refinement's base-row update before its skip checks and its send
+    progress.update(0, 63, "output-hash", name, status="completed", chapter_obj=chapter,
+                    prefer_thread_model=False)
+    rows = {row["output_file"]: row for row in progress.prog["chapters"].values()}
+    assert not rows[name].get("model_name")
+
+    # a translation finishing on a helper thread still gets the configured model
+    progress.update(0, 63, "output-hash", name, status="completed", chapter_obj=chapter)
+    rows = {row["output_file"]: row for row in progress.prog["chapters"].values()}
+    assert rows[name]["model_name"] == "authgem/gemini-4-hydrogen"
+
+
 # ----------------------------------------------------------------- e2e
 class _Server(http.server.ThreadingHTTPServer):
     daemon_threads = True

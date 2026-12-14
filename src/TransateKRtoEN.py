@@ -5819,8 +5819,14 @@ class ProgressManager:
         # Persist the configured request model as a terminal fallback instead
         # of leaving successfully translated entries as ``model unknown``.
         # Whenever actual routing metadata is available above, it still wins.
+        # A caller passing prefer_thread_model=False is not recording a request
+        # it just made (refinement re-asserting an existing "completed" row
+        # before its own skip checks), so it must not label the row with the
+        # configured model either: that showed the new model on unrefined
+        # chapters before their refinement was sent.
         if (
             status in ("completed", "failed", "qa_failed", "error")
+            and prefer_thread_model
             and not self._clean_model_name(chapter_info.get("model_name"))
         ):
             configured_model = self._clean_model_name(os.getenv("MODEL"))
