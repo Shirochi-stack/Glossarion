@@ -4,6 +4,7 @@ pub mod compute;
 pub mod dispatch;
 pub mod eta;
 pub mod events;
+pub mod extraction;
 pub mod glossary_engine;
 pub mod headers;
 pub mod image_translate;

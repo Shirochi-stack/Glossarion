@@ -1054,7 +1054,16 @@ impl JobEngine {
             .config
             .get_bool_any(&["output_sdlxliff", "write_sdlxliff"], true);
         let chunk_budget = crate::tsettings::chunk_budget_tokens(&self.config);
-        let budget_fingerprint = compute_budget_fingerprint(chunk_budget, max_tokens);
+        // Settings > Engine & Filtering: what the model gets for a chapter and how its answer comes back
+        let extraction = Arc::new(crate::extraction::ExtractionSettings::load(&self.config, &model_spec));
+        let budget_fingerprint = {
+            let fp = compute_budget_fingerprint(chunk_budget, max_tokens);
+            // chunks cached under another extraction method are not reused
+            match extraction.cache_tag() {
+                Some(tag) => format!("{fp}-{tag}"),
+                None => fp,
+            }
+        };
         let fuzzy_threshold = self
             .config
             .get_f64_any(&["glossary_fuzzy_threshold"], 0.90)
@@ -1239,6 +1248,7 @@ impl JobEngine {
             let ts = ts.clone();
             let target_lang = target_lang.clone();
             let budget_fingerprint = budget_fingerprint.clone();
+            let extraction = extraction.clone();
             let rotators = rotators.clone();
             let summary_rotators = summary_rotators.clone();
             let context_state = context_state.clone();
@@ -1295,7 +1305,10 @@ impl JobEngine {
                 };
 
                 // Passthrough pure image-only / cover / empty non-text pages as COPIED (matches Legacy)
-                if let Some(non_text_kind) = glossarion_qa::classify_non_text_html(&raw_html) {
+                // (Smart filtering also skips near-empty documents while chapter merging is on.)
+                let non_text = glossarion_qa::classify_non_text_html(&raw_html)
+                    .or_else(|| extraction.skips_as_empty(&raw_html).then_some("empty"));
+                if let Some(non_text_kind) = non_text {
                     let passthrough_html = if non_text_kind == "image_only" {
                         engine
                             .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &raw_html, &cancel)
@@ -1438,13 +1451,8 @@ impl JobEngine {
                 let content_hash = compute_content_hash(&raw_html);
                 let src_tokens = count_tokens(&raw_html);
                 let sys_tokens = count_tokens(&prompt);
-                let chunks = crate::chunker::split_html_chunks_with(
-                    &raw_html,
-                    chunk_budget,
-                    &crate::chunker::SplitOptions {
-                        max_elements: ts.break_split_count,
-                    },
-                );
+                let model_source = extraction.source_for_model(&raw_html);
+                let chunks = extraction.split_chunks(&model_source, chunk_budget, ts.break_split_count);
                 let total_chunks = chunks.len();
                 let _ = engine
                     .progress
@@ -1719,15 +1727,18 @@ impl JobEngine {
                             .iter()
                             .enumerate()
                             .map(|(i, p)| {
-                                let clean_p = crate::postprocess::strip_ai_artifacts(p, &remove_ai_artifacts);
+                                let clean_p = extraction
+                                    .finish_chunk(&crate::postprocess::strip_ai_artifacts(p, &remove_ai_artifacts));
                                 wrap_chunk_html(&content_hash, i, total_chunks, &clean_p)
                             })
                             .collect::<Vec<_>>()
                             .join("\n")
                     } else {
                         let raw_joined = out_parts.join("\n");
-                        let deart = crate::postprocess::strip_ai_artifacts(&raw_joined, &remove_ai_artifacts);
-                        crate::postprocess::sanitize_translated_html(&raw_html, &deart)
+                        let deart = extraction
+                            .finish_chunk(&crate::postprocess::strip_ai_artifacts(&raw_joined, &remove_ai_artifacts));
+                        let sanitized = crate::postprocess::sanitize_translated_html(&raw_html, &deart);
+                        extraction.restore_full_document(&deart, &sanitized)
                     };
                     let combined = crate::postprocess::apply_custom_replacements(
                         &engine.config,

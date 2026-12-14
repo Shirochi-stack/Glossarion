@@ -186,6 +186,94 @@ fn merge_extra_params(body: &mut Value, extra: Option<&Map<String, Value>>) {
     }
 }
 
+/// Adjustable Gemini harm categories in Glossarion's send order (`GEMINI_SAFETY_CATEGORIES`,
+/// `src/gemini_policy.py`). The bool marks the ones google-genai documents as Vertex AI only.
+const GEMINI_SAFETY_CATEGORIES: &[(&str, bool)] = &[
+    ("HARM_CATEGORY_HATE_SPEECH", false),
+    ("HARM_CATEGORY_DANGEROUS_CONTENT", false),
+    ("HARM_CATEGORY_SEXUALLY_EXPLICIT", false),
+    ("HARM_CATEGORY_HARASSMENT", false),
+    ("HARM_CATEGORY_CIVIC_INTEGRITY", false),
+    ("HARM_CATEGORY_JAILBREAK", true),
+];
+const GEMINI_SAFETY_THRESHOLDS: &[&str] = &[
+    "OFF",
+    "BLOCK_NONE",
+    "BLOCK_ONLY_HIGH",
+    "BLOCK_MEDIUM_AND_ABOVE",
+    "BLOCK_LOW_AND_ABOVE",
+];
+
+fn setting_flag(req: &CompletionRequest, key: &str, default: bool) -> bool {
+    match req.provider_settings.get(key).map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "1" | "true" | "yes" | "on") => true,
+        Some(v) if matches!(v.as_str(), "0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
+/// `[(category, threshold)]` the way `gemini_safety_thresholds` builds it: each category's own
+/// threshold from `gemini_safety_category_thresholds` (JSON object), else `gemini_safety_threshold`
+/// (taxonomy default `BLOCK_NONE`), else `OFF`. `vertex` keeps the Vertex-only categories.
+pub fn gemini_safety_pairs(req: &CompletionRequest, vertex: bool) -> Vec<(&'static str, String)> {
+    let mut base = req
+        .provider_settings
+        .get("gemini_safety_threshold")
+        .map(|v| v.trim().to_ascii_uppercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "BLOCK_NONE".into());
+    if !GEMINI_SAFETY_THRESHOLDS.contains(&base.as_str()) {
+        base = "OFF".into();
+    }
+    let overrides: Map<String, Value> = req
+        .provider_settings
+        .get("gemini_safety_category_thresholds")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    GEMINI_SAFETY_CATEGORIES
+        .iter()
+        .filter(|(_, vertex_only)| vertex || !vertex_only)
+        .map(|(cat, _)| {
+            let own = overrides
+                .get(*cat)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| GEMINI_SAFETY_THRESHOLDS.contains(&s.as_str()));
+            (*cat, own.unwrap_or_else(|| base.clone()))
+        })
+        .collect()
+}
+
+/// The `safetySettings` of a Gemini request: `None` (Gemini's own defaults) unless
+/// `disable_gemini_safety` is on (taxonomy default on, as before this setting was read).
+pub fn gemini_safety_settings(req: &CompletionRequest, vertex: bool) -> Option<Value> {
+    if !setting_flag(req, "disable_gemini_safety", true) {
+        return None;
+    }
+    Some(Value::Array(
+        gemini_safety_pairs(req, vertex)
+            .into_iter()
+            .map(|(cat, thr)| json!({ "category": cat, "threshold": thr }))
+            .collect(),
+    ))
+}
+
+/// OpenRouter's `provider` body for `openrouter_preferred_provider` (`_openrouter_provider_routing`):
+/// none for `Auto`, a tier slug (`…/flex`, `…/priority`) pinned without fallbacks, else an order.
+pub fn openrouter_provider_routing(preferred: &str) -> Option<Value> {
+    let preferred = preferred.trim();
+    if preferred.is_empty() || preferred == "Auto" {
+        return None;
+    }
+    let lc = preferred.to_ascii_lowercase();
+    if lc.ends_with("/flex") || lc.ends_with("/priority") {
+        Some(json!({ "only": [preferred], "allow_fallbacks": false }))
+    } else {
+        Some(json!({ "order": [preferred] }))
+    }
+}
+
 /// Safe, case-insensitive thinking tag + markdown fence stripper (never truncates unclosed tags).
 pub fn strip_thinking_tags(raw: &str) -> String {
     extract_thinking_and_content(raw).0
@@ -480,8 +568,43 @@ impl OpenAiCompatibleAdapter {
                 }
             }
         }
+        if self.manifest.id == "openrouter" {
+            // `openrouter_preferred_provider` (Python `_openrouter_provider_routing`)
+            let preferred = req
+                .provider_settings
+                .get("openrouter_preferred_provider")
+                .cloned()
+                .unwrap_or_default();
+            if let Some(routing) = openrouter_provider_routing(&preferred) {
+                body["provider"] = routing;
+            }
+        }
+        // `disable_gemini_safety` also turns off the safety flags the OpenAI-compatible providers
+        // accept (`_apply_openai_safety`); OpenRouter's is a header (see `send_once`).
+        if setting_flag(req, "disable_gemini_safety", true) {
+            match self.manifest.id.as_str() {
+                "fireworks" => body["moderation"] = json!(false),
+                "poe" => body["safe_mode"] = json!(false),
+                _ => {}
+            }
+        }
         merge_extra_params(&mut body, req.extra_params.as_ref());
         body
+    }
+
+    /// Request headers the settings add: OpenRouter's `X-Safe-Mode: false` with
+    /// `disable_gemini_safety`, and `Accept-Encoding: identity` with `openrouter_accept_identity`.
+    fn setting_headers(&self, req: &CompletionRequest) -> Vec<(&'static str, &'static str)> {
+        let mut out = Vec::new();
+        if self.manifest.id == "openrouter" {
+            if setting_flag(req, "disable_gemini_safety", true) {
+                out.push(("X-Safe-Mode", "false"));
+            }
+            if setting_flag(req, "openrouter_accept_identity", false) {
+                out.push(("Accept-Encoding", "identity"));
+            }
+        }
+        out
     }
 
     async fn send_once(
@@ -500,6 +623,7 @@ impl OpenAiCompatibleAdapter {
             .trim_end_matches('/');
         let url = format!("{base}/chat/completions");
         let body = self.build_request_body(req, stream, allow_temp);
+        let setting_headers = self.setting_headers(req);
 
         let mut builder = self.client.post(&url).json(&body);
         if let Some(timeout_s) = req.read_timeout_secs.filter(|&s| s > 0) {
@@ -517,6 +641,9 @@ impl OpenAiCompatibleAdapter {
             );
         }
         for (k, v) in &self.manifest.extra_headers {
+            builder = builder.header(k, v);
+        }
+        for (k, v) in setting_headers {
             builder = builder.header(k, v);
         }
 
@@ -1435,13 +1562,14 @@ impl GeminiNativeAdapter {
         }
 
         body["generationConfig"] = gen_cfg;
-        body["safetySettings"] = json!([
-            { "category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE" },
-            { "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" },
-            { "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE" },
-            { "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE" },
-            { "category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "BLOCK_NONE" }
-        ]);
+        let base = req
+            .base_url_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.manifest.base_url);
+        if let Some(safety) = gemini_safety_settings(req, base.contains("aiplatform.googleapis.com")) {
+            body["safetySettings"] = safety;
+        }
         merge_extra_params(&mut body, req.extra_params.as_ref());
         body
     }
@@ -1754,5 +1882,89 @@ mod tests {
         let raw =
             "<think>Let me translate this carefully...</think>\n```html\n<p>Hello world.</p>\n```";
         assert_eq!(strip_thinking_tags(raw), "<p>Hello world.</p>");
+    }
+
+    fn builtin(id: &str) -> ProviderManifest {
+        crate::manifest::builtin_manifests()
+            .into_iter()
+            .find(|m| m.id == id)
+            .unwrap()
+    }
+
+    fn req_with(settings: &[(&str, &str)]) -> CompletionRequest {
+        let mut req = CompletionRequest {
+            model: "gemini-2.5-flash".into(),
+            messages: vec![ChatMessage { role: "user".into(), content: "hi".into() }],
+            ..Default::default()
+        };
+        for (k, v) in settings {
+            req.provider_settings.insert(k.to_string(), v.to_string());
+        }
+        req
+    }
+
+    #[test]
+    fn gemini_safety_follows_the_settings() {
+        let adapter = GeminiNativeAdapter { manifest: builtin("gemini"), client: Client::new() };
+        // Untouched settings: safety off at BLOCK_NONE, the Gemini API categories only.
+        let body = adapter.build_request_body(&req_with(&[]));
+        let cats = body["safetySettings"].as_array().unwrap();
+        assert_eq!(cats.len(), 5);
+        assert!(cats.iter().all(|c| c["threshold"] == "BLOCK_NONE"));
+        assert_eq!(cats[0]["category"], "HARM_CATEGORY_HATE_SPEECH");
+        // The toggle off sends no safetySettings (Gemini's defaults).
+        let body = adapter.build_request_body(&req_with(&[("disable_gemini_safety", "0")]));
+        assert!(body.get("safetySettings").is_none());
+        // Main threshold plus a per-category override; an unknown override falls back.
+        let body = adapter.build_request_body(&req_with(&[
+            ("disable_gemini_safety", "1"),
+            ("gemini_safety_threshold", "BLOCK_ONLY_HIGH"),
+            (
+                "gemini_safety_category_thresholds",
+                r#"{"HARM_CATEGORY_HARASSMENT":"OFF","HARM_CATEGORY_HATE_SPEECH":"nonsense"}"#,
+            ),
+        ]));
+        let cats = body["safetySettings"].as_array().unwrap();
+        let get = |c: &str| cats.iter().find(|x| x["category"] == c).unwrap()["threshold"].clone();
+        assert_eq!(get("HARM_CATEGORY_HARASSMENT"), "OFF");
+        assert_eq!(get("HARM_CATEGORY_HATE_SPEECH"), "BLOCK_ONLY_HIGH");
+        assert_eq!(get("HARM_CATEGORY_CIVIC_INTEGRITY"), "BLOCK_ONLY_HIGH");
+        // Vertex endpoints also get the Vertex-only jailbreak category.
+        let mut vreq = req_with(&[]);
+        vreq.base_url_override = Some("https://us-central1-aiplatform.googleapis.com/v1/x".into());
+        assert_eq!(adapter.build_request_body(&vreq)["safetySettings"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn openrouter_routing_safety_and_encoding() {
+        assert_eq!(openrouter_provider_routing("Auto"), None);
+        assert_eq!(openrouter_provider_routing(""), None);
+        assert_eq!(openrouter_provider_routing("DeepInfra"), Some(json!({ "order": ["DeepInfra"] })));
+        assert_eq!(
+            openrouter_provider_routing("google-vertex/flex"),
+            Some(json!({ "only": ["google-vertex/flex"], "allow_fallbacks": false }))
+        );
+        let or = OpenAiCompatibleAdapter { manifest: builtin("openrouter"), client: Client::new() };
+        let req = req_with(&[
+            ("openrouter_preferred_provider", "Together"),
+            ("openrouter_accept_identity", "1"),
+        ]);
+        let body = or.build_request_body(&req, false, true);
+        assert_eq!(body["provider"], json!({ "order": ["Together"] }));
+        let headers = or.setting_headers(&req);
+        assert!(headers.contains(&("Accept-Encoding", "identity")));
+        assert!(headers.contains(&("X-Safe-Mode", "false")));
+        let plain = req_with(&[("disable_gemini_safety", "0")]);
+        assert!(or.setting_headers(&plain).is_empty());
+        assert!(or.build_request_body(&plain, false, true).get("provider").is_none());
+
+        let mut fw_manifest = builtin("openrouter");
+        fw_manifest.id = "fireworks".into();
+        let fw = OpenAiCompatibleAdapter { manifest: fw_manifest, client: Client::new() };
+        assert_eq!(fw.build_request_body(&req_with(&[]), false, true)["moderation"], json!(false));
+        assert!(fw
+            .build_request_body(&req_with(&[("disable_gemini_safety", "false")]), false, true)
+            .get("moderation")
+            .is_none());
     }
 }

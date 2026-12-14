@@ -262,6 +262,11 @@ impl AuthGemVertexAdapter {
         request.api_key = String::new();
         request.base_url_override = None;
         request.max_tokens = request.max_tokens.map(|n| n.min(MAX_OUTPUT_TOKENS));
+        // AuthGem always sends the safety thresholds, whatever `disable_gemini_safety` says
+        // (`src/authgem_auth.py`).
+        request
+            .provider_settings
+            .insert("disable_gemini_safety".to_string(), "1".to_string());
         build_adapter(inner).complete_stream(request, on_delta).await
     }
 }
