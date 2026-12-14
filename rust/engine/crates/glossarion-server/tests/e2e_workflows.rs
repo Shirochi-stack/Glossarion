@@ -334,6 +334,7 @@ async fn flow1_full_pipeline_extract_gate_stream_refine_qa_compile() {
         .bearer_auth(&token)
         .json(&json!({
             "model": "mockllm/test-1",
+            "delay": 0,
             "api_key": "sk-flow1-secret",
             "auto_glossary_mode": "balanced",
             "glossary_review_gate": true,
@@ -531,6 +532,7 @@ async fn flow2_translate_only_no_glossary_skips_extract_and_refine() {
         .bearer_auth(&token)
         .json(&json!({
             "model": "mockllm/test-1",
+            "delay": 0,
             "api_key": "sk-flow2",
             "auto_glossary_mode": "no_glossary",
             "multipass_mode": true,
@@ -623,6 +625,7 @@ async fn flow3_single_pass_inline_glossary_updates_realtime_between_chapters() {
         .bearer_auth(&token)
         .json(&json!({
             "model": "mockllm/test-1",
+            "delay": 0,
             "api_key": "sk-flow3",
             "auto_glossary_mode": "single_pass",
             "enable_streaming": false,
@@ -785,6 +788,7 @@ async fn flow4_and_5_standalone_glossary_extract_refine_and_standalone_multipass
         .bearer_auth(&token)
         .json(&json!({
             "model": "mockllm/test-1",
+            "delay": 0,
             "api_key": "sk-flow45",
             "auto_glossary_mode": "off",
             "enable_streaming": false,
@@ -1011,6 +1015,7 @@ async fn flow6_key_pools_masking_429_rotation_and_refusal_fallback() {
         .bearer_auth(&token)
         .json(&json!({
             "model": "mockllm/test-1",
+            "delay": 0,
             "auto_glossary_mode": "no_glossary",
             "enable_streaming": false,
             "batch_translation": false,
@@ -1198,6 +1203,7 @@ async fn flow7_and_8_unbounded_logs_backups_dotted_keys_and_srt_roundtrip() {
         .bearer_auth(&token)
         .json(&json!({
             "model": "mockllm/test-1",
+            "delay": 0,
             "api_key": "sk-srt",
             "qa_scanner_settings.foreign_char_threshold": 7,
             "auto_glossary_mode": "no_glossary",
