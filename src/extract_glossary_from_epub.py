@@ -435,15 +435,37 @@ def _peek_live_pool_output_limit():
 
     return None
 
-def _effective_glossary_output_limit(config, model_name=None):
-    raw_output_env = os.getenv("GLOSSARY_MAX_OUTPUT_TOKENS", os.getenv("MAX_OUTPUT_TOKENS", "0"))
+def _config_pool(config, toggle_key, keys_key):
+    """A key pool as the GUI holds it right now: ``(on, keys)`` from the in-memory config only."""
+    if not hasattr(config, "get"):
+        return False, []
+    keys = config.get(keys_key, [])
+    return bool(config.get(toggle_key, False)), (keys if isinstance(keys, list) else [])
+
+
+def _effective_glossary_output_limit(config, model_name=None, output_tokens=None, from_config=False):
+    """``output_tokens``: the base limit to use instead of the environment. ``from_config``: read the
+    glossary / translation key pools from ``config`` only, not the environment or the live pool. The
+    environment and the live pool hold what the previous run (or startup) set; the GUI's config holds
+    what the Multi API Key Manager shows now (the refinement preview and run pass both)."""
+    raw_output_env = output_tokens if output_tokens is not None else os.getenv(
+        "GLOSSARY_MAX_OUTPUT_TOKENS", os.getenv("MAX_OUTPUT_TOKENS", "0"))
     effective = _positive_int(str(raw_output_env).strip())
     if effective is None:
         effective = _positive_int(os.getenv("MAX_OUTPUT_TOKENS", str(config.get("max_tokens", 65536)))) or 65536
 
-    # ── Priority 1: Live key pool (runtime truth for multi-key rotation) ──
-    live_limit = _peek_live_pool_output_limit()
-    if live_limit is not None:
+    if from_config:
+        use_glossary, glossary_keys = _config_pool(config, "use_glossary_keys", "glossary_keys")
+        use_multi, multi_keys = _config_pool(config, "use_multi_api_keys", "multi_api_keys")
+        # the glossary pool wins while it has an enabled key (create_client_with_multi_key_support)
+        if use_glossary and _pool_output_limit_override(glossary_keys, effective) is not None:
+            effective = _pool_output_limit_override(glossary_keys, effective)
+        elif use_multi:
+            pool_limit = _pool_output_limit_override(multi_keys, effective)
+            if pool_limit is not None:
+                effective = pool_limit
+    elif (live_limit := _peek_live_pool_output_limit()) is not None:
+        # ── Priority 1: Live key pool (runtime truth for multi-key rotation) ──
         effective = live_limit
     else:
         # ── Priority 2: Env / config JSON fallback ──
@@ -468,9 +490,17 @@ def _effective_glossary_output_limit(config, model_name=None):
 
     return effective
 
-def _refinement_pool_output_limit(config, fallback):
+def _refinement_pool_output_limit(config, fallback, from_config=False):
     """The output limit of a refinement request: the refinement key pool's while it is on (the client sends each
-    key's own limit), else ``fallback``. A key without its own limit counts as ``fallback``."""
+    key's own limit), else ``fallback``. A key without its own limit counts as ``fallback``. ``from_config``: the
+    pool from ``config`` only (see :func:`_effective_glossary_output_limit`)."""
+    if from_config:
+        use_refinement, keys = _config_pool(config, "use_glossary_refinement_keys", "glossary_refinement_keys")
+        if use_refinement:
+            pool_limit = _pool_output_limit_override(keys, fallback)
+            if pool_limit is not None:
+                return pool_limit
+        return fallback
     if _pool_switch_from_env_or_config("USE_GLOSSARY_REFINEMENT_KEYS", "use_glossary_refinement_keys", config):
         keys = _load_key_pool_from_env_or_config("GLOSSARY_REFINEMENT_API_KEYS", "glossary_refinement_keys", config)
         pool_limit = _pool_output_limit_override(keys, fallback)
