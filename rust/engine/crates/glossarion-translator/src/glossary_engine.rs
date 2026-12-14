@@ -225,7 +225,8 @@ where
     );
     let g_temp = config
         .get_f64_any(
-            &["manual_glossary_temperature", "glossary_temperature"],
+            // "temperature": the Glossary Progress refinement fallback of Glossarion.
+            &["manual_glossary_temperature", "glossary_temperature", "temperature"],
             0.1,
         )
         .clamp(0.0, 2.0) as f32;
@@ -1091,7 +1092,8 @@ pub async fn run_glossary_refinement(
         .unwrap_or_else(|| "English".into());
     let g_temp = config
         .get_f64_any(
-            &["manual_glossary_temperature", "glossary_temperature"],
+            // "temperature": the Glossary Progress refinement fallback of Glossarion.
+            &["manual_glossary_temperature", "glossary_temperature", "temperature"],
             0.1,
         )
         .clamp(0.0, 2.0) as f32;

@@ -155,6 +155,26 @@ describe("Phase 3 Workspaces (Translate, Library, Command Palette)", () => {
     await waitFor(() => expect(switchProfile).toHaveBeenCalledWith("PrimeCN"));
   });
 
+  it("autofills existing profile names in the new profile field unless profile_name_autofill is off", async () => {
+    const { api } = makeFakeApi();
+    await useSettings.getState().init(api);
+    await useWorkspace.getState().initWorkspace(api);
+
+    const view = render(<AppShell />);
+    fireEvent.click(screen.getByRole("button", { name: /New Profile/ }));
+    const input = screen.getByPlaceholderText(/New profile name/);
+    expect(input.getAttribute("list")).toBe("profile-name-autofill");
+    const names = Array.from(screen.getByTestId("profile-name-autofill").querySelectorAll("option")).map((o) => o.value);
+    expect(names).toEqual(["Universal", "PrimeCN"]);
+    view.unmount();
+
+    useSettings.setState((s) => ({ config: { ...s.config, profile_name_autofill: false } }));
+    render(<AppShell />);
+    fireEvent.click(screen.getByRole("button", { name: /New Profile/ }));
+    expect(screen.getByPlaceholderText(/New profile name/).getAttribute("list")).toBeNull();
+    expect(screen.queryByTestId("profile-name-autofill")).toBeNull();
+  });
+
   it("lists the built-in prompt profiles first and resets a built-in instead of deleting it", async () => {
     const { api } = makeFakeApi();
     const items = [

@@ -412,9 +412,7 @@ where
     };
     let max_retries = config.get_u64_any(&["max_retries"], 3).clamp(1, 8) as usize;
     let write_sdlxliff = config.get_bool_any(&["output_sdlxliff", "write_sdlxliff"], true);
-    let remove_ai_artifacts = config
-        .get_str("remove_ai_artifacts")
-        .unwrap_or_else(|| "medium".into());
+    let remove_ai_artifacts = crate::output_cleanup::ai_artifacts_level(config);
     let exclude_applied_glossary =
         config.get_bool_any(&["compress_glossary_multipass_exclude_matching"], true);
     let no_glossary = config

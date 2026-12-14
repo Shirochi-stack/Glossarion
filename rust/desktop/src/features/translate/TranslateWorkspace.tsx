@@ -1165,8 +1165,18 @@ export function TranslateWorkspace() {
                 placeholder="New profile name (e.g. Xianxia_VN)…"
                 value={newProfileName}
                 onChange={(e) => setNewProfileName(e.target.value)}
+                /* Profile name autofill: completes existing profile names while typing (on by default). */
+                list={config.profile_name_autofill !== false ? "profile-name-autofill" : undefined}
+                autoComplete="off"
                 className="h-8 flex-1 rounded-[7px] border border-hairline bg-field px-3 text-[12.5px] outline-none focus:border-accent"
               />
+              {config.profile_name_autofill !== false && (
+                <datalist id="profile-name-autofill" data-testid="profile-name-autofill">
+                  {profiles.map((p) => (
+                    <option key={p} value={p} />
+                  ))}
+                </datalist>
+              )}
               <button type="submit" disabled={!newProfileName.trim()} className="h-8 rounded-[7px] bg-accent px-3 text-[12px] font-medium text-white disabled:opacity-40">
                 Create & Save
               </button>

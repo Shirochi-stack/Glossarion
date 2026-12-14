@@ -112,6 +112,8 @@ pub struct QaScanOptions {
     pub ai_hunter: hunter::AiHunterConfig,
     /// Custom mode settings (qa_scanner_settings.custom_mode_settings.*).
     pub custom: hunter::CustomModeSettings,
+    /// The optional AI thinking preamble check; `None` when it is off.
+    pub thinking_preamble: Option<ThinkingPreambleCheck>,
 }
 
 impl Default for QaScanOptions {
@@ -125,7 +127,56 @@ impl Default for QaScanOptions {
             quick_sample_size: 1000,
             ai_hunter: hunter::AiHunterConfig::default(),
             custom: hunter::CustomModeSettings::default(),
+            thinking_preamble: None,
         }
+    }
+}
+
+/// Glossarion's "AI thinking preamble" check (`qa_scanner_settings.check_ai_thinking_preamble`):
+/// phrases of leaked model reasoning searched in the first `sample_size` characters.
+#[derive(Debug, Clone)]
+pub struct ThinkingPreambleCheck {
+    pub patterns: Vec<String>,
+    pub are_regex: bool,
+    pub sample_size: usize,
+}
+
+/// `DEFAULT_AI_THINKING_PREAMBLE_PATTERNS` of the QA Scanner.
+pub const DEFAULT_THINKING_PREAMBLE_PATTERNS: &[&str] = &[
+    "The user wants a ",
+    "The user wants me to ",
+    "I need to translate",
+    "I need to analyze",
+    "I need to verify",
+    "Let me translate",
+    "Let me analyze",
+    "Let me verify",
+];
+
+impl ThinkingPreambleCheck {
+    /// The phrases found at the start of `text` (case-insensitive; invalid regexes are skipped,
+    /// as `detect_ai_artifacts` does).
+    pub fn hits(&self, text: &str) -> Vec<String> {
+        let zone: String = text.chars().take(self.sample_size.max(1)).collect();
+        let mut hits = Vec::new();
+        for pattern in &self.patterns {
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                continue;
+            }
+            let src = if self.are_regex {
+                pattern.to_string()
+            } else {
+                regex::escape(pattern)
+            };
+            let Ok(re) = regex::RegexBuilder::new(&src).case_insensitive(true).build() else {
+                continue;
+            };
+            if let Some(m) = re.find(&zone) {
+                hits.push(m.as_str().trim().chars().take(80).collect());
+            }
+        }
+        hits
     }
 }
 
@@ -1367,6 +1418,22 @@ pub fn scan_chapters(
             .collect()
     });
 
+    if let Some(check) = opts.thinking_preamble.as_ref() {
+        for (rep, ch) in reports.iter_mut().zip(inputs) {
+            let text = split_paragraphs(&ch.translated_html).join("\n");
+            let hits = check.hits(&text);
+            if let Some(first) = hits.first() {
+                let first: String = first.chars().take(40).collect();
+                let msg = if hits.len() > 1 {
+                    format!("ai_thinking_preamble: '{first}' (+{} more)", hits.len() - 1)
+                } else {
+                    format!("ai_thinking_preamble: '{first}'")
+                };
+                push_chapter_issue(rep, "ai_thinking_preamble", msg);
+            }
+        }
+    }
+
     // Duplicate detection across consecutive chapters (or all pairs in Full mode)
     if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full)
         && inputs.len() >= 2
@@ -2126,6 +2193,36 @@ mod mode_tests {
             assert!(report.chapters[1].issue_classes.iter().any(|c| c == "duplicate"), "{mode:?}");
             assert!(!report.chapters[2].issue_classes.iter().any(|c| c == "duplicate"), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn thinking_preamble_check_flags_leaked_reasoning_at_the_start() {
+        let leaked = "The user wants me to translate this. Let me translate it. Hello.";
+        let clean = "Hello there. Let me translate this later, she said.";
+        let inputs = vec![chapter("1", leaked), chapter("2", clean)];
+        let off = scan_chapters(&inputs, &[], &QaScanOptions::default());
+        assert!(!off.chapters[0].issue_classes.iter().any(|c| c == "ai_thinking_preamble"));
+        let opts = QaScanOptions {
+            thinking_preamble: Some(ThinkingPreambleCheck {
+                patterns: DEFAULT_THINKING_PREAMBLE_PATTERNS.iter().map(|s| s.to_string()).collect(),
+                are_regex: false,
+                sample_size: 20,
+            }),
+            ..Default::default()
+        };
+        let report = scan_chapters(&inputs, &[], &opts);
+        assert!(report.chapters[0]
+            .issues
+            .iter()
+            .any(|i| i == "ai_thinking_preamble: 'The user wants me to'"));
+        // Only the first sample_size characters are searched.
+        assert!(!report.chapters[1].issue_classes.iter().any(|c| c == "ai_thinking_preamble"));
+        let regex = ThinkingPreambleCheck {
+            patterns: vec![r"^the user wants (me|a)\b".into(), "(".into()],
+            are_regex: true,
+            sample_size: 500,
+        };
+        assert_eq!(regex.hits("The user wants me to"), vec!["The user wants me".to_string()]);
     }
 
     #[test]

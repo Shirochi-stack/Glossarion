@@ -594,6 +594,8 @@ async fn add_custom_model(
     }
     let mut updates = Map::new();
     updates.insert("custom_models".into(), Value::Array(custom));
+    // An explicit re-add clears the model's deletion tombstone and joins the saved order.
+    model_list_edit(&st, model, false, &mut updates);
     if select {
         updates.insert("model".into(), Value::String(model.to_string()));
     }
@@ -623,6 +625,8 @@ async fn remove_model(
     custom.retain(|v| v.as_str() != Some(model));
     let mut updates = Map::new();
     updates.insert("custom_models".into(), Value::Array(custom));
+    // Removing a catalog model tombstones it so later polls do not bring it back.
+    model_list_edit(&st, model, true, &mut updates);
     let _ = st.config.patch(&updates);
     build_models_response(&st)
 }
@@ -631,11 +635,49 @@ async fn restore_models(State(st): State<AppState>, headers: HeaderMap) -> Respo
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
+    // Restore removed models: the deletion tombstones are cleared.
+    let mut updates = Map::new();
+    updates.insert("model_manager_removed_models".into(), Value::Array(Vec::new()));
+    let _ = st.config.patch(&updates);
     build_models_response(&st)
 }
 
 fn build_models_response(st: &AppState) -> Response {
     Json(crate::build_models_view(st, None)).into_response()
+}
+
+/// The Model Manager lists of Glossarion for one add (`remove = false`) or removal:
+/// `model_manager_removed_models` (case-insensitive tombstones) and the saved order
+/// `custom_model_list` (only edited when the user has one).
+fn model_list_edit(st: &AppState, model: &str, remove: bool, updates: &mut Map<String, Value>) {
+    let model = model.trim();
+    if model.is_empty() {
+        return;
+    }
+    let key = model.to_lowercase();
+    let list = |k: &str| -> Option<Vec<Value>> {
+        st.config.get(k).ok().flatten().and_then(|v| v.as_array().cloned())
+    };
+    let same = |v: &Value| v.as_str().is_some_and(|s| s.trim().to_lowercase() == key);
+    let mut removed = list("model_manager_removed_models").unwrap_or_default();
+    let had_tombstone = removed.iter().any(|v| same(v));
+    removed.retain(|v| !same(v));
+    if remove {
+        removed.push(Value::String(model.to_string()));
+    }
+    if remove || had_tombstone {
+        updates.insert("model_manager_removed_models".into(), Value::Array(removed));
+    }
+    if let Some(mut saved) = list("custom_model_list") {
+        let present = saved.iter().any(|v| same(v));
+        if remove && present {
+            saved.retain(|v| !same(v));
+            updates.insert("custom_model_list".into(), Value::Array(saved));
+        } else if !remove && !present {
+            saved.push(Value::String(model.to_string()));
+            updates.insert("custom_model_list".into(), Value::Array(saved));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
