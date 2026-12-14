@@ -11,6 +11,7 @@ import { MangaDepsGate, useMangaDeps } from "./MangaDepsGate";
 import { MangaImageList } from "./MangaImageList";
 import { MangaOptionsButton } from "./MangaOptions";
 import { MANGA_IMAGE_LIST_KEY, basename } from "./imageList";
+import { BRUSH_DEFAULT, StrokeLayer, StrokeToolbar, experimentalToolsOn, type Stroke, type StrokeTool } from "./MangaStrokes";
 import { useWorkspace } from "../../state/workspace";
 
 /** The Manga tab: the studio, or the dependency download screen until the settings' local dependencies are installed. */
@@ -52,6 +53,12 @@ function MangaStudio() {
   const [translatingPage, setTranslatingPage] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [showTranslated, setShowTranslated] = useState(true);
+  // Experimental editing tools (experimental_translate_all)
+  const [experimentalTools, setExperimentalTools] = useState(false);
+  const [strokeTool, setStrokeTool] = useState<StrokeTool | null>(null);
+  const [brushSize, setBrushSize] = useState(BRUSH_DEFAULT);
+  const [strokes, setStrokes] = useState<Stroke[]>([]);
+  const [imgSize, setImgSize] = useState<{ w: number; h: number } | null>(null);
 
   const activeTarget = useMemo(() => {
     const found = books.find(
@@ -69,6 +76,7 @@ function MangaStudio() {
       .then((view) => {
         const raw = view.config?.[MANGA_IMAGE_LIST_KEY];
         if (alive) setImageList(Array.isArray(raw) ? raw.filter((p): p is string => typeof p === "string" && !!p) : []);
+        if (alive) setExperimentalTools(experimentalToolsOn(view.config));
       })
       .catch(() => alive && setImageList([]));
     return () => {
@@ -143,6 +151,11 @@ function MangaStudio() {
     setDraftText(page?.translation ?? "");
     setDirty(false);
   }, [page?.path, page?.translation]);
+
+  // strokes belong to the page they were drawn on
+  useEffect(() => {
+    setStrokes([]);
+  }, [shownPath]);
 
   const handleSaveTranslation = async () => {
     if (!api || !page) return;
@@ -287,6 +300,15 @@ function MangaStudio() {
               <ZoomIn size={14} />
             </button>
           </div>
+          {experimentalTools && page && (
+            <StrokeToolbar
+              tool={strokeTool}
+              onTool={setStrokeTool}
+              size={brushSize}
+              onSize={setBrushSize}
+              onClear={() => setStrokes([])}
+            />
+          )}
           {page && (
             <button
               type="button"
@@ -454,12 +476,24 @@ function MangaStudio() {
           )}
           <div className="relative flex flex-1 items-center justify-center overflow-auto p-6">
             {imgUrl ? (
-              <img
-                src={imgUrl}
-                alt={page?.name}
-                style={{ width: `${zoom}%`, maxWidth: "none" }}
-                className="rounded-[8px] shadow-[var(--shadow)]"
-              />
+              <div className="relative" style={{ width: `${zoom}%`, maxWidth: "none" }}>
+                <img
+                  src={imgUrl}
+                  alt={page?.name}
+                  onLoad={(e) => setImgSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+                  className="block w-full rounded-[8px] shadow-[var(--shadow)]"
+                />
+                {experimentalTools && imgSize && imgSize.w > 0 && (
+                  <StrokeLayer
+                    width={imgSize.w}
+                    height={imgSize.h}
+                    strokes={strokes}
+                    tool={strokeTool}
+                    size={brushSize}
+                    onStroke={(s) => setStrokes((all) => [...all, s])}
+                  />
+                )}
+              </div>
             ) : (
               <div className="relative flex h-full w-full flex-col items-center justify-center gap-3 overflow-hidden text-muted">
                 <HalgakosTrace align="center" className="top-6" />

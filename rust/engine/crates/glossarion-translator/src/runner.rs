@@ -5038,6 +5038,7 @@ impl JobEngine {
             data_dir: self.data_dir.as_path(),
             models: &models,
             settings: &settings,
+            ram_gate: None,
         };
         let source = PathBuf::from(&book.source_path);
         let href = chapter_href.to_string();
@@ -5089,7 +5090,7 @@ impl JobEngine {
             .flatten()
             .map(|b| b.id)
             .unwrap_or_else(|| "global".to_string());
-        let models = crate::manga_pipeline::load_models(&self.data_dir, &settings);
+        let (models, _reused) = crate::manga_pipeline::models_for_job(&self.data_dir, &settings);
         (settings, model_spec, rotators, book_id, models)
     }
 
@@ -5134,23 +5135,29 @@ impl JobEngine {
         tokio::spawn(async move {
             let res: Result<()> = async {
                 let (settings, model_spec, rotators, book_id, models) = engine.manga_context(&folder);
+                let log = |level: &str, cat: &str, text: String| {
+                    if crate::manga_pipeline::log_passes(settings.concise_logs, level, &text) {
+                        engine.bus.log_stage(&jid, &book_id, "translate", level, cat, text, None);
+                    }
+                };
                 for note in &models.notes {
-                    engine.bus.log_stage(&jid, &book_id, "translate", "warn", "manga_models", format!("⚠️ {note}"), None);
+                    log("warn", "manga_models", format!("⚠️ {note}"));
                 }
                 let python_only = crate::manga_settings::changed_python_only_settings(&engine.config);
                 if !python_only.is_empty() {
-                    engine.bus.log_stage(
-                        &jid,
-                        &book_id,
-                        "translate",
+                    log(
                         "info",
                         "manga_python_only",
                         format!(
                             "ℹ️ These manga settings only apply to the Python app and are ignored here: {}",
                             python_only.join(", ")
                         ),
-                        None,
                     );
+                }
+                // Advanced > RAM cap: baseline now, hard mode's Job Object limit
+                let mut ram_gate = crate::manga_ram::RamGate::from_settings(&settings);
+                if let Some(warning) = ram_gate.as_mut().and_then(|g| g.init()) {
+                    log("warn", "manga_ram", warning);
                 }
                 let pages_root = pages
                     .first()
@@ -5158,66 +5165,136 @@ impl JobEngine {
                     .unwrap_or_else(|| Path::new(&folder));
                 let out_dir = pages_root.join("translated");
                 std::fs::create_dir_all(&out_dir)?;
-                let env = crate::manga_pipeline::PageEnv {
-                    config: &engine.config,
-                    providers: &engine.providers,
-                    rotators: &rotators,
-                    bus: &engine.bus,
-                    cancel: &cancel,
-                    glossary: &engine.glossary,
-                    job_id: &jid,
-                    book_id: &book_id,
-                    model_spec: &model_spec,
-                    data_dir: engine.data_dir.as_path(),
-                    models: &models,
-                    settings: &settings,
-                };
 
-                let mut failed_pages = 0usize;
-                for (idx, page) in pages.iter().enumerate() {
-                    if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
-                        break;
+                // Parallel panel translation: panel_max_workers pages at once (one when off or for a
+                // single page), each worker with its own local inpainter; page starts staggered by
+                // panel_start_stagger_ms (manga_runner's ThreadPoolExecutor loop)
+                let workers = if settings.parallel_panel_translation && pages.len() > 1 {
+                    settings.panel_max_workers.clamp(1, pages.len())
+                } else {
+                    1
+                };
+                let worker_models: Vec<tokio::sync::OnceCell<crate::manga_vision::MangaModels>> =
+                    (0..workers).map(|_| tokio::sync::OnceCell::new()).collect();
+                let _ = worker_models[0].set(models.clone());
+                let extra_inpainter = |data_dir: PathBuf, s: crate::manga_settings::MangaSettings| async move {
+                    tokio::task::spawn_blocking(move || crate::manga_pipeline::load_extra_inpainter(&data_dir, &s))
+                        .await
+                        .ok()
+                        .flatten()
+                };
+                if workers > 1 && models.inpainter.is_some() && settings.preload_local_inpainting_for_panels {
+                    log("info", "manga_models", format!("🧰 Preloading {workers} local inpainting instance(s) for panel workers..."));
+                    let t0 = std::time::Instant::now();
+                    let loads = (1..workers).map(|_| extra_inpainter(engine.data_dir.clone(), settings.clone()));
+                    for (slot, inp) in futures::future::join_all(loads).await.into_iter().enumerate() {
+                        let mut m = models.clone();
+                        m.inpainter = inp.or_else(|| models.inpainter.clone());
+                        let _ = worker_models[slot + 1].set(m);
                     }
-                    let name = page.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    engine.bus.log_stage(&jid, &book_id, "translate", "info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, pages.len()), None);
-                    let page_out = page.parent().map(|d| d.join("translated")).unwrap_or_else(|| out_dir.clone());
-                    match crate::manga_pipeline::translate_page(&env, page, &page_out).await {
-                        Ok(outcome) => {
-                            let parsed = outcome.translation;
-                            let _ = crate::manga::save_page_translation(
-                                page,
-                                &parsed.text,
-                                if parsed.bubbles.is_empty() { None } else { Some(&parsed.bubbles) },
-                            );
-                            if let Some(img) = &outcome.output_image {
-                                engine.push_job_output(&jid, img.to_string_lossy().into_owned());
-                            }
-                            engine.bus.log_stage(
-                                &jid,
-                                &book_id,
-                                "translate",
-                                "info",
-                                "manga_done",
-                                format!(
-                                    "✅ [{}/{}] {name} translated ({} bubbles{})",
-                                    idx + 1,
-                                    pages.len(),
-                                    parsed.bubbles.len(),
-                                    if outcome.output_image.is_some() { ", image saved" } else { ", no text found" }
-                                ),
-                                None,
-                            );
-                        }
-                        Err(e) => {
-                            failed_pages += 1;
-                            engine.bus.log_stage(&jid, &book_id, "translate", "error", "manga_error", format!("❌ {name} failed: {e}"), None);
-                        }
-                    }
-                    let done = idx + 1;
-                    let pct = (done as f64 / pages.len().max(1) as f64) * 100.0;
-                    engine.update_job_progress(&jid, JobProgress { completed: done, total: pages.len(), failed: failed_pages, percent: pct, eta_seconds: None });
+                    log("info", "manga_models", format!("⏱️ Local inpainting preload finished in {:.2}s", t0.elapsed().as_secs_f64()));
                 }
-                let combined = crate::manga::build_manga_html_export(&pages);
+                let free_slots = std::sync::Mutex::new((0..workers).rev().collect::<Vec<usize>>());
+                let completed = std::sync::atomic::AtomicUsize::new(0);
+                let failed_pages = std::sync::atomic::AtomicUsize::new(0);
+                let stagger = std::time::Duration::from_millis(settings.panel_start_stagger_ms);
+                let started = tokio::time::Instant::now();
+                let total = pages.len();
+                let run_page = |idx: usize, page: &PathBuf| {
+                    let engine = &engine;
+                    let (settings, models, worker_models, free_slots) = (&settings, &models, &worker_models, &free_slots);
+                    let (completed, failed_pages, log, rotators, book_id, model_spec, jid, cancel, soft_stop, out_dir) =
+                        (&completed, &failed_pages, &log, &rotators, &book_id, &model_spec, &jid, &cancel, &soft_stop, &out_dir);
+                    let ram_gate = ram_gate.as_ref();
+                    let page = page.clone();
+                    async move {
+                        if workers > 1 && idx > 0 && !stagger.is_zero() {
+                            tokio::time::sleep_until(started + stagger * idx as u32).await;
+                        }
+                        if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let slot = free_slots.lock().map(|mut f| f.pop().unwrap_or(0)).unwrap_or(0);
+                        let page_models = worker_models[slot]
+                            .get_or_init(|| async {
+                                // lazy: this worker loads its own inpainter on its first page
+                                let mut m = models.clone();
+                                if m.inpainter.is_some() {
+                                    if let Some(inp) = extra_inpainter(engine.data_dir.clone(), settings.clone()).await {
+                                        m.inpainter = Some(inp);
+                                    }
+                                }
+                                m
+                            })
+                            .await;
+                        let env = crate::manga_pipeline::PageEnv {
+                            config: &engine.config,
+                            providers: &engine.providers,
+                            rotators,
+                            bus: &engine.bus,
+                            cancel,
+                            glossary: &engine.glossary,
+                            job_id: jid,
+                            book_id,
+                            model_spec,
+                            data_dir: engine.data_dir.as_path(),
+                            models: page_models,
+                            settings,
+                            ram_gate,
+                        };
+                        let name = page.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                        log("info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, total));
+                        let page_out = page.parent().map(|d| d.join("translated")).unwrap_or_else(|| out_dir.clone());
+                        let result = crate::manga_pipeline::translate_page(&env, &page, &page_out).await;
+                        if let Ok(mut f) = free_slots.lock() {
+                            f.push(slot);
+                        }
+                        match result {
+                            Ok(outcome) => {
+                                let parsed = outcome.translation;
+                                let _ = crate::manga::save_page_translation(
+                                    &page,
+                                    &parsed.text,
+                                    if parsed.bubbles.is_empty() { None } else { Some(&parsed.bubbles) },
+                                );
+                                if let Some(img) = &outcome.output_image {
+                                    engine.push_job_output(jid, img.to_string_lossy().into_owned());
+                                }
+                                log(
+                                    "info",
+                                    "manga_done",
+                                    format!(
+                                        "✅ [{}/{}] {name} translated ({} bubbles{})",
+                                        idx + 1,
+                                        total,
+                                        parsed.bubbles.len(),
+                                        if outcome.output_image.is_some() { ", image saved" } else { ", no text found" }
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                failed_pages.fetch_add(1, Ordering::SeqCst);
+                                log("error", "manga_error", format!("❌ {name} failed: {e}"));
+                            }
+                        }
+                        let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
+                        let pct = (done as f64 / total.max(1) as f64) * 100.0;
+                        engine.update_job_progress(
+                            jid,
+                            JobProgress { completed: done, total, failed: failed_pages.load(Ordering::SeqCst), percent: pct, eta_seconds: None },
+                        );
+                    }
+                };
+                use futures::StreamExt;
+                futures::stream::iter(pages.iter().enumerate())
+                    .map(|(idx, page)| run_page(idx, page))
+                    .buffer_unordered(workers)
+                    .collect::<Vec<()>>()
+                    .await;
+                drop(worker_models);
+                if crate::manga_pipeline::release_models(&settings) {
+                    log("info", "manga_models", "🧹 Unloaded manga models after translation".into());
+                }                let combined = crate::manga::build_manga_html_export(&pages);
                 let html_path = out_dir.join("manga_translation.html");
                 let _ = atomic_write(&html_path, combined);
                 engine.push_job_output(&jid, html_path.to_string_lossy().into_owned());
@@ -5238,6 +5315,10 @@ impl JobEngine {
     ) -> Result<crate::manga::MangaPageTranslation> {
         let (settings, model_spec, rotators, book_id, models) = self.manga_context(folder_hint);
         let cancel = CancellationToken::new();
+        let mut ram_gate = crate::manga_ram::RamGate::from_settings(&settings);
+        if let Some(g) = ram_gate.as_mut() {
+            g.init();
+        }
         let out_dir = page_path
             .parent()
             .map(|p| p.join("translated"))
@@ -5255,8 +5336,11 @@ impl JobEngine {
             data_dir: self.data_dir.as_path(),
             models: &models,
             settings: &settings,
+            ram_gate: ram_gate.as_ref(),
         };
-        let outcome = crate::manga_pipeline::translate_page(&env, page_path, &out_dir).await?;
+        let outcome = crate::manga_pipeline::translate_page(&env, page_path, &out_dir).await;
+        crate::manga_pipeline::release_models(&settings);
+        let outcome = outcome?;
         let parsed = outcome.translation;
         crate::manga::save_page_translation(
             page_path,

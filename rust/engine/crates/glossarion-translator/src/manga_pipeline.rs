@@ -37,12 +37,33 @@ pub struct PageEnv<'a> {
     pub data_dir: &'a Path,
     pub models: &'a MangaModels,
     pub settings: &'a MangaSettings,
+    /// Advanced > RAM cap: the gate before reading, mask creation and inpainting.
+    pub ram_gate: Option<&'a crate::manga_ram::RamGate>,
 }
 
 impl PageEnv<'_> {
+    /// A page log line, filtered like `MangaTranslator._log` (Concise pipeline logs).
     fn log(&self, level: &str, category: &str, text: String) {
+        if !log_passes(self.settings.concise_logs, level, &text) {
+            return;
+        }
         self.bus
             .log_stage(self.job_id, self.book_id, "translate", level, category, text, None);
+    }
+
+    /// Wait at the RAM gate (Advanced > RAM cap) before `stage`.
+    async fn ram_gate(&self, stage: &str) {
+        if let Some(gate) = self.ram_gate {
+            gate.block_if_over_cap(stage, || self.cancel.is_cancelled(), |level, text| self.log(level, "manga_ram", text))
+                .await;
+        }
+    }
+
+    /// The extra detail PySide6 logs only with Manga Settings > Advanced > Debug mode.
+    fn debug(&self, category: &str, text: String) {
+        if self.settings.debug_mode {
+            self.log("debug", category, text);
+        }
     }
 
     fn temperature(&self) -> Option<f32> {
@@ -94,6 +115,34 @@ impl PageEnv<'_> {
     }
 }
 
+/// `MangaTranslator._log` with Concise pipeline logs on: debug lines are dropped, warnings and errors
+/// kept, and other lines only when they start with an emoji or name an API step.
+pub fn log_passes(concise: bool, level: &str, text: &str) -> bool {
+    if !concise {
+        return true;
+    }
+    match level {
+        "debug" => return false,
+        "warn" | "warning" | "error" => return true,
+        _ => {}
+    }
+    const API: &[&str] = &[
+        "[Thread-", "Thread-Thread", "🔑", "HTTP Request:", "Sending request", "API call", "Using Key#", "Temperature:",
+        "Max tokens:", "Waiting", "waiting", "before next API", "staggered", "staggering", "queuing", "marked",
+        "rotation", "error", "thinking", "Thinking", "fallback", "Fallback", "main", "refusal", "Refusal",
+        "Extracting text", "Got text from", "openai client", "Gemini", "gemini", "Safety",
+    ];
+    let msg = text.trim_start();
+    if API.iter().any(|a| msg.contains(a)) {
+        return true;
+    }
+    let Some(c) = msg.chars().next() else { return true };
+    ('\u{1F300}'..='\u{1F9FF}').contains(&c)
+        || ('\u{2600}'..='\u{26FF}').contains(&c)
+        || ('\u{2700}'..='\u{27BF}').contains(&c)
+        || "✅❌⚠ℹ✍❤⭐⭕⬇⬆".contains(c)
+}
+
 /// `{language}` / `{target_lang}` in a prompt template become the output language.
 pub fn apply_language(prompt: &str, language: &str) -> String {
     prompt.replace("{language}", language).replace("{target_lang}", language)
@@ -125,7 +174,7 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
 
     // detector: the chosen RT-DETR export, or the user's own file
     let detector_path = if crate::manga_options::custom_detector(s) {
-        Some(PathBuf::from(s.bubble_model_path.trim()))
+        Some(PathBuf::from(s.custom_detector_path()))
     } else {
         crate::manga_options::detector_model(s).map(|id| path(id, 0))
     };
@@ -200,6 +249,67 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
         ));
     }
     models
+}
+
+/// What decides which local models a job loads (and whether the cached ones still fit).
+fn model_cache_key(data_dir: &Path, s: &MangaSettings) -> String {
+    let installed: Vec<String> = crate::manga_options::required_models(s)
+        .iter()
+        .map(|id| format!("{id}={}", crate::manga::model_installed(data_dir, id)))
+        .collect();
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        data_dir.display(),
+        crate::manga_options::custom_detector(s).then(|| s.custom_detector_path()).unwrap_or(""),
+        s.detector_type,
+        s.ocr_provider,
+        s.local_inpaint_method,
+        installed.join(",")
+    )
+}
+
+static MODEL_CACHE: Mutex<Option<(String, MangaModels)>> = Mutex::new(None);
+
+/// [`load_models`], keeping the loaded models between jobs as PySide6 keeps its detector, OCR and
+/// inpainter loaded (Advanced > Unload models after translation / Auto cleanup models free them, see
+/// [`release_models`]). Returns the models and whether they were reused.
+pub fn models_for_job(data_dir: &Path, s: &MangaSettings) -> (MangaModels, bool) {
+    let key = model_cache_key(data_dir, s);
+    if let Ok(cache) = MODEL_CACHE.lock() {
+        if let Some((k, m)) = cache.as_ref() {
+            if *k == key {
+                return (m.clone(), true);
+            }
+        }
+    }
+    let models = load_models(data_dir, s);
+    if let Ok(mut cache) = MODEL_CACHE.lock() {
+        *cache = Some((key, models.clone()));
+    }
+    (models, false)
+}
+
+/// After a manga job: with Unload models after translation or Auto cleanup models on, drop the kept
+/// models so their memory is freed once the job lets go of them. Returns true when it did.
+pub fn release_models(s: &MangaSettings) -> bool {
+    if !(s.unload_models_after_translation || s.auto_cleanup_models) {
+        return false;
+    }
+    if let Ok(mut cache) = MODEL_CACHE.lock() {
+        *cache = None;
+    }
+    true
+}
+
+/// One more instance of the local inpainter (panel workers each get their own, PySide6's
+/// `preload_local_inpainters_concurrent`). `None` when the settings use none or it fails to load.
+pub fn load_extra_inpainter(data_dir: &Path, s: &MangaSettings) -> Option<Arc<Inpainter>> {
+    let id = crate::manga_options::inpaint_model(s)?;
+    if !crate::manga::model_installed(data_dir, id) {
+        return None;
+    }
+    let path = crate::manga::model_file_path(data_dir, id, 0)?;
+    Inpainter::load(&path).ok().map(Arc::new)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -384,23 +494,22 @@ fn median_color(img: &RgbImage, rect: (u32, u32, u32, u32)) -> Rgb<u8> {
 
 /// Reading order: webtoons top to bottom, manga rows top to bottom with each row right to left.
 pub fn sort_reading_order(dets: &mut [Detection], page_w: u32, page_h: u32, webtoon: bool) {
-    let band = (page_h as f32 * 0.12).max(1.0);
+    let _ = page_w;
+    dets.sort_by(|a, b| reading_cmp(a, b, page_h, webtoon));
+}
+
+/// The order of [`sort_reading_order`] for two detections.
+fn reading_cmp(a: &Detection, b: &Detection, page_h: u32, webtoon: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering::Equal;
     if webtoon {
-        dets.sort_by(|a, b| {
-            (a.y1, a.x1)
-                .partial_cmp(&(b.y1, b.x1))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-    } else {
-        let _ = page_w;
-        dets.sort_by(|a, b| {
-            let ra = (a.y1 / band).floor();
-            let rb = (b.y1 / band).floor();
-            ra.partial_cmp(&rb)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(b.x2.partial_cmp(&a.x2).unwrap_or(std::cmp::Ordering::Equal))
-        });
+        return (a.y1, a.x1).partial_cmp(&(b.y1, b.x1)).unwrap_or(Equal);
     }
+    let band = (page_h as f32 * 0.12).max(1.0);
+    let ra = (a.y1 / band).floor();
+    let rb = (b.y1 / band).floor();
+    ra.partial_cmp(&rb)
+        .unwrap_or(Equal)
+        .then(b.x2.partial_cmp(&a.x2).unwrap_or(Equal))
 }
 
 /// Translation map from the model's reply: `{"[0] source": "translation", ...}` or `[0] translation` lines.
@@ -482,10 +591,22 @@ async fn detect(env: &PageEnv<'_>, img: &RgbImage) -> Result<Vec<Detection>> {
     };
     let conf = if s.rtdetr_confidence > 0.0 { s.rtdetr_confidence } else { s.bubble_confidence };
     let (chunk, overlap) = (s.chunk_height, s.chunk_overlap);
+    // Webtoon Mode / Format Detection: chunked detection only for pages they pick
+    let chunked = s.chunk_page(w, h);
+    if chunked {
+        env.log("info", "manga_format", "🔄 Webtoon mode active - will process in chunks for better OCR".into());
+    }
     let page = img.clone();
-    let mut dets = tokio::task::spawn_blocking(move || detector.detect_page(&page, conf, chunk, overlap))
-        .await
-        .map_err(|e| anyhow!("detector task failed: {e}"))??;
+    let mut dets = tokio::task::spawn_blocking(move || {
+        if chunked {
+            detector.detect_slices(&page, conf, chunk, overlap)
+        } else {
+            detector.detect(&page, conf)
+        }
+    })
+    .await
+    .map_err(|e| anyhow!("detector task failed: {e}"))??;
+    env.debug("manga_detect", format!("RT-DETR found {} regions (confidence {conf:.2})", dets.len()));
     dets.retain(|d| match d.class_id {
         0 => s.detect_empty_bubbles,
         1 => s.detect_text_bubbles,
@@ -515,7 +636,7 @@ impl LocalReader {
 
 /// Read the text of every region: a local model (Manga OCR, Hayai OCR, RapidOCR), a cloud OCR API
 /// (Google Cloud Vision, Azure) or the vision model.
-async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection]) -> Vec<String> {
+async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection], concurrency: Option<usize>, roi_enhance: bool) -> Vec<String> {
     let s = env.settings;
     let (w, h) = img.dimensions();
     let local: Option<LocalReader> = if let Some(o) = env.models.hayai.clone() {
@@ -530,7 +651,7 @@ async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection]) -> 
     let format = request_format(s).to_string();
     let ocr_prompt = apply_language(&s.ocr_prompt, &s.target_language);
     let max_tokens = Some(s.output_token_limit(env.config).unwrap_or(8192));
-    let concurrency = if s.ocr_batch_enabled { s.ocr_max_concurrency.max(1) } else { 1 };
+    let concurrency = concurrency.unwrap_or(if s.ocr_batch_enabled { s.ocr_max_concurrency.max(1) } else { 1 });
     let jobs: Vec<(usize, Detection)> = dets.iter().copied().enumerate().collect();
     let results: Vec<(usize, String)> = futures::stream::iter(jobs)
         .map(|(i, d)| {
@@ -552,6 +673,7 @@ async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection]) -> 
                     return (i, String::new());
                 }
                 let crop = image::imageops::crop_imm(img, x, y, cw, ch).to_image();
+                let crop = if roi_enhance { crate::manga_imgproc::enhance_roi(&crop, s) } else { crop };
                 let text = if let Some(reader) = local {
                     let c = crop.clone();
                     tokio::task::spawn_blocking(move || reader.recognize(&c))
@@ -604,6 +726,127 @@ async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection]) -> 
     for (i, t) in results {
         out[i] = if is_unavailable(&t) { String::new() } else { t };
     }
+    out
+}
+
+/// The whole page through the cloud OCR provider (preprocessed first when Preprocessing is on), as
+/// lines in page pixels, without those under `ocr.cloud_ocr_confidence`.
+async fn cloud_page_lines(env: &PageEnv<'_>, img: &RgbImage, provider: &str) -> Result<Vec<crate::manga_cloud::OcrLine>> {
+    let s = env.settings;
+    let pre = crate::manga_imgproc::preprocess_page(img, s);
+    if s.preprocessing_enabled {
+        env.log("info", "manga_ocr", "📐 Preprocessing enabled - enhancing image quality".into());
+        if let Some(issue) = pre.issue {
+            env.debug("manga_ocr", format!("quality check: {issue:?}, enhancing the page"));
+        }
+    }
+    if s.ocr_request_delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(s.ocr_request_delay_ms)).await;
+    }
+    let mut lines =
+        crate::manga_cloud::cloud_ocr_lines(env.config, provider, &pre.image, &s.language_hints, s.cloud_ocr_confidence).await?;
+    crate::manga_cloud_flow::scale_lines(&mut lines, pre.scale);
+    Ok(lines)
+}
+
+/// The regions and texts of a page read by a cloud OCR provider, along the path PySide6 takes
+/// (`manga_cloud_flow`), in reading order.
+async fn cloud_read(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection]) -> Vec<(Detection, String)> {
+    use crate::manga_cloud_flow as flow;
+    let s = env.settings;
+    let provider = s.ocr_provider.to_ascii_lowercase();
+    let (w, h) = img.dimensions();
+    let has_detector = env.models.detector.is_some() && s.bubble_detection_enabled;
+    let lang = flow::source_lang(s);
+    let mut out: Vec<(Detection, String)> = Vec::new();
+    let mut full_page = false;
+    match flow::cloud_ocr_plan(s, &provider, has_detector.then_some(dets.len())) {
+        flow::CloudOcrPlan::GuidedRegions { concurrency } => {
+            env.log("info", "manga_ocr", format!("🎯 Using RT-DETR to guide Google Cloud Vision OCR ({} regions, {concurrency} at a time)", dets.len()));
+            let texts = read_regions(env, img, dets, Some(concurrency), false).await;
+            out = dets.iter().copied().zip(texts).filter(|(_, t)| !t.trim().is_empty()).collect();
+            if out.is_empty() {
+                env.log("warn", "manga_ocr", "⚠️ No text found in RT-DETR regions, falling back to full-page OCR".into());
+                full_page = true;
+            }
+        }
+        flow::CloudOcrPlan::GuidedFullPage => {
+            env.log("info", "manga_ocr", "🎯 Azure full image → match to RT-DETR blocks".into());
+            let lines = match cloud_page_lines(env, img, &provider).await {
+                Ok(l) => l,
+                Err(e) => {
+                    env.log("warn", "manga_ocr", format!("cloud OCR failed: {e}"));
+                    return Vec::new();
+                }
+            };
+            // text bubbles and free text (empty bubbles are not OCR blocks)
+            let blocks: Vec<Detection> = dets.iter().filter(|d| d.class_id != 0).copied().collect();
+            let texts = flow::match_lines_to_blocks(&lines, &blocks, &lang);
+            let empty = texts.iter().filter(|t| t.trim().is_empty()).count();
+            if empty > 0 {
+                env.log("info", "manga_ocr", format!("⚠️ {empty} blocks have NO matched OCR text"));
+            }
+            for (d, t) in blocks.iter().zip(texts) {
+                if !t.trim().is_empty() {
+                    out.push((*d, t));
+                    continue;
+                }
+                if !s.enable_fallback_ocr {
+                    // dropped (an empty block kept by Preserve empty blocks has no text to translate)
+                    continue;
+                }
+                let (x, y, cw, ch) = flow::fallback_crop(d, w, h);
+                if cw == 0 || ch == 0 {
+                    continue;
+                }
+                let mut crop = image::imageops::crop_imm(img, x, y, cw, ch).to_image();
+                let short = cw.min(ch);
+                if short < 100 {
+                    let f = 100.0 / short as f32;
+                    crop = image::imageops::resize(&crop, (cw as f32 * f) as u32, (ch as f32 * f) as u32, image::imageops::FilterType::CatmullRom);
+                }
+                match crate::manga_cloud::cloud_ocr(env.config, &provider, &crop, &s.language_hints).await {
+                    Ok(t) if !t.trim().is_empty() => {
+                        env.debug("manga_ocr", format!("fallback OCR read '{}'", t.chars().take(30).collect::<String>()));
+                        out.push((*d, t.trim().to_string()));
+                    }
+                    Ok(_) => {}
+                    Err(e) => env.log("warn", "manga_ocr", format!("fallback OCR failed: {e}")),
+                }
+            }
+        }
+        flow::CloudOcrPlan::RoiLocality { concurrency } => {
+            let texts = read_regions(env, img, dets, Some(concurrency), true).await;
+            out = dets.iter().copied().zip(texts).filter(|(_, t)| !t.trim().is_empty()).collect();
+            env.log("info", "manga_ocr", format!("✅ Cloud OCR over {} ROIs → {} regions (cc={concurrency})", dets.len(), out.len()));
+            full_page = out.is_empty();
+        }
+        flow::CloudOcrPlan::FullPage => full_page = true,
+    }
+    if full_page {
+        let lines = match cloud_page_lines(env, img, &provider).await {
+            Ok(l) => l,
+            Err(e) => {
+                env.log("warn", "manga_ocr", format!("cloud OCR failed: {e}"));
+                return Vec::new();
+            }
+        };
+        env.debug("manga_ocr", format!("cloud OCR returned {} lines", lines.len()));
+        let threshold = s.merge_nearby_threshold as f32;
+        out = if has_detector && !dets.is_empty() {
+            env.log("info", "manga_ocr", "🤖 Using AI bubble detection for merging".into());
+            flow::group_lines_into_blocks(&lines, dets, &lang, threshold, s)
+        } else if provider == "azure" {
+            let t = (threshold * s.azure_merge_multiplier).floor();
+            env.log("info", "manga_ocr", format!("📋 Using Azure-adjusted merge threshold: {t}px"));
+            let grouped = flow::pregroup_azure_lines(&lines);
+            flow::merge_nearby(&grouped, t, true, s).into_iter().map(|l| (flow::line_detection(&l, 1), l.text)).collect()
+        } else {
+            flow::merge_nearby(&lines, threshold, false, s).into_iter().map(|l| (flow::line_detection(&l, 1), l.text)).collect()
+        };
+    }
+    let webtoon = s.is_webtoon(w, h);
+    out.sort_by(|a, b| reading_cmp(&a.0, &b.0, h, webtoon));
     out
 }
 
@@ -685,10 +928,15 @@ pub async fn translate_snippet(env: &PageEnv<'_>, text: &str) -> Result<String> 
 }
 
 /// The text mask of one region (text pixels grown by the dilation settings).
-fn region_mask(s: &MangaSettings, img: &RgbImage, r: &Region, mask: &mut GrayImage) {
+fn region_mask(s: &MangaSettings, img: &RgbImage, r: &Region, page_bw: bool, mask: &mut GrayImage) {
     let (w, h) = img.dimensions();
-    let iterations = s.dilation_iterations_for(r.det.class_id);
-    let grow = s.mask_dilation + s.inpaint_dilation.min(30) + iterations * (s.dilation_kernel_size / 2).max(1);
+    // Auto Iterations: base dilation by OCR provider, iterations by page colors, 5x5 kernel
+    let g = crate::manga_imgproc::mask_growth(s, r.det.class_id, page_bw);
+    let grow = if s.auto_iterations {
+        g.base + g.iterations * (g.kernel / 2)
+    } else {
+        s.mask_dilation + s.inpaint_dilation.min(30) + g.iterations * (s.dilation_kernel_size / 2).max(1)
+    };
     let rect = int_rect(&r.det, w, h, 0);
     if rect.2 == 0 || rect.3 == 0 {
         return;
@@ -916,7 +1164,7 @@ async fn clean_remote(env: &PageEnv<'_>, img: &mut RgbImage, mask: &GrayImage, r
 /// Remove the original text from `img` for every region with a translation, with the chosen cleaning
 /// method: a local inpainter (`local`), an image edit model (`api`), Replicate (`cloud`), the local
 /// model else Replicate (`hybrid`); the surrounding colour when none is available or a request fails.
-async fn clean_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]) -> Result<()> {
+async fn clean_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region], page_bw: bool) -> Result<()> {
     let s = env.settings;
     if s.skip_inpainting {
         return Ok(());
@@ -932,7 +1180,7 @@ async fn clean_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]
     if let Some(replicate) = remote {
         let mut mask = GrayImage::new(w, h);
         for r in &todo {
-            region_mask(s, img, r, &mut mask);
+            region_mask(s, img, r, page_bw, &mut mask);
         }
         let original = img.clone();
         match clean_remote(env, img, &mask, replicate).await {
@@ -959,21 +1207,29 @@ async fn clean_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]
         }
     }
     // Disable Performance Mode: the local model works on the whole page at full resolution (no HD
-    // crops), as LocalInpainter.inpaint does with `_skip_hd` / `_skip_tiling`.
-    if s.disable_inpaint_performance_mode && !todo.is_empty() {
+    // crops, no tiling), as LocalInpainter.inpaint does with `_skip_hd` / `_skip_tiling`. With
+    // Tiling on, the page goes through LocalInpainter's HD strategy and then tile by tile.
+    if (s.disable_inpaint_performance_mode || s.tiling_enabled) && !todo.is_empty() {
         if let Some(inp) = env.models.inpainter.clone() {
             let mut mask = GrayImage::new(w, h);
             for r in &todo {
-                region_mask(s, img, r, &mut mask);
+                region_mask(s, img, r, page_bw, &mut mask);
             }
             let page = img.clone();
-            let passes = s.inpaint_passes.clamp(1, 4);
+            let passes = crate::manga_imgproc::inpainter_passes(s);
+            let plan = crate::manga_imgproc::InpaintPlan::from_settings(s);
+            if let Some((tile, overlap)) = plan.tiling.filter(|_| !plan.whole_page) {
+                env.debug("manga_clean", format!("tiling on: {tile}px tiles, {overlap}px overlap"));
+            }
             let done = tokio::task::spawn_blocking(move || -> Result<RgbImage> {
-                let mut cur = page;
-                for _ in 0..passes {
-                    cur = inp.inpaint(&cur, &mask)?;
-                }
-                Ok(cur)
+                let core = |i: &RgbImage, m: &GrayImage| -> Result<RgbImage> {
+                    let mut cur = i.clone();
+                    for _ in 0..passes {
+                        cur = inp.inpaint(&cur, m)?;
+                    }
+                    Ok(cur)
+                };
+                crate::manga_imgproc::local_inpaint(&page, &mask, &plan, &core)
             })
             .await
             .map_err(|e| anyhow!("inpaint task failed: {e}"))??;
@@ -992,13 +1248,13 @@ async fn clean_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]
             continue;
         }
         let mut mask = GrayImage::new(w, h);
-        region_mask(s, img, r, &mut mask);
+        region_mask(s, img, r, page_bw, &mut mask);
         if let Some(inp) = env.models.inpainter.clone() {
             let margin = s.hd_strategy_crop_margin.clamp(16, 512) as i32;
             let (cx, cy, cw, ch) = int_rect(&r.det, w, h, margin);
             let crop_img = image::imageops::crop_imm(img, cx, cy, cw, ch).to_image();
             let crop_mask = image::imageops::crop_imm(&mask, cx, cy, cw, ch).to_image();
-            let passes = s.inpaint_passes.clamp(1, 4);
+            let passes = crate::manga_imgproc::inpainter_passes(s);
             let done = tokio::task::spawn_blocking(move || -> Result<RgbImage> {
                 let mut cur = crop_img;
                 for _ in 0..passes {
@@ -1036,16 +1292,35 @@ fn render_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]) -> 
         return Ok(());
     };
     let (w, h) = img.dimensions();
+    let mut items: Vec<(&Region, (i32, i32, i32, i32))> = Vec::new();
     for r in regions.iter().filter(|r| !r.translation.trim().is_empty()) {
         let margin = (r.det.width().min(r.det.height()) * 0.06).round() as i32;
         let (x, y, bw, bh) = int_rect(&r.det, w, h, 0);
         let rect = (x as i32 + margin, y as i32 + margin, bw as i32 - 2 * margin, bh as i32 - 2 * margin);
-        if rect.2 < 8 || rect.3 < 8 {
-            continue;
+        if rect.2 >= 8 && rect.3 >= 8 {
+            items.push((r, rect));
         }
-        let layout = render::fit_layout(&r.translation, rect.2 as f32, rect.3 as f32, s, |t, size| {
-            render::measure(&font, size, t)
-        });
+    }
+    let fit = |r: &Region, rect: (i32, i32, i32, i32)| {
+        render::fit_layout(&r.translation, rect.2 as f32, rect.3 as f32, s, |t, size| render::measure(&font, size, t))
+    };
+    // Parallel rendering (Advanced > render_parallel): the regions are fitted at the same time, the
+    // drawing stays in order
+    let layouts: Vec<render::Layout> = if s.render_parallel && items.len() > 1 {
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+        let chunk = items.len().div_ceil(workers);
+        let fit = &fit;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = items
+                .chunks(chunk)
+                .map(|part| scope.spawn(move || part.iter().map(|(r, rect)| fit(r, *rect)).collect::<Vec<_>>()))
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().expect("layout thread")).collect()
+        })
+    } else {
+        items.iter().map(|(r, rect)| fit(r, *rect)).collect()
+    };
+    for ((r, rect), layout) in items.into_iter().zip(layouts) {
         let mut settings = s.clone();
         // keep the text readable when the box is dark and the chosen color is dark too
         let bg = render::mean_luma(img, rect);
@@ -1083,6 +1358,27 @@ pub fn output_image_path(page: &Path, out_dir: &Path, s: &MangaSettings) -> Path
     }
 }
 
+/// Save intermediate images: the region, mask, heatmap and crop pictures plus the mask dump.
+fn save_debug_images(env: &PageEnv<'_>, page: &Path, out_dir: &Path, img: &RgbImage, regions: &[Region], mask: &GrayImage) {
+    let (w, h) = img.dimensions();
+    let shown: Vec<crate::manga_debug::DebugRegion> = regions
+        .iter()
+        .map(|r| crate::manga_debug::DebugRegion { rect: int_rect(&r.det, w, h, 0), confidence: r.det.score, text: &r.source })
+        .collect();
+    match crate::manga_debug::save_region_images(page, out_dir, img, &shown, mask) {
+        Ok(files) => {
+            if let Some(first) = files.first() {
+                env.log("info", "manga_debug", format!("   📸 Saved debug image: {}", first.display()));
+            }
+        }
+        Err(e) => env.log("warn", "manga_debug", format!("   ❌ Failed to save debug image: {e}")),
+    }
+    match crate::manga_debug::save_mask(page, out_dir, img, mask) {
+        Ok(pct) => env.log("info", "manga_debug", format!("   📊 Mask coverage: {pct:.1}% of image")),
+        Err(e) => env.log("error", "manga_debug", format!("   ❌ Failed to save mask debug: {e}")),
+    }
+}
+
 pub struct PageOutcome {
     pub translation: MangaPageTranslation,
     pub output_image: Option<PathBuf>,
@@ -1101,13 +1397,32 @@ pub async fn translate_page(env: &PageEnv<'_>, page: &Path, out_dir: &Path) -> R
             s.max_image_pixels
         ));
     }
+    env.ram_gate("processing image").await;
+    if let Some(format) = s.page_format(w, h) {
+        let line = match format {
+            "webtoon" => "📱 Detected WEBTOON format - vertical scroll manga",
+            "spread" => "📖 Detected SPREAD format - two-page layout",
+            _ => "📄 Detected SINGLE PAGE format",
+        };
+        env.log("info", "manga_format", line.into());
+    }
+    if s.save_intermediate {
+        if let Err(e) = crate::manga_debug::save_stage(page, out_dir, &img, "original") {
+            env.log("warn", "manga_debug", format!("❌ Failed to save debug image: {e}"));
+        }
+    }
     let mut dets = detect(env, &img).await?;
     sort_reading_order(&mut dets, w, h, s.is_webtoon(w, h));
-    let texts = read_regions(env, &img, &dets).await;
+    let read: Vec<(Detection, String)> = if s.cloud_ocr() {
+        cloud_read(env, &img, &dets).await
+    } else {
+        let texts = read_regions(env, &img, &dets, None, false).await;
+        dets.iter().copied().zip(texts).collect()
+    };
 
     // keep regions that have text and pass the text filters
     let mut regions: Vec<Region> = Vec::new();
-    for (d, t) in dets.iter().zip(texts.into_iter()) {
+    for (d, t) in read.iter().map(|(d, t)| (d, t.clone())) {
         let t = t.trim().to_string();
         if t.is_empty() || t.chars().count() < s.min_text_length {
             continue;
@@ -1137,7 +1452,27 @@ pub async fn translate_page(env: &PageEnv<'_>, page: &Path, out_dir: &Path) -> R
         r.translation = t;
     }
 
-    clean_regions(env, &mut img, &regions).await?;
+    for (i, r) in regions.iter().enumerate() {
+        env.debug("manga_translate", format!("region {i}: '{}' → '{}'", r.source.chars().take(40).collect::<String>(), r.translation.chars().take(40).collect::<String>()));
+    }
+
+    // Auto Iterations reads the page colors before anything is painted over
+    let page_bw = crate::manga_imgproc::is_black_and_white(&img);
+    env.ram_gate("mask creation").await;
+    if s.save_intermediate {
+        let mut mask = GrayImage::new(w, h);
+        for r in regions.iter().filter(|r| !r.translation.trim().is_empty()) {
+            region_mask(s, &img, r, page_bw, &mut mask);
+        }
+        save_debug_images(env, page, out_dir, &img, &regions, &mask);
+    }
+    env.ram_gate("inpainting").await;
+    clean_regions(env, &mut img, &regions, page_bw).await?;
+    if s.save_intermediate && !s.skip_inpainting {
+        if let Err(e) = crate::manga_debug::save_stage(page, out_dir, &img, "inpainted") {
+            env.log("warn", "manga_debug", format!("❌ Failed to save debug image: {e}"));
+        }
+    }
     render_regions(env, &mut img, &regions)?;
 
     let out_path = output_image_path(page, out_dir, s);
@@ -1172,6 +1507,17 @@ pub async fn translate_page(env: &PageEnv<'_>, page: &Path, out_dir: &Path) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concise_logs_keep_emoji_lines_warnings_and_api_steps() {
+        assert!(log_passes(false, "debug", "anything"));
+        assert!(!log_passes(true, "debug", "✅ done"));
+        assert!(log_passes(true, "warn", "plain warning"));
+        assert!(log_passes(true, "info", "✅ [1/2] page translated"));
+        assert!(log_passes(true, "info", "   📸 Saved debug image"));
+        assert!(!log_passes(true, "info", "no text found on p.png"));
+        assert!(log_passes(true, "info", "Sending request to the model"));
+    }
 
     #[test]
     fn edit_output_area_controls_how_much_of_the_edit_is_kept() {

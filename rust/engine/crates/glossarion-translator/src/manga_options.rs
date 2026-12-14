@@ -90,7 +90,7 @@ pub fn detector_model(s: &MangaSettings) -> Option<&'static str> {
 pub fn custom_detector(s: &MangaSettings) -> bool {
     s.bubble_detection_enabled
         && s.detector_type.trim().eq_ignore_ascii_case("custom")
-        && !s.bubble_model_path.trim().is_empty()
+        && !s.custom_detector_path().is_empty()
 }
 
 /// The OCR models of the chosen provider (none for the cloud and vision-model providers).
