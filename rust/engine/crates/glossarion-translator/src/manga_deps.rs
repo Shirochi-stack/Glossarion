@@ -750,7 +750,7 @@ pub(crate) fn extract_members(archive: &Path, archive_name: &str, staging: &Path
             if !entry.is_file() {
                 continue;
             }
-            let name = entry.name().replace('\\', "/");
+            let name = entry.name()?.replace('\\', "/");
             if pick(&name) {
                 put(&name, &mut entry)?;
                 found.push(name);

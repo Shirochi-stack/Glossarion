@@ -417,7 +417,9 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
                         if entry.is_dir() {
                             continue;
                         }
-                        let raw_name = entry.name().to_string();
+                        let Ok(raw_name) = entry.name().map(|n| n.into_owned()) else {
+                            continue;
+                        };
                         let lc = raw_name.to_ascii_lowercase();
                         if let Some(mt) = asset_media_type(&lc) {
                             let base = Path::new(&raw_name)
@@ -856,7 +858,7 @@ mod tests {
         let ncx = tmp.path().join("ncx.epub");
         compile_epub(&sample_request(ncx.clone(), EpubBuildOptions::default())).unwrap();
         let archive = zip::ZipArchive::new(File::open(&ncx).unwrap()).unwrap();
-        assert!(archive.file_names().all(|n| n != "OEBPS/nav.xhtml"));
+        assert!(archive.file_names().all(|n| n.unwrap() != "OEBPS/nav.xhtml"));
         assert!(read_entry(&ncx, "OEBPS/content.opf").unwrap().contains("version=\"2.0\""));
 
         let v3 = tmp.path().join("v3.epub");

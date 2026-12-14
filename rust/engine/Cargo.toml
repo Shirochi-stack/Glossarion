@@ -51,7 +51,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# deflate-flate2 only: zip 9's "deflate" feature would add zopfli and the zlib-rs backend. flate2's
+# backend comes from the flate2 line above (default rust_backend = miniz_oxide, as zip 2 used).
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 
 [profile.release]
 opt-level = 3

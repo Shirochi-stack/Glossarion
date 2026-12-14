@@ -1369,8 +1369,8 @@ pub fn epub_to_pdf(epub_path: &Path, out_path: &Path, opts: &PdfOptions) -> Resu
     let mut zip = zip::ZipArchive::new(file)?;
     let mut by_lower: HashMap<String, usize> = HashMap::new();
     for i in 0..zip.len() {
-        if let Ok(e) = zip.by_index_raw(i) {
-            by_lower.insert(e.name().to_ascii_lowercase(), i);
+        if let Ok(n) = zip.by_index_raw(i).and_then(|e| e.name().map(|n| n.to_ascii_lowercase())) {
+            by_lower.insert(n, i);
         }
     }
     let mut read = |name: &str| -> Option<Vec<u8>> {

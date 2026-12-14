@@ -74,7 +74,7 @@ pub fn read_zip_members(path: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
         if entry.is_dir() {
             continue;
         }
-        let Some(name) = safe_member_name(entry.name())? else {
+        let Some(name) = safe_member_name(&entry.name()?)? else {
             continue;
         };
         if !seen.insert(name.to_ascii_lowercase()) {
@@ -102,8 +102,7 @@ pub fn is_epub_zip(path: &Path) -> bool {
     let mut has_container = false;
     let mut has_opf = false;
     for i in 0..zip.len() {
-        if let Ok(e) = zip.by_index_raw(i) {
-            let n = e.name().to_ascii_lowercase();
+        if let Ok(n) = zip.by_index_raw(i).and_then(|e| e.name().map(|n| n.to_ascii_lowercase())) {
             if n == "meta-inf/container.xml" {
                 has_container = true;
             }
@@ -128,12 +127,15 @@ pub fn is_html_archive(path: &Path) -> bool {
         let Ok(e) = zip.by_index_raw(i) else {
             return false;
         };
-        let Ok(Some(name)) = safe_member_name(e.name()) else {
+        let Ok(raw) = e.name() else {
+            return false;
+        };
+        let Ok(Some(name)) = safe_member_name(&raw) else {
             if e.is_dir() {
                 continue;
             }
             // junk entries are fine, unsafe ones are not
-            if safe_member_name(e.name()).is_err() {
+            if safe_member_name(&raw).is_err() {
                 return false;
             }
             continue;

@@ -70,7 +70,7 @@ fn collect<R: Read + Seek>(
         if entry.is_dir() {
             continue;
         }
-        let Some(name) = safe_member_name(entry.name())? else {
+        let Some(name) = safe_member_name(&entry.name()?)? else {
             continue;
         };
         let ext = ext_of(&name);
@@ -131,7 +131,10 @@ pub fn is_image_archive(path: &Path) -> bool {
         if e.is_dir() {
             continue;
         }
-        match safe_member_name(e.name()) {
+        let Ok(raw) = e.name() else {
+            return false;
+        };
+        match safe_member_name(&raw) {
             Err(_) => return false,
             Ok(None) => {}
             Ok(Some(name)) => {
