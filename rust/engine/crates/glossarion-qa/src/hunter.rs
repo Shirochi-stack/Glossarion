@@ -492,8 +492,8 @@ fn set_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> (usize, usize) {
 }
 
 pub fn semantic_similarity(a: &HunterFeatures, b: &HunterFeatures) -> f64 {
-    let mut score = 0.0;
-    let mut weights = 0.0;
+    let mut score: f64 = 0.0;
+    let mut weights: f64 = 0.0;
 
     weights += 0.3;
     if a.dialogue_count > 0 || b.dialogue_count > 0 {
