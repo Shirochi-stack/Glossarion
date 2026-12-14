@@ -31,4 +31,7 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 strip = true
-panic = "abort"
+# Unwind, never abort: the PDF import catches pdf-extract's panics on malformed files
+# (engine/crates/glossarion-core/src/pdf_book.rs), and a panic in one engine request or job only
+# fails that request instead of closing the app. Measured cost: see rust/KNOWN_GAPS.md.
+panic = "unwind"
