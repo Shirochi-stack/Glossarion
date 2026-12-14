@@ -666,6 +666,7 @@ where
                 let batch = batch.clone();
                 let model_spec = model_spec.clone();
                 let sys_prompt = sys_prompt.clone();
+                let target_lang = target_lang.clone();
                 let rotators_ref = &rotators;
 
                 async move {
@@ -686,7 +687,13 @@ where
                         system_prompt: sys_prompt,
                         messages: vec![ChatMessage {
                             role: "user".into(),
-                            content: payload.to_string(),
+                            content: crate::tsettings::refinement_user_message(
+                                config,
+                                "partial.b2",
+                                &target_lang,
+                                &payload.to_string(),
+                                "",
+                            ),
                         }],
                         temperature: Some(ref_temp),
                         max_tokens,
@@ -983,7 +990,13 @@ where
                     system_prompt: sys_prompt,
                     messages: vec![ChatMessage {
                         role: "user".into(),
-                        content: wrapped_blocks,
+                        content: crate::tsettings::refinement_user_message(
+                            config,
+                            &mode,
+                            &target_lang,
+                            &wrapped_blocks,
+                            &qa_issues_str,
+                        ),
                     }],
                     temperature: Some(ref_temp),
                     max_tokens,
@@ -1038,11 +1051,13 @@ where
                         frag_err = Some(anyhow::anyhow!("Cancelled"));
                         break;
                     }
-                    let user_content = if frag.issue_prompt.is_empty() {
-                        frag.html.clone()
-                    } else {
-                        format!("QA issue to fix: {}\n\n{}", frag.issue_prompt, frag.html)
-                    };
+                    let user_content = crate::tsettings::refinement_user_message(
+                        config,
+                        &mode,
+                        &target_lang,
+                        &frag.html,
+                        &frag.issue_prompt,
+                    );
                     let req = CompletionRequest {
                         model: model_spec.clone(),
                         system_prompt: sys_prompt.clone(),
@@ -1093,7 +1108,7 @@ where
             // `full`, `full_with_raw`, `failed`: chunk-scoped refinement!
             let marked_chunks = extract_marked_chunks(&draft_html);
             let source_chunks = if marked_chunks.len() > 1 && !raw_source.is_empty() {
-                let budget = config.get_u64_any(&["manual_chunk_size", "chunk_size"], 12_000) as usize;
+                let budget = crate::tsettings::chunk_budget_tokens(config);
                 crate::chunker::split_html_chunks(&raw_source, budget)
             } else {
                 vec![raw_source.clone()]
@@ -1111,21 +1126,21 @@ where
                     let mut messages = Vec::new();
                     if mode == "full_with_raw" {
                         if let Some(src_c) = source_chunks.get(c_idx).filter(|s| !s.trim().is_empty()) {
-                            messages.push(ChatMessage {
-                                role: "user".into(),
-                                content: format!(
-                                    "=== ORIGINAL SOURCE (Chunk {}/{total_c}) ===\n{src_c}\n\n=== DRAFT TRANSLATION TO REFINE ===\n{chunk_body}",
-                                    c_idx + 1
-                                ),
-                            });
+                            if let Some(raw_msg) = crate::tsettings::refinement_raw_source_message(config, src_c) {
+                                messages.push(raw_msg);
+                            }
                         }
                     }
-                    if messages.is_empty() {
-                        messages.push(ChatMessage {
-                            role: "user".into(),
-                            content: chunk_body,
-                        });
-                    }
+                    messages.push(ChatMessage {
+                        role: "user".into(),
+                        content: crate::tsettings::refinement_user_message(
+                            config,
+                            &mode,
+                            &target_lang,
+                            &chunk_body,
+                            &qa_issues_str,
+                        ),
+                    });
                     let req = CompletionRequest {
                         model: model_spec.clone(),
                         system_prompt: sys_prompt.clone(),
@@ -1182,20 +1197,26 @@ where
                 }
             } else {
                 // Single-chunk chapter
-                let user_msg = if mode == "full_with_raw" && !raw_source.trim().is_empty() {
-                    format!(
-                        "=== ORIGINAL SOURCE ===\n{raw_source}\n\n=== DRAFT TRANSLATION TO REFINE ===\n{draft_html}"
-                    )
-                } else {
-                    draft_html.clone()
-                };
+                let mut single_messages: Vec<ChatMessage> = Vec::new();
+                if mode == "full_with_raw" {
+                    if let Some(raw_msg) = crate::tsettings::refinement_raw_source_message(config, &raw_source) {
+                        single_messages.push(raw_msg);
+                    }
+                }
+                single_messages.push(ChatMessage {
+                    role: "user".into(),
+                    content: crate::tsettings::refinement_user_message(
+                        config,
+                        &mode,
+                        &target_lang,
+                        &draft_html,
+                        &qa_issues_str,
+                    ),
+                });
                 let req = CompletionRequest {
                     model: model_spec.clone(),
                     system_prompt: sys_prompt,
-                    messages: vec![ChatMessage {
-                        role: "user".into(),
-                        content: user_msg,
-                    }],
+                    messages: single_messages,
                     temperature: Some(ref_temp),
                     max_tokens,
                     reasoning_effort: reasoning_effort.clone(),

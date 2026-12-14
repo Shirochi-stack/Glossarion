@@ -33,18 +33,31 @@ fn read_source_html(source_path: &Path, source_href: &str) -> Result<String> {
 }
 
 /// Build a Single-Pass translation system prompt combining translation + inline `<glossary>` extraction.
-pub fn build_single_pass_system_prompt(base_system_prompt: &str, target_lang: &str) -> String {
-    format!(
-        "{base_system_prompt}\n\n\
-        === SINGLE-PASS GLOSSARY EXTRACTION ===\n\
-        Before outputting the translated HTML, extract any newly introduced proper nouns \
-        (characters, locations, organizations, titles, unique skills/items) from this chapter \
-        into a `<glossary>` block as a JSON array:\n\
-        <glossary>\n\
-        [{{\"source\": \"...\", \"translation\": \"...\", \"category\": \"Character|Location|Organization|Title|Item|Skill|Concept\", \"gender\": \"Male|Female|\", \"note\": \"\"}}]\n\
-        </glossary>\n\
-        Translate terms into {target_lang}. Immediately after `</glossary>`, output ONLY the complete translated HTML."
-    )
+///
+/// Same as Glossarion: the Single Pass Glossary Header Prompt setting (empty means its default text)
+/// is filled with the active glossary prompt and the translation prompt.
+pub fn build_single_pass_system_prompt(
+    config: &glossarion_core::config::ConfigStore,
+    base_system_prompt: &str,
+    target_lang: &str,
+) -> String {
+    let glossary_prompt = profiles::list_glossary_profiles(config)
+        .ok()
+        .map(|p| {
+            p.buckets
+                .get("balanced_full")
+                .and_then(|b| {
+                    b.items
+                        .iter()
+                        .find(|i| i.name == b.active)
+                        .map(|i| i.content.clone())
+                })
+                .unwrap_or_else(|| p.prompt.clone())
+        })
+        .unwrap_or_default()
+        .replace("{language}", target_lang);
+    let header = config.get_str("single_pass_glossary_header_prompt").unwrap_or_default();
+    crate::tsettings::build_single_pass_prompt(&header, glossary_prompt.trim(), base_system_prompt)
 }
 
 /// Split a Single-Pass response into `(optional_glossary_block, translated_html)`.
@@ -370,18 +383,31 @@ where
         // this wave share consistent existing translations, while the next wave sees everything
         // harvested in this wave!
         let existing_terms = glossary.list(&book.id).unwrap_or_default();
-        let mut wave_prompt = g_system_prompt.clone();
-        if !existing_terms.is_empty() {
-            wave_prompt.push_str("\n\nExisting Glossary (keep these translations consistent; only output new or updated terms):\n");
-            for t in existing_terms.iter().rev().take(80) {
-                wave_prompt.push_str(&format!("- {} => {}\n", t.source, t.translation));
-            }
-        }
+        let wave_prompt = g_system_prompt.clone();
+        // Glossarion sends earlier entries as one assistant memory message, never inside the system prompt.
+        let existing_memory: Option<ChatMessage> = if existing_terms.is_empty() {
+            None
+        } else {
+            let listing: String = existing_terms
+                .iter()
+                .rev()
+                .take(80)
+                .map(|t| format!("- {} => {}", t.source, t.translation))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(ChatMessage {
+                role: "assistant".into(),
+                content: format!(
+                    "[MEMORY - PREVIOUSLY EXTRACTED GLOSSARY]\nThese are previously extracted glossary entries provided for context only.\nBuild upon these but do NOT repeat these entries verbatim in your response.\n\n{listing}\n\n[END MEMORY BLOCK]\n"
+                ),
+            })
+        };
 
         let wave_futures = wave.iter().map(|(b_idx, batch)| {
             let b_idx = *b_idx;
             let batch = batch.clone();
             let wave_prompt = wave_prompt.clone();
+            let existing_memory = existing_memory.clone();
             let model_spec = model_spec.clone();
             let g_reasoning_effort = g_reasoning_effort.clone();
             let processed_ref = &processed_atomic;
@@ -454,10 +480,14 @@ where
                     let req = CompletionRequest {
                         model: model_spec.clone(),
                         system_prompt: wave_prompt.clone(),
-                        messages: vec![ChatMessage {
-                            role: "user".into(),
-                            content: plain_chunk,
-                        }],
+                        messages: existing_memory
+                            .iter()
+                            .cloned()
+                            .chain(std::iter::once(ChatMessage {
+                                role: "user".into(),
+                                content: plain_chunk,
+                            }))
+                            .collect(),
                         temperature: Some(g_temp),
                         max_tokens: Some(g_max_tokens),
                         reasoning_effort: g_reasoning_effort.clone(),
