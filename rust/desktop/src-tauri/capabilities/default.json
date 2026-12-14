@@ -5,6 +5,7 @@
   "windows": ["main", "pill"],
   "permissions": [
     "core:default",
+    "core:webview:allow-set-webview-zoom",
     "dialog:default",
     "notification:default"
   ]

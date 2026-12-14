@@ -4305,13 +4305,21 @@ impl JobEngine {
                 let bus = engine.bus.clone();
                 let log_jid = jid.clone();
                 let bid = book.id.clone();
-                let results = crate::batch::run_async_batch(
+                // async_poll_interval / async_wait_for_completion; a batch left running by an earlier run
+                // (wait off) is checked instead of submitting a new one.
+                let wait = crate::batch::BatchWait::from_config(&engine.config);
+                let out_dir = Path::new(&book.output_folder).to_path_buf();
+                let resume = crate::batch::load_pending_batch(&out_dir)
+                    .filter(|p| p.provider == manifest.id);
+                let outcome = crate::batch::run_async_batch(
                     &manifest,
                     &model_id,
                     &api_key,
                     &items,
                     temp,
                     max_tok,
+                    &wait,
+                    resume.as_ref().map(|p| p.batch_id.as_str()),
                     &cancel,
                     move |msg| {
                         bus.log_stage(
@@ -4325,7 +4333,44 @@ impl JobEngine {
                         );
                     },
                 )
-                .await?;
+                .await;
+                let results = match outcome {
+                    Ok(crate::batch::BatchOutcome::Done(results)) => {
+                        crate::batch::clear_pending_batch(&out_dir);
+                        results
+                    }
+                    Ok(crate::batch::BatchOutcome::Pending { batch_id, status }) => {
+                        if resume.is_none() {
+                            crate::batch::save_pending_batch(
+                                &out_dir,
+                                &crate::batch::PendingBatch {
+                                    batch_id: batch_id.clone(),
+                                    provider: manifest.id.clone(),
+                                    model: model_id.clone(),
+                                    submitted_at: Utc::now().timestamp(),
+                                },
+                            )?;
+                        }
+                        engine.bus.log_stage(
+                            &jid,
+                            &book.id,
+                            "translate",
+                            "info",
+                            "async_batch_pending",
+                            format!(
+                                "⏳ Batch {batch_id} is {status}. Run Async Batch API again to check it and collect the results."
+                            ),
+                            None,
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        if resume.is_some() && e.to_string().contains("ended with status") {
+                            crate::batch::clear_pending_batch(&out_dir);
+                        }
+                        return Err(e);
+                    }
+                };
 
                 std::fs::create_dir_all(&book.output_folder)?;
                 let mut saved = 0usize;

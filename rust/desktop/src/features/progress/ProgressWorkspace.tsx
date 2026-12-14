@@ -4,6 +4,7 @@ import { AlertCircle, BookMarked, Check, CheckCircle2, Clock, FileEdit, FolderOp
 import { useShallow } from "zustand/react/shallow";
 import type { ProgressChapter, ProgressFileData, ProgressView, SdlxliffSegment } from "../../lib/api";
 import { revealPath } from "../../lib/platform";
+import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { SdlxliffReviewModal } from "./SdlxliffReviewModal";
 
@@ -28,12 +29,15 @@ const ChapterRow = memo(function ChapterRow({
   ch,
   isSel,
   filter,
+  showModel,
   onToggle,
   onEdit,
 }: {
   ch: ProgressChapter;
   isSel: boolean;
   filter: Filter;
+  /** Show model info in the chapter list (retranslation_show_model_info) */
+  showModel: boolean;
   onToggle: (key: string) => void;
   onEdit: (ch: ProgressChapter) => void;
 }) {
@@ -106,14 +110,14 @@ const ChapterRow = memo(function ChapterRow({
       </div>
       <div className="truncate pr-3 text-[12px] text-muted">
         {filter === "glossary"
-          ? ch.glossary_model || "—"
+          ? (showModel && ch.glossary_model) || "—"
           : filter === "refined"
-            ? ch.refinement_model || ch.model || "—"
+            ? (showModel && (ch.refinement_model || ch.model)) || "—"
             : ch.qa_issues.length > 0
               ? ch.qa_issues.join(" · ")
               : ["pending", "queued", "not_started"].includes((ch.status || "pending").trim().toLowerCase())
                 ? "—"
-                : ch.model || "—"}
+                : (showModel && ch.model) || "—"}
       </div>
       <div className="text-right font-mono text-[12px] text-muted tabular-nums">
         {ch.chunks > 0 ? ch.chunks : "1"}
@@ -161,6 +165,12 @@ export function ProgressWorkspace() {
   const [replaceCase, setReplaceCase] = useState(false);
   const [replaceBusy, setReplaceBusy] = useState(false);
   const [replacePreview, setReplacePreview] = useState("");
+  // "Show model info" (retranslation_show_model_info, on by default) and "Manual editing"
+  // (retranslation_manual_editing, off by default): PySide6's Progress Manager checkboxes, saved across sessions.
+  const settingsConfig = useSettings((st) => st.config);
+  const setSetting = useSettings((st) => st.setValue);
+  const showModelInfo = settingsConfig.retranslation_show_model_info === undefined || Boolean(settingsConfig.retranslation_show_model_info);
+  const manualEditing = Boolean(settingsConfig.retranslation_manual_editing ?? false);
 
   // Translation / SDLXLIFF / Notepad Editor Modal
   const [editingChapter, setEditingChapter] = useState<ProgressChapter | null>(null);
@@ -620,6 +630,17 @@ export function ProgressWorkspace() {
               {selected.size === rows.length ? "Deselect all" : `Select ${rows.length} visible`}
             </button>
           )}
+          <label className="flex items-center gap-1.5 text-[12px] text-muted" title="Show the model that translated each chapter">
+            <input type="checkbox" checked={showModelInfo} onChange={(e) => setSetting("retranslation_show_model_info", e.target.checked)} className="h-3.5 w-3.5 accent-[var(--accent)]" />
+            Show model info
+          </label>
+          <label
+            className="flex items-center gap-1.5 text-[12px] text-muted"
+            title={"Edit Not Translated chapters in the SDLXLIFF review.\nNo HTML output is created until a target row is edited."}
+          >
+            <input type="checkbox" checked={manualEditing} onChange={(e) => setSetting("retranslation_manual_editing", e.target.checked)} className="h-3.5 w-3.5 accent-[var(--accent)]" />
+            Manual editing
+          </label>
         </div>
 
         <div className="relative w-64">
@@ -646,7 +667,7 @@ export function ProgressWorkspace() {
               <span />
               <span>Chapter</span>
               <span>Status</span>
-              <span>Model / Notes</span>
+              <span>{showModelInfo ? "Model / Notes" : "Notes"}</span>
               <span className="text-right">Chunks</span>
               <span className="text-right">File</span>
             </div>
@@ -673,6 +694,7 @@ export function ProgressWorkspace() {
                         ch={ch}
                         isSel={selected.has(ch.key)}
                         filter={filter}
+                        showModel={showModelInfo}
                         onToggle={toggle}
                         onEdit={handleEditRow}
                       />
@@ -688,6 +710,7 @@ export function ProgressWorkspace() {
                     ch={ch}
                     isSel={selected.has(ch.key)}
                     filter={filter}
+                    showModel={showModelInfo}
                     onToggle={toggle}
                     onEdit={handleEditRow}
                   />

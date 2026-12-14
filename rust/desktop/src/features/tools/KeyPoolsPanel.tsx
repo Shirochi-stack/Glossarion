@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -19,6 +19,11 @@ import {
 } from "lucide-react";
 import { SelectDropdown, Toggle } from "../../components/controls";
 import type { KeyPoolsView, PoolKeyEntry, ProviderManifest } from "../../lib/api";
+import { readFontScale } from "../../lib/guiScale";
+import {
+  adjustedTreeFontSize, TREE_FONT_SIZE_KEY, TREE_HEIGHTS_KEY, boundedTreeHeight, treeFontRatio, treeHeights,
+  treeIdForPool, withTreeHeight,
+} from "../../lib/keyTreeView";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 
@@ -221,6 +226,26 @@ export function KeyPoolsPanel() {
   const [notice, setNotice] = useState("");
   const mutQueueRef = useRef<Promise<void>>(Promise.resolve());
 
+  // Key list zoom (multi_api_key_tree_font_size) and per-list height (multi_api_key_tree_heights)
+  const [dragHeight, setDragHeight] = useState<number | null>(null);
+  const listElRef = useRef<HTMLDivElement | null>(null);
+  const listWheelCleanup = useRef<(() => void) | null>(null);
+  const zoomListRef = useRef<(delta: number) => void>(() => {});
+  zoomListRef.current = (delta) => setValue(TREE_FONT_SIZE_KEY, adjustedTreeFontSize(config, delta));
+  const bindKeyList = useCallback((el: HTMLDivElement | null) => {
+    listWheelCleanup.current?.();
+    listWheelCleanup.current = null;
+    listElRef.current = el;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey || !e.deltaY) return;
+      e.preventDefault();
+      zoomListRef.current(e.deltaY < 0 ? 1 : -1);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    listWheelCleanup.current = () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
   const runPoolMutation = (fn: () => Promise<KeyPoolsView>) => {
     mutQueueRef.current = mutQueueRef.current
       .then(async () => {
@@ -386,6 +411,9 @@ export function KeyPoolsPanel() {
   };
 
   if (!data || !pool) return null;
+
+  const listTreeId = treeIdForPool(pool.id);
+  const listHeight: number | undefined = dragHeight ?? treeHeights(config)[listTreeId];
 
   const forceRotation = Boolean(config.force_key_rotation ?? data.force_key_rotation);
   const rotationFreq = Math.max(1, Number(config.rotation_frequency ?? data.rotation_frequency ?? 1) || 1);
@@ -786,7 +814,25 @@ export function KeyPoolsPanel() {
             No keys in {pool.title} yet. Click <strong>Add Key</strong> to configure rotation.
           </div>
         ) : (
-          <div className="divide-y divide-[var(--hairline)] overflow-hidden rounded-[8px] border border-hairline bg-card">
+          <>
+          <div
+            ref={bindKeyList}
+            data-testid="key-list"
+            tabIndex={-1}
+            title="Ctrl+wheel or Ctrl +/- to zoom the key lists"
+            onKeyDown={(e) => {
+              if (!(e.ctrlKey || e.metaKey)) return;
+              if (e.key === "+" || e.key === "=") { e.preventDefault(); zoomListRef.current(1); }
+              else if (e.key === "-") { e.preventDefault(); zoomListRef.current(-1); }
+            }}
+            style={{
+              ["--gui-font-scale" as string]: String(readFontScale(config) * treeFontRatio(config)),
+              ...(listHeight !== undefined ? { height: listHeight, overflowY: "auto" } : {}),
+            }}
+            className={`divide-y divide-[var(--hairline)] rounded-[8px] border border-hairline bg-card outline-none ${
+              listHeight !== undefined ? "" : "overflow-hidden"
+            }`}
+          >
             {pool.entries.map((entry, idx) => {
               const rowKey = entry.uid || `${pool.id}-${entry.name}-${entry.provider || ""}-${entry.api_key_masked}-${idx}`;
               const moveKey = (delta: number) => {
@@ -903,6 +949,38 @@ export function KeyPoolsPanel() {
               );
             })}
           </div>
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label={`Resize ${listTreeId} API-key list height`}
+            title={"Drag up or down to resize this API-key list\nDouble-click to reset its default height"}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || !listElRef.current) return;
+              e.preventDefault();
+              const startY = e.clientY;
+              const startHeight = listElRef.current.getBoundingClientRect().height;
+              const handle = e.currentTarget;
+              handle.setPointerCapture?.(e.pointerId);
+              let latest = boundedTreeHeight(startHeight);
+              const move = (ev: PointerEvent) => {
+                latest = boundedTreeHeight(startHeight + ev.clientY - startY);
+                setDragHeight(latest);
+              };
+              const up = () => {
+                handle.removeEventListener("pointermove", move);
+                handle.removeEventListener("pointerup", up);
+                handle.removeEventListener("pointercancel", up);
+                setValue(TREE_HEIGHTS_KEY, withTreeHeight(config, listTreeId, latest));
+                setDragHeight(null);
+              };
+              handle.addEventListener("pointermove", move);
+              handle.addEventListener("pointerup", up);
+              handle.addEventListener("pointercancel", up);
+            }}
+            onDoubleClick={() => setValue(TREE_HEIGHTS_KEY, withTreeHeight(config, listTreeId, null))}
+            className="mx-9 mt-1 h-[7px] cursor-row-resize rounded-[2px] border border-hairline bg-field hover:border-accent hover:bg-accent-soft"
+          />
+          </>
         )}
       </div>
     </div>

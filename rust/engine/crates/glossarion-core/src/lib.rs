@@ -11,6 +11,7 @@ pub mod glossary_output;
 pub mod html_book;
 pub mod image_codec;
 pub mod image_archive;
+pub mod legacy_settings;
 pub mod pdf_book;
 pub mod pdf_writer;
 pub mod profiles;
