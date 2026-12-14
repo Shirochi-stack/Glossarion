@@ -1437,15 +1437,17 @@ impl JobEngine {
                         {
                             match crate::chapter_prep::restore_translated_title_tags(&passthrough_html, &res.response.text) {
                                 Some(restored) => passthrough_html = restored,
-                                None => engine.bus.log_stage(
-                                    &job_id,
-                                    &book_id,
-                                    "translate",
-                                    "warn",
-                                    "title_tag_unusable",
-                                    format!("⚠️ {}: the translated <title> could not be used; keeping the original", ch.title),
-                                    None,
-                                ),
+                                None => {
+                                    engine.bus.log_stage(
+                                        &job_id,
+                                        &book_id,
+                                        "translate",
+                                        "warn",
+                                        "title_tag_unusable",
+                                        format!("⚠️ {}: the translated <title> could not be used; keeping the original", ch.title),
+                                        None,
+                                    );
+                                }
                             }
                         }
                     }
