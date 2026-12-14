@@ -367,6 +367,11 @@ jobs:
           test -n "$dlls" || { echo "::error::dumpbin listed no DLL imports"; exit 1; }
           if echo "$dlls" | grep -Ei 'torch|^c10|onnxruntime|cuda|cublas|cudnn|nvrtc'; then echo "::error::the exe imports libtorch, ONNX Runtime or CUDA"; exit 1; fi
           echo "Imports: $(echo "$dlls" | tr '\n' ' ')"
+          # PDF imports run in a worker (the exe started again): it must answer and exit, never open a window
+          printf '%%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > bad.pdf
+          out="$(timeout 60 "$exe" --glossarion-pdf-worker bad.pdf || true)"
+          echo "PDF worker: $out"
+          echo "$out" | grep -q '"error"' || { echo "::error::the PDF worker did not report the malformed file"; exit 1; }
           if perl -0777 -ne 'exit(index($_, "IQ== 0\nIg== 1\nIw== 2\n") >= 0 ? 0 : 1)' "$exe"; then echo "::error::a tiktoken BPE table is compiled into the exe"; exit 1; fi
           echo "No ONNX Runtime or models inside ($(stat -c %s "dist-rust/$ASSET") bytes)"
           echo "Windows: exe $(stat -c %s "$exe") bytes, zip $(stat -c %s "dist-rust/$ASSET") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -558,6 +563,11 @@ jobs:
           cat smoke.log
           if [ "$code" -ne 124 ]; then echo "::error::the app exited with $code before the timeout"; exit 1; fi
           grep -q "glossarion-engine\] ready on http://127.0.0.1:" smoke.log || { echo "::error::the engine did not report ready"; exit 1; }
+          # PDF imports run in a worker (the app started again): it must answer for a malformed file and exit
+          printf '%%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > bad.pdf
+          out="$(timeout 60 dist-rust/stage/Glossarion_Rust-x86_64.AppImage --glossarion-pdf-worker "$PWD/bad.pdf" || true)"
+          echo "PDF worker: $out"
+          echo "$out" | grep -q '"error"' || { echo "::error::the PDF worker did not report the malformed file"; exit 1; }
           echo "Smoke run OK (still running after 25 s, engine ready)"
 
       - name: Upload artifact

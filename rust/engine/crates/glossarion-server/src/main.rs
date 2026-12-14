@@ -5,6 +5,8 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // PDF imports run in a worker process (this binary started again; it exits here in a worker).
+    glossarion_server::run_pdf_worker_if_requested();
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(

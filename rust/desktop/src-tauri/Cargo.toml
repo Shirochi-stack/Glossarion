@@ -31,7 +31,7 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 strip = true
-# Unwind, never abort: the PDF import catches pdf-extract's panics on malformed files
-# (engine/crates/glossarion-core/src/pdf_book.rs), and a panic in one engine request or job only
-# fails that request instead of closing the app. Measured cost: see rust/KNOWN_GAPS.md.
-panic = "unwind"
+# Abort on panic keeps the binary small (unwinding cost the Windows exe 11 MB, +63%, in CI). A panic
+# in the PDF parsers is contained by running them in a worker process (glossarion-core pdf_book.rs,
+# run_pdf_worker_if_requested in main.rs), not by catch_unwind.
+panic = "abort"
