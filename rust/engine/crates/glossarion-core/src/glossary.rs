@@ -836,6 +836,11 @@ impl GlossaryStore {
         Self { db }
     }
 
+    /// The app settings (they live in the same database as the glossary).
+    pub fn settings(&self) -> crate::config::ConfigStore {
+        crate::config::ConfigStore::new(self.db.clone())
+    }
+
     pub fn list(&self, book_id: &str) -> Result<Vec<GlossaryTerm>> {
         self.db.with_conn(|c| {
             let mut stmt = c.prepare(
@@ -928,6 +933,11 @@ impl GlossaryStore {
         }
         let existing = self.list(book_id)?;
         let norm_new = despaced(&strip_honorifics(src));
+        let dedup = if fuzzy_threshold < 1.0 {
+            crate::glossary_output::DedupOptions::from_config(&self.settings())
+        } else {
+            crate::glossary_output::DedupOptions::default()
+        };
 
         let mut matched: Option<&GlossaryTerm> = None;
         for ex in &existing {
@@ -943,7 +953,10 @@ impl GlossaryStore {
             if fuzzy_threshold < 1.0
                 && norm_new.chars().count() >= 2
                 && norm_ex.chars().count() >= 2
-                && normalized_similarity(&norm_new, &norm_ex) >= fuzzy_threshold
+                && (normalized_similarity(&norm_new, &norm_ex) >= fuzzy_threshold
+                    // the substring matcher (`glossary_partial_ratio_weight` / `_gender_only`)
+                    || dedup.partial_score(&norm_new, &norm_ex, &term.category, &ex.category)
+                        >= fuzzy_threshold)
             {
                 matched = Some(ex);
                 break;
@@ -1137,6 +1150,7 @@ impl GlossaryStore {
 
     pub fn deduplicate_fuzzy(&self, book_id: &str, threshold: f64) -> Result<usize> {
         let all = self.list(book_id)?;
+        let dedup = crate::glossary_output::DedupOptions::from_config(&self.settings());
         let mut kept: Vec<(String, GlossaryTerm)> = Vec::new();
         let mut to_delete = Vec::new();
         for t in all {
@@ -1145,12 +1159,14 @@ impl GlossaryStore {
                 to_delete.push(t.id);
                 continue;
             }
-            let dup = kept.iter().any(|(kn, _)| {
+            let dup = kept.iter().any(|(kn, kt)| {
                 kn == &norm
                     || (threshold < 1.0
                         && norm.chars().count() >= 2
                         && kn.chars().count() >= 2
-                        && normalized_similarity(kn, &norm) >= threshold)
+                        && (normalized_similarity(kn, &norm) >= threshold
+                            || dedup.partial_score(kn, &norm, &kt.category, &t.category)
+                                >= threshold))
             });
             if dup {
                 to_delete.push(t.id);
@@ -1407,7 +1423,8 @@ impl GlossaryStore {
         })
     }
 
-    /// Atomically mirror a book's SQLite glossary to `<output_folder>/glossary.csv` and `glossary.json`.
+    /// Atomically mirror a book's SQLite glossary to `<output_folder>/glossary.csv` (and `glossary.json`
+    /// with "Output legacy JSON format"), in the format the glossary settings choose.
     pub fn export_book_files(
         &self,
         book_id: &str,
@@ -1417,7 +1434,32 @@ impl GlossaryStore {
         std::fs::create_dir_all(output_folder)?;
         let json_path = output_folder.join("glossary.json");
         let csv_path = output_folder.join("glossary.csv");
+        // PySide6's formats: the token-efficient text unless "Use legacy CSV format", and the JSON
+        // file only with "Output legacy JSON format".
+        let opts = crate::glossary_output::ExportOptions::from_config(&self.settings());
 
+        if opts.legacy_json {
+            self.write_glossary_json(&terms, output_folder, &json_path)?;
+        }
+
+        // Write CSV atomically
+        let csv_buf = opts.render(&terms)?.into_bytes();
+        let tmp_csv = output_folder.join(format!(".glossary.csv.tmp.{}", std::process::id()));
+        std::fs::write(&tmp_csv, &csv_buf)?;
+        if std::fs::rename(&tmp_csv, &csv_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_csv);
+            std::fs::write(&csv_path, &csv_buf)?;
+        }
+
+        Ok((terms.len(), csv_path, json_path))
+    }
+
+    fn write_glossary_json(
+        &self,
+        terms: &[GlossaryTerm],
+        output_folder: &Path,
+        json_path: &Path,
+    ) -> Result<()> {
         // Write JSON atomically
         let json_entries: Vec<serde_json::Value> = terms
             .iter()
@@ -1436,41 +1478,11 @@ impl GlossaryStore {
         let json_str = serde_json::to_string_pretty(&json_entries)?;
         let tmp_json = output_folder.join(format!(".glossary.json.tmp.{}", std::process::id()));
         std::fs::write(&tmp_json, &json_str)?;
-        if std::fs::rename(&tmp_json, &json_path).is_err() {
+        if std::fs::rename(&tmp_json, json_path).is_err() {
             let _ = std::fs::remove_file(&tmp_json);
-            std::fs::write(&json_path, &json_str)?;
+            std::fs::write(json_path, &json_str)?;
         }
-
-        // Write CSV atomically
-        let mut csv_buf = Vec::new();
-        {
-            let mut wtr = csv::Writer::from_writer(&mut csv_buf);
-            wtr.write_record([
-                "type",
-                "raw_name",
-                "translated_name",
-                "gender",
-                "description",
-            ])?;
-            for t in &terms {
-                wtr.write_record([
-                    t.category.as_str(),
-                    t.source.as_str(),
-                    t.translation.as_str(),
-                    t.gender.as_str(),
-                    t.note.as_str(),
-                ])?;
-            }
-            wtr.flush()?;
-        }
-        let tmp_csv = output_folder.join(format!(".glossary.csv.tmp.{}", std::process::id()));
-        std::fs::write(&tmp_csv, &csv_buf)?;
-        if std::fs::rename(&tmp_csv, &csv_path).is_err() {
-            let _ = std::fs::remove_file(&tmp_csv);
-            std::fs::write(&csv_path, &csv_buf)?;
-        }
-
-        Ok((terms.len(), csv_path, json_path))
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -2144,6 +2156,12 @@ impl GlossaryStore {
                     ));
                 }
             }
+        } else if let Some(terms) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| self.parse_token_efficient_file(&text))
+        {
+            // The token-efficient glossary file (the default format, "Use legacy CSV format" off)
+            items.extend(terms.into_iter().map(|t| (t, String::new())));
         } else {
             let mut rdr = csv::ReaderBuilder::new()
                 .flexible(true)
@@ -2261,6 +2279,35 @@ impl GlossaryStore {
         }
         let (added, merged) = self.bulk_upsert_terms_detailed(book_id, &items)?;
         Ok(added + merged)
+    }
+
+    /// The entries of a token-efficient glossary file (`=== SECTION ===` headers with `* raw = translated`
+    /// lines), each section read back as its entry type; None when the text is not one.
+    fn parse_token_efficient_file(&self, text: &str) -> Option<Vec<NewGlossaryTerm>> {
+        let text = text.trim_start_matches('\u{FEFF}');
+        let has_section = text.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("===") && t.ends_with("===") && t.len() > 6
+        });
+        let has_bullet = text.lines().any(|l| l.trim_start().starts_with("* "));
+        if !has_section || !has_bullet {
+            return None;
+        }
+        let types = crate::glossary_output::custom_entry_types(&self.settings());
+        let parsed = parse_extraction_response(text);
+        if parsed.terms.is_empty() {
+            return None;
+        }
+        Some(
+            parsed
+                .terms
+                .into_iter()
+                .map(|mut t| {
+                    t.category = crate::glossary_output::type_for_section(&t.category, &types);
+                    t
+                })
+                .collect(),
+        )
     }
 }
 
@@ -2622,5 +2669,75 @@ mod tests {
         assert_eq!(after[0].occurrences, 2);
         assert_eq!(after[0].first_chapter, "Chapter 1");
         assert_eq!(after[0].note, "Refined protagonist");
+    }
+
+    fn g2_term(cat: &str, src: &str, tr: &str, gender: &str) -> NewGlossaryTerm {
+        NewGlossaryTerm {
+            source: src.into(),
+            translation: tr.into(),
+            category: cat.into(),
+            gender: gender.into(),
+            aliases: vec![],
+            note: String::new(),
+            auto_inject: true,
+        }
+    }
+
+    fn g2_set(store: &GlossaryStore, key: &str, value: serde_json::Value) {
+        let mut m = serde_json::Map::new();
+        m.insert(key.into(), value);
+        store.settings().patch(&m).unwrap();
+    }
+
+    #[test]
+    fn export_follows_glossary_format_settings_and_reads_back() {
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        store.add("b1", &g2_term("character", "린", "Lin", "Female")).unwrap();
+        store.add("b1", &g2_term("term", "검", "Sword", "")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // PySide6's defaults: the token-efficient file, no JSON
+        store.export_book_files("b1", dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("glossary.csv")).unwrap();
+        assert!(text.contains("=== CHARACTERS ===\n* 린 = Lin [Female]\n"), "{text}");
+        assert!(!dir.path().join("glossary.json").exists());
+
+        // ... which the import reads back with its entry types
+        let other = GlossaryStore::new(Db::open_in_memory().unwrap());
+        assert_eq!(other.import_file("b2", &dir.path().join("glossary.csv")).unwrap(), 2);
+        let back = other.list("b2").unwrap();
+        assert!(back.iter().any(|t| t.source == "린" && t.category == "character" && t.gender == "Female"));
+        assert!(back.iter().any(|t| t.source == "검" && t.category == "term"));
+
+        g2_set(&store, "glossary_use_legacy_csv", serde_json::json!(true));
+        g2_set(&store, "glossary_output_legacy_json", serde_json::json!(true));
+        store.export_book_files("b1", dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("glossary.csv")).unwrap();
+        assert!(text.starts_with("type,raw_name,translated_name,gender\n"), "{text}");
+        assert!(dir.path().join("glossary.json").is_file());
+    }
+
+    #[test]
+    fn partial_ratio_settings_drive_the_merge() {
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        store.add("b1", &g2_term("character", "Lin", "Lin", "")).unwrap();
+        // default weight 0.45: the substring score never reaches the 0.90 threshold
+        let out = store
+            .upsert_or_merge("b1", &g2_term("character", "Linfeng", "Linfeng", ""), "c1", 0.90)
+            .unwrap();
+        assert!(matches!(out, UpsertOutcome::Added(_)));
+
+        g2_set(&store, "glossary_partial_ratio_weight", serde_json::json!(1.0));
+        let out = store
+            .upsert_or_merge("b1", &g2_term("character", "Linmei", "Linmei", ""), "c1", 0.90)
+            .unwrap();
+        assert!(matches!(out, UpsertOutcome::Merged(_)));
+
+        // gender-only: a term is not a gendered type, so the substring matcher stays off
+        g2_set(&store, "glossary_partial_ratio_gender_only", serde_json::json!(true));
+        let out = store
+            .upsert_or_merge("b1", &g2_term("term", "Linhua", "Linhua", ""), "c1", 0.90)
+            .unwrap();
+        assert!(matches!(out, UpsertOutcome::Added(_)));
     }
 }

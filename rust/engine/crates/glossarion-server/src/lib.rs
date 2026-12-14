@@ -2466,10 +2466,31 @@ async fn patch_glossary_entry(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
+    let old_translation = st
+        .glossary
+        .list(&book_id)
+        .ok()
+        .and_then(|terms| terms.into_iter().find(|t| t.id == entry_id))
+        .map(|t| t.translation);
     match st.glossary.update(entry_id, &body.fields) {
         Ok(()) => {
             if let Some(ref dir) = out_dir {
                 let _ = st.glossary.export_book_files(&book_id, dir);
+                // "Update output files on save": the changed translated name in the book's files too
+                let new_translation = body.fields.get("translation").and_then(|v| v.as_str());
+                if let (Some(old), Some(new)) = (old_translation, new_translation) {
+                    if glossarion_core::glossary_output::update_html_on_save(&st.config) {
+                        let (files, repl) = glossarion_core::glossary_output::update_output_files(
+                            dir,
+                            &[(old.trim().to_string(), new.trim().to_string())],
+                        );
+                        if files > 0 {
+                            tracing::info!(
+                                "Updated {files} files with translated-name changes ({repl} replacements)."
+                            );
+                        }
+                    }
+                }
             }
             record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
             let total = st.glossary.list(&book_id).map(|v| v.len()).unwrap_or(0);

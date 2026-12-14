@@ -1095,6 +1095,21 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         } else {
             ctx.config.get_bool_any(&["enable_anti_duplicate"], false)
         };
+        if anti_dup_enabled && ctx.stage == "glossary" {
+            // The Glossary Manager's own Top-P / Top-K / Min-P
+            let glossary_base_url = req
+                .base_url_override
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&manifest.base_url)
+                .to_string();
+            crate::glossary_settings::apply_glossary_sampling(
+                ctx.config,
+                &manifest.id,
+                &glossary_base_url,
+                &mut req,
+            );
+        }
         if anti_dup_enabled {
             let fp_keys: &[&str] = if ctx.stage == "glossary" {
                 &["glossary_frequency_penalty", "frequency_penalty"]

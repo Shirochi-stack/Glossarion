@@ -5,6 +5,7 @@ pub mod dispatch;
 pub mod eta;
 pub mod events;
 pub mod glossary_engine;
+pub mod glossary_settings;
 pub mod headers;
 pub mod image_translate;
 pub mod manga;

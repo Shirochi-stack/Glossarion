@@ -373,6 +373,22 @@ impl JobEngine {
         None
     }
 
+    /// The saved glossary extraction status of each chapter (None: never extracted).
+    fn glossary_chapter_statuses(
+        &self,
+        book_id: &str,
+        chapters: &[glossarion_core::progress::ChapterProgress],
+    ) -> Vec<Option<String>> {
+        let progress = self
+            .glossary
+            .list_extraction_progress(book_id)
+            .unwrap_or_default();
+        chapters
+            .iter()
+            .map(|c| progress.get(&c.key).map(|(status, _, _)| status.clone()))
+            .collect()
+    }
+
     fn update_job_phase(&self, job_id: &str, phase: &str) {
         if let Ok(mut guard) = self.state.lock() {
             if let Some(run) = guard.0.as_mut() {
@@ -644,7 +660,24 @@ impl JobEngine {
                     extract_chapters.retain(|c| keys.iter().any(|k| k == &c.key));
                 }
             }
-            let summary_g = run_glossary_extraction(
+            let mut on_glossary_progress = |done: usize, total: usize| {
+                let pct = if total > 0 {
+                    ((done as f64 / total as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                self.update_job_progress(
+                    job_id,
+                    JobProgress {
+                        completed: done,
+                        total,
+                        failed: 0,
+                        percent: pct,
+                        eta_seconds: None,
+                    },
+                );
+            };
+            let mut summary_g = run_glossary_extraction(
                 &self.config,
                 &self.glossary,
                 &self.providers,
@@ -655,25 +688,58 @@ impl JobEngine {
                 &auto_glossary_mode,
                 cancel,
                 soft_stop,
-                |done, total| {
-                    let pct = if total > 0 {
-                        ((done as f64 / total as f64) * 1000.0).round() / 10.0
-                    } else {
-                        0.0
-                    };
-                    self.update_job_progress(
-                        job_id,
-                        JobProgress {
-                            completed: done,
-                            total,
-                            failed: 0,
-                            percent: pct,
-                            eta_seconds: None,
-                        },
-                    );
-                },
+                &mut on_glossary_progress,
             )
             .await?;
+
+            // Balanced / Full: failed glossary chapters are retried before translation (up to the
+            // retry count); "Skip glossary retries for API_ERROR" leaves failed requests alone.
+            if matches!(auto_glossary_mode.as_str(), "balanced" | "full") {
+                let skip_api_errors =
+                    crate::glossary_settings::skip_api_error_retries(&self.config);
+                let max_attempts = self.config.get_u64_any(&["max_retries"], 7).max(1);
+                for attempt in 2..=max_attempts {
+                    if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let failed = self
+                        .glossary_chapter_statuses(&book.id, &extract_chapters)
+                        .iter()
+                        .filter(|s| s.as_deref() == Some("failed"))
+                        .count();
+                    let retryable =
+                        crate::glossary_settings::retryable_failed_chapters(failed, skip_api_errors);
+                    if retryable == 0 {
+                        break;
+                    }
+                    self.bus.log_stage(
+                        job_id,
+                        book_id,
+                        "glossary",
+                        "info",
+                        "glossary_retry",
+                        format!(
+                            "🔄 Retrying {retryable} failed glossary chapter(s) (attempt {attempt}/{max_attempts})..."
+                        ),
+                        None,
+                    );
+                    summary_g = run_glossary_extraction(
+                        &self.config,
+                        &self.glossary,
+                        &self.providers,
+                        &self.bus,
+                        job_id,
+                        &book,
+                        &extract_chapters,
+                        &auto_glossary_mode,
+                        cancel,
+                        soft_stop,
+                        &mut on_glossary_progress,
+                    )
+                    .await?;
+                }
+            }
+            let mut refinement_pending = false;
 
             // Optional post-extraction LLM Glossary Refinement
             let wait_for_100 = self
@@ -689,6 +755,7 @@ impl JobEngine {
                 && !soft_stop.load(Ordering::SeqCst)
             {
                 if wait_for_100 && !extraction_complete {
+                    refinement_pending = true;
                     self.bus.log_stage(
                         job_id,
                         book_id,
@@ -731,6 +798,34 @@ impl JobEngine {
                         },
                     )
                     .await?;
+                    refinement_pending = cancel.is_cancelled();
+                }
+            }
+
+            // "Require 100% glossary progress before translation": every selected chapter extracted
+            // (and the refinement done when it is on), else translation does not start.
+            if crate::glossary_settings::require_complete_before_translation(&self.config)
+                && !cancel.is_cancelled()
+                && !soft_stop.load(Ordering::SeqCst)
+            {
+                let statuses = self.glossary_chapter_statuses(&book.id, &extract_chapters);
+                if let Some(reason) =
+                    crate::glossary_settings::glossary_gate_reason(&statuses, refinement_pending)
+                {
+                    self.bus.log_stage(
+                        job_id,
+                        book_id,
+                        "glossary",
+                        "error",
+                        "glossary_gate_blocked",
+                        format!(
+                            "⏸️ Translation blocked for {}: glossary is below 100% ({reason}).",
+                            book.title
+                        ),
+                        None,
+                    );
+                    soft_stop.store(true, Ordering::SeqCst);
+                    return Ok(());
                 }
             }
 
