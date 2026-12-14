@@ -4,14 +4,787 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
-pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a literary translator. Translate the following HTML chapter accurately into natural, fluent English. Preserve all HTML tags (<p>, <h1>, <em>, etc.), formatting, and character voice. Follow the provided glossary strictly. Output ONLY the translated HTML with no extra commentary.";
+/// PySide6's built-in prompt texts, word for word: the 20 translation prompt profiles (order, protected
+/// names, default active profile), the glossary prompt defaults and how PySide6's builders fill their
+/// placeholders, the multipass refinement defaults, the split marker instruction and the metadata batch
+/// prompt. Generated from the Python sources by `rust/scripts/sync_prompt_profiles.py`; never edit by hand.
+pub const BUILTIN_PROMPTS_JSON: &str = include_str!("builtin_prompt_profiles.json");
+
+#[derive(Debug, Deserialize)]
+struct BuiltinTranslationProfiles {
+    order: Vec<String>,
+    active: String,
+    protected: Vec<String>,
+    profiles: BTreeMap<String, String>,
+}
+
+/// How PySide6's glossary prompt builder fills one placeholder with default settings.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GlossaryPlaceholder {
+    pub name: String,
+    /// False: the builder removes it (its line, or just itself when `inline`).
+    pub active: bool,
+    /// Filled from each request's own text (`{marker}`).
+    pub per_request: bool,
+    pub inline: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuiltinGlossaryBucket {
+    profiles: BTreeMap<String, String>,
+    placeholders: Vec<GlossaryPlaceholder>,
+    default_built: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuiltinGlossary {
+    default_profile: String,
+    builtin_profiles: Vec<String>,
+    buckets: BTreeMap<String, BuiltinGlossaryBucket>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuiltinPrompts {
+    translation: BuiltinTranslationProfiles,
+    glossary: BuiltinGlossary,
+    refinement: BTreeMap<String, String>,
+    split_marker_instruction: String,
+    metadata_batch_prompt: String,
+    metadata_batch_request: MetadataBatchRequest,
+}
+
+#[derive(Debug, Deserialize)]
+struct MetadataBatchRequest {
+    array_note: String,
+    user_header: String,
+}
+
+fn builtins() -> &'static BuiltinPrompts {
+    static BUILTINS: OnceLock<BuiltinPrompts> = OnceLock::new();
+    BUILTINS.get_or_init(|| {
+        serde_json::from_str(BUILTIN_PROMPTS_JSON).expect("builtin_prompt_profiles.json is valid")
+    })
+}
+
+/// The built-in translation prompt profile names, in PySide6's order (Universal first).
+pub fn builtin_profile_names() -> &'static [String] {
+    &builtins().translation.order
+}
+
+/// PySide6's protected profile names (reset instead of delete there).
+pub fn pyside_protected_profile_names() -> &'static [String] {
+    &builtins().translation.protected
+}
+
+pub fn builtin_profile_text(name: &str) -> Option<&'static str> {
+    builtins().translation.profiles.get(name).map(String::as_str)
+}
+
+pub fn is_builtin_profile(name: &str) -> bool {
+    builtins().translation.profiles.contains_key(name)
+}
+
+/// The profile a fresh config starts on: Universal.
+pub fn default_profile_name() -> &'static str {
+    &builtins().translation.active
+}
+
+/// The Universal profile's text: the translation system prompt when nothing else is set.
+pub fn universal_prompt() -> &'static str {
+    builtin_profile_text(default_profile_name()).unwrap_or_default()
+}
+
+/// `prompt_defaults.SPLIT_MARKER_INSTRUCTION`.
+pub fn split_marker_instruction() -> &'static str {
+    &builtins().split_marker_instruction
+}
+
+/// PySide6's default `metadata_batch_prompt`.
+pub fn default_metadata_batch_prompt() -> &'static str {
+    &builtins().metadata_batch_prompt
+}
+
+/// The metadata batch request as MetadataTranslator._translate_fields_together builds it:
+/// `(system_prompt, user_message)`. The system prompt is the saved `metadata_batch_prompt` (else PySide6's
+/// default) with `{target_lang}` filled, plus PySide6's array note when a field is a list; the user message
+/// is "Fields to translate:" and the fields as indented JSON.
+pub fn metadata_batch_request(
+    cfg: &ConfigStore,
+    target_lang: &str,
+    fields: &Map<String, Value>,
+) -> (String, String) {
+    let request = &builtins().metadata_batch_request;
+    let mut template = cfg
+        .get_str("metadata_batch_prompt")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_metadata_batch_prompt().to_string());
+    if fields.values().any(Value::is_array) {
+        template.push_str(&request.array_note);
+    }
+    let system = template.replace("{target_lang}", target_lang);
+    let body = serde_json::to_string_pretty(&Value::Object(fields.clone())).unwrap_or_default();
+    (system, format!("{}{body}", request.user_header))
+}
+
+const SPLIT_MARKER_PLACEHOLDER: &str = "{split_marker_instruction}";
+
+/// Port of `prompt_defaults.apply_split_marker_instruction`: a non-empty `instruction` replaces each
+/// placeholder; an empty one removes it (a line holding only the placeholder is dropped with its line
+/// break, an inline one is removed and the words around it keep one space).
+pub fn apply_split_marker_instruction(prompt: &str, instruction: &str) -> String {
+    if prompt.is_empty() || !prompt.contains(SPLIT_MARKER_PLACEHOLDER) {
+        return prompt.to_string();
+    }
+    if !instruction.is_empty() {
+        return prompt.replace(SPLIT_MARKER_PLACEHOLDER, instruction);
+    }
+    let lines: Vec<&str> = prompt.split_inclusive('\n').collect();
+    let mut kept = String::with_capacity(prompt.len());
+    for line in &lines {
+        if line.trim() == SPLIT_MARKER_PLACEHOLDER {
+            continue;
+        }
+        kept.push_str(&remove_inline_split_marker(line));
+    }
+    if let Some(last) = lines.last() {
+        if last.trim() == SPLIT_MARKER_PLACEHOLDER && !prompt.ends_with('\n') && !prompt.ends_with('\r') {
+            // the placeholder was the last line: drop the break that led to it
+            kept = kept.trim_end_matches(['\r', '\n']).to_string();
+        }
+    }
+    kept
+}
+
+fn remove_inline_split_marker(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut pos = 0usize;
+    while let Some(rel) = line[pos..].find(SPLIT_MARKER_PLACEHOLDER) {
+        let found = pos + rel;
+        let mut start = found;
+        while start > pos && matches!(bytes[start - 1], b' ' | b'\t') {
+            start -= 1;
+        }
+        let mut end = found + SPLIT_MARKER_PLACEHOLDER.len();
+        while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+            end += 1;
+        }
+        out.push_str(&line[pos..start]);
+        if !line[..start].trim().is_empty() && !line[end..].trim().is_empty() {
+            out.push(' ');
+        }
+        pos = end;
+    }
+    out.push_str(&line[pos..]);
+    out
+}
+
+/// The translation system prompt as PySide6 sends it for one (unmerged) request: the prompt text trimmed,
+/// `{split_marker_instruction}` removed (TransateKRtoEN adds the instruction only to requests that merge
+/// more than one chapter; this engine sends one chapter per request) and `{target_lang}` filled with the
+/// target language (build_system_prompt).
+pub fn fill_translation_system_prompt(template: &str, target_lang: &str) -> String {
+    let lang = if target_lang.trim().is_empty() {
+        "English"
+    } else {
+        target_lang.trim()
+    };
+    apply_split_marker_instruction(template.trim(), "").replace("{target_lang}", lang)
+}
+
+/// The active translation system prompt text, unfilled: the saved prompt of the active profile, else the
+/// active profile's text, else Universal.
+pub fn active_system_prompt(cfg: &ConfigStore) -> String {
+    list_profiles(cfg)
+        .map(|v| v.prompt)
+        .unwrap_or_else(|_| universal_prompt().to_string())
+}
+
+/// PySide6's multipass refinement system prompt default for a mode (refinement_prompts.py).
+pub fn default_refinement_prompt(mode: &str) -> &'static str {
+    builtins()
+        .refinement
+        .get(refinement_prompt_key_for_mode(mode))
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
+pub fn refinement_prompt_key_for_mode(mode: &str) -> &'static str {
+    match mode {
+        "full" => "refinement_system_prompt",
+        "full_with_raw" => "refinement_full_with_raw_system_prompt",
+        "failed" => "refinement_failed_system_prompt",
+        "partial" => "refinement_partial_system_prompt",
+        "partial.b" => "refinement_partial_b_system_prompt",
+        "partial.b2" => "refinement_partial_b2_system_prompt",
+        _ => "refinement_system_prompt",
+    }
+}
+
+/// `_replace_qa_issues_placeholder`.
+pub fn replace_qa_issues_placeholder(prompt: &str, qa_issues: &str) -> String {
+    const PLACEHOLDERS: [&str; 3] = ["{QA_Issues}", "{QA_ISSUES}", "{qa_issues}"];
+    if !PLACEHOLDERS.iter().any(|p| prompt.contains(p)) {
+        return prompt.to_string();
+    }
+    if !qa_issues.is_empty() {
+        let text = format!("QA issue(s) to address: {qa_issues}");
+        let mut out = prompt.to_string();
+        for p in PLACEHOLDERS {
+            out = out.replace(p, &text);
+        }
+        return out;
+    }
+    let mut lines: Vec<&str> = Vec::new();
+    for line in prompt.lines() {
+        if PLACEHOLDERS.iter().any(|p| line.contains(p)) {
+            if let Some(prev) = lines.last() {
+                let prev = prev.trim().to_ascii_lowercase();
+                if prev.contains("qa issue") && prev.ends_with(':') {
+                    lines.pop();
+                }
+            }
+            continue;
+        }
+        lines.push(line);
+    }
+    lines.join("\n").trim().to_string()
+}
+
+/// The refinement system prompt of a mode as `_format_refinement_prompt` sends it: the saved prompt (else
+/// PySide6's default) with `{target_lang}` and the QA issue placeholders filled.
+pub fn resolve_refinement_prompt(
+    cfg: &ConfigStore,
+    mode: &str,
+    target_lang: &str,
+    qa_issues: &str,
+) -> String {
+    let primary_key = refinement_prompt_key_for_mode(mode);
+    let raw = cfg
+        .get_str(primary_key)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_refinement_prompt(mode).to_string());
+    let lang = if target_lang.trim().is_empty() {
+        "English"
+    } else {
+        target_lang.trim()
+    };
+    replace_qa_issues_placeholder(&raw.replace("{target_lang}", lang), qa_issues)
+}
+
+/// The saved translation profiles (`prompt_profiles`, then the engine's `system_prompt_profiles`).
+fn saved_translation_profiles(all: &Map<String, Value>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for key in ["prompt_profiles", "system_prompt_profiles"] {
+        if let Some(Value::Object(obj)) = all.get(key) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    map.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn saved_translation_profiles_object(all: &Map<String, Value>) -> Map<String, Value> {
+    saved_translation_profiles(all)
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect()
+}
+
+/// PySide6's reconciliation: the built-ins in their order (a saved profile of the same name overrides the
+/// built-in text; a missing one comes back with its built-in text), then the user's profiles.
+fn reconciled_translation_profiles(all: &Map<String, Value>) -> Vec<ProfileItem> {
+    let mut saved = saved_translation_profiles(all);
+    let b = &builtins().translation;
+    let mut items = Vec::with_capacity(b.order.len() + saved.len());
+    for name in &b.order {
+        let builtin = b.profiles.get(name).cloned().unwrap_or_default();
+        let content = saved.remove(name).unwrap_or_else(|| builtin.clone());
+        items.push(ProfileItem {
+            name: name.clone(),
+            modified: content != builtin,
+            content,
+            protected: true,
+            builtin: true,
+        });
+    }
+    for (name, content) in saved {
+        items.push(ProfileItem {
+            name,
+            content,
+            protected: false,
+            builtin: false,
+            modified: false,
+        });
+    }
+    items
+}
+
+pub fn list_profiles(cfg: &ConfigStore) -> Result<ProfilesView> {
+    let all = cfg.get_all()?;
+    let items = reconciled_translation_profiles(&all);
+    let stored_active = all
+        .get("active_profile")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let active_valid = stored_active.filter(|s| items.iter().any(|i| i.name == *s));
+    let active = active_valid
+        .unwrap_or(default_profile_name())
+        .to_string();
+    let active_content = items
+        .iter()
+        .find(|i| i.name == active)
+        .map(|i| i.content.clone())
+        .unwrap_or_default();
+    let stored_prompt = all
+        .get("system_prompt")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let prompt = match (stored_active, active_valid, stored_prompt) {
+        // The saved profile name no longer exists: its saved prompt went with it.
+        (Some(_), None, _) => active_content,
+        (_, _, Some(p)) => p.to_string(),
+        _ => active_content,
+    };
+
+    Ok(ProfilesView {
+        profiles: items.iter().map(|i| i.name.clone()).collect(),
+        items,
+        active,
+        prompt,
+    })
+}
+
+pub fn save_profile(
+    cfg: &ConfigStore,
+    name: &str,
+    content: &str,
+    source_name: Option<&str>,
+) -> Result<ProfilesView> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Profile name cannot be empty");
+    }
+    let all = cfg.get_all()?;
+    let mut obj = saved_translation_profiles_object(&all);
+    if let Some(old) = source_name {
+        // Built-in profiles keep their names: saving one under a new name creates a custom copy.
+        if old != trimmed && !is_builtin_profile(old) {
+            obj.remove(old);
+        }
+    }
+    obj.insert(trimmed.to_string(), Value::String(content.to_string()));
+    let mut updates = Map::new();
+    updates.insert("system_prompt_profiles".into(), Value::Object(obj.clone()));
+    updates.insert("prompt_profiles".into(), Value::Object(obj));
+    updates.insert("active_profile".into(), Value::String(trimmed.to_string()));
+    updates.insert("system_prompt".into(), Value::String(content.to_string()));
+    cfg.patch(&updates)?;
+    list_profiles(cfg)
+}
+
+/// Delete a user profile, or reset a built-in one to its built-in text (PySide6's protected profiles).
+pub fn delete_profile(cfg: &ConfigStore, name: &str) -> Result<ProfilesView> {
+    let all = cfg.get_all()?;
+    let mut obj = saved_translation_profiles_object(&all);
+    let builtin = builtin_profile_text(name);
+    if obj.remove(name).is_none() && builtin.is_none() {
+        anyhow::bail!("Profile '{name}' not found");
+    }
+    let mut updates = Map::new();
+    updates.insert("system_prompt_profiles".into(), Value::Object(obj.clone()));
+    updates.insert("prompt_profiles".into(), Value::Object(obj.clone()));
+    if all.get("active_profile").and_then(|v| v.as_str()) == Some(name) {
+        let (active, text) = match builtin {
+            Some(text) => (name.to_string(), text.to_string()),
+            None => {
+                // The deleted profile was active: the first profile (Universal) becomes active.
+                let first = default_profile_name().to_string();
+                let text = obj
+                    .get(&first)
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| universal_prompt().to_string());
+                (first, text)
+            }
+        };
+        updates.insert("active_profile".into(), Value::String(active));
+        updates.insert("system_prompt".into(), Value::String(text));
+    }
+    cfg.patch(&updates)?;
+    list_profiles(cfg)
+}
+
+pub fn switch_profile(cfg: &ConfigStore, name: &str) -> Result<(String, String)> {
+    let view = list_profiles(cfg)?;
+    let item = view
+        .items
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| anyhow::anyhow!("Profile '{name}' not found"))?;
+    let mut updates = Map::new();
+    updates.insert("active_profile".into(), Value::String(item.name.clone()));
+    updates.insert("system_prompt".into(), Value::String(item.content.clone()));
+    cfg.patch(&updates)?;
+    Ok((item.name.clone(), item.content.clone()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Glossary prompt profiles
+// ---------------------------------------------------------------------------------------------
+
+fn glossary_bucket(bucket: &str) -> &'static BuiltinGlossaryBucket {
+    let g = &builtins().glossary;
+    let key = if bucket == "minimal" { "minimal" } else { "balanced_full" };
+    g.buckets
+        .get(key)
+        .expect("builtin_prompt_profiles.json has both glossary buckets")
+}
+
+/// The name of the glossary bucket's own default profile ("Default").
+pub fn glossary_default_profile_name() -> &'static str {
+    &builtins().glossary.default_profile
+}
+
+/// Default, and the other built-in glossary profiles (On-device): reset instead of delete.
+pub fn is_builtin_glossary_profile(name: &str) -> bool {
+    let g = &builtins().glossary;
+    name == g.default_profile || g.builtin_profiles.iter().any(|n| n == name)
+}
+
+/// PySide6's default glossary prompt of a bucket: Balanced/Full `DEFAULT_GLOSSARY_PROMPT`, Minimal
+/// `DEFAULT_AUTO_GLOSSARY_PROMPT`.
+pub fn default_glossary_prompt(bucket: &str) -> &'static str {
+    glossary_bucket(bucket)
+        .profiles
+        .get(glossary_default_profile_name())
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
+/// How PySide6's builder fills each placeholder of the bucket's prompts with default settings.
+pub fn glossary_placeholders(bucket: &str) -> &'static [GlossaryPlaceholder] {
+    &glossary_bucket(bucket).placeholders
+}
+
+/// PySide6's default prompt of the bucket as its builder sends it with default settings (`{language}` kept).
+pub fn default_glossary_prompt_built(bucket: &str) -> &'static str {
+    &glossary_bucket(bucket).default_built
+}
+
+fn strip_placeholder_line(text: &str, placeholder: &str) -> String {
+    let re = regex::Regex::new(&format!(
+        r"(?m)^[ \t]*-?[ \t]*{}[ \t]*\r?\n?",
+        regex::escape(placeholder)
+    ))
+    .expect("placeholder line pattern");
+    re.replace_all(text, "").into_owned()
+}
+
+const GLOSSARY_DESCRIPTION_PLACEHOLDERS: [&str; 8] = [
+    "{description_mandatory}",
+    "{description_detailed}",
+    "{description_example}",
+    "{description_name_split_example}",
+    "{description_in_language}",
+    "{description_excluded_note}",
+    "{example}",
+    "{name_split_example}",
+];
+
+/// A glossary extraction system prompt with its placeholders filled as PySide6's builders fill them with
+/// default settings (build_prompt / build_minimal_system_prompt): each known placeholder is expanded with
+/// PySide6's own text or removed (its line, or itself when inline), `{language}` becomes the target
+/// language. Per-request placeholders (`{marker}`) are left for `fill_glossary_request_placeholders`.
+pub fn fill_glossary_prompt(template: &str, bucket: &str, language: &str) -> String {
+    let had_description = GLOSSARY_DESCRIPTION_PLACEHOLDERS
+        .iter()
+        .any(|p| template.contains(p));
+    let mut out = template.to_string();
+    for e in glossary_placeholders(bucket) {
+        let ph = format!("{{{}}}", e.name);
+        if e.per_request || !out.contains(&ph) {
+            continue;
+        }
+        if e.active && !e.text.is_empty() {
+            out = out.replace(&ph, &e.text);
+        } else if e.inline {
+            out = out.replace(&ph, "");
+        } else {
+            out = strip_placeholder_line(&out, &ph).replace(&ph, "");
+        }
+    }
+    if had_description {
+        static BLANKS: OnceLock<regex::Regex> = OnceLock::new();
+        let re = BLANKS.get_or_init(|| regex::Regex::new(r"\n{3,}").expect("blank lines pattern"));
+        out = re.replace_all(&out, "\n\n").into_owned();
+    }
+    if bucket != "minimal" {
+        // build_prompt: trailing whitespace and a trailing "Text:" go
+        out = out.trim_end().to_string();
+        if let Some(stripped) = out.strip_suffix("Text:") {
+            out = stripped.trim_end().to_string();
+        }
+    }
+    let lang = if language.trim().is_empty() {
+        "English"
+    } else {
+        language.trim()
+    };
+    out.replace("{language}", lang)
+}
+
+/// The per-request glossary placeholders: `{marker}` is the number of "=== CONTEXT N END ===" windows in
+/// the request text (build_minimal_system_prompt).
+pub fn fill_glossary_request_placeholders(prompt: &str, request_text: &str) -> String {
+    if !prompt.contains("{marker}") {
+        return prompt.to_string();
+    }
+    static MARKER: OnceLock<regex::Regex> = OnceLock::new();
+    let re = MARKER.get_or_init(|| {
+        regex::Regex::new(r"===\s*CONTEXT\s+\d+\s+END\s*===").expect("context marker pattern")
+    });
+    prompt.replace("{marker}", &re.find_iter(request_text).count().to_string())
+}
+
+/// The bucket's profiles in order: the built-ins (Default, On-device; a saved text overrides the built-in
+/// one), then the user's profiles.
+fn glossary_bucket_items(all: &Map<String, Value>, bucket: &str) -> Vec<ProfileItem> {
+    let mut saved: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(Value::Object(root)) = all.get("glossary_prompt_profiles") {
+        if let Some(Value::Object(b_obj)) = root.get(bucket) {
+            for (k, v) in b_obj {
+                if let Some(s) = v.as_str() {
+                    saved.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+    }
+    let g = &builtins().glossary;
+    let builtin_names = std::iter::once(&g.default_profile).chain(g.builtin_profiles.iter());
+    let bucket_profiles = &glossary_bucket(bucket).profiles;
+    let mut items = Vec::new();
+    for name in builtin_names {
+        let builtin = bucket_profiles.get(name).cloned().unwrap_or_default();
+        let content = saved.remove(name).unwrap_or_else(|| builtin.clone());
+        items.push(ProfileItem {
+            name: name.clone(),
+            modified: content != builtin,
+            content,
+            protected: true,
+            builtin: true,
+        });
+    }
+    for (name, content) in saved {
+        items.push(ProfileItem {
+            name,
+            content,
+            protected: false,
+            builtin: false,
+            modified: false,
+        });
+    }
+    items
+}
+
+pub fn list_glossary_profiles(cfg: &ConfigStore) -> Result<GlossaryProfilesView> {
+    let all = cfg.get_all()?;
+    let active_bucket = all
+        .get("glossary_profile_bucket")
+        .and_then(|v| v.as_str())
+        .filter(|s| *s == "minimal" || *s == "balanced_full")
+        .unwrap_or("balanced_full")
+        .to_string();
+
+    let to_bucket = |bucket: &str, active_key: &str| {
+        let items = glossary_bucket_items(&all, bucket);
+        let active = all
+            .get(active_key)
+            .and_then(|v| v.as_str())
+            .filter(|s| items.iter().any(|i| i.name == *s))
+            .unwrap_or(glossary_default_profile_name())
+            .to_string();
+        GlossaryBucket {
+            active,
+            profiles: items.iter().map(|i| i.name.clone()).collect(),
+            items,
+        }
+    };
+
+    let bal_bucket = to_bucket("balanced_full", "glossary_profile_balanced");
+    let min_bucket = to_bucket("minimal", "glossary_profile_minimal");
+
+    let mut buckets = BTreeMap::new();
+    buckets.insert("balanced_full".into(), bal_bucket.clone());
+    buckets.insert("minimal".into(), min_bucket.clone());
+
+    let cur = if active_bucket == "minimal" {
+        &min_bucket
+    } else {
+        &bal_bucket
+    };
+    let prompt = cur
+        .items
+        .iter()
+        .find(|i| i.name == cur.active)
+        .map(|i| i.content.clone())
+        .unwrap_or_default();
+
+    Ok(GlossaryProfilesView {
+        active_bucket,
+        active: cur.active.clone(),
+        profiles: cur.profiles.clone(),
+        items: cur.items.clone(),
+        prompt,
+        buckets,
+    })
+}
+
+fn glossary_bucket_keys(bucket: &str) -> (&'static str, &'static str) {
+    if bucket == "minimal" {
+        ("glossary_profile_minimal", "unified_auto_glosary_prompt3")
+    } else {
+        ("glossary_profile_balanced", "manual_glossary_prompt3")
+    }
+}
+
+pub fn save_glossary_profile(
+    cfg: &ConfigStore,
+    name: &str,
+    content: &str,
+    bucket: Option<&str>,
+    source_name: Option<&str>,
+) -> Result<GlossaryProfilesView> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Glossary profile name cannot be empty");
+    }
+    let all = cfg.get_all()?;
+    let cur = list_glossary_profiles(cfg)?;
+    let target_bucket = bucket
+        .filter(|b| *b == "minimal" || *b == "balanced_full")
+        .unwrap_or(&cur.active_bucket);
+
+    let mut root = match all.get("glossary_prompt_profiles") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    let mut b_obj = match root.get(target_bucket) {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    if let Some(old) = source_name {
+        if old != trimmed && !is_builtin_glossary_profile(old) {
+            b_obj.remove(old);
+        }
+    }
+    b_obj.insert(trimmed.to_string(), Value::String(content.to_string()));
+    root.insert(target_bucket.to_string(), Value::Object(b_obj));
+
+    let mut updates = Map::new();
+    updates.insert("glossary_prompt_profiles".into(), Value::Object(root));
+    updates.insert(
+        "glossary_profile_bucket".into(),
+        Value::String(target_bucket.to_string()),
+    );
+    let (active_key, prompt_key) = glossary_bucket_keys(target_bucket);
+    updates.insert(active_key.into(), Value::String(trimmed.to_string()));
+    updates.insert(prompt_key.into(), Value::String(content.to_string()));
+    cfg.patch(&updates)?;
+    list_glossary_profiles(cfg)
+}
+
+/// Delete a user glossary profile, or reset a built-in one (Default, On-device) to PySide6's text.
+pub fn delete_glossary_profile(
+    cfg: &ConfigStore,
+    name: &str,
+    bucket: Option<&str>,
+) -> Result<GlossaryProfilesView> {
+    let all = cfg.get_all()?;
+    let cur = list_glossary_profiles(cfg)?;
+    let target_bucket = bucket
+        .filter(|b| *b == "minimal" || *b == "balanced_full")
+        .unwrap_or(&cur.active_bucket);
+
+    let mut root = match all.get("glossary_prompt_profiles") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    let mut b_obj = match root.get(target_bucket) {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    b_obj.remove(name);
+    root.insert(target_bucket.to_string(), Value::Object(b_obj));
+
+    let mut updates = Map::new();
+    updates.insert("glossary_prompt_profiles".into(), Value::Object(root));
+    let (active_key, prompt_key) = glossary_bucket_keys(target_bucket);
+    let active = all
+        .get(active_key)
+        .and_then(|v| v.as_str())
+        .unwrap_or(glossary_default_profile_name());
+    if active == name {
+        let new_active = if is_builtin_glossary_profile(name) {
+            name
+        } else {
+            glossary_default_profile_name()
+        };
+        let text = glossary_bucket(target_bucket)
+            .profiles
+            .get(new_active)
+            .cloned()
+            .unwrap_or_default();
+        updates.insert(active_key.into(), Value::String(new_active.to_string()));
+        updates.insert(prompt_key.into(), Value::String(text));
+    }
+    cfg.patch(&updates)?;
+    list_glossary_profiles(cfg)
+}
+
+pub fn switch_glossary_profile(
+    cfg: &ConfigStore,
+    name: &str,
+    bucket: Option<&str>,
+) -> Result<GlossaryProfilesView> {
+    let cur = list_glossary_profiles(cfg)?;
+    let target_bucket = bucket
+        .filter(|b| *b == "minimal" || *b == "balanced_full")
+        .unwrap_or(&cur.active_bucket);
+    let mut updates = Map::new();
+    updates.insert(
+        "glossary_profile_bucket".into(),
+        Value::String(target_bucket.to_string()),
+    );
+    let (active_key, prompt_key) = glossary_bucket_keys(target_bucket);
+    updates.insert(active_key.into(), Value::String(name.to_string()));
+    if let Some(b) = cur.buckets.get(target_bucket) {
+        if let Some(item) = b.items.iter().find(|i| i.name == name) {
+            updates.insert(prompt_key.into(), Value::String(item.content.clone()));
+        }
+    }
+    cfg.patch(&updates)?;
+    list_glossary_profiles(cfg)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileItem {
     pub name: String,
     pub content: String,
+    /// Cannot be deleted: "Delete" resets it to its built-in text.
     pub protected: bool,
+    /// One of PySide6's built-in profiles.
+    #[serde(default)]
+    pub builtin: bool,
+    /// A built-in profile whose saved text differs from the built-in text.
+    #[serde(default)]
+    pub modified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,409 +965,6 @@ pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
         "use_inpainter_keys",
     ),
 ];
-
-/// Default multipass refinement system prompts matching all 6 Legacy modes.
-pub fn default_refinement_prompt(mode: &str) -> &'static str {
-    match mode {
-        "full" => "You are an expert literary editor performing a Full Literary Refinement pass. Polish the translated HTML chapter below to publishable novel quality: fix awkward phrasing, untranslated foreign words, grammar, dialogue naturalness, and strict glossary compliance while staying 100% faithful to every plot detail. Preserve all HTML tags and structure exactly. Output ONLY the refined HTML.",
-        "full_with_raw" => "You are an expert bilingual literary editor comparing the Original Source text against the Draft Translation. Correct every mistranslation, omission, leftover foreign word, hallucination, and glossary discrepancy while elevating prose and dialogue to publishable novel standards. Preserve all HTML tags and structure exactly. Output ONLY the refined HTML.",
-        "failed" => "You are an expert bilingual literary editor repairing a chapter that failed QA checks ({QA_Issues}). Translate all remaining untranslated foreign-language characters, fix any dropped or garbled passages, and enforce glossary consistency strictly. Preserve all HTML tags and structure exactly. Output ONLY the repaired HTML.",
-        "partial" => "You are an expert bilingual literary editor repairing a specific translated excerpt that still contains untranslated foreign characters or phrasing issues. Translate any remaining foreign text naturally into {target_lang}, enforce the provided glossary strictly, and preserve all HTML tags exactly. Output ONLY the repaired excerpt.",
-        "partial.b" => "You are an expert bilingual literary editor repairing specific fragments wrapped in `<glossarion id=\"...\">...</glossarion>` tags. Translate any remaining foreign text naturally into {target_lang}, enforce glossary terms strictly, and preserve every `<glossarion id=\"...\">...</glossarion>` wrapper and inner HTML tags EXACTLY. Return ONLY the repaired `<glossarion id=\"...\">...</glossarion>` blocks.",
-        "partial.b2" => "You are an expert bilingual literary editor repairing batched QA-flagged fragments provided as a JSON object `{\"requests\": [{\"id\": \"...\", \"qa_issue_prompt\": \"...\", \"html\": \"<glossarion id=\\\"...\\\">...</glossarion>\"}]}`. Fix each fragment's stated QA issue (untranslated foreign text, glossary mismatch, or AI artifact) in natural {target_lang}, preserve every `<glossarion id=\"...\">...</glossarion>` wrapper and inner HTML tags exactly, and return ONLY valid JSON `{\"requests\": [{\"id\": \"...\", \"html\": \"...\"}]}` with the exact same IDs.",
-        _ => "You are an expert literary editor. Polish the translated HTML below for accuracy, natural prose flow, and strict glossary consistency. Preserve all HTML tags exactly. Output ONLY the refined HTML.",
-    }
-}
-
-pub fn refinement_prompt_key_for_mode(mode: &str) -> &'static str {
-    match mode {
-        "full" => "refinement_system_prompt",
-        "full_with_raw" => "refinement_full_with_raw_system_prompt",
-        "failed" => "refinement_failed_system_prompt",
-        "partial" => "refinement_partial_system_prompt",
-        "partial.b" => "refinement_partial_b_system_prompt",
-        "partial.b2" => "refinement_partial_b2_system_prompt",
-        _ => "refinement_system_prompt",
-    }
-}
-
-pub fn resolve_refinement_prompt(
-    cfg: &ConfigStore,
-    mode: &str,
-    target_lang: &str,
-    qa_issues: &str,
-) -> String {
-    let primary_key = refinement_prompt_key_for_mode(mode);
-    let raw = cfg
-        .get_str(primary_key)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| default_refinement_prompt(mode).to_string());
-    let lang = if target_lang.trim().is_empty() {
-        "English"
-    } else {
-        target_lang.trim()
-    };
-    raw.replace("{target_lang}", lang)
-        .replace("{QA_Issues}", qa_issues)
-        .replace("{qa_issues}", qa_issues)
-}
-
-pub fn list_profiles(cfg: &ConfigStore) -> Result<ProfilesView> {
-    let all = cfg.get_all()?;
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
-    map.insert("Default".into(), DEFAULT_SYSTEM_PROMPT.into());
-    for key in ["prompt_profiles", "system_prompt_profiles"] {
-        if let Some(Value::Object(obj)) = all.get(key) {
-            for (k, v) in obj {
-                if let Some(s) = v.as_str() {
-                    map.insert(k.clone(), s.to_string());
-                }
-            }
-        }
-    }
-    let active = all
-        .get("active_profile")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty() && map.contains_key(*s))
-        .unwrap_or("Default")
-        .to_string();
-    let prompt = all
-        .get("system_prompt")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            map.get(&active)
-                .cloned()
-                .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.into())
-        });
-
-    let profiles: Vec<String> = map.keys().cloned().collect();
-    let items: Vec<ProfileItem> = map
-        .into_iter()
-        .map(|(name, content)| ProfileItem {
-            protected: name == "Default",
-            name,
-            content,
-        })
-        .collect();
-
-    Ok(ProfilesView {
-        profiles,
-        items,
-        active,
-        prompt,
-    })
-}
-
-pub fn save_profile(
-    cfg: &ConfigStore,
-    name: &str,
-    content: &str,
-    source_name: Option<&str>,
-) -> Result<ProfilesView> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("Profile name cannot be empty");
-    }
-    let all = cfg.get_all()?;
-    let mut obj = match all
-        .get("system_prompt_profiles")
-        .or_else(|| all.get("prompt_profiles"))
-    {
-        Some(Value::Object(m)) => m.clone(),
-        _ => Map::new(),
-    };
-    if let Some(old) = source_name {
-        if old != trimmed && old != "Default" {
-            obj.remove(old);
-        }
-    }
-    obj.insert(trimmed.to_string(), Value::String(content.to_string()));
-    let mut updates = Map::new();
-    updates.insert("system_prompt_profiles".into(), Value::Object(obj.clone()));
-    updates.insert("prompt_profiles".into(), Value::Object(obj));
-    updates.insert("active_profile".into(), Value::String(trimmed.to_string()));
-    updates.insert("system_prompt".into(), Value::String(content.to_string()));
-    cfg.patch(&updates)?;
-    list_profiles(cfg)
-}
-
-pub fn delete_profile(cfg: &ConfigStore, name: &str) -> Result<ProfilesView> {
-    if name == "Default" {
-        anyhow::bail!("Cannot delete Default profile");
-    }
-    let all = cfg.get_all()?;
-    let mut obj = match all
-        .get("system_prompt_profiles")
-        .or_else(|| all.get("prompt_profiles"))
-    {
-        Some(Value::Object(m)) => m.clone(),
-        _ => Map::new(),
-    };
-    obj.remove(name);
-    let mut updates = Map::new();
-    updates.insert("system_prompt_profiles".into(), Value::Object(obj.clone()));
-    updates.insert("prompt_profiles".into(), Value::Object(obj));
-    if all.get("active_profile").and_then(|v| v.as_str()) == Some(name) {
-        updates.insert("active_profile".into(), Value::String("Default".into()));
-        updates.insert(
-            "system_prompt".into(),
-            Value::String(DEFAULT_SYSTEM_PROMPT.into()),
-        );
-    }
-    cfg.patch(&updates)?;
-    list_profiles(cfg)
-}
-
-pub fn switch_profile(cfg: &ConfigStore, name: &str) -> Result<(String, String)> {
-    let view = list_profiles(cfg)?;
-    let item = view
-        .items
-        .iter()
-        .find(|p| p.name == name)
-        .ok_or_else(|| anyhow::anyhow!("Profile '{name}' not found"))?;
-    let mut updates = Map::new();
-    updates.insert("active_profile".into(), Value::String(item.name.clone()));
-    updates.insert("system_prompt".into(), Value::String(item.content.clone()));
-    cfg.patch(&updates)?;
-    Ok((item.name.clone(), item.content.clone()))
-}
-
-fn default_glossary_prompts(bucket: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    if bucket == "minimal" {
-        map.insert(
-            "Default".into(),
-            "Extract ONLY essential proper nouns (character names, major locations, organizations, and unique titles) as a strict JSON array: [{\"source\": \"...\", \"translation\": \"...\", \"category\": \"character|location|organization|title\", \"gender\": \"\", \"note\": \"\"}]. Skip common nouns and generic phrases. Output ONLY valid JSON.".into(),
-        );
-        map.insert(
-            "Strict Proper Nouns".into(),
-            "Extract strictly named characters and unique place names only. Do not extract skills, items, or common nouns. Return a strict JSON array: [{\"source\": \"...\", \"translation\": \"...\", \"category\": \"character|location\", \"gender\": \"\"}]. Output ONLY valid JSON.".into(),
-        );
-    } else {
-        map.insert(
-            "Default".into(),
-            "Extract key proper nouns and recurring terms (characters, locations, organizations, titles, unique items, skills/techniques) as a strict JSON array of objects: [{\"source\": \"...\", \"translation\": \"...\", \"category\": \"character|location|organization|title|item|technique|concept\", \"gender\": \"\", \"note\": \"\"}]. Output ONLY valid JSON.".into(),
-        );
-        map.insert(
-            "Xianxia / Cultivation".into(),
-            "Extract Xianxia/Wuxia cultivation terminology: character names (preserve pinyin surnames/given names), sects/clans, cultivation realms & stages, martial techniques, spiritual treasures/pills, and locations. Return a strict JSON array: [{\"source\": \"...\", \"translation\": \"...\", \"category\": \"character|faction|realm|technique|item|location|title\", \"gender\": \"\", \"note\": \"\"}]. Output ONLY valid JSON.".into(),
-        );
-        map.insert(
-            "Japanese Light Novel".into(),
-            "Extract Japanese Light Novel terms: character names (standard romaji), honorifics/nicknames, guilds/factions, magic skills, items, and world locations. Return a strict JSON array: [{\"source\": \"...\", \"translation\": \"...\", \"category\": \"character|location|organization|skill|item|title\", \"gender\": \"\", \"note\": \"\"}]. Output ONLY valid JSON.".into(),
-        );
-        map.insert(
-            "Korean Webnovel".into(),
-            "Extract Korean Webnovel terms: character names (consistent Revised Romanization), hunter guilds/clans, dungeon/tower locations, system skills/classes, items, and titles. Return a strict JSON array: [{\"source\": \"...\", \"translation\": \"...\", \"category\": \"character|faction|location|skill|item|title\", \"gender\": \"\", \"note\": \"\"}]. Output ONLY valid JSON.".into(),
-        );
-    }
-    map
-}
-
-fn load_glossary_bucket_map(all: &Map<String, Value>, bucket: &str) -> BTreeMap<String, String> {
-    let mut map = default_glossary_prompts(bucket);
-    if let Some(Value::Object(root)) = all.get("glossary_prompt_profiles") {
-        if let Some(Value::Object(b_obj)) = root.get(bucket) {
-            for (k, v) in b_obj {
-                if let Some(s) = v.as_str() {
-                    map.insert(k.clone(), s.to_string());
-                }
-            }
-        }
-    }
-    map
-}
-
-pub fn list_glossary_profiles(cfg: &ConfigStore) -> Result<GlossaryProfilesView> {
-    let all = cfg.get_all()?;
-    let active_bucket = all
-        .get("glossary_profile_bucket")
-        .and_then(|v| v.as_str())
-        .filter(|s| *s == "minimal" || *s == "balanced_full")
-        .unwrap_or("balanced_full")
-        .to_string();
-
-    let bal_map = load_glossary_bucket_map(&all, "balanced_full");
-    let min_map = load_glossary_bucket_map(&all, "minimal");
-
-    let active_b = all
-        .get("glossary_profile_balanced")
-        .and_then(|v| v.as_str())
-        .filter(|s| bal_map.contains_key(*s))
-        .unwrap_or("Default")
-        .to_string();
-    let active_m = all
-        .get("glossary_profile_minimal")
-        .and_then(|v| v.as_str())
-        .filter(|s| min_map.contains_key(*s))
-        .unwrap_or("Default")
-        .to_string();
-
-    let to_bucket = |active_name: String, m: BTreeMap<String, String>| {
-        let profiles: Vec<String> = m.keys().cloned().collect();
-        let items: Vec<ProfileItem> = m
-            .into_iter()
-            .map(|(name, content)| ProfileItem {
-                protected: name == "Default",
-                name,
-                content,
-            })
-            .collect();
-        GlossaryBucket {
-            active: active_name,
-            profiles,
-            items,
-        }
-    };
-
-    let bal_bucket = to_bucket(active_b, bal_map);
-    let min_bucket = to_bucket(active_m, min_map);
-
-    let mut buckets = BTreeMap::new();
-    buckets.insert("balanced_full".into(), bal_bucket.clone());
-    buckets.insert("minimal".into(), min_bucket.clone());
-
-    let cur = if active_bucket == "minimal" {
-        &min_bucket
-    } else {
-        &bal_bucket
-    };
-    let prompt = cur
-        .items
-        .iter()
-        .find(|i| i.name == cur.active)
-        .map(|i| i.content.clone())
-        .unwrap_or_default();
-
-    Ok(GlossaryProfilesView {
-        active_bucket,
-        active: cur.active.clone(),
-        profiles: cur.profiles.clone(),
-        items: cur.items.clone(),
-        prompt,
-        buckets,
-    })
-}
-
-pub fn save_glossary_profile(
-    cfg: &ConfigStore,
-    name: &str,
-    content: &str,
-    bucket: Option<&str>,
-    source_name: Option<&str>,
-) -> Result<GlossaryProfilesView> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("Glossary profile name cannot be empty");
-    }
-    let all = cfg.get_all()?;
-    let cur = list_glossary_profiles(cfg)?;
-    let target_bucket = bucket
-        .filter(|b| *b == "minimal" || *b == "balanced_full")
-        .unwrap_or(&cur.active_bucket);
-
-    let mut root = match all.get("glossary_prompt_profiles") {
-        Some(Value::Object(m)) => m.clone(),
-        _ => Map::new(),
-    };
-    let mut b_obj = match root.get(target_bucket) {
-        Some(Value::Object(m)) => m.clone(),
-        _ => Map::new(),
-    };
-    if let Some(old) = source_name {
-        if old != trimmed && old != "Default" {
-            b_obj.remove(old);
-        }
-    }
-    b_obj.insert(trimmed.to_string(), Value::String(content.to_string()));
-    root.insert(target_bucket.to_string(), Value::Object(b_obj));
-
-    let mut updates = Map::new();
-    updates.insert("glossary_prompt_profiles".into(), Value::Object(root));
-    updates.insert(
-        "glossary_profile_bucket".into(),
-        Value::String(target_bucket.to_string()),
-    );
-    let (active_key, prompt_key) = if target_bucket == "minimal" {
-        ("glossary_profile_minimal", "unified_auto_glosary_prompt3")
-    } else {
-        ("glossary_profile_balanced", "manual_glossary_prompt3")
-    };
-    updates.insert(active_key.into(), Value::String(trimmed.to_string()));
-    updates.insert(prompt_key.into(), Value::String(content.to_string()));
-    cfg.patch(&updates)?;
-    list_glossary_profiles(cfg)
-}
-
-pub fn delete_glossary_profile(
-    cfg: &ConfigStore,
-    name: &str,
-    bucket: Option<&str>,
-) -> Result<GlossaryProfilesView> {
-    if name == "Default" {
-        anyhow::bail!("Cannot delete Default glossary profile");
-    }
-    let all = cfg.get_all()?;
-    let cur = list_glossary_profiles(cfg)?;
-    let target_bucket = bucket
-        .filter(|b| *b == "minimal" || *b == "balanced_full")
-        .unwrap_or(&cur.active_bucket);
-
-    let mut root = match all.get("glossary_prompt_profiles") {
-        Some(Value::Object(m)) => m.clone(),
-        _ => Map::new(),
-    };
-    let mut b_obj = match root.get(target_bucket) {
-        Some(Value::Object(m)) => m.clone(),
-        _ => Map::new(),
-    };
-    b_obj.remove(name);
-    root.insert(target_bucket.to_string(), Value::Object(b_obj));
-
-    let mut updates = Map::new();
-    updates.insert("glossary_prompt_profiles".into(), Value::Object(root));
-    let active_key = if target_bucket == "minimal" {
-        "glossary_profile_minimal"
-    } else {
-        "glossary_profile_balanced"
-    };
-    if all.get(active_key).and_then(|v| v.as_str()) == Some(name) {
-        updates.insert(active_key.into(), Value::String("Default".into()));
-    }
-    cfg.patch(&updates)?;
-    list_glossary_profiles(cfg)
-}
-
-pub fn switch_glossary_profile(
-    cfg: &ConfigStore,
-    name: &str,
-    bucket: Option<&str>,
-) -> Result<GlossaryProfilesView> {
-    let cur = list_glossary_profiles(cfg)?;
-    let target_bucket = bucket
-        .filter(|b| *b == "minimal" || *b == "balanced_full")
-        .unwrap_or(&cur.active_bucket);
-    let mut updates = Map::new();
-    updates.insert(
-        "glossary_profile_bucket".into(),
-        Value::String(target_bucket.to_string()),
-    );
-    let (active_key, prompt_key) = if target_bucket == "minimal" {
-        ("glossary_profile_minimal", "unified_auto_glosary_prompt3")
-    } else {
-        ("glossary_profile_balanced", "manual_glossary_prompt3")
-    };
-    updates.insert(active_key.into(), Value::String(name.to_string()));
-    if let Some(b) = cur.buckets.get(target_bucket) {
-        if let Some(item) = b.items.iter().find(|i| i.name == name) {
-            updates.insert(prompt_key.into(), Value::String(item.content.clone()));
-        }
-    }
-    cfg.patch(&updates)?;
-    list_glossary_profiles(cfg)
-}
 
 fn read_pool_array(all: &Map<String, Value>, cfg_key: &str) -> Vec<Value> {
     if let Some(arr) = all.get(cfg_key).and_then(|v| v.as_array()) {
@@ -1228,5 +1598,247 @@ mod tests {
         assert_eq!(pool_after.entries[1].name, "Disabled Key");
         assert!(!pool_after.entries[1].enabled);
         assert_eq!(pool_after.entries[1].uid, disabled_uid);
+    }
+
+    fn fresh_cfg() -> ConfigStore {
+        ConfigStore::new(Db::open_in_memory().unwrap())
+    }
+
+    fn raw_builtins() -> Value {
+        serde_json::from_str(BUILTIN_PROMPTS_JSON).unwrap()
+    }
+
+    const PYSIDE_ORDER: [&str; 20] = [
+        "Universal",
+        "Refinement",
+        "Korean_BeautifulSoup",
+        "Japanese_BeautifulSoup",
+        "Chinese_BeautifulSoup",
+        "Korean_html2text",
+        "Japanese_html2text",
+        "Chinese_html2text",
+        "Manga_JP",
+        "Manga_KR",
+        "Manga_CN",
+        "Glossary_Editor",
+        "RPGMaker_GTool",
+        "RPGMaker_GTool_Image",
+        "NanoBanana_Image",
+        "Original",
+        "SDLXLIFF Editing v2",
+        "Subtitle Translation",
+        "On-device_BeautifulSoup",
+        "On-device_html2text",
+    ];
+
+    #[test]
+    fn fresh_config_uses_universal() {
+        let cfg = fresh_cfg();
+        let view = list_profiles(&cfg).unwrap();
+        assert_eq!(view.active, "Universal");
+        assert_eq!(view.prompt, universal_prompt());
+        let raw = raw_builtins();
+        assert_eq!(
+            view.prompt,
+            raw["translation"]["profiles"]["Universal"].as_str().unwrap()
+        );
+        assert!(view.prompt.contains("{target_lang}"));
+        assert_eq!(active_system_prompt(&cfg), universal_prompt());
+    }
+
+    #[test]
+    fn builtins_come_first_in_pyside_order() {
+        let cfg = fresh_cfg();
+        let view = list_profiles(&cfg).unwrap();
+        assert_eq!(view.profiles, PYSIDE_ORDER);
+        assert_eq!(builtin_profile_names(), PYSIDE_ORDER);
+        assert_eq!(pyside_protected_profile_names().len(), 15);
+        assert!(view.items.iter().all(|i| i.builtin && i.protected && !i.modified));
+
+        save_profile(&cfg, "Aaa custom", "my text", None).unwrap();
+        let view = list_profiles(&cfg).unwrap();
+        assert_eq!(view.profiles.len(), 21);
+        assert_eq!(view.profiles[0], "Universal");
+        assert_eq!(view.profiles[20], "Aaa custom");
+        let custom = view.items.last().unwrap();
+        assert!(!custom.builtin && !custom.protected);
+        assert_eq!(view.active, "Aaa custom");
+        assert_eq!(view.prompt, "my text");
+    }
+
+    #[test]
+    fn saved_builtin_overrides_and_delete_resets_it() {
+        let cfg = fresh_cfg();
+        save_profile(&cfg, "Universal", "edited universal", Some("Universal")).unwrap();
+        let view = list_profiles(&cfg).unwrap();
+        let item = view.items.iter().find(|i| i.name == "Universal").unwrap();
+        assert_eq!(item.content, "edited universal");
+        assert!(item.modified);
+        assert_eq!(view.prompt, "edited universal");
+
+        // "Delete" on a built-in resets it; it stays in the list.
+        let view = delete_profile(&cfg, "Universal").unwrap();
+        assert_eq!(view.profiles, PYSIDE_ORDER);
+        let item = view.items.iter().find(|i| i.name == "Universal").unwrap();
+        assert_eq!(item.content, universal_prompt());
+        assert!(!item.modified);
+        assert_eq!(view.active, "Universal");
+        assert_eq!(view.prompt, universal_prompt());
+
+        // Every built-in survives a delete.
+        for name in PYSIDE_ORDER {
+            let view = delete_profile(&cfg, name).unwrap();
+            assert!(view.profiles.iter().any(|p| p == name));
+        }
+    }
+
+    #[test]
+    fn saving_a_builtin_under_a_new_name_keeps_the_builtin() {
+        let cfg = fresh_cfg();
+        let view = save_profile(&cfg, "My Universal", "copy", Some("Universal")).unwrap();
+        assert!(view.profiles.iter().any(|p| p == "Universal"));
+        assert!(view.profiles.iter().any(|p| p == "My Universal"));
+    }
+
+    #[test]
+    fn deleting_the_active_user_profile_falls_back_to_universal() {
+        let cfg = fresh_cfg();
+        save_profile(&cfg, "Mine", "mine", None).unwrap();
+        let view = delete_profile(&cfg, "Mine").unwrap();
+        assert_eq!(view.profiles, PYSIDE_ORDER);
+        assert_eq!(view.active, "Universal");
+        assert_eq!(view.prompt, universal_prompt());
+        assert!(delete_profile(&cfg, "Mine").is_err());
+    }
+
+    #[test]
+    fn a_vanished_saved_profile_name_falls_back_to_universal() {
+        let cfg = fresh_cfg();
+        let mut updates = Map::new();
+        updates.insert("active_profile".into(), json!("Default"));
+        updates.insert("system_prompt".into(), json!("old prompt of a removed profile"));
+        cfg.patch(&updates).unwrap();
+        let view = list_profiles(&cfg).unwrap();
+        assert_eq!(view.active, "Universal");
+        assert_eq!(view.prompt, universal_prompt());
+    }
+
+    #[test]
+    fn translation_prompt_fills_target_lang_and_split_marker() {
+        let filled = fill_translation_system_prompt(universal_prompt(), "French");
+        assert!(!filled.contains("{target_lang}"));
+        assert!(!filled.contains("{split_marker_instruction}"));
+        assert!(filled.contains("translate the following text to French."));
+        assert_eq!(
+            fill_translation_system_prompt("To {target_lang}.", " "),
+            "To English."
+        );
+        // prompt_defaults.apply_split_marker_instruction(prompt, "") results, computed in Python
+        let cases = [
+            ("A\n{split_marker_instruction}\nB", "A\nB"),
+            ("A\n{split_marker_instruction}", "A"),
+            ("Keep {split_marker_instruction} here", "Keep here"),
+            ("{split_marker_instruction} end", "end"),
+            ("x\n  {split_marker_instruction}  \ny\n", "x\ny\n"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(apply_split_marker_instruction(input, ""), expected, "{input:?}");
+        }
+        assert_eq!(
+            apply_split_marker_instruction("A\n{split_marker_instruction}", "X"),
+            "A\nX"
+        );
+        assert!(!split_marker_instruction().is_empty());
+    }
+
+    fn taxonomy_default(key: &str) -> Option<Value> {
+        fn walk(v: &Value, key: &str) -> Option<Value> {
+            match v {
+                Value::Object(o) => {
+                    if o.get("key").and_then(|k| k.as_str()) == Some(key) {
+                        if let Some(d) = o.get("default") {
+                            return Some(d.clone());
+                        }
+                    }
+                    o.values().find_map(|c| walk(c, key))
+                }
+                Value::Array(a) => a.iter().find_map(|c| walk(c, key)),
+                _ => None,
+            }
+        }
+        let tax: Value = serde_json::from_str(crate::taxonomy::TAXONOMY_JSON).unwrap();
+        walk(&tax, key)
+    }
+
+    #[test]
+    fn refinement_defaults_are_the_pyside_texts() {
+        let raw = raw_builtins();
+        for mode in ["full", "full_with_raw", "failed", "partial", "partial.b", "partial.b2"] {
+            let key = refinement_prompt_key_for_mode(mode);
+            let text = default_refinement_prompt(mode);
+            assert!(!text.is_empty(), "{mode}");
+            assert_eq!(text, raw["refinement"][key].as_str().unwrap(), "{mode}");
+            assert_eq!(
+                taxonomy_default(key).and_then(|v| v.as_str().map(String::from)).as_deref(),
+                Some(text),
+                "{key}"
+            );
+        }
+        let cfg = fresh_cfg();
+        let p = resolve_refinement_prompt(&cfg, "failed", "German", "");
+        assert!(!p.contains("{target_lang}") && !p.contains("{QA_Issues}"));
+    }
+
+    #[test]
+    fn glossary_defaults_are_the_pyside_texts() {
+        let raw = raw_builtins();
+        let cfg = fresh_cfg();
+        let view = list_glossary_profiles(&cfg).unwrap();
+        for bucket in ["balanced_full", "minimal"] {
+            let expected = raw["glossary"]["buckets"][bucket]["profiles"]["Default"]
+                .as_str()
+                .unwrap();
+            assert_eq!(default_glossary_prompt(bucket), expected);
+            let b = &view.buckets[bucket];
+            assert_eq!(b.active, "Default");
+            assert_eq!(b.profiles, ["Default", "On-device"]);
+            assert_eq!(b.items[0].content, expected);
+            // The filled default equals what PySide6's builder sends with default settings.
+            assert_eq!(
+                fill_glossary_prompt(expected, bucket, "{language}"),
+                default_glossary_prompt_built(bucket),
+                "{bucket}"
+            );
+            let filled = fill_glossary_prompt(expected, bucket, "English");
+            assert!(!filled.contains("{language}") && !filled.contains("{fields}"));
+        }
+        assert!(default_glossary_prompt("balanced_full").contains("{fields}"));
+        assert_eq!(view.prompt, default_glossary_prompt("balanced_full"));
+        assert_eq!(
+            fill_glossary_request_placeholders(
+                "make {marker}",
+                "a === CONTEXT 1 END === b === CONTEXT 2 END ==="
+            ),
+            "make 2"
+        );
+    }
+
+    #[test]
+    fn builtin_glossary_profiles_reset_instead_of_delete() {
+        let cfg = fresh_cfg();
+        save_glossary_profile(&cfg, "Default", "edited", Some("minimal"), Some("Default")).unwrap();
+        let view = list_glossary_profiles(&cfg).unwrap();
+        assert_eq!(view.buckets["minimal"].items[0].content, "edited");
+        assert!(view.buckets["minimal"].items[0].modified);
+        let view = delete_glossary_profile(&cfg, "Default", Some("minimal")).unwrap();
+        let item = &view.buckets["minimal"].items[0];
+        assert_eq!(item.name, "Default");
+        assert_eq!(item.content, default_glossary_prompt("minimal"));
+        assert_eq!(cfg.get_str("unified_auto_glosary_prompt3").as_deref(), Some(default_glossary_prompt("minimal")));
+
+        save_glossary_profile(&cfg, "Mine", "x", Some("balanced_full"), None).unwrap();
+        let view = delete_glossary_profile(&cfg, "Mine", Some("balanced_full")).unwrap();
+        assert_eq!(view.buckets["balanced_full"].profiles, ["Default", "On-device"]);
+        assert_eq!(view.buckets["balanced_full"].active, "Default");
     }
 }

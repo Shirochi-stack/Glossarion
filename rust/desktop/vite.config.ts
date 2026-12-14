@@ -25,5 +25,5 @@ export default defineConfig({
     ],
   },
   build: { target: "es2022", chunkSizeWarningLimit: 800 },
-  test: { environment: "jsdom", globals: true, setupFiles: ["./src/test-setup.ts"] },
+  test: { environment: "jsdom", globals: true, setupFiles: ["./src/test-setup.ts"], css: { include: [/tokens\.css/] } },
 });

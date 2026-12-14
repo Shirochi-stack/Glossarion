@@ -4,6 +4,7 @@ import { AppShell } from "../../components/AppShell";
 import type { Api, BookCard } from "../../lib/api";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
+import tokensCss from "../../styles/tokens.css?raw";
 
 const BOOKS: BookCard[] = [
   {
@@ -84,7 +85,7 @@ function makeFakeApi() {
     patch: vi.fn(async (values: Record<string, unknown>) => ({ applied: values, state: {}, backup: null })),
     library: async () => ({ books: BOOKS, library_dir: "/lib" }),
     models: async () => ({ models: ["gemini-2.5-pro", "gpt-4o", "claude-sonnet-4-5"], active: "gemini-2.5-pro" }),
-    profiles: async () => ({ profiles: ["Default", "PrimeCN"], active: "Default", prompt: "Translate carefully." }),
+    profiles: async () => ({ profiles: ["Universal", "PrimeCN"], active: "Universal", prompt: "Translate carefully." }),
     glossarySummary: async () => ({ path: "/g.csv", name: "glossary.csv", terms: 1420, mode: "balanced" }),
     jobs: async () => ({ current: null, queue: [], history: [] }),
     submitJob,
@@ -152,6 +153,36 @@ describe("Phase 3 Workspaces (Translate, Library, Command Palette)", () => {
 
     fireEvent.click(screen.getByRole("option", { name: /Switch Profile.*PrimeCN/i }));
     await waitFor(() => expect(switchProfile).toHaveBeenCalledWith("PrimeCN"));
+  });
+
+  it("lists the built-in prompt profiles first and resets a built-in instead of deleting it", async () => {
+    const { api } = makeFakeApi();
+    const items = [
+      { name: "Universal", content: "Edited universal", protected: true, builtin: true, modified: true },
+      { name: "Refinement", content: "Refine", protected: true, builtin: true, modified: false },
+      { name: "PrimeCN", content: "Mine", protected: false, builtin: false, modified: false },
+    ];
+    const view = { profiles: items.map((i) => i.name), items, active: "Universal", prompt: "Edited universal" };
+    const deleteProfile = vi.fn(async () => ({
+      ...view,
+      items: [{ ...items[0], content: "Built-in universal", modified: false }, items[1], items[2]],
+      prompt: "Built-in universal",
+    }));
+    Object.assign(api as unknown as Record<string, unknown>, { profiles: async () => view, deleteProfile });
+    await useSettings.getState().init(api);
+    await useWorkspace.getState().initWorkspace(api);
+
+    render(<AppShell />);
+    fireEvent.click(screen.getByRole("button", { name: "Prompt Profile" }));
+    const options = screen.getAllByRole("option").map((o) => o.textContent?.trim());
+    expect(options.slice(0, 3)).toEqual(["Universal", "Refinement", "PrimeCN"]);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(screen.queryByRole("button", { name: "Delete profile" })).toBeNull();
+    const reset = screen.getByRole("button", { name: "Reset profile to built-in text" });
+    fireEvent.click(reset);
+    await waitFor(() => expect(deleteProfile).toHaveBeenCalledWith("Universal"));
+    await waitFor(() => expect(useWorkspace.getState().promptText).toBe("Built-in universal"));
   });
 
   it("navigates to Glossary, QA Scan, EPUB Studio, and Manga workspaces", async () => {
@@ -262,6 +293,38 @@ describe("Phase 3 Workspaces (Translate, Library, Command Palette)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Poll All Configured" }));
     await waitFor(() => expect(pollModels).toHaveBeenCalled());
+  });
+
+  it("sizes the Model Picker modal to the window, with its own scrolling parts", async () => {
+    const { api } = makeFakeApi();
+    await useSettings.getState().init(api);
+    await useWorkspace.getState().initWorkspace(api);
+
+    render(<AppShell />);
+    fireEvent.click(screen.getByText("gemini-2.5-pro"));
+    const panel = screen.getByRole("dialog", { name: "Provider, API Key & Model Setup" });
+    // The panel follows the window (tokens.css), not fixed pixels: a capped width and height, flex column.
+    expect(panel.className).toContain("modal-panel");
+    expect(panel.className).toContain("modal-fill");
+    expect(panel.style.getPropertyValue("--modal-max-w")).toBe("740px");
+    expect(tokensCss).toMatch(/\.modal-panel \{[^}]*max-height: calc\(100vh - 2 \* var\(--modal-margin\)\)/);
+    expect(tokensCss).toMatch(/\.modal-panel \{[^}]*max-width: min\(var\(--modal-max-w, 640px\), calc\(100vw - 2 \* var\(--modal-margin\)\)\)/);
+    expect(tokensCss).toMatch(/\.modal-panel\.modal-fill \{[^}]*height: min\(var\(--modal-max-h, 760px\), calc\(100vh - 2 \* var\(--modal-margin\)\)\)/);
+
+    // The provider chips and the model list scroll on their own; no fixed pixel height on the list.
+    const list = screen.getByTestId("model-list");
+    expect(list.className).toContain("overflow-y-auto");
+    expect(list.className).toContain("flex-1");
+    expect(list.className).toContain("min-h-[160px]");
+    expect(list.className).not.toContain("h-[240px]");
+    expect(screen.getByTestId("provider-chips").className).toContain("overflow-y-auto");
+
+    // The manual model ID row sits outside the scrolling body, so it always stays visible.
+    const body = screen.getByTestId("model-picker-body");
+    const manual = screen.getByTestId("manual-model-row");
+    expect(body.contains(manual)).toBe(false);
+    expect(panel.contains(manual)).toBe(true);
+    expect(manual.className).toContain("shrink-0");
   });
 
   it("switches auto_glossary_mode to Minimal via portaled SelectDropdown inside Glossary popover", async () => {

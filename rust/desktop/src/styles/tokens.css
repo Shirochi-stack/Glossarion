@@ -175,6 +175,38 @@ textarea {
   box-shadow: var(--card-shadow);
 }
 
+/* Dialogs (components/Modal.tsx) always fit the window: the panel is at most --modal-max-w wide and the
+   window height minus a margin; it is a flex column, so a part marked min-h-0 + overflow-y-auto scrolls
+   while the header and footer stay visible. .modal-fill gives it a fixed height (--modal-max-h, capped
+   by the window) so a list inside can take all the free space. */
+.modal-overlay {
+  --modal-margin: clamp(8px, 3vmin, 24px);
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--modal-margin);
+}
+.modal-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
+  max-width: min(var(--modal-max-w, 640px), calc(100vw - 2 * var(--modal-margin)));
+  max-height: calc(100vh - 2 * var(--modal-margin));
+  max-height: calc(100dvh - 2 * var(--modal-margin));
+  overflow: hidden;
+}
+.modal-panel.modal-scroll {
+  overflow-y: auto;
+}
+.modal-panel.modal-fill {
+  height: min(var(--modal-max-h, 760px), calc(100vh - 2 * var(--modal-margin)));
+  height: min(var(--modal-max-h, 760px), calc(100dvh - 2 * var(--modal-margin)));
+}
+
 /* Logseq-inspired recessed keycaps, grouped shortcut pills, and command icon chips */
 .gl-kbd {
   display: inline-flex;

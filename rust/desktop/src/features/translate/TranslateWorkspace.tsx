@@ -4,7 +4,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle, ArrowRight, BarChart3, BookOpen, Brain, Check, CheckCircle2, ChevronDown, ChevronUp,
   Clock, Copy, Cpu, Download, FastForward, FileText, FolderOpen, Layers, MessageSquare, Minus,
-  MoreHorizontal, OctagonX, Package, Play, Plug, Plus, RefreshCw, Save, Search, Send, Settings,
+  MoreHorizontal, OctagonX, Package, Play, Plug, Plus, RefreshCw, RotateCcw, Save, Search, Send, Settings,
   SlidersHorizontal, Sparkles, Square, Target, Thermometer, Trash2, Wrench, XCircle,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -14,6 +14,7 @@ import { pickGlossaryFile, revealPath } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
+import { Modal } from "../../components/Modal";
 
 type PillKey = "lang" | "chunk" | "context" | "glossary" | "temp" | "multipass" | "batch" | "run_menu" | "run_opts" | "log_menu" | null;
 
@@ -1124,6 +1125,19 @@ export function TranslateWorkspace() {
               >
                 <Plus size={12} /> New Profile
               </button>
+              {activeProfile && currentProfileItem && currentProfileItem.protected && (
+                // Built-in profiles can't be deleted: "Delete" resets them to the built-in text.
+                <button
+                  type="button"
+                  aria-label="Reset profile to built-in text"
+                  title={currentProfileItem.modified ? "Reset to the built-in text" : "Built-in text (unchanged)"}
+                  disabled={currentProfileItem.modified === false}
+                  onClick={() => void deleteProfile(activeProfile)}
+                  className="flex items-center gap-1 rounded-[7px] border border-hairline bg-field px-2.5 py-1.5 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40 disabled:hover:bg-field"
+                >
+                  <RotateCcw size={12} /> Reset
+                </button>
+              )}
               {activeProfile && currentProfileItem && !currentProfileItem.protected && (
                 <button
                   type="button"
@@ -1813,14 +1827,16 @@ export function TranslateWorkspace() {
 
       {/* Full Model Selector & Provider Polling Modal */}
       {modelModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-sm"
-          onMouseDown={(e) => e.target === e.currentTarget && setModelModalOpen(false)}
+        <Modal
+          label="Provider, API Key & Model Setup"
+          onClose={() => setModelModalOpen(false)}
+          maxWidth={740}
+          maxHeight={780}
+          fill
+          className="relative rounded-[14px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]"
         >
-          <div className="relative w-full max-w-[740px] rounded-[14px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
-            <ModelPickerPanel compact onPicked={() => setModelModalOpen(false)} onOpenKeys={openKeysSettings} />
-          </div>
-        </div>
+          <ModelPickerPanel compact fitParent onPicked={() => setModelModalOpen(false)} onOpenKeys={openKeysSettings} />
+        </Modal>
       )}
     </div>
   );
