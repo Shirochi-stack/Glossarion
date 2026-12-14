@@ -745,9 +745,7 @@ impl JobEngine {
         }
 
         let translate_only = options.mode.eq_ignore_ascii_case("translate_only");
-        let auto_glossary_mode = self
-            .config
-            .get_str("auto_glossary_mode")
+        let auto_glossary_mode = glossarion_core::glossary_rules::auto_glossary_mode(&self.config)
             .unwrap_or_else(|| "off".into())
             .trim()
             .to_ascii_lowercase();
@@ -3430,9 +3428,7 @@ impl JobEngine {
                 .await
                 .map(|_| ())
             } else {
-                let mode = engine
-                    .config
-                    .get_str("auto_glossary_mode")
+                let mode = glossarion_core::glossary_rules::auto_glossary_mode(&engine.config)
                     .filter(|m| matches!(m.as_str(), "minimal" | "balanced" | "full"))
                     .unwrap_or_else(|| "balanced".into());
                 let summary_g = run_glossary_extraction(

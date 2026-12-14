@@ -1032,19 +1032,22 @@ fn preset_bias(input: &BanInput<'_>) -> Map<String, Value> {
             vec![plain.to_string()]
         }
     };
-    let flag = |plain: &str| -> bool {
-        let keys = key(plain);
-        let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-        cfg.get_bool_any(&refs, false)
+    // The glossary stage reads its own switches first (Glossary settings' anti-duplicate tab).
+    let flag = |glossary_key: &str, plain: &str| -> bool {
+        if glossary {
+            cfg.get_bool_any(&[glossary_key, plain], false)
+        } else {
+            cfg.get_bool_any(&[plain], false)
+        }
     };
-    if !flag("logit_bias_enabled") {
+    if !flag("glossary_logit_bias_enabled", "logit_bias_enabled") {
         return out;
     }
     let mut words: Vec<&str> = Vec::new();
-    if flag("bias_common_words") {
+    if flag("glossary_bias_common_words", "bias_common_words") {
         words.extend(["the", "and", "said"]);
     }
-    if flag("bias_repetitive_phrases") {
+    if flag("glossary_bias_repetitive_phrases", "bias_repetitive_phrases") {
         words.extend([
             "suddenly", "instantly", "immediately", "slightly", "faintly", "indeed", "however",
             "actually", "really", "very",

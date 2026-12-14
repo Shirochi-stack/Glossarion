@@ -565,6 +565,55 @@ pub fn build_context_rotators(
     }
 }
 
+/// The saved payload's `anti_duplicate` record for a glossary request, as Glossarion writes it:
+/// the section, whether the Glossary anti-duplicate switch is on and, when it is, the glossary
+/// anti-duplicate settings changed from their defaults (Candidate Count and Custom Stop Sequences
+/// included: they are recorded, not sent). Null for other stages.
+pub fn glossary_anti_duplicate_snapshot(cfg: &ConfigStore, stage: &str, enabled: bool) -> Value {
+    if stage != "glossary" {
+        return Value::Null;
+    }
+    let mut snap = json!({ "section": "glossary", "enabled": enabled });
+    if !enabled {
+        return snap;
+    }
+    const FIELDS: &[(&str, &str, &str)] = &[
+        ("top_p", "glossary_top_p", "1.0"),
+        ("min_p", "glossary_min_p", "0.0"),
+        ("top_k", "glossary_top_k", "0"),
+        ("frequency_penalty", "glossary_frequency_penalty", "0.0"),
+        ("presence_penalty", "glossary_presence_penalty", "0.0"),
+        ("repetition_penalty", "glossary_repetition_penalty", "1.0"),
+        ("candidate_count", "glossary_candidate_count", "1"),
+        ("custom_stop_sequences", "glossary_custom_stop_sequences", ""),
+        ("logit_bias_enabled", "glossary_logit_bias_enabled", "0"),
+    ];
+    let mut settings = serde_json::Map::new();
+    for (name, key, default) in FIELDS {
+        let Some(v) = cfg.get(key).ok().flatten() else {
+            continue;
+        };
+        let text = match &v {
+            Value::Bool(b) => (if *b { "1" } else { "0" }).to_string(),
+            Value::String(s) => s.clone(),
+            Value::Null => continue,
+            other => other.to_string(),
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let changed = match (text.trim().parse::<f64>(), default.parse::<f64>()) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => text != *default,
+        };
+        if changed {
+            settings.insert((*name).to_string(), Value::String(text));
+        }
+    }
+    snap["settings"] = Value::Object(settings);
+    snap
+}
+
 pub fn is_fatal_auth_error(msg: &str) -> bool {
     let lc = msg.to_ascii_lowercase();
     lc.contains("401")
@@ -1377,6 +1426,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                         "system_prompt": req.system_prompt,
                         "messages": req.messages,
                         "response": resp_val,
+                        "anti_duplicate": glossary_anti_duplicate_snapshot(ctx.config, ctx.stage, anti_dup_enabled),
                     }),
                 );
             }
@@ -1777,6 +1827,24 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glossary_payload_records_changed_anti_duplicate_settings() {
+        let cfg = ConfigStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
+        let mut m = serde_json::Map::new();
+        m.insert("glossary_candidate_count".into(), json!(3));
+        m.insert("glossary_custom_stop_sequences".into(), json!("END"));
+        m.insert("glossary_top_k".into(), json!(0));
+        cfg.patch(&m).unwrap();
+        assert_eq!(glossary_anti_duplicate_snapshot(&cfg, "translation", true), Value::Null);
+        let off = glossary_anti_duplicate_snapshot(&cfg, "glossary", false);
+        assert_eq!(off, json!({"section": "glossary", "enabled": false}));
+        let on = glossary_anti_duplicate_snapshot(&cfg, "glossary", true);
+        assert_eq!(
+            on["settings"],
+            json!({"candidate_count": "3", "custom_stop_sequences": "END"})
+        );
+    }
 
     #[test]
     fn served_model_spec_follows_an_authgem_swap_only() {

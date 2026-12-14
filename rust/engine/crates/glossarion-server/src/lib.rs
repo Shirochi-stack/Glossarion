@@ -187,7 +187,7 @@ impl AppState {
                 }
             }
         }
-        let glossary = GlossaryStore::new(db.clone());
+        let glossary = GlossaryStore::new(db.clone()).with_logs_dir(paths.logs_dir.clone());
         let progress = ProgressStore::new(db.clone());
         let providers = Arc::new(Mutex::new(ProviderRegistry::load(&paths.providers_dir)?));
         let jobs = JobEngine::new(
@@ -2516,6 +2516,12 @@ async fn delete_glossary_entries(
             all_ids.push(parsed);
         }
     }
+    if let Some(ref dir) = out_dir {
+        if !all_ids.is_empty() {
+            let op = format!("before_delete_{}", all_ids.len());
+            let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, &op);
+        }
+    }
     let _ = st.glossary.delete_many(&all_ids);
     let remaining = st.glossary.list(&book_id).map(|v| v.len()).unwrap_or(0);
     if remaining == 0 {
@@ -2571,6 +2577,9 @@ async fn replace_glossary_entries(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
+    if let Some(ref dir) = out_dir {
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_save");
+    }
     match st.glossary.bulk_replace(
         &book_id,
         &body.find,
@@ -2623,6 +2632,9 @@ async fn reset_glossary(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
+    if let (Some(dir), false) = (out_dir.as_deref(), body.progress_only) {
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_clean");
+    }
     match st
         .glossary
         .clear_book_glossary(&book_id, out_dir.as_deref(), body.progress_only)
@@ -2667,6 +2679,9 @@ async fn deduplicate_glossary(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
+    if let Some(ref dir) = out_dir {
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_remove_dupes");
+    }
     let removed = st.glossary.deduplicate(&book_id).unwrap_or(0);
     if let Some(ref dir) = out_dir {
         let _ = st.glossary.export_book_files(&book_id, dir);
