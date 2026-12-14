@@ -698,6 +698,45 @@ export interface MangaModelInfo {
   installed: boolean;
   size_bytes: number;
   path: string;
+  /** The PySide6 setting value this model is selected by (e.g. "detector_int8.onnx", "aot_onnx", "hayai-ocr"). */
+  variant: string;
+}
+
+/** One choice of a manga option (detector, OCR provider, inpainter ...), from GET /api/manga/options. */
+export interface MangaOptionChoice {
+  value: string;
+  label: string;
+  available: boolean;
+  /** Why the choice cannot be used here (shown when available is false). */
+  reason?: string;
+  /** Model ids this choice needs. */
+  models: string[];
+  /** Bytes still to download for those models (0 = installed or nothing local). */
+  download_bytes: number;
+  description?: string;
+}
+
+export interface MangaOptionsView {
+  /** manga_settings.ocr.detector_type */
+  detector_types: MangaOptionChoice[];
+  /** manga_settings.ocr.rtdetr_onnx_variant */
+  rtdetr_variants: MangaOptionChoice[];
+  /** manga_ocr_provider */
+  ocr_providers: MangaOptionChoice[];
+  /** rapidocr_language */
+  rapidocr_languages: MangaOptionChoice[];
+  /** manga_inpaint_method */
+  inpaint_methods: MangaOptionChoice[];
+  /** manga_local_inpaint_model */
+  local_inpaint_models: MangaOptionChoice[];
+  /** manga_settings.cloud_inpaint_model */
+  cloud_inpaint_models: MangaOptionChoice[];
+  /** Current value of every option key, keyed by the dotted config key. */
+  values: Record<string, unknown>;
+  /** Model ids the current settings need. */
+  required_models: string[];
+  /** Bytes still to download for the current settings (0 = nothing to download). */
+  download_bytes: number;
 }
 
 export interface MangaModelsView {
@@ -1193,6 +1232,11 @@ export class Api {
 
   mangaPages = (folder?: string) =>
     this.request<MangaPagesData>(`/api/manga/pages${folder ? `?folder=${encodeURIComponent(folder)}` : ""}`);
+  /** Pages for an explicit image list (the Manga Studio image panel), in the given order; folder is "". */
+  mangaPagesForFiles = (files: string[]) =>
+    this.request<MangaPagesData>("/api/manga/pages", { method: "POST", body: JSON.stringify({ files }) });
+  /** Detector / OCR / cleaning choices with availability and download sizes, plus the current values. */
+  mangaOptions = () => this.request<MangaOptionsView>("/api/manga/options");
   saveMangaTranslation = (pagePath: string, translation: string) =>
     this.request<{ ok: boolean; translation: string }>("/api/manga/save_translation", {
       method: "POST",

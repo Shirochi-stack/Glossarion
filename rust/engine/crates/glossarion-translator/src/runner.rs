@@ -3739,10 +3739,18 @@ impl JobEngine {
     }
 
     pub fn submit_manga_job(&self, folder: String) -> Result<JobInfo> {
-        let pages = crate::manga::discover_manga_pages(Path::new(&folder))?;
+        self.submit_manga_inputs(vec![folder])
+    }
+
+    /// Translate the pages of several inputs in order (the Manga Studio's image list): image files as
+    /// they are, folders and archives expanded. Each page's output goes to `translated/` beside it.
+    pub fn submit_manga_inputs(&self, inputs: Vec<String>) -> Result<JobInfo> {
+        let pages = crate::manga::discover_manga_inputs(&inputs)?;
+        let folder = inputs.first().cloned().unwrap_or_default();
         if pages.is_empty() {
             return Err(anyhow!(
-                "No manga images (.png/.jpg/.webp) found in {folder}"
+                "No manga images (.png/.jpg/.jpeg/.webp/.bmp/.gif) found in {}",
+                inputs.join(", ")
             ));
         }
         let job_id = Uuid::new_v4().to_string();
@@ -3751,7 +3759,7 @@ impl JobEngine {
             kind: "manga".into(),
             state: "running".into(),
             phase: "Translating Manga".into(),
-            inputs: vec![folder.clone()],
+            inputs: inputs.clone(),
             progress: JobProgress {
                 completed: 0,
                 total: pages.len(),
@@ -3817,7 +3825,8 @@ impl JobEngine {
                     }
                     let name = page.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                     engine.bus.log_stage(&jid, &book_id, "translate", "info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, pages.len()), None);
-                    match crate::manga_pipeline::translate_page(&env, page, &out_dir).await {
+                    let page_out = page.parent().map(|d| d.join("translated")).unwrap_or_else(|| out_dir.clone());
+                    match crate::manga_pipeline::translate_page(&env, page, &page_out).await {
                         Ok(outcome) => {
                             let parsed = outcome.translation;
                             let _ = crate::manga::save_page_translation(

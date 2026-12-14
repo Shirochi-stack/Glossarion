@@ -60,6 +60,20 @@ REMEMBER: Keep the [index] prefix in each JSON key exactly as shown in the input
 /// Python's default for `manga_settings.manual_edit.translate_prompt` (`{language}` placeholder).
 pub const DEFAULT_MANGA_TRANSLATE_PROMPT: &str = "output only the {language} translation of this text:";
 
+/// PySide6's built-in image edit cleaning prompt (`LocalInpainter._custom_image_edit_prompt_templates`).
+pub const DEFAULT_IMAGE_EDIT_PROMPT: &str = "Remove the written text from this image. Redraw only the areas it covered to match their immediate surroundings. Keep speech-bubble outlines, text-box borders, panel frames, other artwork, and image dimensions unchanged. Do not add text. Return only the edited image.";
+
+/// `manga_models.normalize_inpaint_method`: `api` for `api` and for the old `local` +
+/// `custom-image-edit` (or `qwen_image_edit`) pair, else the stored method (`local` when unset).
+pub fn normalize_inpaint_method(method: &str, local_model: &str) -> String {
+    let name = method.trim().to_ascii_lowercase();
+    let name = if name.is_empty() { "local".to_string() } else { name };
+    if name == "local" && matches!(local_model.trim().to_ascii_lowercase().as_str(), "custom-image-edit" | "qwen_image_edit") {
+        return "api".into();
+    }
+    name
+}
+
 /// The OCR answer that means "no text here" (the last rule of the OCR prompt).
 pub const OCR_UNAVAILABLE_MARKER: &str = "[AI RESPONSE UNAVAILABLE]";
 
@@ -94,12 +108,6 @@ pub const PYTHON_ONLY_KEYS: &[&str] = &[
     "manga_settings.ocr.enable_fallback_ocr",
     "manga_settings.ocr.roi_locality_enabled",
     "manga_settings.ocr.rtdetr_max_concurrency",
-    "manga_settings.cloud_inpaint_model",
-    "manga_settings.cloud_custom_version",
-    "manga_settings.cloud_inpaint_prompt",
-    "manga_settings.cloud_negative_prompt",
-    "manga_settings.cloud_inference_steps",
-    "manga_settings.cloud_timeout",
     "manga_settings.rendering.font_scale",
     "manga_settings.tiling.enabled",
     "manga_settings.tiling.tile_size",
@@ -191,8 +199,23 @@ pub struct MangaSettings {
     pub hd_strategy_crop_trigger_size: u32,
     // --- cleaning ---
     pub skip_inpainting: bool,
+    /// `local` | `api` (image edit model) | `cloud` (Replicate) | `hybrid`, normalized like PySide6's
+    /// `manga_models.normalize_inpaint_method`.
     pub inpaint_method: String,
+    /// The local inpainting model (`manga_local_inpaint_model`: aot / aot_onnx / lama / lama_onnx / anime / anime_onnx / ...).
     pub local_inpaint_method: String,
+    pub rapidocr_language: String,
+    pub use_custom_image_edit_endpoint: bool,
+    pub custom_image_edit_endpoint: String,
+    pub custom_image_edit_model: String,
+    pub custom_image_edit_system_prompt: String,
+    pub custom_image_edit_user_prompt: String,
+    pub cloud_inpaint_model: String,
+    pub cloud_custom_version: String,
+    pub cloud_inpaint_prompt: String,
+    pub cloud_negative_prompt: String,
+    pub cloud_inference_steps: u32,
+    pub cloud_timeout_secs: u64,
     pub inpaint_dilation: u32,
     pub inpaint_passes: u32,
     pub mask_dilation: u32,
@@ -289,6 +312,22 @@ impl MangaSettings {
         let empty_bubble_iter = u("manga_settings.empty_bubble_dilation_iterations", 3) as u32;
         let free_text_iter = u("manga_settings.free_text_dilation_iterations", 0) as u32;
 
+        // PySide6 stores the cleaning choice at the top level (`manga_inpaint_method` /
+        // `manga_local_inpaint_model`) and mirrors it under `manga_settings.inpainting`.
+        let local_model = cfg
+            .get_str("manga_local_inpaint_model")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cfg.get_str("manga_settings.inpainting.local_method").filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "anime_onnx".into())
+            .trim()
+            .to_ascii_lowercase();
+        let raw_method = cfg
+            .get_str("manga_inpaint_method")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cfg.get_str("manga_settings.inpainting.method").filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "local".into());
+        let inpaint_method = normalize_inpaint_method(&raw_method, &local_model);
+
         // Python's tab: bubble detection runs when the RT-DETR detector is the chosen detector.
         let detector_type = str_or(cfg, "manga_settings.ocr.detector_type", "rtdetr_onnx");
         let auto_max = u("manga_settings.rendering.auto_max_size", 0) as u32;
@@ -303,7 +342,13 @@ impl MangaSettings {
 
         MangaSettings {
             target_language: str_or(cfg, "output_language", "English"),
-            ocr_provider: str_or(cfg, "manga_ocr_provider", "custom-api"),
+            ocr_provider: cfg
+                .get_str("manga_ocr_provider")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| cfg.get_str("ocr_provider").filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| "custom-api".into())
+                .trim()
+                .to_string(),
             ocr_prompt: text_or_default(cfg, "manga_ocr_prompt", DEFAULT_MANGA_OCR_PROMPT),
             full_page_context_prompt: text_or_default(
                 cfg,
@@ -385,9 +430,23 @@ impl MangaSettings {
             hd_strategy_crop_trigger_size: u("manga_settings.advanced.hd_strategy_crop_trigger_size", 1024) as u32,
 
             skip_inpainting: b("manga_skip_inpainting", false),
-            inpaint_method: str_or(cfg, "manga_settings.inpainting.method", "local").to_ascii_lowercase(),
-            local_inpaint_method: str_or(cfg, "manga_settings.inpainting.local_method", "anime")
-                .to_ascii_lowercase(),
+            inpaint_method,
+            local_inpaint_method: local_model,
+            rapidocr_language: str_or(cfg, "rapidocr_language", "auto").trim().to_ascii_lowercase(),
+            use_custom_image_edit_endpoint: b("use_custom_image_edit_endpoint", false),
+            custom_image_edit_endpoint: str_or(cfg, "custom_image_edit_endpoint", "").trim().to_string(),
+            custom_image_edit_model: str_or(cfg, "custom_image_edit_model", "").trim().to_string(),
+            custom_image_edit_system_prompt: {
+                let p = text_or_default(cfg, "custom_image_edit_system_prompt", "");
+                if p.trim().is_empty() { text_or_default(cfg, "custom_image_edit_prompt", DEFAULT_IMAGE_EDIT_PROMPT) } else { p }
+            },
+            custom_image_edit_user_prompt: str_or(cfg, "custom_image_edit_user_prompt", ""),
+            cloud_inpaint_model: str_or(cfg, "manga_settings.cloud_inpaint_model", "ideogram-v2").trim().to_ascii_lowercase(),
+            cloud_custom_version: str_or(cfg, "manga_settings.cloud_custom_version", "").trim().to_string(),
+            cloud_inpaint_prompt: text_or_default(cfg, "manga_settings.cloud_inpaint_prompt", "clean background, smooth surface"),
+            cloud_negative_prompt: text_or_default(cfg, "manga_settings.cloud_negative_prompt", "text, writing, letters"),
+            cloud_inference_steps: u("manga_settings.cloud_inference_steps", 20).clamp(1, 150) as u32,
+            cloud_timeout_secs: u("manga_settings.cloud_timeout", 60).clamp(5, 3600),
             inpaint_dilation: u("manga_inpaint_dilation", 15) as u32,
             inpaint_passes: u("manga_inpaint_passes", 2).clamp(1, 4) as u32,
             mask_dilation: u("manga_settings.mask_dilation", 0) as u32,

@@ -95,7 +95,8 @@ pub fn attach_parity_routes(router: Router<AppState>) -> Router<AppState> {
         // Tools & Manga
         .route("/api/tools/payloads/info", get(payloads_info))
         .route("/api/tools/payloads/summary", post(payloads_summary))
-        .route("/api/manga/pages", get(manga_pages))
+        .route("/api/manga/pages", get(manga_pages).post(manga_pages_for_files))
+        .route("/api/manga/options", get(manga_options))
         .route("/api/manga/image", get(manga_image))
         .route("/api/manga/save_translation", post(manga_save_translation))
         .route("/api/manga/translate_page", post(manga_translate_page))
@@ -1807,29 +1808,69 @@ async fn manga_pages(
     let mut pages = Vec::new();
     if !folder.trim().is_empty() {
         if let Ok(found) = glossarion_translator::manga::discover_manga_pages(Path::new(&folder)) {
-            for p in found {
-                let (tr_opt, bubbles) = glossarion_translator::manga::read_page_translation(&p);
-                let translated = tr_opt.is_some();
-                let translated_image = ["png", "jpg", "webp"].iter().find_map(|ext| {
-                    let stem = p.file_stem()?.to_string_lossy().into_owned();
-                    let dir = p.parent()?.join("translated");
-                    [format!("{stem}.{ext}"), format!("{stem}_translated.{ext}")]
-                        .into_iter()
-                        .map(|n| if n.contains("_translated") { p.with_file_name(&n) } else { dir.join(&n) })
-                        .find(|c| c.is_file())
-                });
-                pages.push(json!({
-                    "translated_image": translated_image.map(|t| t.to_string_lossy().into_owned()),
-                    "name": p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-                    "path": p.to_string_lossy(),
-                    "translation": tr_opt.unwrap_or_default(),
-                    "bubbles": bubbles,
-                    "translated": translated,
-                }));
-            }
+            pages = found.iter().map(|p| manga_page_json(p)).collect();
         }
     }
     Json(json!({ "folder": folder, "pages": pages })).into_response()
+}
+
+fn manga_settings(st: &AppState) -> glossarion_translator::manga_settings::MangaSettings {
+    glossarion_translator::manga_settings::MangaSettings::load(&st.config)
+}
+
+/// One page of the Manga Studio list: its saved translation and translated image, if any.
+fn manga_page_json(p: &Path) -> Value {
+    let (tr_opt, bubbles) = glossarion_translator::manga::read_page_translation(p);
+    let translated = tr_opt.is_some();
+    let translated_image = ["png", "jpg", "webp"].iter().find_map(|ext| {
+        let stem = p.file_stem()?.to_string_lossy().into_owned();
+        let dir = p.parent()?.join("translated");
+        [format!("{stem}.{ext}"), format!("{stem}_translated.{ext}")]
+            .into_iter()
+            .map(|n| if n.contains("_translated") { p.with_file_name(&n) } else { dir.join(&n) })
+            .find(|c| c.is_file())
+    });
+    json!({
+        "translated_image": translated_image.map(|t| t.to_string_lossy().into_owned()),
+        "name": p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        "path": p.to_string_lossy(),
+        "translation": tr_opt.unwrap_or_default(),
+        "bubbles": bubbles,
+        "translated": translated,
+    })
+}
+
+/// `POST /api/manga/pages {"files": [...]}`: the pages of the Manga Studio's image list, in its order
+/// (image files as they are, folders and archives expanded).
+async fn manga_pages_for_files(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let files: Vec<String> = body
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    match glossarion_translator::manga::discover_manga_inputs(&files) {
+        Ok(found) => {
+            let pages: Vec<Value> = found.iter().map(|p| manga_page_json(p)).collect();
+            Json(json!({ "folder": "", "pages": pages })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// `GET /api/manga/options`: the Manga Options panel's choices, what each needs, and the current values.
+async fn manga_options(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let s = manga_settings(&st);
+    Json(glossarion_translator::manga_options::options_view(&st.paths.data_dir, &st.config, &s)).into_response()
 }
 
 async fn manga_save_translation(
@@ -1902,6 +1943,8 @@ async fn manga_image(
         "png" => "image/png",
         "webp" => "image/webp",
         "jpg" | "jpeg" => "image/jpeg",
+        "bmp" => "image/bmp",
+        "gif" => "image/gif",
         _ => return err_resp(StatusCode::BAD_REQUEST, "Unsupported image format"),
     };
     match std::fs::read(path) {
@@ -1956,15 +1999,15 @@ async fn manga_deps_status(State(st): State<AppState>, headers: HeaderMap) -> Re
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    Json(glossarion_translator::manga_deps::status(&st.paths.data_dir)).into_response()
+    Json(glossarion_translator::manga_deps::status(&st.paths.data_dir, &manga_settings(&st))).into_response()
 }
 
 async fn manga_deps_download(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    glossarion_translator::manga_deps::start_install(&st.paths.data_dir);
-    Json(glossarion_translator::manga_deps::status(&st.paths.data_dir)).into_response()
+    glossarion_translator::manga_deps::start_install(&st.paths.data_dir, &manga_settings(&st));
+    Json(glossarion_translator::manga_deps::status(&st.paths.data_dir, &manga_settings(&st))).into_response()
 }
 
 async fn manga_deps_cancel(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -1972,7 +2015,7 @@ async fn manga_deps_cancel(State(st): State<AppState>, headers: HeaderMap) -> Re
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
     glossarion_translator::manga_deps::cancel_install(&st.paths.data_dir);
-    Json(glossarion_translator::manga_deps::status(&st.paths.data_dir)).into_response()
+    Json(glossarion_translator::manga_deps::status(&st.paths.data_dir, &manga_settings(&st))).into_response()
 }
 
 async fn manga_models_delete(

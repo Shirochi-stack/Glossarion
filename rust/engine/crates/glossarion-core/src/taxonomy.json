@@ -13190,12 +13190,16 @@
                   "RT-DETR (ONNX)"
                 ],
                 [
-                  "ctd",
-                  "Comic Text Detector"
+                  "rtdetr",
+                  "RT-DETR (runs the ONNX export here)"
                 ],
                 [
                   "yolo",
-                  "YOLO"
+                  "YOLOv8 (needs PyTorch, not available)"
+                ],
+                [
+                  "custom",
+                  "Custom model (.onnx)"
                 ]
               ],
               "min": null,
@@ -14080,19 +14084,31 @@
               "type": "choice",
               "widget": "choice",
               "managed_by": "",
-              "default": "anime",
+              "default": "anime_onnx",
               "choices": [
                 [
+                  "anime_onnx",
+                  "anime_onnx (LaMa for manga)"
+                ],
+                [
+                  "aot_onnx",
+                  "aot_onnx (fast, light)"
+                ],
+                [
+                  "lama_onnx",
+                  "lama_onnx (LaMa 512 x 512)"
+                ],
+                [
                   "anime",
-                  "Anime"
+                  "anime (runs anime_onnx here)"
+                ],
+                [
+                  "aot",
+                  "aot (runs aot_onnx here)"
                 ],
                 [
                   "lama",
-                  "LaMa"
-                ],
-                [
-                  "opencv",
-                  "OpenCV"
+                  "lama (runs lama_onnx here)"
                 ]
               ],
               "min": null,
@@ -15903,13 +15919,26 @@
             },
             {
               "key": "manga_settings.ocr.rtdetr_onnx_variant",
-              "label": "RT-DETR Onnx Variant",
-              "tooltip": "",
-              "type": "str",
-              "widget": "str",
+              "label": "RT-DETR ONNX Export",
+              "tooltip": "Which RT-DETR ONNX export to download and run. INT8 and V4 Small INT8 are smaller, faster exports from the same Hugging Face repo.",
+              "type": "choice",
+              "widget": "choice",
               "managed_by": "",
               "default": "detector.onnx",
-              "choices": null,
+              "choices": [
+                [
+                  "detector.onnx",
+                  "Full (detector.onnx, 168 MB)"
+                ],
+                [
+                  "detector_int8.onnx",
+                  "INT8 (detector_int8.onnx, 43.8 MB)"
+                ],
+                [
+                  "detector-v4-s_int8.onnx",
+                  "V4 Small INT8 (detector-v4-s_int8.onnx, 11.1 MB)"
+                ]
+              ],
               "min": null,
               "max": null,
               "category": "extraction",

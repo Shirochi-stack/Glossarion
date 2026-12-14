@@ -1,0 +1,528 @@
+//! Which local models the chosen manga settings use, and the option lists of the Manga Studio's
+//! "Manga Options" panel with what each choice needs (or why it is not available in Glossarion Rust).
+//!
+//! The values are PySide6's: `manga_settings.ocr.detector_type` / `rtdetr_onnx_variant`,
+//! `manga_ocr_provider` (+ `rapidocr_language`), `manga_inpaint_method` / `manga_local_inpaint_model`
+//! and `manga_settings.cloud_inpaint_model`. Nothing here downloads; `manga_deps` downloads exactly
+//! [`required_models`] after the user agrees.
+
+use crate::manga::{model_download_bytes, model_spec};
+use crate::manga_settings::MangaSettings;
+use glossarion_core::config::ConfigStore;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::path::Path;
+
+/// The RT-DETR ONNX exports PySide6 offers (`rtdetr_onnx_variant` value -> catalog id).
+pub const RTDETR_VARIANTS: &[(&str, &str)] = &[
+    ("detector.onnx", "rtdetr"),
+    ("detector_int8.onnx", "rtdetr_int8"),
+    ("detector-v4-s_int8.onnx", "rtdetr_v4_s_int8"),
+];
+
+/// The catalog id of an `rtdetr_onnx_variant` value. Like PySide6's bubble detector, an unknown file
+/// name falls back to the full `detector.onnx`.
+pub fn detector_model_for_variant(variant: &str) -> &'static str {
+    let name = variant.trim().rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+    RTDETR_VARIANTS
+        .iter()
+        .find(|(v, _)| *v == name)
+        .map(|(_, id)| *id)
+        .unwrap_or("rtdetr")
+}
+
+/// The catalog model a local inpainting model value runs. PySide6's PyTorch JIT models (`aot`,
+/// `lama`, `anime`) run their ONNX export here; models with no ONNX export return `None`.
+pub fn inpaint_model_for(local_model: &str) -> Option<&'static str> {
+    match local_model.trim().to_ascii_lowercase().as_str() {
+        "aot" | "aot_onnx" => Some("aot_onnx"),
+        "lama" | "lama_onnx" | "lama_official" | "carve" => Some("lama_onnx"),
+        "anime" | "anime_onnx" | "manga" | "" => Some("anime_onnx"),
+        _ => None,
+    }
+}
+
+/// The RapidOCR model sets a run loads (`manga_models.rapidocr_model_sets`): `manga` / `korean` as
+/// picked; for `auto` the OCR language hints decide (Korean only -> korean, ja/zh only -> manga,
+/// both -> manga with the Korean reader for the lines it reads better). `builtin` (the models the
+/// rapidocr Python package ships) is not downloadable here and reads as `auto`.
+pub fn rapidocr_sets(language: &str, hints: &[String]) -> Vec<&'static str> {
+    match language.trim().to_ascii_lowercase().as_str() {
+        "manga" => return vec!["manga"],
+        "korean" => return vec!["korean"],
+        _ => {}
+    }
+    let hints: Vec<String> = hints.iter().map(|h| h.trim().to_ascii_lowercase().chars().take(2).collect()).collect();
+    let korean = hints.iter().any(|h| h == "ko");
+    let other = hints.iter().any(|h| h != "ko") || !korean;
+    let mut out = Vec::new();
+    if other {
+        out.push("manga");
+    }
+    if korean {
+        out.push("korean");
+    }
+    out
+}
+
+/// Catalog ids of the RapidOCR models for the settings (detector first, then the readers).
+pub fn rapidocr_models(s: &MangaSettings) -> Vec<&'static str> {
+    let mut out = vec!["ppocr_manga_det"];
+    for set in rapidocr_sets(&s.rapidocr_language, &s.language_hints) {
+        out.push(if set == "korean" { "ppocr_korean_rec" } else { "ppocr_manga_rec" });
+    }
+    out
+}
+
+/// The detector model the settings use: `None` with bubble detection off, a YOLO detector (no ONNX
+/// export) or a custom model file.
+pub fn detector_model(s: &MangaSettings) -> Option<&'static str> {
+    if !s.bubble_detection_enabled {
+        return None;
+    }
+    match s.detector_type.trim().to_ascii_lowercase().as_str() {
+        "rtdetr_onnx" | "rtdetr" | "" => Some(detector_model_for_variant(&s.rtdetr_onnx_variant)),
+        _ => None,
+    }
+}
+
+/// True when the settings point at the user's own detector file.
+pub fn custom_detector(s: &MangaSettings) -> bool {
+    s.bubble_detection_enabled
+        && s.detector_type.trim().eq_ignore_ascii_case("custom")
+        && !s.bubble_model_path.trim().is_empty()
+}
+
+/// The OCR models of the chosen provider (none for the cloud and vision-model providers).
+pub fn ocr_models(s: &MangaSettings) -> Vec<&'static str> {
+    match s.ocr_provider.trim().to_ascii_lowercase().as_str() {
+        "manga-ocr" => vec!["manga_ocr_onnx"],
+        "hayai-ocr" => vec!["hayai_ocr"],
+        "rapidocr" => rapidocr_models(s),
+        _ => Vec::new(),
+    }
+}
+
+/// True when the cleaning step runs a local inpainting model.
+pub fn uses_local_inpainting(s: &MangaSettings) -> bool {
+    !s.skip_inpainting && matches!(s.inpaint_method.as_str(), "local" | "hybrid")
+}
+
+/// The local inpainting model the settings use (`None` when cleaning is skipped or runs through an
+/// image edit model / Replicate).
+pub fn inpaint_model(s: &MangaSettings) -> Option<&'static str> {
+    if !uses_local_inpainting(s) {
+        return None;
+    }
+    inpaint_model_for(&s.local_inpaint_method)
+}
+
+/// Every local model the settings use, in pipeline order, without duplicates.
+pub fn required_models(s: &MangaSettings) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let mut push = |id: &'static str| {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    };
+    if let Some(d) = detector_model(s) {
+        push(d);
+    }
+    for m in ocr_models(s) {
+        push(m);
+    }
+    if let Some(i) = inpaint_model(s) {
+        push(i);
+    }
+    out
+}
+
+/// True when the settings need ONNX Runtime (a local model or the user's own detector file).
+pub fn needs_runtime(s: &MangaSettings) -> bool {
+    !required_models(s).is_empty() || custom_detector(s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The options panel
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OptionChoice {
+    pub value: String,
+    pub label: String,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub models: Vec<String>,
+    /// Bytes still to download for this choice's models (0 when installed or none needed).
+    pub download_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+fn choice(data_dir: &Path, value: &str, label: &str, models: &[&str], description: Option<&str>) -> OptionChoice {
+    OptionChoice {
+        value: value.into(),
+        label: label.into(),
+        available: true,
+        reason: None,
+        models: models.iter().map(|m| m.to_string()).collect(),
+        download_bytes: models.iter().map(|m| model_download_bytes(data_dir, m)).sum(),
+        description: description.map(String::from),
+    }
+}
+
+fn unavailable(value: &str, label: &str, reason: &str) -> OptionChoice {
+    OptionChoice {
+        value: value.into(),
+        label: label.into(),
+        available: false,
+        reason: Some(reason.into()),
+        models: Vec::new(),
+        download_bytes: 0,
+        description: None,
+    }
+}
+
+fn mb(id: &str) -> String {
+    let bytes = model_spec(id).map(|s| s.total_bytes()).unwrap_or(0);
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 100.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
+/// Why the PyTorch-only options are not in Glossarion Rust (also in rust/KNOWN_GAPS.md).
+pub const YOLO_REASON: &str = "Needs PyTorch (ultralytics .pt files); the model author publishes no ONNX export.";
+pub const QWEN2VL_REASON: &str = "Runs Qwen2-VL on PyTorch (transformers); no ONNX pipeline here. Use custom-api with a Qwen-VL model (for example through Ollama) instead.";
+pub const EASYOCR_REASON: &str = "Needs PyTorch; only unofficial, unverified ONNX exports exist.";
+pub const DOCTR_REASON: &str = "Needs PyTorch or TensorFlow; the OnnxTR exports exist but their detection + recognition pipeline is not ported yet.";
+pub const MAT_REASON: &str = "Needs PyTorch (manual MAT checkpoint); no ONNX export.";
+pub const SD_REASON: &str = "Needs PyTorch (diffusers) and 4-8 GB of VRAM; no ONNX export. Use API (image edit model) instead.";
+pub const OLLAMA_REASON: &str = "Ollama has no image output (inpainting) API. Use API (image edit model) instead.";
+pub const RAPID_BUILTIN_REASON: &str = "The models bundled in the rapidocr Python package; choose manga or korean.";
+
+/// The config keys the options panel edits, reported back as `values`.
+pub const OPTION_KEYS: &[&str] = &[
+    "manga_settings.ocr.bubble_detection_enabled",
+    "manga_settings.ocr.detector_type",
+    "manga_settings.ocr.rtdetr_onnx_variant",
+    "manga_settings.ocr.bubble_model_path",
+    "manga_ocr_provider",
+    "rapidocr_language",
+    "google_vision_credentials",
+    "azure_vision_key",
+    "azure_vision_endpoint",
+    "azure_document_intelligence_key",
+    "azure_document_intelligence_endpoint",
+    "manga_skip_inpainting",
+    "manga_inpaint_method",
+    "manga_local_inpaint_model",
+    "use_custom_image_edit_endpoint",
+    "custom_image_edit_endpoint",
+    "custom_image_edit_model",
+    "custom_image_edit_system_prompt",
+    "replicate_api_key",
+    "manga_settings.cloud_inpaint_model",
+    "manga_settings.cloud_custom_version",
+    "manga_settings.cloud_inpaint_prompt",
+    "manga_settings.cloud_timeout",
+];
+
+const SECRET_KEYS: &[&str] = &["azure_vision_key", "azure_document_intelligence_key", "replicate_api_key"];
+
+fn mask_secret(v: &str) -> String {
+    if v.is_empty() {
+        return String::new();
+    }
+    let tail: String = v.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("••••{tail}")
+}
+
+/// The effective value of every option key (the loaded settings, so defaults show too).
+pub fn option_values(cfg: &ConfigStore, s: &MangaSettings) -> Map<String, Value> {
+    let mut m = Map::new();
+    let mut put = |k: &str, v: Value| {
+        m.insert(k.to_string(), v);
+    };
+    put("manga_settings.ocr.bubble_detection_enabled", Value::Bool(s.bubble_detection_enabled));
+    put("manga_settings.ocr.detector_type", Value::String(s.detector_type.clone()));
+    put("manga_settings.ocr.rtdetr_onnx_variant", Value::String(s.rtdetr_onnx_variant.clone()));
+    put("manga_settings.ocr.bubble_model_path", Value::String(s.bubble_model_path.clone()));
+    put("manga_ocr_provider", Value::String(s.ocr_provider.clone()));
+    put("rapidocr_language", Value::String(s.rapidocr_language.clone()));
+    put("manga_skip_inpainting", Value::Bool(s.skip_inpainting));
+    put("manga_inpaint_method", Value::String(s.inpaint_method.clone()));
+    put("manga_local_inpaint_model", Value::String(s.local_inpaint_method.clone()));
+    put("use_custom_image_edit_endpoint", Value::Bool(s.use_custom_image_edit_endpoint));
+    put("custom_image_edit_endpoint", Value::String(s.custom_image_edit_endpoint.clone()));
+    put("custom_image_edit_model", Value::String(s.custom_image_edit_model.clone()));
+    put("custom_image_edit_system_prompt", Value::String(s.custom_image_edit_system_prompt.clone()));
+    put("manga_settings.cloud_inpaint_model", Value::String(s.cloud_inpaint_model.clone()));
+    put("manga_settings.cloud_custom_version", Value::String(s.cloud_custom_version.clone()));
+    put("manga_settings.cloud_inpaint_prompt", Value::String(s.cloud_inpaint_prompt.clone()));
+    put("manga_settings.cloud_timeout", Value::from(s.cloud_timeout_secs));
+    for k in ["google_vision_credentials", "azure_vision_endpoint", "azure_document_intelligence_endpoint"] {
+        put(k, Value::String(cfg.get_str(k).unwrap_or_default()));
+    }
+    for k in SECRET_KEYS {
+        put(k, Value::String(mask_secret(&cfg.get_str(k).unwrap_or_default())));
+    }
+    m
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OptionsView {
+    pub detector_types: Vec<OptionChoice>,
+    pub rtdetr_variants: Vec<OptionChoice>,
+    pub ocr_providers: Vec<OptionChoice>,
+    pub rapidocr_languages: Vec<OptionChoice>,
+    pub inpaint_methods: Vec<OptionChoice>,
+    pub local_inpaint_models: Vec<OptionChoice>,
+    pub cloud_inpaint_models: Vec<OptionChoice>,
+    pub values: Map<String, Value>,
+    pub required_models: Vec<String>,
+    pub download_bytes: u64,
+}
+
+pub fn options_view(data_dir: &Path, cfg: &ConfigStore, s: &MangaSettings) -> OptionsView {
+    let variant_model = detector_model_for_variant(&s.rtdetr_onnx_variant);
+    let d = data_dir;
+    let detector_types = vec![
+        choice(d, "rtdetr_onnx", "RT-DETR (ONNX)", &[variant_model], Some("Comic text and bubble detector on ONNX Runtime (PySide6 default).")),
+        choice(
+            d,
+            "rtdetr",
+            "RT-DETR",
+            &[variant_model],
+            Some("PySide6 runs these weights on PyTorch; Glossarion Rust runs the same model's ONNX export."),
+        ),
+        unavailable("yolo", "YOLOv8 (speech / text / manga)", YOLO_REASON),
+        choice(d, "custom", "Custom model (.onnx)", &[], Some("Your own RT-DETR-compatible ONNX file (bubble model path).")),
+    ];
+    let rtdetr_variants = vec![
+        choice(d, "detector.onnx", &format!("Full (detector.onnx, {})", mb("rtdetr")), &["rtdetr"], Some("Most conservative; PySide6 default.")),
+        choice(d, "detector_int8.onnx", &format!("INT8 (detector_int8.onnx, {})", mb("rtdetr_int8")), &["rtdetr_int8"], Some("Quantized: smaller and faster.")),
+        choice(
+            d,
+            "detector-v4-s_int8.onnx",
+            &format!("V4 Small INT8 (detector-v4-s_int8.onnx, {})", mb("rtdetr_v4_s_int8")),
+            &["rtdetr_v4_s_int8"],
+            Some("Smallest and fastest."),
+        ),
+    ];
+    let rapid = rapidocr_models(s);
+    let ocr_providers = vec![
+        choice(d, "custom-api", "Your own key (vision model)", &[], Some("Reads each bubble with your main model or key pool.")),
+        choice(d, "google", "Google Cloud Vision", &[], Some("Needs a Google service-account JSON file.")),
+        choice(d, "azure", "Azure Computer Vision", &[], Some("Needs an Azure key and endpoint.")),
+        choice(d, "azure-document-intelligence", "Azure Document Intelligence", &[], Some("Successor to Azure AI Vision; needs a key and endpoint.")),
+        choice(d, "rapidocr", "RapidOCR (fast & local)", &rapid, Some("PP-OCR manga / Korean models on ONNX Runtime.")),
+        choice(d, "manga-ocr", "Manga OCR (Japanese)", &["manga_ocr_onnx"], Some("ONNX export of manga-ocr (PySide6 runs it on PyTorch).")),
+        choice(d, "hayai-ocr", "Hayai OCR (CJK, local)", &["hayai_ocr"], Some("Japanese / Chinese / Korean / English bubble OCR on ONNX Runtime.")),
+        unavailable("Qwen2-VL", "Qwen2-VL (Korean)", QWEN2VL_REASON),
+        unavailable("easyocr", "EasyOCR (multi-language)", EASYOCR_REASON),
+        unavailable("doctr", "DocTR", DOCTR_REASON),
+    ];
+    let rapidocr_languages = vec![
+        choice(d, "auto", "Auto (from the OCR language hints)", &rapid_for(s, "auto"), None),
+        choice(d, "manga", "Japanese / Chinese manga", &["ppocr_manga_det", "ppocr_manga_rec"], None),
+        choice(d, "korean", "Korean", &["ppocr_manga_det", "ppocr_korean_rec"], None),
+        unavailable("builtin", "Built-in (rapidocr package)", RAPID_BUILTIN_REASON),
+    ];
+    let local = inpaint_model_for(&s.local_inpaint_method).map(|m| vec![m]).unwrap_or_default();
+    let inpaint_methods = vec![
+        choice(d, "local", "Local (light-weight)", &local, Some("Runs a local inpainting model (AOT / LaMa) on ONNX Runtime.")),
+        choice(
+            d,
+            "api",
+            "API (image edit model, recommended)",
+            &[],
+            Some("Cleans the text with an image edit model: the custom image edit endpoint, else the Image Gen / Edit key pool, else your main model. No local download."),
+        ),
+        choice(d, "cloud", "Replicate (cloud, not recommended)", &[], Some("Replicate inpainting with your Replicate API key.")),
+        choice(d, "hybrid", "Hybrid", &local, Some("The local model; Replicate when no local model is installed.")),
+    ];
+    let local_inpaint_models = vec![
+        choice(d, "aot_onnx", &format!("aot_onnx ({})", mb("aot_onnx")), &["aot_onnx"], Some("Fast, light.")),
+        choice(d, "anime_onnx", &format!("anime_onnx ({})", mb("anime_onnx")), &["anime_onnx"], Some("LaMa tuned for manga (PySide6 default).")),
+        choice(d, "lama_onnx", &format!("lama_onnx ({})", mb("lama_onnx")), &["lama_onnx"], Some("General LaMa (512 x 512).")),
+        choice(d, "aot", "aot", &["aot_onnx"], Some("PySide6's PyTorch JIT AOT; runs the AOT ONNX export here.")),
+        choice(d, "anime", "anime", &["anime_onnx"], Some("PySide6's PyTorch JIT anime LaMa; runs its ONNX export here.")),
+        choice(d, "lama", "lama", &["lama_onnx"], Some("PySide6's PyTorch JIT LaMa; runs the LaMa ONNX export here.")),
+        unavailable("mat", "mat", MAT_REASON),
+        unavailable("ollama", "ollama", OLLAMA_REASON),
+        unavailable("sd_local", "sd_local", SD_REASON),
+    ];
+    let cloud_inpaint_models = vec![
+        choice(d, "ideogram-v2", "Ideogram V2", &[], None),
+        choice(d, "sd-inpainting", "Stable Diffusion inpainting", &[], None),
+        choice(d, "flux-inpainting", "FLUX dev inpainting", &[], None),
+        choice(d, "custom", "Custom (owner/model:version)", &[], None),
+    ];
+    let required: Vec<String> = required_models(s).into_iter().map(String::from).collect();
+    let download_bytes = required.iter().map(|m| model_download_bytes(data_dir, m)).sum();
+    OptionsView {
+        detector_types,
+        rtdetr_variants,
+        ocr_providers,
+        rapidocr_languages,
+        inpaint_methods,
+        local_inpaint_models,
+        cloud_inpaint_models,
+        values: option_values(cfg, s),
+        required_models: required,
+        download_bytes,
+    }
+}
+
+fn rapid_for(s: &MangaSettings, language: &str) -> Vec<&'static str> {
+    let mut t = s.clone();
+    t.rapidocr_language = language.into();
+    rapidocr_models(&t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(values: &[(&str, Value)]) -> MangaSettings {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap();
+        let cfg = ConfigStore::new(db);
+        let mut m = Map::new();
+        for (k, v) in values {
+            m.insert(k.to_string(), v.clone());
+        }
+        if !m.is_empty() {
+            cfg.patch(&m).unwrap();
+        }
+        MangaSettings::load(&cfg)
+    }
+
+    #[test]
+    fn defaults_need_the_full_detector_and_the_anime_lama() {
+        let s = settings(&[]);
+        assert_eq!(required_models(&s), vec!["rtdetr", "anime_onnx"]);
+        assert!(needs_runtime(&s));
+    }
+
+    #[test]
+    fn the_detector_follows_the_rtdetr_variant() {
+        for (variant, id) in RTDETR_VARIANTS {
+            let s = settings(&[("manga_settings.ocr.rtdetr_onnx_variant", Value::from(*variant))]);
+            assert_eq!(detector_model(&s), Some(*id));
+        }
+        let s = settings(&[("manga_settings.ocr.rtdetr_onnx_variant", Value::from("nonsense.onnx"))]);
+        assert_eq!(detector_model(&s), Some("rtdetr"));
+        let s = settings(&[("manga_settings.ocr.bubble_detection_enabled", Value::Bool(false))]);
+        assert_eq!(detector_model(&s), None);
+        let s = settings(&[("manga_settings.ocr.detector_type", Value::from("yolo"))]);
+        assert_eq!(detector_model(&s), None);
+    }
+
+    #[test]
+    fn image_edit_cleaning_and_cloud_ocr_need_only_the_detector() {
+        let s = settings(&[
+            ("manga_inpaint_method", Value::from("api")),
+            ("manga_ocr_provider", Value::from("google")),
+            ("manga_settings.ocr.rtdetr_onnx_variant", Value::from("detector-v4-s_int8.onnx")),
+        ]);
+        assert_eq!(required_models(&s), vec!["rtdetr_v4_s_int8"]);
+        let s = settings(&[
+            ("manga_inpaint_method", Value::from("api")),
+            ("manga_ocr_provider", Value::from("azure")),
+            ("manga_settings.ocr.bubble_detection_enabled", Value::Bool(false)),
+        ]);
+        assert!(required_models(&s).is_empty());
+        assert!(!needs_runtime(&s));
+    }
+
+    #[test]
+    fn the_old_local_custom_image_edit_pair_reads_as_api() {
+        let s = settings(&[
+            ("manga_inpaint_method", Value::from("local")),
+            ("manga_local_inpaint_model", Value::from("custom-image-edit")),
+        ]);
+        assert_eq!(s.inpaint_method, "api");
+        assert_eq!(inpaint_model(&s), None);
+    }
+
+    #[test]
+    fn skipping_inpainting_or_replicate_needs_no_inpainter() {
+        let s = settings(&[("manga_skip_inpainting", Value::Bool(true))]);
+        assert_eq!(inpaint_model(&s), None);
+        let s = settings(&[("manga_inpaint_method", Value::from("cloud"))]);
+        assert_eq!(inpaint_model(&s), None);
+        let s = settings(&[("manga_inpaint_method", Value::from("hybrid")), ("manga_local_inpaint_model", Value::from("aot"))]);
+        assert_eq!(inpaint_model(&s), Some("aot_onnx"));
+    }
+
+    #[test]
+    fn local_models_map_to_their_onnx_exports() {
+        assert_eq!(inpaint_model_for("aot"), Some("aot_onnx"));
+        assert_eq!(inpaint_model_for("lama"), Some("lama_onnx"));
+        assert_eq!(inpaint_model_for("anime_onnx"), Some("anime_onnx"));
+        assert_eq!(inpaint_model_for("mat"), None);
+        assert_eq!(inpaint_model_for("sd_local"), None);
+    }
+
+    #[test]
+    fn ocr_providers_select_their_models() {
+        let s = settings(&[("manga_ocr_provider", Value::from("hayai-ocr")), ("manga_inpaint_method", Value::from("api"))]);
+        assert_eq!(required_models(&s), vec!["rtdetr", "hayai_ocr"]);
+        let s = settings(&[("manga_ocr_provider", Value::from("manga-ocr"))]);
+        assert!(required_models(&s).contains(&"manga_ocr_onnx"));
+        let s = settings(&[("manga_ocr_provider", Value::from("rapidocr")), ("rapidocr_language", Value::from("korean"))]);
+        assert_eq!(ocr_models(&s), vec!["ppocr_manga_det", "ppocr_korean_rec"]);
+        // default hints ja / ko / zh: manga + korean readers
+        let s = settings(&[("manga_ocr_provider", Value::from("rapidocr"))]);
+        assert_eq!(ocr_models(&s), vec!["ppocr_manga_det", "ppocr_manga_rec", "ppocr_korean_rec"]);
+    }
+
+    #[test]
+    fn rapidocr_sets_follow_pyside6() {
+        let h = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(rapidocr_sets("auto", &h(&["ko"])), vec!["korean"]);
+        assert_eq!(rapidocr_sets("auto", &h(&["ja", "zh"])), vec!["manga"]);
+        assert_eq!(rapidocr_sets("auto", &h(&["ja", "ko"])), vec!["manga", "korean"]);
+        assert_eq!(rapidocr_sets("auto", &h(&[])), vec!["manga"]);
+        assert_eq!(rapidocr_sets("manga", &h(&["ko"])), vec!["manga"]);
+    }
+
+    #[test]
+    fn every_required_model_is_in_the_catalog_and_options_list_all_quants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap();
+        let cfg = ConfigStore::new(db);
+        let s = MangaSettings::load(&cfg);
+        let view = options_view(tmp.path(), &cfg, &s);
+        let variants: Vec<&str> = view.rtdetr_variants.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(variants, vec!["detector.onnx", "detector_int8.onnx", "detector-v4-s_int8.onnx"]);
+        for c in view
+            .detector_types
+            .iter()
+            .chain(&view.rtdetr_variants)
+            .chain(&view.ocr_providers)
+            .chain(&view.inpaint_methods)
+            .chain(&view.local_inpaint_models)
+            .chain(&view.rapidocr_languages)
+        {
+            for m in &c.models {
+                assert!(model_spec(m).is_some(), "{} needs unknown model {m}", c.value);
+            }
+            assert_eq!(c.available, c.reason.is_none(), "{}", c.value);
+        }
+        assert!(view.ocr_providers.iter().any(|c| c.value == "hayai-ocr" && c.available));
+        assert!(view.download_bytes > 0);
+        assert_eq!(view.values["manga_inpaint_method"], Value::from("local"));
+    }
+
+    #[test]
+    fn secrets_are_masked() {
+        assert_eq!(mask_secret("abcdef123456"), "••••3456");
+        assert_eq!(mask_secret(""), "");
+    }
+}

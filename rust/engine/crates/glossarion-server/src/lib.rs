@@ -3321,7 +3321,7 @@ async fn submit_job(
             st.jobs.submit_translate_headers_job(target, force)
         }
         "async_batch" => st.jobs.submit_async_batch_job(target),
-        "manga" => st.jobs.submit_manga_job(target),
+        "manga" => st.jobs.submit_manga_inputs(body.inputs.clone()),
         "rpgmaker" => st.jobs.submit_rpgmaker_job(target),
         "glossary" => {
             let want_refine = body

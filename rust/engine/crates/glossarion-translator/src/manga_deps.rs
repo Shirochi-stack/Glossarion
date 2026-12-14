@@ -1,5 +1,7 @@
-//! Runtime dependencies of the manga pipeline: the ONNX Runtime shared library and the default local
-//! models (bubble detector and LaMa manga inpainter). Nothing of this ships in the release bundles:
+//! Runtime dependencies of the manga pipeline: the ONNX Runtime shared library and the local models
+//! the chosen manga settings use (`manga_options::required_models`: the chosen RT-DETR export, a local
+//! OCR model, a local inpainter; none at all with image edit cleaning, a cloud OCR and no detector).
+//! Nothing of this ships in the release bundles:
 //! the user downloads it from the Manga tab ("Download dependencies") into the app's data folder.
 //!
 //! - ONNX Runtime: the official `microsoft/onnxruntime` release archive for this OS and architecture,
@@ -12,6 +14,7 @@
 //! folder only appears (renamed from a staging folder, marker file written last) once it is complete,
 //! so a failed or cancelled run never leaves a half-installed dependency behind.
 
+use crate::manga_settings::MangaSettings;
 use anyhow::{anyhow, Result};
 use futures::StreamExt;
 use serde::Serialize;
@@ -27,9 +30,6 @@ use tokio_util::sync::CancellationToken;
 /// the ONNX Runtime 1.22 C API, `ort_sys::ORT_API_VERSION = 22`; an older library is refused).
 pub const ORT_VERSION: &str = "1.22.0";
 
-/// The models the default manga settings use (bubble detection on, local "anime" inpainting).
-/// MangaOCR and the 512 x 512 LaMa stay optional in the On-Demand Models panel.
-pub const BUNDLE_MODELS: &[&str] = &["rtdetr_bubble_v1", "lama_manga_onnx"];
 
 /// Shown wherever a feature needs ONNX Runtime before the user downloaded it.
 pub const NOT_INSTALLED: &str =
@@ -249,9 +249,9 @@ fn runtime_item(data_dir: &Path) -> DepItem {
     }
 }
 
-fn model_items(data_dir: &Path) -> Vec<DepItem> {
+fn model_items(data_dir: &Path, settings: &MangaSettings) -> Vec<DepItem> {
     let models = crate::manga::list_manga_models(data_dir);
-    BUNDLE_MODELS
+    crate::manga_options::required_models(settings)
         .iter()
         .filter_map(|id| models.iter().find(|m| m.id == *id))
         .map(|m| DepItem {
@@ -264,12 +264,19 @@ fn model_items(data_dir: &Path) -> Vec<DepItem> {
         .collect()
 }
 
-pub fn status(data_dir: &Path) -> DepsStatus {
-    let mut items = vec![runtime_item(data_dir)];
-    items.extend(model_items(data_dir));
+/// What the chosen settings still need: ONNX Runtime only when they use a local model, and only the
+/// models they use. `installed` is true when nothing is missing (also when nothing local is needed,
+/// even on a system without an ONNX Runtime build).
+pub fn status(data_dir: &Path, settings: &MangaSettings) -> DepsStatus {
+    let mut items = Vec::new();
+    let needs_runtime = crate::manga_options::needs_runtime(settings);
+    if needs_runtime {
+        items.push(runtime_item(data_dir));
+    }
+    items.extend(model_items(data_dir, settings));
     let supported = current_ort_asset().is_some();
     DepsStatus {
-        installed: supported && items.iter().all(|i| i.installed),
+        installed: (supported || !needs_runtime) && items.iter().all(|i| i.installed),
         supported,
         platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         ort_version: ORT_VERSION.into(),
@@ -316,7 +323,7 @@ fn installer(data_dir: &Path) -> Arc<Installer> {
 
 /// Start downloading everything missing in the background (no-op while a run is going on).
 /// Returns `false` when a run was already going on.
-pub fn start_install(data_dir: &Path) -> bool {
+pub fn start_install(data_dir: &Path, settings: &MangaSettings) -> bool {
     let inst = installer(data_dir);
     let token = {
         let mut slot = inst.cancel.lock().unwrap_or_else(|e| e.into_inner());
@@ -329,8 +336,9 @@ pub fn start_install(data_dir: &Path) -> bool {
     };
     inst.update(|p| *p = InstallProgress { running: true, phase: "starting".into(), ..Default::default() });
     let data_dir = data_dir.to_path_buf();
+    let settings = settings.clone();
     tokio::spawn(async move {
-        let result = install_all(&data_dir, &inst, &token).await;
+        let result = install_all(&data_dir, &settings, &inst, &token).await;
         let cancelled = token.is_cancelled();
         inst.update(|p| {
             p.running = false;
@@ -356,9 +364,9 @@ pub fn cancel_install(data_dir: &Path) {
     }
 }
 
-async fn install_all(data_dir: &Path, inst: &Installer, cancel: &CancellationToken) -> Result<()> {
-    let st = status(data_dir);
-    if !st.supported {
+async fn install_all(data_dir: &Path, settings: &MangaSettings, inst: &Installer, cancel: &CancellationToken) -> Result<()> {
+    let st = status(data_dir, settings);
+    if !st.supported && crate::manga_options::needs_runtime(settings) {
         return Err(anyhow!(
             "ONNX Runtime has no official build for {}; the manga models cannot run here.",
             st.platform
@@ -654,18 +662,70 @@ mod tests {
         assert_eq!(minor, ort::MINOR_VERSION);
     }
 
+    fn settings_with(values: &[(&str, serde_json::Value)]) -> MangaSettings {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap();
+        let cfg = glossarion_core::config::ConfigStore::new(db);
+        let mut m = serde_json::Map::new();
+        for (k, v) in values {
+            m.insert(k.to_string(), v.clone());
+        }
+        if !m.is_empty() {
+            cfg.patch(&m).unwrap();
+        }
+        MangaSettings::load(&cfg)
+    }
+
     #[test]
     fn nothing_is_installed_in_a_new_data_folder() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(ort_library_path(tmp.path()).is_none());
-        let st = status(tmp.path());
+        let st = status(tmp.path(), &settings_with(&[]));
         assert!(!st.installed);
-        assert_eq!(st.items.len(), 1 + BUNDLE_MODELS.len());
+        // defaults: ONNX Runtime + the full RT-DETR + the anime LaMa
+        let ids: Vec<&str> = st.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["onnxruntime", "rtdetr", "anime_onnx"]);
         assert!(st.items.iter().all(|i| !i.installed));
         if st.supported {
             assert!(st.download_bytes > 200 * 1024 * 1024);
             assert!(ensure_ort(tmp.path()).unwrap_err().to_string().contains("Download dependencies"));
         }
+    }
+
+    #[test]
+    fn the_gate_asks_only_for_the_selected_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        // image edit cleaning + the small INT8 detector: no LaMa
+        let s = settings_with(&[
+            ("manga_inpaint_method", serde_json::Value::from("api")),
+            ("manga_settings.ocr.rtdetr_onnx_variant", serde_json::Value::from("detector-v4-s_int8.onnx")),
+        ]);
+        let st = status(tmp.path(), &s);
+        let ids: Vec<&str> = st.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["onnxruntime", "rtdetr_v4_s_int8"]);
+        if st.supported {
+            assert_eq!(st.download_bytes, current_ort_asset().unwrap().size + 11_120_765);
+        }
+
+        // Hayai OCR + AOT
+        let s = settings_with(&[
+            ("manga_ocr_provider", serde_json::Value::from("hayai-ocr")),
+            ("manga_local_inpaint_model", serde_json::Value::from("aot_onnx")),
+            ("manga_settings.ocr.bubble_detection_enabled", serde_json::Value::Bool(false)),
+        ]);
+        let ids: Vec<String> = status(tmp.path(), &s).items.into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec!["onnxruntime", "hayai_ocr", "aot_onnx"]);
+
+        // image edit cleaning + cloud OCR + no detector: nothing to download, the studio opens
+        let s = settings_with(&[
+            ("manga_inpaint_method", serde_json::Value::from("api")),
+            ("manga_ocr_provider", serde_json::Value::from("google")),
+            ("manga_settings.ocr.bubble_detection_enabled", serde_json::Value::Bool(false)),
+        ]);
+        let st = status(tmp.path(), &s);
+        assert!(st.items.is_empty());
+        assert!(st.installed);
+        assert_eq!(st.download_bytes, 0);
     }
 
     #[test]

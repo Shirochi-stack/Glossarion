@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2, ChevronLeft, ChevronRight, Copy, Download, HardDrive,
-  Image as ImageIcon, Play, RefreshCw, Save, Sparkles, Trash2, X, ZoomIn, ZoomOut,
+  Play, RefreshCw, Save, Sparkles, Trash2, X, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import type { MangaModelsView, MangaPagesData } from "../../lib/api";
+import type { MangaModelsView, MangaPageItem, MangaPagesData } from "../../lib/api";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
-import { MangaDepsGate } from "./MangaDepsGate";
+import { useDismiss } from "../../components/controls";
+import { MangaDepsGate, useMangaDeps } from "./MangaDepsGate";
+import { MangaImageList } from "./MangaImageList";
+import { MangaOptionsButton } from "./MangaOptions";
+import { MANGA_IMAGE_LIST_KEY, basename } from "./imageList";
 import { useWorkspace } from "../../state/workspace";
 
-/** The Manga tab: the studio, or the dependency download screen until ONNX Runtime and the models are installed. */
+/** The Manga tab: the studio, or the dependency download screen until the settings' local dependencies are installed. */
 export function MangaWorkspace() {
   return (
     <MangaDepsGate>
@@ -29,10 +33,16 @@ function MangaStudio() {
       importPickedFiles: s.importPickedFiles,
     })),
   );
+  const { reload: reloadDeps } = useMangaDeps();
   const [data, setData] = useState<MangaPagesData | null>(null);
-  const [selectedIdx, setSelectedIdx] = useState(0);
+  /** The user's image list (config manga_image_list); null until read, [] = the active book's pages. */
+  const [imageList, setImageList] = useState<string[] | null>(null);
+  const [currentPath, setCurrentPath] = useState<string | null>(null);
   const [zoom, setZoom] = useState(100);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const modelsBtnRef = useRef<HTMLButtonElement>(null);
+  const modelsPanelRef = useRef<HTMLDivElement>(null);
+  useDismiss(modelsOpen, () => setModelsOpen(false), [modelsBtnRef, modelsPanelRef]);
   const [modelsView, setModelsView] = useState<MangaModelsView | null>(null);
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [modelErr, setModelErr] = useState<string | null>(null);
@@ -50,23 +60,68 @@ function MangaStudio() {
     return found?.source_path || found?.path || found?.output_folder || activeBookPath || "";
   }, [books, activeBookPath]);
 
-  const loadPages = useCallback(async () => {
+  // The image list persists in the config.
+  useEffect(() => {
     if (!api) return;
+    let alive = true;
+    api
+      .config()
+      .then((view) => {
+        const raw = view.config?.[MANGA_IMAGE_LIST_KEY];
+        if (alive) setImageList(Array.isArray(raw) ? raw.filter((p): p is string => typeof p === "string" && !!p) : []);
+      })
+      .catch(() => alive && setImageList([]));
+    return () => {
+      alive = false;
+    };
+  }, [api]);
+
+  const listMode = (imageList?.length ?? 0) > 0;
+
+  const loadPages = useCallback(async () => {
+    if (!api || imageList === null) return;
     try {
-      const res = await api.mangaPages(activeTarget || undefined);
-      setData(res);
-      setSelectedIdx((prev) => {
-        const nextIdx = prev < res.pages.length ? prev : 0;
-        setDraftText(res.pages[nextIdx]?.translation ?? "");
-        setDirty(false);
-        return nextIdx;
-      });
+      if (imageList.length) {
+        try {
+          setData(await api.mangaPagesForFiles(imageList));
+        } catch {
+          setData({ folder: "", pages: imageList.map((p) => ({ name: basename(p), path: p })) });
+        }
+      } else {
+        setData(await api.mangaPages(activeTarget || undefined));
+      }
     } catch { /* ignore */ }
-  }, [api, activeTarget]);
+  }, [api, activeTarget, imageList]);
 
   useEffect(() => {
     void loadPages();
   }, [loadPages]);
+
+  const updateImageList = useCallback(
+    (next: string[]) => {
+      setImageList(next);
+      if (!api) return;
+      void api.patch({ [MANGA_IMAGE_LIST_KEY]: next }).catch((e) => {
+        setNotice(e instanceof Error ? e.message : String(e));
+      });
+    },
+    [api],
+  );
+
+  /** What the studio shows: the list's images in list order, or the book's pages. */
+  const pages: MangaPageItem[] = useMemo(() => {
+    if (!listMode || !imageList) return data?.pages ?? [];
+    const byPath = new Map((data?.pages ?? []).map((p) => [p.path, p]));
+    return imageList.map((p) => byPath.get(p) ?? { name: basename(p), path: p });
+  }, [listMode, imageList, data]);
+
+  const foundIdx = currentPath ? pages.findIndex((p) => p.path === currentPath) : -1;
+  const selectedIdx = foundIdx >= 0 ? foundIdx : 0;
+  const setSelectedIdx = (update: number | ((i: number) => number)) => {
+    const next = typeof update === "function" ? update(selectedIdx) : update;
+    const target = pages[next];
+    if (target) setCurrentPath(target.path);
+  };
 
   // Refresh page list & saved translations when a batch manga job finishes
   useEffect(() => {
@@ -80,7 +135,7 @@ function MangaStudio() {
     void api.mangaModels().then(setModelsView).catch(() => {});
   }, [api, modelsOpen]);
 
-  const page = data?.pages[selectedIdx];
+  const page: MangaPageItem | undefined = pages[selectedIdx];
   const shownPath = page ? (showTranslated && page.translated_image ? page.translated_image : page.path) : null;
   const imgUrl = shownPath && api ? api.assetUrl(`/api/manga/image?path=${encodeURIComponent(shownPath)}`) : null;
 
@@ -118,7 +173,7 @@ function MangaStudio() {
     setTranslatingPage(true);
     setNotice(null);
     try {
-      const res = await api.translateMangaPage(page.path, activeTarget || undefined);
+      const res = await api.translateMangaPage(page.path, listMode ? undefined : activeTarget || undefined);
       setDraftText(res.translation);
       setDirty(false);
       setData((prev) => {
@@ -173,11 +228,23 @@ function MangaStudio() {
   };
 
   const translatedCount = useMemo(
-    () => (data?.pages ?? []).filter((p) => p.translated || (p.translation && p.translation.trim().length > 0)).length,
-    [data],
+    () => pages.filter((p) => p.translated || (p.translation && p.translation.trim().length > 0)).length,
+    [pages],
   );
   const isBatchRunning =
     currentJob?.kind === "manga" && ["queued", "running", "waiting", "stopping"].includes(currentJob.state);
+
+  // Until the stored image list is read, we do not know whether to show it or the book's pages.
+  if (imageList === null) {
+    return (
+      <div className="flex h-full flex-col bg-canvas">
+        <header className="border-b border-hairline px-6 py-3.5">
+          <h1 className="text-[16px] font-semibold tracking-[-0.02em] text-fg">Manga Studio</h1>
+        </header>
+        <div className="p-6 text-[12.5px] text-muted">Loading…</div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full flex-col bg-canvas">
@@ -185,14 +252,22 @@ function MangaStudio() {
         <div className="flex items-center gap-3">
           <h1 className="text-[16px] font-semibold tracking-[-0.02em] text-fg">Manga Studio</h1>
           <span className="text-[12px] text-muted tabular-nums">
-            {data?.pages.length ?? 0} pages
+            {pages.length} {listMode ? "images" : "pages"}
             {translatedCount > 0 && ` · ${translatedCount} translated`}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <MangaOptionsButton
+            onChanged={() => {
+              void reloadDeps();
+              if (modelsOpen && api) void api.mangaModels().then(setModelsView).catch(() => {});
+            }}
+          />
           <button
+            ref={modelsBtnRef}
             type="button"
+            aria-expanded={modelsOpen}
             onClick={() => setModelsOpen((v) => !v)}
             className={`inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
               modelsOpen
@@ -224,8 +299,8 @@ function MangaStudio() {
             </button>
           )}
           <button
-            disabled={!activeTarget || isBatchRunning}
-            onClick={() => void runJob("manga", [activeTarget])}
+            disabled={(!listMode && !activeTarget) || isBatchRunning}
+            onClick={() => void runJob("manga", listMode && imageList ? imageList : [activeTarget])}
             className="flex items-center gap-1.5 rounded-[8px] bg-ok px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 disabled:opacity-40"
           >
             <Play size={13} fill="currentColor" /> {isBatchRunning ? "Translating…" : "Translate All Pages"}
@@ -240,7 +315,7 @@ function MangaStudio() {
       )}
 
       {modelsOpen && (
-        <div className="border-b border-hairline bg-card/85 px-6 py-3.5">
+        <div ref={modelsPanelRef} role="region" aria-label="On-Demand Models" className="border-b border-hairline bg-card/85 px-6 py-3.5">
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <div>
               <div className="text-[13px] font-semibold text-fg">
@@ -257,6 +332,7 @@ function MangaStudio() {
             </div>
             <button
               type="button"
+              aria-label="Close On-Demand Models"
               onClick={() => setModelsOpen(false)}
               className="rounded p-1 text-muted hover:bg-card-hover hover:text-fg"
             >
@@ -276,6 +352,11 @@ function MangaStudio() {
                       <span className="truncate">{m.name}</span>
                       {m.installed && <CheckCircle2 size={13} className="shrink-0 text-ok" />}
                     </div>
+                    {m.variant && (
+                      <div className="mt-0.5 font-mono text-[10.5px] text-accent" title="Setting value this model is selected by">
+                        {m.variant}
+                      </div>
+                    )}
                     <div className="mt-0.5 text-[11px] text-muted">{m.description}</div>
                     <div className="mt-1 font-mono text-[10.5px] text-muted">
                       {m.installed
@@ -314,34 +395,22 @@ function MangaStudio() {
       )}
 
       <div className="flex min-h-0 flex-1">
-        {/* Page List */}
-        <aside className="w-[210px] shrink-0 overflow-y-auto border-r border-hairline bg-card/50 p-2.5">
-          {!data?.pages.length ? (
-            <div className="p-4 text-center text-[12px] text-muted">No manga images in workspace.</div>
-          ) : (
-            <div className="space-y-1">
-              {data.pages.map((p, idx) => {
-                const hasTr = p.translated || (p.translation && p.translation.trim().length > 0);
-                return (
-                  <button
-                    key={p.path}
-                    onClick={() => setSelectedIdx(idx)}
-                    className={`flex w-full items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] ${
-                      idx === selectedIdx ? "bg-accent-soft font-medium text-fg" : "text-fg/80 hover:bg-[var(--hairline)]"
-                    }`}
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <ImageIcon size={13} className="shrink-0 text-muted" />
-                      <span className="truncate font-mono text-[11.5px]">{p.name}</span>
-                    </span>
-                    {hasTr && <span title="Translated" className="h-2 w-2 shrink-0 rounded-full bg-ok" />}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </aside>
-
+        {/* Image list (own list, or the active book's pages) */}
+        {api && (
+          <MangaImageList
+            api={api}
+            imageList={imageList ?? []}
+            pages={pages}
+            currentPath={page?.path ?? null}
+            onOpen={setCurrentPath}
+            onListChange={updateImageList}
+            disabled={isBatchRunning}
+            onNotice={(text) => {
+              setNotice(text);
+              setTimeout(() => setNotice(null), 3000);
+            }}
+          />
+        )}
         {/* Image Canvas */}
         <div className="relative flex min-w-0 flex-1 flex-col bg-field/50">
           {page && (
@@ -369,13 +438,13 @@ function MangaStudio() {
                   <ChevronLeft size={14} />
                 </button>
                 <span>
-                  {selectedIdx + 1} / {data?.pages.length ?? 0}
+                  {selectedIdx + 1} / {pages.length}
                 </span>
                 <button
                   type="button"
                   aria-label="Next page"
-                  disabled={!data || selectedIdx >= data.pages.length - 1}
-                  onClick={() => setSelectedIdx((i) => (data ? Math.min(data.pages.length - 1, i + 1) : i))}
+                  disabled={selectedIdx >= pages.length - 1}
+                  onClick={() => setSelectedIdx((i) => Math.min(pages.length - 1, i + 1))}
                   className="rounded p-1 hover:bg-card-hover hover:text-fg disabled:opacity-30"
                 >
                   <ChevronRight size={14} />

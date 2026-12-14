@@ -18,72 +18,129 @@ pub struct MangaModelInfo {
     pub installed: bool,
     pub size_bytes: u64,
     pub path: String,
+    /// The PySide6 setting value that selects this model: the `rtdetr_onnx_variant` file name for a
+    /// detector, the local inpainting model (`manga_local_inpaint_model`) for an inpainter, the OCR
+    /// provider (`manga_ocr_provider`) for an OCR model.
+    pub variant: String,
+    /// Bytes of every file of the model (what a download costs).
+    pub total_bytes: u64,
 }
 
-/// One downloadable file of a local model, with its size and the SHA-256 Hugging Face publishes for
-/// it (LFS object id; empty for small non-LFS files).
-struct ModelFile {
-    filename: &'static str,
-    url: &'static str,
-    size: u64,
-    sha256: &'static str,
+/// One downloadable file of a local model, with its size and SHA-256 (computed by streaming the file
+/// from its pinned source; for LFS files it equals the Hugging Face LFS object id).
+pub struct ModelFile {
+    pub filename: &'static str,
+    pub url: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
 }
 
-struct ModelSpec {
-    id: &'static str,
-    name: &'static str,
-    role: &'static str,
-    description: &'static str,
-    approx_mb: u32,
-    files: &'static [ModelFile],
+pub struct ModelSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// `detector`, `inpaint` or `ocr`.
+    pub role: &'static str,
+    /// The PySide6 setting value that selects the model (see [`MangaModelInfo::variant`]).
+    pub variant: &'static str,
+    pub description: &'static str,
+    pub files: &'static [ModelFile],
 }
 
-const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
+impl ModelSpec {
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+}
+
+
+/// Every downloadable local model. Ids are PySide6's `manga_models.REGISTRY` keys (MangaOCR, which
+/// PySide6 runs on PyTorch, has no key there). The full RT-DETR keeps its old file name so an
+/// existing download stays installed.
+pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
     ModelSpec {
-        id: "rtdetr_bubble_v1",
-        name: "RT-DETR Speech Bubble Detector",
+        id: "rtdetr",
+        name: "RT-DETR detector, full (detector.onnx)",
         role: "detector",
-        description: "Detects manga speech bubbles, text bubbles and free text (ONNX).",
-        approx_mb: 161,
+        variant: "detector.onnx",
+        description: "Finds speech bubbles, text bubbles and free text. Full precision (PySide6 default).",
         files: &[ModelFile {
             filename: "rtdetr_bubble_v1.onnx",
-            url: "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector.onnx",
+            url: "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/16e8a622f91fabc6b5b65c96d32d1183f8843546/detector.onnx",
             size: 168_481_531,
             sha256: "065744e91c0594ad8663aa8b870ce3fb27222942eded5a3cc388ce23421bd195",
         }],
     },
     ModelSpec {
-        id: "lama_manga_onnx",
-        name: "LaMa Manga Inpainter (anime / manga)",
+        id: "rtdetr_int8",
+        name: "RT-DETR detector, INT8 (detector_int8.onnx)",
+        role: "detector",
+        variant: "detector_int8.onnx",
+        description: "The same detector quantized to INT8: a quarter of the size, faster on the CPU.",
+        files: &[ModelFile {
+            filename: "detector_int8.onnx",
+            url: "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/16e8a622f91fabc6b5b65c96d32d1183f8843546/detector_int8.onnx",
+            size: 43_838_857,
+            sha256: "b5022ad46416b6fe4f88b0cc082cfd2ff5b1cfc624088c2f19879485493f5913",
+        }],
+    },
+    ModelSpec {
+        id: "rtdetr_v4_s_int8",
+        name: "RT-DETR v4 Small, INT8 (detector-v4-s_int8.onnx)",
+        role: "detector",
+        variant: "detector-v4-s_int8.onnx",
+        description: "Small quantized v4 detector (11 MB). Fastest; PySide6's phone default.",
+        files: &[ModelFile {
+            filename: "detector-v4-s_int8.onnx",
+            url: "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/16e8a622f91fabc6b5b65c96d32d1183f8843546/detector-v4-s_int8.onnx",
+            size: 11_120_765,
+            sha256: "5fe9e4f576e49d4e7e8b0e029d6d3cdc252abd4694113e1cae120e62c931ea79",
+        }],
+    },
+    ModelSpec {
+        id: "anime_onnx",
+        name: "Anime / Manga LaMa inpainter (anime_onnx)",
         role: "inpaint",
-        description: "Erases the original text and redraws the bubble or art behind it (ONNX, any size). Used for the anime / manga cleaning method.",
-        approx_mb: 197,
+        variant: "anime_onnx",
+        description: "LaMa tuned for manga: erases the original text and redraws the bubble or art behind it (any size).",
         files: &[ModelFile {
             filename: "lama-manga-dynamic.onnx",
-            url: "https://huggingface.co/ogkalu/lama-manga-onnx-dynamic/resolve/main/lama-manga-dynamic.onnx",
+            url: "https://huggingface.co/ogkalu/lama-manga-onnx-dynamic/resolve/ee4ed4a8447b6730fc41d34f90876b6c48af925a/lama-manga-dynamic.onnx",
             size: 206_291_843,
             sha256: "de31ffa5ba26916b8ea35319f6c12151ff9654d4261bccf0583a69bb095315f9",
         }],
     },
     ModelSpec {
-        id: "lama_inpaint_fp16",
-        name: "LaMa Inpainter (Carve, 512 x 512)",
+        id: "lama_onnx",
+        name: "LaMa inpainter, Carve (lama_onnx)",
         role: "inpaint",
-        description: "General LaMa text inpainter (ONNX, fixed 512 x 512). Used for the lama cleaning method.",
-        approx_mb: 199,
+        variant: "lama_onnx",
+        description: "General LaMa inpainter (fixed 512 x 512).",
         files: &[ModelFile {
             filename: "lama_fp32.onnx",
-            url: "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+            url: "https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx",
             size: 208_044_816,
             sha256: "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
         }],
     },
     ModelSpec {
+        id: "aot_onnx",
+        name: "AOT inpainter (aot_onnx)",
+        role: "inpaint",
+        variant: "aot_onnx",
+        description: "Fast, light inpainting model (23 MB).",
+        files: &[ModelFile {
+            filename: "aot.onnx",
+            url: "https://huggingface.co/ogkalu/aot-inpainting/resolve/42ffc84ff1bd46dd95f1c5a41e83ee7e98f39189/aot.onnx",
+            size: 23_068_213,
+            sha256: "ffd39ed8e2a275869d3b49180d030f0d8b8b9c2c20ed0e099ecd207201f0eada",
+        }],
+    },
+    ModelSpec {
         id: "manga_ocr_onnx",
-        name: "MangaOCR Local Model",
+        name: "Manga OCR (manga-ocr)",
         role: "ocr",
-        description: "Offline Japanese manga OCR (ONNX encoder, decoder and vocabulary). Used when the OCR provider is manga-ocr.",
-        approx_mb: 440,
+        variant: "manga-ocr",
+        description: "Offline Japanese manga OCR (ONNX export of kha-white/manga-ocr: encoder, decoder, vocabulary).",
         files: &[
             ModelFile {
                 filename: "manga_ocr_encoder.onnx",
@@ -101,36 +158,128 @@ const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
                 filename: "manga_ocr_vocab.txt",
                 url: "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/vocab.txt",
                 size: 30_216,
-                sha256: "",
+                sha256: "5cb5c5586d98a2f331d9f8828e4586479b0611bfba5d8c3b6dadffc84d6a36a3",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "hayai_ocr",
+        name: "Hayai OCR v2.5 Nova (hayai-ocr)",
+        role: "ocr",
+        variant: "hayai-ocr",
+        description: "Reads Japanese (horizontal and vertical), Chinese, Korean and English bubble text in one pass (SigLIP2 encoder + decoder, ONNX).",
+        files: &[
+            ModelFile {
+                filename: "hayai-ocr-vision.onnx",
+                url: "https://huggingface.co/bixii/hayai-ocr-v2.5-nova-onnx/resolve/23653e3c09c6e07b9172668cf7fa238f6411ab14/hayai-ocr-vision.onnx",
+                size: 343_538_300,
+                sha256: "379ec20e7d5b134e6bd0e7c5cf0a4e705318129bfb710e25e69c6ca027b84021",
+            },
+            ModelFile {
+                filename: "hayai-ocr-decoder.onnx",
+                url: "https://huggingface.co/bixii/hayai-ocr-v2.5-nova-onnx/resolve/23653e3c09c6e07b9172668cf7fa238f6411ab14/hayai-ocr-decoder.onnx",
+                size: 255_717_567,
+                sha256: "23342ad16efee65486347b7ac15c98d5f78412eb4c4bee3236d03d8478cb0e20",
+            },
+            ModelFile {
+                filename: "hayai-ocr-tokenizer.json",
+                url: "https://huggingface.co/bixii/hayai-ocr-v2.5-nova-onnx/resolve/23653e3c09c6e07b9172668cf7fa238f6411ab14/hayai-ocr-tokenizer.json",
+                size: 1_247_253,
+                sha256: "f8a0a909c628a684fe463094614e236a8b1d3609e7770f77e7beafaf1056bf13",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "ppocr_manga_det",
+        name: "RapidOCR manga text detector (PP-OCRv6)",
+        role: "ocr",
+        variant: "rapidocr",
+        description: "Finds the text lines for RapidOCR's Japanese / Chinese and Korean readers.",
+        files: &[ModelFile {
+            filename: "ppocr_manga_det.onnx",
+            url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/det/manga_det.onnx",
+            size: 1_816_958,
+            sha256: "97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172",
+        }],
+    },
+    ModelSpec {
+        id: "ppocr_manga_rec",
+        name: "RapidOCR Japanese / Chinese manga reader (PP-OCRv6)",
+        role: "ocr",
+        variant: "rapidocr",
+        description: "RapidOCR text recognition tuned on manga: Japanese (vertical and horizontal) and Chinese.",
+        files: &[
+            ModelFile {
+                filename: "ppocr_manga_rec.onnx",
+                url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/rec/manga_rec.onnx",
+                size: 21_334_702,
+                sha256: "5288bd221a9a047c6b7d1ff56bb98de8c875fb613df98ebe8754946448bda540",
+            },
+            ModelFile {
+                filename: "ppocr_manga_dict.txt",
+                url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/ppocrv6_dict.txt",
+                size: 76_327,
+                sha256: "4f0f8971ecb95e3a4d278985d6eaac154413e81fda0b4c941db17389580e9e9b",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "ppocr_korean_rec",
+        name: "RapidOCR Korean reader (PP-OCRv5)",
+        role: "ocr",
+        variant: "rapidocr",
+        description: "RapidOCR text recognition for Korean (Hangul).",
+        files: &[
+            ModelFile {
+                filename: "ppocr_korean_rec.onnx",
+                url: "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/5c6f574b8e2230adf4287b33e736d71b9fabd28e/inference.onnx",
+                size: 13_418_787,
+                sha256: "92f0b7785e64fc9090106a241cf4c1eb97472824558272751b88a2a4476d3a08",
+            },
+            ModelFile {
+                filename: "ppocr_korean_rec.yml",
+                url: "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/5c6f574b8e2230adf4287b33e736d71b9fabd28e/inference.yml",
+                size: 96_039,
+                sha256: "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998",
             },
         ],
     },
 ];
 
-/// Files a model needs besides its main file: `(model id, file name under the models folder, url)`.
-const MANGA_MODEL_EXTRA_FILES: &[(&str, &str, &str)] = &[
-    ("manga_ocr_onnx", "manga_ocr/decoder_model.onnx", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/decoder_model.onnx"),
-    ("manga_ocr_onnx", "manga_ocr/vocab.txt", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/vocab.txt"),
-    ("manga_ocr_onnx", "manga_ocr/config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/config.json"),
-    ("manga_ocr_onnx", "manga_ocr/generation_config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/generation_config.json"),
-    ("manga_ocr_onnx", "manga_ocr/preprocessor_config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/preprocessor_config.json"),
-    ("manga_ocr_onnx", "manga_ocr/special_tokens_map.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/special_tokens_map.json"),
-    ("manga_ocr_onnx", "manga_ocr/tokenizer_config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/tokenizer_config.json"),
-];
-
-/// Every file of a model: its main file first, then its extra files, as `(file name, url)`.
-fn manga_model_files(id: &str, main_file: &str, main_url: &str) -> Vec<(String, String)> {
-    let mut files = vec![(main_file.to_string(), main_url.to_string())];
-    for (mid, name, url) in MANGA_MODEL_EXTRA_FILES {
-        if *mid == id {
-            files.push(((*name).to_string(), (*url).to_string()));
-        }
+/// Model ids of earlier Glossarion Rust builds, mapped to the current ones.
+pub fn canonical_model_id(id: &str) -> &str {
+    match id {
+        "rtdetr_bubble_v1" => "rtdetr",
+        "lama_manga_onnx" => "anime_onnx",
+        "lama_inpaint_fp16" => "lama_onnx",
+        other => other,
     }
-    files
+}
+
+pub fn model_spec(id: &str) -> Option<&'static ModelSpec> {
+    let id = canonical_model_id(id);
+    MANGA_MODEL_CATALOG.iter().find(|m| m.id == id)
+}
+
+/// The path of one file of a catalog model under the models folder.
+pub fn model_file_path(data_dir: &Path, model_id: &str, index: usize) -> Option<PathBuf> {
+    let spec = model_spec(model_id)?;
+    spec.files.get(index).map(|f| manga_models_dir(data_dir).join(f.filename))
 }
 
 pub fn manga_models_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join("manga")
+}
+
+fn file_present(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+/// Whether every file of a model is downloaded.
+pub fn model_installed(data_dir: &Path, model_id: &str) -> bool {
+    let Some(spec) = model_spec(model_id) else { return false };
+    let dir = manga_models_dir(data_dir);
+    spec.files.iter().all(|f| file_present(&dir.join(f.filename)))
 }
 
 fn spec_info(dir: &Path, spec: &ModelSpec) -> MangaModelInfo {
@@ -143,17 +292,20 @@ fn spec_info(dir: &Path, spec: &ModelSpec) -> MangaModelInfo {
         }
     }
     let primary = &spec.files[0];
+    let total = spec.total_bytes();
     MangaModelInfo {
         id: spec.id.into(),
         name: spec.name.into(),
         role: spec.role.into(),
         description: spec.description.into(),
         filename: primary.filename.into(),
-        approx_mb: spec.approx_mb,
+        approx_mb: ((total + 512 * 1024) / (1024 * 1024)) as u32,
         url: primary.url.into(),
         installed,
         size_bytes,
         path: dir.join(primary.filename).to_string_lossy().into_owned(),
+        variant: spec.variant.into(),
+        total_bytes: total,
     }
 }
 
@@ -165,13 +317,13 @@ pub fn list_manga_models(data_dir: &Path) -> Vec<MangaModelInfo> {
 
 /// Size of a model's missing files (a resumed `.part` file counts as not yet downloaded).
 pub fn model_download_bytes(data_dir: &Path, model_id: &str) -> u64 {
-    let Some(spec) = MANGA_MODEL_CATALOG.iter().find(|m| m.id == model_id) else {
+    let Some(spec) = model_spec(model_id) else {
         return 0;
     };
     let dir = manga_models_dir(data_dir);
     spec.files
         .iter()
-        .filter(|f| !std::fs::metadata(dir.join(f.filename)).map(|m| m.len() > 0).unwrap_or(false))
+        .filter(|f| !file_present(&dir.join(f.filename)))
         .map(|f| f.size)
         .sum()
 }
@@ -192,16 +344,13 @@ pub async fn download_manga_model_with(
     cancel: &tokio_util::sync::CancellationToken,
     on_bytes: &mut (dyn FnMut(u64) + Send),
 ) -> Result<MangaModelInfo> {
-    let spec = MANGA_MODEL_CATALOG
-        .iter()
-        .find(|m| m.id == model_id)
-        .ok_or_else(|| anyhow!("Unknown manga model '{model_id}'"))?;
+    let spec = model_spec(model_id).ok_or_else(|| anyhow!("Unknown manga model '{model_id}'"))?;
     let dir = manga_models_dir(data_dir);
     std::fs::create_dir_all(&dir)?;
     let mut done_before: u64 = 0;
     for file in spec.files {
         let final_path = dir.join(file.filename);
-        if std::fs::metadata(&final_path).map(|m| m.len() > 0).unwrap_or(false) {
+        if file_present(&final_path) {
             continue;
         }
         let base = done_before;
@@ -211,18 +360,12 @@ pub async fn download_manga_model_with(
             .await?;
         done_before += file.size;
     }
-    list_manga_models(data_dir)
-        .into_iter()
-        .find(|m| m.id == model_id)
-        .ok_or_else(|| anyhow!("Model vanished after download"))
+    Ok(spec_info(&dir, spec))
 }
 
 /// Delete a downloaded on-demand Manga model to reclaim disk space.
 pub fn delete_manga_model(data_dir: &Path, model_id: &str) -> Result<bool> {
-    let spec = MANGA_MODEL_CATALOG
-        .iter()
-        .find(|m| m.id == model_id)
-        .ok_or_else(|| anyhow!("Unknown manga model '{model_id}'"))?;
+    let spec = model_spec(model_id).ok_or_else(|| anyhow!("Unknown manga model '{model_id}'"))?;
     let dir = manga_models_dir(data_dir);
     let mut removed = false;
     for f in spec.files {
@@ -234,6 +377,7 @@ pub fn delete_manga_model(data_dir: &Path, model_id: &str) -> Result<bool> {
     }
     Ok(removed)
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MangaBubble {
     #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
@@ -255,7 +399,7 @@ pub struct MangaPageTranslation {
 fn is_supported_image_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
-        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"))
         .unwrap_or(false)
 }
 
@@ -352,7 +496,7 @@ pub fn extract_manga_archive(archive_path: &Path) -> Result<PathBuf> {
 
     if !extracted_any {
         return Err(anyhow!(
-            "No supported manga images (.png/.jpg/.webp) found inside {}",
+            "No supported manga images (.png/.jpg/.webp/.bmp/.gif) found inside {}",
             archive_path.display()
         ));
     }
@@ -398,6 +542,29 @@ pub fn discover_manga_pages(folder: &Path) -> Result<Vec<PathBuf>> {
         natural_sort_key(&an).cmp(&natural_sort_key(&bn))
     });
     Ok(pages)
+}
+
+/// The pages of several inputs, in the given order (the Manga Studio's image list): image files are
+/// taken as they are, folders and archives are expanded. A page listed twice is kept once.
+pub fn discover_manga_inputs(inputs: &[String]) -> Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for input in inputs {
+        let p = Path::new(input.trim());
+        if input.trim().is_empty() {
+            continue;
+        }
+        let found = if p.is_file() && is_supported_image_ext(p) {
+            vec![p.to_path_buf()]
+        } else {
+            discover_manga_pages(p)?
+        };
+        for f in found {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn page_translation_txt_path(page_path: &Path) -> PathBuf {
@@ -689,18 +856,20 @@ mod tests {
     fn lists_and_deletes_on_demand_manga_models_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
         let initial = list_manga_models(tmp.path());
-        assert_eq!(initial.len(), 4);
+        assert_eq!(initial.len(), MANGA_MODEL_CATALOG.len());
         assert!(initial.iter().all(|m| !m.installed && m.size_bytes == 0));
 
         let dir = manga_models_dir(tmp.path());
         std::fs::create_dir_all(&dir).unwrap();
+        // the full detector keeps the file name of earlier builds
         let model_file = dir.join("rtdetr_bubble_v1.onnx");
         std::fs::write(&model_file, b"onnx-stub-bytes").unwrap();
 
         let after = list_manga_models(tmp.path());
-        let det = after.iter().find(|m| m.id == "rtdetr_bubble_v1").unwrap();
+        let det = after.iter().find(|m| m.id == "rtdetr").unwrap();
         assert!(det.installed);
         assert_eq!(det.size_bytes, 15);
+        assert!(model_installed(tmp.path(), "rtdetr_bubble_v1"), "old ids still resolve");
 
         // MangaOCR is only installed when all three files are there
         std::fs::write(dir.join("manga_ocr_encoder.onnx"), b"e").unwrap();
@@ -714,17 +883,75 @@ mod tests {
         assert!(delete_manga_model(tmp.path(), "manga_ocr_onnx").unwrap());
         assert!(!dir.join("manga_ocr_vocab.txt").exists());
 
-        assert!(delete_manga_model(tmp.path(), "rtdetr_bubble_v1").unwrap());
+        assert!(delete_manga_model(tmp.path(), "rtdetr").unwrap());
         assert!(!model_file.exists());
-        assert!(!delete_manga_model(tmp.path(), "rtdetr_bubble_v1").unwrap());
+        assert!(!delete_manga_model(tmp.path(), "rtdetr").unwrap());
     }
 
     #[test]
-    fn model_catalog_files_match_the_vision_module() {
-        use crate::manga_vision::*;
-        let files: Vec<&str> = MANGA_MODEL_CATALOG.iter().flat_map(|s| s.files.iter().map(|f| f.filename)).collect();
-        for expected in [DETECTOR_FILE, LAMA_CARVE_FILE, LAMA_MANGA_FILE, OCR_ENCODER_FILE, OCR_DECODER_FILE, OCR_VOCAB_FILE] {
-            assert!(files.contains(&expected), "{expected} missing from the catalog");
+    fn every_catalog_file_has_a_pinned_size_and_sha256() {
+        let mut names = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for spec in MANGA_MODEL_CATALOG {
+            assert!(ids.insert(spec.id), "duplicate id {}", spec.id);
+            assert!(!spec.files.is_empty(), "{} has no files", spec.id);
+            assert!(matches!(spec.role, "detector" | "inpaint" | "ocr"), "{}: role {}", spec.id, spec.role);
+            for f in spec.files {
+                assert!(f.size > 0, "{}: {} has no size", spec.id, f.filename);
+                assert_eq!(f.sha256.len(), 64, "{}: {} has no sha256", spec.id, f.filename);
+                assert!(f.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+                assert!(f.url.starts_with("https://huggingface.co/"), "{}", f.url);
+                assert!(names.insert(f.filename), "two models share the file {}", f.filename);
+            }
         }
+    }
+
+    #[test]
+    fn variant_ids_match_pyside6() {
+        // PySide6: manga_settings_dialog.rtdetr_onnx_variants / bubble_detector.RTDETR_ONNX_FILENAMES
+        let detectors: Vec<&str> =
+            MANGA_MODEL_CATALOG.iter().filter(|s| s.role == "detector").map(|s| s.variant).collect();
+        assert_eq!(detectors, vec!["detector.onnx", "detector_int8.onnx", "detector-v4-s_int8.onnx"]);
+        // PySide6: manga_models.REGISTRY inpainter selectors
+        let inpainters: Vec<&str> =
+            MANGA_MODEL_CATALOG.iter().filter(|s| s.role == "inpaint").map(|s| s.variant).collect();
+        assert_eq!(inpainters, vec!["anime_onnx", "lama_onnx", "aot_onnx"]);
+        // PySide6 OCR provider values
+        for (id, provider) in [
+            ("manga_ocr_onnx", "manga-ocr"),
+            ("hayai_ocr", "hayai-ocr"),
+            ("ppocr_manga_det", "rapidocr"),
+            ("ppocr_manga_rec", "rapidocr"),
+            ("ppocr_korean_rec", "rapidocr"),
+        ] {
+            assert_eq!(model_spec(id).unwrap().variant, provider);
+        }
+        // the ids are PySide6's registry keys
+        for id in ["rtdetr", "rtdetr_int8", "rtdetr_v4_s_int8", "anime_onnx", "lama_onnx", "aot_onnx", "ppocr_manga_det", "ppocr_manga_rec", "ppocr_korean_rec"] {
+            assert!(model_spec(id).is_some(), "{id} missing");
+        }
+        assert_eq!(model_spec("hayai_ocr").unwrap().files.len(), 3);
+    }
+
+    #[test]
+    fn inputs_keep_their_order_and_expand_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("b.png");
+        let b = tmp.path().join("a.bmp");
+        std::fs::write(&a, b"1").unwrap();
+        std::fs::write(&b, b"2").unwrap();
+        let sub = tmp.path().join("ch");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("p2.jpg"), b"3").unwrap();
+        std::fs::write(sub.join("p10.jpg"), b"4").unwrap();
+        let pages = discover_manga_inputs(&[
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+            sub.to_string_lossy().into_owned(),
+            a.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let names: Vec<String> = pages.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["b.png", "a.bmp", "p2.jpg", "p10.jpg"]);
     }
 }

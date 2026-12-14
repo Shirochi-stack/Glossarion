@@ -95,6 +95,28 @@ export async function pickFiles(): Promise<string[]> {
   }
 }
 
+/** Native open dialog for files or folders with your own filters; [] when cancelled or outside Tauri. */
+export async function pickPaths(options: {
+  directory?: boolean;
+  multiple?: boolean;
+  title?: string;
+  filters?: Array<{ name: string; extensions: string[] }>;
+}): Promise<string[]> {
+  if (!isTauri()) return [];
+  try {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      directory: options.directory ?? false,
+      multiple: options.multiple ?? false,
+      title: options.title,
+      filters: options.directory ? undefined : options.filters,
+    });
+    return picked ? ([] as string[]).concat(picked) : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function pickGlossaryFile(): Promise<string | null> {
   if (!isTauri()) return null;
   try {
@@ -157,13 +179,17 @@ export async function subscribeMenuActions(cb: (action: string) => void): Promis
   }
 }
 
-export async function subscribeNativeFileDrop(cb: (paths: string[]) => void): Promise<() => void> {
+/** Native (Tauri) file drops. `position` is where the drop happened, in physical pixels. */
+export async function subscribeNativeFileDrop(
+  cb: (paths: string[], position?: { x: number; y: number }) => void,
+): Promise<() => void> {
   if (!isTauri()) return () => {};
   try {
     const { getCurrentWebview } = await import("@tauri-apps/api/webview");
     return await getCurrentWebview().onDragDropEvent((event) => {
       if (event.payload.type === "drop" && event.payload.paths?.length) {
-        cb(event.payload.paths);
+        const pos = event.payload.position;
+        cb(event.payload.paths, pos ? { x: pos.x, y: pos.y } : undefined);
       }
     });
   } catch {
