@@ -11,8 +11,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// `DEFAULT_SINGLE_PASS_GLOSSARY_HEADER_PROMPT` (`src/extract_glossary_from_epub.py`): the taxonomy
-/// carries no default for `single_pass_glossary_header_prompt`; an empty setting means this text.
+/// `DEFAULT_SINGLE_PASS_GLOSSARY_HEADER_PROMPT` (`src/extract_glossary_from_epub.py`), also the taxonomy
+/// default of `single_pass_glossary_header_prompt`; an empty setting means this text.
 pub const DEFAULT_SINGLE_PASS_GLOSSARY_HEADER_PROMPT: &str = "You have two tasks for this request.\n\n1. Extract a translation glossary from the source text according to the glossary instructions.\n2. Translate the source text using the generated glossary and the translation instructions.\n\nRules:\n- Output the generated glossary first inside <glossary>...</glossary> tags.\n- Inside <glossary>, follow the glossary prompt's requested schema, fields, and formatting exactly.\n- Any glossary prompt instruction to return only CSV/JSON applies only inside the <glossary> block.\n- After </glossary>, output only the translated content.\n- The translation must use the generated glossary consistently while still following the active translation prompt.\n- A response that contains only the glossary is invalid; the full translation after </glossary> is mandatory.\n- Do not explain the process, mention these tasks, or add notes outside the required glossary block and translation.\n\n[Glossary Prompt]\n{glossary_prompt}\n\n[Translation Prompt]\n{translation_prompt}\n\n[Final Single-Pass Override]\nThe final answer must contain exactly:\n1. One <glossary>...</glossary> block.\n2. The complete translated source text immediately after </glossary>.\nDo not stop after the glossary.";
 
 /// `build_single_pass_translation_system_prompt`: the line added when the header has no override block.

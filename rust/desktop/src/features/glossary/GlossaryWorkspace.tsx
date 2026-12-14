@@ -7,6 +7,7 @@ import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls"
 import { Modal } from "../../components/Modal";
 import type { GlossaryData, GlossaryRow } from "../../lib/api";
 import { isTauri, pickGlossaryFile } from "../../lib/platform";
+import { DEFAULT_GLOSSARY_TEMPERATURE } from "../../lib/defaults";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { GlossaryHistoryModal } from "./GlossaryHistoryModal";
@@ -1282,7 +1283,7 @@ export function GlossaryWorkspace() {
                       min={0}
                       max={2}
                       step={0.05}
-                      value={Number(config.manual_glossary_temperature ?? 0.1)}
+                      value={Number(config.manual_glossary_temperature ?? DEFAULT_GLOSSARY_TEMPERATURE)}
                       onChange={(e) => setValue("manual_glossary_temperature", Number(e.target.value))}
                       className="mt-1 h-8 w-full rounded-[6px] border border-hairline bg-field px-2 font-mono text-[12.5px] text-fg tabular-nums outline-none focus:border-accent"
                     />

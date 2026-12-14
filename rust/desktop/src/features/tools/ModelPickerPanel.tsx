@@ -4,6 +4,7 @@ import { AlertTriangle, Check, Eye, EyeOff, KeyRound, Plus, RefreshCw, Search, S
 import { useShallow } from "zustand/react/shallow";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
+import { configModel } from "../../lib/defaults";
 
 export function ModelPickerPanel({ compact = false, fitParent = false, onPicked, onOpenKeys }: {
   compact?: boolean;
@@ -51,7 +52,7 @@ export function ModelPickerPanel({ compact = false, fitParent = false, onPicked,
   const [customDraft, setCustomDraft] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
 
-  const activeModel = String(config.model ?? "");
+  const activeModel = configModel(config);
   const activeProvider = routeReadiness?.provider ?? "";
 
   const sortedProviders = useMemo(() => {

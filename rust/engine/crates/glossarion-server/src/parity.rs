@@ -790,7 +790,7 @@ async fn test_api_key(
     let default_model = st
         .config
         .get_str("model")
-        .unwrap_or_else(|| "gpt-4o".into());
+        .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
 
     let (api_key, provider_hint, model_hint, endpoint_override) = if pool_id != "main" {
         if let Some(idx) = index {

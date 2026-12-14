@@ -23,8 +23,11 @@ use tokio_util::sync::CancellationToken;
 // ---------------------------------------------------------------------------------------------
 
 /// Default delay of a config without `delay` (settings_rules.DEFAULT_DELAY, the `delay`
-/// default in the Settings screen); without `delay_max` it is fixed.
+/// default in the Settings screen).
 const DEFAULT_DELAY_SECS: f64 = 3.0;
+/// Range max of a config without `delay` (settings_rules.DEFAULT_DELAY_MAX): a new user waits
+/// 3-7 s, as in PySide6. A saved `delay` without `delay_max` is fixed.
+const DEFAULT_DELAY_MAX_SECS: f64 = 7.0;
 
 static STAGGER_STATE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
@@ -81,7 +84,7 @@ pub fn global_delay_range(cfg: &ConfigStore) -> (f64, f64) {
     let max_num = max_raw.as_ref().and_then(delay_number);
     match raw {
         None => {
-            let hi = max_num.unwrap_or(DEFAULT_DELAY_SECS);
+            let hi = max_num.unwrap_or(DEFAULT_DELAY_MAX_SECS);
             (DEFAULT_DELAY_SECS, hi.max(DEFAULT_DELAY_SECS))
         }
         Some(v) => {
@@ -447,7 +450,7 @@ pub fn build_context_rotators(
     context: KeyContext,
     default_model_spec: &str,
 ) -> ContextRotators {
-    let force_rot = cfg.get_bool_any(&["force_key_rotation"], false);
+    let force_rot = cfg.get_bool_any(&["force_key_rotation"], true);
     let rot_freq = cfg.get_u64_any(&["rotation_frequency"], 1).max(1) as usize;
     let mut next_id = 1i64;
 
@@ -521,7 +524,7 @@ pub fn build_context_rotators(
         }
     }
     // Optional main-key fallback if `use_main_key_fallback` is true and primary is a multi-key pool
-    if cfg.get_bool_any(&["use_main_key_fallback"], false) && primary_pool_name != "main" {
+    if cfg.get_bool_any(&["use_main_key_fallback"], true) && primary_pool_name != "main" {
         let (manifest_id, requires_key) = {
             let reg = providers.lock().unwrap();
             let (m, _) = reg.resolve_model(default_model_spec);
@@ -828,15 +831,15 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
     let mut trunc_retries_used = 0usize;
     let max_trunc_retries = ctx
         .config
-        .get_u64_any(&["truncation_retry_attempts"], 1)
+        .get_u64_any(&["truncation_retry_attempts"], 3)
         .clamp(0, 3) as usize;
     let enable_streaming =
-        ctx.allow_streaming && ctx.config.get_bool_any(&["enable_streaming"], true);
-    let stream_thinking_logs = ctx.config.get_bool_any(&["stream_thinking_logs"], true);
+        ctx.allow_streaming && ctx.config.get_bool_any(&["enable_streaming"], false);
+    let stream_thinking_logs = ctx.config.get_bool_any(&["stream_thinking_logs"], false);
     let save_payloads = ctx
         .config
         .get_bool_any(&["debug_payload_logging", "save_payloads"], false);
-    let disable_refusal_checks = ctx.config.get_bool_any(&["disable_refusal_checks"], false);
+    let disable_refusal_checks = ctx.config.get_bool_any(&["disable_refusal_checks"], true);
     let custom_refusal_patterns: Vec<String> = ctx
         .config
         .get("refusal_patterns")
@@ -1016,7 +1019,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         req.stream = (enable_streaming && manifest.supports_streaming) || manifest.force_stream;
         req.enable_repetition_watch = ctx.config.get_bool_any(
             &["forced_truncation_enabled", "enable_repetition_watch"],
-            true,
+            false,
         );
         req.provider_settings = provider_settings_from_config(ctx.config);
 
@@ -1816,8 +1819,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("cfg.db")).unwrap();
         let cfg = ConfigStore::new(db);
-        // a new user: the Settings screen's default, fixed
-        assert_eq!(global_delay_range(&cfg), (3.0, 3.0));
+        // a new user: PySide6's default range (settings_rules.delay_range_for: 3-7)
+        assert_eq!(global_delay_range(&cfg), (3.0, 7.0));
         let mut up = Map::new();
         up.insert("delay".into(), json!(0.5));
         cfg.patch(&up).unwrap();

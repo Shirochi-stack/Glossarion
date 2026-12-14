@@ -145,7 +145,7 @@ fn build_qa_options(
                 "qa_scanner_settings.min_duplicate_word_count",
                 "qa_min_duplicate_words",
             ],
-            300,
+            500,
         )
         .max(50) as usize;
     let dup_thresh = cfg.get_f64_any(
@@ -161,7 +161,7 @@ fn build_qa_options(
                 "qa_scanner_settings.foreign_char_threshold",
                 "qa_max_foreign_chars",
             ],
-            6,
+            0,
         )
         .max(1) as usize;
     let strict_terms = cfg.get_bool_any(
@@ -879,14 +879,14 @@ impl JobEngine {
         // Phase 5: Optional Post-Translation QA Scan
         let post_qa = self.config.get_bool_any(
             &["post_qa_scan", "enable_post_qa_scan", "scan_phase_enabled"],
-            false,
+            true,
         );
         if post_qa {
             self.update_job_phase(job_id, "Post-Translation QA Scan");
             let mode_str = self
                 .config
                 .get_str("scan_phase_mode")
-                .unwrap_or_else(|| "quick".into());
+                .unwrap_or_else(|| "quick-scan".into());
             self.run_qa_scan_inline(job_id, &book, &mode_str).await?;
         }
 
@@ -975,7 +975,7 @@ impl JobEngine {
         let model_spec = self
             .config
             .get_str("model")
-            .unwrap_or_else(|| "gpt-4o".into());
+            .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
         let (manifest, model_id) = {
             let reg = self.providers.lock().unwrap();
             let (m, id) = reg.resolve_model(&model_spec);
@@ -996,12 +996,14 @@ impl JobEngine {
             base_system_prompt
         };
 
+        // PySide6 sends its 0.3 default when no temperature is saved.
         let temperature = self
             .config
             .get("translation_temperature")
             .ok()
             .flatten()
             .and_then(|v| v.as_f64())
+            .or(Some(0.3))
             .map(|f| f as f32);
         let max_tokens = {
             let v = self.config.get_u64_any(&["max_output_tokens"], 0);
@@ -1045,7 +1047,7 @@ impl JobEngine {
             .config
             .get_str("remove_ai_artifacts")
             .unwrap_or_else(|| "medium".into());
-        let max_retries = self.config.get_u64_any(&["max_retries"], 3).clamp(1, 8) as usize;
+        let max_retries = self.config.get_u64_any(&["max_retries"], 7).clamp(1, 8) as usize;
         let retry_truncated = self.config.get_bool_any(&["retry_truncated"], true);
         let wait_for_chunks = self.config.get_bool_any(&["wait_for_chunks"], true);
         let history_limit = ts.history_limit;
@@ -1128,7 +1130,7 @@ impl JobEngine {
             "preflight",
             format!(
                 "⚙️ Chunk Budget: {chunk_budget} tok · Temp: {temp_str} · Max Out: {max_out_str} · Retries: {max_retries} · Context: {context_mode} · Glossary: {gloss_label} · Streaming: {} · Pending: {}/{}",
-                if self.config.get_bool_any(&["enable_streaming"], true) { "On" } else { "Off" },
+                if self.config.get_bool_any(&["enable_streaming"], false) { "On" } else { "Off" },
                 pending.len(),
                 chapters.len()
             ),
@@ -1977,7 +1979,7 @@ impl JobEngine {
         let model_spec = self
             .config
             .get_str("model")
-            .unwrap_or_else(|| "gpt-4o".into());
+            .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
 
         // Honor `translate_metadata_fields` config dict (`title`, `description`, `subject`; default true)
         let (want_title, want_desc, want_subjects) = match self.config.get("translate_metadata_fields").ok().flatten() {
@@ -2206,7 +2208,7 @@ impl JobEngine {
         let model_spec = cfg
             .get_str_any(&["qa_scanner_settings.ai_truncation_model"])
             .or_else(|| cfg.get_str("model"))
-            .unwrap_or_else(|| "gpt-4o".into());
+            .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
         let prompt = cfg
             .get_str_any(&["qa_scanner_settings.ai_truncation_prompt"])
             .or_else(|| {
@@ -2565,7 +2567,7 @@ impl JobEngine {
         let model_spec = self
             .config
             .get_str("model")
-            .unwrap_or_else(|| "gpt-4o".into());
+            .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
         let rotators = build_context_rotators(
             &self.config,
             &self.providers,
@@ -3527,7 +3529,7 @@ impl JobEngine {
                 let model_spec = engine
                     .config
                     .get_str("model")
-                    .unwrap_or_else(|| "gpt-4o".into());
+                    .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
                 let rotators = build_context_rotators(
                     &engine.config,
                     &engine.providers,
@@ -3566,6 +3568,7 @@ impl JobEngine {
                     .ok()
                     .flatten()
                     .and_then(|v| v.as_f64())
+                    .or(Some(0.3))
                     .map(|f| f as f32);
                 let max_tok = {
                     let v = engine.config.get_u64_any(&["max_output_tokens"], 0);
@@ -3672,7 +3675,7 @@ impl JobEngine {
             return (html.to_string(), 0);
         }
         let settings = crate::manga_settings::MangaSettings::load(&self.config);
-        let model_spec = self.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
+        let model_spec = self.config.get_str("model").unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
         let rotators = build_context_rotators(&self.config, &self.providers, KeyContext::Translation, &model_spec);
         let models = crate::manga_vision::MangaModels::default();
         let env = crate::manga_pipeline::PageEnv {
@@ -3730,7 +3733,7 @@ impl JobEngine {
         crate::manga_vision::MangaModels,
     ) {
         let settings = crate::manga_settings::MangaSettings::load(&self.config);
-        let model_spec = self.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
+        let model_spec = self.config.get_str("model").unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
         let rotators = build_context_rotators(&self.config, &self.providers, KeyContext::Translation, &model_spec);
         let book_id = self
             .db
@@ -3950,7 +3953,7 @@ impl JobEngine {
         let jid = job_id.clone();
         tokio::spawn(async move {
             let res: Result<()> = async {
-                let model_spec = engine.config.get_str("model").unwrap_or_else(|| "gpt-4o".into());
+                let model_spec = engine.config.get_str("model").unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
                 let rotators = build_context_rotators(
                     &engine.config,
                     &engine.providers,

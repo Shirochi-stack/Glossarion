@@ -987,7 +987,7 @@ pub fn list_key_pools(cfg: &ConfigStore) -> Result<KeyPoolsView> {
     let force_key_rotation = all
         .get("force_key_rotation")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        .unwrap_or(true);
     let rotation_frequency = all
         .get("rotation_frequency")
         .and_then(|v| v.as_i64())
@@ -1533,7 +1533,7 @@ pub fn export_key_pools(cfg: &ConfigStore, redact: bool) -> Result<Value> {
         "version": 1,
         "exported_at": Utc::now().to_rfc3339(),
         "redacted": redact,
-        "force_key_rotation": all.get("force_key_rotation").and_then(|v| v.as_bool()).unwrap_or(false),
+        "force_key_rotation": all.get("force_key_rotation").and_then(|v| v.as_bool()).unwrap_or(true),
         "rotation_frequency": all.get("rotation_frequency").and_then(|v| v.as_i64()).unwrap_or(1),
         "pools": pools_obj,
     }))

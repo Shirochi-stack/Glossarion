@@ -84,7 +84,7 @@ impl ImageSettings {
                 .map(|m| m.trim().eq_ignore_ascii_case("vision"))
                 .unwrap_or(false),
             skip_translation: cfg.get_bool_any(&["vision_ocr_skip_translation"], false),
-            chunk_height: cfg.get_u64_any(&["image_chunk_height"], 2000) as u32,
+            chunk_height: cfg.get_u64_any(&["image_chunk_height"], 1500) as u32,
             overlap_percent: cfg.get_f64_any(&["image_chunk_overlap", "image_chunk_overlap_percent"], 3.0) as f32,
             min_overlap_px: cfg.get_u64_any(&["image_chunk_min_overlap_pixels"], 80) as u32,
             max_images: max,

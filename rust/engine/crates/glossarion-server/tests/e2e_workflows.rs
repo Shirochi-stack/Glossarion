@@ -1020,6 +1020,8 @@ async fn flow6_key_pools_masking_429_rotation_and_refusal_fallback() {
             "delay": 0,
             "auto_glossary_mode": "no_glossary",
             "enable_streaming": false,
+            // PySide6 turns refusal checks off by default; this flow tests them.
+            "disable_refusal_checks": false,
             "batch_translation": false,
             "multipass_mode": false
         }))

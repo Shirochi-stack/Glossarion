@@ -394,7 +394,7 @@ where
 
     let model_spec = config
         .get_str_any(&["refinement_model", "model"])
-        .unwrap_or_else(|| "gpt-4o".into());
+        .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
     let rotators = build_context_rotators(
         config,
         providers,
@@ -410,7 +410,7 @@ where
         let v = config.get_u64_any(&["max_output_tokens"], 0);
         (v > 0).then_some(v as u32)
     };
-    let max_retries = config.get_u64_any(&["max_retries"], 3).clamp(1, 8) as usize;
+    let max_retries = config.get_u64_any(&["max_retries"], 7).clamp(1, 8) as usize;
     let write_sdlxliff = config.get_bool_any(&["output_sdlxliff", "write_sdlxliff"], true);
     let remove_ai_artifacts = config
         .get_str("remove_ai_artifacts")

@@ -205,7 +205,7 @@ where
     let mode_lc = mode.trim().to_ascii_lowercase();
     let model_spec = config
         .get_str_any(&["glossary_model", "model"])
-        .unwrap_or_else(|| "gpt-4o".into());
+        .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
     let g_provider_id = {
         let reg = providers.lock().unwrap();
         reg.resolve_model(&model_spec).0.id.clone()
@@ -226,7 +226,7 @@ where
     let g_temp = config
         .get_f64_any(
             &["manual_glossary_temperature", "glossary_temperature"],
-            0.1,
+            0.3,
         )
         .clamp(0.0, 2.0) as f32;
     let g_max_tokens = config
@@ -363,7 +363,7 @@ where
         .map(|(idx, slice)| (idx, slice.to_vec()))
         .collect();
     let total_batches = merged_groups.len();
-    let max_retries = config.get_u64_any(&["max_retries"], 3).clamp(1, 8) as usize;
+    let max_retries = config.get_u64_any(&["max_retries"], 7).clamp(1, 8) as usize;
 
     let processed_atomic = std::sync::atomic::AtomicUsize::new(processed);
     let progress_cb = Mutex::new(&mut on_progress);
@@ -1079,7 +1079,7 @@ pub async fn run_glossary_refinement(
 
     let model_spec = config
         .get_str_any(&["glossary_refinement_model", "glossary_model", "model"])
-        .unwrap_or_else(|| "gpt-4o".into());
+        .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
     let rotators = build_context_rotators(
         config,
         providers,
@@ -1092,7 +1092,7 @@ pub async fn run_glossary_refinement(
     let g_temp = config
         .get_f64_any(
             &["manual_glossary_temperature", "glossary_temperature"],
-            0.1,
+            0.3,
         )
         .clamp(0.0, 2.0) as f32;
     let g_max_tokens = config
@@ -1156,7 +1156,7 @@ pub async fn run_glossary_refinement(
         .trim()
         .to_ascii_lowercase();
     let skip_dedupe = config.get_bool_any(&["glossary_refinement_skip_dedupe"], false);
-    let max_retries = config.get_u64_any(&["max_retries"], 3).clamp(1, 6) as usize;
+    let max_retries = config.get_u64_any(&["max_retries"], 7).clamp(1, 6) as usize;
 
     // Preserve user aliases & auto_inject flags by normalized source name
     let mut meta_by_source: std::collections::HashMap<String, (Vec<String>, bool)> =
@@ -1231,7 +1231,7 @@ pub async fn run_glossary_refinement(
         .map(|r| (r.type_key.clone(), r))
         .collect();
     let reopen_on_source_change =
-        config.get_bool_any(&["glossary_refinement_reopen_on_source_change"], true);
+        config.get_bool_any(&["glossary_refinement_reopen_on_source_change"], false);
 
     let mut entries_by_type: Vec<(String, Vec<glossarion_core::glossary::GlossaryTerm>)> =
         Vec::new();
