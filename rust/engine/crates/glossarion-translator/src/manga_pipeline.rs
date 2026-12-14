@@ -622,7 +622,10 @@ async fn translate_texts(env: &PageEnv<'_>, page: &RgbImage, texts: &[String]) -
             .map(|g| g.prompt_block)
             .unwrap_or_default()
     };
-    let main_prompt = env.config.get_str("system_prompt").unwrap_or_default();
+    let main_prompt = glossarion_core::profiles::apply_split_marker_instruction(
+        &glossarion_core::profiles::active_system_prompt(env.config),
+        "",
+    );
     if s.full_page_context {
         let mut system = apply_language(&s.full_page_context_prompt, language);
         if !main_prompt.trim().is_empty() {

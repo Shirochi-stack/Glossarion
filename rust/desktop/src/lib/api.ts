@@ -103,7 +103,12 @@ export interface JobsSnapshot {
 export interface ProfileItem {
   name: string;
   content: string;
+  /** Can't be deleted: "Delete" resets it to its built-in text. */
   protected: boolean;
+  /** One of PySide6's built-in profiles (listed first, in PySide6's order). */
+  builtin?: boolean;
+  /** A built-in profile whose saved text differs from the built-in text. */
+  modified?: boolean;
 }
 
 export interface ProfilesView {

@@ -788,35 +788,8 @@ pub fn refinement_user_prompt_key(mode: &str) -> &'static str {
     }
 }
 
-/// `_replace_qa_issues_placeholder`.
-pub fn replace_qa_issues_placeholder(prompt: &str, qa_issues: &str) -> String {
-    const PLACEHOLDERS: [&str; 3] = ["{QA_Issues}", "{QA_ISSUES}", "{qa_issues}"];
-    if !PLACEHOLDERS.iter().any(|p| prompt.contains(p)) {
-        return prompt.to_string();
-    }
-    if !qa_issues.is_empty() {
-        let text = format!("QA issue(s) to address: {qa_issues}");
-        let mut out = prompt.to_string();
-        for p in PLACEHOLDERS {
-            out = out.replace(p, &text);
-        }
-        return out;
-    }
-    let mut lines: Vec<&str> = Vec::new();
-    for line in prompt.lines() {
-        if PLACEHOLDERS.iter().any(|p| line.contains(p)) {
-            if let Some(prev) = lines.last() {
-                let prev = prev.trim().to_ascii_lowercase();
-                if prev.contains("qa issue") && prev.ends_with(':') {
-                    lines.pop();
-                }
-            }
-            continue;
-        }
-        lines.push(line);
-    }
-    lines.join("\n").trim().to_string()
-}
+/// `_replace_qa_issues_placeholder` (shared with the refinement system prompts in glossarion-core).
+pub use glossarion_core::profiles::replace_qa_issues_placeholder;
 
 /// `_format_refinement_prompt` for a user prompt: `{target_lang}`, the QA placeholders and
 /// `{html}`/`{content}` are filled; without an HTML placeholder the HTML follows the prompt.

@@ -160,7 +160,10 @@ pub async fn translate_image_bytes(env: &PageEnv<'_>, s: &ImageSettings, bytes: 
     let max_tokens = Some(env.settings.output_token_limit(env.config).unwrap_or(8192));
     let language = env.settings.target_language.clone();
     let main_prompt = crate::manga_pipeline::apply_language(
-        &env.config.get_str("system_prompt").unwrap_or_default(),
+        &glossarion_core::profiles::apply_split_marker_instruction(
+            &glossarion_core::profiles::active_system_prompt(env.config),
+            "",
+        ),
         &language,
     );
     let glossary = env

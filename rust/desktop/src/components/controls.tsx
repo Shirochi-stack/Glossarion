@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, 
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Eye, EyeOff, Plus, Search, X } from "lucide-react";
 import type { SettingMeta } from "../lib/api";
+import { Modal } from "./Modal";
 
 const fieldBase =
   "h-8.5 rounded-[7px] border border-hairline bg-field px-3 text-[13px] text-fg outline-none transition-colors " +
@@ -516,30 +517,28 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", d
   }, [open, onCancel]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
-      <div className="w-full max-w-[400px] rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
-        <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
-        <p className="mt-1.5 text-[13px] leading-relaxed text-muted">{message}</p>
-        <div className="mt-5 flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={onConfirm}
-            className={`rounded-[7px] px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 ${
-              danger ? "bg-danger" : "bg-accent"
-            }`}
-          >
-            {confirmLabel}
-          </button>
-        </div>
+    <Modal onClose={onCancel} label={title} maxWidth={400} scroll className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
+      <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
+      <p className="mt-1.5 text-[13px] leading-relaxed text-muted">{message}</p>
+      <div className="mt-5 flex justify-end gap-2">
+        <button
+          type="button"
+          onClick={onCancel}
+          className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          onClick={onConfirm}
+          className={`rounded-[7px] px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95 ${
+            danger ? "bg-danger" : "bg-accent"
+          }`}
+        >
+          {confirmLabel}
+        </button>
       </div>
-    </div>
+    </Modal>
   );
 }
 

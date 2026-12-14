@@ -4,6 +4,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
 import { Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
+import { Modal } from "../../components/Modal";
 import type { GlossaryData, GlossaryRow } from "../../lib/api";
 import { isTauri, pickGlossaryFile } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
@@ -1181,6 +1182,19 @@ export function GlossaryWorkspace() {
                   >
                     <Plus size={12} /> New
                   </button>
+                  {activeGProfileItem && activeGProfileItem.protected && (
+                    // Default and On-device are PySide6's built-ins: "Delete" resets them to the built-in text.
+                    <button
+                      type="button"
+                      aria-label="Reset glossary profile to built-in text"
+                      title={activeGProfileItem.modified ? "Reset to the built-in text" : "Built-in text (unchanged)"}
+                      disabled={activeGProfileItem.modified === false}
+                      onClick={() => void deleteGlossaryProfile(activeGlossaryProfile, glossaryBucket)}
+                      className="flex items-center gap-1 rounded-[7px] border border-hairline bg-field px-2.5 py-1.5 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40 disabled:hover:bg-field"
+                    >
+                      <RotateCcw size={12} /> Reset
+                    </button>
+                  )}
                   {activeGProfileItem && !activeGProfileItem.protected && (
                     <button
                       type="button"
@@ -1328,186 +1342,181 @@ export function GlossaryWorkspace() {
 
       {/* Glossary Refinement Modal */}
       {refineOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-sm"
-          onMouseDown={(e) => e.target === e.currentTarget && setRefineOpen(false)}
-        >
-          <div className="w-full max-w-[480px] rounded-[14px] border border-hairline-strong bg-card p-5 shadow-[var(--shadow-lg)]">
-            <div className="mb-4 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Wand2 size={16} className="text-accent" />
-                <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-fg">Glossary Refinement</h2>
-              </div>
-              <button
-                type="button"
-                aria-label="Close refinement dialog"
-                onClick={() => setRefineOpen(false)}
-                className="rounded-[6px] p-1 text-muted hover:bg-card-hover hover:text-fg"
-              >
-                <X size={15} />
-              </button>
+        <Modal onClose={() => setRefineOpen(false)} maxWidth={480} scroll className="rounded-[14px] border border-hairline-strong bg-card p-5 shadow-[var(--shadow-lg)]">
+          <div className="mb-4 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Wand2 size={16} className="text-accent" />
+              <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-fg">Glossary Refinement</h2>
             </div>
-
-            <div className="space-y-4">
-              {glossaryProfiles.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="text-[12px] font-medium text-muted">Glossary Prompt Profile</div>
-                  <SelectDropdown
-                    label="Glossary Prompt Profile"
-                    value={activeGlossaryProfile || "Default"}
-                    onChange={(v) => void switchGlossaryProfile(v)}
-                    options={glossaryProfiles.map((p) => ({ value: p, label: p }))}
-                  />
-                </div>
-              )}
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-[13px] font-medium text-fg">Enable Automatic Refinement</div>
-                  <div className="text-[11.5px] text-muted">Clean duplicates, resolve surnames, and prune noise after extraction.</div>
-                </div>
-                <Toggle
-                  checked={!!config.glossary_refinement_enabled}
-                  label="Enable Automatic Refinement"
-                  onChange={(v) => setValue("glossary_refinement_enabled", v)}
-                />
-              </div>
-
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-[13px] font-medium text-fg">Wait for Full Extraction</div>
-                  <div className="text-[11.5px] text-muted">Run refinement only once all chapters finish extracting.</div>
-                </div>
-                <Toggle
-                  checked={!!config.glossary_refinement_wait_for_completion}
-                  label="Wait for Full Extraction"
-                  onChange={(v) => setValue("glossary_refinement_wait_for_completion", v)}
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <div className="text-[12px] font-medium text-muted">Entry Types</div>
-                  <SelectDropdown
-                    label="Refinement Entry Types"
-                    value={String(config.glossary_refinement_type_mode || "all")}
-                    onChange={(v) => setValue("glossary_refinement_type_mode", v)}
-                    options={[
-                      { value: "all", label: "All Types" },
-                      { value: "selected", label: "Selected Types" },
-                    ]}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <div className="text-[12px] font-medium text-muted">Chunking Mode</div>
-                  <SelectDropdown
-                    label="Refinement Chunking Mode"
-                    value={String(config.glossary_refinement_chunking_mode || "all")}
-                    onChange={(v) => setValue("glossary_refinement_chunking_mode", v)}
-                    options={[
-                      { value: "all", label: "All Together" },
-                      { value: "by_type", label: "By Entry Type" },
-                      { value: "chunked", label: "Chunked Batches" },
-                    ]}
-                  />
-                </div>
-              </div>
-
-              {(data?.refinement_progress?.length ?? 0) > 0 && (
-                <div className="rounded-[9px] border border-hairline bg-field/50 p-3">
-                  <div className="mb-2 flex items-center justify-between text-[11.5px] font-medium text-muted">
-                    <span>Refinement Progress by Type</span>
-                    <span className="tabular-nums">
-                      {data!.refinement_progress!.filter((p) => p.status === "completed").length} /{" "}
-                      {data!.refinement_progress!.length} done
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {data!.refinement_progress!.map((rp) => {
-                      const cls =
-                        rp.status === "completed"
-                          ? "bg-ok/15 text-ok"
-                          : rp.status === "failed"
-                            ? "bg-danger/15 text-danger"
-                            : rp.status === "in_progress"
-                              ? "bg-accent-soft text-accent"
-                              : "bg-[var(--hairline)] text-muted";
-                      const tip = [
-                        `${rp.entry_type}: ${rp.status}`,
-                        rp.model_name ? `Model: ${rp.model_name}` : "",
-                        rp.entry_count_before > 0 ? `${rp.entry_count_before} → ${rp.entry_count_after} terms` : "",
-                        rp.error ? `Error: ${rp.error}` : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" · ");
-                      return (
-                        <span
-                          key={rp.type_key}
-                          title={tip}
-                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${cls}`}
-                        >
-                          <span>{rp.entry_type}</span>
-                          {rp.status === "completed" && rp.entry_count_before > 0 && (
-                            <span className="opacity-80">
-                              {rp.entry_count_before}→{rp.entry_count_after}
-                            </span>
-                          )}
-                        </span>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <div className="text-[13px] font-medium text-fg">Force Re-refine Completed Types</div>
-                  <div className="text-[11.5px] text-muted">Otherwise already-refined types are skipped unless new source terms are added.</div>
-                </div>
-                <Toggle
-                  checked={forceRefine}
-                  label="Force Re-refine Completed Types"
-                  onChange={setForceRefine}
-                />
-              </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setRefineOpen(false);
-                  setWorkspace("settings");
-                  goTo("glossary_refinement_system_prompt");
-                }}
-                className="flex w-full items-center justify-center gap-1.5 rounded-[8px] border border-hairline bg-field px-3 py-2 text-[12.5px] font-medium text-fg hover:bg-card-hover"
-              >
-                <Settings2 size={13} /> Edit Refinement Prompt &amp; Advanced Settings →
-              </button>
-            </div>
-
-            <div className="mt-5 flex items-center justify-end gap-2 border-t border-hairline pt-4">
-              <button
-                type="button"
-                onClick={() => setRefineOpen(false)}
-                className="rounded-[8px] border border-hairline px-3 py-1.5 text-[12.5px] font-medium text-muted hover:text-fg"
-              >
-                Close
-              </button>
-              <button
-                type="button"
-                disabled={!activeBookPath || isExtracting}
-                onClick={() => {
-                  setValue("glossary_refinement_enabled", true);
-                  setRefineOpen(false);
-                  void useSettings.getState().flushNow().then(() =>
-                    runJob("glossary", undefined, { action: "refine", enable_refinement: true, force: forceRefine }),
-                  );
-                }}
-                className="flex items-center gap-1.5 rounded-[8px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40"
-              >
-                <Wand2 size={13} /> {forceRefine ? "Force Refine All" : "Run Refinement"}
-              </button>
-            </div>
+            <button
+              type="button"
+              aria-label="Close refinement dialog"
+              onClick={() => setRefineOpen(false)}
+              className="rounded-[6px] p-1 text-muted hover:bg-card-hover hover:text-fg"
+            >
+              <X size={15} />
+            </button>
           </div>
-        </div>
+
+          <div className="space-y-4">
+            {glossaryProfiles.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[12px] font-medium text-muted">Glossary Prompt Profile</div>
+                <SelectDropdown
+                  label="Glossary Prompt Profile"
+                  value={activeGlossaryProfile || "Default"}
+                  onChange={(v) => void switchGlossaryProfile(v)}
+                  options={glossaryProfiles.map((p) => ({ value: p, label: p }))}
+                />
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[13px] font-medium text-fg">Enable Automatic Refinement</div>
+                <div className="text-[11.5px] text-muted">Clean duplicates, resolve surnames, and prune noise after extraction.</div>
+              </div>
+              <Toggle
+                checked={!!config.glossary_refinement_enabled}
+                label="Enable Automatic Refinement"
+                onChange={(v) => setValue("glossary_refinement_enabled", v)}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[13px] font-medium text-fg">Wait for Full Extraction</div>
+                <div className="text-[11.5px] text-muted">Run refinement only once all chapters finish extracting.</div>
+              </div>
+              <Toggle
+                checked={!!config.glossary_refinement_wait_for_completion}
+                label="Wait for Full Extraction"
+                onChange={(v) => setValue("glossary_refinement_wait_for_completion", v)}
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <div className="text-[12px] font-medium text-muted">Entry Types</div>
+                <SelectDropdown
+                  label="Refinement Entry Types"
+                  value={String(config.glossary_refinement_type_mode || "all")}
+                  onChange={(v) => setValue("glossary_refinement_type_mode", v)}
+                  options={[
+                    { value: "all", label: "All Types" },
+                    { value: "selected", label: "Selected Types" },
+                  ]}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-[12px] font-medium text-muted">Chunking Mode</div>
+                <SelectDropdown
+                  label="Refinement Chunking Mode"
+                  value={String(config.glossary_refinement_chunking_mode || "all")}
+                  onChange={(v) => setValue("glossary_refinement_chunking_mode", v)}
+                  options={[
+                    { value: "all", label: "All Together" },
+                    { value: "by_type", label: "By Entry Type" },
+                    { value: "chunked", label: "Chunked Batches" },
+                  ]}
+                />
+              </div>
+            </div>
+
+            {(data?.refinement_progress?.length ?? 0) > 0 && (
+              <div className="rounded-[9px] border border-hairline bg-field/50 p-3">
+                <div className="mb-2 flex items-center justify-between text-[11.5px] font-medium text-muted">
+                  <span>Refinement Progress by Type</span>
+                  <span className="tabular-nums">
+                    {data!.refinement_progress!.filter((p) => p.status === "completed").length} /{" "}
+                    {data!.refinement_progress!.length} done
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {data!.refinement_progress!.map((rp) => {
+                    const cls =
+                      rp.status === "completed"
+                        ? "bg-ok/15 text-ok"
+                        : rp.status === "failed"
+                          ? "bg-danger/15 text-danger"
+                          : rp.status === "in_progress"
+                            ? "bg-accent-soft text-accent"
+                            : "bg-[var(--hairline)] text-muted";
+                    const tip = [
+                      `${rp.entry_type}: ${rp.status}`,
+                      rp.model_name ? `Model: ${rp.model_name}` : "",
+                      rp.entry_count_before > 0 ? `${rp.entry_count_before} → ${rp.entry_count_after} terms` : "",
+                      rp.error ? `Error: ${rp.error}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <span
+                        key={rp.type_key}
+                        title={tip}
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${cls}`}
+                      >
+                        <span>{rp.entry_type}</span>
+                        {rp.status === "completed" && rp.entry_count_before > 0 && (
+                          <span className="opacity-80">
+                            {rp.entry_count_before}→{rp.entry_count_after}
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[13px] font-medium text-fg">Force Re-refine Completed Types</div>
+                <div className="text-[11.5px] text-muted">Otherwise already-refined types are skipped unless new source terms are added.</div>
+              </div>
+              <Toggle
+                checked={forceRefine}
+                label="Force Re-refine Completed Types"
+                onChange={setForceRefine}
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRefineOpen(false);
+                setWorkspace("settings");
+                goTo("glossary_refinement_system_prompt");
+              }}
+              className="flex w-full items-center justify-center gap-1.5 rounded-[8px] border border-hairline bg-field px-3 py-2 text-[12.5px] font-medium text-fg hover:bg-card-hover"
+            >
+              <Settings2 size={13} /> Edit Refinement Prompt &amp; Advanced Settings →
+            </button>
+          </div>
+
+          <div className="mt-5 flex items-center justify-end gap-2 border-t border-hairline pt-4">
+            <button
+              type="button"
+              onClick={() => setRefineOpen(false)}
+              className="rounded-[8px] border border-hairline px-3 py-1.5 text-[12.5px] font-medium text-muted hover:text-fg"
+            >
+              Close
+            </button>
+            <button
+              type="button"
+              disabled={!activeBookPath || isExtracting}
+              onClick={() => {
+                setValue("glossary_refinement_enabled", true);
+                setRefineOpen(false);
+                void useSettings.getState().flushNow().then(() =>
+                  runJob("glossary", undefined, { action: "refine", enable_refinement: true, force: forceRefine }),
+                );
+              }}
+              className="flex items-center gap-1.5 rounded-[8px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40"
+            >
+              <Wand2 size={13} /> {forceRefine ? "Force Refine All" : "Run Refinement"}
+            </button>
+          </div>
+        </Modal>
       )}
     </div>
   );
