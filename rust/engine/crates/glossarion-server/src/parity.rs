@@ -280,11 +280,15 @@ async fn import_config(
         }
         filtered.insert(k.clone(), v.clone());
     }
+    // Glossarion's `ENC:` keys are encrypted with a key this app does not have: skip them, like
+    // the first-start import does, and tell the user which keys have to be entered again.
+    let (filtered, skipped_encrypted) = glossarion_core::config::strip_encrypted_values(filtered);
 
     match st.config.patch(&filtered) {
         Ok(_) => Json(json!({
             "imported": filtered.len(),
             "backup": backup_name,
+            "skipped_encrypted": skipped_encrypted,
         }))
         .into_response(),
         Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),

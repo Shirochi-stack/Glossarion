@@ -289,19 +289,6 @@ export interface LogsResponse {
   latest_seq?: number;
 }
 
-export interface DirectTextResult {
-  ok: boolean;
-  text: string;
-  thinking_text?: string;
-  model: string;
-  input_tokens: number;
-  output_tokens: number;
-  reasoning_tokens: number;
-  cached_tokens: number;
-  finish_reason: string;
-  ttft_ms?: number | null;
-}
-
 export interface SdlxliffSegment {
   id: string;
   source: string;
@@ -653,7 +640,7 @@ export class Api {
       settings: Record<string, unknown>;
     }>(`/api/config/export${redact ? "?redact=1" : ""}`);
   importConfig = (bundle: Record<string, unknown>) =>
-    this.request<{ imported: number; backup: string }>("/api/config/import", {
+    this.request<{ imported: number; backup: string; skipped_encrypted?: string[] }>("/api/config/import", {
       method: "POST",
       body: JSON.stringify(bundle),
     });
@@ -939,11 +926,6 @@ export class Api {
     this.request<{ ok: boolean; deleted: number }>("/api/logs/clear", {
       method: "POST",
       body: JSON.stringify(jobId ? { job_id: jobId } : {}),
-    });
-  directText = (text: string, systemPrompt?: string) =>
-    this.request<DirectTextResult>("/api/translate/text", {
-      method: "POST",
-      body: JSON.stringify({ text, ...(systemPrompt ? { system_prompt: systemPrompt } : {}) }),
     });
 
   glossary = (path?: string, book?: string) => {

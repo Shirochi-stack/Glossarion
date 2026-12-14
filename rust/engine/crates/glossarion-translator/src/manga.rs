@@ -37,12 +37,13 @@ const MANGA_MODEL_CATALOG: &[(&str, &str, &str, &str, &str, u32, &str)] = &[
         "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector.onnx",
     ),
     (
-        "lama_inpaint_fp16",
-        "LaMa Text Inpainter (FP16)",
+        // Carve/LaMa-ONNX has only an fp32 file (lama_fp32.onnx, 208 MB); there is no fp16 export.
+        "lama_inpaint_fp32",
+        "LaMa Text Inpainter (FP32)",
         "inpaint",
         "Erases original Japanese/Korean/Chinese text cleanly inside bubbles (ONNX).",
-        "lama_fp16.onnx",
-        98,
+        "lama_fp32.onnx",
+        199,
         "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
     ),
     (
@@ -50,11 +51,35 @@ const MANGA_MODEL_CATALOG: &[(&str, &str, &str, &str, &str, u32, &str)] = &[
         "MangaOCR Local Vision Model",
         "ocr",
         "Optional offline Japanese manga OCR model (ONNX).",
-        "manga_ocr.onnx",
-        175,
+        // MangaOCR is an encoder + decoder pair; the extra files below (decoder, vocabulary and
+        // tokenizer/preprocessor configs) are downloaded into the same folder.
+        "manga_ocr/encoder_model.onnx",
+        440,
         "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/encoder_model.onnx",
     ),
 ];
+
+/// Files a model needs besides its main file: `(model id, file name under the models folder, url)`.
+const MANGA_MODEL_EXTRA_FILES: &[(&str, &str, &str)] = &[
+    ("manga_ocr_onnx", "manga_ocr/decoder_model.onnx", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/decoder_model.onnx"),
+    ("manga_ocr_onnx", "manga_ocr/vocab.txt", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/vocab.txt"),
+    ("manga_ocr_onnx", "manga_ocr/config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/config.json"),
+    ("manga_ocr_onnx", "manga_ocr/generation_config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/generation_config.json"),
+    ("manga_ocr_onnx", "manga_ocr/preprocessor_config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/preprocessor_config.json"),
+    ("manga_ocr_onnx", "manga_ocr/special_tokens_map.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/special_tokens_map.json"),
+    ("manga_ocr_onnx", "manga_ocr/tokenizer_config.json", "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/tokenizer_config.json"),
+];
+
+/// Every file of a model: its main file first, then its extra files, as `(file name, url)`.
+fn manga_model_files(id: &str, main_file: &str, main_url: &str) -> Vec<(String, String)> {
+    let mut files = vec![(main_file.to_string(), main_url.to_string())];
+    for (mid, name, url) in MANGA_MODEL_EXTRA_FILES {
+        if *mid == id {
+            files.push(((*name).to_string(), (*url).to_string()));
+        }
+    }
+    files
+}
 
 pub fn manga_models_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join("manga")
@@ -67,9 +92,14 @@ pub fn list_manga_models(data_dir: &Path) -> Vec<MangaModelInfo> {
         .iter()
         .map(|(id, name, role, desc, filename, approx_mb, url)| {
             let full = dir.join(filename);
-            let meta = std::fs::metadata(&full).ok();
-            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let installed = meta.map(|m| m.is_file() && m.len() > 0).unwrap_or(false);
+            let mut size_bytes = 0u64;
+            let mut installed = true;
+            for (file, _) in manga_model_files(id, filename, url) {
+                match std::fs::metadata(dir.join(&file)) {
+                    Ok(m) if m.is_file() && m.len() > 0 => size_bytes += m.len(),
+                    _ => installed = false,
+                }
+            }
             MangaModelInfo {
                 id: (*id).into(),
                 name: (*name).into(),
@@ -94,22 +124,29 @@ pub async fn download_manga_model(data_dir: &Path, model_id: &str) -> Result<Man
         .ok_or_else(|| anyhow!("Unknown manga model '{model_id}'"))?;
     let dir = manga_models_dir(data_dir);
     std::fs::create_dir_all(&dir)?;
-    let final_path = dir.join(spec.4);
-    let part_path = dir.join(format!("{}.part", spec.4));
-
     let client = shared_http_client();
-    let resp = client.get(spec.6).send().await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "HTTP {} downloading {} from {}",
-            resp.status(),
-            spec.1,
-            spec.6
-        ));
+    for (file, url) in manga_model_files(spec.0, spec.4, spec.6) {
+        let final_path = dir.join(&file);
+        if std::fs::metadata(&final_path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
+            continue;
+        }
+        if let Some(parent) = final_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let part_path = dir.join(format!("{file}.part"));
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "HTTP {} downloading {} from {}",
+                resp.status(),
+                spec.1,
+                url
+            ));
+        }
+        let bytes = resp.bytes().await?;
+        std::fs::write(&part_path, &bytes)?;
+        std::fs::rename(&part_path, &final_path)?;
     }
-    let bytes = resp.bytes().await?;
-    std::fs::write(&part_path, &bytes)?;
-    std::fs::rename(&part_path, &final_path)?;
 
     list_manga_models(data_dir)
         .into_iter()
@@ -123,13 +160,20 @@ pub fn delete_manga_model(data_dir: &Path, model_id: &str) -> Result<bool> {
         .iter()
         .find(|m| m.0 == model_id)
         .ok_or_else(|| anyhow!("Unknown manga model '{model_id}'"))?;
-    let path = manga_models_dir(data_dir).join(spec.4);
-    if path.is_file() {
-        std::fs::remove_file(&path)?;
-        Ok(true)
-    } else {
-        Ok(false)
+    let dir = manga_models_dir(data_dir);
+    let mut removed = false;
+    for (file, _) in manga_model_files(spec.0, spec.4, spec.6) {
+        let path = dir.join(&file);
+        if path.is_file() {
+            std::fs::remove_file(&path)?;
+            removed = true;
+        }
     }
+    // a model with its own folder (MangaOCR): drop the folder once it is empty
+    if let Some(parent) = Path::new(spec.4).parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::remove_dir(dir.join(parent));
+    }
+    Ok(removed)
 }
 
 const MANGA_SYSTEM_PROMPT: &str = "You are an expert manga translator. Read every speech bubble, narration box, and important SFX in reading order (right-to-left for manga, top-to-bottom for webtoons). Return ONLY a JSON object {\"bubbles\":[{\"speaker\":\"\",\"source\":\"original text\",\"translation\":\"natural English translation\"}]} or a clean numbered list of translated English dialogue lines if JSON is not possible.";
@@ -798,5 +842,34 @@ mod tests {
         assert!(delete_manga_model(tmp.path(), "rtdetr_bubble_v1").unwrap());
         assert!(!model_file.exists());
         assert!(!delete_manga_model(tmp.path(), "rtdetr_bubble_v1").unwrap());
+    }
+
+    #[test]
+    fn manga_ocr_needs_all_its_files_and_lama_is_fp32() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = list_manga_models(tmp.path());
+        assert!(models.iter().any(|m| m.id == "lama_inpaint_fp32" && m.filename == "lama_fp32.onnx"));
+        assert!(!models.iter().any(|m| m.id == "lama_inpaint_fp16"));
+        let ocr = models.iter().find(|m| m.id == "manga_ocr_onnx").unwrap();
+        assert!(!ocr.installed);
+
+        // the encoder alone is not an installed model
+        let dir = manga_models_dir(tmp.path()).join("manga_ocr");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("encoder_model.onnx"), b"x").unwrap();
+        let ocr = list_manga_models(tmp.path()).into_iter().find(|m| m.id == "manga_ocr_onnx").unwrap();
+        assert!(!ocr.installed);
+
+        for (id, file, _) in MANGA_MODEL_EXTRA_FILES {
+            assert_eq!(*id, "manga_ocr_onnx");
+            std::fs::write(manga_models_dir(tmp.path()).join(file), b"x").unwrap();
+        }
+        let ocr = list_manga_models(tmp.path()).into_iter().find(|m| m.id == "manga_ocr_onnx").unwrap();
+        assert!(ocr.installed);
+        assert!(MANGA_MODEL_EXTRA_FILES.iter().any(|(_, f, _)| f.ends_with("decoder_model.onnx")));
+        assert!(MANGA_MODEL_EXTRA_FILES.iter().any(|(_, f, _)| f.ends_with("vocab.txt")));
+
+        assert!(delete_manga_model(tmp.path(), "manga_ocr_onnx").unwrap());
+        assert!(!dir.exists());
     }
 }

@@ -12,14 +12,20 @@ pub enum QaScanMode {
     Quick,
     Full,
     AiHunter,
+    /// Custom Mode: every Full Scan check; the thresholds come from `qa_scanner_settings.*`.
+    Custom,
     GlossaryOnly,
 }
 
 impl QaScanMode {
+    /// Reads a mode id as the QA tab sends it ("quick-scan", "ai-hunter", "deep", "custom") or
+    /// as the engine and Glossarion name it ("quick_scan", "ai_hunter", "aggressive", ...).
+    /// Dashes and underscores are the same; anything unknown is a Quick Scan.
     pub fn from_str_loose(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "full" | "deep" => Self::Full,
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "full" | "deep" | "aggressive" => Self::Full,
             "ai_hunter" | "ai" | "artifacts" => Self::AiHunter,
+            "custom" | "custom_mode" => Self::Custom,
             "glossary" | "glossary_only" => Self::GlossaryOnly,
             _ => Self::Quick,
         }
@@ -97,6 +103,11 @@ pub struct QaScanOptions {
     /// sects/organizations, titles) to keep alert precision high. When `true`, soft concepts,
     /// cultivation terms, skills, and items are also audited.
     pub strict_terms: bool,
+    /// Characters from the start of each chapter that the duplicate check compares (`None` = all
+    /// text). Quick Scan sets it from `qa_scanner_settings.quick_scan_sample_size`.
+    pub duplicate_sample_chars: Option<usize>,
+    /// `false` turns the cross-chapter duplicate check off (`quick_scan_sample_size` = 0).
+    pub duplicate_check: bool,
 }
 
 impl Default for QaScanOptions {
@@ -107,6 +118,8 @@ impl Default for QaScanOptions {
             duplicate_overlap_threshold: 0.78,
             max_foreign_chars: 6,
             strict_terms: false,
+            duplicate_sample_chars: None,
+            duplicate_check: true,
         }
     }
 }
@@ -990,7 +1003,7 @@ pub fn analyze_chapter_diff(
         // 1. AI Artifacts / Refusals
         if matches!(
             opts.mode,
-            QaScanMode::Quick | QaScanMode::Full | QaScanMode::AiHunter
+            QaScanMode::Quick | QaScanMode::Full | QaScanMode::AiHunter | QaScanMode::Custom
         ) {
             if let Some(m) = ai_artifact_re().find(&tr) {
                 issue_seq += 1;
@@ -1008,7 +1021,7 @@ pub fn analyze_chapter_diff(
         }
 
         // 2. Untranslated foreign / CJK characters
-        if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full) {
+        if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom) {
             let foreign: String = tr.chars().filter(|&c| is_cjk(c)).collect();
             if foreign.chars().count() >= opts.max_foreign_chars {
                 issue_seq += 1;
@@ -1123,7 +1136,7 @@ pub fn analyze_chapter_diff(
         }
 
         // 4. Truncation (non-empty source paragraph with empty translation)
-        if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full)
+        if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom)
             && src.chars().count() >= 25
             && tr.trim().is_empty()
         {
@@ -1153,7 +1166,7 @@ pub fn analyze_chapter_diff(
     }
 
     // 5. Document-level broken HTML tags, missing images, repetition loops & severe length truncation
-    if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full) {
+    if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom) {
         if let Some(tag) = has_unbalanced_tags(translated_html) {
             issue_seq += 1;
             let tag_issue = QaIssue {
@@ -1350,13 +1363,23 @@ pub fn scan_chapters(
     });
 
     // Duplicate detection across consecutive chapters (or all pairs in Full mode)
-    if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full) && inputs.len() >= 2 {
+    if opts.duplicate_check
+        && matches!(
+            opts.mode,
+            QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom
+        )
+        && inputs.len() >= 2
+    {
         let word_sets: Vec<(usize, HashSet<String>)> = inputs
             .iter()
             .map(|ch| {
                 let plain = split_paragraphs(&ch.translated_html).join(" ");
                 let wc = plain.split_whitespace().count();
-                (wc, word_set(&plain))
+                let sampled: String = match opts.duplicate_sample_chars {
+                    Some(n) => plain.chars().take(n).collect(),
+                    None => plain,
+                };
+                (wc, word_set(&sampled))
             })
             .collect();
 
@@ -1364,7 +1387,7 @@ pub fn scan_chapters(
             if word_sets[i].0 < opts.min_duplicate_words {
                 continue;
             }
-            let max_j = if opts.mode == QaScanMode::Full {
+            let max_j = if matches!(opts.mode, QaScanMode::Full | QaScanMode::Custom) {
                 inputs.len()
             } else {
                 (i + 2).min(inputs.len())
@@ -2019,5 +2042,77 @@ mod tests {
         let real_chapter = r#"<html><head><title>Chapter 1</title></head><body><img src="art.jpg"/><p>陈淮生踏入山门。</p></body></html>"#;
         assert_eq!(classify_non_text_html(real_chapter), None);
         assert_eq!(split_paragraphs(real_chapter), vec!["陈淮生踏入山门。"]);
+    }
+
+    #[test]
+    fn qa_tab_mode_ids_are_recognised() {
+        assert_eq!(QaScanMode::from_str_loose("quick-scan"), QaScanMode::Quick);
+        assert_eq!(QaScanMode::from_str_loose("ai-hunter"), QaScanMode::AiHunter);
+        assert_eq!(QaScanMode::from_str_loose("ai_hunter"), QaScanMode::AiHunter);
+        assert_eq!(QaScanMode::from_str_loose("deep"), QaScanMode::Full);
+        assert_eq!(QaScanMode::from_str_loose("custom"), QaScanMode::Custom);
+        assert_eq!(QaScanMode::from_str_loose("Custom"), QaScanMode::Custom);
+        assert_eq!(QaScanMode::from_str_loose("nonsense"), QaScanMode::Quick);
+    }
+
+    fn dup_inputs() -> Vec<ChapterScanInput> {
+        // chapter 2 repeats the first 100 words of chapter 1, then goes its own way
+        let a: String = (0..400).map(|i| format!("word{i} ")).collect();
+        let b: String = (0..100)
+            .map(|i| format!("word{i} "))
+            .chain((0..300).map(|i| format!("other{i} ")))
+            .collect();
+        [("c1", a), ("c2", b)]
+            .into_iter()
+            .map(|(id, text)| {
+                let html = format!("<p>{}</p>", text.trim());
+                ChapterScanInput {
+                    id: id.into(),
+                    title: id.into(),
+                    output_file: format!("{id}.html"),
+                    source_html: html.clone(),
+                    translated_html: html,
+                }
+            })
+            .collect()
+    }
+
+    fn flagged_duplicate(opts: &QaScanOptions) -> bool {
+        let report = scan_chapters(&dup_inputs(), &[], opts);
+        report.chapters[1]
+            .issue_classes
+            .iter()
+            .any(|c| c == "duplicate")
+    }
+
+    #[test]
+    fn duplicate_sample_size_limits_the_compared_text_and_zero_disables() {
+        // all text: the chapters differ enough to pass
+        assert!(!flagged_duplicate(&QaScanOptions::default()));
+        // only the first ~500 characters are compared: the shared opening is flagged
+        let sampled = QaScanOptions {
+            duplicate_sample_chars: Some(500),
+            ..Default::default()
+        };
+        assert!(flagged_duplicate(&sampled));
+        // sample size 0 turns the duplicate check off
+        let off = QaScanOptions {
+            duplicate_sample_chars: Some(500),
+            duplicate_check: false,
+            ..Default::default()
+        };
+        assert!(!flagged_duplicate(&off));
+    }
+
+    #[test]
+    fn custom_mode_runs_the_full_checks_not_a_quick_scan() {
+        let custom = QaScanOptions {
+            mode: QaScanMode::Custom,
+            duplicate_sample_chars: Some(500),
+            ..Default::default()
+        };
+        let report = scan_chapters(&dup_inputs(), &[], &custom);
+        assert_eq!(report.mode, QaScanMode::Custom);
+        assert!(flagged_duplicate(&custom));
     }
 }

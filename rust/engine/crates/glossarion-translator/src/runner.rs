@@ -18,7 +18,7 @@ use glossarion_core::epub::{compute_content_hash, read_epub_chapter_html};
 use glossarion_core::glossary::GlossaryStore;
 use glossarion_core::progress::{compute_budget_fingerprint, wrap_chunk_html, ProgressStore};
 use glossarion_providers::{
-    ChatMessage, CompletionRequest, CompletionResponse, KeyContext, ProviderRegistry,
+    ChatMessage, CompletionRequest, KeyContext, ProviderRegistry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +26,6 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::sync::{oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -169,12 +168,31 @@ fn build_qa_options(
         &["qa_scanner_settings.strict_terms", "qa_strict_terms"],
         false,
     );
+    // Quick Scan only: `quick_scan_sample_size` = characters compared per chapter (100-50000),
+    // -1 = all text, 0 = no duplicate check (scan_html_folder.py).
+    let mut duplicate_sample_chars = None;
+    let mut duplicate_check = true;
+    if mode == glossarion_qa::QaScanMode::Quick {
+        let size = cfg
+            .get("qa_scanner_settings.quick_scan_sample_size")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+            .unwrap_or(1000);
+        match size {
+            -1 => {}
+            0 => duplicate_check = false,
+            n => duplicate_sample_chars = Some(n.clamp(100, 50_000) as usize),
+        }
+    }
     glossarion_qa::QaScanOptions {
         mode,
         min_duplicate_words: min_dup,
         duplicate_overlap_threshold: dup_thresh,
         max_foreign_chars: max_foreign,
         strict_terms,
+        duplicate_sample_chars,
+        duplicate_check,
     }
 }
 
@@ -1190,7 +1208,6 @@ impl JobEngine {
                 .await;
         }
 
-        let request_delay_ms = self.config.get_u64_any(&["request_delay_ms"], 0);
         let sem = Arc::new(Semaphore::new(concurrency));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let consecutive_failures = Arc::new(AtomicUsize::new(0));
@@ -1201,25 +1218,6 @@ impl JobEngine {
         for (dispatch_idx, ch) in pending.into_iter().enumerate() {
             if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
                 break;
-            }
-            if dispatch_idx > 0 && request_delay_ms > 0 {
-                self.bus.log_stage(
-                    job_id,
-                    book_id,
-                    "translate",
-                    "info",
-                    "pacing",
-                    format!(
-                        "⏱️ Queued {} — pacing delay {:.1}s before API call…",
-                        ch.title,
-                        request_delay_ms as f64 / 1000.0
-                    ),
-                    None,
-                );
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(request_delay_ms)) => {}
-                }
             }
             let permit = sem.clone().acquire_owned().await?;
             if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
@@ -2599,6 +2597,7 @@ impl JobEngine {
                     custom_css_path: custom_css,
                     chapters: compile_chapters.clone(),
                     output_path: epub_out,
+                    ncx_only: eng.config.get_bool_any(&["force_ncx_only"], true),
                 },
             )?;
             eng.bus.log_stage(
@@ -3187,101 +3186,6 @@ impl JobEngine {
             engine.finish_job(&job_id, res);
         });
         Ok(info)
-    }
-
-    /// Translate a single snippet of text directly using full key-pool & retry routing.
-    pub async fn translate_direct_text(
-        &self,
-        text: &str,
-        system_override: Option<&str>,
-    ) -> Result<CompletionResponse> {
-        let model_spec = self
-            .config
-            .get_str("model")
-            .unwrap_or_else(|| "gpt-4o".into());
-        let (manifest, model_id) = {
-            let reg = self.providers.lock().unwrap();
-            let (m, id) = reg.resolve_model(&model_spec);
-            (m.clone(), id)
-        };
-        let target_lang = self
-            .config
-            .get_str("output_language")
-            .unwrap_or_else(|| "English".into());
-        let disable_thinking = self
-            .config
-            .get_bool_any(&["direct_text_disable_thinking"], false);
-        let (reasoning_effort, thinking_budget) = if disable_thinking {
-            (None, None)
-        } else {
-            resolve_thinking_params(&self.config, &manifest.id)
-        };
-        let base_override = if self
-            .config
-            .get_bool_any(&["use_custom_openai_endpoint"], false)
-        {
-            self.config
-                .get_str_any(&["openai_base_url", "custom_endpoint"])
-        } else {
-            None
-        };
-        let system_prompt = system_override
-            .filter(|s| !s.trim().is_empty())
-            .map(String::from)
-            .or_else(|| self.config.get_str("system_prompt"))
-            .unwrap_or_else(|| {
-                format!("You are a literary translator. Translate accurately into natural {target_lang}.")
-            });
-        let req = CompletionRequest {
-            model: model_id,
-            base_url_override: base_override,
-            system_prompt,
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                content: text.to_string(),
-            }],
-            temperature: self
-                .config
-                .get("translation_temperature")
-                .ok()
-                .flatten()
-                .and_then(|v| v.as_f64())
-                .map(|f| f as f32),
-            max_tokens: {
-                let v = self.config.get_u64_any(&["max_output_tokens"], 0);
-                (v > 0).then_some(v as u32)
-            },
-            reasoning_effort,
-            thinking_budget,
-            ..Default::default()
-        };
-        let rotators = build_context_rotators(
-            &self.config,
-            &self.providers,
-            KeyContext::DirectText,
-            &model_spec,
-        );
-        let cancel = CancellationToken::new();
-        let res = dispatch_completion(DispatchContext {
-            config: &self.config,
-            providers: &self.providers,
-            rotators: &rotators,
-            default_model_spec: &model_spec,
-            base_req: &req,
-            max_retries: 2,
-            cancel: &cancel,
-            bus: Some(&self.bus),
-            job_id: "direct_text",
-            book_id: "",
-            stage: "translate",
-            tag: "Direct Text",
-            chapter_key: "direct_text",
-            allow_streaming: true,
-            check_refusals: true,
-            retry_truncated: false,
-        })
-        .await?;
-        Ok(res.response)
     }
 
     pub fn submit_async_batch_job(&self, book_id_or_path: String) -> Result<JobInfo> {

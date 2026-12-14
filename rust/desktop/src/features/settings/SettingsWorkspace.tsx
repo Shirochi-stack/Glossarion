@@ -183,8 +183,13 @@ function Footer() {
       const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
       const res = await api.importConfig(parsed);
       await init(api);
-      setTransferMsg(`Imported ${res.imported} settings (safety backup: ${res.backup})`);
-      setTimeout(() => setTransferMsg(""), 6000);
+      const skipped = res.skipped_encrypted ?? [];
+      setTransferMsg(
+        skipped.length > 0
+          ? `Imported ${res.imported} settings (safety backup: ${res.backup}). Skipped ${skipped.length} encrypted (ENC:) API key${skipped.length === 1 ? "" : "s"} (${skipped.slice(0, 3).join(", ")}${skipped.length > 3 ? ", …" : ""}): Glossarion's encryption key is not available here, so enter these keys again in Keys & Endpoints.`
+          : `Imported ${res.imported} settings (safety backup: ${res.backup})`,
+      );
+      setTimeout(() => setTransferMsg(""), skipped.length > 0 ? 20000 : 6000);
     } catch (err) {
       setTransferMsg(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
     }

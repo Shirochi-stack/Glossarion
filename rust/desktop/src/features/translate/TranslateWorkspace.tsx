@@ -15,7 +15,7 @@ import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 
-type PillKey = "context" | "glossary" | "temp" | "multipass" | "batch" | "run_menu" | "run_opts" | "log_menu" | null;
+type PillKey = "lang" | "chunk" | "context" | "glossary" | "temp" | "multipass" | "batch" | "run_menu" | "run_opts" | "log_menu" | null;
 
 function formatModelBadge(fullModel: string): { providerTag: string; shortName: string; isFree: boolean } {
   const trimmed = (fullModel || "").trim();
@@ -119,6 +119,19 @@ const GLOSSARY_MODE_SHORT: Record<string, string> = {
   single_pass: "Single Pass",
 };
 
+// Same list as src/language_options.py (TARGET_LANGUAGES) so the target-language menu offers what Glossarion does.
+const TARGET_LANGUAGES = [
+  "English", "Spanish", "French", "German", "Italian", "Portuguese", "Russian", "Arabic", "Hindi", "Bengali",
+  "Urdu", "Marathi", "Punjabi", "Gujarati", "Tamil", "Telugu", "Kannada", "Malayalam", "Nepali", "Sinhala",
+  "Chinese", "Chinese (Simplified)", "Chinese (Traditional)", "Japanese", "Korean", "Turkish", "Azerbaijani",
+  "Kazakh", "Uzbek", "Vietnamese", "Bahasa Indonesia", "Malay", "Filipino", "Thai", "Burmese", "Khmer", "Lao",
+  "Dutch", "Polish", "Ukrainian", "Persian", "Hebrew", "Greek", "Romanian", "Swedish", "Czech", "Catalan",
+  "Bulgarian", "Croatian", "Serbian", "Slovak", "Slovenian", "Hungarian", "Danish", "Finnish", "Norwegian",
+  "Swahili", "Afrikaans", "Amharic", "Hausa", "Yoruba", "Zulu",
+];
+
+const CHUNK_BUDGET_PRESETS = [4000, 8000, 12000, 16000, 32000];
+
 const CONTEXT_MODES: Array<{ value: string; label: string; short: string }> = [
   { value: "off", label: "Off", short: "Off" },
   { value: "contextual_history", label: "Contextual History", short: "Contextual" },
@@ -146,6 +159,25 @@ const MULTIPASS_MODES: Array<{ value: string; label: string; promptKey: string }
   { value: "partial.b", label: "Partial B", promptKey: "refinement_partial_b_system_prompt" },
   { value: "partial.b2", label: "Partial B2", promptKey: "refinement_partial_b2_system_prompt" },
 ];
+
+/** "5" -> [5, 5], "5-7" -> [5, 7], "5-" -> [5, 5], "7-5" -> [7, 7]; null for blank or anything else (settings_rules.parse_delay_range). */
+export function parseDelayRange(text: string): [number, number] | null {
+  const m = /^\s*(\d+(?:\.\d*)?|\.\d+)\s*(?:[-–—]\s*(\d+(?:\.\d*)?|\.\d+)?\s*)?$/.exec(text);
+  if (!m) return null;
+  const lo = Number(m[1]);
+  const hi = m[2] !== undefined ? Number(m[2]) : lo;
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  return [lo, Math.max(lo, hi)];
+}
+
+/** What the delay field shows for the stored `delay` / `delay_max`: "5" or "5-7" (default 3, fixed). */
+export function formatDelayRange(low: unknown, high: unknown): string {
+  const n = Number(low ?? 3);
+  const lo = Number.isFinite(n) && n >= 0 ? n : 3;
+  const h = Number(high);
+  const hi = high !== "" && high != null && Number.isFinite(h) && h > lo ? h : lo;
+  return hi > lo ? `${lo}-${hi}` : String(lo);
+}
 
 function Popover({ open, onClose, align = "left", placement = "bottom", children }: {
   open: boolean; onClose: () => void; align?: "left" | "right"; placement?: "bottom" | "top"; children: React.ReactNode;
@@ -235,19 +267,14 @@ export function TranslateWorkspace() {
   } = useWorkspace();
 
   const [openPill, setOpenPill] = useState<PillKey>(null);
+  const [langDraft, setLangDraft] = useState("");
+  const [delayDraft, setDelayDraft] = useState<string | null>(null);
   const [copiedLogs, setCopiedLogs] = useState(false);
   const clearLogs = useWorkspace((s) => s.clearLogs);
   const [logStageFilter, setLogStageFilter] = useState<string>("all");
   const [logSearch, setLogSearch] = useState("");
   const [expandedDetailSeqs, setExpandedDetailSeqs] = useState<Set<number>>(() => new Set());
   const [showThinkingStream, setShowThinkingStream] = useState(false);
-  const [directModalOpen, setDirectModalOpen] = useState(false);
-  const [directInput, setDirectInput] = useState("");
-  const [directOutput, setDirectOutput] = useState("");
-  const [directThinking, setDirectThinking] = useState("");
-  const [directMeta, setDirectMeta] = useState("");
-  const [directBusy, setDirectBusy] = useState(false);
-  const [directError, setDirectError] = useState("");
   const [logIconStyle, setLogIconStyle] = useState<"svg" | "emoji">(() => {
     try {
       return localStorage.getItem("gl-log-icon-style") === "emoji" ? "emoji" : "svg";
@@ -511,16 +538,63 @@ export function TranslateWorkspace() {
                     {bookTotal} Chapters
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => openSetting("output_language")}
-                  title="Change target language in Settings"
-                  className="inline-flex items-center gap-1 rounded-[6px] bg-[var(--hairline)] px-2.5 py-1 font-mono font-medium text-fg/85 transition-colors hover:bg-[var(--hairline-strong)] hover:text-fg"
-                >
-                  <span>AUTO</span>
-                  <ArrowRight size={11} strokeWidth={2.25} className="text-muted" />
-                  <span>{shortTarget}</span>
-                </button>
+                <div className="relative inline-flex">
+                  <button
+                    type="button"
+                    onClick={() => { setLangDraft(""); setOpenPill(openPill === "lang" ? null : "lang"); }}
+                    title={`Target language: ${targetLang}`}
+                    className="inline-flex items-center gap-1 rounded-[6px] bg-[var(--hairline)] px-2.5 py-1 font-mono font-medium text-fg/85 transition-colors hover:bg-[var(--hairline-strong)] hover:text-fg"
+                  >
+                    <span>AUTO</span>
+                    <ArrowRight size={11} strokeWidth={2.25} className="text-muted" />
+                    <span>{shortTarget}</span>
+                    <ChevronDown size={11} className="opacity-75" />
+                  </button>
+                  <Popover open={openPill === "lang"} onClose={() => setOpenPill(null)}>
+                    <div className="mb-2 text-[12.5px] font-semibold text-fg">Target Language</div>
+                    <form
+                      className="mb-2 flex items-center gap-1.5"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const v = langDraft.trim();
+                        if (v) setValue("output_language", v);
+                        setOpenPill(null);
+                      }}
+                    >
+                      <input
+                        type="text"
+                        aria-label="Target language"
+                        placeholder={`Type any language (now: ${targetLang})`}
+                        value={langDraft}
+                        onChange={(e) => setLangDraft(e.target.value)}
+                        autoFocus
+                        className="h-8 min-w-0 flex-1 rounded-[7px] border border-hairline bg-field px-2.5 text-[12.5px] text-fg outline-none focus:border-accent"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Use this language"
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[7px] bg-accent text-[var(--accent-fg)] hover:opacity-95"
+                      >
+                        <Check size={13} />
+                      </button>
+                    </form>
+                    <div className="max-h-56 space-y-0.5 overflow-y-auto">
+                      {TARGET_LANGUAGES.filter((l) => l.toLowerCase().includes(langDraft.trim().toLowerCase())).map((l) => (
+                        <button
+                          key={l}
+                          type="button"
+                          onClick={() => { setValue("output_language", l); setOpenPill(null); }}
+                          className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium hover:bg-card-hover ${
+                            l === targetLang ? "bg-accent-soft text-accent" : "text-fg"
+                          }`}
+                        >
+                          <span>{l}</span>
+                          {l === targetLang && <Check size={12} />}
+                        </button>
+                      ))}
+                    </div>
+                  </Popover>
+                </div>
                 <button
                   type="button"
                   onClick={() => void importPickedFiles()}
@@ -657,14 +731,6 @@ export function TranslateWorkspace() {
                     >
                       <span>Translate Chapter Headers</span>
                       <span className="text-[11px] text-muted">Batch TOC</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setOpenPill(null); setDirectModalOpen(true); }}
-                      className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
-                    >
-                      <span>Direct Text Translator…</span>
-                      <span className="text-[11px] text-muted">Scratchpad</span>
                     </button>
                     <div className="my-1 border-t border-hairline" />
                     <button
@@ -1222,14 +1288,55 @@ export function TranslateWorkspace() {
             </div>
 
             <div className="flex flex-wrap gap-2 text-[11.5px] font-medium tabular-nums">
-              <button
-                type="button"
-                onClick={() => openSetting("manual_chunk_size")}
-                title="Configure chunk budget in Settings"
-                className="rounded-full bg-accent-soft px-2.5 py-0.5 text-accent transition-all hover:ring-1 hover:ring-accent/45"
-              >
-                {(chunkBudget / 1000).toFixed(1)}k chunk budget
-              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setOpenPill(openPill === "chunk" ? null : "chunk")}
+                  title="Edit chunk budget (source tokens per chunk)"
+                  className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2.5 py-0.5 text-accent transition-all hover:ring-1 hover:ring-accent/45"
+                >
+                  <span>{(chunkBudget / 1000).toFixed(1)}k chunk budget</span>
+                  <ChevronDown size={11} className="opacity-75" />
+                </button>
+                <Popover open={openPill === "chunk"} onClose={() => setOpenPill(null)} placement="top">
+                  <div className="mb-2 text-[12.5px] font-semibold text-fg">Chunk Budget</div>
+                  <div className="mb-2 text-[12px] text-muted">Maximum source tokens per translation chunk.</div>
+                  <input
+                    type="number"
+                    aria-label="Chunk budget (tokens)"
+                    min={0}
+                    step={1000}
+                    value={chunkBudget}
+                    onChange={(e) => setValue("manual_chunk_size", Math.max(0, Math.round(Number(e.target.value) || 0)))}
+                    className="h-8 w-full rounded-[7px] border border-hairline bg-field px-2.5 text-center font-mono text-[13px] font-medium text-fg tabular-nums outline-none focus:border-accent"
+                  />
+                  <div className="mt-2.5 grid grid-cols-5 gap-1">
+                    {CHUNK_BUDGET_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setValue("manual_chunk_size", preset)}
+                        className={`rounded-[6px] py-1 font-mono text-[11.5px] font-medium tabular-nums transition-colors ${
+                          chunkBudget === preset
+                            ? "bg-accent text-[var(--accent-fg)]"
+                            : "bg-[var(--hairline)] text-fg/80 hover:bg-[var(--hairline-strong)]"
+                        }`}
+                      >
+                        {preset / 1000}k
+                      </button>
+                    ))}
+                  </div>
+                  <div className="mt-3 border-t border-hairline pt-2.5 text-right">
+                    <button
+                      type="button"
+                      onClick={() => { setOpenPill(null); openSetting("manual_chunk_size"); }}
+                      className="text-[11.5px] font-medium text-accent hover:underline"
+                    >
+                      All chunking settings →
+                    </button>
+                  </div>
+                </Popover>
+              </div>
               <div className="relative">
                 <button
                   type="button"
@@ -1373,14 +1480,22 @@ export function TranslateWorkspace() {
                           className="mt-1 h-8 w-full rounded-[6px] border border-hairline bg-field px-2 font-mono text-[12px] text-fg outline-none focus:border-accent"
                         />
                       </label>
-                      <label className="block text-[11.5px] text-muted">
-                        API Delay (ms)
+                      <label className="block text-[11.5px] text-muted" title="Seconds between API calls, counted from when the previous call finished. A range like 5-7 waits a random time between the two.">
+                        API Delay (s, or 5-7)
                         <input
-                          type="number"
-                          min={0}
-                          step={250}
-                          value={Number(config.request_delay_ms ?? 0)}
-                          onChange={(e) => setValue("request_delay_ms", Math.max(0, Number(e.target.value)))}
+                          type="text"
+                          inputMode="decimal"
+                          value={delayDraft ?? formatDelayRange(config.delay, config.delay_max)}
+                          onChange={(e) => {
+                            const text = e.target.value;
+                            setDelayDraft(text);
+                            const parsed = parseDelayRange(text);
+                            if (parsed) {
+                              setValue("delay", parsed[0]);
+                              setValue("delay_max", parsed[1] > parsed[0] ? parsed[1] : "");
+                            }
+                          }}
+                          onBlur={() => setDelayDraft(null)}
                           className="mt-1 h-8 w-full rounded-[6px] border border-hairline bg-field px-2 font-mono text-[12px] text-fg outline-none focus:border-accent"
                         />
                       </label>
@@ -1704,81 +1819,6 @@ export function TranslateWorkspace() {
         >
           <div className="relative w-full max-w-[740px] rounded-[14px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
             <ModelPickerPanel compact onPicked={() => setModelModalOpen(false)} onOpenKeys={openKeysSettings} />
-          </div>
-        </div>
-      )}
-
-      {/* Direct Text Translator Modal */}
-      {directModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-sm"
-          onMouseDown={(e) => e.target === e.currentTarget && setDirectModalOpen(false)}
-        >
-          <div className="surface-card flex w-full max-w-[760px] flex-col gap-3 rounded-[14px] border border-[var(--hairline-strong)] p-5 shadow-[var(--shadow-lg)]">
-            <div className="flex items-center justify-between">
-              <h2 className="text-[15.5px] font-semibold text-fg">Direct Text Translator</h2>
-              <button
-                type="button"
-                onClick={() => setDirectModalOpen(false)}
-                className="rounded-[6px] px-2 py-1 text-[12px] text-muted hover:bg-card-hover hover:text-fg"
-              >
-                Close
-              </button>
-            </div>
-            <textarea
-              rows={6}
-              placeholder="Paste text to translate using your active model, key pool, and system prompt…"
-              value={directInput}
-              onChange={(e) => setDirectInput(e.target.value)}
-              className="w-full resize-y rounded-[8px] border border-hairline bg-field p-3 text-[13px] text-fg outline-none focus:border-accent"
-            />
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-[11.5px] text-muted">{directMeta || `Model: ${model}`}</span>
-              <button
-                type="button"
-                disabled={!api || !directInput.trim() || directBusy}
-                onClick={async () => {
-                  if (!api || !directInput.trim()) return;
-                  setDirectBusy(true);
-                  setDirectError("");
-                  try {
-                    const res = await api.directText(directInput, promptText || undefined);
-                    setDirectOutput(res.text);
-                    setDirectThinking(res.thinking_text || "");
-                    setDirectMeta(
-                      `${res.model} · in ${res.input_tokens} / out ${res.output_tokens} tok${res.ttft_ms ? ` · TTFT ${res.ttft_ms}ms` : ""}`,
-                    );
-                  } catch (e) {
-                    setDirectError(e instanceof Error ? e.message : "Translation failed");
-                  } finally {
-                    setDirectBusy(false);
-                  }
-                }}
-                className="flex items-center gap-1.5 rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40"
-              >
-                <Play size={12} fill="currentColor" />
-                {directBusy ? "Translating…" : "Translate Text"}
-              </button>
-            </div>
-            {directError && (
-              <div className="rounded-[7px] border border-danger/35 bg-danger/10 px-3 py-2 text-[12px] text-danger">
-                {directError}
-              </div>
-            )}
-            {directThinking && (
-              <details className="rounded-[8px] border border-violet-500/25 bg-field/80 p-2.5 text-[11.5px] text-muted">
-                <summary className="cursor-pointer font-medium text-violet-400">Model Thinking ({directThinking.length} chars)</summary>
-                <pre className="mt-2 max-h-32 overflow-y-auto whitespace-pre-wrap break-words font-mono">{directThinking}</pre>
-              </details>
-            )}
-            {directOutput && (
-              <textarea
-                readOnly
-                rows={7}
-                value={directOutput}
-                className="w-full resize-y rounded-[8px] border border-hairline bg-field p-3 text-[13px] text-fg outline-none"
-              />
-            )}
           </div>
         </div>
       )}
