@@ -49,6 +49,9 @@ pub struct EpubBuildOptions {
     pub exclude_cover_compression: bool,
     /// `exclude_gif_compression`: GIF images are left out of the compression.
     pub exclude_gif_compression: bool,
+    /// Worker threads that prepare the chapter pages (`enable_parallel_extraction` /
+    /// `extraction_workers`; 1 = one after another).
+    pub workers: usize,
 }
 
 impl Default for EpubBuildOptions {
@@ -69,8 +72,40 @@ impl Default for EpubBuildOptions {
             compression_quality: 80,
             exclude_cover_compression: true,
             exclude_gif_compression: true,
+            workers: 1,
         }
     }
+}
+
+/// Glossarion's extraction worker count: `extraction_workers` (default half the CPU cores,
+/// 2..8) when Enable Parallel Processing (`enable_parallel_extraction`) is on, else 1.
+pub fn extraction_workers(cfg: &crate::config::ConfigStore) -> usize {
+    if !cfg.get_bool_any(&["enable_parallel_extraction"], true) {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let default = (cpus / 2).clamp(2, 8) as u64;
+    cfg.get_u64_any(&["extraction_workers"], default).clamp(1, 64) as usize
+}
+
+/// Run `f` over `items` on up to `workers` threads; results keep the input order.
+fn parallel_map<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = workers.clamp(1, items.len().max(1));
+    if workers == 1 {
+        return items.iter().map(&f).collect();
+    }
+    let size = items.len().div_ceil(workers);
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(size)
+            .map(|chunk| s.spawn(move || chunk.iter().map(f).collect::<Vec<R>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("chapter worker panicked"))
+            .collect()
+    })
 }
 
 impl EpubBuildOptions {
@@ -110,6 +145,7 @@ impl EpubBuildOptions {
                 .get_bool_any(&["exclude_cover_compression"], d.exclude_cover_compression),
             exclude_gif_compression: cfg
                 .get_bool_any(&["exclude_gif_compression"], d.exclude_gif_compression),
+            workers: extraction_workers(cfg),
         }
     }
 }
@@ -660,11 +696,8 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
         .map(|p| p.join("Interactive_Images"))
         .filter(|p| p.is_dir());
     let mut picture_idx = 0usize;
-    for (idx, ch) in req.chapters.iter().enumerate() {
-        let num = idx + 1;
-        let filename = format!("chapter_{num:04}.xhtml");
-        let href = format!("{dir_prefix}{filename}");
-        let item_id = format!("ch_{num:04}");
+    // The chapter pages are prepared on the extraction workers, then written in order.
+    let pages = parallel_map(&req.chapters, opts.workers, |ch| {
         let mut html = ch.html.clone();
         if opts.fix_empty_attr_tags {
             html = crate::text_fixes::fix_empty_attr_tags(&html);
@@ -672,11 +705,19 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
         if opts.fix_stray_p_gt {
             html = crate::text_fixes::fix_stray_p_gt_artifacts(&html);
         }
-        // Interactive Images pictures of the output folder go into the book
+        // Interactive Images pictures of the output folder go into the book (the files are
+        // written below, in chapter order)
+        let mut pictures = Vec::new();
         if let Some(dir) = &picture_dir {
             let (rewritten, names) = embed_interactive_pictures(&html, dir, up);
             html = rewritten;
-            for name in names {
+            pictures = names;
+        }
+        (rename_asset_refs(&wrap_xhtml(&ch.title, &html, &wrap_opts), &renamed_assets), pictures)
+    });
+    for (idx, (ch, (xhtml, pictures))) in req.chapters.iter().zip(pages).enumerate() {
+        if let Some(dir) = &picture_dir {
+            for name in pictures {
                 if !seen_assets.insert(name.to_ascii_lowercase()) {
                     continue;
                 }
@@ -692,7 +733,10 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
                 ));
             }
         }
-        let xhtml = rename_asset_refs(&wrap_xhtml(&ch.title, &html, &wrap_opts), &renamed_assets);
+        let num = idx + 1;
+        let filename = format!("chapter_{num:04}.xhtml");
+        let href = format!("{dir_prefix}{filename}");
+        let item_id = format!("ch_{num:04}");
         zip.start_file(format!("OEBPS/{href}"), deflated)?;
         zip.write_all(xhtml.as_bytes())?;
 
@@ -1025,6 +1069,31 @@ mod tests {
         assert!(read_entry(&v3, "OEBPS/nav.xhtml").is_some());
         assert!(read_entry(&v3, "OEBPS/content.opf").unwrap().contains("version=\"3.0\""));
         assert!(validate_epub_path(&v3).valid);
+    }
+
+    #[test]
+    fn extraction_workers_prepare_pages_in_order() {
+        let items: Vec<usize> = (0..23).collect();
+        assert_eq!(parallel_map(&items, 4, |i| i * 2), items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = crate::config::ConfigStore::new(crate::db::Db::open(&tmp.path().join("c.db")).unwrap());
+        assert!((2..=8).contains(&extraction_workers(&cfg)));
+        let mut up = serde_json::Map::new();
+        up.insert("extraction_workers".into(), serde_json::json!(5));
+        cfg.patch(&up).unwrap();
+        assert_eq!(extraction_workers(&cfg), 5);
+        up.insert("enable_parallel_extraction".into(), serde_json::json!(false));
+        cfg.patch(&up).unwrap();
+        assert_eq!(extraction_workers(&cfg), 1);
+        let one = tmp.path().join("one.epub");
+        let many = tmp.path().join("many.epub");
+        compile_epub(&sample_request(one.clone(), EpubBuildOptions::default())).unwrap();
+        compile_epub(&sample_request(many.clone(), EpubBuildOptions { workers: 4, ..Default::default() })).unwrap();
+        assert!(read_entry(&many, "OEBPS/chapter_0001.xhtml").is_some());
+        assert_eq!(
+            read_entry(&one, "OEBPS/chapter_0001.xhtml"),
+            read_entry(&many, "OEBPS/chapter_0001.xhtml")
+        );
     }
 
     #[test]

@@ -549,6 +549,63 @@ fn resolve_provider_key(st: &AppState, provider_id: &str) -> String {
     glossarion_translator::dispatch::resolve_api_key_for_provider(&st.config, provider_id)
 }
 
+/// `merge_saved_model_options` plus the picker filter: the saved order first (saved entries are
+/// never tombstoned), then new catalog models that are not removed (case-insensitive); with
+/// `hide_unpolled` only polled models stay. The active model is always kept.
+pub(crate) fn apply_model_list_settings(
+    models: Vec<Value>,
+    saved: Option<Vec<String>>,
+    removed: &[String],
+    hide_unpolled: bool,
+    active: &str,
+) -> Vec<Value> {
+    use std::collections::{HashMap, HashSet};
+    let id_of = |m: &Value| m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let removed: HashSet<String> = removed.iter().map(|s| s.trim().to_lowercase()).collect();
+    let mut by_key: HashMap<String, Value> = HashMap::new();
+    let mut catalog_order = Vec::new();
+    for m in models {
+        let key = id_of(&m).to_lowercase();
+        if !by_key.contains_key(&key) {
+            catalog_order.push(key.clone());
+            by_key.insert(key, m);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in saved.unwrap_or_default() {
+        let key = id.to_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        out.push(by_key.remove(&key).unwrap_or_else(|| {
+            json!({ "id": id, "provider": "custom", "polled": false, "custom": true })
+        }));
+    }
+    for key in catalog_order {
+        if seen.contains(&key) || removed.contains(&key) {
+            continue;
+        }
+        if let Some(m) = by_key.remove(&key) {
+            seen.insert(key);
+            out.push(m);
+        }
+    }
+    let active_key = active.trim().to_lowercase();
+    if hide_unpolled {
+        out.retain(|m| {
+            m.get("polled").and_then(|v| v.as_bool()).unwrap_or(false)
+                || id_of(m).to_lowercase() == active_key
+        });
+    }
+    if !active_key.is_empty() && !out.iter().any(|m| id_of(m).to_lowercase() == active_key) {
+        if let Some(m) = by_key.remove(&active_key) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> Value {
     let active = st
         .config
@@ -734,6 +791,26 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
             }
         }
     }
+
+    // The Model Manager's saved order (custom_model_list), its deletion tombstones
+    // (model_manager_removed_models) and "Hide unpolled models", as Glossarion's picker uses them.
+    let str_list = |key: &str| -> Option<Vec<String>> {
+        st.config.get(key).ok().flatten().and_then(|v| {
+            v.as_array().map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+        })
+    };
+    let models = apply_model_list_settings(
+        models,
+        str_list("custom_model_list"),
+        &str_list("model_manager_removed_models").unwrap_or_default(),
+        st.config.get_bool_any(&["model_manager_hide_unpolled_models"], false),
+        &active,
+    );
 
     let (active_provider, needs_key, has_key) = if active.is_empty() {
         (String::new(), false, false)
@@ -3720,6 +3797,27 @@ mod tests {
         assert_eq!(deep.len(), 3);
         assert!(names(deep).contains(&"c.txt".to_string()));
     }
+    #[test]
+    fn model_list_keeps_saved_order_tombstones_and_hides_unpolled() {
+        let m = |id: &str, polled: bool| json!({ "id": id, "provider": "x", "polled": polled, "custom": false });
+        let catalog = vec![m("a", true), m("b", false), m("c", true), m("Gone", true)];
+        let ids = |v: &[Value]| v.iter().map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let out = apply_model_list_settings(catalog.clone(), None, &["gone".into()], false, "");
+        assert_eq!(ids(&out), ["a", "b", "c"]);
+        let out = apply_model_list_settings(
+            catalog.clone(),
+            Some(vec!["c".into(), "mine".into()]),
+            &[],
+            false,
+            "",
+        );
+        assert_eq!(ids(&out), ["c", "mine", "a", "b", "Gone"]);
+        let out = apply_model_list_settings(catalog.clone(), None, &[], true, "b");
+        assert_eq!(ids(&out), ["a", "b", "c", "Gone"]);
+        let out = apply_model_list_settings(catalog, None, &["gone".into()], true, "");
+        assert_eq!(ids(&out), ["a", "c"]);
+    }
+
     #[test]
     fn epub_asset_names_stay_inside_the_book_folder() {
         use std::path::PathBuf;

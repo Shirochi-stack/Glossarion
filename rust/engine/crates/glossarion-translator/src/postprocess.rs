@@ -2,49 +2,17 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-/// Strip common AI preamble/epilogue artifacts (`"Here is the translation:"`, `"Note: ..."`, etc.)
-/// according to the `remove_ai_artifacts` setting (`off | light | medium | strong`).
+/// Remove AI Artifacts (`REMOVE_AI_ARTIFACTS`: off / low / medium / high; the older `light` and
+/// `strong` names are low and high), exactly as Glossarion's `clean_ai_artifacts`
+/// (see `output_cleanup.rs`).
 pub fn strip_ai_artifacts(html: &str, level: &str) -> String {
-    let lvl = level.trim().to_ascii_lowercase();
-    if lvl.is_empty() || lvl == "off" || lvl == "none" || lvl == "false" {
-        return html.to_string();
-    }
-    let prefixes = [
-        "here is the translation",
-        "here's the translation",
-        "sure, here is",
-        "certainly! here is",
-        "translation:",
-        "translated text:",
-    ];
-    let suffixes = [
-        "note: i have translated",
-        "translator's note:",
-        "let me know if you",
-        "hope this helps",
-    ];
-    let mut lines: Vec<&str> = html.lines().collect();
-    while let Some(first) = lines.first() {
-        let lc = first.trim().to_ascii_lowercase();
-        let plain = lc.trim_start_matches("<p>").trim_end_matches("</p>").trim();
-        if prefixes.iter().any(|p| plain.starts_with(p)) && plain.len() < 120 {
-            lines.remove(0);
-        } else {
-            break;
-        }
-    }
-    if lvl == "medium" || lvl == "strong" || lvl == "high" {
-        while let Some(last) = lines.last() {
-            let lc = last.trim().to_ascii_lowercase();
-            let plain = lc.trim_start_matches("<p>").trim_end_matches("</p>").trim();
-            if suffixes.iter().any(|p| plain.starts_with(p)) && plain.len() < 180 {
-                lines.pop();
-            } else {
-                break;
-            }
-        }
-    }
-    lines.join("\n")
+    let lvl = match level.trim().to_ascii_lowercase().as_str() {
+        "light" | "low" => "low",
+        "medium" | "true" => "medium",
+        "strong" | "high" => "high",
+        _ => "off",
+    };
+    crate::output_cleanup::clean_ai_artifacts(html, lvl)
 }
 
 const VALID_HTML_TAGS: &[&str] = &[

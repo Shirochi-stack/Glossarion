@@ -186,6 +186,33 @@ fn build_qa_options(
         checks: Some(qa_check_settings(cfg)),
         cache: glossarion_qa::cache::CacheConfig::from_lookup(&lookup),
         file_checks: glossarion_qa::file_checks::QaCheckSettings::from_lookup(&lookup),
+        thinking_preamble: cfg
+            .get_bool_any(&["qa_scanner_settings.check_ai_thinking_preamble"], false)
+            .then(|| glossarion_qa::ThinkingPreambleCheck {
+                // A list, or one phrase per line, as the QA Scanner accepts.
+                patterns: match cfg
+                    .get("qa_scanner_settings.ai_thinking_preamble_patterns")
+                    .ok()
+                    .flatten()
+                {
+                    Some(serde_json::Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect(),
+                    Some(serde_json::Value::String(s)) => s.lines().map(str::to_string).collect(),
+                    _ => glossarion_qa::DEFAULT_THINKING_PREAMBLE_PATTERNS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                },
+                are_regex: cfg.get_bool_any(
+                    &["qa_scanner_settings.ai_thinking_preamble_patterns_are_regex"],
+                    false,
+                ),
+                sample_size: cfg
+                    .get_u64_any(&["qa_scanner_settings.ai_thinking_preamble_sample_size"], 500)
+                    .max(1) as usize,
+            }),
     }
 }
 
@@ -1379,13 +1406,14 @@ impl JobEngine {
             .flatten()
             .and_then(|v| v.as_object().cloned())
             .filter(|m| !m.is_empty());
-        let assistant_prefill = self
-            .config
-            .get_str_any(&["assistant_prompt", "assistant_prefill"]);
-        let remove_ai_artifacts = self
-            .config
-            .get_str("remove_ai_artifacts")
-            .unwrap_or_else(|| "medium".into());
+        let assistant_prefill = crate::request_settings::assistant_prefill(&self.config);
+        // Remove AI Artifacts, the missing tag bracket repair and the number spacing fix.
+        let response_fixes = crate::output_cleanup::ResponseFixes::load(&self.config);
+        // Chunk checkpoints (enable_chunk_progress), Retry Duplicate Bodies and the failure
+        // save switches (Save Partial / Prohibited Results, Preserve Original Text).
+        let enable_chunk_progress = self.config.get_bool_any(&["enable_chunk_progress"], true);
+        let duplicate_check = crate::duplicate_retry::DuplicateCheck::load(&self.config).map(Arc::new);
+        let failure_save = crate::duplicate_retry::FailureSave::load(&self.config);
         let max_retries = self.config.get_u64_any(&["max_retries"], 7).clamp(1, 8) as usize;
         let retry_truncated = self.config.get_bool_any(&["retry_truncated"], true);
         let wait_for_chunks = self.config.get_bool_any(&["wait_for_chunks"], true);
@@ -1544,7 +1572,17 @@ impl JobEngine {
                 .await;
         }
 
-        let sem = Arc::new(Semaphore::new(concurrency));
+        // Aggressive batching: API Preflight lets the next chapters prepare while the API slots
+        // are busy; their first calls then go out in reading order (Dispatch Order Timeout).
+        let parallel = concurrency > 1;
+        let preflight = if parallel && ts.dispatch_group_size(concurrency).is_none() {
+            crate::request_settings::api_preflight(&self.config, concurrency)
+        } else {
+            0
+        };
+        let api_sem = (preflight > 0).then(|| Arc::new(Semaphore::new(concurrency)));
+        let order_gate = parallel.then(|| Arc::new(crate::request_settings::OrderedDispatch::load(&self.config)));
+        let sem = Arc::new(Semaphore::new(concurrency + preflight));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let consecutive_failures = Arc::new(AtomicUsize::new(0));
         let eta = Arc::new(Mutex::new(EtaEstimator::with_start(12, initial_done)));
@@ -1584,7 +1622,8 @@ impl JobEngine {
             let reasoning_effort = reasoning_effort.clone();
             let logit_bias = logit_bias.clone();
             let assistant_prefill = assistant_prefill.clone();
-            let remove_ai_artifacts = remove_ai_artifacts.clone();
+            let response_fixes = response_fixes.clone();
+            let duplicate_check = duplicate_check.clone();
             let context_mode = context_mode.clone();
             let ts = ts.clone();
             let target_lang = target_lang.clone();
@@ -1596,9 +1635,21 @@ impl JobEngine {
             let in_flight = in_flight.clone();
             let consecutive_failures = consecutive_failures.clone();
             let eta = eta.clone();
+            let api_sem = api_sem.clone();
+            let order_gate = order_gate.clone();
 
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
+                // A chapter that ends without an API call still releases its dispatch turn.
+                struct TurnGuard(Option<Arc<crate::request_settings::OrderedDispatch>>, usize);
+                impl Drop for TurnGuard {
+                    fn drop(&mut self) {
+                        if let Some(g) = self.0.as_ref() {
+                            g.release(self.1);
+                        }
+                    }
+                }
+                let _turn_guard = TurnGuard(order_gate.clone(), dispatch_idx);
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -1818,10 +1869,42 @@ impl JobEngine {
                     None,
                 );
 
-                let cached_chunks = engine
-                    .progress
-                    .load_completed_chunks_with_budget(&book_id, &ch.key, total_chunks, &budget_fingerprint)
-                    .unwrap_or_default();
+                let cached_chunks = if enable_chunk_progress {
+                    engine
+                        .progress
+                        .load_completed_chunks_with_budget(&book_id, &ch.key, total_chunks, &budget_fingerprint)
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                // Earlier chapters' outputs, nearest first, for Retry Duplicate Bodies.
+                let previous_outputs: Vec<String> = match duplicate_check.as_deref() {
+                    Some(dc) => engine
+                        .progress
+                        .list_chapters(&book_id)
+                        .map(|(_, rows)| {
+                            let mut rows: Vec<_> = rows
+                                .into_iter()
+                                .filter(|r| {
+                                    r.spine_index < ch.spine_index
+                                        && r.spine_index >= ch.spine_index - dc.lookback as i64
+                                        && !r.output_file.is_empty()
+                                })
+                                .collect();
+                            rows.sort_by_key(|r| std::cmp::Reverse(r.spine_index));
+                            rows.iter()
+                                .filter_map(|r| {
+                                    std::fs::read_to_string(
+                                        Path::new(&book_clone.output_folder).join(&r.output_file),
+                                    )
+                                    .ok()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let mut blocked_text: Option<String> = None;
                 let mut out_parts: Vec<String> = Vec::with_capacity(total_chunks);
                 let mut failed_err: Option<String> = None;
                 let mut truncated_reason: Option<String> = None;
@@ -1830,6 +1913,14 @@ impl JobEngine {
                 let mut last_key_used = String::new();
                 let mut last_model_used = model_spec.clone();
                 let mut prev_chunk_src = String::new();
+
+                if let Some(gate) = order_gate.as_ref() {
+                    gate.wait_turn(dispatch_idx, || cancel.is_cancelled()).await;
+                }
+                let _api_permit = match api_sem.as_ref() {
+                    Some(s) => s.clone().acquire_owned().await.ok(),
+                    None => None,
+                };
 
                 for (c_idx, chunk) in chunks.into_iter().enumerate() {
                     if cancel.is_cancelled() || (!wait_for_chunks && soft_stop.load(Ordering::SeqCst)) {
@@ -1902,25 +1993,61 @@ impl JobEngine {
                         ..Default::default()
                     };
 
-                    match dispatch_completion(DispatchContext {
-                        config: &engine.config,
-                        providers: &engine.providers,
-                        rotators: &rotators,
-                        default_model_spec: &model_spec,
-                        base_req: &base_req,
-                        max_retries,
-                        cancel: &cancel,
-                        bus: Some(&engine.bus),
-                        job_id: &job_id,
-                        book_id: &book_id,
-                        stage: "translate",
-                        tag: &tag,
-                        chapter_key: &ch.key,
-                        allow_streaming: true,
-                        check_refusals: true,
-                        retry_truncated,
-                    })
-                    .await
+                    // Retry Duplicate Bodies: an answer too similar to an earlier chapter is
+                    // requested again (temperature schedule and history purge of Glossarion).
+                    let mut dup_attempt = 0usize;
+                    let dispatched = loop {
+                        let mut attempt_req = base_req.clone();
+                        if dup_attempt > 0 {
+                            if let Some(dc) = duplicate_check.as_deref() {
+                                attempt_req.temperature = dc.retry_temperature(base_req.temperature, dup_attempt);
+                            }
+                            if dup_attempt >= 3 && !prior_turns.is_empty() {
+                                attempt_req.messages = attempt_req.messages.split_off(prior_turns.len());
+                            }
+                        }
+                        let res = dispatch_completion(DispatchContext {
+                            config: &engine.config,
+                            providers: &engine.providers,
+                            rotators: &rotators,
+                            default_model_spec: &model_spec,
+                            base_req: &attempt_req,
+                            max_retries,
+                            cancel: &cancel,
+                            bus: Some(&engine.bus),
+                            job_id: &job_id,
+                            book_id: &book_id,
+                            stage: "translate",
+                            tag: &tag,
+                            chapter_key: &ch.key,
+                            allow_streaming: true,
+                            check_refusals: true,
+                            retry_truncated,
+                        })
+                        .await;
+                        if let (Ok(r), Some(dc)) = (res.as_ref(), duplicate_check.as_deref()) {
+                            if dup_attempt < dc.max_retries && !cancel.is_cancelled() {
+                                if let Some(sim) = dc.duplicate_of(&r.response.text, &previous_outputs) {
+                                    dup_attempt += 1;
+                                    engine.bus.log_stage(
+                                        &job_id,
+                                        &book_id,
+                                        "translate",
+                                        "warn",
+                                        "duplicate_retry",
+                                        format!(
+                                            "🔄 [{tag}] Duplicate content (similarity: {sim}%) — duplicate retry {dup_attempt}/{}",
+                                            dc.max_retries
+                                        ),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        break res;
+                    };
+                    match dispatched
                     {
                         Ok(res) => {
                             let resp = res.response;
@@ -1983,19 +2110,24 @@ impl JobEngine {
                                 None,
                             );
 
-                            let _ = engine.progress.save_chunk_v2(
-                                &book_id,
-                                &ch.key,
-                                c_idx,
-                                total_chunks,
-                                &chunk_html,
-                                &budget_fingerprint,
-                                &last_model_used,
-                                &last_key_used,
-                            );
+                            if enable_chunk_progress {
+                                let _ = engine.progress.save_chunk_v2(
+                                    &book_id,
+                                    &ch.key,
+                                    c_idx,
+                                    total_chunks,
+                                    &chunk_html,
+                                    &budget_fingerprint,
+                                    &last_model_used,
+                                    &last_key_used,
+                                );
+                            }
                             out_parts.push(chunk_html);
                         }
                         Err(e) => {
+                            if let Some(b) = e.downcast_ref::<crate::dispatch::BlockedResponse>() {
+                                blocked_text = Some(b.text.clone());
+                            }
                             failed_err = Some(e.to_string());
                             break;
                         }
@@ -2014,7 +2146,43 @@ impl JobEngine {
                     if cancel.is_cancelled() || (!wait_for_chunks && soft_stop.load(Ordering::SeqCst)) {
                         let _ = engine.progress.restore_in_progress_to_previous(&book_id);
                     } else {
-                        let next_status = if fatal_auth { "pending" } else { "failed" };
+                        // Save Prohibited Results / Preserve Original Text on Failure.
+                        use crate::duplicate_retry::{FailureKind, FailureOutput};
+                        let kind = if blocked_text.is_some() {
+                            FailureKind::Prohibited
+                        } else {
+                            FailureKind::ApiError
+                        };
+                        let failure_output = if fatal_auth {
+                            FailureOutput::Nothing
+                        } else {
+                            failure_save.output_for(kind)
+                        };
+                        let failure_text = match failure_output {
+                            FailureOutput::Provider => {
+                                let mut parts = out_parts.clone();
+                                if let Some(t) = blocked_text.clone() {
+                                    parts.push(t);
+                                }
+                                let joined = parts.join("\n");
+                                (!joined.trim().is_empty()).then(|| response_fixes.clean(&joined))
+                            }
+                            FailureOutput::Source => Some(raw_html.clone()),
+                            FailureOutput::Nothing => None,
+                        };
+                        let saved_failure = if let Some(text) = failure_text.as_ref() {
+                            let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
+                            atomic_write(&out_path, text).is_ok()
+                        } else {
+                            false
+                        };
+                        let next_status = if fatal_auth {
+                            "pending"
+                        } else if saved_failure {
+                            "qa_failed"
+                        } else {
+                            "failed"
+                        };
                         let _ = engine.progress.mark_status_with_key(
                             &book_id,
                             &ch.key,
@@ -2022,7 +2190,15 @@ impl JobEngine {
                             &last_model_used,
                             &last_key_used,
                         );
-                        engine.bus.emit_chapter_updated(&job_id, &book_id, &ch.key, next_status, &ch.refinement_status, ch.qa_failed, &last_model_used, total_chunks);
+                        if saved_failure {
+                            let _ = engine.progress.set_chapter_qa(
+                                &book_id,
+                                &ch.key,
+                                true,
+                                &[kind.qa_issue().to_string()],
+                            );
+                        }
+                        engine.bus.emit_chapter_updated(&job_id, &book_id, &ch.key, next_status, &ch.refinement_status, ch.qa_failed || saved_failure, &last_model_used, total_chunks);
                         engine.bus.log_stage(
                             &job_id,
                             &book_id,
@@ -2068,19 +2244,18 @@ impl JobEngine {
                             .iter()
                             .enumerate()
                             .map(|(i, p)| {
-                                let clean_p = extraction
-                                    .finish_chunk(&crate::postprocess::strip_ai_artifacts(p, &remove_ai_artifacts));
+                                let clean_p = extraction.finish_chunk(&response_fixes.clean(p));
                                 wrap_chunk_html(&content_hash, i, total_chunks, &clean_p)
                             })
                             .collect::<Vec<_>>()
                             .join("\n")
                     } else {
                         let raw_joined = out_parts.join("\n");
-                        let deart = extraction
-                            .finish_chunk(&crate::postprocess::strip_ai_artifacts(&raw_joined, &remove_ai_artifacts));
+                        let deart = extraction.finish_chunk(&response_fixes.clean(&raw_joined));
                         let sanitized = crate::postprocess::sanitize_translated_html(&raw_html, &deart);
                         extraction.restore_full_document(&deart, &sanitized)
                     };
+                    let combined_pre_regex = response_fixes.space_numbers(&combined_pre_regex);
                     let combined = crate::postprocess::apply_custom_replacements(
                         &engine.config,
                         &combined_pre_regex,
@@ -2093,7 +2268,20 @@ impl JobEngine {
                         .await
                         .0;
                     let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
-                    let _ = atomic_write(&out_path, &combined);
+                    // A truncated answer is saved with Save Partial Results, else the source with
+                    // Preserve Original Text on Failure, else nothing (QA failed either way).
+                    let trunc_output = if truncated_reason.is_some() {
+                        failure_save.output_for(crate::duplicate_retry::FailureKind::Truncated)
+                    } else {
+                        crate::duplicate_retry::FailureOutput::Provider
+                    };
+                    let combined = match trunc_output {
+                        crate::duplicate_retry::FailureOutput::Source => raw_html.clone(),
+                        _ => combined,
+                    };
+                    if trunc_output != crate::duplicate_retry::FailureOutput::Nothing {
+                        let _ = atomic_write(&out_path, &combined);
+                    }
 
                     if write_sdlxliff {
                         let src_p = glossarion_qa::split_paragraphs(&raw_html);
@@ -2207,10 +2395,17 @@ impl JobEngine {
                         }
                     }
 
+                    // Nothing saved for a truncated answer: the chapter stays QA failed (retried
+                    // by the next run) instead of completed.
+                    let saved_status = if trunc_output == crate::duplicate_retry::FailureOutput::Nothing {
+                        "qa_failed"
+                    } else {
+                        "completed"
+                    };
                     let _ = engine.progress.mark_status_with_key(
                         &book_id,
                         &ch.key,
-                        "completed",
+                        saved_status,
                         &last_model_used,
                         &last_key_used,
                     );
@@ -2395,6 +2590,13 @@ impl JobEngine {
             if subjects_need_llm {
                 fields.insert("subjects".into(), json!(orig_subjects));
             }
+            // The title alone is a book-title request (skip_book_title_thinking), anything more
+            // the metadata batch (skip_metadata_thinking); dispatch applies the lightweight level.
+            let meta_tag = if fields.len() == 1 && fields.contains_key("title") {
+                "book_title"
+            } else {
+                "metadata"
+            };
             let (system_prompt, user_message) =
                 glossarion_core::profiles::metadata_batch_request(&self.config, &target_lang, &fields);
             let req = CompletionRequest {
@@ -2427,7 +2629,7 @@ impl JobEngine {
                 job_id,
                 book_id: &book.id,
                 stage: "metadata",
-                tag: "metadata",
+                tag: meta_tag,
                 chapter_key: "metadata.json",
                 allow_streaming: false,
                 check_refusals: false,

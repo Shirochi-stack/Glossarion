@@ -9,6 +9,8 @@ ab_glyph = "0.2"
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
+# Lookaround regexes ported from Glossarion (number spacing fix, missing tag bracket fix).
+fancy-regex = "0.13"
 flate2.workspace = true
 futures.workspace = true
 glossarion-core = { path = "../glossarion-core" }

@@ -610,6 +610,164 @@ impl OpenAiCompatibleAdapter {
         out
     }
 
+    /// A Responses API body (`/responses`) as Glossarion builds it for DeepSeek: system text in
+    /// `instructions`, messages as `input` blocks (`output_text` for the assistant), the output
+    /// limit as `max_output_tokens` and the DeepSeek effort (none/low/high/max) as `reasoning`.
+    pub(crate) fn build_responses_body(&self, req: &CompletionRequest) -> Value {
+        let mut input = Vec::new();
+        let mut instructions: Vec<String> = Vec::new();
+        if !req.system_prompt.trim().is_empty() {
+            instructions.push(req.system_prompt.clone());
+        }
+        for m in &req.messages {
+            if m.role == "system" || m.role == "developer" {
+                instructions.push(m.content.clone());
+                continue;
+            }
+            let kind = if m.role == "assistant" { "output_text" } else { "input_text" };
+            input.push(json!({ "role": m.role, "content": [{ "type": kind, "text": m.content }] }));
+        }
+        if let Some(prefill) = req
+            .assistant_prefill
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            input.push(json!({ "role": "assistant", "content": [{ "type": "output_text", "text": prefill }] }));
+        }
+        let mut body = json!({ "model": self.manifest.wire_model(&req.model), "input": input });
+        if let Some(t) = req.temperature {
+            body["temperature"] = json!(t);
+        }
+        if !instructions.is_empty() {
+            body["instructions"] = json!(instructions.join("\n\n"));
+        }
+        if let Some(max) = req.max_tokens {
+            body["max_output_tokens"] = json!(max);
+        }
+        let effort = req
+            .reasoning_effort
+            .as_deref()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "high".into());
+        let effort = match effort.as_str() {
+            "none" | "low" => effort.clone(),
+            "medium" => "low".into(),
+            "max" | "heavy" => "max".into(),
+            _ => "high".into(),
+        };
+        body["reasoning"] = json!({ "effort": effort });
+        merge_extra_params(&mut body, req.extra_params.as_ref());
+        body
+    }
+
+    async fn send_responses(
+        &self,
+        req: &CompletionRequest,
+        on_delta: Option<&StreamCallback>,
+    ) -> Result<CompletionResponse> {
+        let default_base = self.manifest.effective_base_url();
+        let base = req
+            .base_url_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&default_base)
+            .trim_end_matches('/');
+        let url = format!("{base}/responses");
+        let body = self.build_responses_body(req);
+        let mut builder = self.client.post(&url).json(&body);
+        if let Some(timeout_s) = req.read_timeout_secs.filter(|&s| s > 0) {
+            builder = builder.timeout(Duration::from_secs(timeout_s));
+        }
+        if !req.api_key.is_empty() {
+            builder = builder.header(
+                &self.manifest.api_key_header,
+                format!("{}{}", self.manifest.api_key_prefix, req.api_key),
+            );
+        }
+        for (k, v) in &self.manifest.extra_headers {
+            builder = builder.header(k, v);
+        }
+        if let Some(cb) = on_delta {
+            cb(StreamDelta::Status(format!(
+                "📝 [{}] Using /v1/responses for model '{}'.",
+                self.manifest.id, req.model
+            )));
+        }
+        let t0 = Instant::now();
+        let resp = builder.send().await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let raw_body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format_http_error(status, &headers, &raw_body));
+        }
+        let val: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+        let mut text = String::new();
+        let mut thinking = String::new();
+        for item in val.get("output").and_then(Value::as_array).into_iter().flatten() {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    for block in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                }
+                Some("reasoning") => {
+                    for block in item.get("summary").and_then(Value::as_array).into_iter().flatten() {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            thinking.push_str(t);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if text.is_empty() {
+            text = val.get("output_text").and_then(Value::as_str).unwrap_or("").to_string();
+        }
+        let (text, inline_think) = extract_thinking_and_content(&text);
+        if thinking.is_empty() {
+            thinking = inline_think;
+        }
+        if let Some(cb) = on_delta {
+            if !thinking.is_empty() {
+                cb(StreamDelta::Thinking(thinking.clone()));
+            }
+            if !text.is_empty() {
+                cb(StreamDelta::Content(text.clone()));
+            }
+        }
+        let finish_reason = match val.get("status").and_then(Value::as_str) {
+            Some("incomplete") => Some("length".to_string()),
+            Some("completed") => Some("stop".to_string()),
+            _ => None,
+        };
+        Ok(CompletionResponse {
+            text,
+            thinking_text: thinking,
+            raw_text: raw_body.clone(),
+            model: val
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(&req.model)
+                .to_string(),
+            input_tokens: val.pointer("/usage/input_tokens").and_then(Value::as_u64),
+            output_tokens: val.pointer("/usage/output_tokens").and_then(Value::as_u64),
+            reasoning_tokens: val
+                .pointer("/usage/output_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64),
+            cached_tokens: val
+                .pointer("/usage/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64),
+            finish_reason,
+            ttft_ms: Some(t0.elapsed().as_millis() as u64),
+            was_streamed: false,
+            forced_truncated: false,
+        })
+    }
+
     async fn send_once(
         &self,
         req: &CompletionRequest,
@@ -929,6 +1087,12 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
         let mut req = req;
+        // DeepSeek "Use Responses API" (`deepseek_use_responses_api`): /responses, not chat.
+        if self.manifest.id == "deepseek"
+            && req.setting("deepseek_use_responses_api", "DEEPSEEK_USE_RESPONSES_API", "0") == "1"
+        {
+            return self.send_responses(&req, on_delta.as_ref()).await;
+        }
         // NanoGPT-style providers drop a long non-streaming request: always stream those.
         if self.manifest.force_stream {
             req.stream = true;
@@ -1057,7 +1221,10 @@ impl AnthropicNativeAdapter {
         }
 
         let mut max_tok = req.max_tokens.unwrap_or(8192);
-        let adaptive = claude_uses_adaptive_thinking(&req.model);
+        // Force Adaptive Thinking (`anthropic_force_adaptive`): adaptive thinking for every Claude
+        // model, effort low/medium/high/xhigh/max (anything else is high).
+        let force_adaptive = req.setting("anthropic_force_adaptive", "", "0") == "1";
+        let adaptive = claude_uses_adaptive_thinking(&req.model) || force_adaptive;
         let has_thinking = req.thinking_budget.filter(|&b| b >= 1024).is_some()
             || (adaptive
                 && req
@@ -1094,6 +1261,16 @@ impl AnthropicNativeAdapter {
                 if let Some(effort) = req.reasoning_effort.as_deref().map(str::trim).filter(|s| {
                     !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "off" | "none")
                 }) {
+                    let effort = if force_adaptive && !claude_uses_adaptive_thinking(&req.model) {
+                        let lc = effort.to_ascii_lowercase();
+                        if matches!(lc.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                            lc
+                        } else {
+                            "high".to_string()
+                        }
+                    } else {
+                        effort.to_string()
+                    };
                     body["output_config"] = json!({ "effort": effort });
                 }
             } else if let Some(budget) = req.thinking_budget.filter(|&b| b >= 1024) {
@@ -1560,7 +1737,10 @@ impl GeminiNativeAdapter {
             }
         }
         if !think_cfg.is_empty() {
-            think_cfg.insert("includeThoughts".into(), json!(true));
+            // Include Model Reasoning Metadata (`enable_thoughts`) or streamed thinking logs; the
+            // dispatcher passes the result as `gemini_include_thoughts`.
+            let include = req.setting("gemini_include_thoughts", "", "1") != "0";
+            think_cfg.insert("includeThoughts".into(), json!(include));
             gen_cfg["thinkingConfig"] = Value::Object(think_cfg);
         }
 
@@ -1969,5 +2149,67 @@ mod tests {
             .build_request_body(&req_with(&[("disable_gemini_safety", "false")]), false, true)
             .get("moderation")
             .is_none());
+    }
+
+    fn request(model: &str) -> CompletionRequest {
+        CompletionRequest {
+            model: model.into(),
+            system_prompt: "Rules".into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "Text".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gemini_include_thoughts_follows_the_setting() {
+        let a = GeminiNativeAdapter {
+            manifest: builtin("gemini"),
+            client: shared_http_client(),
+        };
+        let mut req = request("gemini-2.5-flash");
+        req.thinking_budget = Some(1024);
+        let body = a.build_request_body(&req);
+        assert_eq!(body["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
+        req.provider_settings
+            .insert("gemini_include_thoughts".into(), "0".into());
+        let body = a.build_request_body(&req);
+        assert_eq!(body["generationConfig"]["thinkingConfig"]["includeThoughts"], false);
+    }
+
+    #[test]
+    fn anthropic_force_adaptive_uses_adaptive_thinking_for_every_claude() {
+        let a = AnthropicNativeAdapter {
+            manifest: builtin("anthropic"),
+            client: shared_http_client(),
+        };
+        let mut req = request("claude-sonnet-4-5");
+        req.thinking_budget = Some(10_000);
+        req.reasoning_effort = Some("ultra".into());
+        let body = a.build_request_body(&req, false, true);
+        assert_eq!(body["thinking"]["type"], "enabled");
+        req.provider_settings
+            .insert("anthropic_force_adaptive".into(), "1".into());
+        let body = a.build_request_body(&req, false, true);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "high");
+    }
+
+    #[test]
+    fn deepseek_responses_body_matches_glossarion() {
+        let a = OpenAiCompatibleAdapter {
+            manifest: builtin("deepseek"),
+            client: shared_http_client(),
+        };
+        let mut req = request("deepseek-v4-pro");
+        req.max_tokens = Some(4000);
+        req.reasoning_effort = Some("medium".into());
+        let body = a.build_responses_body(&req);
+        assert_eq!(body["instructions"], "Rules");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(body["max_output_tokens"], 4000);
+        assert_eq!(body["reasoning"]["effort"], "low");
     }
 }
