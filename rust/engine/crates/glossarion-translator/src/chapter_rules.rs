@@ -117,6 +117,92 @@ impl SpecialFileRule {
     }
 }
 
+/// `epub_special_files.special_file_flags`: which documents (reading order) `is_special` marks, with
+/// "Never Consider in Between Files as Special" (`protect_interior`): every document from the first to the
+/// last non-special one is ordinary, and a numbered file after that last one is too. Leading files keep
+/// their classification.
+pub fn special_file_flags(filenames: &[String], is_special: impl Fn(&str) -> bool, protect_interior: bool) -> Vec<bool> {
+    let mut flags: Vec<bool> = filenames.iter().map(|f| is_special(f)).collect();
+    if protect_interior {
+        if let Some(first) = flags.iter().position(|f| !f) {
+            let last = (first..flags.len()).rev().find(|&i| !flags[i]).unwrap_or(first);
+            for flag in flags.iter_mut().take(last + 1).skip(first) {
+                *flag = false;
+            }
+            for index in last + 1..flags.len() {
+                let base = filenames[index].replace('\\', "/");
+                let base = base.rsplit('/').next().unwrap_or("");
+                let stem = match base.rfind('.') {
+                    Some(dot) if dot > 0 => &base[..dot],
+                    _ => base,
+                };
+                if stem.chars().any(|c| c.is_ascii_digit()) {
+                    flags[index] = false;
+                }
+            }
+        }
+    }
+    flags
+}
+
+/// The glossary extractor's lists when "Substring keywords" / "Exact-match keywords" are blank
+/// (`epub_special_files.GLOSSARY_DEFAULT_SPECIAL_FILE_*`).
+const GLOSSARY_DEFAULT_SPECIAL_KEYWORDS: &[&str] = &[
+    "title", "toc", "copyright", "preface", "nav", "message", "notice", "colophon", "dedication", "epigraph",
+    "foreword", "acknowledgment", "author", "appendix", "bibliography",
+];
+const GLOSSARY_DEFAULT_SPECIAL_EXACT: &[&str] = &["index", "glossary", "glossary_extension", "glossary_unified"];
+
+/// The documents of an EPUB that glossary extraction leaves out as special files
+/// (`glossary_special_file_settings` + `glossary_special_file_flags`): none with "Translate Special
+/// Files"; otherwise the configured exact names and keywords (a numbered variant only when the keyword
+/// is still in the name without its trailing number), with "Never Consider in Between Files as Special"
+/// (`never_consider_in_between_files_as_special`) protecting the documents between the first and last
+/// ordinary ones.
+pub fn glossary_special_file_flags(cfg: &ConfigStore, filenames: &[String]) -> Vec<bool> {
+    let s = Settings::new(cfg);
+    if s.boolean("translate_special_files", false) {
+        return vec![false; filenames.len()];
+    }
+    let protect_interior = s.boolean("never_consider_in_between_files_as_special", true);
+    let kw = s.string("special_file_keywords", "");
+    let ex = s.string("special_file_exact", "");
+    let keywords: Vec<String> = if kw.is_empty() {
+        GLOSSARY_DEFAULT_SPECIAL_KEYWORDS.iter().map(|s| s.to_string()).collect()
+    } else {
+        parse_tokens(&kw)
+    };
+    let exact: Vec<String> = if ex.is_empty() {
+        GLOSSARY_DEFAULT_SPECIAL_EXACT.iter().map(|s| s.to_string()).collect()
+    } else {
+        parse_tokens(&ex)
+    };
+    static TRAILING_DIGITS: OnceLock<Regex> = OnceLock::new();
+    let trailing = TRAILING_DIGITS.get_or_init(|| Regex::new(r"\d+$").unwrap());
+    let is_special = |filename: &str| -> bool {
+        let base = filename.replace('\\', "/");
+        let base = base.rsplit('/').next().unwrap_or("");
+        let name = match base.rfind('.') {
+            Some(dot) if dot > 0 => &base[..dot],
+            _ => base,
+        }
+        .to_lowercase();
+        if name.is_empty() {
+            return false;
+        }
+        if exact.iter().any(|e| *e == name) {
+            return true;
+        }
+        if !keywords.iter().any(|k| name.contains(k.as_str())) {
+            return false;
+        }
+        let stripped = trailing.replace(&name, "");
+        let stripped = stripped.trim_end_matches(['_', '-', ' ']);
+        !name.chars().any(|c| c.is_ascii_digit()) || keywords.iter().any(|k| stripped.contains(k.as_str()))
+    };
+    special_file_flags(filenames, is_special, protect_interior)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Section / Chapter merging
 // ---------------------------------------------------------------------------------------------
@@ -696,6 +782,26 @@ mod tests {
         assert!(numbered.skip_for_translation("notice.xhtml"));
         let all = SpecialFileRule::load(&cfg_with(&[("translate_special_files", json!(true))]));
         assert!(!all.skip_for_translation("copyright.xhtml"));
+    }
+
+    #[test]
+    fn glossary_special_files_keep_in_between_files_when_protected() {
+        let names: Vec<String> = ["title.xhtml", "ch1.xhtml", "notice.xhtml", "ch2.xhtml", "author_note.xhtml", "notice7.xhtml", "colophon.xhtml"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // default: in-between files are never special; after the last ordinary file only unnumbered ones are
+        let flags = glossary_special_file_flags(&cfg_with(&[]), &names);
+        assert_eq!(flags, vec![true, false, false, false, true, false, true]);
+        // off: every keyword match is special ("notice" in the middle too)
+        let off = glossary_special_file_flags(&cfg_with(&[("never_consider_in_between_files_as_special", json!(false))]), &names);
+        assert_eq!(off, vec![true, false, true, false, true, true, true]);
+        // a numbered variant is special only when the keyword survives without its trailing number
+        let numbered: Vec<String> = vec!["ch1.xhtml".into(), "toc2.xhtml".into(), "notice_3.xhtml".into()];
+        let off_numbered = glossary_special_file_flags(&cfg_with(&[("never_consider_in_between_files_as_special", json!(false))]), &numbered);
+        assert_eq!(off_numbered, vec![false, true, true]);
+        let all = glossary_special_file_flags(&cfg_with(&[("translate_special_files", json!(true))]), &names);
+        assert!(all.iter().all(|f| !f));
     }
 
     #[test]

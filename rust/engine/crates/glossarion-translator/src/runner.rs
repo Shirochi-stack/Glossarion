@@ -85,52 +85,17 @@ pub fn chapter_in_ranges(one_based_index: usize, ranges: &[(usize, usize)]) -> b
         .any(|&(s, e)| one_based_index >= s && one_based_index <= e)
 }
 
-/// Glossarion's default special-file names (`SPECIAL_FILE_KEYWORDS` / `SPECIAL_FILE_EXACT`).
-fn is_default_special_file(name: &str) -> bool {
-    const KEYWORDS: &[&str] = &[
-        "cover", "title", "toc", "copyright", "preface", "nav", "message", "notice", "colophon",
-        "dedication", "epigraph", "foreword", "acknowledgment", "author", "appendix", "bibliography",
-    ];
-    const EXACT: &[&str] = &["cover", "index", "glossary", "glossary_extension", "glossary_unified"];
-    let stem = Path::new(name)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    !stem.is_empty() && (EXACT.contains(&stem.as_str()) || KEYWORDS.iter().any(|k| stem.contains(k)))
-}
-
-/// The number a chapter range is matched against (`_range_allows_chapter`): the spine position with
-/// `use_spine_order` (or for non-EPUB books); otherwise, for EPUBs, the last number in the chapter's
-/// file name (special files count as 0, as the Progress Manager shows them).
-pub fn chapter_range_number(
-    spine_index: i64,
-    source_href: &str,
-    is_epub: bool,
-    use_spine_order: bool,
-) -> usize {
-    if use_spine_order || !is_epub {
-        return (spine_index.max(0) as usize) + 1;
-    }
-    let name = Path::new(source_href)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if is_default_special_file(&name) {
-        return 0;
-    }
-    let mut last: Option<&str> = None;
-    let mut start: Option<usize> = None;
-    for (i, ch) in name.char_indices() {
-        if ch.is_ascii_digit() {
-            start.get_or_insert(i);
-        } else if let Some(s) = start.take() {
-            last = Some(&name[s..i]);
-        }
-    }
-    if let Some(s) = start {
-        last = Some(&name[s..]);
-    }
-    last.and_then(|d| d.parse::<usize>().ok()).unwrap_or(0)
+/// The chapter numbers of a book's run (`chapter_numbers.rs`): file-name numbering with the offset
+/// and 0-based detection, and the number each chapter range is matched against.
+fn book_chapter_numbers(
+    cfg: &ConfigStore,
+    book: &BookRecord,
+    chapters: &[glossarion_core::progress::ChapterProgress],
+) -> crate::chapter_numbers::BookChapterNumbers {
+    let source = PathBuf::from(&book.source_path);
+    crate::chapter_numbers::number_book_chapters(cfg, chapters, book_is_epub(&book.source_path), |c| {
+        read_chapter_source(&source, &c.source_href).unwrap_or_default()
+    })
 }
 
 fn book_is_epub(source_path: &str) -> bool {
@@ -880,11 +845,8 @@ impl JobEngine {
             );
             let mut extract_chapters = all_chapters.clone();
             if let Some(ref ranges) = chapter_range_filter {
-                let is_epub = book_is_epub(&book.source_path);
-                let spine_order = crate::tsettings::Settings::new(&self.config).boolean("use_spine_order", false);
-                extract_chapters.retain(|c| {
-                    chapter_in_ranges(chapter_range_number(c.spine_index, &c.source_href, is_epub, spine_order), ranges)
-                });
+                let numbers = book_chapter_numbers(&self.config, &book, &all_chapters);
+                extract_chapters.retain(|c| numbers.in_ranges(c, ranges));
             }
             if let Some(ref keys) = options.chapter_keys {
                 if !keys.is_empty() {
@@ -1365,15 +1327,13 @@ impl JobEngine {
             }
         }
 
+        // File-name chapter numbers (offset, 0-based detection) for the range, the log and the summaries
+        let chapter_numbers = book_chapter_numbers(&self.config, book, &chapters);
         let chapter_range_raw = self.config.get_str("chapter_range").unwrap_or_default();
         if let Some(ref ranges) = parse_chapter_range(&chapter_range_raw) {
             let before = pending.len();
             // `use_spine_order`: spine positions; otherwise the chapter numbers in the file names
-            let is_epub = book_is_epub(&book.source_path);
-            let spine_order = crate::tsettings::Settings::new(&self.config).boolean("use_spine_order", false);
-            pending.retain(|c| {
-                chapter_in_ranges(chapter_range_number(c.spine_index, &c.source_href, is_epub, spine_order), ranges)
-            });
+            pending.retain(|c| chapter_numbers.in_ranges(c, ranges));
             self.bus.log_stage(
                 job_id,
                 book_id,
@@ -1753,6 +1713,8 @@ impl JobEngine {
                 break;
             }
 
+            // `actual_chapter_num`: the log's and the rolling summary's chapter number
+            let chapter_number = chapter_numbers.actual(&ch);
             let engine = self.clone();
             let cancel = cancel.clone();
             let soft_stop = soft_stop.clone();
@@ -2085,8 +2047,12 @@ impl JobEngine {
                 let src_tokens = count_tokens(&raw_html);
                 let sys_tokens = count_tokens(&prompt);
                 let send_html = chapter_filters.apply(&raw_html);
-                let model_source = extraction.source_for_model(&send_html);
+                let (model_source, heading_origins) = extraction.source_for_model_with_headings(&send_html);
                 let mut chunks = extraction.split_chunks(&model_source, chunk_budget, ts.break_split_count);
+                // which `#` lines of each chunk were HTML headings (Allow AI Markdown Headers off)
+                let chunk_headings: Option<Vec<Vec<bool>>> = heading_origins
+                    .as_ref()
+                    .map(|origins| crate::extraction::chunk_heading_origins(&chunks, origins));
                 // Title tag translation on: the chapter's `<title>` is sent with it (first request)
                 let title_payload = if translate_title_tags {
                     crate::chapter_prep::title_tag_payload(&raw_html)
@@ -2110,7 +2076,7 @@ impl JobEngine {
                     "info",
                     "chapter_start",
                     format!(
-                        "🔄 Processing #{}/{} ({}/{} pending): {} — {} tok across {total_chunks} chunk(s) [File: {}]",
+                        "🔄 Processing Chapter {chapter_number} (#{}/{}, {}/{} pending): {} — {} tok across {total_chunks} chunk(s) [File: {}]",
                         ch.spine_index + 1,
                         total,
                         dispatch_idx + 1,
@@ -2615,14 +2581,14 @@ impl JobEngine {
                             .iter()
                             .enumerate()
                             .map(|(i, p)| {
-                                let clean_p = extraction.finish_chunk(&response_fixes.clean(p));
+                                let clean_p = extraction.finish_chunk_with_headings(&response_fixes.clean(p), chunk_headings.as_ref().and_then(|c| c.get(i)).map(|v| v.as_slice()));
                                 wrap_chunk_html(&content_hash, i, total_chunks, &clean_p)
                             })
                             .collect::<Vec<_>>()
                             .join("\n")
                     } else {
                         let raw_joined = out_parts.join("\n");
-                        let deart = extraction.finish_chunk(&response_fixes.clean(&raw_joined));
+                        let deart = extraction.finish_chunk_with_headings(&response_fixes.clean(&raw_joined), heading_origins.as_deref());
                         let sanitized = crate::postprocess::sanitize_translated_html_opts(
                             &raw_html,
                             &deart,
@@ -2743,7 +2709,7 @@ impl JobEngine {
                                     .collect::<Vec<_>>()
                                     .join("\n\n")
                             };
-                            let chapter_label = (ch.spine_index + 1).to_string();
+                            let chapter_label = chapter_number.to_string();
                             let parts = crate::tsettings::build_summary_request(
                                 &ts,
                                 &target_lang,
@@ -5572,17 +5538,5 @@ mod tests {
         let wrapped = "Here is the translated metadata:\n{\"title\": \"Sanatorium Love\", \"description\": \"\", \"subjects\": []}\nHope this helps!";
         let v2 = parse_metadata_json_response(wrapped).expect("should parse embedded JSON");
         assert_eq!(v2["title"], "Sanatorium Love");
-    }
-
-    #[test]
-    fn range_numbers_follow_use_spine_order() {
-        // file-name numbers by default for EPUBs; special files count as 0
-        assert_eq!(crate::runner::chapter_range_number(4, "OEBPS/Text/ch0012.xhtml", true, false), 12);
-        assert_eq!(crate::runner::chapter_range_number(0, "OEBPS/Text/cover.xhtml", true, false), 0);
-        assert_eq!(crate::runner::chapter_range_number(2, "OEBPS/Text/part2_chapter_07.html", true, false), 7);
-        assert_eq!(crate::runner::chapter_range_number(3, "OEBPS/Text/nonumber.xhtml", true, false), 0);
-        // spine positions with use_spine_order, and for other formats
-        assert_eq!(crate::runner::chapter_range_number(4, "OEBPS/Text/ch0012.xhtml", true, true), 5);
-        assert_eq!(crate::runner::chapter_range_number(4, "chapter_12", false, false), 5);
     }
 }

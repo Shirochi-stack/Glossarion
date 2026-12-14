@@ -571,13 +571,25 @@ pub fn sanitize_chapter_filename(spine_index: usize, title_or_href: &str) -> Str
 /// `retain_source_extension`: the chapter's output keeps its source file name (no `response_` prefix,
 /// its own extension), as Glossarion's `should_retain_source_extension` names it. `None` when the name
 /// is unusable or an earlier chapter already took it (that chapter then gets the usual name).
+/// `decimal_chapters` ("Enable Decimal Chapter Detection", `create_chapter_filename`): a decimal chapter
+/// name (`Chapter_1.5.xhtml`) keeps its number with the dots of the name as underscores (`Chapter_1_5.xhtml`).
 pub fn retained_chapter_filename(
     href: &str,
     used: &mut std::collections::HashSet<String>,
+    decimal_chapters: bool,
 ) -> Option<String> {
-    let name = Path::new(&href.replace('\\', "/"))
+    let mut name = Path::new(&href.replace('\\', "/"))
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())?;
+    if decimal_chapters {
+        // `(\d+)\.(\d+)`: a dot between two digits
+        let has_decimal = name.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit());
+        if has_decimal {
+            if let Some(dot) = name.rfind('.').filter(|&d| d > 0) {
+                name = format!("{}{}", name[..dot].replace('.', "_"), &name[dot..]);
+            }
+        }
+    }
     let bad = |c: char| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
     if name.trim().is_empty() || name.contains(bad) || !used.insert(name.to_lowercase()) {
         return None;
@@ -601,9 +613,12 @@ mod tests {
     #[test]
     fn retained_names_keep_the_source_file_name_once() {
         let mut used = std::collections::HashSet::new();
-        assert_eq!(retained_chapter_filename("Text/Section0001.xhtml", &mut used).as_deref(), Some("Section0001.xhtml"));
-        assert_eq!(retained_chapter_filename("Other/section0001.XHTML", &mut used), None);
-        assert_eq!(retained_chapter_filename("", &mut used), None);
+        assert_eq!(retained_chapter_filename("Text/Section0001.xhtml", &mut used, true).as_deref(), Some("Section0001.xhtml"));
+        assert_eq!(retained_chapter_filename("Other/section0001.XHTML", &mut used, true), None);
+        assert_eq!(retained_chapter_filename("", &mut used, true), None);
+        // decimal chapters: the name's dots become underscores, unless the setting is off
+        assert_eq!(retained_chapter_filename("Text/Chapter_1.5.xhtml", &mut used, true).as_deref(), Some("Chapter_1_5.xhtml"));
+        assert_eq!(retained_chapter_filename("Text/Chapter_2.5.xhtml", &mut used, false).as_deref(), Some("Chapter_2.5.xhtml"));
     }
     #[test]
     fn parses_epub_metadata_and_spine_order() {

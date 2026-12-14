@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod chapter_numbers;
 pub mod chapter_prep;
 pub mod chapter_rules;
 pub mod chunker;

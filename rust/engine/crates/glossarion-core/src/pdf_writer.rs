@@ -35,9 +35,14 @@ pub struct PdfOptions {
     pub rtl: bool,
     pub author: String,
     pub font_size: f32,
-    /// "Fast Rendering" (`pdf_fast_rendering`): images the writer cannot embed as they are go in as
-    /// JPEG (quality 80); off, as lossless PNG.
+    /// "Fast Rendering" (`pdf_fast_rendering`, `_pdf_worker.py`): with image compression on, every image
+    /// goes in as JPEG at the compression quality (transparency flattened on white); otherwise, and with
+    /// it off, images the writer cannot embed as they are (WebP...) go in as lossless PNG.
     pub fast_rendering: bool,
+    /// "Enable Image Compression" (`enable_image_compression`).
+    pub compress_images: bool,
+    /// "Image Compression Quality" (`image_compression_quality`): the JPEG quality of Fast Rendering.
+    pub jpeg_quality: u8,
     /// "Use Rapid Workspace Compiler" (`pdf_use_rapid_workspace_compiler`): chapters are parsed in
     /// parallel batches; off (and with a generated table of contents) one after another.
     pub rapid_compiler: bool,
@@ -59,6 +64,8 @@ impl Default for PdfOptions {
             author: String::new(),
             font_size: 11.0,
             fast_rendering: true,
+            compress_images: false,
+            jpeg_quality: 80,
             rapid_compiler: true,
             render_batch_size: 50,
         }
@@ -103,6 +110,10 @@ impl PdfOptions {
             author: author.to_string(),
             font_size: d.font_size,
             fast_rendering: cfg.get_bool_any(&["pdf_fast_rendering"], d.fast_rendering),
+            compress_images: cfg.get_bool_any(&["enable_image_compression"], d.compress_images),
+            jpeg_quality: cfg
+                .get_u64_any(&["image_compression_quality"], d.jpeg_quality as u64)
+                .clamp(1, 100) as u8,
             rapid_compiler: cfg.get_bool_any(&["pdf_use_rapid_workspace_compiler"], d.rapid_compiler),
             render_batch_size: cfg
                 .get_u64_any(&["pdf_render_batch_size"], d.render_batch_size as u64)
@@ -111,13 +122,13 @@ impl PdfOptions {
     }
 }
 
-/// An image the writer cannot embed as it is (WebP, GIF, BMP, 16-bit or palette PNG...) decoded and
-/// re-encoded: JPEG at quality 80 with Fast Rendering (transparency flattened on white, as Glossarion
-/// does), PNG otherwise.
-fn convert_image(bytes: &[u8], fast: bool) -> Option<PdfImage> {
+/// An image decoded and re-encoded: JPEG at the given quality (Fast Rendering with compression;
+/// transparency flattened on white, as Glossarion does), lossless PNG otherwise (the images the writer
+/// cannot embed as they are: WebP, GIF, BMP, 16-bit or palette PNG...).
+fn convert_image(bytes: &[u8], jpeg_quality: Option<u8>) -> Option<PdfImage> {
     let decoded = image::load_from_memory(bytes).ok()?;
     let mut out = std::io::Cursor::new(Vec::new());
-    if fast {
+    if let Some(quality) = jpeg_quality {
         let rgba = decoded.to_rgba8();
         let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
         for (x, y, p) in rgba.enumerate_pixels() {
@@ -125,7 +136,7 @@ fn convert_image(bytes: &[u8], fast: bool) -> Option<PdfImage> {
             let blend = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
             rgb.put_pixel(x, y, image::Rgb([blend(p[0]), blend(p[1]), blend(p[2])]));
         }
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
             .encode_image(&rgb)
             .ok()?;
         jpeg_image(out.get_ref())
@@ -1168,9 +1179,14 @@ pub fn render_pdf(
                 }
                 Block::Image { src } => {
                     if let Some(bytes) = load_image(&ch.base_dir, &src) {
-                        if let Some(img) = jpeg_image(&bytes)
+                        // Fast Rendering with compression: every image as JPEG at the compression quality
+                        let as_jpeg = (opts.fast_rendering && opts.compress_images)
+                            .then(|| convert_image(&bytes, Some(opts.jpeg_quality)))
+                            .flatten();
+                        if let Some(img) = as_jpeg
+                            .or_else(|| jpeg_image(&bytes))
                             .or_else(|| png_image(&bytes))
-                            .or_else(|| convert_image(&bytes, opts.fast_rendering))
+                            .or_else(|| convert_image(&bytes, None))
                         {
                             layout.image(img);
                         }
@@ -1532,9 +1548,28 @@ mod tests {
         image::DynamicImage::ImageRgba8(img).write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
         let bmp = bmp.into_inner();
         assert!(jpeg_image(&bmp).is_none() && png_image(&bmp).is_none());
-        assert!(convert_image(&bmp, true).is_some());
-        assert!(convert_image(&bmp, false).is_some());
-        assert!(convert_image(b"not an image", true).is_none());
+        assert!(convert_image(&bmp, Some(80)).is_some());
+        assert!(convert_image(&bmp, None).is_some());
+        assert!(convert_image(b"not an image", Some(80)).is_none());
+        // the compression quality sets the JPEG size
+        let mut photo = image::RgbImage::new(64, 64);
+        for (x, y, p) in photo.enumerate_pixels_mut() {
+            *p = image::Rgb([(x * 4) as u8, (y * 4) as u8, ((x ^ y) * 4) as u8]);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(photo).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let low = convert_image(&png, Some(10)).unwrap();
+        let high = convert_image(&png, Some(95)).unwrap();
+        assert!(low.data.len() < high.data.len());
+        // the options follow enable_image_compression and image_compression_quality
+        let cfg = crate::config::ConfigStore::new(crate::db::Db::open_in_memory().unwrap());
+        let mut m = serde_json::Map::new();
+        m.insert("enable_image_compression".into(), serde_json::json!(true));
+        m.insert("image_compression_quality".into(), serde_json::json!(55));
+        cfg.patch(&m).unwrap();
+        let o = PdfOptions::from_config(&cfg, "");
+        assert!(o.fast_rendering && o.compress_images && o.jpeg_quality == 55);
     }
 
     #[test]

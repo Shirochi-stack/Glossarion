@@ -662,7 +662,9 @@ export interface QaDiffData {
 export interface EpubPreviewData {
   folder: string;
   title: string;
-  chapters: Array<{ index: number; spine_index?: number; name: string; title: string; translated?: boolean; status?: string }>;
+  chapters: Array<{ index: number; spine_index?: number; name: string; title: string; translated?: boolean; status?: string; special?: boolean }>;
+  /** Book Details shows special files ("Show special files" or "Translate Special Files"). */
+  show_special_files?: boolean;
   illustrations: string[];
   html: string;
   source_mode?: "translated" | "original";
