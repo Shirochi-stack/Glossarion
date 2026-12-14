@@ -301,7 +301,7 @@ describe("Manga Studio", () => {
     const { api } = makeApi({ list: ["/x/2.png", "/x/1.png"] });
     mount(api);
     await screen.findByText("2 images");
-    expect(api.mangaPagesForFiles).toHaveBeenCalledWith(["/x/2.png", "/x/1.png"]);
+    await waitFor(() => expect(api.mangaPagesForFiles).toHaveBeenCalledWith(["/x/2.png", "/x/1.png"]));
     fireEvent.click(screen.getByRole("button", { name: /Translate All Pages/ }));
     await waitFor(() => expect(api.submitJob).toHaveBeenCalledWith("manga", ["/x/2.png", "/x/1.png"], {}));
   });
