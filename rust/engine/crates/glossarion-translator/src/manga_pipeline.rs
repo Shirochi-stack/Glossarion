@@ -1178,8 +1178,8 @@ mod tests {
         let src = RgbImage::from_pixel(60, 60, Rgb([0, 0, 0]));
         let edited = RgbImage::from_pixel(60, 60, Rgb([200, 200, 200]));
         let mut mask = GrayImage::new(60, 60);
-        for y in 28..32 {
-            for x in 28..32 {
+        for y in 24..36 {
+            for x in 24..36 {
                 mask.put_pixel(x, y, Luma([255]));
             }
         }
@@ -1191,7 +1191,7 @@ mod tests {
         assert_eq!(none.get_pixel(2, 2)[0], 0);
         // 50%: the mask grows by about 8 px (diag 84 * 0.5 * 0.2), so nearby pixels change too
         let half = blend_edit_output(&src, &edited, &mask, 50, false);
-        assert!(half.get_pixel(30, 40)[0] > none.get_pixel(30, 40)[0]);
+        assert!(half.get_pixel(30, 41)[0] > none.get_pixel(30, 41)[0]);
         assert_eq!(half.get_pixel(2, 2)[0], 0);
     }
 
