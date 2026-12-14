@@ -153,6 +153,16 @@ impl CompletionRequest {
         }
         default.to_string()
     }
+
+    /// Seconds an answer may repeat the same text before Forced Truncation stops it
+    /// (`forced_truncation_seconds`, Glossarion's `FORCED_TRUNCATION_SECONDS`, default 3).
+    pub fn forced_truncation_secs(&self) -> f64 {
+        self.setting("forced_truncation_seconds", "FORCED_TRUNCATION_SECONDS", "3")
+            .parse::<f64>()
+            .ok()
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .unwrap_or(3.0)
+    }
 }
 
 /// Reserved top-level keys that per-key `request_parameters` must never overwrite.
@@ -624,7 +634,7 @@ impl OpenAiCompatibleAdapter {
         let mut think_parser = InlineThinkParser::default();
         let mut rep_watch = req
             .enable_repetition_watch
-            .then(|| RepetitionWatch::new(3, 3.0));
+            .then(|| RepetitionWatch::new(3, req.forced_truncation_secs()));
         let chunk_timeout =
             Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
 
@@ -1127,7 +1137,7 @@ impl AnthropicNativeAdapter {
         let mut forced_truncated = false;
         let mut rep_watch = req
             .enable_repetition_watch
-            .then(|| RepetitionWatch::new(3, 3.0));
+            .then(|| RepetitionWatch::new(3, req.forced_truncation_secs()));
         let chunk_timeout =
             Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
 
@@ -1589,7 +1599,7 @@ impl ModelProvider for GeminiNativeAdapter {
         let mut forced_truncated = false;
         let mut rep_watch = req
             .enable_repetition_watch
-            .then(|| RepetitionWatch::new(3, 3.0));
+            .then(|| RepetitionWatch::new(3, req.forced_truncation_secs()));
         let chunk_timeout =
             Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
 

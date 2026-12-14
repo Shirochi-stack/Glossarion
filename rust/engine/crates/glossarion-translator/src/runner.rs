@@ -959,6 +959,51 @@ impl JobEngine {
             );
         }
 
+        // Special files (cover, copyright, toc...) of an EPUB are left out unless "Translate Special
+        // Files" is on; they stay pending and are never sent (Glossarion's
+        // `should_skip_configured_special_file_for_translation`).
+        let is_epub_source = book.source_path.to_ascii_lowercase().ends_with(".epub");
+        if is_epub_source {
+            let rule = crate::chapter_rules::SpecialFileRule::load(&self.config);
+            let before = pending.len();
+            pending.retain(|c| !rule.skip_for_translation(&c.source_href));
+            let skipped = before - pending.len();
+            if skipped > 0 {
+                self.bus.log_stage(
+                    job_id,
+                    book_id,
+                    "translate",
+                    "info",
+                    "special_files",
+                    format!("⏭️ Skipped {skipped} special file(s) (enable 'Translate Special Files' to include them)"),
+                    None,
+                );
+            }
+        }
+
+        // Section/Chapter merging (on when "Disable Section Merging" is off): a `…Section` file and the
+        // `…Chapter` file with the same number become one chapter; the section file is not sent.
+        let mut merged_sections: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        if is_epub_source && !crate::tsettings::Settings::new(&self.config).boolean("disable_chapter_merging", true) {
+            let hrefs: Vec<String> = chapters.iter().map(|c| c.source_href.clone()).collect();
+            let pairs = crate::chapter_rules::section_merge_candidates(&hrefs);
+            if !pairs.is_empty() {
+                let sections: std::collections::HashSet<&String> = pairs.values().collect();
+                pending.retain(|c| !sections.contains(&c.source_href));
+                self.bus.log_stage(
+                    job_id,
+                    book_id,
+                    "translate",
+                    "info",
+                    "section_merge",
+                    format!("🔗 Merging {} Section/Chapter file pair(s)", pairs.len()),
+                    None,
+                );
+                merged_sections = pairs;
+            }
+        }
+        let merged_sections = Arc::new(merged_sections);
+
         if pending.is_empty() {
             self.bus.log_stage(
                 job_id,
@@ -1091,6 +1136,15 @@ impl JobEngine {
         let max_out_str = max_tokens
             .map(|m| m.to_string())
             .unwrap_or_else(|| "auto".into());
+        // "Input Token Limit" (`token_limit`, off with `token_limit_disabled`): Glossarion's MAX_INPUT_TOKENS.
+        let input_limit = {
+            let s = crate::tsettings::Settings::new(&self.config);
+            if s.boolean("token_limit_disabled", true) {
+                "unlimited".to_string()
+            } else {
+                format!("{} tok", s.int("token_limit", 200_000))
+            }
+        };
         let mode_label = if concurrency > 1 {
             format!("Batch({concurrency})")
         } else {
@@ -1127,7 +1181,7 @@ impl JobEngine {
             "info",
             "preflight",
             format!(
-                "⚙️ Chunk Budget: {chunk_budget} tok · Temp: {temp_str} · Max Out: {max_out_str} · Retries: {max_retries} · Context: {context_mode} · Glossary: {gloss_label} · Streaming: {} · Pending: {}/{}",
+                "⚙️ Chunk Budget: {chunk_budget} tok · Input limit: {input_limit} · Temp: {temp_str} · Max Out: {max_out_str} · Retries: {max_retries} · Context: {context_mode} · Glossary: {gloss_label} · Streaming: {} · Pending: {}/{}",
                 if self.config.get_bool_any(&["enable_streaming"], true) { "On" } else { "Off" },
                 pending.len(),
                 chapters.len()
@@ -1245,6 +1299,7 @@ impl JobEngine {
             let in_flight = in_flight.clone();
             let consecutive_failures = consecutive_failures.clone();
             let eta = eta.clone();
+            let merged_sections = merged_sections.clone();
 
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
@@ -1292,6 +1347,29 @@ impl JobEngine {
                         engine.bus.publish("api_state", &job_id, json!({ "in_flight": after, "backlog": 0, "waiting": 0 }));
                         return;
                     }
+                };
+
+                // A small Section file merged in front of its Chapter file (Section/Chapter merging).
+                let raw_html = match merged_sections.get(&ch.source_href) {
+                    Some(section_href) => match read_chapter_source(Path::new(&book_clone.source_path), section_href)
+                        .ok()
+                        .and_then(|section| crate::chapter_rules::merge_section_into_chapter(&section, &raw_html))
+                    {
+                        Some(merged) => {
+                            engine.bus.log_stage(
+                                &job_id,
+                                &book_id,
+                                "translate",
+                                "info",
+                                "section_merged",
+                                format!("🔗 [{}] Merged section file {section_href} in front of the chapter", ch.title),
+                                None,
+                            );
+                            merged
+                        }
+                        None => raw_html,
+                    },
+                    None => raw_html,
                 };
 
                 // Passthrough pure image-only / cover / empty non-text pages as COPIED (matches Legacy)
@@ -1434,6 +1512,23 @@ impl JobEngine {
                     }
                 }
 
+                // Emergency Glossary Compliance: glossary names written into the source before sending.
+                let compliance = if no_glossary {
+                    None
+                } else {
+                    let entries: Vec<(String, String, String)> = engine
+                        .glossary
+                        .list(&book_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|t| (t.category, t.source, t.translation))
+                        .collect();
+                    crate::chapter_rules::GlossaryCompliance::prepare(&engine.config, no_glossary, &entries)
+                };
+                let char_ratio = crate::chapter_rules::CharRatioCheck::load(&engine.config);
+                let paragraph_restore = crate::tsettings::Settings::new(&engine.config)
+                    .boolean("emergency_paragraph_restore", false);
+
                 let live_heading = extract_live_heading(&raw_html).unwrap_or_else(|| ch.title.clone());
                 let content_hash = compute_content_hash(&raw_html);
                 let src_tokens = count_tokens(&raw_html);
@@ -1507,8 +1602,29 @@ impl JobEngine {
                         continue;
                     }
 
-                    let chunk_tok = count_tokens(&chunk);
                     let tag = format!("{} {}/{total_chunks}", ch.title, c_idx + 1);
+                    let chunk = match compliance.as_ref() {
+                        Some(gc) => {
+                            let (edited, hits) = gc.apply(&chunk);
+                            if hits > 0 {
+                                engine.bus.log_stage(
+                                    &job_id,
+                                    &book_id,
+                                    "glossary",
+                                    "info",
+                                    "glossary_compliance",
+                                    format!(
+                                        "🚨 [{tag}] Emergency Glossary Compliance ({}): replaced {hits} name(s) in the source",
+                                        gc.mode
+                                    ),
+                                    None,
+                                );
+                            }
+                            edited
+                        }
+                        None => chunk,
+                    };
+                    let chunk_tok = count_tokens(&chunk);
                     let mut messages = prior_turns.clone();
                     let parts = crate::tsettings::build_chunk_prompt_parts(
                         &ts,
@@ -1553,7 +1669,7 @@ impl JobEngine {
                         ..Default::default()
                     };
 
-                    match dispatch_completion(DispatchContext {
+                    let chunk_ctx = || DispatchContext {
                         config: &engine.config,
                         providers: &engine.providers,
                         rotators: &rotators,
@@ -1570,9 +1686,72 @@ impl JobEngine {
                         allow_streaming: true,
                         check_refusals: true,
                         retry_truncated,
-                    })
-                    .await
+                    };
+                    let mut dispatched = dispatch_completion(chunk_ctx()).await;
+                    // Silent truncation: an answer much shorter than the chunk is retried, keeping the
+                    // longest; still short after the attempts -> the chapter fails QA as TRUNCATED.
+                    let first_check = dispatched.as_ref().ok().and_then(|first| {
+                        char_ratio.truncated(&chunk, &first.response.text).map(|counts| {
+                            (
+                                counts,
+                                first.response.forced_truncated
+                                    || is_truncated_finish_reason(first.response.finish_reason.as_deref()),
+                            )
+                        })
+                    });
                     {
+                        if let Some(((in_chars, out_chars), already_truncated)) = first_check {
+                            engine.bus.log_stage(
+                                &job_id,
+                                &book_id,
+                                "translate",
+                                "warn",
+                                "char_ratio",
+                                format!(
+                                    "⚠️ [{tag}] Output is {out_chars} chars for {in_chars} input chars (below {:.0}%) — possible silent truncation",
+                                    char_ratio.threshold * 100.0
+                                ),
+                                None,
+                            );
+                            let mut best_len = out_chars;
+                            let mut still_short = true;
+                            if retry_truncated && !already_truncated {
+                                for attempt in 1..=char_ratio.attempts {
+                                    if cancel.is_cancelled() {
+                                        break;
+                                    }
+                                    engine.bus.log_stage(
+                                        &job_id,
+                                        &book_id,
+                                        "translate",
+                                        "info",
+                                        "char_ratio_retry",
+                                        format!("🔁 [{tag}] Char-ratio retry {attempt}/{}", char_ratio.attempts),
+                                        None,
+                                    );
+                                    match dispatch_completion(chunk_ctx()).await {
+                                        Ok(retry) => {
+                                            let len = retry.response.text.chars().count();
+                                            let short = char_ratio.truncated(&chunk, &retry.response.text).is_some();
+                                            if len > best_len || !short {
+                                                best_len = len;
+                                                dispatched = Ok(retry);
+                                            }
+                                            if !short {
+                                                still_short = false;
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            if still_short && truncated_reason.is_none() {
+                                truncated_reason = Some("TRUNCATED".into());
+                            }
+                        }
+                    }
+                    match dispatched {
                         Ok(res) => {
                             let resp = res.response;
                             last_key_used = res.key_label.clone();
@@ -1618,6 +1797,12 @@ impl JobEngine {
                                 body
                             } else {
                                 resp.text
+                            };
+                            // Emergency Paragraph Restoration: a wall of text gets its <p> paragraphs back.
+                            let chunk_html = if paragraph_restore {
+                                crate::chapter_rules::emergency_restore_paragraphs(&chunk_html)
+                            } else {
+                                chunk_html
                             };
 
                             engine.bus.log_stage(
@@ -1727,8 +1912,34 @@ impl JobEngine {
                     } else {
                         let raw_joined = out_parts.join("\n");
                         let deart = crate::postprocess::strip_ai_artifacts(&raw_joined, &remove_ai_artifacts);
-                        crate::postprocess::sanitize_translated_html(&raw_html, &deart)
+                        crate::postprocess::sanitize_translated_html_opts(
+                            &raw_html,
+                            &deart,
+                            crate::tsettings::Settings::new(&engine.config).boolean("emergency_image_restore", false),
+                        )
                     };
+                    // QA failure markers: an answer that is an error/refusal marker fails QA.
+                    {
+                        let s = crate::tsettings::Settings::new(&engine.config);
+                        let disabled = s.boolean("disable_qa_marker_checks", true);
+                        let limit = s.int("qa_marker_length_limit", 500);
+                        let answer = out_parts.join("\n");
+                        if truncated_reason.is_none()
+                            && crate::chapter_rules::is_qa_failed_response(&answer, disabled, limit)
+                        {
+                            let reason = crate::chapter_rules::qa_failure_reason(&answer, disabled, limit);
+                            engine.bus.log_stage(
+                                &job_id,
+                                &book_id,
+                                "translate",
+                                "warn",
+                                "qa_marker",
+                                format!("⚠️ [{}] Answer looks like a failure marker ({reason}) — flagging QA", ch.title),
+                                None,
+                            );
+                            truncated_reason = Some(reason);
+                        }
+                    }
                     let combined = crate::postprocess::apply_custom_replacements(
                         &engine.config,
                         &combined_pre_regex,
@@ -1991,6 +2202,10 @@ impl JobEngine {
             ),
             _ => (true, true, true),
         };
+        // "Skip PDF Title Translation": a PDF's title is kept as it is.
+        let want_title = want_title
+            && !(book.source_path.to_ascii_lowercase().ends_with(".pdf")
+                && crate::tsettings::Settings::new(&self.config).boolean("skip_pdf_title_translation", true));
 
         let title_needs_llm = want_title && !book.title.is_ascii() && (force || translated_title == book.title);
         let desc_needs_llm = want_desc && !orig_desc.is_empty() && !orig_desc.is_ascii();
@@ -2549,6 +2764,7 @@ impl JobEngine {
         force_retranslate: bool,
         only_existing_outputs: bool,
         update_html_files: bool,
+        toc_per_batch: Option<i64>,
         cancel: &CancellationToken,
     ) -> Result<crate::headers::BatchHeaderOutcome> {
         let (_, chapters) = self.progress.list_chapters(&book.id)?;
@@ -2586,6 +2802,7 @@ impl JobEngine {
             &model_spec,
             force_retranslate,
             update_html_files,
+            toc_per_batch,
             cancel,
         )
         .await
@@ -2604,15 +2821,26 @@ impl JobEngine {
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_else(|| "epub".into());
 
+        // Table of contents (Glossarion's "Use & Translate TOC / PDF Bookmarks"): `use_toc_ncx` builds
+        // the output TOC from the book's own TOC labels (off: from each translated chapter's heading),
+        // `translate_toc_ncx` translates those labels, `toc_ncx_per_batch` labels per request.
+        let (use_toc, translate_toc, toc_per_batch) = {
+            let s = crate::tsettings::Settings::new(&self.config);
+            let use_toc = s.boolean("use_toc_ncx", true);
+            (use_toc, use_toc && s.boolean("translate_toc_ncx", true), s.int("toc_ncx_per_batch", -1))
+        };
+        let batch_headers = self.config.get_bool_any(&["batch_translate_headers"], true);
         // Legacy-parity: before compiling EPUB, run batch header translation (or reuse
-        // `translated_headers.txt` / `TOC.txt`) for translated chapters when enabled.
+        // `translated_headers.txt` / `TOC.txt`) for translated chapters when enabled; with only TOC
+        // translation on, the labels are translated for the TOC and the chapter files are left alone.
         if !glossarion_core::book_formats::is_cue_book_ext(&src_ext)
             && !matches!(src_ext.as_str(), "txt" | "md")
-            && self.config.get_bool_any(&["batch_translate_headers"], true)
+            && (batch_headers || translate_toc)
         {
             self.update_job_phase(job_id, "Translating Chapter Headers");
+            let toc_only = (!batch_headers).then_some(toc_per_batch);
             if let Err(e) = self
-                .translate_headers_inline(job_id, book, false, true, true, cancel)
+                .translate_headers_inline(job_id, book, false, true, batch_headers, toc_only, cancel)
                 .await
             {
                 self.bus.log_stage(
@@ -2751,14 +2979,15 @@ impl JobEngine {
                     let stem = crate::headers::normalize_output_stem(&out_name);
                     let has_cached_header =
                         hdr_by_stem.contains_key(&stem) || hdr_by_num.contains_key(&(idx + 1));
-                    let html = if has_cached_header || !prepend_pattern.trim().is_empty() {
+                    let html = if (has_cached_header && (batch_headers || !translate_toc)) || !prepend_pattern.trim().is_empty() {
                         crate::headers::rewrite_html_header(&raw_html, &final_heading).0
                     } else {
                         raw_html
                     };
+                    let toc_title = crate::chapter_rules::toc_entry_title(use_toc, translate_toc, &final_heading, &ch.title, &html);
                     compile_chapters.push(glossarion_core::epub_compiler::CompileChapter {
                         id: ch.key.clone(),
-                        title: final_heading,
+                        title: toc_title,
                         html,
                     });
                 }
@@ -3436,7 +3665,7 @@ impl JobEngine {
         let jid = job_id.clone();
         tokio::spawn(async move {
             let res = match engine
-                .translate_headers_inline(&jid, &book, force, false, true, &cancel)
+                .translate_headers_inline(&jid, &book, force, false, true, None, &cancel)
                 .await
             {
                 Ok(outcome) => {

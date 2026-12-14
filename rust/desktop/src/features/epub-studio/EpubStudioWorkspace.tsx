@@ -8,9 +8,9 @@ import type { EpubPreviewData } from "../../lib/api";
 import { useSettings } from "../../state/settings";
 import { ReadAloudBar } from "./ReadAloudBar";
 import { useWorkspace } from "../../state/workspace";
+import { READER_LAYOUTS, READER_THEMES, ptToPx, readerPrefs, type ReaderLayout } from "./readerPrefs";
 
 type StudioMode = "reader" | "toc" | "illustrations";
-type ReaderTheme = "classic" | "modern" | "night";
 type ReaderWidth = "comfortable" | "wide" | "full";
 type ReaderAlign = "left" | "justify";
 
@@ -18,12 +18,6 @@ const READER_WIDTH_CLS: Record<ReaderWidth, string> = {
   comfortable: "max-w-[780px]",
   wide: "max-w-[1040px]",
   full: "max-w-none",
-};
-
-const READER_THEME_STYLES: Record<ReaderTheme, { bg: string; fg: string; muted: string }> = {
-  classic: { bg: "#F4ECD8", fg: "#2C2416", muted: "#786B53" },
-  modern: { bg: "#FFFFFF", fg: "#18181B", muted: "#71717A" },
-  night: { bg: "#141519", fg: "#E4E4E7", muted: "#8E94A4" },
 };
 
 function loadPref<T>(key: string, fallback: T): T {
@@ -62,10 +56,7 @@ export function EpubStudioWorkspace() {
   const [lightboxImg, setLightboxImg] = useState<string | null>(null);
 
   // Persisted Styling Inspector preferences (survive tab switches and app restarts)
-  const [readerTheme, setReaderTheme] = useState<ReaderTheme>(() => loadPref<ReaderTheme>("gl-reader-theme", "classic"));
   const [fontFamily, setFontFamily] = useState<string>(() => loadPref<string>("gl-reader-font", "Georgia, 'Literata', serif"));
-  const [fontSize, setFontSize] = useState<number>(() => loadPref<number>("gl-reader-size", 17));
-  const [lineHeight, setLineHeight] = useState<number>(() => loadPref<number>("gl-reader-lh", 1.75));
   const [dropCaps, setDropCaps] = useState<boolean>(() => loadPref<boolean>("gl-reader-dropcaps", true));
   const [readerWidth, setReaderWidth] = useState<ReaderWidth>(() => loadPref<ReaderWidth>("gl-reader-width", "wide"));
   const [textAlign, setTextAlign] = useState<ReaderAlign>(() => loadPref<ReaderAlign>("gl-reader-align", "left"));
@@ -73,10 +64,16 @@ export function EpubStudioWorkspace() {
   const [scrollPct, setScrollPct] = useState(0);
   const readerScrollRef = useRef<HTMLDivElement>(null);
 
-  const updateTheme = (v: ReaderTheme) => { setReaderTheme(v); savePref("gl-reader-theme", v); };
+  // Theme, size, spacing, layout and TOC source are Settings (epub_reader_*), as in Glossarion's reader.
+  const prefs = readerPrefs(config, data?.reader);
+  const fontSize = ptToPx(prefs.fontSizePt);
+  const lineHeight = prefs.lineSpacing;
+  const updateTheme = (i: number) => setValue("epub_reader_theme", i);
+  const updateSize = (pt: number) => setValue("epub_reader_font_size", pt);
+  const updateLineHeight = (v: number) => setValue("epub_reader_line_spacing", Math.round(v * 10) / 10);
+  const updateLayout = (v: ReaderLayout) => setValue("epub_reader_layout", v);
+  const updateNativeToc = (v: boolean) => setValue("epub_reader_native_toc", v);
   const updateFont = (v: string) => { setFontFamily(v); savePref("gl-reader-font", v); };
-  const updateSize = (v: number) => { setFontSize(v); savePref("gl-reader-size", v); };
-  const updateLineHeight = (v: number) => { setLineHeight(v); savePref("gl-reader-lh", v); };
   const updateDropCaps = (v: boolean) => { setDropCaps(v); savePref("gl-reader-dropcaps", v); };
   const updateWidth = (v: ReaderWidth) => { setReaderWidth(v); savePref("gl-reader-width", v); };
   const updateAlign = (v: ReaderAlign) => { setTextAlign(v); savePref("gl-reader-align", v); };
@@ -107,7 +104,8 @@ export function EpubStudioWorkspace() {
     void api.epubPreview(safeChapterIdx, activeFolder, sourceMode).then(setData);
     readerScrollRef.current?.scrollTo?.({ top: 0 });
     setScrollPct(0);
-  }, [api, safeChapterIdx, activeFolder, sourceMode]);
+    // the chapter titles come from the book's own TOC when epub_reader_native_toc is on
+  }, [api, safeChapterIdx, activeFolder, sourceMode, config.epub_reader_native_toc]);
 
   const totalChapters = data?.chapters.length ?? 0;
 
@@ -145,7 +143,8 @@ export function EpubStudioWorkspace() {
   // defaults match the engine (EpubBuildOptions): NCX-only navigation on, interactive styles off
   const ncxOnly = Boolean(config.force_ncx_only ?? true);
   const interactiveImages = Boolean(config.interactive_css_enabled ?? false);
-  const themeStyle = READER_THEME_STYLES[readerTheme];
+  const readerTheme = READER_THEMES[prefs.themeIndex];
+  const themeStyle = { bg: readerTheme.bg, fg: readerTheme.fg, muted: readerTheme.heading };
 
   const assetUrl = (name: string) => {
     if (!api) return "";
@@ -321,6 +320,10 @@ export function EpubStudioWorkspace() {
               const el = e.currentTarget;
               const max = el.scrollHeight - el.clientHeight;
               setScrollPct(max > 0 ? Math.round((el.scrollTop / max) * 100) : 100);
+              // "Scroll (all chapters)": reading on past the end continues with the next chapter
+              if (mode === "reader" && prefs.layout === "all_scroll" && max > 0 && el.scrollTop >= max - 4 && chapterIdx < totalChapters - 1) {
+                setChapterIdx((i) => Math.min(totalChapters - 1, i + 1));
+              }
             }}
             style={mode === "reader" ? { background: themeStyle.bg, color: themeStyle.fg, fontFamily } : undefined}
             className={`flex-1 overflow-y-auto transition-colors ${mode === "reader" ? "px-8 py-10 sm:px-14 lg:px-20" : "p-6"}`}
@@ -332,10 +335,18 @@ export function EpubStudioWorkspace() {
                     No compiled or translated chapter HTML found in this workspace yet.
                   </div>
                 ) : (
-                  <article style={{ lineHeight, fontSize: `${fontSize}px`, textAlign }}>
+                  <article
+                    data-layout={prefs.layout}
+                    style={{
+                      lineHeight,
+                      fontSize: `${fontSize}px`,
+                      textAlign,
+                      ...(prefs.layout === "double_page" ? { columnCount: 2, columnGap: "3em" } : {}),
+                    }}
+                  >
                     {cleanBlocks.map((b, idx) =>
                       b.kind === "heading" ? (
-                        <h2 key={idx} id={`read-block-${idx}`} className={`mb-7 text-center text-[1.4em] font-semibold tracking-tight ${readingCls(idx)}`}>
+                        <h2 key={idx} id={`read-block-${idx}`} style={{ color: readerTheme.heading }} className={`mb-7 text-center text-[1.4em] font-semibold tracking-tight ${readingCls(idx)}`}>
                           {b.text}
                         </h2>
                       ) : b.kind === "img" && b.src ? (
@@ -466,15 +477,21 @@ export function EpubStudioWorkspace() {
 
           <div>
             <div className="mb-2 text-[12px] font-medium text-muted">Theme</div>
-            <Segmented
+            <SelectDropdown
               label="Reader theme"
-              value={readerTheme}
-              onChange={(v) => updateTheme(v as ReaderTheme)}
-              options={[
-                { value: "classic", label: "Classic" },
-                { value: "modern", label: "Modern" },
-                { value: "night", label: "Night" },
-              ]}
+              value={String(prefs.themeIndex)}
+              onChange={(v) => updateTheme(Number(v))}
+              options={READER_THEMES.map((t, i) => ({ value: String(i), label: t.name }))}
+            />
+          </div>
+
+          <div>
+            <div className="mb-2 text-[12px] font-medium text-muted">Layout</div>
+            <SelectDropdown
+              label="Reader layout"
+              value={prefs.layout}
+              onChange={(v) => updateLayout(v as ReaderLayout)}
+              options={READER_LAYOUTS}
             />
           </div>
 
@@ -522,14 +539,14 @@ export function EpubStudioWorkspace() {
           <div>
             <div className="mb-1.5 flex justify-between text-[12px]">
               <span className="font-medium text-muted">Font Size</span>
-              <span className="font-mono text-fg tabular-nums">{fontSize}px</span>
+              <span className="font-mono text-fg tabular-nums">{prefs.fontSizePt}pt</span>
             </div>
             <input
               type="range"
-              min={13}
-              max={24}
+              min={8}
+              max={32}
               step={1}
-              value={fontSize}
+              value={prefs.fontSizePt}
               onChange={(e) => updateSize(Number(e.target.value))}
               className="gl-range w-full"
             />
@@ -538,13 +555,13 @@ export function EpubStudioWorkspace() {
           <div>
             <div className="mb-1.5 flex justify-between text-[12px]">
               <span className="font-medium text-muted">Line Height</span>
-              <span className="font-mono text-fg tabular-nums">{lineHeight.toFixed(2)}</span>
+              <span className="font-mono text-fg tabular-nums">{lineHeight.toFixed(1)}</span>
             </div>
             <input
               type="range"
-              min={1.2}
-              max={2.2}
-              step={0.05}
+              min={1}
+              max={3}
+              step={0.1}
               value={lineHeight}
               onChange={(e) => updateLineHeight(Number(e.target.value))}
               className="gl-range w-full"
@@ -555,6 +572,10 @@ export function EpubStudioWorkspace() {
             <div className="flex items-center justify-between text-[12.5px]">
               <span>Drop Caps</span>
               <Toggle checked={dropCaps} label="Drop Caps" onChange={updateDropCaps} />
+            </div>
+            <div className="flex items-center justify-between text-[12.5px]">
+              <span>Book's own TOC</span>
+              <Toggle checked={prefs.nativeToc} label="Use the Book's Own Table of Contents" onChange={updateNativeToc} />
             </div>
             <div className="flex items-center justify-between text-[12.5px]">
               <span>NCX Compatibility</span>
