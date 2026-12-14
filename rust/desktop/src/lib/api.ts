@@ -1315,6 +1315,37 @@ export class Api {
     }
     return res.blob();
   };
+
+  // Dependency welcome screen: runtime data files (engine runtime_data.rs / runtime_deps.rs)
+  runtimeDeps = () => this.request<RuntimeDepsStatus>("/api/runtime-deps");
+  downloadRuntimeDeps = (ids: string[]) =>
+    this.request<RuntimeDepsStatus>("/api/runtime-deps/download", { method: "POST", body: JSON.stringify({ ids }) });
+  cancelRuntimeDeps = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/cancel", { method: "POST", body: "{}" });
+  saveDepsWelcome = (choice: Record<string, boolean>) =>
+    this.request<RuntimeDepsStatus>("/api/runtime-deps/welcome", { method: "POST", body: JSON.stringify({ choice }) });
+}
+
+/** One data file the engine downloads when first needed (tokenizer tables). */
+export interface RuntimeDataItem {
+  id: string;
+  group: string;
+  name: string;
+  description: string;
+  fallback: string;
+  version: string;
+  file: string;
+  url: string;
+  size: number;
+  sha256: string;
+  installed: boolean;
+  path: string;
+  progress: { running: boolean; done_bytes: number; error: string | null };
+}
+
+export interface RuntimeDepsStatus {
+  items: RuntimeDataItem[];
+  welcome: { done: boolean; choice: Record<string, boolean> | null };
+  deps_dir: string;
 }
 
 export interface ShareProvider {

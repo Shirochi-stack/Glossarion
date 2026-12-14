@@ -14,6 +14,15 @@ Glossarion Rust keeps its own data folder (`io.glossarion.rust` in the platform 
 - **Providers & Key Pools**: OpenAI-compatible, Anthropic, Gemini, Ollama/local, and custom provider adapters with multi-key rotation, cooldown/Retry-After handling, and per-key reasoning/temperature overrides.
 - **Updates**: Settings › About & Updates checks Glossarion's GitHub releases (once a day on start, or on demand) and installs this platform's `R_Glossarion_Rust_v…` file.
 
+## Downloaded when needed
+
+Nothing heavy ships inside the app. On first run a short **Optional downloads** screen (Settings › Optional downloads later) lists what can be fetched, each with its size:
+
+- **Tokenizer tables** (o200k_base and cl100k_base from OpenAI's openaipublic, 5.1 MB, on by default): exact token counts and the OpenAI script ban. Skipped, they download automatically the first time they are needed, with progress in the Live Activity log; until then token counts use a character estimate.
+- **Manga** (ONNX Runtime and the default models, off by default): also offered by the Manga tab's `Download dependencies` button.
+
+Downloads land in `deps/<name>/<version>/` in the data folder, checked against a pinned size and SHA-256, staged as `.part` files that resume, and never half-installed.
+
 ## Stack
 - **Engine (`engine/`)**: Rust workspace (`glossarion-core`, `glossarion-providers`, `glossarion-qa`, `glossarion-translator`, `glossarion-server` on Axum + SQLite WAL, `glossarion-update` for the updater's release choice). The desktop app runs the server in-process on `127.0.0.1` with a random per-launch bearer token.
 - **Desktop (`desktop/`)**: Tauri v2 + React 19 + TypeScript + Tailwind CSS v4 + Zustand.

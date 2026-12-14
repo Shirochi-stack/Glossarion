@@ -636,12 +636,9 @@ pub fn openai_encoding_name(model: &str) -> Option<&'static str> {
     }
 }
 
-fn bpe_for(name: &str) -> Option<tiktoken_rs::CoreBPE> {
-    match name {
-        "o200k_base" => tiktoken_rs::o200k_base().ok(),
-        "cl100k_base" => tiktoken_rs::cl100k_base().ok(),
-        _ => None,
-    }
+/// The table downloads on first use (runtime_data.rs); while it is missing the ban is skipped.
+fn bpe_for(name: &str) -> Option<&'static tiktoken_rs::CoreBPE> {
+    crate::runtime_data::bpe(crate::runtime_data::asset(name)?)
 }
 
 fn token_bytes(bpe: &tiktoken_rs::CoreBPE, id: usize) -> Option<Vec<u8>> {
@@ -678,7 +675,7 @@ fn openai_bias_ids(
     };
     let mask = script_mask(scripts);
     let pieces = (0..=OPENAI_MAX_BIAS_ID as usize)
-        .filter_map(|id| token_bytes(&bpe, id).map(|b| (id as u64, b)));
+        .filter_map(|id| token_bytes(bpe, id).map(|b| (id as u64, b)));
     let ids = bias_from_pieces(pieces, mask, limit, allow_kaomoji, exempt);
     openai_cache().lock().unwrap().insert(key, ids.clone());
     ids

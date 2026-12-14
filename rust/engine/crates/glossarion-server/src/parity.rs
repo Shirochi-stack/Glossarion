@@ -120,7 +120,7 @@ async fn get_taxonomy(State(st): State<AppState>, headers: HeaderMap) -> Respons
     }
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
-        glossarion_core::taxonomy::TAXONOMY_JSON,
+        glossarion_core::taxonomy::json(),
     )
         .into_response()
 }

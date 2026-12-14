@@ -21,6 +21,8 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+# FxHashMap: the map type tiktoken-rs's CoreBPE::new takes (tables load from downloaded files)
+rustc-hash = "1.1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -32,6 +34,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 zip.workspace = true
+
+[features]
+# Keep tiktoken-rs's compiled-in BPE tables (5.3 MB) as the token-count source. Tests only: release
+# builds download the tables at runtime (src/runtime_data.rs).
+embedded-tokenizers = []
 
 [dev-dependencies]
 tempfile = "3"

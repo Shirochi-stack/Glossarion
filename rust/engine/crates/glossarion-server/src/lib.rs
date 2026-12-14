@@ -1,6 +1,7 @@
 mod extras;
 mod parity;
 mod relations_view;
+mod runtime_deps;
 mod sdlxliff_review;
 mod sdlxliff_text;
 
@@ -150,6 +151,8 @@ impl AppState {
             paths.logs_dir.clone(),
             paths.payloads_dir.clone(),
         );
+        // Runtime data (tokenizer tables) downloads into this data folder and logs to the Live Activity.
+        glossarion_translator::runtime_data::init(&paths.data_dir, Some(bus.clone()));
         // First-boot migration: if SQLite settings are empty, auto-import legacy config.json if present.
         if config.get_all().map(|m| m.is_empty()).unwrap_or(false) {
             let candidates = [
@@ -309,6 +312,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws/events", get(ws_handler));
 
     let router = parity::attach_parity_routes(router);
+    // The dependency welcome screen's routes (runtime data downloads + its remembered answer)
+    let router = runtime_deps::attach(router);
     extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(router)))
         .layer(cors)
         .with_state(state)
