@@ -25,6 +25,7 @@ pub mod manga_settings;
 pub mod manga_vision;
 pub mod output_cleanup;
 pub mod metadata;
+pub mod name_check;
 pub mod postprocess;
 pub mod refinement;
 pub mod request_settings;

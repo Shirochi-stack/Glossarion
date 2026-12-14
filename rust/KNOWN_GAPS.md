@@ -42,15 +42,15 @@ The script does not search the desktop frontend, so 20 of its 98 shown keys do w
 - `epub_reader_layout`: `single_page` looks like scroll.
 - `pdf_fast_rendering`: only converts images the PDF writer cannot embed.
 
-**Hidden, with reasons.** The 34 hidden settings that nothing reads have their reason in the taxonomy's `hidden` list (`readonly` field). In short: Rust has no PyTorch, Python worker processes or Qt event loop (Qwen2-VL OCR, torch precision, ONNX conversion, worker RAM caps, model-pool cleanup, YOLO limits, the GUI yield, the thread-executor switch), pdf-extract reads a PDF in one pass (`pdf_extraction_workers`, `pdf_async_page_threshold`, `pdf_render_mode`), reqwest has no host-pool count (`http_pool_connections`), PySide6 never reads them either (`glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling`, the five `*_trim_count` fields, `glossary_translation_prompt`, `use_thread_pool_extraction`, `context_window_size`, `use_header_as_output`), or Rust keeps them elsewhere (`active_glossary_prompt_profiles`, `enabled`).
+**Hidden, with reasons.** The 34 hidden settings that nothing reads have their reason in the taxonomy's `hidden` list (`readonly` field). In short: Rust has no PyTorch, Python worker processes or Qt event loop (Qwen2-VL OCR, torch precision, ONNX conversion, worker RAM caps, model-pool cleanup, YOLO limits, the GUI yield, the thread-executor switch), pdf-extract reads a PDF in one pass (`pdf_extraction_workers`, `pdf_async_page_threshold`, `pdf_render_mode`), reqwest has no host-pool count (`http_pool_connections`), PySide6 never reads them either (`qa_scanner_settings.cache_auto_size`, `qa_scanner_settings.cache_translation_artifacts`, `glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling`, the five `*_trim_count` fields, `glossary_translation_prompt`, `use_thread_pool_extraction`, `context_window_size`, `use_header_as_output`), or Rust keeps them elsewhere (`active_glossary_prompt_profiles`, `enabled`).
 
 The descriptions come from the setting's tooltip, or else Glossarion's tooltip in `src/settings_schema_data.py`. A `*` means neither app has a tooltip, so the description is the label and group. "Python use" names the `src/` module(s) that read the setting.
 
 What the 80 are, in short:
 - Glossary: the unified cross-book glossary, fuzzy auto mapping, the Minimal smart sentence filter, the gender tracker, manual editor backups, `include_description` (needs prompt texts that don't exist yet), `manual_glossary_path`, the legacy `manual_glossary_prompt`, `save_glossary_in_output`, the Parallel EPUB Glossary tool, `append_glossary_auto_load` and `manual_glossary_map`.
-- Chapter numbering (`chapter_number_offset`, `disable_zero_detection`, `enable_decimal_chapters`; Rust numbers by spine position), `never_consider_in_between_files_as_special`, and the Glossary Name Check (10 keys, not ported).
+- Chapter numbering (`chapter_number_offset`, `disable_zero_detection`, `enable_decimal_chapters`; Rust numbers by spine position), and `never_consider_in_between_files_as_special`.
 - The book review generator (6 keys), `manual_custom_fields`, the image/video/audio/refinement output modes, the NanoGPT video and GTool prompts, `vision_ocr_source_prepass`.
-- QA: AI image review (5 keys), `check_glossary_names`, `auto_repair_image_links`, and two cache keys PySide6 doesn't use either.
+- QA: AI image review (5 keys).
 - Settings PySide6 also ignores (`glossary_max_text_size`, `process_webnovel_images`, `target_image_tokens`, `lang_prompt_behavior`, `forced_source_lang`, `synthetic_merge_headers`, four manga keys).
 - `use_sorted_fallback`, `skip_non_spine_special_files`, `epub_details_show_special_files`, `skip_image_title_translation`, `allow_ai_markdown_headers`, `gemini_long_decode` (needs google-genai's client-side continuation), `preserve_asterisk_separator_lines`.
 
@@ -85,20 +85,10 @@ What the 80 are, in short:
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
-| Auto-fix Strength | `glossary_name_check_autofix_level` | Which findings Auto-fix replaces (and the review pre-checks). | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
 | Chapter Number Offset | `chapter_number_offset` | * Chapter Extraction Settings: Chapter Number Offset; env `CHAPTER_NUMBER_OFFSET` | `other_settings.py` |
-| Chapters Checked at Once | `glossary_name_check_workers` | How many chapters the named-entity model (NER) checks at the same time in the QA scan and the glossary name review, up to this device's cores (they... | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
 | Disable 0-based Chapter Detection | `disable_zero_detection` | * Chapter Extraction Settings: Disable 0-based Chapter Detection; env `DISABLE_ZERO_DETECTION` | `settings_schema_data.py` |
 | Enable Decimal Chapter Detection (EPUBs) | `enable_decimal_chapters` | * Processing Options: Enable Decimal Chapter Detection (EPUBs); env `ENABLE_DECIMAL_CHAPTERS` | `settings_schema_data.py` |
-| Glossary Name Check After Translation (Experimental) | `glossary_name_check` | After each chapter, finds glossary names the model spelled differently (e.g. | `glossary_name_check.py`, `other_settings.py` |
-| Glossary Name Check Mode | `glossary_name_check_mode` | Auto-fix replaces one close spelling of a character name; Review first only logs what it finds. | `other_settings.py` |
-| Name Check Minimum Raw Entry Length | `glossary_name_check_min_chars` | Glossary names shorter than this are not checked (default 2: a 1-character raw name such as 강 also occurs inside ordinary words; 0 = every length). | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
-| Names Keep Their Numbers | `glossary_name_check_match_numbers` | A spelling with another number, or none, is never taken for a glossary name ('Demon Kings' is not '72 Demon Kings'), and a name whose number is glu... | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
-| NER Plural Exclusion | `glossary_name_check_plural_exclusion` | A glossary name in its plural (or singular) is the same name, word by word: 'Heroes of the Sword' for 'Hero of the Sword', 'Beastmen' for 'Beastman... | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
-| NER Tense Exclusion (Not Recommended) | `glossary_name_check_tense_exclusion` | Not recommended: a glossary name in another verb form is the same name ('Fallen Angel' / 'Falling Angel', and 'will' + verb inside a title). | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
 | Never Consider in Between Files as Special | `never_consider_in_between_files_as_special` | For EPUB glossary extraction and parallel EPUB pairing, apply special-file keywords only to files before the first non-special document or after th... | `epub_special_files.py`, `interactive_images_progress_core.py` |
-| Skip Plural / Tense Exclusion for | `glossary_name_check_inflection_skip_types` | Entry types whose names never count in another plural or verb form: personal names, where 'Luca' is not 'Lucas'. | `glossary_name_check.py`, `run_env.py` |
-| Use Named Entity Recognition Model (NER) | `glossary_name_check_use_ner` | Finds the names in each translated chapter with an English named-entity model (person / place / organization; 104 MB, downloaded on first use). | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
 
 #### Extraction & Parsing > Images & Vision (11)
 
@@ -151,10 +141,6 @@ What the 80 are, in short:
 | AI Image Review (checks the Interactive Images pictures against the characters and for drawing mistakes) | `qa_scanner_settings.check_ai_image_review` | * AI Truncation Detector — API Settings: AI Image Review (checks the Interactive Images pictures against the characters and for drawing mistakes) | `qa_image_review_core.py`, `qa_scan_runtime.py` |
 | AI image review picture prompt (one per picture, {pictures}) | `qa_scanner_settings.ai_image_review_picture_prompt` | * AI image review picture prompt (one per picture, {pictures}) | `prompt_defaults.py` |
 | AI image review prompt (one request per chapter) | `qa_scanner_settings.ai_image_review_prompt` | * AI image review prompt (one request per chapter) | `prompt_defaults.py` |
-| Auto Link / Image Tag Repair (changes the chapter files) | `qa_scanner_settings.auto_repair_image_links` | Before a chapter is scanned, repairs its image and link tags when the scan would flag them: an image link that points at a renamed or re-encoded fi... | `TransateKRtoEN.py`, `qa_scan_runtime.py` |
-| Auto-size Caches Based on Available RAM | `qa_scanner_settings.cache_auto_size` | * Performance Cache Settings: Auto-size Caches Based on Available RAM | `qa_scan_runtime.py`, `settings_persistence.py` |
-| Cache Translation Artifacts | `qa_scanner_settings.cache_translation_artifacts` | * Cache Translation Artifacts | `qa_scan_runtime.py` |
-| Check Glossary Names with NER (Experimental) | `qa_scanner_settings.check_glossary_names` | Flags chapters where a glossary name from the source chapter was translated with a different spelling (e.g. | `TransateKRtoEN.py`, `qa_scan_runtime.py` |
 | Redo failed pictures once (the Fix this image request) | `qa_scanner_settings.ai_image_review_redo` | * AI Truncation Detector — API Settings: Redo failed pictures once (the Fix this image request) | `qa_image_review_core.py`, `qa_scan_runtime.py` |
 
 #### Extraction & Parsing > Manga (5)
@@ -211,7 +197,7 @@ Status: **partial**: some of it works; **missing**: not in the Rust app at all; 
 |---|---|---|---|
 | 1 | `translator/src/batch.rs` | partial | Async Batch works with OpenAI-compatible, Anthropic and Gemini providers. Glossarion also sends Mistral and Groq batches (`src/async_batch_core.py`). |
 | 2 | `providers/src/adapter_google_translate_free.rs` | different | Google Translate Free finds the target language by looking for "into <language>" in the system prompt. If your prompt doesn't say that, it translates into English. |
-| 3 | `glossarion-qa/src/lib.rs` | partial | The per-check toggles, thresholds, report formats and caches of the QA scanner are read (`checks.rs`, `file_checks.rs`, `cache.rs`). Not ported: AI image review, the glossary name check and `auto_repair_image_links` (section 1). |
+| 3 | `glossarion-qa/src/lib.rs` | partial | The per-check toggles, thresholds, report formats and caches of the QA scanner are read (`checks.rs`, `file_checks.rs`, `cache.rs`). Not ported: AI image review (section 1). The Glossary Name Check (`glossary_name_check.rs`, with the NER model on ONNX Runtime in the translator's `name_check.rs`) and Auto Link / Image Tag Repair (`image_repair.rs`, by the source page's references: Rust keeps no extracted image folder) are ported. |
 | 4 | `glossarion-qa/src/ai_checks.rs`, `runner.rs` | missing | AI image review (`qa_scanner_settings.ai_image_review_*`, `ai_image_redo_prompt`) and the AI thinking-preamble check are not ported. AI truncation detection is, with the AI Truncation Detection key pool. |
 | 5 | `glossarion-qa/src/hunter.rs` | partial | AI Hunter and Custom mode follow `ai_hunter_enhanced.py`, except Unicode NFC normalisation (needs an extra crate; translator output is already composed). |
 

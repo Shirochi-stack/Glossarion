@@ -2683,6 +2683,10 @@ impl JobEngine {
                     if trunc_output != crate::duplicate_retry::FailureOutput::Nothing {
                         let _ = atomic_write(&out_path, &combined);
                     }
+                    // Glossary Name Check After Translation: the saved chapter (not a failed one)
+                    if truncated_reason.is_none() {
+                        engine.glossary_name_check_chapter(&job_id, &book_id, &out_path, &raw_html, &cancel).await;
+                    }
 
                     if write_sdlxliff {
                         let src_p = glossarion_qa::split_paragraphs(&raw_html);
@@ -2877,9 +2881,235 @@ impl JobEngine {
         for h in handles {
             let _ = h.await;
         }
+        self.glossary_name_check_summary(job_id, book);
         Ok(())
     }
 
+    /// A log for the Glossary Name Check's lines in `stage`.
+    fn name_check_log(&self, job_id: &str, book_id: &str, stage: &'static str) -> impl Fn(String) + Send + Sync + 'static {
+        let (bus, jid, bid) = (self.bus.clone(), job_id.to_string(), book_id.to_string());
+        move |line: String| {
+            let level = if line.starts_with('⚠') { "warn" } else { "info" };
+            bus.log_stage(&jid, &bid, stage, level, "glossary_name_check", line, None);
+        }
+    }
+
+    /// The entries the Glossary Name Check compares a run's output with; `None` when the check is
+    /// off for the run or no glossary entry is in scope.
+    fn name_check_entries(
+        &self,
+        book_id: &str,
+    ) -> Option<(glossarion_qa::glossary_name_check::NameCheckSettings, glossarion_qa::glossary_name_check::NameEntries)> {
+        if !crate::name_check::enabled_for_run(&self.config) {
+            return None;
+        }
+        let settings = crate::name_check::settings(&self.config);
+        let rows = crate::name_check::glossary_rows(&self.glossary, &self.config, book_id);
+        let entries = glossarion_qa::glossary_name_check::build_entries(&rows, &settings.scope);
+        (!entries.is_empty()).then_some((settings, entries))
+    }
+
+    /// Glossary Name Check After Translation (`glossary_name_check`) on one saved chapter: Auto-fix
+    /// rewrites the file when a fixable close spelling replaced the glossary name, Review first only
+    /// logs; the findings go into glossary_name_check/report.html.
+    async fn glossary_name_check_chapter(
+        &self,
+        job_id: &str,
+        book_id: &str,
+        out_path: &Path,
+        source_html: &str,
+        cancel: &CancellationToken,
+    ) {
+        if source_html.trim().is_empty() || !out_path.is_file() {
+            return;
+        }
+        let Some((settings, entries)) = self.name_check_entries(book_id) else { return };
+        let log = self.name_check_log(job_id, book_id, "translate");
+        let ner = crate::name_check::resolve_ner(&self.data_dir, settings.use_ner, 1, &log, cancel, false).await;
+        let path = out_path.to_path_buf();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let source = glossarion_qa::glossary_name_check::html_to_text(source_html);
+        let auto_fix = settings.auto_fix;
+        let checked = tokio::task::spawn_blocking(move || {
+            let tagger = ner.as_deref().map(|t| t as &dyn glossarion_qa::glossary_name_check::NameTagger);
+            glossarion_qa::glossary_name_check::check_and_fix_file(&path, &source, &entries, auto_fix, tagger, true)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match checked {
+            Ok((result, replaced)) => {
+                for line in glossarion_qa::glossary_name_check::chapter_log_lines(&result, auto_fix, replaced) {
+                    log(line);
+                }
+            }
+            Err(e) => log(format!("⚠️ Glossary name check failed for {name}: {e}")),
+        }
+    }
+
+    /// The Glossary Name Check on the translated chapter titles (translated_headers.txt and the
+    /// chapter files they were written into), the TOC labels (TOC.txt) and the book metadata
+    /// (metadata.json) before the book is built.
+    async fn glossary_name_check_titles(&self, job_id: &str, book: &BookRecord, cancel: &CancellationToken) {
+        let Some((settings, entries)) = self.name_check_entries(&book.id) else { return };
+        let log = self.name_check_log(job_id, &book.id, "compile");
+        let ner = crate::name_check::resolve_ner(&self.data_dir, settings.use_ner, 1, &log, cancel, false).await;
+        let folder = PathBuf::from(&book.output_folder);
+        let auto_fix = settings.auto_fix;
+        let checked = tokio::task::spawn_blocking(move || {
+            let tagger = ner.as_deref().map(|t| t as &dyn glossarion_qa::glossary_name_check::NameTagger);
+            glossarion_qa::glossary_name_check::check_and_fix_titles(
+                &folder,
+                &entries,
+                auto_fix,
+                tagger,
+                &glossarion_qa::glossary_name_check::TITLE_FILES,
+                true,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match checked {
+            Ok(results) => {
+                for line in glossarion_qa::glossary_name_check::title_log_lines(&results, auto_fix) {
+                    log(line);
+                }
+            }
+            Err(e) => log(format!(
+                "⚠️ Glossary name check failed for {}: {e}",
+                glossarion_qa::glossary_name_check::TITLE_FILES.join(", ")
+            )),
+        }
+    }
+
+    /// End of a run: one line with the name check's counts and its report.
+    fn glossary_name_check_summary(&self, job_id: &str, book: &BookRecord) {
+        if !crate::name_check::enabled_for_run(&self.config) {
+            return;
+        }
+        if let Some(line) = glossarion_qa::glossary_name_check::summary_line(Path::new(&book.output_folder)) {
+            self.name_check_log(job_id, &book.id, "translate")(line);
+        }
+    }
+
+    /// "Auto Link / Image Tag Repair" (`qa_scanner_settings.auto_repair_image_links`) before a QA
+    /// scan: the pages with a missing, extra or changed image reference (or, with the link target
+    /// check on, a lost or changed link target) get the source page's image references back and
+    /// their pictures back inside the source's links.
+    fn auto_repair_image_links(&self, job_id: &str, book: &BookRecord, inputs: &mut [glossarion_qa::ChapterScanInput]) {
+        use glossarion_qa::image_repair;
+        let log = |line: String| {
+            let level = if line.starts_with('⚠') { "warn" } else { "info" };
+            self.bus.log_stage(job_id, &book.id, "qa", level, "qa_image_repair", line, None);
+        };
+        let links = self.config.get_bool_any(&["qa_scanner_settings.check_link_targets"], false);
+        let flagged: Vec<usize> = inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| !i.source_html.is_empty() && image_repair::page_needs_repair(&i.source_html, &i.translated_html, links))
+            .map(|(n, _)| n)
+            .collect();
+        if flagged.is_empty() {
+            return;
+        }
+        log(format!("🛠️ Auto Link / Image Tag Repair: {} file(s) with image or link issues", flagged.len()));
+        let (mut repaired, mut relinked) = (0, 0);
+        for n in flagged {
+            let input = &mut inputs[n];
+            let name = Path::new(&input.output_file).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            let (html, changes) = image_repair::repair_image_references(&input.translated_html, &input.source_html);
+            for (old, new) in &changes {
+                log(format!("Repaired image reference in {name}: {old} → {new}"));
+            }
+            let (html, pictures) = image_repair::relink_source_pictures(&html, &input.source_html);
+            if pictures > 0 {
+                log(format!("Put {pictures} picture(s) back inside their links in {name}"));
+            }
+            if changes.is_empty() && pictures == 0 {
+                continue;
+            }
+            if let Err(e) = atomic_write(Path::new(&input.output_file), &html) {
+                log(format!("⚠️ Auto Link / Image Tag Repair skipped: {e}"));
+                return;
+            }
+            input.translated_html = html;
+            repaired += usize::from(!changes.is_empty());
+            relinked += usize::from(pictures > 0);
+        }
+        log(format!("🛠️ Repaired image links in {repaired} file(s), pictures back in their links in {relinked} file(s)"));
+    }
+    /// The QA scanner's "Check glossary names" (`qa_scanner_settings.check_glossary_names`): names in
+    /// the output that drifted from the glossary become `glossary_name_variant (...)` (the
+    /// automatic-fix cases) or `glossary_name_mismatch (...)` issues. Runs on a blocking thread.
+    fn qa_glossary_name_check(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        inputs: &[glossarion_qa::ChapterScanInput],
+        report: &mut glossarion_qa::QaScanReport,
+    ) {
+        use glossarion_qa::glossary_name_check as gnc;
+        let log = self.name_check_log(job_id, &book.id, "qa");
+        let settings = crate::name_check::settings(&self.config);
+        let rows = crate::name_check::glossary_rows(&self.glossary, &self.config, &book.id);
+        if rows.is_empty() {
+            log("   ⏭️ Glossary name check: no glossary found for this folder".into());
+            return;
+        }
+        let entries = gnc::build_entries(&rows, &settings.scope);
+        if entries.is_empty() {
+            log("   ⏭️ Glossary name check: no glossary entries match the Emergency Glossary Compliance entry types".into());
+            return;
+        }
+        log(format!(
+            "\n📖 Glossary name check (experimental): {} entries from {}",
+            entries.entries.len(),
+            crate::name_check::layer_names(&rows)
+        ));
+        let cores = crate::name_check::cores();
+        let budget = self.config.get_u64_any(&["ai_hunter_config.ai_hunter_max_workers"], 0) as usize;
+        let ner_workers = gnc::chapter_workers(true, settings.workers, budget, cores);
+        let ner = tokio::runtime::Handle::current().block_on(crate::name_check::resolve_ner(
+            &self.data_dir,
+            settings.use_ner,
+            ner_workers,
+            &log,
+            &CancellationToken::new(),
+            false,
+        ));
+        let workers = gnc::chapter_workers(ner.is_some(), settings.workers, budget, cores);
+        log(format!(
+            "   🔎 Names found with {}",
+            if ner.is_some() {
+                format!("the named-entity model (NER), {workers} chapter(s) at once")
+            } else {
+                "the capitalization heuristic".to_string()
+            }
+        ));
+        let pairs: Vec<(String, String, String)> = inputs
+            .iter()
+            .map(|i| (gnc::html_to_text(&i.source_html), i.translated_html.clone(), i.id.clone()))
+            .collect();
+        let tagger = ner.as_deref().map(|t| t as &dyn gnc::NameTagger);
+        let mut flagged = 0;
+        for (_, result) in gnc::check_pairs(&pairs, &entries, tagger, workers, &|| false) {
+            let known: Vec<String> = report
+                .chapters
+                .iter()
+                .find(|c| c.id == result.output_file)
+                .map(|c| c.issues.clone())
+                .unwrap_or_default();
+            for finding in result.reportable() {
+                let issue = finding.qa_issue();
+                if !known.contains(&issue) {
+                    glossarion_qa::add_chapter_issue(report, &result.output_file, "glossary_name", issue);
+                }
+            }
+            flagged += 1;
+        }
+        log(format!("   ✅ Glossary name check: {flagged} file(s) with names that differ from the glossary"));
+    }
     async fn translate_metadata_inline(
         &self,
         job_id: &str,
@@ -3533,6 +3763,7 @@ impl JobEngine {
         if source_lc.ends_with(".txt") || source_lc.ends_with(".pdf") {
             opts.file_checks.text_file_mode = true;
         }
+        let epub_source = source_lc.ends_with(".epub");
         let eng = self.clone();
         let b = book.clone();
         let jid = job_id.to_string();
@@ -3564,6 +3795,14 @@ impl JobEngine {
                     translated_html,
                 });
             }
+            // Auto Link / Image Tag Repair: the pages this scan would flag for images / link targets
+            if eng.config.get_bool_any(&["qa_scanner_settings.auto_repair_image_links"], false)
+                && opts.file_checks.check_missing_images
+                && !opts.file_checks.text_file_mode
+                && epub_source
+            {
+                eng.auto_repair_image_links(&jid, &b, &mut scan_inputs);
+            }
             let mut terms = eng.glossary.list(&b.id).unwrap_or_default();
             if terms.is_empty() {
                 terms = eng.glossary.list("global").unwrap_or_default();
@@ -3589,6 +3828,9 @@ impl JobEngine {
                     &scan_inputs,
                     &mut report,
                 ));
+            }
+            if eng.config.get_bool_any(&["qa_scanner_settings.check_glossary_names"], false) {
+                eng.qa_glossary_name_check(&jid, &b, &scan_inputs, &mut report);
             }
             if opts.cache.show_stats {
                 // `cache_show_stats`: the caches' hit / miss counts after the scan.
@@ -3908,6 +4150,11 @@ impl JobEngine {
                 );
             }
             self.update_job_phase(job_id, "Compiling Output");
+        }
+
+        // Glossary name check: the translated titles, TOC labels and metadata before they go into the book
+        if !glossarion_core::book_formats::is_cue_book_ext(&src_ext) && !matches!(src_ext.as_str(), "txt" | "md") && !cancel.is_cancelled() {
+            self.glossary_name_check_titles(job_id, book, cancel).await;
         }
 
         // "Download Remote Image URLs": HTTP/HTTPS images of the translated chapters become local PNGs
@@ -4975,6 +5222,7 @@ impl JobEngine {
                         let sanitized = crate::postprocess::sanitize_translated_html(&raw, tr);
                         let out_path = Path::new(&book.output_folder).join(&ch.output_file);
                         let _ = atomic_write(&out_path, &sanitized);
+                        engine.glossary_name_check_chapter(&jid, &book.id, &out_path, &raw, &cancel).await;
                         let _ = engine.progress.mark_status(
                             &book.id,
                             &ch.key,
@@ -4996,6 +5244,7 @@ impl JobEngine {
                     ),
                     None,
                 );
+                engine.glossary_name_check_summary(&jid, &book);
                 Ok(())
             }
             .await;

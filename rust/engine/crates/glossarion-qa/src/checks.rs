@@ -1380,6 +1380,37 @@ mod tests {
     }
 
     #[test]
+    fn config_thresholds_drive_the_tag_and_spacing_checks() {
+        let cfg = serde_json::json!({
+            "qa_scanner_settings.check_missing_beautifulsoup_tags": true,
+            "qa_scanner_settings.check_encoding_issues": true,
+            "qa_scanner_settings.min_text_length_for_spacing": 20,
+            "qa_scanner_settings.sdlxliff_tag_retention_threshold": 0.5,
+            "qa_scanner_settings.sdlxliff_tag_surplus_tolerance": 0.5,
+            "qa_scanner_settings.sdlxliff_min_source_paragraph_tags": 4,
+        });
+        let s = QaCheckSettings::from_lookup(&|k| cfg.get(k).cloned());
+        // 4 source paragraphs, 3 kept: 75% retention passes a 0.5 threshold, not the 0.9 default
+        let source = "<p>a</p><p>b</p><p>c</p><p>d</p>";
+        let output = "<p>a</p><p>b</p><p>c d</p>";
+        assert!(review_tag_issues(output, Some(source), "", &s).is_empty());
+        let mut strict = s.clone();
+        strict.sdlxliff_tag_retention_threshold = 0.9;
+        assert_eq!(review_tag_issues(output, Some(source), "", &strict).len(), 1);
+        // below the minimum source paragraph count the check does not run
+        let mut few = strict.clone();
+        few.sdlxliff_min_source_paragraph_tags = 5;
+        assert!(review_tag_issues(output, Some(source), "", &few).is_empty());
+        // one surplus tag of four: 25% passes a 0.5 tolerance
+        assert!(review_tag_issues("<p>a</p><p>b</p><p>c</p><p>d</p><p>e</p>", Some(source), "", &s).is_empty());
+        // spacing: 30 letters without spaces is flagged at a 20-character minimum, not at 100
+        let text = "a".repeat(30);
+        assert_eq!(encoding_issues(&text, &s).len(), 1);
+        assert!(encoding_issues(&text, &QaCheckSettings::default()).is_empty());
+        let off = serde_json::json!({"qa_scanner_settings.check_encoding_issues": false, "qa_scanner_settings.min_text_length_for_spacing": 20});
+        assert!(encoding_issues(&text, &QaCheckSettings::from_lookup(&|k| off.get(k).cloned())).is_empty());
+    }
+    #[test]
     fn settings_read_from_config_with_python_defaults() {
         let s = QaCheckSettings::from_lookup(&|_| None);
         assert!(!s.check_ai_artifacts && s.check_glossary_leakage && s.check_all_text_in_header);

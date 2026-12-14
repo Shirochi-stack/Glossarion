@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+fancy-regex = "0.13"
 glossarion-core = { path = "../glossarion-core" }
 regex.workspace = true
 serde.workspace = true
