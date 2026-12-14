@@ -131,8 +131,7 @@ impl KeyPoolEntry {
         true
     }
 
-    /// Eligible and not switched off by its Disable schedule at 
-ow.
+    /// Eligible and not switched off by its Disable schedule at `now`.
     pub fn is_selectable(&self, context: Option<KeyContext>, now: chrono::DateTime<Utc>) -> bool {
         self.is_eligible_for(context)
             && !crate::schedule::key_disabled_by_schedule(self.disable_schedule.as_ref(), now)
