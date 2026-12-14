@@ -89,7 +89,7 @@ fn raw_entries_to_pool(
     out
 }
 
-/// The main key's Request Queue schedule (equest_queue_schedule).
+/// The main key's Request Queue schedule (request_queue_schedule).
 fn main_queue_schedule(cfg: &ConfigStore) -> Option<serde_json::Value> {
     cfg.get(glossarion_providers::schedule::MAIN_QUEUE_CONFIG_KEY)
         .ok()
