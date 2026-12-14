@@ -1434,7 +1434,7 @@ pub fn scan_chapters(
                 if opts.file_checks.min_file_length > 0
                     && file_checks::text_length(&ch.translated_html) < opts.file_checks.min_file_length
                 {
-                    return (0, HashSet::new());
+                    return (0, std::sync::Arc::new(HashSet::new()));
                 }
                 let mut plain = split_paragraphs(&ch.translated_html).join(" ");
                 if opts.mode == QaScanMode::Quick && opts.quick_sample_size > 0 {
