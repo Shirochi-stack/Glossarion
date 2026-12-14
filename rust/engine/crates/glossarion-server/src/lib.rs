@@ -3355,6 +3355,7 @@ async fn submit_job(
             st.jobs.submit_compile_epub(target, pdf_after_epub)
         }
         "metadata" => st.jobs.submit_metadata_job(target),
+        "interactive_images" => st.jobs.submit_interactive_images_job(target),
         "translate_headers" => {
             let force = body
                 .params

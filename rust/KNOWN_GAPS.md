@@ -5,7 +5,7 @@ What does not work, or works differently from Glossarion, in the Rust app (`rust
 ## Summary
 
 - **Works:** importing EPUB, TXT/MD, SRT/VTT, PDF, HTML, ZIP/CBZ, SDLXLIFF and the other subtitle formats; translating them (HTML-tree chunking, batch concurrency, contextual history or rolling summary with their prompt settings, glossary injection, multipass refinement, header and metadata translation, script ban); glossary extraction and LLM refinement; the QA scan in all four modes (Quick, Deep, AI Hunter, Custom) plus AI truncation detection; EPUB, PDF, MD/TXT output; SDLXLIFF review with machine translation; image translation and vision OCR; the manga pipeline (ONNX bubble detector, OCR, LaMa cleaning, typesetting); RPG Maker; text-to-speech, Google Drive sync, sharing hosts, the relations diagram, request scheduling; key pools with rotation, fallback and truncation-retry keys; most providers (rows 19-25 below); updates.
-- **Still missing:** AI image review in the QA scan, Interactive Images picture generation, the book review generator, `autharena/` (answers with a "not available" message), Async Batch for Mistral and Groq, scanned-PDF OCR, `.mp4` and single-image input, and the Python-only manga settings (see section 1).
+- **Still missing:** AI image review in the QA scan, the book review generator, `autharena/` (answers with a "not available" message), Async Batch for Mistral and Groq, scanned-PDF OCR, `.mp4` and single-image input, and the Python-only manga settings (see section 1).
 - **Settings:** 486 of the 919 settings in the Settings screen (taxonomy) are never read by the engine, so changing them does nothing (down from 805 of 932). 49 more are read only to tell the user in the job log that Rust ignores them.
 - **Prompts:** the built-in prompt texts that no setting can change are listed in section 3.
 
@@ -36,7 +36,7 @@ What the dead settings are, in short:
 - The AI Hunter's language detection block, `retry_attempts` and `disable_temperature_change`.
 - Glossary extraction extras (85): bias and logit-bias settings, alias-aware matching, auto compression, additional glossaries, backups and similar.
 - Chapter header and book-title extras (`book_title_prompt`, `book_title_system_prompt`, skip-title toggles, `auto_inject_book_title`), the HTTP tuning and timeout block, Tor proxy, `retry_after` handling.
-- Interactive Images, image compression and format settings, image output modes, watermark removal, custom image edit, reader and font styling, `pdf_render_*`, `pdf_fast_rendering`, `pdf_extraction_workers`, `pdf_use_rapid_workspace_compiler`.
+- Image compression and format settings, image output modes, watermark removal, custom image edit, reader and font styling, `pdf_render_*`, `pdf_fast_rendering`, `pdf_extraction_workers`, `pdf_use_rapid_workspace_compiler`.
 - Review generator settings, RapidOCR and Qwen2-VL manga settings, desktop GUI settings of the PySide6 app (DPI scale, font scale, mouse-wheel locks, dialog state).
 
 ### Dead settings by Settings section
@@ -548,29 +548,6 @@ What the dead settings are, in short:
 | Save Compressed Images to Disk | `save_compressed_images` | * Advanced Options: Save Compressed Images to Disk; env `SAVE_COMPRESSED_IMAGES` | `run_env.py`, `settings_persistence.py` |
 | WebP Quality | `webp_quality` | WebP encoding quality (1–100; 85 gives sharp images at much smaller size than JPEG). | `manga_env.py`, `manga_integration.py` |
 
-#### EPUB & PDF Output > Interactive Images (18)
-
-| Setting | Key | What it does in Python Glossarion | Python use |
-|---|---|---|---|
-| Aspect Ratio | `interactive_images_aspect_ratio` | * Models: Aspect Ratio | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Character Entry Types | `interactive_images_reference_mode` | * Which Characters: Character Entry Types | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Custom Character Entry Types | `interactive_images_reference_custom_types` | * Custom Character Entry Types | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Image Model | `interactive_images_image_model` | * Models: Image Model | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Image Subjects | `interactive_images_subjects` | * Image Subjects | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Include Gender with Character Names | `interactive_images_include_gender` | Sends a gender with a character's name only when it is confident: the glossary and the Relations & Gender Tracker agree, or one has it and the othe... | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Make missing profiles and pictures when a run starts | `interactive_images_reference_auto` | A run first writes the profile and draws the reference picture of every selected character that has none, so that run's pictures already use them. | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Max Characters | `interactive_images_reference_max_characters` | At most this many characters (in glossary order) get a profile and a picture; each costs one text and one image request. | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Max Reference Images Sent | `interactive_images_max_references` | * Models: Max Reference Images Sent | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Minimum Letters in the Name | `interactive_images_reference_min_chars` | * Which Characters: Minimum Letters in the Name | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Parallel Image Requests | `interactive_images_image_workers` | * Models: Parallel Image Requests | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Profile Passages | `interactive_images_profile_max_passages` | How many paragraphs that mention a character (reading the translated chapters in order) go into its profile request as {passages}. | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Ratios Auto Picks from | `interactive_images_aspect_choices` | * Ratios Auto Picks from | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Recompile the EPUB/PDF afterwards (if it was compiled) | `interactive_images_recompile_after` | * Models: Recompile the EPUB/PDF afterwards (if it was compiled) | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Resolution | `interactive_images_resolution` | * Models: Resolution | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Run Interactive Images After Each Translation | `interactive_images_auto_after_translation` | * Models: Run Interactive Images After Each Translation | `interactive_css_presets.py`, `interactive_images_core.py` |
-| Skip Chapters with No Glossary | `interactive_images_skip_without_glossary` | A chapter whose translated text mentions none of the selected characters (the glossary entries the Characters page's entry types and minimum letter... | `interactive_images_core.py`, `interactive_images_gui.py` |
-| Text Model | `interactive_images_text_model` | * Models: Text Model | `interactive_images_core.py`, `interactive_images_gui.py` |
-
 #### Sampling & Anti-Dup > Core Parameters (7)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
@@ -690,7 +667,7 @@ Status: **partial**: some of it works; **missing**: not in the Rust app at all; 
 | # | Glossarion module | Status | Effect for the user |
 |---|---|---|---|
 | 12 | single image and `.mp4` input | missing | Single images and videos can't be imported (`.mp4` needs ffmpeg, a system library). Scanned PDFs have no text layer and need OCR, which is not ported (nor is image extraction from PDFs, nor the rapid parallel compiler, `pdf_workspace_compiler.py`). |
-| 13 | `interactive_images_*.py` | partial | Only the build side of Interactive Images is wired (the `interactive_css_enabled` toggle links the CSS when the book has it). Picture generation, character profiles and reference pictures are not in the Rust app. |
+| 13 | `interactive_images_*.py` | partial | Picture generation works (`glossarion-translator/src/interactive_images.rs`: planner, character profiles and reference pictures, Gemini and OpenAI-compatible image models, the 18 Interactive Images settings), from Translate > Run > Interactive Images or after each translation. Not ported: the Relations & Gender Tracker as a gender source (the glossary gender is used), the art-style book picture, CSS style classes from the planner, the per-chapter media extras (GIF, narration) and the editor dialogs (profiles, references, prompts). |
 | 14 | `review_generator.py`, `review_dialog.py` | missing | No book review generator. |
 | 15 | `tts_core.py`, `reader_tts_ui.py` | partial | Text-to-speech uses Inworld, Gemini TTS and OpenAI-compatible `/audio/speech`. The local Halgakos voice, KoboldCpp voices and Google Cloud TTS are not in Rust. |
 | 16 | `ollamapull.py`, `koboldpull.py` | partial | `ollamapull/<model>` and `koboldpull/hf.co/<user>/<repo>/<file.gguf>` are ported (`glossarion-providers/src/local_models.rs`). Not ported: installing or updating Ollama itself, the split-GGUF pull into Ollama, Ollama's token-ban llama.cpp server, a download confirmation dialog, and KoboldCpp voice and image models. |

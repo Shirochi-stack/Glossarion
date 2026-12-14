@@ -1150,7 +1150,105 @@ impl JobEngine {
             }
         }
 
+        // Phase 7: Interactive Images after a translation that finished normally
+        // (`interactive_images_auto_after_translation`, PySide6 `run_after_translation`)
+        if !(cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst))
+            && crate::interactive_images::auto_after_translation(&self.config)
+        {
+            self.update_job_phase(job_id, "Interactive Images");
+            if let Err(e) = self.run_interactive_images_inline(job_id, &book, cancel).await {
+                self.bus.log_stage(
+                    job_id,
+                    book_id,
+                    "interactive_images",
+                    "error",
+                    "interactive_images",
+                    format!("❌ Interactive Images: {e}"),
+                    None,
+                );
+            }
+        }
+
         Ok(())
+    }
+
+    /// Interactive Images on a book's output folder, then the recompile when
+    /// `interactive_images_recompile_after` asks for it.
+    async fn run_interactive_images_inline(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        cancel: &CancellationToken,
+    ) -> Result<crate::interactive_images::RunResult> {
+        let env = crate::interactive_images::RunEnv {
+            config: &self.config,
+            providers: &self.providers,
+            bus: &self.bus,
+            glossary: &self.glossary,
+            progress: &self.progress,
+            book,
+            job_id,
+            cancel,
+        };
+        let result = crate::interactive_images::run_book(&env, |done, total, failed| {
+            let percent = if total == 0 { 100.0 } else { done as f64 * 100.0 / total as f64 };
+            self.update_job_progress(
+                job_id,
+                JobProgress { completed: done, total, failed, percent, eta_seconds: None },
+            );
+        })
+        .await?;
+        if result.recompile && !cancel.is_cancelled() {
+            self.update_job_phase(job_id, "Compiling Output");
+            self.bus.log_stage(
+                job_id,
+                &book.id,
+                "interactive_images",
+                "info",
+                "interactive_images",
+                "📦 Interactive Images: recompiling the book",
+                None,
+            );
+            let path = self.compile_book_output_inline(job_id, book, cancel, false).await?;
+            self.push_job_output(job_id, path.to_string_lossy().into_owned());
+        }
+        if !result.no_image_model.is_empty() {
+            return Err(anyhow!(result.no_image_model.clone()));
+        }
+        if result.errors.iter().any(|e| e == "no text model") {
+            return Err(anyhow!("Interactive Images: no text model (set one, or the main translation model)"));
+        }
+        Ok(result)
+    }
+
+    /// Run Interactive Images on one book as its own job (Tools > Interactive Images > Run).
+    pub fn submit_interactive_images_job(&self, book_id_or_path: String) -> Result<JobInfo> {
+        let book = self
+            .db
+            .get_book(&book_id_or_path)?
+            .ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        let job_id = Uuid::new_v4().to_string();
+        let info = JobInfo {
+            id: job_id.clone(),
+            kind: "interactive_images".into(),
+            state: "running".into(),
+            phase: "Interactive Images".into(),
+            inputs: vec![book.output_folder.clone()],
+            progress: JobProgress { completed: 0, total: 0, failed: 0, percent: 0.0, eta_seconds: None },
+            started: Utc::now().timestamp_millis() as f64 / 1000.0,
+            finished: None,
+            error: None,
+            outputs: Vec::new(),
+            question: None,
+        };
+        let (cancel, _soft_stop, _) = self.register_run(info.clone())?;
+        let engine = self.clone();
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            let res = engine.run_interactive_images_inline(&jid, &book, &cancel).await.map(|_| ());
+            engine.finish_job(&job_id, res);
+        });
+        Ok(info)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -296,6 +296,28 @@ fn wrap_xhtml(title: &str, body_or_html: &str, o: &WrapOptions) -> String {
     )
 }
 
+/// The Interactive Images pictures a chapter shows (`src="Interactive_Images/NAME"`, files in
+/// `picture_dir`): the chapter with those sources pointed at `{up}assets/NAME`, and the names. A
+/// source whose file is missing stays as it is.
+pub fn embed_interactive_pictures(html: &str, picture_dir: &Path, up: &str) -> (String, Vec<String>) {
+    let Ok(re) = regex::Regex::new(r#"(?i)(\bsrc\s*=\s*["'])Interactive_Images/([^"'/\\]+)(["'])"#) else {
+        return (html.to_string(), Vec::new());
+    };
+    let mut names: Vec<String> = Vec::new();
+    let out = re.replace_all(html, |c: &regex::Captures| {
+        let name = c[2].to_string();
+        let lc = name.to_ascii_lowercase();
+        if asset_media_type(&lc).map_or(true, |m| !m.starts_with("image/")) || !picture_dir.join(&name).is_file() {
+            return c[0].to_string();
+        }
+        if !names.contains(&name) {
+            names.push(name.clone());
+        }
+        format!("{}{up}assets/{name}{}", &c[1], &c[3])
+    });
+    (out.into_owned(), names)
+}
+
 fn asset_media_type(lc_name: &str) -> Option<&'static str> {
     if lc_name.ends_with(".jpg") || lc_name.ends_with(".jpeg") {
         Some("image/jpeg")
@@ -552,6 +574,12 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
         }
     }
 
+    let picture_dir = req
+        .output_path
+        .parent()
+        .map(|p| p.join("Interactive_Images"))
+        .filter(|p| p.is_dir());
+    let mut picture_idx = 0usize;
     for (idx, ch) in req.chapters.iter().enumerate() {
         let num = idx + 1;
         let filename = format!("chapter_{num:04}.xhtml");
@@ -563,6 +591,26 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
         }
         if opts.fix_stray_p_gt {
             html = crate::text_fixes::fix_stray_p_gt_artifacts(&html);
+        }
+        // Interactive Images pictures of the output folder go into the book
+        if let Some(dir) = &picture_dir {
+            let (rewritten, names) = embed_interactive_pictures(&html, dir, up);
+            html = rewritten;
+            for name in names {
+                if !seen_assets.insert(name.to_ascii_lowercase()) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(dir.join(&name)) else { continue };
+                let mt = asset_media_type(&name.to_ascii_lowercase()).unwrap_or("image/png");
+                let rel_href = format!("assets/{name}");
+                zip.start_file(format!("OEBPS/{rel_href}"), deflated)?;
+                zip.write_all(&bytes)?;
+                picture_idx += 1;
+                asset_manifest.push_str(&format!(
+                    "    <item id=\"glx_img_{picture_idx}\" href=\"{}\" media-type=\"{mt}\"/>\n",
+                    xml_escape(&rel_href)
+                ));
+            }
         }
         let xhtml = wrap_xhtml(&ch.title, &html, &wrap_opts);
         zip.start_file(format!("OEBPS/{href}"), deflated)?;
@@ -850,6 +898,32 @@ mod tests {
         crate::epub::read_epub_entry_bytes(path, name)
             .ok()
             .map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
+    #[test]
+    fn interactive_images_pictures_are_packaged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pictures = tmp.path().join("Interactive_Images");
+        std::fs::create_dir_all(&pictures).unwrap();
+        std::fs::write(pictures.join("Glossarion_ch001_1.png"), b"\x89PNGdata").unwrap();
+        let out = tmp.path().join("book.epub");
+        let mut req = sample_request(out.clone(), EpubBuildOptions::default());
+        req.chapters[0].html = "<p>One</p><figure class=\"glx-figure\" data-glx=\"img\"><img class=\"glx-illustration\" src=\"Interactive_Images/Glossarion_ch001_1.png\" alt=\"\"/></figure><img src=\"Interactive_Images/missing.png\"/>".into();
+        compile_epub(&req).unwrap();
+        let ch = read_entry(&out, "OEBPS/chapter_0001.xhtml").unwrap();
+        assert!(ch.contains("src=\"assets/Glossarion_ch001_1.png\""), "{ch}");
+        assert!(ch.contains("src=\"Interactive_Images/missing.png\""));
+        let bytes = crate::epub::read_epub_entry_bytes(&out, "OEBPS/assets/Glossarion_ch001_1.png").unwrap();
+        assert_eq!(bytes, b"\x89PNGdata");
+        let opf = read_entry(&out, "OEBPS/content.opf").unwrap();
+        assert!(opf.contains("href=\"assets/Glossarion_ch001_1.png\" media-type=\"image/png\""));
+        let (html, names) = embed_interactive_pictures(
+            "<img src='Interactive_Images/Glossarion_ch001_1.png'/>",
+            &pictures,
+            "../",
+        );
+        assert_eq!(html, "<img src='../assets/Glossarion_ch001_1.png'/>");
+        assert_eq!(names, vec!["Glossarion_ch001_1.png"]);
     }
 
     #[test]
