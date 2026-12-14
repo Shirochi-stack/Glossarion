@@ -5200,13 +5200,12 @@ impl JobEngine {
                 let stagger = std::time::Duration::from_millis(settings.panel_start_stagger_ms);
                 let started = tokio::time::Instant::now();
                 let total = pages.len();
-                let run_page = |idx: usize, page: &PathBuf| {
+                let run_page = |(idx, page): (usize, PathBuf)| {
                     let engine = &engine;
                     let (settings, models, worker_models, free_slots) = (&settings, &models, &worker_models, &free_slots);
                     let (completed, failed_pages, log, rotators, book_id, model_spec, jid, cancel, soft_stop, out_dir) =
                         (&completed, &failed_pages, &log, &rotators, &book_id, &model_spec, &jid, &cancel, &soft_stop, &out_dir);
                     let ram_gate = ram_gate.as_ref();
-                    let page = page.clone();
                     async move {
                         if workers > 1 && idx > 0 && !stagger.is_zero() {
                             tokio::time::sleep_until(started + stagger * idx as u32).await;
@@ -5286,8 +5285,8 @@ impl JobEngine {
                     }
                 };
                 use futures::StreamExt;
-                futures::stream::iter(pages.iter().enumerate())
-                    .map(|(idx, page)| run_page(idx, page))
+                futures::stream::iter(pages.iter().cloned().enumerate())
+                    .map(run_page)
                     .buffer_unordered(workers)
                     .collect::<Vec<()>>()
                     .await;
