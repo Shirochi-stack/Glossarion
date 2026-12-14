@@ -283,9 +283,9 @@ async fn flow1_full_pipeline_extract_gate_stream_refine_qa_compile() {
             let refined = if call.user_prompt.contains("Chapter 1")
                 || call.user_prompt.contains("林风来到")
             {
-                "<p>Refined: Lin Feng stepped boldly into the Heavenly Sword Sect.</p>"
+                "<h1>Chapter 1</h1><p>Refined: Lin Feng stepped boldly into the Heavenly Sword Sect.</p>"
             } else {
-                "<p>Refined: The elders of the Heavenly Sword Sect welcomed Lin Feng.</p>"
+                "<h1>Chapter 2</h1><p>Refined: The elders of the Heavenly Sword Sect welcomed Lin Feng.</p>"
             };
             if call.stream {
                 return (
@@ -299,9 +299,9 @@ async fn flow1_full_pipeline_extract_gate_stream_refine_qa_compile() {
         }
         // Translation call (SSE streaming with thinking + content chunks)
         let html = if call.user_prompt.contains("林风来到") {
-            "<p>Lin Feng arrived at the Heavenly Sword Sect.</p>"
+            "<h1>Chapter 1</h1><p>Lin Feng arrived at the Heavenly Sword Sect.</p>"
         } else {
-            "<p>The elders of the Heavenly Sword Sect greeted Lin Feng.</p>"
+            "<h1>Chapter 2</h1><p>The elders of the Heavenly Sword Sect greeted Lin Feng.</p>"
         };
         if call.stream {
             (
