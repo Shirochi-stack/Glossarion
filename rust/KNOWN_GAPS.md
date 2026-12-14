@@ -5,8 +5,8 @@ What does not work, or works differently from Glossarion, in the Rust app (`rust
 ## Summary
 
 - **Works:** importing EPUB, TXT/MD, SRT/VTT, PDF, HTML, ZIP/CBZ, SDLXLIFF and the other subtitle formats; translating them (HTML-tree chunking, batch concurrency, contextual history or rolling summary with their prompt settings, glossary injection, multipass refinement, header and metadata translation, script ban); glossary extraction and LLM refinement; the QA scan in all four modes (Quick, Deep, AI Hunter, Custom) plus AI truncation detection; EPUB, PDF, MD/TXT output; SDLXLIFF review with machine translation; image translation and vision OCR; the manga pipeline (ONNX bubble detector, OCR, LaMa cleaning, typesetting); RPG Maker; text-to-speech, Google Drive sync, sharing hosts, the relations diagram, request scheduling; key pools with rotation, fallback and truncation-retry keys; most providers (rows 19-25 below); updates.
-- **Still missing:** AI image review in the QA scan, the book review generator, `autharena/` (answers with a "not available" message), Async Batch for Mistral and Groq, scanned-PDF OCR, `.mp4` and single-image input, and the Python-only manga settings (see section 1).
-- **Settings:** after the settings PR (#375), 80 of the 919 settings in taxonomy.json are shown (or edited in their own panel) and read by nothing, so changing them does nothing (down from 486). 34 more not-read settings are in the hidden list, each with its reason. 35 read settings still behave differently from PySide6 (section 1).
+- **Still missing:** the book review generator, `autharena/` (answers with a "not available" message), Async Batch for Mistral and Groq, scanned-PDF OCR, `.mp4` and single-image input, and the Python-only manga settings (see section 1).
+- **Settings:** after the settings PR (#375), 65 of the 919 settings in taxonomy.json are shown (or edited in their own panel) and read by nothing, so changing them does nothing (down from 486). 36 more not-read settings are in the hidden list, each with its reason. 35 read settings still behave differently from PySide6 (section 1).
 - **Prompts:** the built-in prompt texts that no setting can change are listed in section 3.
 
 ## 1. Settings that do nothing
@@ -16,16 +16,16 @@ Glossarion Rust shows every setting in `rust/engine/crates/glossarion-core/src/t
 | | main before #375 | after #375 |
 |---|---|---|
 | Settings in taxonomy.json (categories plus `hidden`) | 919 | **919** (282 nested under `manga_settings`, `qa_scanner_settings` and `ai_hunter_config`) |
-| Read by the engine (script) | 446 | **785** |
-| Not read (script) | 473 | **134** |
-| Shown in the Settings screen and not read (script) | 447 | **98** |
-| Of those 98, read another way (see below) | | 20 |
-| **Shown or managed, and read by nothing** | | **80** (78 shown, 2 managed) |
-| Not read and hidden (taxonomy `hidden`, with a reason) | | 34 |
+| Read by the engine (script) | 446 | **798** |
+| Not read (script) | 473 | **121** |
+| Shown in the Settings screen and not read (script) | 447 | **83** |
+| Of those 83, read another way (see below) | | 20 |
+| **Shown or managed, and read by nothing** | | **65** (63 shown, 2 managed) |
+| Not read and hidden (taxonomy `hidden`, with a reason) | | 36 |
 
 **How this was counted.** A script lists every key in taxonomy.json (categories and `hidden`) and searches the engine's Rust code (`rust/engine/**/*.rs` and `rust/desktop/src-tauri/src/*.rs`, excluding `config.rs`, `#[cfg(test)]` modules and `tests/`) for the quoted key. That finds every config getter (`get_str("k")`, `get_bool_any(&["k", ...])`, `get_u64_any`, `get_f64_any`, `cfg.get("k")`). Nested keys only count when the full dotted key appears, because the store keeps them flat; the QA scanner and AI Hunter read theirs by full name. A key only mentioned in `config.rs` doesn't count; a key counts when the engine reads its alias (`config.rs` `ALIAS_PAIRS`). `enabled` and `temperature` always count as not read, because the engine quotes them as request-body and key-pool fields.
 
-The script does not search the desktop frontend, so 20 of its 98 shown keys do work and are not listed below:
+The script does not search the desktop frontend, so 20 of its 83 shown keys do work and are not listed below:
 - Read by the desktop app (17): `auto_dpi_scale`, `gui_font_scale`, `gui_scale_factor`, `model_mousewheel_locked`, `profile_mousewheel_locked`, `multi_api_key_tree_font_size`, `epub_library_sort`, `epub_library_card_size`, `sdlxliff_one_column_layout`, `sdlxliff_one_row_layout`, `sdlxliff_two_column_layout`, `retranslation_show_model_info`, `profile_name_autofill`, `auto_update_check`, `qa_auto_search_output`, `show_cmd`, `glossary_editor_tree_font_size`.
 - Read through a built name (2): `glossary_candidate_count` and `glossary_custom_stop_sequences`, recorded in the payload's anti-duplicate snapshot as PySide6 records them.
 - `temperature`, read as the translation temperature.
@@ -42,16 +42,16 @@ The script does not search the desktop frontend, so 20 of its 98 shown keys do w
 - `epub_reader_layout`: `single_page` looks like scroll.
 - `pdf_fast_rendering`: only converts images the PDF writer cannot embed.
 
-**Hidden, with reasons.** The 34 hidden settings that nothing reads have their reason in the taxonomy's `hidden` list (`readonly` field). In short: Rust has no PyTorch, Python worker processes or Qt event loop (Qwen2-VL OCR, torch precision, ONNX conversion, worker RAM caps, model-pool cleanup, YOLO limits, the GUI yield, the thread-executor switch), pdf-extract reads a PDF in one pass (`pdf_extraction_workers`, `pdf_async_page_threshold`, `pdf_render_mode`), reqwest has no host-pool count (`http_pool_connections`), PySide6 never reads them either (`glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling`, the five `*_trim_count` fields, `glossary_translation_prompt`, `use_thread_pool_extraction`, `context_window_size`, `use_header_as_output`), or Rust keeps them elsewhere (`active_glossary_prompt_profiles`, `enabled`).
+**Hidden, with reasons.** The 36 hidden settings that nothing reads have their reason in the taxonomy's `hidden` list (`readonly` field). In short: Rust has no PyTorch, Python worker processes or Qt event loop (Qwen2-VL OCR, torch precision, ONNX conversion, worker RAM caps, model-pool cleanup, YOLO limits, the GUI yield, the thread-executor switch), pdf-extract reads a PDF in one pass (`pdf_extraction_workers`, `pdf_async_page_threshold`, `pdf_render_mode`), reqwest has no host-pool count (`http_pool_connections`), PySide6 never reads them either (`glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling`, the five `*_trim_count` fields, `glossary_translation_prompt`, `use_thread_pool_extraction`, `context_window_size`, `use_header_as_output`), or Rust keeps them elsewhere (`active_glossary_prompt_profiles`, `enabled`).
 
 The descriptions come from the setting's tooltip, or else Glossarion's tooltip in `src/settings_schema_data.py`. A `*` means neither app has a tooltip, so the description is the label and group. "Python use" names the `src/` module(s) that read the setting.
 
-What the 80 are, in short:
+What the 65 are, in short:
 - Glossary: the unified cross-book glossary, fuzzy auto mapping, the Minimal smart sentence filter, the gender tracker, manual editor backups, `include_description` (needs prompt texts that don't exist yet), `manual_glossary_path`, the legacy `manual_glossary_prompt`, `save_glossary_in_output`, the Parallel EPUB Glossary tool, `append_glossary_auto_load` and `manual_glossary_map`.
 - Chapter numbering (`chapter_number_offset`, `disable_zero_detection`, `enable_decimal_chapters`; Rust numbers by spine position), `never_consider_in_between_files_as_special`, and the Glossary Name Check (10 keys, not ported).
-- The book review generator (6 keys), `manual_custom_fields`, the image/video/audio/refinement output modes, the NanoGPT video and GTool prompts, `vision_ocr_source_prepass`.
-- QA: AI image review (5 keys), `check_glossary_names`, `auto_repair_image_links`, and two cache keys PySide6 doesn't use either.
-- Settings PySide6 also ignores (`glossary_max_text_size`, `process_webnovel_images`, `target_image_tokens`, `lang_prompt_behavior`, `forced_source_lang`, `synthetic_merge_headers`, four manga keys).
+- The book review generator (6 keys), `manual_custom_fields`, `vision_ocr_source_prepass` (the OCR source EPUB of the Vision mode is not built).
+- QA: `check_glossary_names`, `auto_repair_image_links`, and two cache keys PySide6 doesn't use either.
+- Settings PySide6 also ignores (`glossary_max_text_size`, `lang_prompt_behavior`, `forced_source_lang`, `synthetic_merge_headers`, four manga keys).
 - `use_sorted_fallback`, `skip_non_spine_special_files`, `epub_details_show_special_files`, `skip_image_title_translation`, `allow_ai_markdown_headers`, `gemini_long_decode` (needs google-genai's client-side continuation), `preserve_asterisk_separator_lines`.
 
 ### Dead settings by Settings section
@@ -100,20 +100,10 @@ What the 80 are, in short:
 | Skip Plural / Tense Exclusion for | `glossary_name_check_inflection_skip_types` | Entry types whose names never count in another plural or verb form: personal names, where 'Luca' is not 'Lucas'. | `glossary_name_check.py`, `run_env.py` |
 | Use Named Entity Recognition Model (NER) | `glossary_name_check_use_ner` | Finds the names in each translated chapter with an English named-entity model (person / place / organization; 104 MB, downloaded on first use). | `glossary_name_check.py`, `QA_Scanner_GUI.py` |
 
-#### Extraction & Parsing > Images & Vision (11)
+#### Extraction & Parsing > Images & Vision (1)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
-| Enable Audio Output Mode | `enable_audio_output_mode` | * Enable Audio Output Mode | `progress_core.py`, `run_env.py` |
-| Enable Image Output Mode | `enable_image_output_mode` | * Enable Image Output Mode | `run_env.py`, `settings_rules.py` |
-| Enable Refinement Output Mode | `enable_refinement_output_mode` | * Enable Refinement Output Mode | `progress_core.py`, `run_env.py` |
-| Enable Video Output Mode | `enable_video_output_mode` | * Enable Video Output Mode | `run_env.py`, `settings_rules.py` |
-| GTool Image Scan System Prompt | `gtool_filter_user_prompt` | * GTool Image Scan System Prompt | `other_settings.py` |
-| GTool Image Scan User Prompt | `gtool_scan_user_prompt` | * GTool Image Scan User Prompt | `other_settings.py` |
-| Process Long Images (Web Novel Style) | `process_webnovel_images` | * Image Translation & Vision API: Process Long Images (Web Novel Style); env `PROCESS_WEBNOVEL_IMAGES` | `settings_schema_data.py` |
-| Target Image Tokens | `target_image_tokens` | * Target Image Tokens; env `TARGET_IMAGE_TOKENS` | `run_env.py`, `settings_persistence.py` |
-| Video Duration | `nanogpt_video_duration` | * Image Translation & Vision API: Video Duration; env `NANOGPT_VIDEO_DURATION` | `interactive_images_core.py`, `other_settings.py` |
-| Video Resolution | `nanogpt_video_resolution` | * Image Translation & Vision API: Video Resolution; env `NANOGPT_VIDEO_RESOLUTION` | `interactive_images_core.py`, `other_settings.py` |
 | Vision OCR Source Prepass | `vision_ocr_source_prepass` | * Vision OCR Source Prepass; env `VISION_OCR_SOURCE_PREPASS` | `run_env.py` |
 
 #### Extraction & Parsing > Glossary (22)
@@ -143,19 +133,14 @@ What the 80 are, in short:
 | Smart Filtering (Off: Send the Full Text) | `glossary_use_smart_filter` | Bypass all text filtering and send the entire novel to the extractor. | `run_env.py`, `GlossaryManager_GUI.py` |
 | Unified Glossary Source Language | `unified_glossary_source_language` | * Unified Glossary Source Language; env `UNIFIED_GLOSSARY_SOURCE_LANGUAGE` | `app.py`, `async_batch_core.py` |
 
-#### Extraction & Parsing > QA Scanner (9)
+#### Extraction & Parsing > QA Scanner (4)
 
 | Setting | Key | What it does in Python Glossarion | Python use |
 |---|---|---|---|
-| AI image redo prompt (the Fix this image request) | `qa_scanner_settings.ai_image_redo_prompt` | * AI image redo prompt (the Fix this image request) | `prompt_defaults.py` |
-| AI Image Review (checks the Interactive Images pictures against the characters and for drawing mistakes) | `qa_scanner_settings.check_ai_image_review` | * AI Truncation Detector — API Settings: AI Image Review (checks the Interactive Images pictures against the characters and for drawing mistakes) | `qa_image_review_core.py`, `qa_scan_runtime.py` |
-| AI image review picture prompt (one per picture, {pictures}) | `qa_scanner_settings.ai_image_review_picture_prompt` | * AI image review picture prompt (one per picture, {pictures}) | `prompt_defaults.py` |
-| AI image review prompt (one request per chapter) | `qa_scanner_settings.ai_image_review_prompt` | * AI image review prompt (one request per chapter) | `prompt_defaults.py` |
 | Auto Link / Image Tag Repair (changes the chapter files) | `qa_scanner_settings.auto_repair_image_links` | Before a chapter is scanned, repairs its image and link tags when the scan would flag them: an image link that points at a renamed or re-encoded fi... | `TransateKRtoEN.py`, `qa_scan_runtime.py` |
 | Auto-size Caches Based on Available RAM | `qa_scanner_settings.cache_auto_size` | * Performance Cache Settings: Auto-size Caches Based on Available RAM | `qa_scan_runtime.py`, `settings_persistence.py` |
 | Cache Translation Artifacts | `qa_scanner_settings.cache_translation_artifacts` | * Cache Translation Artifacts | `qa_scan_runtime.py` |
 | Check Glossary Names with NER (Experimental) | `qa_scanner_settings.check_glossary_names` | Flags chapters where a glossary name from the source chapter was translated with a different spelling (e.g. | `TransateKRtoEN.py`, `qa_scan_runtime.py` |
-| Redo failed pictures once (the Fix this image request) | `qa_scanner_settings.ai_image_review_redo` | * AI Truncation Detector — API Settings: Redo failed pictures once (the Fix this image request) | `qa_image_review_core.py`, `qa_scan_runtime.py` |
 
 #### Extraction & Parsing > Manga (5)
 
@@ -211,8 +196,8 @@ Status: **partial**: some of it works; **missing**: not in the Rust app at all; 
 |---|---|---|---|
 | 1 | `translator/src/batch.rs` | partial | Async Batch works with OpenAI-compatible, Anthropic and Gemini providers. Glossarion also sends Mistral and Groq batches (`src/async_batch_core.py`). |
 | 2 | `providers/src/adapter_google_translate_free.rs` | different | Google Translate Free finds the target language by looking for "into <language>" in the system prompt. If your prompt doesn't say that, it translates into English. |
-| 3 | `glossarion-qa/src/lib.rs` | partial | The per-check toggles, thresholds, report formats and caches of the QA scanner are read (`checks.rs`, `file_checks.rs`, `cache.rs`). Not ported: AI image review, the glossary name check and `auto_repair_image_links` (section 1). |
-| 4 | `glossarion-qa/src/ai_checks.rs`, `runner.rs` | missing | AI image review (`qa_scanner_settings.ai_image_review_*`, `ai_image_redo_prompt`) and the AI thinking-preamble check are not ported. AI truncation detection is, with the AI Truncation Detection key pool. |
+| 3 | `glossarion-qa/src/lib.rs` | partial | The per-check toggles, thresholds, report formats and caches of the QA scanner are read (`checks.rs`, `file_checks.rs`, `cache.rs`). Not ported: the glossary name check and `auto_repair_image_links` (section 1). |
+| 4 | `glossarion-qa/src/ai_checks.rs`, `runner.rs` | missing | The AI thinking-preamble check is not ported. AI image review is (`image_review.rs`, with the AI truncation checker's model and keys). AI truncation detection is, with the AI Truncation Detection key pool. |
 | 5 | `glossarion-qa/src/hunter.rs` | partial | AI Hunter and Custom mode follow `ai_hunter_enhanced.py`, except Unicode NFC normalisation (needs an extra crate; translator output is already composed). |
 
 ### Manga

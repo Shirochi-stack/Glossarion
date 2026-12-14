@@ -160,6 +160,8 @@ const ALIAS_PAIRS: &[(&str, &str)] = &[
 
 fn expand_aliases(updates: &Map<String, Value>) -> Map<String, Value> {
     let mut expanded = updates.clone();
+    // Selecting an Output mode sets the flags that follow it (PySide6 `apply_output_mode`).
+    crate::output_mode::mirror_output_mode(updates, &mut expanded);
     for &(a, b) in ALIAS_PAIRS {
         if let Some(v) = updates.get(a) {
             if !updates.contains_key(b) {
