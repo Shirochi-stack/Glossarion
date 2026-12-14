@@ -354,7 +354,8 @@ mod tests {
         assert!(s.chunk_prompt.starts_with("This is part {chunk_idx} of {total_chunks}"));
         assert!(s.ocr_prompt.starts_with("Extract all readable text"));
         assert!(s.translation_user_prompt.contains("<OCR_TEXT>"));
-        assert_eq!(s.chunk_height, 2000);
+        // run_env always exports the GUI's image_chunk_height (1500 on a fresh install)
+        assert_eq!(s.chunk_height, 1500);
         assert_eq!(s.max_images, -1);
     }
 
