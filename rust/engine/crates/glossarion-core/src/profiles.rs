@@ -112,7 +112,7 @@ pub struct KeyPoolsView {
     pub pools: Vec<KeyPoolInfo>,
 }
 
-/// 10 dedicated key pools matching Legacy Glossarion's context-routed architecture.
+/// 11 dedicated key pools matching Legacy Glossarion's context-routed architecture.
 pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
     (
         "multi",
