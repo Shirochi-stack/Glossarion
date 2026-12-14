@@ -2808,12 +2808,17 @@ impl Ctx<'_> {
         let resolution = self.s.resolution.as_str();
         let temperature = self.temperature;
         let cancel = self.env.cancel;
-        let results: Vec<Result<(Vec<u8>, &'static str)>> = futures::stream::iter(rest.iter().map(|job| async move {
-            tokio::select! {
-                _ = cancel.cancelled() => Err(anyhow!(STOPPED)),
-                r = request_image(http, route, system, job, resolution, temperature) => r,
-            }
-        }))
+        // the futures are collected first: a stream holding the closure is not Send for tokio::spawn
+        let requests: Vec<_> = rest
+            .iter()
+            .map(|job| async move {
+                tokio::select! {
+                    _ = cancel.cancelled() => Err(anyhow!(STOPPED)),
+                    r = request_image(http, route, system, job, resolution, temperature) => r,
+                }
+            })
+            .collect();
+        let results: Vec<Result<(Vec<u8>, &'static str)>> = futures::stream::iter(requests)
         .buffered(self.workers.max(1))
         .collect()
         .await;
@@ -2896,7 +2901,7 @@ impl Ctx<'_> {
                 })
                 .collect();
             let this = &*self;
-            let replies: Vec<(String, Result<String>)> = futures::stream::iter(requests.into_iter().map(
+            let futures: Vec<_> = requests.into_iter().map(
                 |(name, prompt, images)| async move {
                     let tag = format!("profile:{name}");
                     let reply = if images.is_empty() {
@@ -2913,7 +2918,8 @@ impl Ctx<'_> {
                     };
                     (name, reply)
                 },
-            ))
+            ).collect();
+            let replies: Vec<(String, Result<String>)> = futures::stream::iter(futures)
             .buffered(self.workers.max(1))
             .collect()
             .await;
