@@ -169,12 +169,21 @@ fn build_qa_options(
         &["qa_scanner_settings.strict_terms", "qa_strict_terms"],
         false,
     );
+    let lookup = |k: &str| cfg.get(k).ok().flatten();
     glossarion_qa::QaScanOptions {
         mode,
         min_duplicate_words: min_dup,
         duplicate_overlap_threshold: dup_thresh,
         max_foreign_chars: max_foreign,
         strict_terms,
+        quick_sample_size: cfg
+            .get("qa_scanner_settings.quick_scan_sample_size")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+            .unwrap_or(1000),
+        ai_hunter: glossarion_qa::hunter::AiHunterConfig::from_lookup(&lookup),
+        custom: glossarion_qa::hunter::CustomModeSettings::from_lookup(&lookup),
     }
 }
 
@@ -2148,6 +2157,193 @@ impl JobEngine {
         Ok(())
     }
 
+    /// AI truncation detection of the QA Scanner (`check_ai_truncation_detection`): asks the model
+    /// whether each translated chapter ends prematurely. Requests go through the AI truncation
+    /// key pool, then the QA scan pool, then the primary pool. The prompt is the user's
+    /// `ai_truncation_prompt` setting (default: the Python text from the settings taxonomy).
+    async fn run_ai_truncation_check(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        inputs: &[glossarion_qa::ChapterScanInput],
+        report: &mut glossarion_qa::QaScanReport,
+    ) {
+        let cfg = &self.config;
+        let model_spec = cfg
+            .get_str_any(&["qa_scanner_settings.ai_truncation_model"])
+            .or_else(|| cfg.get_str("model"))
+            .unwrap_or_else(|| "gpt-4o".into());
+        let prompt = cfg
+            .get_str_any(&["qa_scanner_settings.ai_truncation_prompt"])
+            .or_else(|| {
+                glossarion_qa::ai_checks::taxonomy_default("qa_scanner_settings.ai_truncation_prompt")
+                    .and_then(|v| v.as_str().map(String::from))
+            })
+            .unwrap_or_default();
+        let role_user = cfg
+            .get_str("qa_scanner_settings.ai_truncation_prompt_role")
+            .map(|r| r.trim().eq_ignore_ascii_case("user"))
+            .unwrap_or(false);
+        let tail_chars = cfg
+            .get_u64_any(&["qa_scanner_settings.ai_truncation_tail_chars"], 400)
+            .max(1) as usize;
+        let dedicated_temp = cfg.get_f64_any(&["qa_scanner_settings.ai_truncation_temperature"], 0.0);
+        let temperature = if dedicated_temp < 0.0 {
+            cfg.get_f64_any(&["translation_temperature"], 0.3)
+        } else {
+            dedicated_temp
+        };
+        let dedicated_tokens = cfg
+            .get("qa_scanner_settings.ai_truncation_max_tokens")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2000);
+        let max_tokens: u64 = if dedicated_tokens < 0 {
+            cfg.get_u64_any(&["max_output_tokens"], 128000)
+        } else if dedicated_tokens == 0 {
+            2000
+        } else {
+            dedicated_tokens as u64
+        };
+        let disable_thinking =
+            cfg.get_bool_any(&["qa_scanner_settings.ai_truncation_disable_thinking"], true);
+        let delay = cfg.get_f64_any(&["qa_scanner_settings.ai_truncation_api_call_delay"], -1.0);
+        let delay_max = cfg
+            .get("qa_scanner_settings.ai_truncation_api_call_delay_max")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+            .unwrap_or(0.0);
+
+        let rotators = build_context_rotators(
+            &self.config,
+            &self.providers,
+            KeyContext::AiTruncation,
+            &model_spec,
+        );
+        let provider_id = {
+            let reg = self.providers.lock().unwrap();
+            reg.resolve_model(&model_spec).0.id.clone()
+        };
+        let (reasoning_effort, thinking_budget) = if disable_thinking {
+            (None, None)
+        } else {
+            resolve_thinking_params(&self.config, &provider_id)
+        };
+        let cancel = CancellationToken::new();
+        self.bus.log_stage(
+            job_id,
+            &book.id,
+            "qa",
+            "info",
+            "qa_ai_truncation_start",
+            format!(
+                "🤖 AI truncation detection: checking {} chapter(s) with {model_spec} (pool: {})",
+                inputs.len(),
+                rotators.primary_pool_name
+            ),
+            None,
+        );
+        let mut flagged = 0usize;
+        for (n, ch) in inputs.iter().enumerate() {
+            let prep = glossarion_qa::ai_checks::prepare_truncation(
+                &ch.source_html,
+                &ch.translated_html,
+                &prompt,
+                tail_chars,
+                role_user,
+            );
+            let verdict: Option<String> = match prep {
+                glossarion_qa::ai_checks::TruncationPrep::Skip => continue,
+                glossarion_qa::ai_checks::TruncationPrep::FlaggedEmpty => {
+                    glossarion_qa::add_chapter_issue(
+                        report,
+                        &ch.id,
+                        "truncation",
+                        "AI truncation check: the translated chapter ends with no text".to_string(),
+                    );
+                    flagged += 1;
+                    continue;
+                }
+                glossarion_qa::ai_checks::TruncationPrep::Ask { system, user } => {
+                    if delay >= 0.0 && n > 0 {
+                        let wait = if delay_max > delay {
+                            delay + rand::random::<f64>() * (delay_max - delay)
+                        } else {
+                            delay
+                        };
+                        tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                    }
+                    let req = CompletionRequest {
+                        model: model_spec.clone(),
+                        system_prompt: system,
+                        messages: vec![ChatMessage { role: "user".into(), content: user }],
+                        temperature: Some(temperature as f32),
+                        max_tokens: Some(max_tokens.min(u32::MAX as u64) as u32),
+                        reasoning_effort: reasoning_effort.clone(),
+                        thinking_budget,
+                        ..Default::default()
+                    };
+                    match dispatch_completion(DispatchContext {
+                        config: &self.config,
+                        providers: &self.providers,
+                        rotators: &rotators,
+                        default_model_spec: &model_spec,
+                        base_req: &req,
+                        max_retries: 3,
+                        cancel: &cancel,
+                        bus: Some(&self.bus),
+                        job_id,
+                        book_id: &book.id,
+                        stage: "qa",
+                        tag: "qa_ai_truncation",
+                        chapter_key: &ch.id,
+                        allow_streaming: false,
+                        check_refusals: false,
+                        retry_truncated: false,
+                    })
+                    .await
+                    {
+                        Ok(res) => Some(res.response.text),
+                        Err(e) => {
+                            self.bus.log_stage(
+                                job_id,
+                                &book.id,
+                                "qa",
+                                "warn",
+                                "qa_ai_truncation_error",
+                                format!("⚠️ AI truncation check failed for {}: {e}", ch.title),
+                                None,
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(answer) = verdict {
+                if glossarion_qa::ai_checks::is_truncation_yes(&answer) {
+                    glossarion_qa::add_chapter_issue(
+                        report,
+                        &ch.id,
+                        "truncation",
+                        "AI truncation check: the model says the translation ends prematurely"
+                            .to_string(),
+                    );
+                    flagged += 1;
+                }
+            }
+        }
+        self.bus.log_stage(
+            job_id,
+            &book.id,
+            "qa",
+            "info",
+            "qa_ai_truncation_done",
+            format!("🤖 AI truncation detection done: {flagged} chapter(s) flagged"),
+            None,
+        );
+    }
     async fn run_qa_scan_inline(
         &self,
         job_id: &str,
@@ -2188,7 +2384,19 @@ impl JobEngine {
             if terms.is_empty() {
                 terms = eng.glossary.list("global").unwrap_or_default();
             }
-            let report = glossarion_qa::scan_chapters(&scan_inputs, &terms, &opts);
+            let mut report = glossarion_qa::scan_chapters(&scan_inputs, &terms, &opts);
+            if eng
+                .config
+                .get_bool_any(&["qa_scanner_settings.check_ai_truncation_detection"], false)
+                && opts.mode != glossarion_qa::QaScanMode::GlossaryOnly
+            {
+                tokio::runtime::Handle::current().block_on(eng.run_ai_truncation_check(
+                    &jid,
+                    &b,
+                    &scan_inputs,
+                    &mut report,
+                ));
+            }
             for rep in &report.chapters {
                 let _ = eng.progress.set_chapter_qa(&b.id, &rep.id, rep.qa_failed, &rep.issues);
                 eng.bus.emit_chapter_updated(
