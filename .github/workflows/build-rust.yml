@@ -190,6 +190,82 @@ jobs:
         run: npx vitest run
 
   # ==========================================================================
+  # size: what takes the space in the app binary (report only, never fails the run on its numbers).
+  # The release profile with symbols kept (strip off) so cargo bloat can attribute code to crates, and nm
+  # can list the largest data objects (embedded tables), which cargo bloat's .text view does not show.
+  # ==========================================================================
+  size:
+    name: Size breakdown (cargo bloat + largest data symbols)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Tauri system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libdbus-1-dev pkg-config build-essential
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/desktop/src-tauri -> target
+          key: size
+
+      - name: cargo-bloat
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-bloat
+
+      - name: Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: rust/desktop/package-lock.json
+
+      - name: Frontend build (embedded into the binary)
+        working-directory: rust/desktop
+        run: |
+          npm ci --no-audit --no-fund
+          node scripts/sync-version.mjs
+          npm run build
+          du -sh dist; find dist -type f -printf '%s\t%p\n' | sort -rn | head -15
+
+      - name: Size breakdown
+        working-directory: rust/desktop/src-tauri
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: 'false'
+        run: |
+          set -euo pipefail
+          cargo bloat --release --crates -n 40 | tee ../../../bloat-crates.txt
+          bin=target/release/glossarion-rust
+          size -A "$bin" | tee ../../../sections.txt
+          nm -C --size-sort -S "$bin" | tail -40 | tac | tee ../../../data-symbols.txt
+          strip -o stripped "$bin"
+          echo "stripped binary: $(stat -c %s stripped) bytes" | tee -a ../../../sections.txt
+          {
+            echo "## Glossarion Rust binary size (Linux x86_64, release profile)"
+            echo
+            echo "Stripped binary: $(stat -c %s stripped) bytes"
+            echo
+            echo '### cargo bloat --crates (.text only)'
+            echo '```'; cat ../../../bloat-crates.txt; echo '```'
+            echo '### Sections'
+            echo '```'; cat ../../../sections.txt; echo '```'
+            echo '### Largest symbols (code and data)'
+            echo '```'; cat ../../../data-symbols.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ==========================================================================
   # windows: tauri build (no installer), zip with one top folder holding the exe
   # ==========================================================================
   windows:
