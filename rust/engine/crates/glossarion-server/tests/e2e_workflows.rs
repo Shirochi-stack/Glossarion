@@ -751,7 +751,9 @@ async fn flow4_and_5_standalone_glossary_extract_refine_and_standalone_multipass
             let refined_gl = r#"[{"source":"叶尘","translation":"Ye Chen","category":"Character","gender":"male","note":"Main lead"}]"#;
             return (StatusCode::OK, vec![], json_chat_reply(refined_gl), false);
         }
-        if sp.contains("literary editor")
+        // PySide6's refinement prompts (refinement_prompts.py) start "You are refining an existing".
+        if sp.contains("you are refining an existing")
+            || sp.contains("literary editor")
             || sp.contains("full literary refinement")
             || call.user_prompt.contains("[ORIGINAL SOURCE TEXT]")
         {
