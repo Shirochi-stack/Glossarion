@@ -77,51 +77,18 @@ pub fn normalize_inpaint_method(method: &str, local_model: &str) -> String {
 /// The OCR answer that means "no text here" (the last rule of the OCR prompt).
 pub const OCR_UNAVAILABLE_MARKER: &str = "[AI RESPONSE UNAVAILABLE]";
 
-/// `manga_settings.*` keys that only matter to Glossarion's Python runtime (PyTorch / Python worker
-/// processes / cloud inpainting backends). The Rust engine reads them to tell the user when one is set.
+/// `manga_settings.*` keys that only configure Glossarion's Python runtime: PyTorch models and their
+/// conversion / quantization, the Python inpainter worker process and the ultralytics YOLO detector.
+/// They stay hidden in the Settings screen (taxonomy `hidden`, with the reason); the job log names any
+/// that a user set.
 pub const PYTHON_ONLY_KEYS: &[&str] = &[
     "manga_settings.advanced.torch_precision",
     "manga_settings.advanced.auto_convert_to_onnx",
     "manga_settings.advanced.auto_convert_to_onnx_background",
     "manga_settings.advanced.quantize_models",
     "manga_settings.advanced.onnx_quantize",
-    "manga_settings.advanced.ram_cap_enabled",
-    "manga_settings.advanced.ram_cap_mb",
-    "manga_settings.advanced.ram_cap_mode",
-    "manga_settings.advanced.ram_gate_timeout_sec",
-    "manga_settings.advanced.ram_min_floor_over_baseline_mb",
-    "manga_settings.advanced.auto_cleanup_models",
-    "manga_settings.advanced.unload_models_after_translation",
-    "manga_settings.advanced.force_deep_cleanup_each_image",
-    "manga_settings.advanced.preload_local_inpainting_for_panels",
-    "manga_settings.advanced.panel_start_stagger_ms",
-    "manga_settings.advanced.save_intermediate",
-    "manga_settings.advanced.format_detection",
     "manga_settings.inpainting.disable_worker_process",
-    "manga_settings.inpainting.enable_cache",
-    "manga_settings.inpainting.batch_size",
     "manga_settings.ocr.bubble_max_detections_yolo",
-    "manga_settings.ocr.custom_model_path",
-    "manga_settings.ocr.cloud_ocr_confidence",
-    "manga_settings.ocr.azure_merge_multiplier",
-    "manga_settings.ocr.enable_fallback_ocr",
-    "manga_settings.ocr.roi_locality_enabled",
-    "manga_settings.ocr.rtdetr_max_concurrency",
-    "manga_settings.rendering.font_scale",
-    "manga_settings.tiling.enabled",
-    "manga_settings.tiling.tile_size",
-    "manga_settings.tiling.tile_overlap",
-    "manga_settings.preprocessing.auto_detect_quality",
-    "manga_settings.preprocessing.noise_threshold",
-    "manga_settings.preprocessing.sharpness_threshold",
-    "manga_settings.preprocessing.contrast_threshold",
-    "manga_settings.preprocessing.denoise_strength",
-    "manga_settings.advanced.debug_mode",
-    "manga_settings.advanced.concise_logs",
-    "manga_settings.auto_iterations",
-    "manga_settings.bubble_dilation_iterations",
-    "manga_settings.dilation_iterations",
-    "manga_settings.advanced.render_parallel",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -263,6 +230,41 @@ pub struct MangaSettings {
     pub bg_style: String,
     pub bg_reduction: f32,
     pub create_subfolder: bool,
+    // --- OCR flow, preprocessing, tiling and advanced (manga_translator.py / local_inpainter.py) ---
+    /// `ocr.cloud_ocr_confidence`: words / lines of a full-page cloud OCR below it are dropped.
+    pub cloud_ocr_confidence: f32,
+    /// `ocr.azure_merge_multiplier`: Azure's proximity merge threshold is `merge_nearby_threshold` times this.
+    pub azure_merge_multiplier: f32,
+    /// `ocr.enable_fallback_ocr`: Azure re-reads detector blocks the full-page OCR left empty.
+    pub enable_fallback_ocr: bool,
+    /// `ocr.roi_locality_enabled`: cloud OCR reads each detected bubble instead of the whole page.
+    pub roi_locality_enabled: bool,
+    /// `ocr.rtdetr_max_concurrency`: parallel Google requests of the RT-DETR guided OCR.
+    pub rtdetr_max_concurrency: usize,
+    /// `ocr.custom_model_path` when it is saved (the custom detector file; else `bubble_model_path`).
+    pub custom_model_path: Option<String>,
+    pub tiling_enabled: bool,
+    pub tile_size: u32,
+    pub tile_overlap: u32,
+    pub auto_detect_quality: bool,
+    pub sharpness_threshold: f32,
+    pub contrast_threshold: f32,
+    pub debug_mode: bool,
+    pub concise_logs: bool,
+    pub save_intermediate: bool,
+    pub format_detection: bool,
+    pub panel_start_stagger_ms: u64,
+    pub render_parallel: bool,
+    /// `auto_iterations`: dilation and inpainter passes chosen from the OCR provider and the page colors.
+    pub auto_iterations: bool,
+    pub ram_cap_enabled: bool,
+    pub ram_cap_mb: u64,
+    pub ram_cap_mode: String,
+    pub ram_gate_timeout_sec: f64,
+    pub ram_min_floor_over_baseline_mb: u64,
+    pub auto_cleanup_models: bool,
+    pub unload_models_after_translation: bool,
+    pub preload_local_inpainting_for_panels: bool,
 }
 
 fn str_or(cfg: &ConfigStore, key: &str, default: &str) -> String {
@@ -332,7 +334,11 @@ impl MangaSettings {
 
         let use_all = b("manga_settings.use_all_iterations", true);
         let all_iter = u("manga_settings.all_iterations", 2) as u32;
-        let text_bubble_iter = u("manga_settings.text_bubble_dilation_iterations", 2) as u32;
+        // PySide6: text_bubble_dilation_iterations, else the older bubble_dilation_iterations, else 2
+        let text_bubble_iter = cfg.get_u64_any(
+            &["manga_settings.text_bubble_dilation_iterations", "manga_settings.bubble_dilation_iterations"],
+            2,
+        ) as u32;
         let empty_bubble_iter = u("manga_settings.empty_bubble_dilation_iterations", 3) as u32;
         let free_text_iter = u("manga_settings.free_text_dilation_iterations", 0) as u32;
 
@@ -518,7 +524,52 @@ impl MangaSettings {
             bg_style: str_or(cfg, "manga_bg_style", "circle").to_ascii_lowercase(),
             bg_reduction: f("manga_bg_reduction", 1.0).clamp(0.1, 2.0),
             create_subfolder: b("manga_create_subfolder", true),
+
+            cloud_ocr_confidence: f("manga_settings.ocr.cloud_ocr_confidence", 0.0),
+            azure_merge_multiplier: f("manga_settings.ocr.azure_merge_multiplier", 3.0),
+            enable_fallback_ocr: b("manga_settings.ocr.enable_fallback_ocr", false),
+            roi_locality_enabled: b("manga_settings.ocr.roi_locality_enabled", false),
+            rtdetr_max_concurrency: u("manga_settings.ocr.rtdetr_max_concurrency", 12).clamp(1, 64) as usize,
+            custom_model_path: cfg.get_str("manga_settings.ocr.custom_model_path").map(|p| p.trim().to_string()),
+            tiling_enabled: b("manga_settings.tiling.enabled", false),
+            tile_size: u("manga_settings.tiling.tile_size", 512).max(64) as u32,
+            tile_overlap: u("manga_settings.tiling.tile_overlap", 64) as u32,
+            auto_detect_quality: b("manga_settings.preprocessing.auto_detect_quality", true),
+            sharpness_threshold: f("manga_settings.preprocessing.sharpness_threshold", 0.3),
+            contrast_threshold: f("manga_settings.preprocessing.contrast_threshold", 0.4),
+            debug_mode: b("manga_settings.advanced.debug_mode", false),
+            concise_logs: b("manga_settings.advanced.concise_logs", true),
+            save_intermediate: b("manga_settings.advanced.save_intermediate", false),
+            format_detection: b("manga_settings.advanced.format_detection", true),
+            panel_start_stagger_ms: u("manga_settings.advanced.panel_start_stagger_ms", 30).min(60_000),
+            render_parallel: b("manga_settings.advanced.render_parallel", true),
+            auto_iterations: b("manga_settings.auto_iterations", true),
+            ram_cap_enabled: b("manga_settings.advanced.ram_cap_enabled", false),
+            ram_cap_mb: u("manga_settings.advanced.ram_cap_mb", 4096),
+            ram_cap_mode: str_or(cfg, "manga_settings.advanced.ram_cap_mode", "soft").trim().to_ascii_lowercase(),
+            ram_gate_timeout_sec: cfg.get_f64_any(&["manga_settings.advanced.ram_gate_timeout_sec"], 15.0),
+            ram_min_floor_over_baseline_mb: u("manga_settings.advanced.ram_min_floor_over_baseline_mb", 256),
+            auto_cleanup_models: b("manga_settings.advanced.auto_cleanup_models", false),
+            unload_models_after_translation: b("manga_settings.advanced.unload_models_after_translation", false),
+            preload_local_inpainting_for_panels: b("manga_settings.advanced.preload_local_inpainting_for_panels", true),
         }
+    }
+
+    /// The detector file of the `custom` detector type: `ocr.custom_model_path` when saved, else the
+    /// bubble model path (`settings.get('custom_model_path', model_path)` in `_load_bubble_detector`).
+    pub fn custom_detector_path(&self) -> &str {
+        match &self.custom_model_path {
+            Some(p) => p.as_str(),
+            None => self.bubble_model_path.trim(),
+        }
+    }
+
+    /// True for the cloud OCR providers (Google Cloud Vision, Azure, Azure Document Intelligence).
+    pub fn cloud_ocr(&self) -> bool {
+        matches!(
+            self.ocr_provider.to_ascii_lowercase().as_str(),
+            "google" | "azure" | "azure-document-intelligence"
+        )
     }
 
     /// The mask dilation iterations for one detected class (`0` empty bubble, `1` text bubble, `2` free text),
@@ -539,8 +590,43 @@ impl MangaSettings {
         if self.manga_output_token_limit > 0 {
             return Some(self.manga_output_token_limit as u32);
         }
-        let main = cfg.get_u64_any(&["max_output_tokens"], 0);
-        (main > 0).then_some(main as u32)
+        Some(crate::tsettings::max_output_tokens(cfg))
+    }
+
+    /// `process_image`'s format step: Format Detection (or Webtoon Mode `enabled`) names the page
+    /// format; `None` when neither is on.
+    pub fn page_format(&self, width: u32, height: u32) -> Option<&'static str> {
+        if !self.format_detection && self.webtoon_chunk_mode() != "enabled" {
+            return None;
+        }
+        let (w, h) = (width.max(1) as f32, height as f32);
+        Some(if h / w > 3.0 {
+            "webtoon"
+        } else if w > h * 1.3 {
+            "spread"
+        } else {
+            "single_page"
+        })
+    }
+
+    /// `_normalize_webtoon_mode`: `enabled`, `disabled` or `auto`.
+    fn webtoon_chunk_mode(&self) -> &'static str {
+        match self.webtoon_mode.as_str() {
+            "enabled" | "true" | "on" | "webtoon" | "always" | "1" => "enabled",
+            "disabled" | "false" | "off" | "never" | "manga" | "0" => "disabled",
+            _ => "auto",
+        }
+    }
+
+    /// Whether the page is processed in `chunk_height` slices: Webtoon Mode `enabled` chunks any page
+    /// taller than one chunk, `auto` a page Format Detection finds to be a webtoon strip (taller than 3x
+    /// its width), `disabled` never.
+    pub fn chunk_page(&self, width: u32, height: u32) -> bool {
+        match self.webtoon_chunk_mode() {
+            "enabled" => height > self.chunk_height,
+            "auto" => self.page_format(width, height) == Some("webtoon"),
+            _ => false,
+        }
     }
 
     /// Reading order for a page of this shape: `webtoon` reads top to bottom, `manga` right to left.
@@ -595,6 +681,60 @@ mod tests {
     #[test]
     fn python_only_keys_are_manga_settings() {
         assert!(PYTHON_ONLY_KEYS.iter().all(|k| k.starts_with("manga_settings.")));
+    }
+
+    #[test]
+    fn pipeline_settings_default_like_pyside6() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap());
+        let s = MangaSettings::load(&cfg);
+        assert_eq!(s.cloud_ocr_confidence, 0.0);
+        assert_eq!(s.azure_merge_multiplier, 3.0);
+        assert!(!s.enable_fallback_ocr && !s.roi_locality_enabled);
+        assert_eq!(s.rtdetr_max_concurrency, 12);
+        assert!(!s.tiling_enabled);
+        assert_eq!((s.tile_size, s.tile_overlap), (512, 64));
+        assert!(s.auto_detect_quality && s.concise_logs && s.format_detection && s.render_parallel && s.auto_iterations);
+        assert!(!s.debug_mode && !s.save_intermediate);
+        assert_eq!(s.panel_start_stagger_ms, 30);
+        assert_eq!((s.ram_cap_mb, s.ram_cap_mode.as_str(), s.ram_min_floor_over_baseline_mb), (4096, "soft", 256));
+        assert_eq!(s.ram_gate_timeout_sec, 15.0);
+        assert!(s.preload_local_inpainting_for_panels && !s.unload_models_after_translation && !s.auto_cleanup_models);
+        // custom detector: ocr.custom_model_path, else the bubble model path
+        assert_eq!(s.custom_detector_path(), "");
+        let mut m = serde_json::Map::new();
+        m.insert("manga_settings.ocr.bubble_model_path".into(), Value::String("/m/bubbles.onnx".into()));
+        cfg.patch(&m).unwrap();
+        assert_eq!(MangaSettings::load(&cfg).custom_detector_path(), "/m/bubbles.onnx");
+        m.insert("manga_settings.ocr.custom_model_path".into(), Value::String("/m/custom.onnx".into()));
+        m.insert("manga_settings.bubble_dilation_iterations".into(), serde_json::json!(5));
+        cfg.patch(&m).unwrap();
+        let s = MangaSettings::load(&cfg);
+        assert_eq!(s.custom_detector_path(), "/m/custom.onnx");
+        assert_eq!(s.text_bubble_dilation_iterations, 5);
+    }
+
+    #[test]
+    fn format_detection_decides_chunked_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap());
+        let s = MangaSettings::load(&cfg);
+        assert_eq!(s.page_format(800, 4000), Some("webtoon"));
+        assert_eq!(s.page_format(2000, 1200), Some("spread"));
+        assert_eq!(s.page_format(800, 1200), Some("single_page"));
+        assert!(s.chunk_page(800, 4000));
+        assert!(!s.chunk_page(800, 2000));
+        let mut m = serde_json::Map::new();
+        m.insert("manga_settings.advanced.format_detection".into(), Value::Bool(false));
+        cfg.patch(&m).unwrap();
+        let s = MangaSettings::load(&cfg);
+        assert_eq!(s.page_format(800, 4000), None);
+        assert!(!s.chunk_page(800, 4000));
+        m.insert("manga_settings.advanced.webtoon_mode".into(), Value::String("enabled".into()));
+        cfg.patch(&m).unwrap();
+        let s = MangaSettings::load(&cfg);
+        assert!(s.chunk_page(800, s.chunk_height + 1));
+        assert!(s.page_format(800, 1200).is_some());
     }
 
     #[test]

@@ -6,6 +6,7 @@ import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { MangaWorkspace } from "./MangaWorkspace";
 import { appendUnique, moveSelected, moveTo } from "./imageList";
+import { experimentalToolsOn, strokePath } from "./MangaStrokes";
 
 const pickPaths = vi.fn<(opts: unknown) => Promise<string[]>>(async () => []);
 vi.mock("../../lib/platform", async (orig) => ({
@@ -300,7 +301,7 @@ describe("Manga Studio", () => {
     const { api } = makeApi({ list: ["/x/2.png", "/x/1.png"] });
     mount(api);
     await screen.findByText("2 images");
-    expect(api.mangaPagesForFiles).toHaveBeenCalledWith(["/x/2.png", "/x/1.png"]);
+    await waitFor(() => expect(api.mangaPagesForFiles).toHaveBeenCalledWith(["/x/2.png", "/x/1.png"]));
     fireEvent.click(screen.getByRole("button", { name: /Translate All Pages/ }));
     await waitFor(() => expect(api.submitJob).toHaveBeenCalledWith("manga", ["/x/2.png", "/x/1.png"], {}));
   });
@@ -404,5 +405,43 @@ describe("image list helpers", () => {
     expect(moveSelected(["a", "b", "c"], new Set(["a"]), -1)).toEqual(["a", "b", "c"]);
     expect(moveSelected(["a", "b", "c"], new Set(["a", "b"]), 1)).toEqual(["c", "a", "b"]);
     expect(moveTo(["a", "b", "c"], 0, 2)).toEqual(["b", "c", "a"]);
+  });
+});
+
+describe("experimental editing tools", () => {
+  it("follow experimental_translate_all and draw strokes over the page until cleared", async () => {
+    expect(experimentalToolsOn({ experimental_translate_all: true })).toBe(true);
+    expect(experimentalToolsOn({})).toBe(false);
+    expect(strokePath([[1, 2]])).toBe("M 1 2 L 1 2");
+    expect(strokePath([[1, 2], [3, 4]])).toBe("M 1 2 L 3 4");
+
+    const off = makeApi();
+    const first = mount(off.api);
+    await screen.findByAltText("b1.png");
+    expect(screen.queryByTitle("Brush [EXPERIMENTAL]")).toBeNull();
+    first.unmount();
+
+    const { api } = makeApi();
+    api.config.mockResolvedValue({ config: { manga_image_list: [], experimental_translate_all: true }, state: {}, path: "config.json" });
+    const { container } = mount(api);
+    const img = (await screen.findByAltText("b1.png")) as HTMLImageElement;
+    Object.defineProperty(img, "naturalWidth", { value: 800 });
+    Object.defineProperty(img, "naturalHeight", { value: 1200 });
+    fireEvent.load(img);
+    const layer = await screen.findByTestId("stroke-layer");
+    expect(layer.getAttribute("viewBox")).toBe("0 0 800 1200");
+
+    fireEvent.click(await screen.findByTitle("Brush [EXPERIMENTAL]"));
+    fireEvent.change(screen.getByRole("slider", { name: "Brush size" }), { target: { value: "35" } });
+    fireEvent.pointerDown(layer, { clientX: 10, clientY: 10, pointerId: 1 });
+    fireEvent.pointerMove(layer, { clientX: 20, clientY: 20, pointerId: 1 });
+    fireEvent.pointerUp(layer, { pointerId: 1 });
+    const paths = container.querySelectorAll('[data-testid="stroke-layer"] path');
+    expect(paths.length).toBe(1);
+    expect(paths[0].getAttribute("stroke-width")).toBe("35");
+    expect(paths[0].getAttribute("stroke")).toBe("rgba(255, 0, 0, 0.706)");
+
+    fireEvent.click(screen.getByTitle("Clear Strokes [EXPERIMENTAL]"));
+    expect(container.querySelectorAll('[data-testid="stroke-layer"] path').length).toBe(0);
   });
 });

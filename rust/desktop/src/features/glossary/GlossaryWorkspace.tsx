@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
-import { Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
+import { Archive, Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
 import { Modal } from "../../components/Modal";
 import type { GlossaryData, GlossaryRow } from "../../lib/api";
@@ -10,8 +10,11 @@ import { isTauri, pickGlossaryFile } from "../../lib/platform";
 import { DEFAULT_GLOSSARY_TEMPERATURE } from "../../lib/defaults";
 import { useSettings } from "../../state/settings";
 import { glossaryRowHeight, glossaryTreeFontPx, zoomGlossaryTreeFont } from "./treeFont";
+import { glossaryMaxOutputTokens, manualContextLimit } from "./requestSizing";
 import { useWorkspace } from "../../state/workspace";
+import { customColumnNames, extraDirty, extraDraft, extraToSave } from "./customColumns";
 import { GlossaryHistoryModal } from "./GlossaryHistoryModal";
+import { GlossaryFilesModal } from "./GlossaryFilesModal";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
 
 const CATEGORY_PALETTE = [
@@ -52,7 +55,7 @@ function badgeClass(category: string): string {
 
 export function GlossaryWorkspace() {
   const {
-    api, activeBookPath, currentJob, glossaryVersion,
+    api, activeBookPath, books, currentJob, glossaryVersion,
     glossaryProfiles, glossaryProfileItems, glossaryBucket, activeGlossaryProfile, glossaryPromptText,
     switchGlossaryProfile, saveGlossaryProfile, deleteGlossaryProfile,
     runJob, importPathsDirect, importDroppedFiles, setWorkspace,
@@ -60,6 +63,7 @@ export function GlossaryWorkspace() {
     useShallow((s) => ({
       api: s.api,
       activeBookPath: s.activeBookPath,
+      books: s.books,
       currentJob: s.currentJob,
       glossaryVersion: s.glossaryVersion,
       glossaryProfiles: s.glossaryProfiles,
@@ -81,6 +85,9 @@ export function GlossaryWorkspace() {
   const [forceRefine, setForceRefine] = useState(false);
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
+  const activeBook = books.find((b) => b.path === activeBookPath || b.id === activeBookPath);
+  const activeBookSource = activeBook?.source_path || activeBook?.path || undefined;
   const [relationsOpen, setRelationsOpen] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const toolsBtnRef = useRef<HTMLButtonElement>(null);
@@ -100,6 +107,7 @@ export function GlossaryWorkspace() {
   const [draftTranslation, setDraftTranslation] = useState("");
   const [draftCategory, setDraftCategory] = useState("");
   const [draftNote, setDraftNote] = useState("");
+  const [draftExtra, setDraftExtra] = useState<Record<string, string>>({});
   const [savingDraft, setSavingDraft] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -266,19 +274,25 @@ export function GlossaryWorkspace() {
     [rows, data, selectedRef],
   );
 
+  // Custom Glossary Fields besides description, one field each in the inspector.
+  const customColumns = useMemo(() => customColumnNames(data?.custom_fields), [data?.custom_fields]);
+  const selectedExtraKey = JSON.stringify(selected?.extra ?? {});
+
   useEffect(() => {
     if (!selected) return;
     setDraftTranslation(selected.translation ?? "");
     setDraftCategory(selected.category ?? "");
     setDraftNote(selected.note ?? "");
+    setDraftExtra(extraDraft(customColumns, selected.extra));
     setSavedFlash(false);
-  }, [selected?.ref, selected?.translation, selected?.category, selected?.note]);
+  }, [selected?.ref, selected?.translation, selected?.category, selected?.note, selectedExtraKey, customColumns]);
 
   const draftDirty =
     !!selected &&
     (draftTranslation !== (selected.translation ?? "") ||
       draftCategory !== (selected.category ?? "") ||
-      draftNote !== (selected.note ?? ""));
+      draftNote !== (selected.note ?? "") ||
+      extraDirty(draftExtra, selected.extra));
 
   const treeFontPx = glossaryTreeFontPx(config.glossary_editor_tree_font_size);
   const rowHeight = glossaryRowHeight(treeFontPx);
@@ -313,6 +327,9 @@ export function GlossaryWorkspace() {
         translation: draftTranslation,
         category: draftCategory,
         note: draftNote,
+        ...(customColumns.length || Object.keys(selected.extra ?? {}).length
+          ? { extra: extraToSave(draftExtra, selected.extra) }
+          : {}),
       });
       setSavedFlash(true);
       setTimeout(() => setSavedFlash(false), 1800);
@@ -703,6 +720,17 @@ export function GlossaryWorkspace() {
                   {diffTrackingEnabled ? "On" : "Off"}
                 </span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setToolsMenuOpen(false);
+                  setFilesOpen(true);
+                }}
+                className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
+              >
+                <Archive size={13} className="text-accent" />
+                <span>Glossary Files…</span>
+              </button>
             </div>,
             document.body,
           )}
@@ -949,6 +977,20 @@ export function GlossaryWorkspace() {
                 />
               </label>
 
+              {customColumns.map((column) => (
+                <label key={column} className="block text-[12px] font-medium text-muted">
+                  {column}
+                  <input
+                    value={draftExtra[column] ?? ""}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      setDraftExtra((prev) => ({ ...prev, [column]: value }));
+                    }}
+                    className="mt-1.5 h-8 w-full rounded-[7px] border border-hairline bg-field px-2.5 text-[13px] text-fg outline-none focus:border-accent"
+                  />
+                </label>
+              ))}
+
               <div className="flex items-center gap-2">
                 <button
                   type="submit"
@@ -965,6 +1007,7 @@ export function GlossaryWorkspace() {
                       setDraftTranslation(selected.translation ?? "");
                       setDraftCategory(selected.category ?? "");
                       setDraftNote(selected.note ?? "");
+                      setDraftExtra(extraDraft(customColumns, selected.extra));
                     }}
                     className="rounded-[7px] border border-hairline px-2.5 py-1.5 text-[12px] text-muted hover:text-fg"
                   >
@@ -1088,6 +1131,16 @@ export function GlossaryWorkspace() {
           api={api}
           bookRef={activeBookPath || data?.path || ""}
           onClose={() => setRelationsOpen(false)}
+        />
+      )}
+
+      {filesOpen && api && (
+        <GlossaryFilesModal
+          api={api}
+          bookRef={activeBookPath || data?.path || undefined}
+          bookSource={activeBookSource}
+          onClose={() => setFilesOpen(false)}
+          onGlossaryChanged={(next) => (next ? setData(next) : void loadGlossary())}
         />
       )}
 
@@ -1306,10 +1359,11 @@ export function GlossaryWorkspace() {
                     Max Output Tokens
                     <input
                       type="number"
-                      min={256}
+                      min={-1}
                       step={512}
-                      value={Number(config.glossary_max_output_tokens ?? 4096)}
-                      onChange={(e) => setValue("glossary_max_output_tokens", Math.max(256, Number(e.target.value) || 4096))}
+                      title="-1 uses the main Max Output Tokens"
+                      value={glossaryMaxOutputTokens(config.glossary_max_output_tokens)}
+                      onChange={(e) => setValue("glossary_max_output_tokens", glossaryMaxOutputTokens(e.target.value))}
                       className="mt-1 h-8 w-full rounded-[6px] border border-hairline bg-field px-2 font-mono text-[12.5px] text-fg tabular-nums outline-none focus:border-accent"
                     />
                   </label>
@@ -1329,10 +1383,11 @@ export function GlossaryWorkspace() {
                     Context Limit
                     <input
                       type="number"
-                      min={2000}
-                      step={1000}
-                      value={Number(config.manual_context_limit ?? 12000)}
-                      onChange={(e) => setValue("manual_context_limit", Math.max(2000, Number(e.target.value) || 12000))}
+                      min={0}
+                      step={1}
+                      title="Earlier extraction exchanges a request remembers (with Disable Glossary History off and Contextual Translation on)"
+                      value={manualContextLimit(config.manual_context_limit)}
+                      onChange={(e) => setValue("manual_context_limit", manualContextLimit(e.target.value))}
                       className="mt-1 h-8 w-full rounded-[6px] border border-hairline bg-field px-2 font-mono text-[12.5px] text-fg tabular-nums outline-none focus:border-accent"
                     />
                   </label>

@@ -9,7 +9,8 @@ describe("library settings", () => {
 
   it("sorts by date (newest first), name (A-Z, natural) and size (biggest first)", () => {
     expect(sortBooks(books, "date").map((b) => b.title)).toEqual(["Alpha", "beta", "gamma 10", "gamma 2"]);
-    expect(sortBooks(books, "name").map((b) => b.title)).toEqual(["Alpha", "beta", "gamma 2", "gamma 10"]);
+    // Python's sorted(key=name.lower()): plain character order, so "gamma 10" comes before "gamma 2"
+    expect(sortBooks(books, "name").map((b) => b.title)).toEqual(["Alpha", "beta", "gamma 10", "gamma 2"]);
     expect(sortBooks(books, "size").map((b) => b.title)).toEqual(["gamma 10", "gamma 2", "beta", "Alpha"]);
   });
 

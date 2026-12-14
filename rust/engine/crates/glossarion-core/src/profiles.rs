@@ -478,66 +478,26 @@ pub fn default_glossary_prompt_built(bucket: &str) -> &'static str {
     &glossary_bucket(bucket).default_built
 }
 
-fn strip_placeholder_line(text: &str, placeholder: &str) -> String {
-    let re = regex::Regex::new(&format!(
-        r"(?m)^[ \t]*-?[ \t]*{}[ \t]*\r?\n?",
-        regex::escape(placeholder)
-    ))
-    .expect("placeholder line pattern");
-    re.replace_all(text, "").into_owned()
-}
-
-const GLOSSARY_DESCRIPTION_PLACEHOLDERS: [&str; 8] = [
-    "{description_mandatory}",
-    "{description_detailed}",
-    "{description_example}",
-    "{description_name_split_example}",
-    "{description_in_language}",
-    "{description_excluded_note}",
-    "{example}",
-    "{name_split_example}",
-];
-
-/// A glossary extraction system prompt with its placeholders filled as PySide6's builders fill them with
-/// default settings (build_prompt / build_minimal_system_prompt): each known placeholder is expanded with
-/// PySide6's own text or removed (its line, or itself when inline), `{language}` becomes the target
-/// language. Per-request placeholders (`{marker}`) are left for `fill_glossary_request_placeholders`.
+/// A glossary extraction system prompt built as PySide6's builders build it (build_prompt /
+/// build_minimal_system_prompt) with PySide6's default settings (no custom fields, the default entry
+/// types, every toggle off) and `language`. The engine builds its prompts from the user's settings
+/// with [`crate::glossary_prompt`]. Per-request placeholders (`{marker}`) are left for
+/// `fill_glossary_request_placeholders`.
 pub fn fill_glossary_prompt(template: &str, bucket: &str, language: &str) -> String {
-    let had_description = GLOSSARY_DESCRIPTION_PLACEHOLDERS
-        .iter()
-        .any(|p| template.contains(p));
-    let mut out = template.to_string();
-    for e in glossary_placeholders(bucket) {
-        let ph = format!("{{{}}}", e.name);
-        if e.per_request || !out.contains(&ph) {
-            continue;
-        }
-        if e.active && !e.text.is_empty() {
-            out = out.replace(&ph, &e.text);
-        } else if e.inline {
-            out = out.replace(&ph, "");
-        } else {
-            out = strip_placeholder_line(&out, &ph).replace(&ph, "");
+    let mut settings = crate::glossary_prompt::GlossaryPromptSettings::from_lookup(|_| None);
+    if !language.trim().is_empty() {
+        settings.language = language.trim().to_string();
+    }
+    let mut template = template.to_string();
+    if bucket == "minimal" {
+        // {min_frequency}, {max_names}, {max_titles}: PySide6's default limits
+        for e in glossary_placeholders(bucket) {
+            if matches!(e.name.as_str(), "min_frequency" | "max_names" | "max_titles") {
+                template = template.replace(&format!("{{{}}}", e.name), &e.text);
+            }
         }
     }
-    if had_description {
-        static BLANKS: OnceLock<regex::Regex> = OnceLock::new();
-        let re = BLANKS.get_or_init(|| regex::Regex::new(r"\n{3,}").expect("blank lines pattern"));
-        out = re.replace_all(&out, "\n\n").into_owned();
-    }
-    if bucket != "minimal" {
-        // build_prompt: trailing whitespace and a trailing "Text:" go
-        out = out.trim_end().to_string();
-        if let Some(stripped) = out.strip_suffix("Text:") {
-            out = stripped.trim_end().to_string();
-        }
-    }
-    let lang = if language.trim().is_empty() {
-        "English"
-    } else {
-        language.trim()
-    };
-    out.replace("{language}", lang)
+    crate::glossary_prompt::build_extraction_prompt(&template, bucket, &settings)
 }
 
 /// The per-request glossary placeholders: `{marker}` is the number of "=== CONTEXT N END ===" windows in
@@ -615,9 +575,15 @@ pub fn list_glossary_profiles(cfg: &ConfigStore) -> Result<GlossaryProfilesView>
 
     let to_bucket = |bucket: &str, active_key: &str| {
         let items = glossary_bucket_items(&all, bucket);
+        // PySide6 keeps the active profile of each bucket in `active_glossary_prompt_profiles`.
+        let pyside_active = all
+            .get("active_glossary_prompt_profiles")
+            .and_then(|v| v.get(bucket))
+            .and_then(|v| v.as_str());
         let active = all
             .get(active_key)
             .and_then(|v| v.as_str())
+            .or(pyside_active)
             .filter(|s| items.iter().any(|i| i.name == *s))
             .unwrap_or(glossary_default_profile_name())
             .to_string();
@@ -655,6 +621,21 @@ pub fn list_glossary_profiles(cfg: &ConfigStore) -> Result<GlossaryProfilesView>
         prompt,
         buckets,
     })
+}
+
+/// `active_glossary_prompt_profiles` with `bucket`'s active profile set to `name` (PySide6 does not
+/// keep the Default profile there).
+fn pyside_active_profiles(all: &Map<String, Value>, bucket: &str, name: &str) -> Value {
+    let mut map = match all.get("active_glossary_prompt_profiles") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    if name == glossary_default_profile_name() {
+        map.remove(bucket);
+    } else {
+        map.insert(bucket.to_string(), Value::String(name.to_string()));
+    }
+    Value::Object(map)
 }
 
 fn glossary_bucket_keys(bucket: &str) -> (&'static str, &'static str) {
@@ -715,6 +696,10 @@ pub fn save_glossary_profile(
     }
     let (active_key, prompt_key) = glossary_bucket_keys(target_bucket);
     updates.insert(active_key.into(), Value::String(trimmed.to_string()));
+    updates.insert(
+        "active_glossary_prompt_profiles".into(),
+        pyside_active_profiles(&all, target_bucket, trimmed),
+    );
     updates.insert(prompt_key.into(), Value::String(content.to_string()));
     cfg.patch(&updates)?;
     list_glossary_profiles(cfg)
@@ -769,6 +754,10 @@ pub fn delete_glossary_profile(
             .cloned()
             .unwrap_or_default();
         updates.insert(active_key.into(), Value::String(new_active.to_string()));
+        updates.insert(
+            "active_glossary_prompt_profiles".into(),
+            pyside_active_profiles(&all, target_bucket, new_active),
+        );
         updates.insert(prompt_key.into(), Value::String(text));
     }
     cfg.patch(&updates)?;
@@ -791,6 +780,10 @@ pub fn switch_glossary_profile(
     );
     let (active_key, prompt_key) = glossary_bucket_keys(target_bucket);
     updates.insert(active_key.into(), Value::String(name.to_string()));
+    updates.insert(
+        "active_glossary_prompt_profiles".into(),
+        pyside_active_profiles(&cfg.get_all()?, target_bucket, name),
+    );
     if let Some(b) = cur.buckets.get(target_bucket) {
         if let Some(item) = b.items.iter().find(|i| i.name == name) {
             updates.insert(prompt_key.into(), Value::String(item.content.clone()));
@@ -1848,6 +1841,30 @@ mod tests {
                 "a === CONTEXT 1 END === b === CONTEXT 2 END ==="
             ),
             "make 2"
+        );
+    }
+
+    #[test]
+    fn active_glossary_profiles_follow_pyside6_key() {
+        let cfg = fresh_cfg();
+        // A PySide6 config's active profile is used.
+        let mut m = Map::new();
+        m.insert("active_glossary_prompt_profiles".into(), json!({"minimal": "On-device"}));
+        cfg.patch(&m).unwrap();
+        let view = list_glossary_profiles(&cfg).unwrap();
+        assert_eq!(view.buckets["minimal"].active, "On-device");
+        assert_eq!(view.buckets["balanced_full"].active, "Default");
+        // Switching keeps it up to date; PySide6 does not store Default there.
+        switch_glossary_profile(&cfg, "On-device", Some("balanced_full")).unwrap();
+        switch_glossary_profile(&cfg, "Default", Some("minimal")).unwrap();
+        assert_eq!(
+            cfg.get("active_glossary_prompt_profiles").unwrap(),
+            Some(json!({"balanced_full": "On-device"}))
+        );
+        save_glossary_profile(&cfg, "Mine", "x", Some("minimal"), None).unwrap();
+        assert_eq!(
+            cfg.get("active_glossary_prompt_profiles").unwrap(),
+            Some(json!({"balanced_full": "On-device", "minimal": "Mine"}))
         );
     }
 

@@ -131,12 +131,10 @@ The full list is in `rust/KNOWN_GAPS.md`. The main ones:
 - **Not built yet:**
   - request merging;
   - async batch for Gemini, Mistral and Groq;
-  - the review generator;
-  - AI image review in QA;
   - autharena (registered, but answers "not available yet").
 - **Inputs:** scanned-PDF OCR, single images and `.mp4` aren't supported.
 - **Keys:** `ENC:` encrypted keys can't be imported. The key file lives beside the PySide6 install, so Rust can't decrypt them, and you re-enter them instead.
-- **Settings:** after the settings PR (#375), 80 of 919 settings still do nothing in Rust (down from 486, and 805 before that): the unified glossary, fuzzy auto mapping, the Minimal smart filter, the gender tracker, the Glossary Name Check, chapter-number offsets, the review generator, image/video/audio output modes, AI image review and a few that PySide6 ignores too. 35 more are hidden, each with its reason (no PyTorch, worker processes or Qt in Rust, or PySide6 never reads them). 37 read settings still behave differently, mostly the 24 Python-only manga settings. The list is in `rust/KNOWN_GAPS.md` section 1.
+- **Settings:** after the two settings rounds (#375 and #388), 13 of 919 settings still do nothing in Rust (down from 80 after #375, 486 before it, and 805 before that): 11 that PySide6 saves but never reads either (`glossary_max_text_size` and ten manga keys), the Vision mode's OCR source EPUB (`vision_ocr_source_prepass`) and `skip_image_title_translation` (Rust has no single-image input). 38 more are hidden and read by nothing, each with its reason (no PyTorch, worker processes or Qt in Rust, PySide6 window state, or PySide6 never reads them). A few read settings still behave differently: the Python-only manga settings, the embedding threshold of the truncation check (no embedding model), image-link repair against the source page, the duplicate-retry loop without PySide6's "[RETRY]" prompt text, and the legacy CSV column order. The list is in `rust/KNOWN_GAPS.md` section 1.
 
 ---
 

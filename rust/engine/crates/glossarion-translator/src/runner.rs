@@ -85,52 +85,17 @@ pub fn chapter_in_ranges(one_based_index: usize, ranges: &[(usize, usize)]) -> b
         .any(|&(s, e)| one_based_index >= s && one_based_index <= e)
 }
 
-/// Glossarion's default special-file names (`SPECIAL_FILE_KEYWORDS` / `SPECIAL_FILE_EXACT`).
-fn is_default_special_file(name: &str) -> bool {
-    const KEYWORDS: &[&str] = &[
-        "cover", "title", "toc", "copyright", "preface", "nav", "message", "notice", "colophon",
-        "dedication", "epigraph", "foreword", "acknowledgment", "author", "appendix", "bibliography",
-    ];
-    const EXACT: &[&str] = &["cover", "index", "glossary", "glossary_extension", "glossary_unified"];
-    let stem = Path::new(name)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    !stem.is_empty() && (EXACT.contains(&stem.as_str()) || KEYWORDS.iter().any(|k| stem.contains(k)))
-}
-
-/// The number a chapter range is matched against (`_range_allows_chapter`): the spine position with
-/// `use_spine_order` (or for non-EPUB books); otherwise, for EPUBs, the last number in the chapter's
-/// file name (special files count as 0, as the Progress Manager shows them).
-pub fn chapter_range_number(
-    spine_index: i64,
-    source_href: &str,
-    is_epub: bool,
-    use_spine_order: bool,
-) -> usize {
-    if use_spine_order || !is_epub {
-        return (spine_index.max(0) as usize) + 1;
-    }
-    let name = Path::new(source_href)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if is_default_special_file(&name) {
-        return 0;
-    }
-    let mut last: Option<&str> = None;
-    let mut start: Option<usize> = None;
-    for (i, ch) in name.char_indices() {
-        if ch.is_ascii_digit() {
-            start.get_or_insert(i);
-        } else if let Some(s) = start.take() {
-            last = Some(&name[s..i]);
-        }
-    }
-    if let Some(s) = start {
-        last = Some(&name[s..]);
-    }
-    last.and_then(|d| d.parse::<usize>().ok()).unwrap_or(0)
+/// The chapter numbers of a book's run (`chapter_numbers.rs`): file-name numbering with the offset
+/// and 0-based detection, and the number each chapter range is matched against.
+fn book_chapter_numbers(
+    cfg: &ConfigStore,
+    book: &BookRecord,
+    chapters: &[glossarion_core::progress::ChapterProgress],
+) -> crate::chapter_numbers::BookChapterNumbers {
+    let source = PathBuf::from(&book.source_path);
+    crate::chapter_numbers::number_book_chapters(cfg, chapters, book_is_epub(&book.source_path), |c| {
+        read_chapter_source(&source, &c.source_href).unwrap_or_default()
+    })
 }
 
 fn book_is_epub(source_path: &str) -> bool {
@@ -472,6 +437,16 @@ pub struct JobSnapshot {
     pub current: Option<JobInfo>,
     pub queue: Vec<JobInfo>,
     pub history: Vec<JobInfo>,
+}
+
+/// The AI truncation checker's model, keys and request values (the AI image review uses them too).
+struct AiCheckerSetup {
+    model_spec: String,
+    rotators: crate::dispatch::ContextRotators,
+    temperature: f64,
+    max_tokens: u64,
+    reasoning_effort: Option<String>,
+    thinking_budget: Option<u32>,
 }
 
 struct ActiveRun {
@@ -849,6 +824,25 @@ impl JobEngine {
             .to_ascii_lowercase();
         let no_glossary = auto_glossary_mode == "no_glossary";
         let is_single_pass = auto_glossary_mode == "single_pass";
+
+        // The glossary the user loaded for this file, or the one Auto-Mapping finds in a Glossary
+        // folder (manual_glossary_map / append_glossary_auto_load / manual_glossary_path).
+        crate::glossary_files::apply_run_glossary(
+            &self.config,
+            &self.glossary,
+            &self.bus,
+            job_id,
+            &book,
+            &auto_glossary_mode,
+        );
+        // Non-extracting modes fold the book into the unified glossary at the start of the run
+        // (Balanced / Full / Minimal do it inside the extraction).
+        let extraction_merges = !translate_only
+            && !options.skip_glossary_extract
+            && matches!(auto_glossary_mode.as_str(), "minimal" | "balanced" | "full");
+        if !no_glossary && !extraction_merges {
+            crate::glossary_engine::sync_unified_glossary(&self.config, &self.glossary, &self.bus, job_id, &book, "start");
+        }
         let multipass_enabled = !translate_only
             && !options.skip_multipass
             && (self
@@ -880,11 +874,8 @@ impl JobEngine {
             );
             let mut extract_chapters = all_chapters.clone();
             if let Some(ref ranges) = chapter_range_filter {
-                let is_epub = book_is_epub(&book.source_path);
-                let spine_order = crate::tsettings::Settings::new(&self.config).boolean("use_spine_order", false);
-                extract_chapters.retain(|c| {
-                    chapter_in_ranges(chapter_range_number(c.spine_index, &c.source_href, is_epub, spine_order), ranges)
-                });
+                let numbers = book_chapter_numbers(&self.config, &book, &all_chapters);
+                extract_chapters.retain(|c| numbers.in_ranges(c, ranges));
             }
             if let Some(ref keys) = options.chapter_keys {
                 if !keys.is_empty() {
@@ -1138,6 +1129,52 @@ impl JobEngine {
             return Ok(());
         }
 
+        // Output mode Refinement / Audio: the run works on the translated output instead of
+        // translating it again (PySide6 `_process_refinement_or_tts_mode`).
+        match glossarion_core::output_mode::current_output_mode(&self.config).as_str() {
+            "refinement" => {
+                self.bus.log_stage(
+                    job_id,
+                    book_id,
+                    "refine",
+                    "info",
+                    "refinement_output_mode",
+                    "✨ REFINEMENT MODE: using the existing translated HTML files as input.",
+                    None,
+                );
+                self.update_job_phase(job_id, "Refinement");
+                run_multipass_refinement(
+                    &self.config,
+                    &self.glossary,
+                    &self.progress,
+                    &self.providers,
+                    &self.bus,
+                    job_id,
+                    &book,
+                    None,
+                    options.chapter_keys.as_deref(),
+                    options.force_refine,
+                    cancel,
+                    soft_stop,
+                    |done, total, failed| {
+                        let pct = if total > 0 { ((done as f64 / total as f64) * 1000.0).round() / 10.0 } else { 100.0 };
+                        self.update_job_progress(
+                            job_id,
+                            JobProgress { completed: done, total, failed, percent: pct, eta_seconds: None },
+                        );
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            "audio" => {
+                self.update_job_phase(job_id, "Text to Speech");
+                self.run_audio_output_mode(job_id, &book, options, cancel, soft_stop).await;
+                return Ok(());
+            }
+            _ => {}
+        }
+
         // Phase 2 & 3: Metadata + Chapter Translation
         self.update_job_phase(job_id, "Translating");
         self.run_translation_phase(
@@ -1150,6 +1187,12 @@ impl JobEngine {
             soft_stop,
         )
         .await?;
+
+        // Single Pass builds its glossary while translating: it joins the unified glossary at the
+        // end of translation.
+        if is_single_pass {
+            crate::glossary_engine::sync_unified_glossary(&self.config, &self.glossary, &self.bus, job_id, &book, "end");
+        }
 
         if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
             return Ok(());
@@ -1255,6 +1298,114 @@ impl JobEngine {
         }
 
         Ok(())
+    }
+
+    /// The Audio output mode (PySide6 `_process_refinement_or_tts_mode`, `audio`): each translated
+    /// chapter becomes `text_to_speech/<output name>.<ext>`; one already made is kept.
+    async fn run_audio_output_mode(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        options: &PipelineOptions,
+        cancel: &CancellationToken,
+        soft_stop: &Arc<AtomicBool>,
+    ) {
+        use glossarion_extras::tts;
+        let log = |level: &str, msg: String| {
+            self.bus.log_stage(job_id, &book.id, "tts", level, "audio_output_mode", msg, None);
+        };
+        log("info", "🔊 AUDIO / TTS MODE: generating audio from the existing translated HTML files.".into());
+        let out_dir = PathBuf::from(&book.output_folder);
+        let _ = std::fs::create_dir_all(out_dir.join("text_to_speech"));
+        let Ok((_, mut chapters)) = self.progress.list_chapters(&book.id) else {
+            return;
+        };
+        chapters.sort_by_key(|c| c.spine_index);
+        if let Some(keys) = options.chapter_keys.as_ref().filter(|k| !k.is_empty()) {
+            chapters.retain(|c| keys.iter().any(|k| k == &c.key));
+        }
+        let all = self.config.get_all().unwrap_or_default();
+        let retries = self.config.get_u64_any(&["max_retries"], 7).clamp(1, 10) as u32;
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(600))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let total = chapters.len();
+        let (mut processed, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+        for (i, ch) in chapters.iter().enumerate() {
+            if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+                log("info", format!("⏹️ Post-processing stopped before item {}", i + 1));
+                break;
+            }
+            let number = ch.spine_index + 1;
+            let output_file = ch.output_file.trim();
+            let out_path = if output_file.is_empty() { None } else { Some(out_dir.join(output_file)) };
+            match out_path.filter(|p| p.is_file()) {
+                None => {
+                    skipped += 1;
+                    log("info", format!("⬜ Chapter {number}: translated output not found ({output_file})"));
+                }
+                Some(path) => {
+                    let setup = match tts::resolve_setup(&all, i) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            log("error", format!("❌ TTS failed for Chapter {number}: {e}"));
+                            return;
+                        }
+                    };
+                    let target = crate::audio_output::audio_path(&out_dir, output_file, tts::preferred_extension(&setup));
+                    if let Some(existing) = crate::audio_output::existing_audio(&out_dir, output_file, &target) {
+                        skipped += 1;
+                        let rel = existing.strip_prefix(&out_dir).unwrap_or(&existing).to_string_lossy().replace('\\', "/");
+                        log("info", format!("🔊 Chapter {number}: TTS already exists ({rel})"));
+                    } else {
+                        let html = std::fs::read_to_string(&path).unwrap_or_default();
+                        let text = crate::audio_output::html_to_tts_text(&html);
+                        if text.is_empty() {
+                            skipped += 1;
+                            log("info", format!("🔊 Chapter {number}: no readable text found; left as No TTS"));
+                        } else {
+                            match tts::synthesize(&http, &setup, &text, None, None, retries).await {
+                                Ok(audio) => {
+                                    let file = target.with_extension(audio.ext);
+                                    match std::fs::write(&file, &audio.bytes) {
+                                        Ok(()) => {
+                                            processed += 1;
+                                            let rel = file
+                                                .strip_prefix(&out_dir)
+                                                .unwrap_or(&file)
+                                                .to_string_lossy()
+                                                .replace('\\', "/");
+                                            log("info", format!("🔊 TTS Chapter {number}: {rel}"));
+                                        }
+                                        Err(e) => {
+                                            failed += 1;
+                                            log("error", format!("❌ TTS failed for Chapter {number}: {e}"));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    failed += 1;
+                                    log("error", format!("❌ TTS failed for Chapter {number}: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let done = i + 1;
+            self.update_job_progress(
+                job_id,
+                JobProgress {
+                    completed: done,
+                    total,
+                    failed,
+                    percent: ((done as f64 / total.max(1) as f64) * 1000.0).round() / 10.0,
+                    eta_seconds: None,
+                },
+            );
+        }
+        log("info", format!("🔊 Audio done: {processed} made, {skipped} skipped, {failed} failed"));
     }
 
     /// Interactive Images on a book's output folder, then the recompile when
@@ -1365,15 +1516,13 @@ impl JobEngine {
             }
         }
 
+        // File-name chapter numbers (offset, 0-based detection) for the range, the log and the summaries
+        let chapter_numbers = book_chapter_numbers(&self.config, book, &chapters);
         let chapter_range_raw = self.config.get_str("chapter_range").unwrap_or_default();
         if let Some(ref ranges) = parse_chapter_range(&chapter_range_raw) {
             let before = pending.len();
             // `use_spine_order`: spine positions; otherwise the chapter numbers in the file names
-            let is_epub = book_is_epub(&book.source_path);
-            let spine_order = crate::tsettings::Settings::new(&self.config).boolean("use_spine_order", false);
-            pending.retain(|c| {
-                chapter_in_ranges(chapter_range_number(c.spine_index, &c.source_href, is_epub, spine_order), ranges)
-            });
+            pending.retain(|c| chapter_numbers.in_ranges(c, ranges));
             self.bus.log_stage(
                 job_id,
                 book_id,
@@ -1479,10 +1628,8 @@ impl JobEngine {
             .and_then(|v| v.as_f64())
             .or(Some(0.3))
             .map(|f| f as f32);
-        let max_tokens = {
-            let v = self.config.get_u64_any(&["max_output_tokens"], 0);
-            (v > 0).then_some(v as u32)
-        };
+        // Output Token Limit (PySide6 default 128000); a provider that rejects it is retried with its own.
+        let max_tokens = Some(crate::tsettings::max_output_tokens(&self.config));
         let ts = Arc::new(crate::tsettings::TranslateSettings::load(&self.config));
         let batch_enabled = ts.batch_enabled;
         let concurrency = if batch_enabled && !is_single_pass {
@@ -1753,6 +1900,8 @@ impl JobEngine {
                 break;
             }
 
+            // `actual_chapter_num`: the log's and the rolling summary's chapter number
+            let chapter_number = chapter_numbers.actual(&ch);
             let engine = self.clone();
             let cancel = cancel.clone();
             let soft_stop = soft_stop.clone();
@@ -1977,12 +2126,21 @@ impl JobEngine {
                 // Dynamic per-chapter glossary matching (re-reads SQLite LIVE so Single Pass Ch 1 terms feed Ch 2!)
                 let mut prompt = system_prompt.clone();
                 if !no_glossary {
-                    if let Ok(inj) = engine.glossary.format_glossary_prompt(
+                    // The Relations & Gender Tracker's gender for this chapter ("Ignore Rare Gender
+                    // Flips", "Bias"), when the book has a tracker.
+                    let gender_ctx = glossarion_core::gender_tracking::GenderContext::for_chapter(
+                        &engine.config,
+                        &Path::new(&book_clone.output_folder).join("glossary.csv"),
+                        Some((ch.spine_index + 1) as f64),
+                        &ch.source_href,
+                    );
+                    if let Ok(inj) = engine.glossary.format_glossary_prompt_with_genders(
                         &book_id,
                         &raw_html,
                         None,
                         16_000,
                         true,
+                        gender_ctx.as_ref(),
                     ) {
                         if ts.append_glossary && !inj.prompt_block.is_empty() {
                             prompt.push_str(&crate::tsettings::apply_append_glossary_prompt(
@@ -2085,8 +2243,12 @@ impl JobEngine {
                 let src_tokens = count_tokens(&raw_html);
                 let sys_tokens = count_tokens(&prompt);
                 let send_html = chapter_filters.apply(&raw_html);
-                let model_source = extraction.source_for_model(&send_html);
+                let (model_source, heading_origins) = extraction.source_for_model_with_headings(&send_html);
                 let mut chunks = extraction.split_chunks(&model_source, chunk_budget, ts.break_split_count);
+                // which `#` lines of each chunk were HTML headings (Allow AI Markdown Headers off)
+                let chunk_headings: Option<Vec<Vec<bool>>> = heading_origins
+                    .as_ref()
+                    .map(|origins| crate::extraction::chunk_heading_origins(&chunks, origins));
                 // Title tag translation on: the chapter's `<title>` is sent with it (first request)
                 let title_payload = if translate_title_tags {
                     crate::chapter_prep::title_tag_payload(&raw_html)
@@ -2110,7 +2272,7 @@ impl JobEngine {
                     "info",
                     "chapter_start",
                     format!(
-                        "🔄 Processing #{}/{} ({}/{} pending): {} — {} tok across {total_chunks} chunk(s) [File: {}]",
+                        "🔄 Processing Chapter {chapter_number} (#{}/{}, {}/{} pending): {} — {} tok across {total_chunks} chunk(s) [File: {}]",
                         ch.spine_index + 1,
                         total,
                         dispatch_idx + 1,
@@ -2264,6 +2426,10 @@ impl JobEngine {
                         thinking_budget,
                         logit_bias: logit_bias.clone(),
                         assistant_prefill: assistant_prefill.clone(),
+                        // generated pictures / videos (Image / Video output mode) go to the output folder
+                        provider_settings: [("media_output_dir".to_string(), book_clone.output_folder.clone())]
+                            .into_iter()
+                            .collect(),
                         ..Default::default()
                     };
 
@@ -2615,14 +2781,14 @@ impl JobEngine {
                             .iter()
                             .enumerate()
                             .map(|(i, p)| {
-                                let clean_p = extraction.finish_chunk(&response_fixes.clean(p));
+                                let clean_p = extraction.finish_chunk_with_headings(&response_fixes.clean(p), chunk_headings.as_ref().and_then(|c| c.get(i)).map(|v| v.as_slice()));
                                 wrap_chunk_html(&content_hash, i, total_chunks, &clean_p)
                             })
                             .collect::<Vec<_>>()
                             .join("\n")
                     } else {
                         let raw_joined = out_parts.join("\n");
-                        let deart = extraction.finish_chunk(&response_fixes.clean(&raw_joined));
+                        let deart = extraction.finish_chunk_with_headings(&response_fixes.clean(&raw_joined), heading_origins.as_deref());
                         let sanitized = crate::postprocess::sanitize_translated_html_opts(
                             &raw_html,
                             &deart,
@@ -2682,6 +2848,10 @@ impl JobEngine {
                     };
                     if trunc_output != crate::duplicate_retry::FailureOutput::Nothing {
                         let _ = atomic_write(&out_path, &combined);
+                    }
+                    // Glossary Name Check After Translation: the saved chapter (not a failed one)
+                    if truncated_reason.is_none() {
+                        engine.glossary_name_check_chapter(&job_id, &book_id, &out_path, &raw_html, &cancel).await;
                     }
 
                     if write_sdlxliff {
@@ -2743,7 +2913,7 @@ impl JobEngine {
                                     .collect::<Vec<_>>()
                                     .join("\n\n")
                             };
-                            let chapter_label = (ch.spine_index + 1).to_string();
+                            let chapter_label = chapter_number.to_string();
                             let parts = crate::tsettings::build_summary_request(
                                 &ts,
                                 &target_lang,
@@ -2877,9 +3047,235 @@ impl JobEngine {
         for h in handles {
             let _ = h.await;
         }
+        self.glossary_name_check_summary(job_id, book);
         Ok(())
     }
 
+    /// A log for the Glossary Name Check's lines in `stage`.
+    fn name_check_log(&self, job_id: &str, book_id: &str, stage: &'static str) -> impl Fn(String) + Send + Sync + 'static {
+        let (bus, jid, bid) = (self.bus.clone(), job_id.to_string(), book_id.to_string());
+        move |line: String| {
+            let level = if line.starts_with('⚠') { "warn" } else { "info" };
+            bus.log_stage(&jid, &bid, stage, level, "glossary_name_check", line, None);
+        }
+    }
+
+    /// The entries the Glossary Name Check compares a run's output with; `None` when the check is
+    /// off for the run or no glossary entry is in scope.
+    fn name_check_entries(
+        &self,
+        book_id: &str,
+    ) -> Option<(glossarion_qa::glossary_name_check::NameCheckSettings, glossarion_qa::glossary_name_check::NameEntries)> {
+        if !crate::name_check::enabled_for_run(&self.config) {
+            return None;
+        }
+        let settings = crate::name_check::settings(&self.config);
+        let rows = crate::name_check::glossary_rows(&self.glossary, &self.config, book_id);
+        let entries = glossarion_qa::glossary_name_check::build_entries(&rows, &settings.scope);
+        (!entries.is_empty()).then_some((settings, entries))
+    }
+
+    /// Glossary Name Check After Translation (`glossary_name_check`) on one saved chapter: Auto-fix
+    /// rewrites the file when a fixable close spelling replaced the glossary name, Review first only
+    /// logs; the findings go into glossary_name_check/report.html.
+    async fn glossary_name_check_chapter(
+        &self,
+        job_id: &str,
+        book_id: &str,
+        out_path: &Path,
+        source_html: &str,
+        cancel: &CancellationToken,
+    ) {
+        if source_html.trim().is_empty() || !out_path.is_file() {
+            return;
+        }
+        let Some((settings, entries)) = self.name_check_entries(book_id) else { return };
+        let log = self.name_check_log(job_id, book_id, "translate");
+        let ner = crate::name_check::resolve_ner(&self.data_dir, settings.use_ner, 1, &log, cancel, false).await;
+        let path = out_path.to_path_buf();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let source = glossarion_qa::glossary_name_check::html_to_text(source_html);
+        let auto_fix = settings.auto_fix;
+        let checked = tokio::task::spawn_blocking(move || {
+            let tagger = ner.as_deref().map(|t| t as &dyn glossarion_qa::glossary_name_check::NameTagger);
+            glossarion_qa::glossary_name_check::check_and_fix_file(&path, &source, &entries, auto_fix, tagger, true)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match checked {
+            Ok((result, replaced)) => {
+                for line in glossarion_qa::glossary_name_check::chapter_log_lines(&result, auto_fix, replaced) {
+                    log(line);
+                }
+            }
+            Err(e) => log(format!("⚠️ Glossary name check failed for {name}: {e}")),
+        }
+    }
+
+    /// The Glossary Name Check on the translated chapter titles (translated_headers.txt and the
+    /// chapter files they were written into), the TOC labels (TOC.txt) and the book metadata
+    /// (metadata.json) before the book is built.
+    async fn glossary_name_check_titles(&self, job_id: &str, book: &BookRecord, cancel: &CancellationToken) {
+        let Some((settings, entries)) = self.name_check_entries(&book.id) else { return };
+        let log = self.name_check_log(job_id, &book.id, "compile");
+        let ner = crate::name_check::resolve_ner(&self.data_dir, settings.use_ner, 1, &log, cancel, false).await;
+        let folder = PathBuf::from(&book.output_folder);
+        let auto_fix = settings.auto_fix;
+        let checked = tokio::task::spawn_blocking(move || {
+            let tagger = ner.as_deref().map(|t| t as &dyn glossarion_qa::glossary_name_check::NameTagger);
+            glossarion_qa::glossary_name_check::check_and_fix_titles(
+                &folder,
+                &entries,
+                auto_fix,
+                tagger,
+                &glossarion_qa::glossary_name_check::TITLE_FILES,
+                true,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match checked {
+            Ok(results) => {
+                for line in glossarion_qa::glossary_name_check::title_log_lines(&results, auto_fix) {
+                    log(line);
+                }
+            }
+            Err(e) => log(format!(
+                "⚠️ Glossary name check failed for {}: {e}",
+                glossarion_qa::glossary_name_check::TITLE_FILES.join(", ")
+            )),
+        }
+    }
+
+    /// End of a run: one line with the name check's counts and its report.
+    fn glossary_name_check_summary(&self, job_id: &str, book: &BookRecord) {
+        if !crate::name_check::enabled_for_run(&self.config) {
+            return;
+        }
+        if let Some(line) = glossarion_qa::glossary_name_check::summary_line(Path::new(&book.output_folder)) {
+            self.name_check_log(job_id, &book.id, "translate")(line);
+        }
+    }
+
+    /// "Auto Link / Image Tag Repair" (`qa_scanner_settings.auto_repair_image_links`) before a QA
+    /// scan: the pages with a missing, extra or changed image reference (or, with the link target
+    /// check on, a lost or changed link target) get the source page's image references back and
+    /// their pictures back inside the source's links.
+    fn auto_repair_image_links(&self, job_id: &str, book: &BookRecord, inputs: &mut [glossarion_qa::ChapterScanInput]) {
+        use glossarion_qa::image_repair;
+        let log = |line: String| {
+            let level = if line.starts_with('⚠') { "warn" } else { "info" };
+            self.bus.log_stage(job_id, &book.id, "qa", level, "qa_image_repair", line, None);
+        };
+        let links = self.config.get_bool_any(&["qa_scanner_settings.check_link_targets"], false);
+        let flagged: Vec<usize> = inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| !i.source_html.is_empty() && image_repair::page_needs_repair(&i.source_html, &i.translated_html, links))
+            .map(|(n, _)| n)
+            .collect();
+        if flagged.is_empty() {
+            return;
+        }
+        log(format!("🛠️ Auto Link / Image Tag Repair: {} file(s) with image or link issues", flagged.len()));
+        let (mut repaired, mut relinked) = (0, 0);
+        for n in flagged {
+            let input = &mut inputs[n];
+            let name = Path::new(&input.output_file).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            let (html, changes) = image_repair::repair_image_references(&input.translated_html, &input.source_html);
+            for (old, new) in &changes {
+                log(format!("Repaired image reference in {name}: {old} → {new}"));
+            }
+            let (html, pictures) = image_repair::relink_source_pictures(&html, &input.source_html);
+            if pictures > 0 {
+                log(format!("Put {pictures} picture(s) back inside their links in {name}"));
+            }
+            if changes.is_empty() && pictures == 0 {
+                continue;
+            }
+            if let Err(e) = atomic_write(Path::new(&input.output_file), &html) {
+                log(format!("⚠️ Auto Link / Image Tag Repair skipped: {e}"));
+                return;
+            }
+            input.translated_html = html;
+            repaired += usize::from(!changes.is_empty());
+            relinked += usize::from(pictures > 0);
+        }
+        log(format!("🛠️ Repaired image links in {repaired} file(s), pictures back in their links in {relinked} file(s)"));
+    }
+    /// The QA scanner's "Check glossary names" (`qa_scanner_settings.check_glossary_names`): names in
+    /// the output that drifted from the glossary become `glossary_name_variant (...)` (the
+    /// automatic-fix cases) or `glossary_name_mismatch (...)` issues. Runs on a blocking thread.
+    fn qa_glossary_name_check(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        inputs: &[glossarion_qa::ChapterScanInput],
+        report: &mut glossarion_qa::QaScanReport,
+    ) {
+        use glossarion_qa::glossary_name_check as gnc;
+        let log = self.name_check_log(job_id, &book.id, "qa");
+        let settings = crate::name_check::settings(&self.config);
+        let rows = crate::name_check::glossary_rows(&self.glossary, &self.config, &book.id);
+        if rows.is_empty() {
+            log("   ⏭️ Glossary name check: no glossary found for this folder".into());
+            return;
+        }
+        let entries = gnc::build_entries(&rows, &settings.scope);
+        if entries.is_empty() {
+            log("   ⏭️ Glossary name check: no glossary entries match the Emergency Glossary Compliance entry types".into());
+            return;
+        }
+        log(format!(
+            "\n📖 Glossary name check (experimental): {} entries from {}",
+            entries.entries.len(),
+            crate::name_check::layer_names(&rows)
+        ));
+        let cores = crate::name_check::cores();
+        let budget = self.config.get_u64_any(&["ai_hunter_config.ai_hunter_max_workers"], 0) as usize;
+        let ner_workers = gnc::chapter_workers(true, settings.workers, budget, cores);
+        let ner = tokio::runtime::Handle::current().block_on(crate::name_check::resolve_ner(
+            &self.data_dir,
+            settings.use_ner,
+            ner_workers,
+            &log,
+            &CancellationToken::new(),
+            false,
+        ));
+        let workers = gnc::chapter_workers(ner.is_some(), settings.workers, budget, cores);
+        log(format!(
+            "   🔎 Names found with {}",
+            if ner.is_some() {
+                format!("the named-entity model (NER), {workers} chapter(s) at once")
+            } else {
+                "the capitalization heuristic".to_string()
+            }
+        ));
+        let pairs: Vec<(String, String, String)> = inputs
+            .iter()
+            .map(|i| (gnc::html_to_text(&i.source_html), i.translated_html.clone(), i.id.clone()))
+            .collect();
+        let tagger = ner.as_deref().map(|t| t as &dyn gnc::NameTagger);
+        let mut flagged = 0;
+        for (_, result) in gnc::check_pairs(&pairs, &entries, tagger, workers, &|| false) {
+            let known: Vec<String> = report
+                .chapters
+                .iter()
+                .find(|c| c.id == result.output_file)
+                .map(|c| c.issues.clone())
+                .unwrap_or_default();
+            for finding in result.reportable() {
+                let issue = finding.qa_issue();
+                if !known.contains(&issue) {
+                    glossarion_qa::add_chapter_issue(report, &result.output_file, "glossary_name", issue);
+                }
+            }
+            flagged += 1;
+        }
+        log(format!("   ✅ Glossary name check: {flagged} file(s) with names that differ from the glossary"));
+    }
     async fn translate_metadata_inline(
         &self,
         job_id: &str,
@@ -3001,10 +3397,7 @@ impl JobEngine {
                 temperature: Some(
                     crate::tsettings::Settings::new(&self.config).float("translation_temperature", 0.3) as f32,
                 ),
-                max_tokens: {
-                    let v = crate::tsettings::Settings::new(&self.config).int("max_output_tokens", 0);
-                    (v > 0).then_some(v.min(u32::MAX as i64) as u32)
-                },
+                max_tokens: Some(crate::tsettings::max_output_tokens(&self.config)),
                 reasoning_effort: meta_reasoning_effort,
                 thinking_budget: meta_thinking_budget,
                 ..Default::default()
@@ -3232,36 +3625,15 @@ impl JobEngine {
         Ok(())
     }
 
-    /// AI truncation detection of the QA Scanner (`check_ai_truncation_detection`): asks the model
-    /// whether each translated chapter ends prematurely. Requests go through the AI truncation
-    /// key pool, then the QA scan pool, then the primary pool. The prompt is the user's
-    /// `ai_truncation_prompt` setting (default: the Python text from the settings taxonomy).
-    async fn run_ai_truncation_check(
-        &self,
-        job_id: &str,
-        book: &BookRecord,
-        inputs: &[glossarion_qa::ChapterScanInput],
-        report: &mut glossarion_qa::QaScanReport,
-    ) {
+    /// The AI truncation checker's model, keys and request values (`ai_truncation_send_params`):
+    /// its dedicated temperature / token limit or -1 = the global ones, its thinking switch. The
+    /// AI image review uses the same checker.
+    fn ai_truncation_checker_setup(&self) -> AiCheckerSetup {
         let cfg = &self.config;
         let model_spec = cfg
             .get_str_any(&["qa_scanner_settings.ai_truncation_model"])
             .or_else(|| cfg.get_str("model"))
             .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
-        let prompt = cfg
-            .get_str_any(&["qa_scanner_settings.ai_truncation_prompt"])
-            .or_else(|| {
-                glossarion_qa::ai_checks::taxonomy_default("qa_scanner_settings.ai_truncation_prompt")
-                    .and_then(|v| v.as_str().map(String::from))
-            })
-            .unwrap_or_default();
-        let role_user = cfg
-            .get_str("qa_scanner_settings.ai_truncation_prompt_role")
-            .map(|r| r.trim().eq_ignore_ascii_case("user"))
-            .unwrap_or(false);
-        let tail_chars = cfg
-            .get_u64_any(&["qa_scanner_settings.ai_truncation_tail_chars"], 400)
-            .max(1) as usize;
         let dedicated_temp = cfg.get_f64_any(&["qa_scanner_settings.ai_truncation_temperature"], 0.0);
         let temperature = if dedicated_temp < 0.0 {
             cfg.get_f64_any(&["translation_temperature"], 0.3)
@@ -3283,14 +3655,6 @@ impl JobEngine {
         };
         let disable_thinking =
             cfg.get_bool_any(&["qa_scanner_settings.ai_truncation_disable_thinking"], true);
-        let delay = cfg.get_f64_any(&["qa_scanner_settings.ai_truncation_api_call_delay"], -1.0);
-        let delay_max = cfg
-            .get("qa_scanner_settings.ai_truncation_api_call_delay_max")
-            .ok()
-            .flatten()
-            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-            .unwrap_or(0.0);
-
         let mut rotators = build_context_rotators(
             &self.config,
             &self.providers,
@@ -3307,6 +3671,227 @@ impl JobEngine {
         } else {
             resolve_thinking_params(&self.config, &provider_id)
         };
+        AiCheckerSetup { model_spec, rotators, temperature, max_tokens, reasoning_effort, thinking_budget }
+    }
+
+    /// AI image review of the QA Scanner (`check_ai_image_review`, PySide6
+    /// `qa_image_review_core.run_scan_step`): the Interactive Images pictures of the book, one
+    /// request per chapter to the AI truncation checker; a failed picture is redone once.
+    async fn run_ai_image_review(&self, job_id: &str, book: &BookRecord) {
+        use crate::image_review as review;
+        let log = |level: &str, msg: String| {
+            self.bus.log_stage(job_id, &book.id, "qa", level, "qa_ai_image_review", msg, None);
+        };
+        let settings = review::review_settings(&self.config);
+        if !settings.enabled {
+            return;
+        }
+        let out_dir = PathBuf::from(&book.output_folder);
+        if !crate::interactive_images::progress_path(&out_dir).is_file() {
+            log("info", "   ℹ️ AI image review: this folder has no Interactive Images; nothing to review".into());
+            return;
+        }
+        log("info", "🖼 Running AI image review of the Interactive Images pictures...".into());
+        let chapters = review::pending_pictures(&out_dir, false);
+        if chapters.is_empty() {
+            log("info", "   ℹ️ AI image review: no pictures to review in this folder".into());
+            log("info", "   ✅ AI image review complete: 0 checked, 0 QA failed, 0 redone, 0 redo failed".into());
+            return;
+        }
+        let AiCheckerSetup { model_spec, rotators, temperature, max_tokens, reasoning_effort, thinking_budget } =
+            self.ai_truncation_checker_setup();
+        // the token limit stays at 1000 or more for the several-picture reply
+        let max_tokens = max_tokens.max(1000);
+        let cfg_map = self.config.get_all().unwrap_or_default();
+        let ii_settings = crate::interactive_images::Settings::from_map(&cfg_map);
+        let entries: Vec<crate::interactive_images::GEntry> = self
+            .glossary
+            .list(&book.id)
+            .unwrap_or_default()
+            .iter()
+            .map(crate::interactive_images::GEntry::from_term)
+            .collect();
+        let cancel = self.state.lock().ok().and_then(|g| g.0.as_ref().map(|r| r.cancel.clone())).unwrap_or_default();
+        let (mut checked, mut failed_n, mut redone, mut redo_failed) = (0usize, 0usize, 0usize, 0usize);
+        let mut stopped = false;
+        let fix_log = |level: &str, msg: String| log(level, format!("   {msg}"));
+        for (key, pictures) in chapters {
+            if cancel.is_cancelled() {
+                stopped = true;
+                break;
+            }
+            let request = match review::build_request(&out_dir, &ii_settings, &entries, &settings, &key, &pictures) {
+                Ok(r) => r,
+                Err(e) => {
+                    log("warn", format!("   ⚠️ AI image review of {key} failed: {e}"));
+                    continue;
+                }
+            };
+            log(
+                "info",
+                format!("   🖼 AI image review: {key} ({} picture(s), {} reference image(s))", pictures.len(), request.references),
+            );
+            let req = CompletionRequest {
+                model: model_spec.clone(),
+                messages: vec![ChatMessage { role: "user".into(), content: request.text.clone() }],
+                images: request
+                    .images
+                    .iter()
+                    .map(|(mime, data)| glossarion_providers::ImageAttachment {
+                        mime: mime.clone(),
+                        data_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data),
+                    })
+                    .collect(),
+                temperature: Some(temperature as f32),
+                max_tokens: Some(max_tokens.min(u32::MAX as u64) as u32),
+                reasoning_effort: reasoning_effort.clone(),
+                thinking_budget,
+                ..Default::default()
+            };
+            let reply = match dispatch_completion(DispatchContext {
+                config: &self.config,
+                providers: &self.providers,
+                rotators: &rotators,
+                default_model_spec: &model_spec,
+                base_req: &req,
+                max_retries: 3,
+                cancel: &cancel,
+                bus: Some(&self.bus),
+                job_id,
+                book_id: &book.id,
+                stage: "qa",
+                tag: "qa_ai_image_review",
+                chapter_key: &key,
+                allow_streaming: false,
+                check_refusals: false,
+                retry_truncated: false,
+            })
+            .await
+            {
+                Ok(res) => res.response.text,
+                Err(e) => {
+                    if cancel.is_cancelled() {
+                        stopped = true;
+                        break;
+                    }
+                    log("warn", format!("   ⚠️ AI image review of {key} failed: {e}"));
+                    continue;
+                }
+            };
+            let files: Vec<String> = pictures.iter().map(|p| p.file()).collect();
+            let verdicts = review::parse_verdicts(&reply, &files);
+            let mut recorded = Vec::new();
+            let mut failed = Vec::new();
+            for picture in &pictures {
+                let Some(verdict) = verdicts.get(&picture.file()) else {
+                    log("warn", format!("   ⚠️ AI image review: no verdict for {}", picture.file()));
+                    continue;
+                };
+                checked += 1;
+                if verdict.passed {
+                    recorded.push((picture.clone(), review::PASSED, Vec::new()));
+                } else {
+                    failed_n += 1;
+                    log("warn", format!("   ❌ {}: QA failed — {}", picture.file(), verdict.issues.join("; ")));
+                    failed.push((picture.clone(), verdict.issues.clone()));
+                    recorded.push((picture.clone(), review::FAILED, verdict.issues.clone()));
+                }
+            }
+            if !recorded.is_empty() {
+                if let Err(e) = review::record_results(&out_dir, &recorded) {
+                    log("warn", format!("   ⚠️ AI image review: the progress could not be saved: {e}"));
+                }
+            }
+            if failed.is_empty() || !settings.redo {
+                continue;
+            }
+            let mut outcomes = Vec::new();
+            for (picture, issues) in failed {
+                if cancel.is_cancelled() {
+                    stopped = true;
+                    break;
+                }
+                let fixed = crate::interactive_images::fix_image(
+                    &self.config,
+                    &self.providers,
+                    &out_dir,
+                    &picture.file(),
+                    &review::redo_text(&settings, &picture, &issues),
+                    &cancel,
+                    &fix_log,
+                )
+                .await;
+                if fixed.stopped {
+                    // the picture is unchanged and keeps its QA failed verdict
+                    stopped = true;
+                    break;
+                }
+                if fixed.ok {
+                    redone += 1;
+                    log("info", format!("   ✅ {}: redone", picture.file()));
+                    outcomes.push((picture, review::FIXED, issues));
+                } else {
+                    redo_failed += 1;
+                    let note = if fixed.error.is_empty() { "the redo was stopped".to_string() } else { fixed.error };
+                    let mut all = issues;
+                    all.push(format!("redo failed: {note}"));
+                    outcomes.push((picture, review::REDO_FAILED, all));
+                }
+            }
+            if !outcomes.is_empty() {
+                if let Err(e) = review::record_results(&out_dir, &outcomes) {
+                    log("warn", format!("   ⚠️ AI image review: the progress could not be saved: {e}"));
+                }
+            }
+            if stopped {
+                break;
+            }
+        }
+        log(
+            "info",
+            format!(
+                "   {}: {checked} checked, {failed_n} QA failed, {redone} redone, {redo_failed} redo failed",
+                if stopped { "⛔ AI image review stopped" } else { "✅ AI image review complete" }
+            ),
+        );
+    }
+
+    /// AI truncation detection of the QA Scanner (`check_ai_truncation_detection`): asks the model
+    /// whether each translated chapter ends prematurely. Requests go through the AI truncation
+    /// key pool, then the QA scan pool, then the primary pool. The prompt is the user's
+    /// `ai_truncation_prompt` setting (default: the Python text from the settings taxonomy).
+    async fn run_ai_truncation_check(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        inputs: &[glossarion_qa::ChapterScanInput],
+        report: &mut glossarion_qa::QaScanReport,
+    ) {
+        let cfg = &self.config;
+        let AiCheckerSetup { model_spec, rotators, temperature, max_tokens, reasoning_effort, thinking_budget } =
+            self.ai_truncation_checker_setup();
+        let prompt = cfg
+            .get_str_any(&["qa_scanner_settings.ai_truncation_prompt"])
+            .or_else(|| {
+                glossarion_qa::ai_checks::taxonomy_default("qa_scanner_settings.ai_truncation_prompt")
+                    .and_then(|v| v.as_str().map(String::from))
+            })
+            .unwrap_or_default();
+        let role_user = cfg
+            .get_str("qa_scanner_settings.ai_truncation_prompt_role")
+            .map(|r| r.trim().eq_ignore_ascii_case("user"))
+            .unwrap_or(false);
+        let tail_chars = cfg
+            .get_u64_any(&["qa_scanner_settings.ai_truncation_tail_chars"], 400)
+            .max(1) as usize;
+        let delay = cfg.get_f64_any(&["qa_scanner_settings.ai_truncation_api_call_delay"], -1.0);
+        let delay_max = cfg
+            .get("qa_scanner_settings.ai_truncation_api_call_delay_max")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+            .unwrap_or(0.0);
+
         let cancel = CancellationToken::new();
         self.bus.log_stage(
             job_id,
@@ -3533,6 +4118,7 @@ impl JobEngine {
         if source_lc.ends_with(".txt") || source_lc.ends_with(".pdf") {
             opts.file_checks.text_file_mode = true;
         }
+        let epub_source = source_lc.ends_with(".epub");
         let eng = self.clone();
         let b = book.clone();
         let jid = job_id.to_string();
@@ -3564,6 +4150,14 @@ impl JobEngine {
                     translated_html,
                 });
             }
+            // Auto Link / Image Tag Repair: the pages this scan would flag for images / link targets
+            if eng.config.get_bool_any(&["qa_scanner_settings.auto_repair_image_links"], false)
+                && opts.file_checks.check_missing_images
+                && !opts.file_checks.text_file_mode
+                && epub_source
+            {
+                eng.auto_repair_image_links(&jid, &b, &mut scan_inputs);
+            }
             let mut terms = eng.glossary.list(&b.id).unwrap_or_default();
             if terms.is_empty() {
                 terms = eng.glossary.list("global").unwrap_or_default();
@@ -3589,6 +4183,13 @@ impl JobEngine {
                     &scan_inputs,
                     &mut report,
                 ));
+            }
+            if eng.config.get_bool_any(&["qa_scanner_settings.check_glossary_names"], false) {
+                eng.qa_glossary_name_check(&jid, &b, &scan_inputs, &mut report);
+            }
+            // AI image review of the Interactive Images pictures (the AI truncation checker's keys)
+            if eng.config.get_bool_any(&[crate::image_review::ENABLED_KEY], false) {
+                tokio::runtime::Handle::current().block_on(eng.run_ai_image_review(&jid, &b));
             }
             if opts.cache.show_stats {
                 // `cache_show_stats`: the caches' hit / miss counts after the scan.
@@ -3908,6 +4509,11 @@ impl JobEngine {
                 );
             }
             self.update_job_phase(job_id, "Compiling Output");
+        }
+
+        // Glossary name check: the translated titles, TOC labels and metadata before they go into the book
+        if !glossarion_core::book_formats::is_cue_book_ext(&src_ext) && !matches!(src_ext.as_str(), "txt" | "md") && !cancel.is_cancelled() {
+            self.glossary_name_check_titles(job_id, book, cancel).await;
         }
 
         // "Download Remote Image URLs": HTTP/HTTPS images of the translated chapters become local PNGs
@@ -4532,6 +5138,86 @@ impl JobEngine {
         Ok(info)
     }
 
+    /// Parallel EPUB Glossary: extract the glossary of `book_id` (the raw EPUB's book) from the
+    /// wrapped raw / translated pairs (`chapters`, see `parallel_epub::write_pair_documents`) with the
+    /// pair's system prompt.
+    pub fn submit_parallel_epub_glossary_job(
+        &self,
+        book_id_or_path: String,
+        chapters: Vec<glossarion_core::progress::ChapterProgress>,
+        system_prompt: String,
+    ) -> Result<JobInfo> {
+        let book = self
+            .db
+            .get_book(&book_id_or_path)?
+            .ok_or_else(|| anyhow!("Book not found: {book_id_or_path}"))?;
+        let job_id = Uuid::new_v4().to_string();
+        let info = JobInfo {
+            id: job_id.clone(),
+            kind: "glossary".into(),
+            state: "running".into(),
+            phase: "Extracting Glossary (Parallel EPUB)".into(),
+            inputs: vec![book.source_path.clone()],
+            progress: JobProgress {
+                completed: 0,
+                total: chapters.len(),
+                failed: 0,
+                percent: 0.0,
+                eta_seconds: None,
+            },
+            started: Utc::now().timestamp_millis() as f64 / 1000.0,
+            finished: None,
+            error: None,
+            outputs: Vec::new(),
+            question: None,
+        };
+        let (cancel, soft_stop, _) = self.register_run(info.clone())?;
+        let engine = self.clone();
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            // The pair prompt always goes through the Balanced/Full builder (PySide6 puts it in
+            // GLOSSARY_SYSTEM_PROMPT for extract_glossary_from_epub.build_prompt), so Minimal runs
+            // as Balanced: no Minimal builder, no smart filter cutting up the wrapped pair files.
+            let mode = crate::parallel_epub::extraction_mode(
+                glossarion_core::glossary_rules::auto_glossary_mode(&engine.config).as_deref(),
+            );
+            let res = crate::glossary_engine::run_glossary_extraction_with_prompt(
+                &engine.config,
+                &engine.glossary,
+                &engine.providers,
+                &engine.bus,
+                &jid,
+                &book,
+                &chapters,
+                &mode,
+                Some(system_prompt.as_str()),
+                &cancel,
+                &soft_stop,
+                |done, total| {
+                    let pct = if total > 0 {
+                        ((done as f64 / total as f64) * 1000.0).round() / 10.0
+                    } else {
+                        100.0
+                    };
+                    engine.update_job_progress(
+                        &jid,
+                        JobProgress {
+                            completed: done,
+                            total,
+                            failed: 0,
+                            percent: pct,
+                            eta_seconds: None,
+                        },
+                    );
+                },
+            )
+            .await
+            .map(|_| ());
+            engine.finish_job(&job_id, res);
+        });
+        Ok(info)
+    }
+
     pub fn submit_qa_scan(&self, book_id_or_path: String, mode_str: String) -> Result<JobInfo> {
         let book = self
             .db
@@ -4702,6 +5388,281 @@ impl JobEngine {
         Ok(info)
     }
 
+    /// The book review generator (`review_generator.py`, `review_dialog.py`). `inputs` are the selected
+    /// books in their order. Volume Mode (`review_volume_mode`) reviews them as one book; otherwise
+    /// `all` reviews each one ("Review all Files"), else only the first ("Start Review").
+    pub fn submit_review_job(&self, inputs: Vec<String>, all: bool) -> Result<JobInfo> {
+        let mut books: Vec<BookRecord> = Vec::new();
+        for input in &inputs {
+            let book = self
+                .db
+                .get_book(input)?
+                .ok_or_else(|| anyhow!("Book not found: {input}"))?;
+            if !books.iter().any(|b| b.id == book.id) {
+                books.push(book);
+            }
+        }
+        if books.is_empty() {
+            return Err(anyhow!("No file selected to review"));
+        }
+        let settings = crate::review::ReviewSettings::from_config(&self.config);
+        let rules = crate::review::SpecialFileRules::from_config(&self.config);
+        // _on_generate_all: Volume Mode (or a single input) runs the one review of Start Review
+        let each = !settings.volume_mode && all && books.len() > 1;
+        if !settings.volume_mode && !each {
+            books.truncate(1);
+        }
+        let total = if each { books.len() } else { 1 };
+        let job_id = Uuid::new_v4().to_string();
+        let info = JobInfo {
+            id: job_id.clone(),
+            kind: "review".into(),
+            state: "running".into(),
+            phase: if settings.volume_mode { "Generating Volume Review" } else { "Generating Review" }.into(),
+            inputs: books.iter().map(|b| b.source_path.clone()).collect(),
+            progress: JobProgress {
+                completed: 0,
+                total,
+                failed: 0,
+                percent: 0.0,
+                eta_seconds: None,
+            },
+            started: Utc::now().timestamp_millis() as f64 / 1000.0,
+            finished: None,
+            error: None,
+            outputs: Vec::new(),
+            question: None,
+        };
+        let (cancel, soft_stop, _) = self.register_run(info.clone())?;
+        let engine = self.clone();
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            let res = engine
+                .run_review_inline(&jid, books, settings, rules, each, cancel, soft_stop)
+                .await;
+            engine.finish_job(&jid, res);
+        });
+        Ok(info)
+    }
+
+    /// One review request through the Translation key pool (PySide6's review client:
+    /// `create_client_with_multi_key_support(..., context='review')`).
+    fn review_sender(
+        &self,
+        rotators: crate::dispatch::ContextRotators,
+        model_spec: String,
+        base_req: CompletionRequest,
+        cancel: CancellationToken,
+        job_id: String,
+        book_id: String,
+    ) -> impl Fn(String, String) -> futures::future::BoxFuture<'static, Result<crate::review::ReviewReply>>
+           + Send
+           + Sync
+           + 'static {
+        let engine = self.clone();
+        move |system: String, user: String| {
+            let engine = engine.clone();
+            let rotators = rotators.clone();
+            let model_spec = model_spec.clone();
+            let cancel = cancel.clone();
+            let job_id = job_id.clone();
+            let book_id = book_id.clone();
+            let mut req = base_req.clone();
+            req.system_prompt = system;
+            req.messages = vec![ChatMessage { role: "user".into(), content: user }];
+            let fut: futures::future::BoxFuture<'static, Result<crate::review::ReviewReply>> = Box::pin(async move {
+                let res = dispatch_completion(DispatchContext {
+                    config: &engine.config,
+                    providers: &engine.providers,
+                    rotators: &rotators,
+                    default_model_spec: &model_spec,
+                    base_req: &req,
+                    max_retries: 2,
+                    cancel: &cancel,
+                    bus: Some(&engine.bus),
+                    job_id: &job_id,
+                    book_id: &book_id,
+                    stage: "review",
+                    tag: "review",
+                    chapter_key: "review",
+                    allow_streaming: true,
+                    check_refusals: false,
+                    retry_truncated: false,
+                })
+                .await?;
+                Ok(crate::review::ReviewReply {
+                    text: res.response.text,
+                    finish_reason: res.response.finish_reason.unwrap_or_else(|| "stop".into()),
+                    elapsed_secs: res.elapsed_secs,
+                })
+            });
+            fut
+        }
+    }
+
+    fn review_log(&self, job_id: &str, book_id: &str, text: String) {
+        let level = if text.contains('❌') {
+            "error"
+        } else if text.contains('⚠') {
+            "warn"
+        } else {
+            "info"
+        };
+        self.bus.log_stage(job_id, book_id, "review", level, "review", text, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_review_inline(
+        &self,
+        job_id: &str,
+        books: Vec<BookRecord>,
+        settings: crate::review::ReviewSettings,
+        rules: crate::review::SpecialFileRules,
+        each: bool,
+        cancel: CancellationToken,
+        soft_stop: Arc<AtomicBool>,
+    ) -> Result<()> {
+        use crate::review::{review_log_prefix, review_paths_for, run_review, ReviewIo};
+        use futures::StreamExt;
+
+        let model_spec = self
+            .config
+            .get_str("model")
+            .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
+        let rotators = build_context_rotators(&self.config, &self.providers, KeyContext::Translation, &model_spec);
+        let provider_id = {
+            let reg = self.providers.lock().unwrap();
+            reg.resolve_model(&model_spec).0.id.clone()
+        };
+        let (reasoning_effort, thinking_budget) = resolve_thinking_params(&self.config, &provider_id);
+        let base_req = CompletionRequest {
+            model: model_spec.clone(),
+            temperature: Some(settings.temperature as f32),
+            max_tokens: {
+                let v = crate::tsettings::Settings::new(&self.config).int("max_output_tokens", 0);
+                (v > 0).then_some(v.min(u32::MAX as i64) as u32)
+            },
+            reasoning_effort,
+            thinking_budget,
+            ..Default::default()
+        };
+        let pool_keys = (rotators.primary_pool_name == "multi").then(|| rotators.primary.len());
+        let stopped = {
+            let cancel = cancel.clone();
+            let soft = soft_stop.clone();
+            move || cancel.is_cancelled() || soft.load(Ordering::SeqCst)
+        };
+        let total = if each { books.len() } else { 1 };
+        let progress = |done: usize, failed: usize| {
+            self.update_job_progress(
+                job_id,
+                JobProgress {
+                    completed: done,
+                    total,
+                    failed,
+                    percent: if total > 0 { done as f64 / total as f64 * 100.0 } else { 100.0 },
+                    eta_seconds: None,
+                },
+            )
+        };
+
+        if !each {
+            // Start Review / Start Volume Review: one review of the first book, or of every volume
+            let book_id = books[0].id.clone();
+            let paths: Vec<PathBuf> = books.iter().map(|b| PathBuf::from(&b.source_path)).collect();
+            let folders: Vec<PathBuf> = books.iter().map(|b| PathBuf::from(&b.output_folder)).collect();
+            let out_paths = review_paths_for(&folders, settings.volume_mode);
+            let send = self.review_sender(
+                rotators.clone(),
+                model_spec.clone(),
+                base_req.clone(),
+                cancel.clone(),
+                job_id.to_string(),
+                book_id.clone(),
+            );
+            let log = |m: String| self.review_log(job_id, &book_id, review_log_prefix(&m));
+            let io = ReviewIo { send: &send, log: &log, stopped: &stopped, model: model_spec.clone(), pool_keys };
+            let result = run_review(&paths, &rules, &settings, settings.chunk_workers(), &out_paths, &io).await;
+            return match result {
+                Some(_) => {
+                    for p in &out_paths {
+                        self.push_job_output(job_id, p.to_string_lossy().into_owned());
+                    }
+                    progress(1, 0);
+                    Ok(())
+                }
+                None if stopped() => Ok(()),
+                None => {
+                    progress(0, 1);
+                    Err(anyhow!("No review was generated (see the log)"))
+                }
+            };
+        }
+
+        // Review all Files (run_all_reviews): one review per book, batch size at a time
+        let sep = "═".repeat(50);
+        let workers = settings.batch_size.min(total).max(1);
+        if workers > 1 {
+            self.review_log(job_id, "", format!("🔄 Running {workers} reviews in parallel...\n"));
+        }
+        let run_one = |idx: usize, book: BookRecord| {
+            let (send, sep, model_spec) = (
+                self.review_sender(
+                    rotators.clone(),
+                    model_spec.clone(),
+                    base_req.clone(),
+                    cancel.clone(),
+                    job_id.to_string(),
+                    book.id.clone(),
+                ),
+                sep.clone(),
+                model_spec.clone(),
+            );
+            let (settings, rules, stopped) = (&settings, &rules, &stopped);
+            async move {
+                let path = PathBuf::from(&book.source_path);
+                let basename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.review_log(job_id, &book.id, format!("\n{sep}\n📖 [{}/{total}] {basename}\n{sep}", idx + 1));
+                if stopped() {
+                    self.review_log(job_id, &book.id, format!("⏹️ Skipped (stopped): {basename}"));
+                    return (idx, None, Vec::new());
+                }
+                let out_paths = review_paths_for(&[PathBuf::from(&book.output_folder)], false);
+                let log = |m: String| self.review_log(job_id, &book.id, format!("[{basename}] {m}"));
+                let io = ReviewIo { send: &send, log: &log, stopped, model: model_spec, pool_keys };
+                let result = run_review(&[path.clone()], rules, settings, settings.batch_size, &out_paths, &io).await;
+                self.review_log(job_id, &book.id, format!("✅ Done: {basename}"));
+                (idx, result, out_paths)
+            }
+        };
+        let mut completed = 0usize;
+        let mut errors = 0usize;
+        {
+            let mut stream = futures::stream::iter(books.into_iter().enumerate().map(|(i, b)| run_one(i, b)))
+                .buffer_unordered(workers);
+            while let Some((_idx, result, out_paths)) = stream.next().await {
+                completed += 1;
+                if result.is_some() {
+                    for p in &out_paths {
+                        self.push_job_output(job_id, p.to_string_lossy().into_owned());
+                    }
+                } else if !stopped() {
+                    errors += 1;
+                }
+                progress(completed, errors);
+                if stopped() {
+                    break;
+                }
+            }
+        }
+        self.review_log(
+            job_id,
+            "",
+            format!("\n{sep}\n📊 Finished: {completed}/{total} reviews ({errors} errors)\n{sep}"),
+        );
+        Ok(())
+    }
+
     pub fn submit_translate_headers_job(
         &self,
         book_id_or_path: String,
@@ -4870,10 +5831,7 @@ impl JobEngine {
                     .and_then(|v| v.as_f64())
                     .or(Some(0.3))
                     .map(|f| f as f32);
-                let max_tok = {
-                    let v = engine.config.get_u64_any(&["max_output_tokens"], 0);
-                    (v > 0).then_some(v as u32)
-                };
+                let max_tok = Some(crate::tsettings::max_output_tokens(&engine.config));
                 let mut items = Vec::new();
                 for ch in &pending {
                     if let Ok(raw) =
@@ -4975,6 +5933,7 @@ impl JobEngine {
                         let sanitized = crate::postprocess::sanitize_translated_html(&raw, tr);
                         let out_path = Path::new(&book.output_folder).join(&ch.output_file);
                         let _ = atomic_write(&out_path, &sanitized);
+                        engine.glossary_name_check_chapter(&jid, &book.id, &out_path, &raw, &cancel).await;
                         let _ = engine.progress.mark_status(
                             &book.id,
                             &ch.key,
@@ -4996,6 +5955,7 @@ impl JobEngine {
                     ),
                     None,
                 );
+                engine.glossary_name_check_summary(&jid, &book);
                 Ok(())
             }
             .await;
@@ -5038,6 +5998,7 @@ impl JobEngine {
             data_dir: self.data_dir.as_path(),
             models: &models,
             settings: &settings,
+            ram_gate: None,
         };
         let source = PathBuf::from(&book.source_path);
         let href = chapter_href.to_string();
@@ -5089,7 +6050,7 @@ impl JobEngine {
             .flatten()
             .map(|b| b.id)
             .unwrap_or_else(|| "global".to_string());
-        let models = crate::manga_pipeline::load_models(&self.data_dir, &settings);
+        let (models, _reused) = crate::manga_pipeline::models_for_job(&self.data_dir, &settings);
         (settings, model_spec, rotators, book_id, models)
     }
 
@@ -5134,23 +6095,29 @@ impl JobEngine {
         tokio::spawn(async move {
             let res: Result<()> = async {
                 let (settings, model_spec, rotators, book_id, models) = engine.manga_context(&folder);
+                let log = |level: &str, cat: &str, text: String| {
+                    if crate::manga_pipeline::log_passes(settings.concise_logs, level, &text) {
+                        engine.bus.log_stage(&jid, &book_id, "translate", level, cat, text, None);
+                    }
+                };
                 for note in &models.notes {
-                    engine.bus.log_stage(&jid, &book_id, "translate", "warn", "manga_models", format!("⚠️ {note}"), None);
+                    log("warn", "manga_models", format!("⚠️ {note}"));
                 }
                 let python_only = crate::manga_settings::changed_python_only_settings(&engine.config);
                 if !python_only.is_empty() {
-                    engine.bus.log_stage(
-                        &jid,
-                        &book_id,
-                        "translate",
+                    log(
                         "info",
                         "manga_python_only",
                         format!(
                             "ℹ️ These manga settings only apply to the Python app and are ignored here: {}",
                             python_only.join(", ")
                         ),
-                        None,
                     );
+                }
+                // Advanced > RAM cap: baseline now, hard mode's Job Object limit
+                let mut ram_gate = crate::manga_ram::RamGate::from_settings(&settings);
+                if let Some(warning) = ram_gate.as_mut().and_then(|g| g.init()) {
+                    log("warn", "manga_ram", warning);
                 }
                 let pages_root = pages
                     .first()
@@ -5158,66 +6125,135 @@ impl JobEngine {
                     .unwrap_or_else(|| Path::new(&folder));
                 let out_dir = pages_root.join("translated");
                 std::fs::create_dir_all(&out_dir)?;
-                let env = crate::manga_pipeline::PageEnv {
-                    config: &engine.config,
-                    providers: &engine.providers,
-                    rotators: &rotators,
-                    bus: &engine.bus,
-                    cancel: &cancel,
-                    glossary: &engine.glossary,
-                    job_id: &jid,
-                    book_id: &book_id,
-                    model_spec: &model_spec,
-                    data_dir: engine.data_dir.as_path(),
-                    models: &models,
-                    settings: &settings,
-                };
 
-                let mut failed_pages = 0usize;
-                for (idx, page) in pages.iter().enumerate() {
-                    if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
-                        break;
+                // Parallel panel translation: panel_max_workers pages at once (one when off or for a
+                // single page), each worker with its own local inpainter; page starts staggered by
+                // panel_start_stagger_ms (manga_runner's ThreadPoolExecutor loop)
+                let workers = if settings.parallel_panel_translation && pages.len() > 1 {
+                    settings.panel_max_workers.clamp(1, pages.len())
+                } else {
+                    1
+                };
+                let worker_models: Vec<tokio::sync::OnceCell<crate::manga_vision::MangaModels>> =
+                    (0..workers).map(|_| tokio::sync::OnceCell::new()).collect();
+                let _ = worker_models[0].set(models.clone());
+                let extra_inpainter = |data_dir: PathBuf, s: crate::manga_settings::MangaSettings| async move {
+                    tokio::task::spawn_blocking(move || crate::manga_pipeline::load_extra_inpainter(&data_dir, &s))
+                        .await
+                        .ok()
+                        .flatten()
+                };
+                if workers > 1 && models.inpainter.is_some() && settings.preload_local_inpainting_for_panels {
+                    log("info", "manga_models", format!("🧰 Preloading {workers} local inpainting instance(s) for panel workers..."));
+                    let t0 = std::time::Instant::now();
+                    let loads = (1..workers).map(|_| extra_inpainter(engine.data_dir.as_path().to_path_buf(), settings.clone()));
+                    for (slot, inp) in futures::future::join_all(loads).await.into_iter().enumerate() {
+                        let mut m = models.clone();
+                        m.inpainter = inp.or_else(|| models.inpainter.clone());
+                        let _ = worker_models[slot + 1].set(m);
                     }
-                    let name = page.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    engine.bus.log_stage(&jid, &book_id, "translate", "info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, pages.len()), None);
-                    let page_out = page.parent().map(|d| d.join("translated")).unwrap_or_else(|| out_dir.clone());
-                    match crate::manga_pipeline::translate_page(&env, page, &page_out).await {
-                        Ok(outcome) => {
-                            let parsed = outcome.translation;
-                            let _ = crate::manga::save_page_translation(
-                                page,
-                                &parsed.text,
-                                if parsed.bubbles.is_empty() { None } else { Some(&parsed.bubbles) },
-                            );
-                            if let Some(img) = &outcome.output_image {
-                                engine.push_job_output(&jid, img.to_string_lossy().into_owned());
-                            }
-                            engine.bus.log_stage(
-                                &jid,
-                                &book_id,
-                                "translate",
-                                "info",
-                                "manga_done",
-                                format!(
-                                    "✅ [{}/{}] {name} translated ({} bubbles{})",
-                                    idx + 1,
-                                    pages.len(),
-                                    parsed.bubbles.len(),
-                                    if outcome.output_image.is_some() { ", image saved" } else { ", no text found" }
-                                ),
-                                None,
-                            );
-                        }
-                        Err(e) => {
-                            failed_pages += 1;
-                            engine.bus.log_stage(&jid, &book_id, "translate", "error", "manga_error", format!("❌ {name} failed: {e}"), None);
-                        }
-                    }
-                    let done = idx + 1;
-                    let pct = (done as f64 / pages.len().max(1) as f64) * 100.0;
-                    engine.update_job_progress(&jid, JobProgress { completed: done, total: pages.len(), failed: failed_pages, percent: pct, eta_seconds: None });
+                    log("info", "manga_models", format!("⏱️ Local inpainting preload finished in {:.2}s", t0.elapsed().as_secs_f64()));
                 }
-                let combined = crate::manga::build_manga_html_export(&pages);
+                let free_slots = std::sync::Mutex::new((0..workers).rev().collect::<Vec<usize>>());
+                let completed = std::sync::atomic::AtomicUsize::new(0);
+                let failed_pages = std::sync::atomic::AtomicUsize::new(0);
+                let stagger = std::time::Duration::from_millis(settings.panel_start_stagger_ms);
+                let started = tokio::time::Instant::now();
+                let total = pages.len();
+                let run_page = |(idx, page): (usize, PathBuf)| {
+                    let engine = &engine;
+                    let (settings, models, worker_models, free_slots) = (&settings, &models, &worker_models, &free_slots);
+                    let (completed, failed_pages, log, rotators, book_id, model_spec, jid, cancel, soft_stop, out_dir) =
+                        (&completed, &failed_pages, &log, &rotators, &book_id, &model_spec, &jid, &cancel, &soft_stop, &out_dir);
+                    let ram_gate = ram_gate.as_ref();
+                    async move {
+                        if workers > 1 && idx > 0 && !stagger.is_zero() {
+                            tokio::time::sleep_until(started + stagger * idx as u32).await;
+                        }
+                        if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let slot = free_slots.lock().map(|mut f| f.pop().unwrap_or(0)).unwrap_or(0);
+                        let page_models = worker_models[slot]
+                            .get_or_init(|| async {
+                                // lazy: this worker loads its own inpainter on its first page
+                                let mut m = models.clone();
+                                if m.inpainter.is_some() {
+                                    if let Some(inp) = extra_inpainter(engine.data_dir.as_path().to_path_buf(), settings.clone()).await {
+                                        m.inpainter = Some(inp);
+                                    }
+                                }
+                                m
+                            })
+                            .await;
+                        let env = crate::manga_pipeline::PageEnv {
+                            config: &engine.config,
+                            providers: &engine.providers,
+                            rotators,
+                            bus: &engine.bus,
+                            cancel,
+                            glossary: &engine.glossary,
+                            job_id: jid,
+                            book_id,
+                            model_spec,
+                            data_dir: engine.data_dir.as_path(),
+                            models: page_models,
+                            settings,
+                            ram_gate,
+                        };
+                        let name = page.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                        log("info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, total));
+                        let page_out = page.parent().map(|d| d.join("translated")).unwrap_or_else(|| out_dir.clone());
+                        let result = crate::manga_pipeline::translate_page(&env, &page, &page_out).await;
+                        if let Ok(mut f) = free_slots.lock() {
+                            f.push(slot);
+                        }
+                        match result {
+                            Ok(outcome) => {
+                                let parsed = outcome.translation;
+                                let _ = crate::manga::save_page_translation(
+                                    &page,
+                                    &parsed.text,
+                                    if parsed.bubbles.is_empty() { None } else { Some(&parsed.bubbles) },
+                                );
+                                if let Some(img) = &outcome.output_image {
+                                    engine.push_job_output(jid, img.to_string_lossy().into_owned());
+                                }
+                                log(
+                                    "info",
+                                    "manga_done",
+                                    format!(
+                                        "✅ [{}/{}] {name} translated ({} bubbles{})",
+                                        idx + 1,
+                                        total,
+                                        parsed.bubbles.len(),
+                                        if outcome.output_image.is_some() { ", image saved" } else { ", no text found" }
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                failed_pages.fetch_add(1, Ordering::SeqCst);
+                                log("error", "manga_error", format!("❌ {name} failed: {e}"));
+                            }
+                        }
+                        let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
+                        let pct = (done as f64 / total.max(1) as f64) * 100.0;
+                        engine.update_job_progress(
+                            jid,
+                            JobProgress { completed: done, total, failed: failed_pages.load(Ordering::SeqCst), percent: pct, eta_seconds: None },
+                        );
+                    }
+                };
+                use futures::StreamExt;
+                futures::stream::iter(pages.iter().cloned().enumerate())
+                    .map(run_page)
+                    .buffer_unordered(workers)
+                    .collect::<Vec<()>>()
+                    .await;
+                drop(worker_models);
+                if crate::manga_pipeline::release_models(&settings) {
+                    log("info", "manga_models", "🧹 Unloaded manga models after translation".into());
+                }                let combined = crate::manga::build_manga_html_export(&pages);
                 let html_path = out_dir.join("manga_translation.html");
                 let _ = atomic_write(&html_path, combined);
                 engine.push_job_output(&jid, html_path.to_string_lossy().into_owned());
@@ -5238,6 +6274,10 @@ impl JobEngine {
     ) -> Result<crate::manga::MangaPageTranslation> {
         let (settings, model_spec, rotators, book_id, models) = self.manga_context(folder_hint);
         let cancel = CancellationToken::new();
+        let mut ram_gate = crate::manga_ram::RamGate::from_settings(&settings);
+        if let Some(g) = ram_gate.as_mut() {
+            g.init();
+        }
         let out_dir = page_path
             .parent()
             .map(|p| p.join("translated"))
@@ -5255,8 +6295,11 @@ impl JobEngine {
             data_dir: self.data_dir.as_path(),
             models: &models,
             settings: &settings,
+            ram_gate: ram_gate.as_ref(),
         };
-        let outcome = crate::manga_pipeline::translate_page(&env, page_path, &out_dir).await?;
+        let outcome = crate::manga_pipeline::translate_page(&env, page_path, &out_dir).await;
+        crate::manga_pipeline::release_models(&settings);
+        let outcome = outcome?;
         let parsed = outcome.translation;
         crate::manga::save_page_translation(
             page_path,
@@ -5300,6 +6343,11 @@ impl JobEngine {
         let jid = job_id.clone();
         tokio::spawn(async move {
             let res: Result<()> = async {
+                // Output mode Image (image translation on): the game's image assets only (PySide6
+                // `rpgmaker_job`, `translate_game_images`).
+                if engine.config.get_bool_any(&["enable_image_translation"], false) {
+                    return engine.run_rpgmaker_images(&jid, &folder, &cancel, &soft_stop).await;
+                }
                 let model_spec = engine.config.get_str("model").unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
                 let rotators = build_context_rotators(
                     &engine.config,
@@ -5319,9 +6367,13 @@ impl JobEngine {
                 )
                 .replace("{language}", &language);
                 let temperature = engine.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
-                let max_out = engine.config.get_u64_any(&["max_output_tokens"], 8192) as usize;
-                let compression = engine.config.get_f64_any(&["compression_factor"], 1.0).max(0.1);
-                let budget = ((max_out as f64 / compression) as usize).clamp(500, 60_000);
+                // `rpgmaker_job`: the Output Token Limit (default 128000) on every request, chunks of
+                // max(500, (limit - 200) / compression factor) tokens (factor 3.0 when not positive).
+                let max_out = crate::tsettings::max_output_tokens(&engine.config) as usize;
+                let compression = Some(engine.config.get_f64_any(&["compression_factor"], 3.0))
+                    .filter(|f| *f > 0.0)
+                    .unwrap_or(3.0);
+                let budget = (((max_out as f64 - 200.0) / compression) as usize).max(500);
                 let glossary_book = engine
                     .db
                     .get_book(&folder)
@@ -5429,6 +6481,282 @@ impl JobEngine {
             engine.finish_job(&job_id, res);
         });
         Ok(info)
+    }
+
+    /// RPG Maker MV / MZ image assets (PySide6 `translate_game_images`): find the images of the
+    /// scanned `img/` folders, ask the model which hold text (`gtool_filter_user_prompt` as the
+    /// system prompt, `gtool_scan_user_prompt` as the user text, cached), then have the image model
+    /// redraw each with its text translated and write it back into the game (encrypted again when
+    /// the original was), keeping a backup of the original.
+    async fn run_rpgmaker_images(
+        &self,
+        job_id: &str,
+        folder: &str,
+        cancel: &CancellationToken,
+        soft_stop: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        use crate::rpg_images as rpg;
+        use futures::StreamExt;
+        let log = |level: &str, msg: String| {
+            self.bus.log_stage(job_id, "", "translate", level, "rpg_images", msg, None);
+        };
+        let game_dir = rpg::game_dir_of(Path::new(folder));
+        if rpg::img_root(&game_dir).is_none() {
+            log("error", "⚠️ Image translation is only supported for MV/MZ games".into());
+            return Ok(());
+        }
+        log("info", "🖼️ Output mode: Image — translating game image assets only".into());
+        let data_dir = [game_dir.join("www").join("data"), game_dir.join("data")]
+            .into_iter()
+            .find(|p| p.is_dir())
+            .unwrap_or_else(|| game_dir.join("data"));
+        let key = rpg::encryption_key(&data_dir);
+        let cfg = &self.config;
+        let use_batch = cfg.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
+        let workers = if use_batch { cfg.get_u64_any(&["batch_size"], 5).max(1) as usize } else { 1 };
+        if use_batch {
+            log("info", format!("⚡ Batch mode: {workers} parallel workers"));
+        }
+        log("info", "🖼️ Image mode: scanning game images for text...".into());
+        if let Some(k) = &key {
+            log("info", format!("🔑 Decrypting with key: {}...", k.chars().take(8).collect::<String>()));
+        }
+        let (images, errors) = rpg::discover(&game_dir, key.as_deref());
+        for (rel, e) in errors {
+            log("warn", format!("   ⚠️ Could not read {rel}: {e}"));
+        }
+        let (scan_dirs, _) = rpg::image_settings(&game_dir);
+        log("info", format!("📷 Found {} images in {}", images.len(), scan_dirs.join(", ")));
+        if images.is_empty() {
+            log("info", "ℹ️ No translatable images found — skipping image phase".into());
+            return Ok(());
+        }
+
+        let model_spec = cfg.get_str("model").unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
+        let language = cfg.get_str("output_language").unwrap_or_else(|| "English".into());
+        let temperature = cfg.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+        let rotators = build_context_rotators(cfg, &self.providers, KeyContext::Translation, &model_spec);
+
+        // 1. Which images hold text (YES / NO), cached in image_scan_cache.json
+        let filter_system = cfg
+            .get_str("gtool_filter_user_prompt")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| rpg::DEFAULT_FILTER_SYSTEM_PROMPT.to_string());
+        let filter_user = cfg.get_str("gtool_scan_user_prompt").unwrap_or_default();
+        let mut cache = rpg::load_scan_cache(&game_dir);
+        let mut with_text: Vec<rpg::GameImage> = Vec::new();
+        let mut uncached: Vec<rpg::GameImage> = Vec::new();
+        for image in images.iter().cloned() {
+            match cache.get(&image.relative_path).and_then(|v| v.as_bool()) {
+                Some(true) => with_text.push(image),
+                Some(false) => {}
+                None => uncached.push(image),
+            }
+        }
+        if uncached.is_empty() {
+            log("info", format!("🤖 All {} images cached — {} have text", images.len(), with_text.len()));
+        } else {
+            log(
+                "info",
+                format!(
+                    "🔍 Scanning {} uncached images ({} cached) with {workers} worker(s)...",
+                    uncached.len(),
+                    images.len() - uncached.len()
+                ),
+            );
+            let scans: Vec<_> = uncached
+                .iter()
+                .map(|image| {
+                    let req = CompletionRequest {
+                        model: model_spec.clone(),
+                        system_prompt: filter_system.clone(),
+                        messages: vec![ChatMessage { role: "user".into(), content: filter_user.clone() }],
+                        images: vec![glossarion_providers::ImageAttachment {
+                            mime: crate::interactive_images::sniff_ext(&image.data)
+                                .map(|e| if e == "jpg" { "image/jpeg".to_string() } else { format!("image/{e}") })
+                                .unwrap_or_else(|_| "image/png".into()),
+                            data_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &image.data),
+                        }],
+                        temperature: Some(temperature),
+                        // a vision scan: an image model answers in text here
+                        provider_settings: [("force_vision".to_string(), "1".to_string())].into_iter().collect(),
+                        ..Default::default()
+                    };
+                    let rotators = &rotators;
+                    let model_spec = &model_spec;
+                    async move {
+                        let res = dispatch_completion(DispatchContext {
+                            config: cfg,
+                            providers: &self.providers,
+                            rotators,
+                            default_model_spec: model_spec,
+                            base_req: &req,
+                            max_retries: 3,
+                            cancel,
+                            bus: Some(&self.bus),
+                            job_id,
+                            book_id: "",
+                            stage: "translate",
+                            tag: "image_scan",
+                            chapter_key: &image.relative_path,
+                            allow_streaming: false,
+                            check_refusals: false,
+                            retry_truncated: false,
+                        })
+                        .await;
+                        (image, res.map(|r| rpg::filter_says_text(&r.response.text)))
+                    }
+                })
+                .collect();
+            let results: Vec<_> = futures::stream::iter(scans).buffer_unordered(workers).collect().await;
+            for (image, verdict) in results {
+                let has_text = match verdict {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if cancel.is_cancelled() || e.to_string().to_ascii_lowercase().contains("cancel") {
+                            continue;
+                        }
+                        // a failed check counts as text: a false positive is better than a miss
+                        log("warn", format!("   Warning: Vision check failed for {}: {e}", image.relative_path));
+                        true
+                    }
+                };
+                cache.insert(image.relative_path.clone(), Value::Bool(has_text));
+                if has_text {
+                    with_text.push(image.clone());
+                }
+            }
+            let _ = rpg::save_scan_cache(&game_dir, &cache);
+            log("info", format!("Detected text in {} of {} images", with_text.len(), images.len()));
+        }
+        if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+            log("info", "⏹️ Image scan stopped by user".into());
+            return Ok(());
+        }
+        if with_text.is_empty() {
+            log("info", "ℹ️ No images with detectable text — skipping image phase".into());
+            return Ok(());
+        }
+        let pending: Vec<rpg::GameImage> =
+            with_text.into_iter().filter(|i| !rpg::already_translated(&game_dir, i)).collect();
+        if pending.is_empty() {
+            log("info", "✅ All text images already translated".into());
+            return Ok(());
+        }
+        log("info", format!("🎨 Translating {} image(s) with {workers} worker(s)...", pending.len()));
+
+        // 2. The image model redraws each with its text translated
+        let profile_prompt = glossarion_core::profiles::list_profiles(cfg)
+            .ok()
+            .and_then(|v| v.items.into_iter().find(|i| i.name == "RPGMaker_GTool_Image").map(|i| i.content))
+            .filter(|p| !p.trim().is_empty());
+        let system = match profile_prompt {
+            Some(p) => p.replace("{target_lang}", &language),
+            None => rpg::default_image_system_prompt(&language),
+        };
+        let user_text = rpg::image_user_text(&language);
+        let translated_dir = rpg::gtool_dir(&game_dir).join("translated_images");
+        let _ = std::fs::create_dir_all(&translated_dir);
+        let total = pending.len();
+        let jobs: Vec<_> = pending
+            .iter()
+            .enumerate()
+            .map(|(i, image)| {
+                let system = &system;
+                let user_text = &user_text;
+                let translated_dir = &translated_dir;
+                let model_spec = &model_spec;
+                let game_dir = &game_dir;
+                async move {
+                    let rel = &image.relative_path;
+                    log("info", format!("🎨 [{}/{total}] Translating: {rel}", i + 1));
+                    match rpg::backup(game_dir, image) {
+                        Ok(true) => log("info", format!("   💾 Backed up: {rel}")),
+                        Ok(false) => {}
+                        Err(e) => log("warn", format!("   ⚠️ Failed to backup {rel}: {e}")),
+                    }
+                    let expected = rpg::translated_path(game_dir, image);
+                    if let Some(p) = expected.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    if let Ok(bytes) = std::fs::read(&expected) {
+                        if !bytes.is_empty() {
+                            log("info", format!("   ♻️ Using cached translation: {}", expected.display()));
+                            return (image, Ok(bytes));
+                        }
+                    }
+                    let mime = crate::interactive_images::sniff_ext(&image.data)
+                        .map(|e| if e == "jpg" { "image/jpeg".to_string() } else { format!("image/{e}") })
+                        .unwrap_or_else(|_| "image/png".into());
+                    let job = crate::interactive_images::ImageJob {
+                        prompt: user_text.clone(),
+                        images: vec![(mime, image.data.clone())],
+                        aspect: String::new(),
+                    };
+                    let generated = crate::interactive_images::generate_image(
+                        cfg,
+                        &self.providers,
+                        KeyContext::Translation,
+                        model_spec,
+                        system,
+                        &job,
+                        "1K",
+                        temperature,
+                        translated_dir,
+                        cancel,
+                        Some(&self.bus),
+                        job_id,
+                        rel,
+                    )
+                    .await
+                    .map(|(bytes, _)| bytes);
+                    if let Ok(bytes) = &generated {
+                        let _ = std::fs::write(&expected, bytes);
+                        log("info", format!("   📥 Generated image: {}", expected.display()));
+                    }
+                    (image, generated)
+                }
+            })
+            .collect();
+        let mut stream = futures::stream::iter(jobs).buffer_unordered(workers);
+        let mut translated = 0usize;
+        let mut done = 0usize;
+        while let Some((image, generated)) = stream.next().await {
+            done += 1;
+            if cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst) {
+                log("info", "⏹️ Image translation stopped by user".into());
+                break;
+            }
+            let rel = &image.relative_path;
+            match generated.and_then(|bytes| rpg::fit_to_original(&image.data, &bytes)) {
+                Ok(png) => match rpg::inject(image, &png, key.as_deref()).and_then(|_| rpg::record_progress(&game_dir, image, "translated")) {
+                    Ok(()) => {
+                        translated += 1;
+                        log("info", format!("   ✅ {rel}: translated and injected"));
+                    }
+                    Err(e) => log("error", format!("   ❌ Image {rel} failed: {e}")),
+                },
+                Err(e) => {
+                    log("warn", format!("   ⚠️ {rel}: no image returned from AI — skipped"));
+                    log("warn", format!("   📝 Response was: {}", e.to_string().chars().take(200).collect::<String>()));
+                    let _ = rpg::record_progress(&game_dir, image, "skipped");
+                }
+            }
+            self.update_job_progress(
+                job_id,
+                JobProgress {
+                    completed: done,
+                    total,
+                    failed: done - translated,
+                    percent: (done as f64 / total.max(1) as f64) * 100.0,
+                    eta_seconds: None,
+                },
+            );
+        }
+        log("info", format!("✅ Image translation complete: {translated} images processed"));
+        log("info", format!("📁 Translated images saved to: {}", translated_dir.display()));
+        log("info", format!("📁 Backups: {}", rpg::gtool_dir(&game_dir).join("originals_backup").display()));
+        Ok(())
     }
 
     fn finish_job(&self, job_id: &str, result: Result<()>) {
@@ -5572,17 +6900,5 @@ mod tests {
         let wrapped = "Here is the translated metadata:\n{\"title\": \"Sanatorium Love\", \"description\": \"\", \"subjects\": []}\nHope this helps!";
         let v2 = parse_metadata_json_response(wrapped).expect("should parse embedded JSON");
         assert_eq!(v2["title"], "Sanatorium Love");
-    }
-
-    #[test]
-    fn range_numbers_follow_use_spine_order() {
-        // file-name numbers by default for EPUBs; special files count as 0
-        assert_eq!(crate::runner::chapter_range_number(4, "OEBPS/Text/ch0012.xhtml", true, false), 12);
-        assert_eq!(crate::runner::chapter_range_number(0, "OEBPS/Text/cover.xhtml", true, false), 0);
-        assert_eq!(crate::runner::chapter_range_number(2, "OEBPS/Text/part2_chapter_07.html", true, false), 7);
-        assert_eq!(crate::runner::chapter_range_number(3, "OEBPS/Text/nonumber.xhtml", true, false), 0);
-        // spine positions with use_spine_order, and for other formats
-        assert_eq!(crate::runner::chapter_range_number(4, "OEBPS/Text/ch0012.xhtml", true, true), 5);
-        assert_eq!(crate::runner::chapter_range_number(4, "chapter_12", false, false), 5);
     }
 }

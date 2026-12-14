@@ -21,10 +21,44 @@ pub struct GlossaryTerm {
     pub occurrences: i64,
     #[serde(default)]
     pub first_chapter: String,
+    /// The values of the custom columns (`custom_glossary_fields`) other than description (`note`),
+    /// by column name.
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
 }
 
 fn default_one() -> i64 {
     1
+}
+
+/// A custom column map as stored (`extra_json`): blank values left out.
+fn extra_to_json(extra: &BTreeMap<String, String>) -> String {
+    let kept: BTreeMap<&str, &str> = extra
+        .iter()
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect();
+    serde_json::to_string(&kept).unwrap_or_else(|_| "{}".into())
+}
+
+fn extra_from_json(raw: &str) -> BTreeMap<String, String> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+/// The custom column values of an existing entry with the new entry's values filled in where the
+/// existing one has none (a merge keeps what is there, as for gender and description).
+fn merged_extra(existing: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = existing.clone();
+    for (k, v) in new {
+        if v.trim().is_empty() {
+            continue;
+        }
+        let slot = out.entry(k.clone()).or_default();
+        if slot.trim().is_empty() {
+            *slot = v.trim().to_string();
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -41,6 +75,9 @@ pub struct NewGlossaryTerm {
     pub note: String,
     #[serde(default = "default_true")]
     pub auto_inject: bool,
+    /// The values of the custom columns other than description, by column name.
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
 }
 
 fn default_category() -> String {
@@ -273,6 +310,7 @@ fn strip_fences_and_thinking(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Push one parsed entry; false when it is not a usable entry (counted in `skipped`).
 fn validate_and_push(
     out: &mut Vec<NewGlossaryTerm>,
     skipped: &mut usize,
@@ -282,17 +320,17 @@ fn validate_and_push(
     gender: &str,
     note: &str,
     aliases: Vec<String>,
-) {
+) -> bool {
     let src = source.trim().trim_matches('"').trim();
     let tr = translation.trim().trim_matches('"').trim();
     if src.is_empty() || tr.is_empty() {
         *skipped += 1;
-        return;
+        return false;
     }
     // Reject 1-char Latin noise (keep single-char CJK if non-ASCII)
     if src.chars().count() < 2 && src.is_ascii() {
         *skipped += 1;
-        return;
+        return false;
     }
     // Skip header rows echoed by the LLM
     let src_lc = src.to_ascii_lowercase();
@@ -301,12 +339,12 @@ fn validate_and_push(
         "source" | "raw_name" | "original" | "term" | "type" | "raw"
     ) {
         *skipped += 1;
-        return;
+        return false;
     }
     // Skip identical non-Latin entries (untranslated echo)
     if src == tr && src.chars().any(is_cjk_char) {
         *skipped += 1;
-        return;
+        return false;
     }
     let cat = {
         let c = category.trim();
@@ -324,13 +362,91 @@ fn validate_and_push(
         aliases,
         note: note.trim().to_string(),
         auto_inject: true,
+        extra: Default::default(),
     });
+    true
+}
+
+fn is_description_field(field: &str) -> bool {
+    field.trim().eq_ignore_ascii_case("description")
+}
+
+/// One row of cells: `rest` holds the cells after the gender column, one per custom column
+/// (`fields`); the description column is the entry's note, the others its custom column values.
+#[allow(clippy::too_many_arguments)]
+fn push_row(
+    out: &mut Vec<NewGlossaryTerm>,
+    skipped: &mut usize,
+    source: &str,
+    translation: &str,
+    category: &str,
+    gender: &str,
+    rest: &[&str],
+    fields: &[String],
+) {
+    let mut note = "";
+    let mut extra = BTreeMap::new();
+    for (i, field) in fields.iter().enumerate() {
+        let value = rest.get(i).copied().unwrap_or("").trim().trim_matches('"').trim();
+        if is_description_field(field) {
+            note = value;
+        } else if !value.is_empty() {
+            extra.insert(field.clone(), value.to_string());
+        }
+    }
+    if validate_and_push(out, skipped, source, translation, category, gender, note, vec![]) {
+        if let Some(last) = out.last_mut() {
+            last.extra = extra;
+        }
+    }
+}
+
+/// A token-efficient line's trailing `(power: x, rank: y)` of custom column values: the text before it
+/// and the values, when every part names one of `fields`.
+fn split_custom_parenthetical(text: &str, fields: &[String]) -> (String, BTreeMap<String, String>) {
+    let trimmed = text.trim_end();
+    let none = (text.to_string(), BTreeMap::new());
+    if !trimmed.ends_with(')') || fields.iter().all(|f| is_description_field(f)) {
+        return none;
+    }
+    let Some(open) = trimmed.rfind(" (") else {
+        return none;
+    };
+    let inner = &trimmed[open + 2..trimmed.len() - 1];
+    let mut extra = BTreeMap::new();
+    for part in inner.split(", ") {
+        let Some((key, value)) = part.split_once(": ") else {
+            return none;
+        };
+        let Some(field) = fields
+            .iter()
+            .find(|f| !is_description_field(f) && f.trim().eq_ignore_ascii_case(key.trim()))
+        else {
+            return none;
+        };
+        extra.insert(field.clone(), value.trim().to_string());
+    }
+    (trimmed[..open].to_string(), extra)
+}
+
+fn json_field_value(obj: &serde_json::Map<String, serde_json::Value>, field: &str) -> String {
+    let value = obj.get(field).or_else(|| {
+        obj.iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(field.trim()))
+            .map(|(_, v)| v)
+    });
+    match value {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    }
 }
 
 fn extract_json_term(
     item: &serde_json::Value,
     out: &mut Vec<NewGlossaryTerm>,
     skipped: &mut usize,
+    fields: &[String],
 ) {
     let Some(obj) = item.as_object() else {
         *skipped += 1;
@@ -373,16 +489,30 @@ fn extract_json_term(
                 .collect()
         })
         .unwrap_or_default();
-    validate_and_push(
+    let note = match (note, fields.iter().find(|f| is_description_field(f))) {
+        ("", Some(desc)) => json_field_value(obj, desc),
+        (n, _) => n.to_string(),
+    };
+    if validate_and_push(
         out,
         skipped,
         source,
         translation,
         category,
         gender,
-        note,
+        &note,
         aliases,
-    );
+    ) {
+        let extra: BTreeMap<String, String> = fields
+            .iter()
+            .filter(|f| !is_description_field(f))
+            .map(|f| (f.clone(), json_field_value(obj, f)))
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
+        if let Some(last) = out.last_mut() {
+            last.extra = extra;
+        }
+    }
 }
 
 fn strip_trailing_json_commas(s: &str) -> String {
@@ -441,7 +571,15 @@ fn extract_balanced_json_objects(s: &str) -> Vec<&str> {
 /// JSON array, wrapped JSON (`entries`/`glossary`/`terms`/`characters`/`data`),
 /// JSONL / truncated JSON object recovery,
 /// `\x1F` Unit Separator rows, TSV, CSV, and `source => translation` / `* raw = trans` bullets.
+/// The cells after gender are read as PySide6's default custom columns (description).
 pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
+    parse_extraction_response_for(raw, &["description".to_string()])
+}
+
+/// [`parse_extraction_response`] for a request that asked for the custom columns `fields`
+/// (`custom_glossary_fields`, in the prompt's order): the cells after gender are those columns in
+/// order, description the entry's note and the others its custom column values.
+pub fn parse_extraction_response_for(raw: &str, fields: &[String]) -> ParsedGlossaryResponse {
     let cleaned = strip_fences_and_thinking(raw);
     let mut result = ParsedGlossaryResponse::default();
     if cleaned.is_empty() {
@@ -465,7 +603,7 @@ pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
         if let Ok(serde_json::Value::Array(arr)) = parsed_arr {
             result.format = "json_array".into();
             for item in &arr {
-                extract_json_term(item, &mut result.terms, &mut result.skipped);
+                extract_json_term(item, &mut result.terms, &mut result.skipped, fields);
             }
             if !result.terms.is_empty() || arr.is_empty() {
                 return result;
@@ -495,7 +633,7 @@ pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
                 if let Some(arr) = val.get(wrapper).and_then(|v| v.as_array()) {
                     result.format = format!("json_wrapped:{wrapper}");
                     for item in arr {
-                        extract_json_term(item, &mut result.terms, &mut result.skipped);
+                        extract_json_term(item, &mut result.terms, &mut result.skipped, fields);
                     }
                     return result;
                 }
@@ -506,7 +644,7 @@ pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
                 || val.get("original").is_some()
             {
                 result.format = "json_object".into();
-                extract_json_term(&val, &mut result.terms, &mut result.skipped);
+                extract_json_term(&val, &mut result.terms, &mut result.skipped, fields);
                 return result;
             }
         }
@@ -534,14 +672,14 @@ pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
                 ] {
                     if let Some(arr) = val.get(wrapper).and_then(|v| v.as_array()) {
                         for item in arr {
-                            extract_json_term(item, &mut recovered, &mut rec_skipped);
+                            extract_json_term(item, &mut recovered, &mut rec_skipped, fields);
                         }
                         found_wrapped = true;
                         break;
                     }
                 }
                 if !found_wrapped {
-                    extract_json_term(&val, &mut recovered, &mut rec_skipped);
+                    extract_json_term(&val, &mut recovered, &mut rec_skipped, fields);
                 }
             }
         }
@@ -560,15 +698,15 @@ pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
         for line in normalized.lines() {
             let parts: Vec<&str> = line.split('\u{001F}').map(str::trim).collect();
             if parts.len() >= 3 {
-                validate_and_push(
+                push_row(
                     &mut result.terms,
                     &mut result.skipped,
                     parts[1],
                     parts[2],
                     parts[0],
                     parts.get(3).copied().unwrap_or(""),
-                    parts.get(4).copied().unwrap_or(""),
-                    vec![],
+                    parts.get(4..).unwrap_or(&[]),
+                    fields,
                 );
             } else if parts.len() == 2 {
                 validate_and_push(
@@ -606,6 +744,7 @@ pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
             .or_else(|| t.strip_prefix("• "))
             .unwrap_or(t);
         if let Some((lhs, rhs)) = body.split_once("=>").or_else(|| body.split_once(" = ")) {
+            let (rhs, extra) = split_custom_parenthetical(rhs, fields);
             let mut tr = rhs.trim().to_string();
             let mut gender = String::new();
             let mut note = String::new();
@@ -621,7 +760,7 @@ pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
                     tr = format!("{}{}", tr[..bs].trim(), tr[bs + be + 1..].trim());
                 }
             }
-            validate_and_push(
+            if validate_and_push(
                 &mut result.terms,
                 &mut result.skipped,
                 lhs,
@@ -630,7 +769,11 @@ pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
                 &gender,
                 &note,
                 vec![],
-            );
+            ) {
+                if let Some(last) = result.terms.last_mut() {
+                    last.extra = extra;
+                }
+            }
             bullet_hits += 1;
         }
     }
@@ -717,27 +860,28 @@ pub fn parse_extraction_response(raw: &str) -> ParsedGlossaryResponse {
                 && !c0.is_empty()
                 && c0.len() <= 24
                 && c1.chars().any(is_cjk_char));
+            let rest: Vec<&str> = rec.iter().skip(4).collect();
             if c0_is_cat {
-                validate_and_push(
+                push_row(
                     &mut csv_terms,
                     &mut csv_skipped,
                     c1,
                     c2,
                     c0,
                     rec.get(3).unwrap_or(""),
-                    rec.get(4).unwrap_or(""),
-                    vec![],
+                    &rest,
+                    fields,
                 );
             } else {
-                validate_and_push(
+                push_row(
                     &mut csv_terms,
                     &mut csv_skipped,
                     c0,
                     c1,
                     c2,
                     rec.get(3).unwrap_or(""),
-                    rec.get(4).unwrap_or(""),
-                    vec![],
+                    &rest,
+                    fields,
                 );
             }
         } else if rec.len() == 2 {
@@ -835,54 +979,28 @@ pub struct GlossaryRefinementProgress {
 
 const NO_ALIASES: &[String] = &[];
 
-/// "Enable Automatic Backups Before Modifications" (`glossary_auto_backup`, default on): copy the
-/// book's `glossary.json` to `Backups/glossary_<operation>_<YYYYMMDD_HHMMSS>.json` before an
-/// editor operation changes it, keeping the newest `glossary_max_backups` (50) automatic ones.
+/// "Enable Automatic Backups Before Modifications" (`glossary_auto_backup`, default on): before an
+/// editor operation changes the book's glossary, write its entries to
+/// `Backups/glossary_<operation>_<YYYYMMDD_HHMMSS>.json` next to the book's `glossary.csv`, keeping
+/// the newest `glossary_max_backups` automatic ones (`glossary_files::create_glossary_backup`).
 /// Returns the backup written, if any.
 pub fn auto_backup_glossary_file(
-    cfg: &crate::config::ConfigStore,
+    store: &GlossaryStore,
+    book_id: &str,
     output_folder: &Path,
     operation: &str,
 ) -> Option<std::path::PathBuf> {
-    if !cfg.get_bool_any(&["glossary_auto_backup"], true) {
-        return None;
+    let terms = store.list(book_id).ok()?;
+    let data = crate::glossary_files::entries_data(&terms);
+    match crate::glossary_files::create_glossary_backup(
+        &store.settings(),
+        &output_folder.join("glossary.csv"),
+        &data,
+        operation,
+    ) {
+        Ok(crate::glossary_files::BackupOutcome::Written(path, _)) => Some(path),
+        _ => None,
     }
-    let src = output_folder.join("glossary.json");
-    let data = std::fs::read(&src).ok().filter(|d| !d.is_empty())?;
-    let dir = output_folder.join("Backups");
-    std::fs::create_dir_all(&dir).ok()?;
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let path = dir.join(format!("glossary_{operation}_{stamp}.json"));
-    std::fs::write(&path, data).ok()?;
-    let limit = cfg.get_u64_any(&["glossary_max_backups"], 50) as usize;
-    if limit > 0 {
-        // Automatic backups only (a manual one is `glossary_manual_<stamp>.json`), oldest first by
-        // the time in the name.
-        let mut autos: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.flatten()
-                    .filter_map(|e| {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        let rest = name.strip_prefix("glossary_")?.strip_suffix(".json")?;
-                        if rest.len() < 16 || !rest.is_char_boundary(rest.len() - 16) {
-                            return None;
-                        }
-                        let (op, ts) = rest.split_at(rest.len() - 16);
-                        if op.is_empty() || op == "manual" || !ts.starts_with('_') {
-                            return None;
-                        }
-                        Some((ts.to_string(), e.path()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        autos.sort();
-        while autos.len() > limit {
-            let (_, old) = autos.remove(0);
-            let _ = std::fs::remove_file(old);
-        }
-    }
-    Some(path)
 }
 
 /// The glossary extension file's entries (CSV / JSON, or a TXT / MD list), cached by path and
@@ -900,6 +1018,17 @@ pub fn load_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
             return terms.clone();
         }
     }
+    let terms = read_extension_terms(path);
+    cache
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), (stamp, terms.clone()));
+    terms
+}
+
+/// [`load_extension_terms`] without the cache: for a file rewritten within one timestamp tick
+/// (the unified glossary), where a cached copy could be stale.
+pub fn read_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -927,12 +1056,9 @@ pub fn load_extension_terms(path: &Path) -> Vec<GlossaryTerm> {
             auto_inject: t.auto_inject,
             occurrences: 1,
             first_chapter: String::new(),
+            extra: t.extra,
         })
         .collect();
-    cache
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), (stamp, terms.clone()));
     terms
 }
 
@@ -1104,12 +1230,25 @@ impl GlossaryStore {
         crate::config::ConfigStore::new(self.db.clone())
     }
 
+    /// Every book that has glossary entries (the unified glossary's inputs).
+    pub fn book_ids(&self) -> Result<Vec<String>> {
+        self.db.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT book_id FROM glossary_terms ORDER BY book_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn list(&self, book_id: &str) -> Result<Vec<GlossaryTerm>> {
         self.db.with_conn(|c| {
             let mut stmt = c.prepare(
                 r#"
                 SELECT id, book_id, source, translation, category, gender, aliases_json,
-                       note, auto_inject, occurrences, first_chapter
+                       note, auto_inject, occurrences, first_chapter, extra_json
                 FROM glossary_terms
                 WHERE book_id = ?1
                 ORDER BY id ASC
@@ -1131,6 +1270,7 @@ impl GlossaryStore {
                     auto_inject: auto_inject != 0,
                     occurrences: r.get(9).unwrap_or(1),
                     first_chapter: r.get(10).unwrap_or_default(),
+                    extra: extra_from_json(&r.get::<_, String>(11).unwrap_or_default()),
                 })
             })?;
             let mut out = Vec::new();
@@ -1158,9 +1298,9 @@ impl GlossaryStore {
                 r#"
                 INSERT INTO glossary_terms (
                     book_id, source, translation, category, gender, aliases_json,
-                    note, auto_inject, occurrences, first_chapter, updated_at
+                    note, auto_inject, occurrences, first_chapter, updated_at, extra_json
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)
                 "#,
                 params![
                     book_id,
@@ -1173,6 +1313,7 @@ impl GlossaryStore {
                     if term.auto_inject { 1 } else { 0 },
                     chapter_ref,
                     now,
+                    extra_to_json(&term.extra),
                 ],
             )?;
             Ok(c.last_insert_rowid())
@@ -1303,6 +1444,7 @@ impl GlossaryStore {
                 ex.note.clone()
             };
             let aliases_json = serde_json::to_string(&merged_aliases)?;
+            let extra_json = extra_to_json(&merged_extra(&ex.extra, &term.extra));
             self.db.with_conn(|c| {
                 c.execute(
                     r#"
@@ -1311,10 +1453,11 @@ impl GlossaryStore {
                         gender = ?1,
                         note = ?2,
                         aliases_json = ?3,
-                        updated_at = ?4
+                        updated_at = ?4,
+                        extra_json = ?6
                     WHERE id = ?5
                     "#,
-                    params![new_gender, new_note, aliases_json, now, ex.id],
+                    params![new_gender, new_note, aliases_json, now, ex.id, extra_json],
                 )?;
                 Ok(())
             })?;
@@ -1347,8 +1490,8 @@ impl GlossaryStore {
                     r#"
                     INSERT INTO glossary_terms (
                         book_id, source, translation, category, gender, aliases_json,
-                        note, auto_inject, occurrences, first_chapter, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                        note, auto_inject, occurrences, first_chapter, updated_at, extra_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                     "#,
                 )?;
                 for t in terms {
@@ -1370,6 +1513,7 @@ impl GlossaryStore {
                         occ,
                         first_ch,
                         now,
+                        extra_to_json(&t.extra),
                     ])?;
                 }
             }
@@ -1419,6 +1563,21 @@ impl GlossaryStore {
                 c.execute(
                     "UPDATE glossary_terms SET auto_inject = ?1, updated_at = ?2 WHERE id = ?3",
                     params![if v { 1 } else { 0 }, now, id],
+                )?;
+            }
+            if let Some(obj) = patch.get("extra").and_then(|v| v.as_object()) {
+                // The custom column values: the given map replaces the stored one.
+                let extra: BTreeMap<String, String> = obj
+                    .iter()
+                    .filter_map(|(k, v)| match v {
+                        serde_json::Value::Null => None,
+                        serde_json::Value::String(s) => Some((k.clone(), s.clone())),
+                        other => Some((k.clone(), other.to_string())),
+                    })
+                    .collect();
+                c.execute(
+                    "UPDATE glossary_terms SET extra_json = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![extra_to_json(&extra), now, id],
                 )?;
             }
             if let Some(arr) = patch.get("aliases").and_then(|v| v.as_array()) {
@@ -1718,6 +1877,39 @@ impl GlossaryStore {
         self.select_terms(&terms, source_html, &settings).0
     }
 
+    /// The unified glossary's entries that match this text (`unified_glossary.prompt_terms`).
+    pub fn unified_matches(&self, book_id: &str, source_html: &str) -> Vec<GlossaryMatchResult> {
+        let cfg = self.settings();
+        if !crate::unified_glossary::enabled(&cfg) {
+            return Vec::new();
+        }
+        let mut sent: HashSet<String> = self
+            .list(book_id)
+            .unwrap_or_default()
+            .iter()
+            .map(|t| t.source.trim().to_lowercase())
+            .collect();
+        if cfg.get_bool_any(&["add_additional_glossary"], false) {
+            if let Some(path) = cfg
+                .get_str("additional_glossary_path")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                sent.extend(
+                    load_extension_terms(Path::new(&path))
+                        .iter()
+                        .map(|t| t.source.trim().to_lowercase()),
+                );
+            }
+        }
+        let terms = crate::unified_glossary::prompt_terms(&cfg, self, book_id, &sent);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let settings = crate::glossary_rules::CompressionSettings::from_config(&cfg);
+        self.select_terms(&terms, source_html, &settings).0
+    }
+
     /// Legacy-compatible convenience wrapper returning matched terms.
     pub fn terms_for_text(&self, book_id: &str, source_text: &str) -> Result<Vec<GlossaryTerm>> {
         let (matched, _, _) = self.match_terms_for_text(book_id, source_text, true)?;
@@ -1735,12 +1927,38 @@ impl GlossaryStore {
         max_chars_budget: usize,
         include_global: bool,
     ) -> Result<GlossaryInjection> {
+        self.format_glossary_prompt_with_genders(
+            book_id,
+            source_html,
+            exclude_applied_in_translated,
+            max_chars_budget,
+            include_global,
+            None,
+        )
+    }
+
+    /// [`Self::format_glossary_prompt`] with the Relations & Gender Tracker applied
+    /// (glossary_compressor `_gender_variant_allowed` / `_emitted_gender`): a gendered entry is
+    /// sent with the gender the tracker gives this chapter ("Ignore Rare Gender Flips" and "Bias"),
+    /// and of an Auto name's male / female rows only the chapter's own one is sent.
+    pub fn format_glossary_prompt_with_genders(
+        &self,
+        book_id: &str,
+        source_html: &str,
+        exclude_applied_in_translated: Option<&str>,
+        max_chars_budget: usize,
+        include_global: bool,
+        genders: Option<&crate::gender_tracking::GenderContext>,
+    ) -> Result<GlossaryInjection> {
         let (mut matched, total_in_glossary, relaxed) =
             self.match_terms_for_text(book_id, source_html, include_global)?;
         // "Add Additional Glossary": the glossary extension is sent alongside, filtered by the
         // same compression settings, without the raw names the book's glossary already has.
         let ext = self.extension_matches(book_id, source_html);
         matched.extend(ext);
+        // "Enable Unified Glossary": the cross-novel glossary is sent after the book's glossary and
+        // the extension, without the raw names those already carry.
+        matched.extend(self.unified_matches(book_id, source_html));
         let matched_count = matched.len();
         if matched.is_empty() {
             return Ok(GlossaryInjection {
@@ -1758,6 +1976,24 @@ impl GlossaryStore {
         let mut used_chars = 0usize;
         let budget = max_chars_budget.max(1000);
 
+        // The gender variants each raw name has among the matched rows (`_remember_available_gender`).
+        let mut available: HashMap<String, Vec<String>> = HashMap::new();
+        let gender_types = genders.map(|_| crate::glossary_output::custom_entry_types(&self.settings()));
+        if genders.is_some() {
+            for m in &matched {
+                let g = crate::gender_tracking::normalize_gender(&m.term.gender);
+                if crate::gender_tracking::is_unknown_gender(&g) {
+                    continue;
+                }
+                let list = available
+                    .entry(crate::gender_tracking::tracker_key(&m.term.source))
+                    .or_default();
+                if !list.contains(&g) {
+                    list.push(g);
+                }
+            }
+        }
+
         for m in matched {
             let t = m.term;
             if let Some(ref tr_text) = translated_lc {
@@ -1772,10 +2008,29 @@ impl GlossaryStore {
             } else {
                 t.category.trim().to_string()
             };
-            let gender_tag = if t.gender.trim().is_empty() {
+            let mut gender_text = t.gender.trim().to_string();
+            if let (Some(ctx), Some(types)) = (genders, gender_types.as_ref()) {
+                let avail = available
+                    .get(&crate::gender_tracking::tracker_key(&t.source))
+                    .cloned()
+                    .unwrap_or_default();
+                if !ctx.variant_allowed(&t.source, &t.gender, &avail) {
+                    continue;
+                }
+                let is_gender_entry =
+                    crate::gender_tracking::type_has_gender(types, &t.category) || !gender_text.is_empty();
+                let emitted = ctx.emitted_gender(&t.source, &t.gender, &avail);
+                if is_gender_entry && ctx.excluded(&t.source) {
+                    // "Exclude Gender Column": the row is sent without a gender
+                    gender_text.clear();
+                } else if is_gender_entry && crate::gender_tracking::BINARY_GENDERS.contains(&emitted.as_str()) {
+                    gender_text = crate::gender_tracking::display_gender(&emitted);
+                }
+            }
+            let gender_tag = if gender_text.is_empty() {
                 String::new()
             } else {
-                format!(" [{}]", t.gender.trim())
+                format!(" [{gender_text}]")
             };
             let note_tag = if t.note.trim().is_empty() {
                 String::new()
@@ -2288,6 +2543,7 @@ impl GlossaryStore {
             gender: String,
             note: String,
             aliases: Vec<String>,
+            extra: BTreeMap<String, String>,
         }
 
         let existing = self.list(book_id)?;
@@ -2313,6 +2569,7 @@ impl GlossaryStore {
                 gender: ex.gender,
                 note: ex.note,
                 aliases: ex.aliases,
+                extra: ex.extra,
             });
         }
 
@@ -2327,9 +2584,9 @@ impl GlossaryStore {
                     r#"
                     INSERT INTO glossary_terms (
                         book_id, source, translation, category, gender, aliases_json,
-                        note, auto_inject, occurrences, first_chapter, updated_at
+                        note, auto_inject, occurrences, first_chapter, updated_at, extra_json
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)
                     "#,
                 )?;
                 let mut update_stmt = tx.prepare(
@@ -2339,7 +2596,8 @@ impl GlossaryStore {
                         gender = ?1,
                         note = ?2,
                         aliases_json = ?3,
-                        updated_at = ?4
+                        updated_at = ?4,
+                        extra_json = ?6
                     WHERE id = ?5
                     "#,
                 )?;
@@ -2385,6 +2643,7 @@ impl GlossaryStore {
                         if ex.note.trim().is_empty() && !term.note.trim().is_empty() {
                             ex.note = term.note.trim().to_string();
                         }
+                        ex.extra = merged_extra(&ex.extra, &term.extra);
                         let aliases_json = serde_json::to_string(&ex.aliases)?;
                         update_stmt.execute(params![
                             ex.gender,
@@ -2392,6 +2651,7 @@ impl GlossaryStore {
                             aliases_json,
                             now,
                             ex.id,
+                            extra_to_json(&ex.extra),
                         ])?;
                         merged += 1;
                     } else {
@@ -2422,6 +2682,7 @@ impl GlossaryStore {
                             if term.auto_inject { 1 } else { 0 },
                             chapter_ref,
                             now,
+                            extra_to_json(&term.extra),
                         ])?;
                         let id = tx.last_insert_rowid();
                         let new_idx = entries.len();
@@ -2435,6 +2696,7 @@ impl GlossaryStore {
                             gender: term.gender.trim().to_string(),
                             note: term.note.trim().to_string(),
                             aliases: aliases_clean,
+                            extra: term.extra.clone(),
                         });
                         added += 1;
                     }
@@ -2465,6 +2727,7 @@ impl GlossaryStore {
                         aliases: t.aliases,
                         note: t.note,
                         auto_inject: t.auto_inject,
+                        extra: t.extra,
                     },
                     t.first_chapter,
                 )
@@ -2572,6 +2835,7 @@ pub fn parse_glossary_file_items_typed(
                                 .get("auto_inject")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(true),
+                            extra: json_entry_extra(item),
                         },
                         String::new(),
                     ));
@@ -2636,6 +2900,14 @@ pub fn parse_glossary_file_items_typed(
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let extra: BTreeMap<String, String> = map
+                        .extra_cols
+                        .iter()
+                        .filter_map(|(i, name)| {
+                            let v = rec.get(*i).unwrap_or("").trim();
+                            (!v.is_empty()).then(|| (name.clone(), v.to_string()))
+                        })
+                        .collect();
                     items.push((
                         NewGlossaryTerm {
                             source: src.to_string(),
@@ -2645,6 +2917,7 @@ pub fn parse_glossary_file_items_typed(
                             aliases,
                             note: note.to_string(),
                             auto_inject: true,
+                            extra,
                         },
                         String::new(),
                     ));
@@ -2685,6 +2958,7 @@ pub fn parse_glossary_file_items_typed(
                             aliases: Vec::new(),
                             note: note.to_string(),
                             auto_inject: true,
+                            extra: Default::default(),
                         },
                         String::new(),
                     ));
@@ -2717,7 +2991,24 @@ fn parse_token_efficient_file(
     if !has_section || !has_bullet {
         return None;
     }
-    let parsed = parse_extraction_response(text);
+    // "Glossary Columns: raw_name, translated_name, gender, description, power": the custom columns
+    // after gender, the ones in brackets on each line.
+    let mut fields: Vec<String> = vec!["description".into()];
+    if let Some(line) = text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.to_ascii_lowercase().starts_with("glossary columns:"))
+    {
+        fields = line["glossary columns:".len()..]
+            .split(',')
+            .map(|c| c.trim().to_string())
+            .filter(|c| {
+                !c.is_empty()
+                    && !matches!(c.to_ascii_lowercase().as_str(), "raw_name" | "translated_name" | "gender")
+            })
+            .collect();
+    }
+    let parsed = parse_extraction_response_for(text, &fields);
     if parsed.terms.is_empty() {
         return None;
     }
@@ -2733,6 +3024,36 @@ fn parse_token_efficient_file(
     )
 }
 
+/// The custom column values of a JSON glossary entry: its other text fields (and a Glossarion Rust
+/// `extra` object).
+fn json_entry_extra(item: &serde_json::Value) -> BTreeMap<String, String> {
+    const KNOWN: [&str; 20] = [
+        "raw_name", "source", "original", "translated_name", "translation", "target", "type",
+        "category", "gender", "context_note", "description", "note", "aliases", "auto_inject", "id",
+        "book_id", "occurrences", "first_chapter", "count", "extra",
+    ];
+    let mut out = BTreeMap::new();
+    let Some(obj) = item.as_object() else {
+        return out;
+    };
+    if let Some(extra) = obj.get("extra").and_then(|v| v.as_object()) {
+        for (k, v) in extra {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    for (k, v) in obj {
+        if KNOWN.iter().any(|n| k.trim().eq_ignore_ascii_case(n)) {
+            continue;
+        }
+        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.insert(k.clone(), s.to_string());
+        }
+    }
+    out
+}
+
 struct CsvHeaderMap {
     category_col: Option<usize>,
     source_col: Option<usize>,
@@ -2740,6 +3061,8 @@ struct CsvHeaderMap {
     gender_col: Option<usize>,
     note_col: Option<usize>,
     aliases_col: Option<usize>,
+    /// The other named columns: custom columns (`custom_glossary_fields`).
+    extra_cols: Vec<(usize, String)>,
 }
 
 fn detect_csv_header_map(rec: &csv::StringRecord) -> Option<CsvHeaderMap> {
@@ -2750,6 +3073,7 @@ fn detect_csv_header_map(rec: &csv::StringRecord) -> Option<CsvHeaderMap> {
         gender_col: None,
         note_col: None,
         aliases_col: None,
+        extra_cols: Vec::new(),
     };
     for (idx, raw) in rec.iter().enumerate() {
         let cell = raw
@@ -2779,7 +3103,10 @@ fn detect_csv_header_map(rec: &csv::StringRecord) -> Option<CsvHeaderMap> {
             "aliases" | "alias" | "variants" => {
                 map.aliases_col.get_or_insert(idx);
             }
-            _ => {}
+            "" => {}
+            _ => map
+                .extra_cols
+                .push((idx, raw.trim().trim_start_matches('\u{FEFF}').to_string())),
         }
     }
     if map.source_col.is_some() && (map.translation_col.is_some() || map.category_col.is_some()) {
@@ -2933,6 +3260,7 @@ mod tests {
                     aliases: vec!["독자".into()],
                     note: "Protagonist".into(),
                     auto_inject: true,
+                    extra: Default::default(),
                 },
             )
             .unwrap();
@@ -2947,6 +3275,7 @@ mod tests {
                     aliases: vec![],
                     note: "".into(),
                     auto_inject: true,
+                    extra: Default::default(),
                 },
             )
             .unwrap();
@@ -3036,6 +3365,85 @@ mod tests {
     }
 
     #[test]
+    fn custom_columns_are_read_from_every_response_format() {
+        let fields = vec!["power".to_string(), "description".to_string(), "rank".to_string()];
+        let csv = "character,林风,Lin Feng,Male,Fire,Hero of the sect,S\n";
+        let parsed = parse_extraction_response_for(csv, &fields);
+        assert_eq!(parsed.terms.len(), 1);
+        let t = &parsed.terms[0];
+        assert_eq!(t.note, "Hero of the sect");
+        assert_eq!(t.extra.get("power").map(String::as_str), Some("Fire"));
+        assert_eq!(t.extra.get("rank").map(String::as_str), Some("S"));
+
+        let us = "character\u{1F}林风\u{1F}Lin Feng\u{1F}Male\u{1F}Fire\u{1F}\u{1F}S";
+        let t = &parse_extraction_response_for(us, &fields).terms[0];
+        assert_eq!(t.note, "");
+        assert_eq!(t.extra.len(), 2);
+
+        let json = r#"[{"type":"character","raw_name":"林风","translated_name":"Lin Feng","Power":"Fire","description":"Hero"}]"#;
+        let t = &parse_extraction_response_for(json, &fields).terms[0];
+        assert_eq!(t.note, "Hero");
+        assert_eq!(t.extra.get("power").map(String::as_str), Some("Fire"));
+
+        let bullets = "=== CHARACTERS ===\n* 林风 = Lin Feng [Male]: Hero (power: Fire, rank: S)\n* 叶尘 = Ye Chen (power: Ice)";
+        let terms = parse_extraction_response_for(bullets, &fields).terms;
+        assert_eq!(terms[0].translation, "Lin Feng");
+        assert_eq!(terms[0].gender, "Male");
+        assert_eq!(terms[0].note, "Hero");
+        assert_eq!(terms[0].extra.get("rank").map(String::as_str), Some("S"));
+        assert_eq!(terms[1].translation, "Ye Chen");
+        assert_eq!(terms[1].extra.get("power").map(String::as_str), Some("Ice"));
+
+        // The default reading is PySide6's default columns: the fifth cell is the description.
+        let t = &parse_extraction_response("character,林风,Lin Feng,Male,Hero").terms[0];
+        assert_eq!(t.note, "Hero");
+        assert!(t.extra.is_empty());
+    }
+
+    #[test]
+    fn custom_column_values_are_stored_merged_and_edited() {
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        let mut term = NewGlossaryTerm {
+            source: "林风".into(),
+            translation: "Lin Feng".into(),
+            category: "character".into(),
+            gender: String::new(),
+            aliases: vec![],
+            note: String::new(),
+            auto_inject: true,
+            extra: BTreeMap::from([("power".to_string(), "Fire".to_string())]),
+        };
+        let id = store.add("b", &term).unwrap();
+        assert_eq!(store.list("b").unwrap()[0].extra.get("power").map(String::as_str), Some("Fire"));
+
+        // A merge keeps the stored value and fills the missing ones.
+        term.extra = BTreeMap::from([
+            ("power".to_string(), "Ice".to_string()),
+            ("rank".to_string(), "S".to_string()),
+        ]);
+        store.upsert_or_merge("b", &term, "", 0.9).unwrap();
+        let extra = store.list("b").unwrap()[0].extra.clone();
+        assert_eq!(extra.get("power").map(String::as_str), Some("Fire"));
+        assert_eq!(extra.get("rank").map(String::as_str), Some("S"));
+
+        // The editor saves the whole map; blank values are dropped.
+        let patch = serde_json::json!({"extra": {"power": "Wind", "rank": ""}});
+        store.update(id, patch.as_object().unwrap()).unwrap();
+        let extra = store.list("b").unwrap()[0].extra.clone();
+        assert_eq!(extra, BTreeMap::from([("power".to_string(), "Wind".to_string())]));
+
+        // replace_all and the CSV import keep them too.
+        let csv_path = std::env::temp_dir().join(format!("glossarion_custom_cols_{}.csv", std::process::id()));
+        std::fs::write(&csv_path, "type,raw_name,translated_name,gender,description,power\ncharacter,叶尘,Ye Chen,Male,Lead,Ice\n").unwrap();
+        let items = parse_glossary_file_items(&csv_path).unwrap();
+        let _ = std::fs::remove_file(&csv_path);
+        assert_eq!(items[0].0.note, "Lead");
+        assert_eq!(items[0].0.extra.get("power").map(String::as_str), Some("Ice"));
+        store.replace_all("b", &[items[0].0.clone()]).unwrap();
+        assert_eq!(store.list("b").unwrap()[0].extra.get("power").map(String::as_str), Some("Ice"));
+    }
+
+    #[test]
     fn replace_all_preserves_term_occurrences_and_first_chapter() {
         let db = Db::open_in_memory().unwrap();
         let store = GlossaryStore::new(db);
@@ -3050,6 +3458,7 @@ mod tests {
                     aliases: vec![],
                     note: "".into(),
                     auto_inject: true,
+                    extra: Default::default(),
                 },
                 "Chapter 1",
             )
@@ -3065,6 +3474,7 @@ mod tests {
                     aliases: vec![],
                     note: "Protagonist".into(),
                     auto_inject: true,
+                    extra: Default::default(),
                 },
                 "Chapter 2",
                 0.95,
@@ -3082,6 +3492,7 @@ mod tests {
                     aliases: vec!["Ran".into()],
                     note: "Refined protagonist".into(),
                     auto_inject: true,
+                    extra: Default::default(),
                 }],
             )
             .unwrap();
@@ -3110,6 +3521,7 @@ mod tests {
             aliases: vec![],
             note: String::new(),
             auto_inject: true,
+            extra: Default::default(),
         }
     }
 
@@ -3279,13 +3691,17 @@ mod tests {
     }
 
     #[test]
-    fn auto_backup_copies_glossary_json_unless_disabled() {
+    fn auto_backup_writes_the_book_entries_unless_disabled() {
         let tmp = tempfile::tempdir().unwrap();
         let store = GlossaryStore::new(Db::open_in_memory().unwrap());
-        let cfg = store.settings();
-        assert!(auto_backup_glossary_file(&cfg, tmp.path(), "before_clean").is_none());
-        std::fs::write(tmp.path().join("glossary.json"), "[]").unwrap();
-        let made = auto_backup_glossary_file(&cfg, tmp.path(), "before_clean").unwrap();
+        assert!(auto_backup_glossary_file(&store, "b1", tmp.path(), "before_clean").is_none());
+        store
+            .upsert_or_merge("b1", &term("린", "Lin", "character"), "c1", 0.9)
+            .unwrap();
+        let made = auto_backup_glossary_file(&store, "b1", tmp.path(), "before_clean").unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&made).unwrap()).unwrap();
+        assert_eq!(saved[0]["raw_name"], "린");
         let name = made.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.starts_with("glossary_before_clean_") && name.ends_with(".json"));
         // Pruned to the limit, manual backups left alone.
@@ -3293,7 +3709,7 @@ mod tests {
         std::fs::write(dir.join("glossary_manual_20200101_000000.json"), "[]").unwrap();
         std::fs::write(dir.join("glossary_before_save_20200101_000000.json"), "[]").unwrap();
         set(&store, &[("glossary_max_backups", serde_json::json!(1))]);
-        auto_backup_glossary_file(&store.settings(), tmp.path(), "before_delete_2").unwrap();
+        auto_backup_glossary_file(&store, "b1", tmp.path(), "before_delete_2").unwrap();
         let mut names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -3304,7 +3720,7 @@ mod tests {
         assert!(names.iter().any(|n| n.starts_with("glossary_manual_")));
         assert!(names.iter().any(|n| n.starts_with("glossary_before_delete_2_")));
         set(&store, &[("glossary_auto_backup", serde_json::json!(false))]);
-        assert!(auto_backup_glossary_file(&store.settings(), tmp.path(), "before_save").is_none());
+        assert!(auto_backup_glossary_file(&store, "b1", tmp.path(), "before_save").is_none());
     }
 
     fn g2_term(cat: &str, src: &str, tr: &str, gender: &str) -> NewGlossaryTerm {
@@ -3316,6 +3732,7 @@ mod tests {
             aliases: vec![],
             note: String::new(),
             auto_inject: true,
+            extra: Default::default(),
         }
     }
 

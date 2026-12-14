@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   BookOpen, CheckCircle2, ChevronLeft, ChevronRight, FileDown, FileText, PanelRightClose, PanelRightOpen, X,
@@ -9,6 +9,12 @@ import { useSettings } from "../../state/settings";
 import { ReadAloudBar } from "./ReadAloudBar";
 import { useWorkspace } from "../../state/workspace";
 import { READER_LAYOUTS, READER_THEMES, ptToPx, readerPrefs, type ReaderLayout } from "./readerPrefs";
+import {
+  clampPage, isPaginated, navEnabled, nextPosition, pageAfterResize, pageCount, pageStep, prevPosition,
+} from "./pagination";
+
+/** Space between the pages of the paginated layouts (px). */
+const PAGE_GAP = 48;
 
 type StudioMode = "reader" | "toc" | "illustrations";
 type ReaderWidth = "comfortable" | "wide" | "full";
@@ -109,6 +115,47 @@ export function EpubStudioWorkspace() {
 
   const totalChapters = data?.chapters.length ?? 0;
 
+  // "Single page" / "Two pages" (epub_reader_layout): the chapter is laid out in viewport-sized pages
+  // and turned one page (or one spread) at a time, like Glossarion's reader; past the last page the
+  // next chapter opens, before the first page the previous chapter opens at its last page.
+  const paginated = mode === "reader" && isPaginated(prefs.layout);
+  const step = pageStep(prefs.layout);
+  const [page, setPage] = useState(0);
+  const [pages, setPages] = useState(1);
+  const [pageBox, setPageBox] = useState({ width: 0, height: 0 });
+  const pageViewportRef = useRef<HTMLDivElement>(null);
+  const columnsRef = useRef<HTMLElement>(null);
+  const openAtEndRef = useRef(false);
+  const measuredDataRef = useRef<EpubPreviewData | null>(null);
+  const lastWheelRef = useRef(0);
+  const pageRef = useRef(page);
+  const pagesRef = useRef(pages);
+  pageRef.current = page;
+  pagesRef.current = pages;
+  const pageStride = pageBox.width > 0 ? (pageBox.width - PAGE_GAP * (step - 1)) / step + PAGE_GAP : 0;
+  const strideRef = useRef(pageStride);
+  strideRef.current = paginated ? pageStride : 0;
+
+  const turnPage = useCallback(
+    (dir: 1 | -1) => {
+      const pos = { chapter: safeChapterIdx, page };
+      const next = dir > 0 ? nextPosition(pos, pages, totalChapters, prefs.layout) : prevPosition(pos, prefs.layout);
+      if (!next) return;
+      if (next.chapter === safeChapterIdx) {
+        setPage(next.page);
+      } else {
+        openAtEndRef.current = Boolean(next.atEnd);
+        setChapterIdx(next.chapter);
+      }
+    },
+    [safeChapterIdx, page, pages, totalChapters, prefs.layout],
+  );
+  const nav = paginated
+    ? navEnabled({ chapter: safeChapterIdx, page }, pages, totalChapters, prefs.layout)
+    : { prev: chapterIdx > 0, next: chapterIdx < totalChapters - 1 };
+  const goPrev = () => (paginated ? turnPage(-1) : setChapterIdx((i) => Math.max(0, i - 1)));
+  const goNext = () => (paginated ? turnPage(1) : setChapterIdx((i) => Math.min(totalChapters - 1, i + 1)));
+
   // E-reader keyboard navigation (Left/Right arrows in Reader mode, Escape for lightbox)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -118,7 +165,13 @@ export function EpubStudioWorkspace() {
         setLightboxImg(null);
         return;
       }
-      if (mode !== "reader" || totalChapters <= 1) return;
+      if (mode !== "reader") return;
+      if (paginated) {
+        if (e.key === "ArrowLeft") turnPage(-1);
+        else if (e.key === "ArrowRight") turnPage(1);
+        return;
+      }
+      if (totalChapters <= 1) return;
       if (e.key === "ArrowLeft" && chapterIdx > 0) {
         setChapterIdx((i) => Math.max(0, i - 1));
       } else if (e.key === "ArrowRight" && chapterIdx < totalChapters - 1) {
@@ -127,7 +180,7 @@ export function EpubStudioWorkspace() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [mode, chapterIdx, totalChapters, lightboxImg]);
+  }, [mode, chapterIdx, totalChapters, lightboxImg, paginated, turnPage]);
 
   const handleValidate = async () => {
     if (!api) return;
@@ -178,11 +231,65 @@ export function EpubStudioWorkspace() {
 
   // Read-aloud: the block being spoken is highlighted and kept in view.
   const [readingBlock, setReadingBlock] = useState<number | null>(null);
+  const prefsLayoutRef = useRef(prefs.layout);
+  prefsLayoutRef.current = prefs.layout;
   const onReading = useCallback((block: number | null) => {
     setReadingBlock(block);
-    if (block !== null) document.getElementById(`read-block-${block}`)?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    if (block === null) return;
+    const el = document.getElementById(`read-block-${block}`);
+    if (strideRef.current > 0) {
+      // paginated: turn to the page that holds the block (the article is its offset parent)
+      if (el) setPage(clampPage(Math.floor(el.offsetLeft / strideRef.current), pagesRef.current, prefsLayoutRef.current));
+      return;
+    }
+    el?.scrollIntoView?.({ block: "center", behavior: "smooth" });
   }, []);
   const readingCls = (idx: number) => (readingBlock === idx ? "rounded-[6px] bg-accent-soft" : "");
+
+  // Count the chapter's pages after every change that moves its text (chapter, font, size, spacing,
+  // width, layout) and on resize; a new chapter opens at its first page (or last, when turned back to).
+  const measurePages = useCallback(() => {
+    const viewport = pageViewportRef.current;
+    const columns = columnsRef.current;
+    if (!paginated || !viewport || !columns) return;
+    const width = viewport.clientWidth;
+    const height = viewport.clientHeight;
+    if (!(width > 0) || !(height > 0)) return;
+    const stride = (width - PAGE_GAP * (step - 1)) / step + PAGE_GAP;
+    const count = pageCount(columns.scrollWidth + PAGE_GAP, stride);
+    setPageBox((b) => (b.width === width && b.height === height ? b : { width, height }));
+    if (measuredDataRef.current !== data) {
+      measuredDataRef.current = data;
+      setPage(openAtEndRef.current ? clampPage(count - 1, count, prefs.layout) : 0);
+      openAtEndRef.current = false;
+    } else if (count !== pagesRef.current) {
+      setPage(pageAfterResize(pageRef.current, pagesRef.current, count, prefs.layout));
+    } else {
+      setPage((p) => clampPage(p, count, prefs.layout));
+    }
+    setPages(count);
+  }, [paginated, step, data, prefs.layout]);
+
+  useLayoutEffect(() => {
+    measurePages();
+  }, [measurePages, cleanBlocks, fontSize, lineHeight, readerWidth, textAlign, fontFamily, dropCaps, inspectorOpen, pageBox.width]);
+
+  useEffect(() => {
+    const viewport = pageViewportRef.current;
+    if (!paginated || !viewport || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => measurePages());
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [paginated, measurePages]);
+
+  // the wheel turns pages in the paginated layouts (one turn per gesture)
+  const onPageWheel = (e: { deltaX: number; deltaY: number }) => {
+    if (!paginated || Math.abs(e.deltaY) + Math.abs(e.deltaX) < 4) return;
+    const now = Date.now();
+    if (now - lastWheelRef.current < 350) return;
+    lastWheelRef.current = now;
+    turnPage((Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX) > 0 ? 1 : -1);
+  };
 
   return (
     <div className="flex h-full flex-col bg-canvas">
@@ -243,8 +350,8 @@ export function EpubStudioWorkspace() {
             <div className="flex items-center justify-between gap-3 border-b border-hairline bg-card/60 px-6 py-2">
               <button
                 type="button"
-                disabled={chapterIdx <= 0}
-                onClick={() => setChapterIdx((i) => Math.max(0, i - 1))}
+                disabled={!nav.prev}
+                onClick={goPrev}
                 className="inline-flex items-center gap-1 rounded-[6px] border border-hairline bg-field px-2.5 py-1 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
               >
                 <ChevronLeft size={13} /> Prev
@@ -269,6 +376,11 @@ export function EpubStudioWorkspace() {
                 <span className="text-[11.5px] text-muted tabular-nums">
                   {safeChapterIdx + 1} / {totalChapters}
                 </span>
+                {paginated && (
+                  <span className="text-[11.5px] text-muted tabular-nums" data-testid="reader-page-label">
+                    Page {Math.min(pages, page + 1)}{step > 1 && page + 2 <= pages ? `-${page + 2}` : ""} / {pages}
+                  </span>
+                )}
                 {data?.has_translation ? (
                   <Segmented
                     label="Chapter language"
@@ -287,8 +399,8 @@ export function EpubStudioWorkspace() {
               </div>
               <button
                 type="button"
-                disabled={chapterIdx >= totalChapters - 1}
-                onClick={() => setChapterIdx((i) => Math.min(totalChapters - 1, i + 1))}
+                disabled={!nav.next}
+                onClick={goNext}
                 className="inline-flex items-center gap-1 rounded-[6px] border border-hairline bg-field px-2.5 py-1 text-[12px] font-medium text-fg hover:bg-card-hover disabled:opacity-40"
               >
                 Next <ChevronRight size={13} />
@@ -309,7 +421,11 @@ export function EpubStudioWorkspace() {
             <div className="h-[2px] w-full bg-hairline">
               <div
                 className="h-full bg-accent transition-all duration-150"
-                style={{ width: `${Math.min(100, Math.max(2, scrollPct || ((chapterIdx + 1) / totalChapters) * 100))}%` }}
+                style={{
+                  width: `${Math.min(100, Math.max(2, paginated
+                    ? (Math.min(pages, page + step) / Math.max(1, pages)) * 100
+                    : scrollPct || ((chapterIdx + 1) / totalChapters) * 100))}%`,
+                }}
               />
             </div>
           )}
@@ -326,22 +442,44 @@ export function EpubStudioWorkspace() {
               }
             }}
             style={mode === "reader" ? { background: themeStyle.bg, color: themeStyle.fg, fontFamily } : undefined}
-            className={`flex-1 overflow-y-auto transition-colors ${mode === "reader" ? "px-8 py-10 sm:px-14 lg:px-20" : "p-6"}`}
+            className={`flex-1 ${paginated ? "overflow-hidden" : "overflow-y-auto"} transition-colors ${mode === "reader" ? "px-8 py-10 sm:px-14 lg:px-20" : "p-6"}`}
           >
             {mode === "reader" ? (
-              <div className={`mx-auto min-h-full w-full ${READER_WIDTH_CLS[readerWidth]}`}>
+              <div className={`mx-auto w-full ${paginated ? "h-full" : "min-h-full"} ${READER_WIDTH_CLS[readerWidth]}`}>
                 {cleanBlocks.length === 0 ? (
                   <div style={{ color: themeStyle.muted }} className="py-24 text-center font-sans text-[13.5px]">
                     No compiled or translated chapter HTML found in this workspace yet.
                   </div>
                 ) : (
+                  <div
+                    ref={pageViewportRef}
+                    onWheel={onPageWheel}
+                    onScroll={(e) => {
+                      // the pages move by transform only; never let focus or find scroll the clipped columns
+                      if (paginated && e.currentTarget.scrollLeft) e.currentTarget.scrollLeft = 0;
+                    }}
+                    className={paginated ? "h-full overflow-hidden" : undefined}
+                    data-testid="reader-page-viewport"
+                  >
                   <article
+                    ref={columnsRef}
                     data-layout={prefs.layout}
+                    data-page={paginated ? page : undefined}
                     style={{
                       lineHeight,
                       fontSize: `${fontSize}px`,
                       textAlign,
-                      ...(prefs.layout === "double_page" ? { columnCount: 2, columnGap: "3em" } : {}),
+                      ...(paginated
+                        ? {
+                            position: "relative",
+                            height: "100%",
+                            columnCount: step,
+                            columnGap: `${PAGE_GAP}px`,
+                            columnFill: "auto",
+                            transform: `translateX(-${page * pageStride}px)`,
+                            transition: "transform 0.25s ease",
+                          }
+                        : {}),
                     }}
                   >
                     {cleanBlocks.map((b, idx) =>
@@ -350,12 +488,14 @@ export function EpubStudioWorkspace() {
                           {b.text}
                         </h2>
                       ) : b.kind === "img" && b.src ? (
-                        <figure key={idx} className="my-6 flex justify-center">
+                        <figure key={idx} className="my-6 flex justify-center" style={paginated ? { breakInside: "avoid" } : undefined}>
                           <img
                             src={assetUrl(b.src)}
                             alt={b.src}
                             onClick={() => setLightboxImg(assetUrl(b.src!))}
-                            className="max-h-[560px] cursor-zoom-in rounded-[8px] object-contain shadow-md"
+                            onLoad={paginated ? measurePages : undefined}
+                            style={paginated && pageBox.height > 0 ? { maxHeight: Math.round(pageBox.height * 0.9) } : undefined}
+                            className={`${paginated ? "max-w-full" : "max-h-[560px]"} cursor-zoom-in rounded-[8px] object-contain shadow-md`}
                           />
                         </figure>
                       ) : (
@@ -372,7 +512,7 @@ export function EpubStudioWorkspace() {
                         </p>
                       ),
                     )}
-                    {totalChapters > 1 && (
+                    {totalChapters > 1 && !paginated && (
                       <div
                         style={{ borderColor: `${themeStyle.muted}33`, color: themeStyle.muted }}
                         className="mt-14 flex items-center justify-between border-t pt-6 font-sans text-[13px]"
@@ -397,6 +537,7 @@ export function EpubStudioWorkspace() {
                       </div>
                     )}
                   </article>
+                  </div>
                 )}
               </div>
             ) : mode === "toc" ? (

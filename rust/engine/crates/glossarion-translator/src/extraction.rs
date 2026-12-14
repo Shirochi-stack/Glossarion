@@ -62,6 +62,11 @@ pub struct ExtractionSettings {
     pub fix_stray_p_gt: bool,
     /// Excessive empty `<p>` / `<br>` runs are collapsed in the text sent to the model.
     pub collapse_empty_tags: bool,
+    /// `preserve_asterisk_separator_lines`: a translated `***` line stays text instead of becoming `<hr>`.
+    pub preserve_asterisk_separator_lines: bool,
+    /// `allow_ai_markdown_headers`: off, a `#` heading the model wrote where the source had no HTML
+    /// heading is escaped and stays a paragraph.
+    pub allow_ai_markdown_headers: bool,
 }
 
 impl Default for ExtractionSettings {
@@ -80,6 +85,8 @@ impl Default for ExtractionSettings {
             fix_empty_attr_tags: false,
             fix_stray_p_gt: false,
             collapse_empty_tags: false,
+            preserve_asterisk_separator_lines: true,
+            allow_ai_markdown_headers: false,
         }
     }
 }
@@ -157,6 +164,8 @@ impl ExtractionSettings {
             collapse_empty_tags: s.boolean("remove_excessive_empty_tags_all_models", false)
                 || (s.boolean("remove_excessive_empty_tags_on_device", true)
                     && is_on_device_model(model_spec)),
+            preserve_asterisk_separator_lines: s.boolean("preserve_asterisk_separator_lines", true),
+            allow_ai_markdown_headers: s.boolean("allow_ai_markdown_headers", false),
         }
     }
 
@@ -207,8 +216,14 @@ impl ExtractionSettings {
 
     /// The text the model gets for a chapter, before chunking.
     pub fn source_for_model(&self, raw_html: &str) -> String {
+        self.source_for_model_with_headings(raw_html).0
+    }
+
+    /// [`Self::source_for_model`], and for enhanced extraction the origin of each `#` heading line of the
+    /// Markdown (`last_markdown_provenance`): true where the line came from an HTML heading.
+    pub fn source_for_model_with_headings(&self, raw_html: &str) -> (String, Option<Vec<bool>>) {
         if self.enhanced {
-            return html_to_enhanced_markdown(
+            let (text, headings) = html_to_enhanced_markdown_with_headings(
                 raw_html,
                 &Html2TextOptions {
                     escape_snob: self.escape_snob,
@@ -217,7 +232,12 @@ impl ExtractionSettings {
                     fix_empty_attr_tags: self.fix_empty_attr_tags,
                 },
             );
+            return (text, Some(headings));
         }
+        (self.source_html_for_model(raw_html), None)
+    }
+
+    fn source_html_for_model(&self, raw_html: &str) -> String {
         let mut html = raw_html.to_string();
         if self.fix_stray_p_gt {
             html = glossarion_core::text_fixes::fix_stray_p_gt_artifacts(&html);
@@ -249,11 +269,25 @@ impl ExtractionSettings {
 
     /// One translated chunk as chapter HTML: Markdown converted back (enhanced), then the output repairs.
     pub fn finish_chunk(&self, translated: &str) -> String {
+        self.finish_chunk_with_headings(translated, None)
+    }
+
+    /// [`Self::finish_chunk`] with the heading origins of the chunk's source ([`chunk_heading_origins`]):
+    /// unless "Allow AI Markdown Headers" is on, a heading the source did not have is escaped.
+    pub fn finish_chunk_with_headings(&self, translated: &str, headings: Option<&[bool]>) -> String {
         let mut out = translated.to_string();
         if self.enhanced {
+            if let Some(origins) = headings {
+                if !self.allow_ai_markdown_headers {
+                    out = escape_untracked_atx_headings(&out, origins);
+                }
+            }
             if self.skip_markdown_to_html {
                 out = markdown_as_plain_paragraphs(&out);
             } else {
+                if self.preserve_asterisk_separator_lines {
+                    out = protect_asterisk_separator_lines(&out);
+                }
                 out = markdown_to_html(&out, self.use_markdown2);
                 if self.convert_br_to_paragraphs {
                     out = convert_br_to_paragraphs(&out);
@@ -577,6 +611,83 @@ impl MdWriter {
 /// as `#`, emphasis (kept with Preserve Structure), lists (`•` with Preserve Structure), `<br>` as a hard
 /// break, pictures kept as `<img>` tags and `<ruby>` kept as HTML.
 pub fn html_to_enhanced_markdown(html: &str, opts: &Html2TextOptions) -> String {
+    html_to_enhanced_markdown_with_headings(html, opts).0
+}
+
+/// Marks the text of an HTML heading while the Markdown is written (`_mark_html_headings_for_provenance`).
+const HTML_HEADING_MARK: char = '\u{E020}';
+
+fn atx_heading_line_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(\s{0,3})(#{1,6})(?:\s+|$)").unwrap())
+}
+
+/// The ATX heading lines (`#` … `######`) of a Markdown text, in order: `Some(true)` for one that
+/// carries the HTML heading mark.
+fn record_heading_origins(text: &str) -> (String, Vec<bool>) {
+    let mut origins = Vec::new();
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let clean = line.replace(HTML_HEADING_MARK, "");
+        if atx_heading_line_re().is_match(&clean) {
+            origins.push(line.contains(HTML_HEADING_MARK));
+        }
+        lines.push(clean);
+    }
+    (lines.join("\n"), origins)
+}
+
+/// The heading origins of each chunk of a chapter's Markdown: the chapter's list cut at each chunk's
+/// own heading lines (`async_batch_core` chunk provenance).
+pub fn chunk_heading_origins(chunks: &[String], origins: &[bool]) -> Vec<Vec<bool>> {
+    let mut offset = 0usize;
+    chunks
+        .iter()
+        .map(|chunk| {
+            let count = chunk.split('\n').filter(|l| atx_heading_line_re().is_match(l)).count();
+            let start = offset.min(origins.len());
+            let end = (offset + count).min(origins.len());
+            offset += count;
+            origins[start..end].to_vec()
+        })
+        .collect()
+}
+
+/// `_escape_untracked_atx_headings`: a heading line of the translation whose source line was not an
+/// HTML heading (or that has no source line) gets a backslash, so it stays a paragraph.
+pub fn escape_untracked_atx_headings(text: &str, origins: &[bool]) -> String {
+    let mut index = 0usize;
+    text.split('\n')
+        .map(|line| match atx_heading_line_re().captures(line) {
+            Some(c) => {
+                let from_html = origins.get(index).copied().unwrap_or(false);
+                index += 1;
+                if from_html {
+                    line.to_string()
+                } else {
+                    let indent = c.get(1).map(|m| m.as_str()).unwrap_or("");
+                    format!("{indent}\\{}", &line[indent.len()..])
+                }
+            }
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `_protect_asterisk_separator_lines`: a line of three or more asterisks is escaped so Markdown keeps it
+/// as text instead of drawing a rule.
+pub fn protect_asterisk_separator_lines(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?m)^([ \t]{0,3})(\*{3,})([ \t]*)(\r?)$").unwrap());
+    re.replace_all(text, |c: &Captures| {
+        format!("{}{}{}{}", &c[1], "\\*".repeat(c[2].len()), &c[3], &c[4])
+    })
+    .into_owned()
+}
+
+/// [`html_to_enhanced_markdown`] and the origin of each heading line ([`record_heading_origins`]).
+pub fn html_to_enhanced_markdown_with_headings(html: &str, opts: &Html2TextOptions) -> (String, Vec<bool>) {
     static STRIP: OnceLock<Regex> = OnceLock::new();
     static RUBY: OnceLock<Regex> = OnceLock::new();
     static TOKEN: OnceLock<Regex> = OnceLock::new();
@@ -626,7 +737,7 @@ pub fn html_to_enhanced_markdown(html: &str, opts: &Html2TextOptions) -> String 
                 w.block();
                 if !closing {
                     let n = (name.as_bytes()[1] - b'0') as usize;
-                    w.raw(&format!("{} ", "#".repeat(n)));
+                    w.raw(&format!("{}{HTML_HEADING_MARK} ", "#".repeat(n)));
                 }
             }
             "p" | "div" => w.block(),
@@ -747,7 +858,7 @@ pub fn html_to_enhanced_markdown(html: &str, opts: &Html2TextOptions) -> String 
     for (i, ruby) in ruby_stash.iter().enumerate() {
         text = text.replace(&format!("\u{E010}{i}\u{E011}"), ruby);
     }
-    text
+    record_heading_origins(&text)
 }
 
 /// `_clean_text_cjk_aware` without Preserve Structure: Markdown markup removed from non-CJK text.
@@ -755,7 +866,7 @@ fn aggressive_markdown_cleanup(text: &str) -> String {
     static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let rules = RULES.get_or_init(|| {
         vec![
-            (Regex::new(r"(?m)^#{4,}\s*").unwrap(), ""),
+            (Regex::new(r"(?m)^#{4,}[\s\x{E020}]*").unwrap(), ""), // and the HTML heading mark
             (Regex::new(r"\*\*(.*?)\*\*").unwrap(), "$1"),
             (Regex::new(r"\*(.*?)\*").unwrap(), "$1"),
             (Regex::new(r"__(.*?)__").unwrap(), "$1"),
@@ -1444,6 +1555,35 @@ mod tests {
         // escapes, links and prose angle brackets
         let html = markdown_to_html("1\\. Not a list [link](<a.xhtml#n>) <Status Window> R&D", false);
         assert!(html.contains("1. Not a list <a href=\"a.xhtml#n\">link</a> &lt;Status Window&gt; R&amp;D"));
+    }
+
+    #[test]
+    fn ai_headings_and_asterisk_separators_follow_their_settings() {
+        let (md, origins) = html_to_enhanced_markdown_with_headings(
+            "<body><h1>Chapter 1</h1><p>Text</p></body>",
+            &Html2TextOptions::default(),
+        );
+        assert!(md.contains("# Chapter 1") && !md.contains(HTML_HEADING_MARK));
+        assert_eq!(origins, vec![true]);
+        // the model turned a paragraph into a heading: escaped unless AI headings are allowed
+        let ex = ExtractionSettings { enhanced: true, ..Default::default() };
+        let out = ex.finish_chunk_with_headings("# Chapter 1\n\n## Sudden heading\n\nText", Some(&origins));
+        assert!(out.contains("<h1>Chapter 1</h1>"));
+        assert!(!out.contains("<h2>") && out.contains("## Sudden heading"));
+        let allow = ExtractionSettings { enhanced: true, allow_ai_markdown_headers: true, ..Default::default() };
+        assert!(allow.finish_chunk_with_headings("# Chapter 1\n\n## Sudden heading", Some(&origins)).contains("<h2>"));
+        // chunk slices follow each chunk's own heading lines
+        let chunks = vec!["# A\ntext".to_string(), "no heading".to_string(), "## B\n# C".to_string()];
+        assert_eq!(
+            chunk_heading_origins(&chunks, &[true, false, true]),
+            vec![vec![true], vec![], vec![false, true]]
+        );
+        // a `***` line stays text by default; off, it is a rule
+        assert_eq!(protect_asterisk_separator_lines("a\n***\n  ****  \nb"), "a\n\\*\\*\\*\n  \\*\\*\\*\\*  \nb");
+        let sep = ex.finish_chunk("Before\n\n***\n\nAfter");
+        assert!(sep.contains("***") && !sep.contains("<hr"));
+        let rule = ExtractionSettings { enhanced: true, preserve_asterisk_separator_lines: false, ..Default::default() };
+        assert!(rule.finish_chunk("Before\n\n***\n\nAfter").contains("<hr"));
     }
 
     #[test]

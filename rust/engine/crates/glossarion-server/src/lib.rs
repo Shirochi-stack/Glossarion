@@ -1,5 +1,7 @@
+mod book_review;
 mod console_echo;
 mod extras;
+mod glossary_files_routes;
 mod parity;
 mod payload_images;
 mod relations_view;
@@ -149,6 +151,9 @@ pub struct AppState {
 impl AppState {
     pub fn open(data_dir: impl AsRef<Path>, token: String) -> Result<Self> {
         let paths = EnginePaths::new(data_dir)?;
+        // The shared Glossary/ folder (auto-mapping, the unified glossary) lives in the app folder
+        // unless "Default Output Folder Override" is set.
+        glossarion_core::glossary_files::set_app_dir(paths.data_dir.clone());
         let db = Db::open(&paths.db_path)?;
         let config = ConfigStore::with_backups_dir(db.clone(), paths.backups_dir.clone());
         let bus = EventBus::with_persistence(
@@ -318,9 +323,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws/events", get(ws_handler));
 
     let router = parity::attach_parity_routes(router);
+    let router = glossary_files_routes::attach(router);
     // The dependency welcome screen's routes (runtime data downloads + its remembered answer)
     let router = runtime_deps::attach(router);
-    extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(router)))
+    extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(book_review::attach(router))))
         .layer(cors)
         .with_state(state)
 }
@@ -1859,11 +1865,13 @@ async fn import_library(
                     }
                     // `retain_source_extension`: outputs keep the source file names
                     let retain_names = st.config.get_bool_any(&["retain_source_extension"], false);
+                    // `enable_decimal_chapters` (PySide6 default on): `Chapter_1.5` keeps its number as `Chapter_1_5`
+                    let decimal_names = st.config.get_bool_any(&["enable_decimal_chapters"], true);
                     let mut used_names = std::collections::HashSet::new();
                     for ch in &meta.spine {
                         let key = format!("{}", ch.spine_index + 1);
                         let safe_out = retain_names
-                            .then(|| glossarion_core::epub::retained_chapter_filename(&ch.href, &mut used_names))
+                            .then(|| glossarion_core::epub::retained_chapter_filename(&ch.href, &mut used_names, decimal_names))
                             .flatten()
                             .unwrap_or_else(|| sanitize_chapter_filename(ch.spine_index, &ch.title));
                         let _ = st.progress.upsert_chapter(&make_chapter_row(
@@ -2226,6 +2234,18 @@ async fn epub_preview(
     let reader = reader_settings_json(&st.config);
     // "Use the Book's Own Table of Contents": the chapter list shows the book's TOC labels.
     let native_toc = reader["native_toc"].as_bool().unwrap_or(false);
+    // Book Details' special files (`library_core._is_configured_special_file`): the configured special
+    // names, except numbered ones while "Translate All Numbered HTML" is on; shown with "Show special
+    // files" (`epub_details_show_special_files`) or "Translate Special Files".
+    let special_rule = glossarion_translator::chapter_rules::SpecialFileRule::load(&st.config);
+    let show_special_files =
+        st.config.get_bool_any(&["epub_details_show_special_files"], false) || special_rule.translate_special;
+    let is_special_file = |href: &str| -> bool {
+        let base = href.replace('\\', "/");
+        let base = base.rsplit('/').next().unwrap_or("").to_string();
+        let numbered = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base.as_str()).chars().any(|c| c.is_ascii_digit());
+        special_rule.is_special(&base) && !(special_rule.translate_all_numbered && numbered)
+    };
     let mut chapters_json = Vec::new();
     let mut active_html = String::new();
     let mut active_source_mode = "original";
@@ -2285,6 +2305,7 @@ async fn epub_preview(
                 "title": display_title,
                 "translated": has_trans,
                 "status": ch.status,
+                "special": is_special_file(&ch.source_href),
             }));
 
             if idx == chapter_idx {
@@ -2321,6 +2342,7 @@ async fn epub_preview(
                 "title": sp.title,
                 "translated": false,
                 "status": "pending",
+                "special": is_special_file(&sp.href),
             }));
         }
         active_html = meta
@@ -2340,6 +2362,7 @@ async fn epub_preview(
         "folder": book.output_folder,
         "title": book.translated_title.unwrap_or(book.title),
         "chapters": chapters_json,
+        "show_special_files": show_special_files,
         "illustrations": illustrations,
         "html": active_html,
         "source_mode": active_source_mode,
@@ -2476,6 +2499,7 @@ fn format_glossary_row(t: &GlossaryTerm) -> Value {
         "count": t.occurrences,
         "occurrences": t.occurrences,
         "first_chapter": t.first_chapter,
+        "extra": t.extra,
     })
 }
 
@@ -2533,6 +2557,8 @@ pub(crate) fn build_glossary_view(st: &AppState, book_id: &str, display_name: &s
         "extracted_chapters": extracted_chapters,
         "categories": cats,
         "refinement_progress": refinement_progress,
+        // The custom columns the editor shows (description is the note column).
+        "custom_fields": glossarion_core::glossary_output::persisted_custom_fields(&st.config),
         "rows": json_rows,
     }))
 }
@@ -2714,7 +2740,7 @@ async fn delete_glossary_entries(
     if let Some(ref dir) = out_dir {
         if !all_ids.is_empty() {
             let op = format!("before_delete_{}", all_ids.len());
-            let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, &op);
+            let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.glossary, &book_id, dir, &op);
         }
     }
     let _ = st.glossary.delete_many(&all_ids);
@@ -2773,7 +2799,7 @@ async fn replace_glossary_entries(
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
     if let Some(ref dir) = out_dir {
-        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_save");
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.glossary, &book_id, dir, "before_save");
     }
     match st.glossary.bulk_replace(
         &book_id,
@@ -2828,7 +2854,7 @@ async fn reset_glossary(
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
     if let (Some(dir), false) = (out_dir.as_deref(), body.progress_only) {
-        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_clean");
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.glossary, &book_id, dir, "before_clean");
     }
     match st
         .glossary
@@ -2875,7 +2901,7 @@ async fn deduplicate_glossary(
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
     if let Some(ref dir) = out_dir {
-        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_remove_dupes");
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.glossary, &book_id, dir, "before_remove_dupes");
     }
     let removed = st.glossary.deduplicate(&book_id).unwrap_or(0);
     if let Some(ref dir) = out_dir {
@@ -3529,6 +3555,10 @@ async fn submit_job(
             st.jobs.submit_compile_epub(target, pdf_after_epub)
         }
         "metadata" => st.jobs.submit_metadata_job(target),
+        "review" => {
+            let all = body.params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            st.jobs.submit_review_job(body.inputs.clone(), all)
+        }
         "interactive_images" => st.jobs.submit_interactive_images_job(target),
         "translate_headers" => {
             let force = body

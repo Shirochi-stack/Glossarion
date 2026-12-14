@@ -440,6 +440,18 @@ export interface RelationsHistory {
   } | null;
 }
 
+/** The Review panel's view of the selection's review files (/api/review/*). */
+export interface ReviewState {
+  paths: string[];
+  text: string | null;
+  latest_backup: string | null;
+  volume_mode: boolean;
+  tokens: number | null;
+  default_system_prompt: string;
+  default_final_prompt: string;
+  backup?: string | null;
+}
+
 export interface SdlxliffMtSettings {
   provider: string;
   providers: Array<{ id: string; label: string }>;
@@ -585,6 +597,8 @@ export interface GlossaryRow {
   aliases: string[];
   note: string;
   auto_inject: boolean;
+  /** The custom column values (Custom Glossary Fields other than description), by column. */
+  extra?: Record<string, string>;
 }
 
 export interface GlossaryRefinementProgress {
@@ -609,6 +623,8 @@ export interface GlossaryData {
   extracted_chapters?: number;
   categories: string[];
   refinement_progress?: GlossaryRefinementProgress[];
+  /** Custom Glossary Fields kept in the glossary (description is `note`). */
+  custom_fields?: string[];
 }
 
 export interface QaChapter {
@@ -662,7 +678,9 @@ export interface QaDiffData {
 export interface EpubPreviewData {
   folder: string;
   title: string;
-  chapters: Array<{ index: number; spine_index?: number; name: string; title: string; translated?: boolean; status?: string }>;
+  chapters: Array<{ index: number; spine_index?: number; name: string; title: string; translated?: boolean; status?: string; special?: boolean }>;
+  /** Book Details shows special files ("Show special files" or "Translate Special Files"). */
+  show_special_files?: boolean;
   illustrations: string[];
   html: string;
   source_mode?: "translated" | "original";
@@ -826,6 +844,87 @@ export interface TorchStatus {
   check: { ok: boolean; build: string; cuda_loaded: boolean; error: string | null } | null;
   note: string;
   progress: MangaDepsProgress;
+}
+
+export interface GlossaryBackupRow {
+  path: string;
+  name: string;
+  kind: "manual" | "auto" | "other" | string;
+  operation: string;
+  label: string;
+  time: number;
+  size: number;
+}
+
+export interface GlossaryBackupsView {
+  book_id: string;
+  glossary_path: string;
+  backup_dir: string;
+  rows: GlossaryBackupRow[];
+  manual: number;
+  auto: number;
+  max_backups: number;
+  max_manual_backups: number;
+  created?: string;
+  restored?: number;
+  glossary?: GlossaryData;
+}
+
+export interface GlossaryMappingPreview {
+  mode: string;
+  auto_load: boolean;
+  fuzzy: boolean;
+  search_dirs: string[];
+  source: string;
+  glossary: string | null;
+  origin: "manual" | "auto-mapped" | null;
+  fuzzy_pct: number | null;
+}
+
+export interface UnifiedGlossaryStatus {
+  enabled: boolean;
+  shared_dir: string | null;
+  location: string;
+  folder_key: string;
+  books: number;
+  folders: Array<{ key: string; path: string; entries: number }>;
+  log?: string[];
+}
+
+export interface ParallelEpubSettings {
+  profiles: Record<string, string>;
+  active_profile: string;
+  default_profile: string;
+  default_system_prompt: string;
+  wrapper_prompt: string;
+  default_wrapper_prompt: string;
+  last_raw_epub: string;
+  last_translated_epub: string;
+  selection: unknown;
+}
+
+export interface ParallelEpubDoc {
+  filename: string;
+  chars: number;
+  preview: string;
+  special: boolean;
+}
+
+export interface ParallelEpubLoad {
+  raw_path: string;
+  translated_path: string;
+  raw: ParallelEpubDoc[];
+  translated: ParallelEpubDoc[];
+  raw_error: string;
+  translated_error: string;
+  auto_mapping: Array<{ raw_index: number; translated_index: number | null; strategy: string; auto_offset: number }>;
+  saved: null | {
+    pairs: Array<[number, number]>;
+    skipped: number;
+    wrapper_prompt: string;
+    system_prompt: string;
+    profile_name: string;
+  };
 }
 
 export class ApiError extends Error {
@@ -1060,6 +1159,14 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ folder, piece_index }),
     });
+  reviewState = (inputs: string[], tokens = false) =>
+    this.request<ReviewState>("/api/review/state", { method: "POST", body: JSON.stringify({ inputs, tokens }) });
+  reviewSave = (inputs: string[], text: string) =>
+    this.request<ReviewState>("/api/review/save", { method: "POST", body: JSON.stringify({ inputs, text }) });
+  reviewDelete = (inputs: string[]) =>
+    this.request<ReviewState>("/api/review/delete", { method: "POST", body: JSON.stringify({ inputs }) });
+  reviewRestore = (inputs: string[]) =>
+    this.request<ReviewState>("/api/review/restore", { method: "POST", body: JSON.stringify({ inputs }) });
   sdlxliffMtSettings = () => this.request<SdlxliffMtSettings>("/api/sdlxliff/mt-settings");
   sdlxliffSetMtSettings = (patch: SdlxliffMtSettingsPatch) =>
     this.request<SdlxliffMtSettings>("/api/sdlxliff/mt-settings", {
@@ -1137,6 +1244,45 @@ export class Api {
       method: "POST",
       body: JSON.stringify({ ...(book ? { book } : {}) }),
     });
+
+  glossaryBackups = (book?: string) =>
+    this.request<GlossaryBackupsView>(`/api/glossary/backups?${new URLSearchParams(book ? { book } : {}).toString()}`);
+  createGlossaryBackup = (book?: string) =>
+    this.request<GlossaryBackupsView>("/api/glossary/backups/create", {
+      method: "POST",
+      body: JSON.stringify({ book: book ?? "" }),
+    });
+  restoreGlossaryBackup = (path: string, book?: string) =>
+    this.request<GlossaryBackupsView>("/api/glossary/backups/restore", {
+      method: "POST",
+      body: JSON.stringify({ book: book ?? "", path }),
+    });
+  glossaryMapping = (book?: string) =>
+    this.request<GlossaryMappingPreview>(`/api/glossary/mapping?${new URLSearchParams(book ? { book } : {}).toString()}`);
+  unifiedGlossary = () => this.request<UnifiedGlossaryStatus>("/api/glossary/unified");
+  rebuildUnifiedGlossary = () =>
+    this.request<UnifiedGlossaryStatus>("/api/glossary/unified/rebuild", { method: "POST", body: "{}" });
+  parallelEpubSettings = () => this.request<ParallelEpubSettings>("/api/glossary/parallel-epub");
+  loadParallelEpub = (raw_path: string, translated_path: string) =>
+    this.request<ParallelEpubLoad>("/api/glossary/parallel-epub/load", {
+      method: "POST",
+      body: JSON.stringify({ raw_path, translated_path }),
+    });
+  runParallelEpub = (payload: {
+    raw_path: string;
+    translated_path: string;
+    mapping: Array<[number, number]>;
+    wrapper_prompt: string;
+    system_prompt: string;
+    profile_name: string;
+    profiles?: Record<string, string>;
+  }) =>
+    this.request<{ job: JobInfo; book_id: string; pairs: number }>("/api/glossary/parallel-epub/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  clearParallelEpub = () =>
+    this.request<ParallelEpubSettings>("/api/glossary/parallel-epub/clear", { method: "POST", body: "{}" });
 
   library = () => this.request<{ books: BookCard[]; library_dir: string }>("/api/library");
   deleteBook = (bookId: string) =>

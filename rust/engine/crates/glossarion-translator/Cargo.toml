@@ -14,6 +14,8 @@ fancy-regex = "0.13"
 flate2.workspace = true
 futures.workspace = true
 glossarion-core = { path = "../glossarion-core" }
+# Audio output mode: the same text-to-speech settings and routes as read-aloud
+glossarion-extras = { path = "../glossarion-extras" }
 glossarion-providers = { path = "../glossarion-providers" }
 glossarion-qa = { path = "../glossarion-qa" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
@@ -24,6 +26,8 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "
 # downloads at runtime and talks to them through libtorch's C ABI. Same major as ort's own copy.
 # compute.rs opens the NVIDIA driver (nvcuda.dll / libcuda.so.1) the same way to count GPUs.
 libloading = "0.8"
+# MD5 of RPG Maker game images (GTool progress.json, as rpgmaker_handler.py)
+md-5 = "0.10"
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true

@@ -15,6 +15,7 @@
 
 use glossarion_core::config::ConfigStore;
 use glossarion_core::glossary::NewGlossaryTerm;
+use glossarion_core::glossary_prompt::GlossaryPromptSettings;
 use glossarion_core::glossary_output::{is_identical_entry, skip_identical_entries};
 use glossarion_providers::CompletionRequest;
 use serde_json::json;
@@ -97,6 +98,50 @@ pub fn glossary_target_language(config: &ConfigStore) -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "English".into())
+}
+
+/// What the glossary prompt builders read (`glossarion_core::glossary_prompt`): the entry types, the
+/// custom columns (seeded with "description" as PySide6 seeds them), Minimal's "Include Description
+/// Column", "Include Gender Context", the Relations Tracker and the placeholder texts, each the saved
+/// value or PySide6's default.
+pub fn prompt_settings(config: &ConfigStore) -> GlossaryPromptSettings {
+    let s = crate::tsettings::Settings::new(config);
+    let mut settings = GlossaryPromptSettings::from_lookup(|key| s.value(key));
+    settings.language = glossary_target_language(config);
+    settings.custom_fields = glossarion_core::glossary_output::configured_custom_fields(config);
+    settings
+}
+
+/// The active prompt of a glossary bucket ("balanced_full" or "minimal"): the active profile's text,
+/// PySide6's default when it is empty.
+pub fn active_glossary_template(config: &ConfigStore, bucket: &str) -> String {
+    let template = glossarion_core::profiles::list_glossary_profiles(config)
+        .ok()
+        .and_then(|p| {
+            p.buckets.get(bucket).and_then(|b| {
+                b.items
+                    .iter()
+                    .find(|i| i.name == b.active)
+                    .map(|i| i.content.clone())
+            })
+        })
+        .unwrap_or_default();
+    if template.trim().is_empty() {
+        glossarion_core::profiles::default_glossary_prompt(bucket).to_string()
+    } else {
+        template
+    }
+}
+
+/// The custom columns a glossary response's rows carry after `gender`, in order
+/// (`glossary_prompt::response_custom_fields` for the active prompt of the mode).
+pub fn response_custom_fields(config: &ConfigStore, minimal: bool) -> Vec<String> {
+    let bucket = if minimal { "minimal" } else { "balanced_full" };
+    glossarion_core::glossary_prompt::response_custom_fields(
+        &active_glossary_template(config, bucket),
+        bucket,
+        &prompt_settings(config),
+    )
 }
 
 /// `minimal_prompt_limits`: `(min_frequency, max_names, max_titles)`.
@@ -266,6 +311,7 @@ mod tests {
             aliases: vec![],
             note: String::new(),
             auto_inject: true,
+            extra: Default::default(),
         }
     }
 

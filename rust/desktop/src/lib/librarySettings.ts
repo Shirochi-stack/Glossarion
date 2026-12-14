@@ -26,10 +26,17 @@ export function normalizeSort(value: unknown): LibrarySort {
   return value === "name" || value === "size" ? value : "date";
 }
 
-/** A new array: newest first for "date", A-Z for "name", biggest first for "size". */
+/** A new array: newest first for "date", A-Z for "name", biggest first for "size" (library_core `_sorted_books`:
+ *  `sorted(books, key=lambda b: b["name"].lower())`, a plain code-point order of the lower-cased name). */
 export function sortBooks(books: BookCard[], sort: LibrarySort): BookCard[] {
   const out = [...books];
-  if (sort === "name") out.sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base", numeric: true }));
+  if (sort === "name") {
+    out.sort((a, b) => {
+      const x = a.title.toLowerCase();
+      const y = b.title.toLowerCase();
+      return x < y ? -1 : x > y ? 1 : 0;
+    });
+  }
   else if (sort === "size") out.sort((a, b) => b.size - a.size);
   else out.sort((a, b) => b.mtime - a.mtime);
   return out;

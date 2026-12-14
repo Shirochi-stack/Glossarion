@@ -10,7 +10,9 @@ pub mod ai_checks;
 pub mod cache;
 pub mod checks;
 pub mod file_checks;
+pub mod glossary_name_check;
 pub mod hunter;
+pub mod image_repair;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,10 +133,10 @@ impl Default for QaScanOptions {
     fn default() -> Self {
         Self {
             mode: QaScanMode::Quick,
-            min_duplicate_words: 300,
+            min_duplicate_words: 500,
             duplicate_overlap_threshold: 0.78,
-            // Internal callers keep flagging at 6 or more (count > 5).
-            max_foreign_chars: 5,
+            // PySide6's foreign_char_threshold default: any CJK letter left in the output is flagged.
+            max_foreign_chars: 0,
             strict_terms: false,
             quick_sample_size: 1000,
             ai_hunter: hunter::AiHunterConfig::default(),
@@ -1854,6 +1856,7 @@ mod tests {
                 auto_inject: true,
                 occurrences: 1,
                 first_chapter: String::new(),
+                extra: Default::default(),
             },
             // Single-char term should NOT trigger noisy mismatch
             GlossaryTerm {
@@ -1868,6 +1871,7 @@ mod tests {
                 auto_inject: true,
                 occurrences: 1,
                 first_chapter: String::new(),
+                extra: Default::default(),
             },
         ];
 
@@ -1909,6 +1913,9 @@ mod tests {
         assert!(flagged(0));
         assert!(flagged(2));
         assert!(!flagged(3));
+        // PySide6's defaults: foreign_char_threshold 0, min_duplicate_word_count 500
+        let d = QaScanOptions::default();
+        assert_eq!((d.max_foreign_chars, d.min_duplicate_words), (0, 500));
     }
 
     #[test]
@@ -1998,6 +2005,7 @@ mod tests {
                 auto_inject: true,
                 occurrences: 1,
                 first_chapter: String::new(),
+                extra: Default::default(),
             },
             GlossaryTerm {
                 id: 2,
@@ -2011,6 +2019,7 @@ mod tests {
                 auto_inject: true,
                 occurrences: 1,
                 first_chapter: String::new(),
+                extra: Default::default(),
             },
         ];
         // Hyphen vs space normalized ("Azure Sword Sect" matches "Azure-Sword Sect"),
@@ -2038,6 +2047,7 @@ mod tests {
             auto_inject: true,
             occurrences: 1,
             first_chapter: String::new(),
+            extra: Default::default(),
         }
     }
 

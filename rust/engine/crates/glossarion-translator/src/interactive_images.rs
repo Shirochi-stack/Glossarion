@@ -596,7 +596,7 @@ pub fn fill_placeholders(template: &str, values: &[(&str, String)], drop_empty: 
 // Visible text
 // ---------------------------------------------------------------------------------------------
 
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -1774,10 +1774,132 @@ fn gender_class(value: &str) -> &'static str {
     }
 }
 
-/// `{display name: male | female}` for the glossary's characters whose gender is confident: the
-/// gender cells of every row of that character agree on one binary gender.
-pub fn character_genders(entries: &[GEntry]) -> HashMap<String, String> {
-    let mut rows: Vec<(String, HashSet<&'static str>)> = Vec::new();
+/// A gender change the tracker records counts as dated only when each side has this many
+/// observations (`DATED_CHANGE_MIN_OBSERVATIONS`).
+const DATED_CHANGE_MIN_OBSERVATIONS: usize = 2;
+
+/// `_dated_gender`: the tracker's gender at `chapter` when the entry records ONE dated change
+/// (male then female or the reverse, each side seen at least twice) and the chapter is clearly on
+/// one side of it; '' otherwise.
+fn dated_gender(entry: &Value, chapter: Option<f64>) -> &'static str {
+    use glossarion_core::gender_tracking as gt;
+    let Some(chapter) = chapter else { return "" };
+    let mut occ = gt::normalized_occurrences(Some(entry));
+    occ.sort_by_key(|(o, _)| gt::occurrence_sort_key(o));
+    // (gender, count, first chapter, last chapter)
+    let mut runs: Vec<(String, usize, f64, f64)> = Vec::new();
+    for (o, g) in occ {
+        let Some(n) = o.get("chapter_num").and_then(|v| match v {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        }) else {
+            return "";
+        };
+        match runs.last_mut() {
+            Some(last) if last.0 == g => {
+                last.1 += 1;
+                last.3 = n;
+            }
+            _ => runs.push((g, 1, n, n)),
+        }
+    }
+    if runs.len() != 2 || runs.iter().any(|r| r.1 < DATED_CHANGE_MIN_OBSERVATIONS) {
+        return "";
+    }
+    let pick = if chapter >= runs[1].2 {
+        &runs[1].0
+    } else if chapter <= runs[0].3 {
+        &runs[0].0
+    } else {
+        return "";
+    };
+    match pick.as_str() {
+        "male" => "male",
+        "female" => "female",
+        _ => "",
+    }
+}
+
+/// `tracker_gender`: `(gender, conflict)` of one gender-tracker entry: the decision when it is male /
+/// female; the one gender seen when only one was; the dated gender at `chapter` when exactly one
+/// dated change is recorded; otherwise `("", true)`. Nothing seen = `("", false)`.
+fn tracker_gender(entry: &Value, chapter: Option<f64>) -> (&'static str, bool) {
+    use glossarion_core::gender_tracking as gt;
+    match gt::normalized_decision(Some(entry)).as_str() {
+        "male" => return ("male", false),
+        "female" => return ("female", false),
+        // "Exclude Gender Column": several people, never one gender
+        gt::EXCLUDE_DECISION => return ("", true),
+        _ => {}
+    }
+    let counts = gt::gender_counts(Some(entry));
+    let count = |g: &str| counts.iter().find(|(k, _)| k == g).map(|(_, n)| *n).unwrap_or(0);
+    let (male, female) = (count("male"), count("female"));
+    let other: usize = counts.iter().filter(|(g, _)| g != "male" && g != "female").map(|(_, n)| n).sum();
+    if other > 0 && (male > 0 || female > 0) {
+        return ("", true);
+    }
+    if male > 0 && female > 0 {
+        let dated = dated_gender(entry, chapter);
+        return if dated.is_empty() { ("", true) } else { (dated, false) };
+    }
+    if male > 0 {
+        ("male", false)
+    } else if female > 0 {
+        ("female", false)
+    } else {
+        ("", false)
+    }
+}
+
+/// `confident_gender`: male / female when ONE character's gender is confidently known: the
+/// glossary cells agree on one binary gender (or say nothing), the tracker entries have no
+/// conflict, and when both claim a gender they agree.
+fn confident_gender(glossary_genders: &[&str], trackers: &[&Value], chapter: Option<f64>) -> &'static str {
+    let classes: HashSet<&'static str> =
+        glossary_genders.iter().map(|g| gender_class(g)).filter(|c| !c.is_empty()).collect();
+    if classes.contains("other") || classes.len() > 1 {
+        return "";
+    }
+    let glossary_claim = classes.into_iter().next().unwrap_or("");
+    let mut claims: HashSet<&'static str> = HashSet::new();
+    for t in trackers {
+        let (claim, conflict) = tracker_gender(t, chapter);
+        if conflict {
+            return "";
+        }
+        if !claim.is_empty() {
+            claims.insert(claim);
+        }
+    }
+    if claims.len() > 1 {
+        return "";
+    }
+    let tracker_claim = claims.into_iter().next().unwrap_or("");
+    if !glossary_claim.is_empty() && !tracker_claim.is_empty() && glossary_claim != tracker_claim {
+        return "";
+    }
+    if glossary_claim.is_empty() {
+        tracker_claim
+    } else {
+        glossary_claim
+    }
+}
+
+/// The book's gender tracker (`<glossary stem>_gender_tracker.json` beside `glossary.csv`), when
+/// there is one (`load_gender_tracker`).
+pub fn load_gender_tracker(out_dir: &Path) -> Option<Value> {
+    let path = glossarion_core::gender_tracking::tracker_path_for_glossary(&out_dir.join("glossary.csv"));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    v.is_object().then_some(v)
+}
+
+/// `{display name: male | female}` for the glossary's characters whose gender is confident
+/// (`confident_gender` with the Relations & Gender Tracker at `chapter`): rows sharing a display
+/// name are one character; a tracker entry is matched by the row's exact raw name.
+pub fn character_genders(entries: &[GEntry], tracker: Option<&Value>, chapter: Option<f64>) -> HashMap<String, String> {
+    let mut rows: Vec<(String, Vec<&str>, Vec<&Value>)> = Vec::new();
     for e in entries {
         if !e.is_character_row() {
             continue;
@@ -1786,29 +1908,26 @@ pub fn character_genders(entries: &[GEntry]) -> HashMap<String, String> {
         if name.is_empty() {
             continue;
         }
-        let class = gender_class(&e.gender);
-        match rows.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, set)) => {
-                if !class.is_empty() {
-                    set.insert(class);
-                }
-            }
+        let found = tracker.and_then(|t| glossarion_core::gender_tracking::tracker_entry(t, &e.raw));
+        let idx = match rows.iter().position(|(n, _, _)| *n == name) {
+            Some(i) => i,
             None => {
-                let mut set = HashSet::new();
-                if !class.is_empty() {
-                    set.insert(class);
-                }
-                rows.push((name, set));
+                rows.push((name, Vec::new(), Vec::new()));
+                rows.len() - 1
+            }
+        };
+        let row = &mut rows[idx];
+        row.1.push(e.gender.as_str());
+        if let Some(f) = found {
+            if !row.2.iter().any(|o| std::ptr::eq(*o, f)) {
+                row.2.push(f);
             }
         }
     }
     rows.into_iter()
-        .filter_map(|(name, set)| {
-            if set.len() == 1 && !set.contains("other") {
-                set.into_iter().next().map(|g| (name, g.to_string()))
-            } else {
-                None
-            }
+        .filter_map(|(name, genders, trackers)| {
+            let g = confident_gender(&genders, &trackers, chapter);
+            (!g.is_empty()).then(|| (name, g.to_string()))
         })
         .collect()
 }
@@ -2590,6 +2709,303 @@ async fn request_image(
     Ok((bytes, ext))
 }
 
+/// One picture from `model_spec` outside an Interactive Images run (an image edit of the AI image
+/// review's redo, an RPG Maker game image): NanoGPT models go through the NanoGPT image API with
+/// the Image output mode on (as PySide6's `_send_nanogpt_image`, with the request's key context),
+/// the others through the picture routes of this module.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn generate_image(
+    cfg: &ConfigStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    key_context: KeyContext,
+    model_spec: &str,
+    system: &str,
+    job: &ImageJob,
+    resolution: &str,
+    temperature: f32,
+    media_dir: &Path,
+    cancel: &CancellationToken,
+    bus: Option<&EventBus>,
+    job_id: &str,
+    tag: &str,
+) -> Result<(Vec<u8>, &'static str)> {
+    let provider = {
+        let reg = providers.lock().map_err(|_| anyhow!("provider registry poisoned"))?;
+        reg.resolve_model(model_spec).0.id.clone()
+    };
+    if provider == "nanogpt" || provider == "authnan" {
+        let req = CompletionRequest {
+            model: model_spec.to_string(),
+            system_prompt: system.to_string(),
+            messages: vec![ChatMessage { role: "user".into(), content: job.prompt.clone() }],
+            images: job
+                .images
+                .iter()
+                .map(|(mime, data)| ImageAttachment { mime: mime.clone(), data_b64: b64(data) })
+                .collect(),
+            temperature: Some(temperature),
+            provider_settings: [
+                ("image_output_mode".to_string(), "1".to_string()),
+                ("video_output_mode".to_string(), "0".to_string()),
+                ("media_output_dir".to_string(), media_dir.to_string_lossy().into_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let rotators = build_context_rotators(cfg, providers, key_context, model_spec);
+        let res = dispatch_completion(DispatchContext {
+            config: cfg,
+            providers,
+            rotators: &rotators,
+            default_model_spec: model_spec,
+            base_req: &req,
+            max_retries: 3,
+            cancel,
+            bus,
+            job_id,
+            book_id: "",
+            stage: "image",
+            tag,
+            chapter_key: tag,
+            allow_streaming: false,
+            check_refusals: false,
+            retry_truncated: false,
+        })
+        .await?;
+        let path = glossarion_providers::media_output::generated_media_path(&res.response.text)
+            .ok_or_else(|| anyhow!("no image returned from AI: {}", res.response.text.chars().take(200).collect::<String>()))?;
+        let bytes = std::fs::read(&path)?;
+        let ext = sniff_ext(&bytes)?;
+        return Ok((bytes, ext));
+    }
+    let route = resolve_image_route(cfg, providers, model_spec)?;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    tokio::select! {
+        _ = cancel.cancelled() => Err(anyhow!("Cancelled")),
+        r = request_image(&http, &route, system, job, resolution, temperature) => r,
+    }
+}
+
+/// `aspect_ratio_for_size`: the ratio of [`ASPECT_CHOICES`] closest to `width` x `height`
+/// ("" when the size is unknown).
+pub fn aspect_ratio_for_size(width: u32, height: u32) -> String {
+    if width == 0 || height == 0 {
+        return String::new();
+    }
+    let target = (width as f64 / height as f64).ln();
+    let distance = |r: &str| {
+        let (w, h) = r.split_once(':').unwrap_or(("1", "1"));
+        let w: f64 = w.parse().unwrap_or(1.0);
+        let h: f64 = h.parse().unwrap_or(1.0);
+        ((w / h).ln() - target).abs()
+    };
+    ASPECT_CHOICES
+        .iter()
+        .min_by(|a, b| distance(a).partial_cmp(&distance(b)).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|r| r.to_string())
+        .unwrap_or_default()
+}
+
+/// `_image_record`: `(chapter key, record)` of the progress entry that names picture `name`.
+pub fn image_record(output_dir: &Path, name: &str) -> (String, Value) {
+    let data = read_progress(output_dir);
+    let folded = fold(name);
+    if let Some(chapters) = data.get("chapters").and_then(|c| c.as_object()) {
+        for (key, entry) in chapters {
+            for record in entry.get("images").and_then(|i| i.as_array()).into_iter().flatten() {
+                let file = record.get("file").and_then(|f| f.as_str()).unwrap_or("");
+                let base = file.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(file);
+                if !base.is_empty() && fold(base) == folded {
+                    return (key.clone(), record.clone());
+                }
+            }
+        }
+    }
+    (String::new(), json!({}))
+}
+
+/// `_fix_references`: the reference images the picture was drawn with (its record's `refs`) that
+/// still exist, named after the character whose images hold them (None = an art-style image).
+pub fn fix_references(output_dir: &Path, record: &Value, limit: usize) -> Vec<(Option<String>, String)> {
+    let refs = References::load(output_dir);
+    let folder = interactive_dir(output_dir);
+    let mut owners: HashMap<String, String> = HashMap::new();
+    for (name, paths) in &refs.characters {
+        for rel in paths {
+            owners.entry(rel.clone()).or_insert_with(|| name.clone());
+        }
+    }
+    let mut picked = Vec::new();
+    for rel in record.get("refs").and_then(|r| r.as_array()).into_iter().flatten() {
+        let rel = py_str(rel);
+        if picked.len() >= limit {
+            break;
+        }
+        if folder.join(&rel).is_file() {
+            picked.push((owners.get(&rel).cloned(), rel));
+        }
+    }
+    picked
+}
+
+/// What [`fix_image`] did.
+#[derive(Debug, Clone, Default)]
+pub struct FixResult {
+    pub file: String,
+    pub ok: bool,
+    pub stopped: bool,
+    pub error: String,
+    pub model: String,
+    pub ratio: String,
+    pub references: usize,
+    pub chapter_key: String,
+}
+
+/// `fix_image`: send one of the book's pictures back to the image model with `prompt` (an image-edit
+/// request) and replace the file with the picture that comes back. `prompt` is the whole request
+/// text; when it holds `{reference_list}`, the reference images the picture was drawn with go first
+/// and the picture last, else only the picture goes with it. The ratio asked for is the one closest
+/// to the picture's size; the new picture keeps the file name (re-encoded when the model returns
+/// another format). Never fails for a failed request: the result says what happened.
+pub async fn fix_image(
+    cfg: &ConfigStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    output_dir: &Path,
+    image: &str,
+    prompt: &str,
+    cancel: &CancellationToken,
+    log: &dyn Fn(&str, String),
+) -> FixResult {
+    let name = image.replace('\\', "/").rsplit('/').next().unwrap_or("").to_string();
+    let folder = interactive_dir(output_dir);
+    let path = folder.join(&name);
+    let mut result = FixResult { file: name.clone(), ..Default::default() };
+    let fail = |mut result: FixResult, message: String| {
+        log("error", format!("❌ Interactive Images fix of {}: {message}", if name.is_empty() { "the picture" } else { name.as_str() }));
+        result.error = message;
+        result
+    };
+    if name.is_empty() || !path.is_file() {
+        return fail(result, "the picture file is missing".into());
+    }
+    if name.to_ascii_lowercase().ends_with(".gif") {
+        return fail(
+            result,
+            "a GIF is made by the video model and cannot be fixed with the image model; rebuild its chapter".into(),
+        );
+    }
+    if prompt.trim().is_empty() {
+        return fail(result, "the fix text is empty".into());
+    }
+    let cfg_map = cfg.get_all().unwrap_or_default();
+    let s = Settings::from_map(&cfg_map);
+    let text_model = if s.text_model.is_empty() { cfg.get_str("model").unwrap_or_default() } else { s.text_model.clone() };
+    let (model, source, _) = resolve_image_model(&s, &pool_model(cfg, providers, &text_model), &text_model);
+    if model.is_empty() {
+        return fail(
+            result,
+            "no image-capable model found: set an Interactive Images image model or an Image Gen / Edit pool model".into(),
+        );
+    }
+    result.model = model.clone();
+    let (width, height) = match image::image_dimensions(&path) {
+        Ok(d) => d,
+        Err(e) => return fail(result, format!("the picture cannot be read ({e})")),
+    };
+    result.ratio = aspect_ratio_for_size(width, height);
+    let (chapter_key, record) = image_record(output_dir, &name);
+    result.chapter_key = chapter_key;
+
+    let mut text = prompt.to_string();
+    let mut picked = Vec::new();
+    if text.contains("{reference_list}") {
+        picked = fix_references(output_dir, &record, effective_reference_count(&model, s.max_references));
+        text = fill_placeholders(
+            &text,
+            &[("reference_list", reference_list_text(&picked, &s.reference_line, &s.placeholder_text("style_reference")))],
+            &["reference_list"],
+        );
+    }
+    result.references = picked.len();
+    let mut images = Vec::new();
+    for (_, rel) in &picked {
+        let p = folder.join(rel);
+        match std::fs::read(&p) {
+            Ok(d) => images.push((mime_for(&p).to_string(), d)),
+            Err(e) => return fail(result, format!("a picture cannot be read ({e})")),
+        }
+    }
+    match std::fs::read(&path) {
+        Ok(d) => images.push((mime_for(&path).to_string(), d)),
+        Err(e) => return fail(result, format!("a picture cannot be read ({e})")),
+    }
+    log(
+        "info",
+        format!(
+            "🛠 Interactive Images: fixing {name} with {model} ({source}), ratio {}{}",
+            if result.ratio.is_empty() { "any" } else { result.ratio.as_str() },
+            if picked.is_empty() { String::new() } else { format!(", {} reference image(s)", picked.len()) }
+        ),
+    );
+    let job = ImageJob { prompt: text, images, aspect: result.ratio.clone() };
+    let temperature = cfg.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
+    let generated = generate_image(
+        cfg,
+        providers,
+        KeyContext::Inpainter,
+        &model,
+        "",
+        &job,
+        &s.resolution,
+        temperature,
+        &folder,
+        cancel,
+        None,
+        "",
+        &name,
+    )
+    .await;
+    if cancel.is_cancelled() {
+        result.stopped = true;
+        log("info", format!("⏹ Interactive Images: the fix of {name} was stopped; the picture is unchanged"));
+        return result;
+    }
+    let (data, ext) = match generated {
+        Ok(v) => v,
+        Err(e) => return fail(result, format!("{e}; the picture is unchanged")),
+    };
+    let current = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let current = if current == "jpeg" { "jpg".to_string() } else { current };
+    let data = if matches!(current.as_str(), "png" | "jpg" | "webp") && ext != current {
+        let format = match current.as_str() {
+            "jpg" => image::ImageFormat::Jpeg,
+            "webp" => image::ImageFormat::WebP,
+            _ => image::ImageFormat::Png,
+        };
+        let converted = image::load_from_memory(&data).and_then(|img| {
+            let img = if current == "jpg" { image::DynamicImage::ImageRgb8(img.to_rgb8()) } else { img };
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, format).map(|_| out.into_inner())
+        });
+        match converted {
+            Ok(d) => d,
+            Err(e) => return fail(result, format!("{e}; the picture is unchanged")),
+        }
+    } else {
+        data
+    };
+    if let Err(e) = write_bytes_atomic(&path, &data) {
+        return fail(result, format!("{e}; the picture is unchanged"));
+    }
+    log("info", format!("✅ Interactive Images: {name} fixed"));
+    result.ok = true;
+    result
+}
+
 // ---------------------------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------------------------
@@ -2680,7 +3096,8 @@ struct Ctx<'a> {
     refs: References,
     names: Vec<String>,
     name_map: Vec<(String, String)>,
-    genders: HashMap<String, String>,
+    /// The Relations & Gender Tracker (read for each chapter's confident genders).
+    tracker: Option<Value>,
     matcher: MentionMatcher,
     skip_unmentioned: bool,
     max_refs: usize,
@@ -2865,7 +3282,11 @@ impl Ctx<'_> {
                 plan.iter().filter(|p| p.2).count()
             ),
         );
-        let genders = if self.s.include_gender { character_genders(&self.entries) } else { HashMap::new() };
+        let genders = if self.s.include_gender {
+            character_genders(&self.entries, self.tracker.as_ref(), None)
+        } else {
+            HashMap::new()
+        };
 
         // profiles: the text model writes each from the paragraphs that mention the character
         let wanted: Vec<String> = plan.iter().filter(|p| p.1).map(|p| p.0.clone()).collect();
@@ -3015,7 +3436,12 @@ impl Ctx<'_> {
         self.set_status(&ch.key, "in_progress", "");
 
         // 1. plan
-        let genders = if self.s.include_gender { self.genders.clone() } else { HashMap::new() };
+        // confident genders at this chapter (glossary + gender tracker)
+        let genders = if self.s.include_gender {
+            character_genders(&self.entries, self.tracker.as_ref(), Some(ch.position as f64))
+        } else {
+            HashMap::new()
+        };
         let planner_names: Vec<String> =
             self.names.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect();
         let title = chapter_title(&base, if ch.title.is_empty() { &ch.key } else { &ch.title });
@@ -3282,7 +3708,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
     let refs = References::load(&out_dir);
     let name_map = glossary_name_map(&entries, &refs);
     let names = character_names(&entries, &refs);
-    let genders = if s.include_gender { character_genders(&entries) } else { HashMap::new() };
+    let tracker = if s.include_gender { load_gender_tracker(&out_dir) } else { None };
     let mention_names = selected_characters(&entries, &s, &refs);
     let matcher = MentionMatcher::new(&entries, &mention_names);
     let mut skip_unmentioned = s.skip_without_glossary;
@@ -3366,7 +3792,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
         refs,
         names,
         name_map,
-        genders,
+        tracker,
         matcher,
         skip_unmentioned,
         max_refs,
@@ -3624,7 +4050,7 @@ mod tests {
         let found = find_passages(htmls, &spellings, 2, 0);
         assert_eq!(found["Mira"], vec!["Mira drew her sword.", "Mira laughed."]);
         let s = Settings::default();
-        let genders = character_genders(&entries);
+        let genders = character_genders(&entries, None, None);
         let text = profile_request_text(
             &s,
             "Mira",
@@ -3649,9 +4075,41 @@ mod tests {
             entry("character", "C", "c", "girl", ""),
             entry("character", "D", "d", "nonbinary", ""),
         ];
-        let g = character_genders(&entries);
+        let g = character_genders(&entries, None, None);
         assert_eq!(g.len(), 1);
         assert_eq!(g["C"], "female");
+    }
+
+    #[test]
+    fn the_gender_tracker_confirms_or_vetoes_a_gender() {
+        let occ = |g: &str, n: i64| json!({"gender": g, "chapter_num": n, "chapter_file": format!("c{n}.xhtml")});
+        let tracker = json!({"entries": {
+            "미라": {"decision": "auto", "occurrences": [occ("female", 1)]},
+            "보": {"decision": "auto", "occurrences": [occ("male", 1), occ("female", 2)]},
+            "카이": {"decision": "auto", "occurrences": [occ("male", 1), occ("male", 2), occ("female", 5), occ("female", 6)]},
+            "덴": {"decision": "male", "occurrences": [occ("female", 1)]},
+            "경": {"decision": "exclude", "occurrences": [occ("male", 1)]},
+        }});
+        let entries = vec![
+            entry("character", "Mira", "미라", "", ""),
+            entry("character", "Bo", "보", "male", ""),
+            entry("character", "Kai", "카이", "", ""),
+            entry("character", "Den", "덴", "female", ""),
+            entry("character", "Guard", "경", "male", ""),
+        ];
+        let g = character_genders(&entries, Some(&tracker), Some(6.0));
+        // the tracker alone gives Mira a gender
+        assert_eq!(g["Mira"], "female");
+        // a flip-flop is a conflict whatever the glossary says
+        assert!(!g.contains_key("Bo"));
+        // one dated change: the chapter's side of it
+        assert_eq!(g["Kai"], "female");
+        assert_eq!(character_genders(&entries, Some(&tracker), Some(2.0))["Kai"], "male");
+        assert!(!character_genders(&entries, Some(&tracker), Some(3.0)).contains_key("Kai"));
+        // the decision disagrees with the glossary: no gender
+        assert!(!g.contains_key("Den"));
+        // "Exclude Gender Column": never a gender
+        assert!(!g.contains_key("Guard"));
     }
 
     #[test]

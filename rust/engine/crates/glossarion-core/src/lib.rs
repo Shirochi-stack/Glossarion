@@ -4,14 +4,18 @@ pub mod db;
 pub mod epub;
 pub mod epub_compiler;
 pub mod epub_package;
+pub mod gender_tracking;
 pub mod glossary;
+pub mod glossary_files;
 pub mod glossary_history;
 pub mod glossary_rules;
 pub mod glossary_output;
+pub mod glossary_prompt;
 pub mod html_book;
 pub mod image_codec;
 pub mod image_archive;
 pub mod legacy_settings;
+pub mod output_mode;
 pub mod pdf_book;
 pub mod pdf_writer;
 pub mod profiles;
@@ -24,6 +28,7 @@ pub mod subtitle_formats;
 pub mod text_fixes;
 pub mod taxonomy;
 pub mod txt;
+pub mod unified_glossary;
 
 use std::path::{Path, PathBuf};
 

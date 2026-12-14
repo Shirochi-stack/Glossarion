@@ -333,9 +333,12 @@ impl TranslateSettings {
 /// `max(1000, (max output tokens - 500) / compression factor)`. With Auto Compression Factor on the
 /// factor comes from the output limit (`_update_auto_compression_factor`); with it off a Manual Chunk
 /// Size wins, otherwise the stored Compression Factor is used.
+///
+/// The factor follows the Output Token Limit; the budget follows the cache-adjusted limit
+/// (`cached_chunk_size`: the smallest per-key limit, lowered to what a provider said it accepts).
 pub fn chunk_budget_tokens(cfg: &ConfigStore) -> usize {
     let s = Settings::new(cfg);
-    let output_limit = s.int("max_output_tokens", 128_000).max(1);
+    let output_limit = effective_output_limit(cfg) as i64;
     let margin = 500i64;
     let minimum = 1000i64;
     let auto = s.boolean("auto_compression_factor", true);
@@ -345,18 +348,135 @@ pub fn chunk_budget_tokens(cfg: &ConfigStore) -> usize {
             return manual.max(minimum) as usize;
         }
     }
-    let factor = if auto {
-        auto_compression_factor(output_limit)
-    } else {
-        let f = s.float("compression_factor", 3.0);
-        if f <= 0.0 {
-            0.000_000_000_001
-        } else {
-            f
-        }
-    };
+    let factor = effective_compression_factor(cfg);
+    let factor = if factor <= 0.0 { 0.000_000_000_001 } else { factor };
     let raw = ((output_limit - margin) as f64 / factor) as i64;
     raw.max(minimum) as usize
+}
+
+/// PySide6's Output Token Limit default (`max_output_tokens`).
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 128_000;
+
+/// `_positive_output_limit`: a positive whole number, else `None`.
+fn positive_limit(v: Option<&Value>) -> Option<u32> {
+    let n = match v? {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?,
+        Value::String(s) => s.trim().parse::<i64>().ok()?,
+        _ => return None,
+    };
+    (n > 0).then(|| n.min(u32::MAX as i64) as u32)
+}
+
+/// `max_output_tokens` (Output Token Limit), sent with every request: the saved limit when it is
+/// positive, else PySide6's 128000. A provider that rejects it gets its own limit and the request is
+/// sent again (`glossarion_providers::output_limits`).
+pub fn max_output_tokens(cfg: &ConfigStore) -> u32 {
+    positive_limit(cfg.get("max_output_tokens").ok().flatten().as_ref())
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+}
+
+/// `_clamp_output_tokens_for_selected_model`: Antigravity routes cap Claude and Gemini at their
+/// proxy limit.
+fn clamp_for_model(model: &str, limit: u32) -> u32 {
+    if model.trim().to_ascii_lowercase().starts_with("antigravity") {
+        glossarion_providers::adapter_antigravity::clamp_output_tokens(model, limit)
+    } else {
+        limit
+    }
+}
+
+/// `_translation_output_routes`: `(model, configured limit)` of every enabled translation key
+/// (Multi API Keys when on, else the fallback keys when on), each key's own output limit or the
+/// Output Token Limit; the selected model when there are none.
+pub fn translation_output_routes(cfg: &ConfigStore) -> Vec<(String, u32)> {
+    let main_model = cfg
+        .get_str("model")
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.to_string());
+    let configured = max_output_tokens(cfg);
+    let pool = |toggle: &str, key: &str| -> Vec<Value> {
+        if !cfg.get_bool_any(&[toggle], false) {
+            return Vec::new();
+        }
+        let mut entries = cfg
+            .get(key)
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        if entries.is_empty() && key == "fallback_keys" {
+            entries = cfg
+                .get("fallback_api_keys")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+        }
+        entries
+    };
+    let mut keys = pool("use_multi_api_keys", "multi_api_keys");
+    if keys.is_empty() {
+        keys = pool("use_fallback_keys", "fallback_keys");
+    }
+    let mut routes = Vec::new();
+    for key in &keys {
+        let Some(obj) = key.as_object() else {
+            continue;
+        };
+        if !obj.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+            continue;
+        }
+        let model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&main_model)
+            .to_string();
+        let limit = positive_limit(obj.get("individual_output_token_limit"))
+            .or_else(|| positive_limit(obj.get("max_output_tokens")))
+            .unwrap_or(configured);
+        routes.push((model, limit));
+    }
+    if routes.is_empty() {
+        routes.push((main_model, configured));
+    }
+    routes
+}
+
+/// `get_initial_output_limit`: the smallest configured limit of the translation routes.
+pub fn initial_output_limit(cfg: &ConfigStore) -> u32 {
+    translation_output_routes(cfg)
+        .iter()
+        .map(|(model, limit)| clamp_for_model(model, *limit))
+        .min()
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+}
+
+/// `get_effective_output_limit`: like [`initial_output_limit`], each route lowered to the limit a
+/// provider said it accepts this session (`get_cached_output_token_limit`).
+pub fn effective_output_limit(cfg: &ConfigStore) -> u32 {
+    translation_output_routes(cfg)
+        .iter()
+        .map(|(model, limit)| {
+            let limit = clamp_for_model(model, *limit);
+            glossarion_providers::output_limits::capped_output_limit(model, limit)
+        })
+        .min()
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+}
+
+/// The main "Input->Output Compression" factor (`get_effective_compression_factor`, also
+/// GLOSSARY_REFINEMENT_COMPRESSION_FACTOR): with Auto Compression Factor on (default) the table for
+/// the main output token limit, otherwise the stored `compression_factor` (default 3.0).
+pub fn effective_compression_factor(cfg: &ConfigStore) -> f64 {
+    let s = Settings::new(cfg);
+    if s.boolean("auto_compression_factor", true) {
+        auto_compression_factor(max_output_tokens(cfg) as i64)
+    } else {
+        s.float("compression_factor", 3.0)
+    }
 }
 
 /// `ConfigStateMixin._update_auto_compression_factor` thresholds.
@@ -919,6 +1039,47 @@ mod tests {
             ("max_output_tokens", json!(8_500)),
         ]);
         assert_eq!(chunk_budget_tokens(&cfg), 4_000);
+    }
+
+    #[test]
+    fn output_limit_defaults_to_pyside6s_128000() {
+        assert_eq!(max_output_tokens(&cfg_with(&[])), 128_000);
+        assert_eq!(max_output_tokens(&cfg_with(&[("max_output_tokens", json!(0))])), 128_000);
+        assert_eq!(max_output_tokens(&cfg_with(&[("max_output_tokens", json!("9000"))])), 9_000);
+    }
+
+    #[test]
+    fn output_routes_take_the_smallest_key_limit_and_discovered_caps() {
+        let cfg = cfg_with(&[
+            ("model", json!("routes-test/main-model")),
+            ("max_output_tokens", json!(100_000)),
+            ("use_multi_api_keys", json!(true)),
+            (
+                "multi_api_keys",
+                json!([
+                    {"model": "routes-test/key-a", "individual_output_token_limit": 50_000},
+                    {"model": "", "enabled": true},
+                    {"model": "routes-test/off", "enabled": false, "individual_output_token_limit": 10}
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            translation_output_routes(&cfg),
+            vec![
+                ("routes-test/key-a".to_string(), 50_000),
+                ("routes-test/main-model".to_string(), 100_000)
+            ]
+        );
+        assert_eq!(initial_output_limit(&cfg), 50_000);
+        assert_eq!(effective_output_limit(&cfg), 50_000);
+        // a provider said main-model accepts 16384: the chunk budget starts from it
+        glossarion_providers::output_limits::remember_output_limit("main-model", 16_384);
+        assert_eq!(initial_output_limit(&cfg), 50_000);
+        assert_eq!(effective_output_limit(&cfg), 16_384);
+        assert_eq!(chunk_budget_tokens(&cfg), ((16_384.0 - 500.0) / 3.0) as usize);
+        // Antigravity routes are capped at the proxy's 64000
+        let cfg = cfg_with(&[("model", json!("antigravity/claude-sonnet-4-6"))]);
+        assert_eq!(initial_output_limit(&cfg), 64_000);
     }
 
     #[test]

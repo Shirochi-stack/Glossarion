@@ -296,6 +296,8 @@ pub fn provider_settings_from_config(
         "openrouter_preferred_provider".into(),
         s.string("openrouter_preferred_provider", "Auto"),
     );
+    // Long Decode (Gemini 4): auto / off / on (`gemini_long_decode`, GEMINI_LONG_DECODE).
+    out.insert("gemini_long_decode".into(), s.string("gemini_long_decode", "auto"));
     if let Some(Value::Object(map)) = s.value("gemini_safety_category_thresholds") {
         if !map.is_empty() {
             out.insert(
@@ -304,7 +306,46 @@ pub fn provider_settings_from_config(
             );
         }
     }
+    // Image / Video output mode (PySide6 `ENABLE_IMAGE_OUTPUT_MODE`, `ENABLE_VIDEO_OUTPUT_MODE`,
+    // `NANOGPT_VIDEO_DURATION`, `NANOGPT_VIDEO_RESOLUTION`): NanoGPT's image and video APIs.
+    use glossarion_core::output_mode;
+    let flag = |on: bool| if on { "1" } else { "0" }.to_string();
+    out.insert("image_output_mode".into(), flag(output_mode::image_output_enabled(cfg)));
+    out.insert("video_output_mode".into(), flag(output_mode::video_output_enabled(cfg)));
+    out.insert("nanogpt_video_duration".into(), output_mode::video_duration(cfg));
+    out.insert("nanogpt_video_resolution".into(), output_mode::video_resolution(cfg));
     out
+}
+
+/// PySide6's media interception: in the Image / Video output mode (or with an image / video
+/// model), an answer that is a media URL or a data URL is saved into the output folder and
+/// becomes `[GENERATED_IMAGE:path]` / `[GENERATED_VIDEO:path]`.
+async fn intercept_generated_media(
+    settings: &std::collections::BTreeMap<String, String>,
+    model: &str,
+    text: &str,
+) -> Option<Result<String>> {
+    let on = |k: &str| settings.get(k).map(|v| v == "1").unwrap_or(false);
+    let force_vision = on("force_vision");
+    let mut video = on("video_output_mode");
+    let mut image = on("image_output_mode") && !force_vision;
+    if !force_vision && !video && glossarion_providers::media_output::is_video_gen_model(model) {
+        video = true;
+    }
+    if !image && !video && !force_vision && glossarion_providers::media_output::is_image_gen_model(model) {
+        image = true;
+    }
+    if !image && !video {
+        return None;
+    }
+    glossarion_providers::media_output::media_reference(text)?;
+    let dir = glossarion_providers::media_output::media_dir(settings);
+    let client = reqwest::Client::new();
+    match glossarion_providers::media_output::save_generated_media(&client, text, video, &dir).await {
+        Ok(Some(marker)) => Some(Ok(marker)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
 }
 
 fn raw_entries_to_pool(
@@ -723,9 +764,10 @@ pub fn is_truncated_finish_reason(fr: Option<&str>) -> bool {
     let Some(raw) = fr else {
         return false;
     };
+    // "continuation": a Gemini 4 decode hop that ended at 65,536 tokens with Long Decode off
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
-        "length" | "max_tokens" | "max_output_tokens"
+        "length" | "max_tokens" | "max_output_tokens" | "continuation"
     )
 }
 
@@ -1265,6 +1307,11 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
 
         // Clone a clean request from base_req (ZERO override leakage across attempts!)
         let mut req = ctx.base_req.clone();
+        // `_normalize_token_params`: a request without its own limit gets the Output Token Limit
+        // (MAX_OUTPUT_TOKENS, default 128000).
+        if req.max_tokens.is_none() {
+            req.max_tokens = Some(crate::tsettings::max_output_tokens(ctx.config));
+        }
         req.model = model_id.clone();
         req.api_key = chosen_entry.api_key.clone();
         // NanoGPT-style providers drop long non-streaming requests: they always stream.
@@ -1275,6 +1322,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             false,
         );
         req.provider_settings = provider_settings_from_config(ctx.config);
+        // Values the caller set for this request (the media output folder, a vision scan) win.
+        for (k, v) in &ctx.base_req.provider_settings {
+            req.provider_settings.insert(k.clone(), v.clone());
+        }
         // Forced Truncation: how long the same text may repeat before the stream is stopped.
         req.provider_settings.insert(
             "forced_truncation_seconds".into(),
@@ -1914,6 +1965,20 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                                 None,
                             );
                         }
+                    }
+                }
+
+                // Image / Video output: a media answer is saved and becomes a marker.
+                if let Some(saved) = intercept_generated_media(&req.provider_settings, &model_id, &resp.text).await {
+                    let (level, msg) = match saved {
+                        Ok(marker) => {
+                            resp.text = marker;
+                            ("info", format!("📥 [{}] Media saved: {}", ctx.tag, resp.text))
+                        }
+                        Err(e) => ("warn", format!("⚠️ [{}] Failed to intercept/download media: {e}", ctx.tag)),
+                    };
+                    if let Some(eb) = ctx.bus {
+                        eb.log_stage(ctx.job_id, ctx.book_id, ctx.stage, level, "generated_media", msg, None);
                     }
                 }
 

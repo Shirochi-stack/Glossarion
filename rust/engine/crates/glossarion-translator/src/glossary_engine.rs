@@ -11,6 +11,7 @@ use glossarion_core::db::BookRecord;
 use glossarion_core::epub::read_epub_chapter_html;
 use glossarion_core::glossary::{
     compute_refinement_chunk_hash, compute_refinement_identity_hash, parse_extraction_response,
+    parse_extraction_response_for,
     strip_html_to_text, GlossaryRefinementProgress, GlossaryStore, NewGlossaryTerm, UpsertOutcome,
 };
 use glossarion_core::glossary_history;
@@ -62,13 +63,27 @@ pub fn build_single_pass_system_prompt(
     };
     // {glossary_prompt} of the Single Pass Header is the Balanced/Full prompt as its builder makes it.
     let glossary_prompt = profiles::fill_glossary_request_placeholders(
-        &profiles::fill_glossary_prompt(&glossary_prompt, "balanced_full", target_lang),
+        &glossarion_core::glossary_prompt::build_balanced_prompt(
+            &glossary_prompt,
+            &prompt_settings_for(config, target_lang),
+        ),
         "",
     );
     let header = config.get_str("single_pass_glossary_header_prompt").unwrap_or_default();
     crate::tsettings::build_single_pass_prompt(&header, glossary_prompt.trim(), base_system_prompt)
 }
 
+/// The glossary prompt settings (`glossary_settings::prompt_settings`) with `{language}` as given.
+fn prompt_settings_for(
+    config: &glossarion_core::config::ConfigStore,
+    target_lang: &str,
+) -> glossarion_core::glossary_prompt::GlossaryPromptSettings {
+    let mut settings = crate::glossary_settings::prompt_settings(config);
+    if !target_lang.trim().is_empty() {
+        settings.language = target_lang.trim().to_string();
+    }
+    settings
+}
 /// Split a Single-Pass response into `(optional_glossary_block, translated_html)`.
 /// Handles `<glossary>...</glossary>` as well as HTML-escaped `&lt;glossary&gt;...&lt;/glossary&gt;`.
 pub fn split_single_pass_response(raw: &str) -> (Option<String>, String) {
@@ -123,7 +138,43 @@ pub fn harvest_and_sync_glossary_for_mode(
     fuzzy_threshold: f64,
     minimal: bool,
 ) -> (usize, usize, usize, String) {
-    let mut parsed = parse_extraction_response(raw_block);
+    let (added, merged, total, format, _) = harvest_terms_for_mode(
+        glossary,
+        bus,
+        job_id,
+        book,
+        chapter_label,
+        raw_block,
+        fuzzy_threshold,
+        minimal,
+    );
+    (added, merged, total, format)
+}
+
+/// [`harvest_and_sync_glossary_for_mode`], also returning the entries it kept (what the gender
+/// tracker records).
+#[allow(clippy::too_many_arguments)]
+fn harvest_terms_for_mode(
+    glossary: &GlossaryStore,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapter_label: &str,
+    raw_block: &str,
+    fuzzy_threshold: f64,
+    minimal: bool,
+) -> (usize, usize, usize, String, Vec<NewGlossaryTerm>) {
+    // The rows' cells after gender are the prompt's custom columns; the relations column (the
+    // Relations Tracker's) is not kept in the glossary.
+    let settings_store = glossary.settings();
+    let mut parsed = parse_extraction_response_for(
+        raw_block,
+        &crate::glossary_settings::response_custom_fields(&settings_store, minimal),
+    );
+    let kept_fields = glossarion_core::glossary_output::persisted_custom_fields(&settings_store);
+    for t in &mut parsed.terms {
+        t.extra.retain(|k, _| kept_fields.iter().any(|f| f == k));
+    }
     let mut added = 0usize;
     let mut merged = 0usize;
     let mut skipped = parsed.skipped;
@@ -211,7 +262,112 @@ pub fn harvest_and_sync_glossary_for_mode(
         })),
     );
 
-    (added, merged, total, parsed.format)
+    (added, merged, total, parsed.format, parsed.terms)
+}
+
+/// `update_gender_tracker` for one request's entries: each entry is recorded at the first chapter of
+/// the request whose text contains its raw name (else the request's first chapter), as PySide6
+/// buckets a merged request's entries.
+fn record_gender_observations(
+    config: &ConfigStore,
+    glossary_csv: &Path,
+    source_path: &str,
+    terms: &[NewGlossaryTerm],
+    chapters: &[(&ChapterProgress, String)],
+) {
+    use glossarion_core::gender_tracking::{update_tracker_file, ChapterRef, Observed};
+    if terms.is_empty() || glossarion_core::gender_tracking::tracking_disabled(config) {
+        return;
+    }
+    let mut buckets: Vec<(Option<usize>, Vec<Observed<'_>>)> = Vec::new();
+    for t in terms {
+        let raw = t.source.trim();
+        let at = if chapters.is_empty() {
+            None
+        } else {
+            Some(
+                chapters
+                    .iter()
+                    .position(|(_, text)| !raw.is_empty() && text.contains(raw))
+                    .unwrap_or(0),
+            )
+        };
+        let obs = Observed {
+            raw_name: &t.source,
+            translated_name: &t.translation,
+            gender: &t.gender,
+            entry_type: &t.category,
+        };
+        match buckets.iter_mut().find(|(k, _)| *k == at) {
+            Some((_, v)) => v.push(obs),
+            None => buckets.push((at, vec![obs])),
+        }
+    }
+    for (at, entries) in buckets {
+        let chapter = match at {
+            Some(i) => {
+                let ch = chapters[i].0;
+                ChapterRef {
+                    index: Some(ch.spine_index),
+                    num: Some(ch.spine_index + 1),
+                    file: ch.source_href.clone(),
+                }
+            }
+            None => ChapterRef::default(),
+        };
+        if let Err(e) = update_tracker_file(config, glossary_csv, source_path, &entries, &chapter) {
+            tracing::warn!("could not write the gender tracker: {e}");
+        }
+    }
+}
+
+/// After extraction (`resolve_glossary_gender_variants` + `sync_gender_tracker_with_glossary`):
+/// a name with male and female observations gets the tracker's resolved gender, and the tracker's
+/// raw / translated names follow the glossary.
+fn settle_tracked_genders(config: &ConfigStore, glossary: &GlossaryStore, book: &BookRecord) {
+    use glossarion_core::gender_tracking as gt;
+    let glossary_csv = Path::new(&book.output_folder).join("glossary.csv");
+    let Some(tracker) = gt::load_for_glossary(config, &glossary_csv) else {
+        return;
+    };
+    let Ok(terms) = glossary.list(&book.id) else { return };
+    let types = glossarion_core::glossary_output::custom_entry_types(config);
+    let rows: Vec<(i64, String, String)> = terms
+        .iter()
+        .filter(|t| gt::type_has_gender(&types, &t.category))
+        .map(|t| (t.id, t.source.clone(), t.gender.clone()))
+        .collect();
+    for (id, gender) in gt::resolved_gender_updates(&tracker, &rows) {
+        let mut patch = serde_json::Map::new();
+        patch.insert("gender".into(), json!(gender));
+        let _ = glossary.update(id, &patch);
+    }
+    let names: Vec<(String, String, String)> = terms
+        .iter()
+        .map(|t| (t.category.clone(), t.source.clone(), t.translation.clone()))
+        .collect();
+    if let Err(e) = gt::sync_tracker_file(config, &glossary_csv, &names) {
+        tracing::warn!("could not write the gender tracker: {e}");
+    }
+}
+
+/// Minimal mode's filtered text in request-sized pieces: whole, or at "Chapter Split Threshold"
+/// characters, or (threshold 0) by lines to the input token budget.
+fn filtered_text_chunks(text: &str, chapter_split: bool, split_chars: usize, token_budget: usize) -> Vec<String> {
+    if !chapter_split {
+        return vec![text.to_string()];
+    }
+    if split_chars > 0 {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= split_chars {
+            return vec![text.to_string()];
+        }
+        return chars.chunks(split_chars).map(|c| c.iter().collect()).collect();
+    }
+    if crate::chunker::count_tokens(text) <= token_budget {
+        return vec![text.to_string()];
+    }
+    crate::chunker::split_by_lines(text, token_budget, None)
 }
 
 /// The parser's entry checks on a new response, as Glossarion's extractor applies them:
@@ -280,21 +436,10 @@ pub fn filter_extracted_terms(
 }
 
 /// Output token limit of a glossary request: `glossary_max_output_tokens` when positive, else
-/// (-1, its default, or unset) the main `max_output_tokens` (default 128000), as Glossarion's
-/// `_effective_glossary_output_limit` falls back from GLOSSARY_MAX_OUTPUT_TOKENS to
-/// MAX_OUTPUT_TOKENS.
+/// (-1, its default, or unset) the main `max_output_tokens` (default 128000), lowered to the key
+/// pool's limit while a glossary or multi-key pool is on (`_effective_glossary_output_limit`).
 pub fn glossary_output_limit(config: &ConfigStore) -> i64 {
-    let s = crate::tsettings::Settings::new(config);
-    let own = s.int("glossary_max_output_tokens", -1);
-    if own > 0 {
-        return own;
-    }
-    let main = s.int("max_output_tokens", 128_000);
-    if main > 0 {
-        main
-    } else {
-        128_000
-    }
+    crate::glossary_sizing::glossary_output_limit(config)
 }
 
 /// Input tokens one glossary request may carry: `(output limit - 500) / compression factor`, at
@@ -303,9 +448,24 @@ pub fn glossary_output_limit(config: &ConfigStore) -> i64 {
 /// "Auto" table for that limit when `glossary_auto_compression` is on (default), otherwise
 /// `glossary_compression_factor`.
 pub fn glossary_input_budget(config: &ConfigStore) -> usize {
-    let limit = glossary_output_limit(config);
+    glossary_input_budget_for_limit(config, glossary_output_limit(config))
+}
+
+/// [`glossary_output_limit`] for a model: lowered to the output limit a provider said this model
+/// accepts this session (`_effective_glossary_output_limit`'s `UnifiedClient._model_token_limits`).
+pub fn glossary_output_limit_for_model(config: &ConfigStore, model_id: &str) -> i64 {
+    let limit = glossary_output_limit(config).clamp(1, u32::MAX as i64) as u32;
+    glossarion_providers::output_limits::capped_output_limit(model_id, limit) as i64
+}
+
+/// [`glossary_input_budget`] for a given (possibly lowered) output limit. The Auto factor comes
+/// from the configured limit, not `limit`: PySide6 fixes `glossary_compression_factor` before the
+/// run and `_effective_glossary_output_limit` lowers only the output limit.
+pub fn glossary_input_budget_for_limit(config: &ConfigStore, limit: i64) -> usize {
     let factor = if config.get_bool_any(&["glossary_auto_compression"], true) {
-        glossary_auto_compression_factor(limit)
+        glossary_auto_compression_factor(
+            crate::glossary_sizing::glossary_configured_output_limit(config),
+        )
     } else {
         let f = config.get_f64_any(&["glossary_compression_factor"], 1.0);
         if f > 0.0 {
@@ -424,6 +584,7 @@ pub fn ensure_book_title_term(glossary: &GlossaryStore, book: &BookRecord) -> Re
             aliases: Vec::new(),
             note: String::new(),
             auto_inject: true,
+            extra: Default::default(),
         },
     )?;
     Ok(true)
@@ -442,6 +603,138 @@ pub async fn run_glossary_extraction<F>(
     book: &BookRecord,
     chapters: &[ChapterProgress],
     mode: &str,
+    cancel: &CancellationToken,
+    soft_stop: &AtomicBool,
+    on_progress: F,
+) -> Result<ExtractionSummary>
+where
+    F: FnMut(usize, usize),
+{
+    run_glossary_extraction_with_prompt(
+        config, glossary, providers, bus, job_id, book, chapters, mode, None, cancel, soft_stop,
+        on_progress,
+    )
+    .await
+}
+
+/// [`run_glossary_extraction`] with the system prompt given instead of the glossary profile's (the
+/// Parallel EPUB Glossary's pair prompt). Folds the book into the unified glossary at both ends of
+/// the run, leaves the "after extraction" editor backup and, with "Save Glossary Backup in Output",
+/// copies the glossary into the output's `Glossary_Backup/`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_glossary_extraction_with_prompt<F>(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapters: &[ChapterProgress],
+    mode: &str,
+    system_prompt_override: Option<&str>,
+    cancel: &CancellationToken,
+    soft_stop: &AtomicBool,
+    on_progress: F,
+) -> Result<ExtractionSummary>
+where
+    F: FnMut(usize, usize),
+{
+    sync_unified_glossary(config, glossary, bus, job_id, book, "start");
+    let result = extraction_passes(
+        config, glossary, providers, bus, job_id, book, chapters, mode, system_prompt_override,
+        cancel, soft_stop, on_progress,
+    )
+    .await;
+    let stopped = cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst);
+    after_glossary_extraction(config, glossary, bus, job_id, book, result.is_ok() && !stopped, stopped);
+    sync_unified_glossary(config, glossary, bus, job_id, book, "end");
+    result
+}
+
+/// The cross-novel unified glossary's start / end hook for this book (`unified_glossary.sync_phase`).
+pub fn sync_unified_glossary(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    stage: &str,
+) {
+    let mut log = |text: String| {
+        bus.log_stage(job_id, &book.id, "glossary", "info", "unified_glossary", text, None);
+    };
+    glossarion_core::unified_glossary::sync_phase(config, glossary, &book.id, stage, &mut log);
+}
+
+/// `backup_extracted_glossary` and `_mirror_glossary_outputs_to_backup` at the end of an extraction.
+pub fn after_glossary_extraction(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    complete: bool,
+    stopped: bool,
+) {
+    use glossarion_core::glossary_files as gf;
+    let out_dir = Path::new(&book.output_folder);
+    let gpath = out_dir.join("glossary.csv");
+    let terms = glossary.list(&book.id).unwrap_or_default();
+    if !terms.is_empty() && config.get_bool_any(&["glossary_auto_backup"], true) {
+        let data = gf::entries_data(&terms);
+        if gf::newest_backup_with_same_data(&gpath, &data).is_none() {
+            let op = gf::extraction_backup_operation(complete, stopped);
+            if let Ok(gf::BackupOutcome::Written(path, _)) =
+                gf::create_glossary_backup(config, &gpath, &data, op)
+            {
+                bus.log_stage(
+                    job_id,
+                    &book.id,
+                    "glossary",
+                    "info",
+                    "glossary_backup",
+                    format!(
+                        "💾 Glossary backup ({}): {}",
+                        gf::backup_operation_label(op),
+                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                    ),
+                    None,
+                );
+            }
+        }
+    }
+    let files: Vec<std::path::PathBuf> = ["glossary.csv", "glossary.json"]
+        .iter()
+        .map(|n| out_dir.join(n))
+        .collect();
+    let copied = gf::mirror_to_output_backup(config, out_dir, &files);
+    if !copied.is_empty() {
+        bus.log_stage(
+            job_id,
+            &book.id,
+            "glossary",
+            "info",
+            "glossary_backup",
+            format!(
+                "💾 Saved glossary backup in output: {}",
+                gf::output_backup_dir(out_dir).display()
+            ),
+            None,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn extraction_passes<F>(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapters: &[ChapterProgress],
+    mode: &str,
+    system_prompt_override: Option<&str>,
     cancel: &CancellationToken,
     soft_stop: &AtomicBool,
     on_progress: F,
@@ -477,6 +770,7 @@ where
             chapters,
             "minimal",
             MINIMAL_PASS_KEY_PREFIX,
+            None,
             cancel,
             soft_stop,
             |_, _| {},
@@ -484,8 +778,8 @@ where
         .await?;
     }
     extraction_pass(
-        config, glossary, providers, bus, job_id, book, chapters, mode, "", cancel, soft_stop,
-        on_progress,
+        config, glossary, providers, bus, job_id, book, chapters, mode, "",
+        system_prompt_override, cancel, soft_stop, on_progress,
     )
     .await
 }
@@ -504,6 +798,7 @@ async fn extraction_pass<F>(
     chapters: &[ChapterProgress],
     mode: &str,
     key_prefix: &str,
+    system_prompt_override: Option<&str>,
     cancel: &CancellationToken,
     soft_stop: &AtomicBool,
     mut on_progress: F,
@@ -519,6 +814,10 @@ where
     let g_provider_id = {
         let reg = providers.lock().unwrap();
         reg.resolve_model(&model_spec).0.id.clone()
+    };
+    let g_model_id = {
+        let reg = providers.lock().unwrap();
+        reg.resolve_model(&model_spec).1
     };
     let (g_reasoning_effort, g_thinking_budget) = if config
         .get_bool_any(&["disable_glossary_thinking", "glossary_disable_thinking"], false)
@@ -540,7 +839,8 @@ where
             0.3,
         )
         .clamp(0.0, 2.0) as f32;
-    let g_max_tokens = glossary_output_limit(config).clamp(512, u32::MAX as i64) as u32;
+    let g_output_limit = glossary_output_limit_for_model(config, &g_model_id);
+    let g_max_tokens = g_output_limit.clamp(1, u32::MAX as i64) as u32;
     let target_lang = crate::glossary_settings::glossary_target_language(config);
     let fuzzy_threshold = config
         .get_f64_any(&["glossary_fuzzy_threshold"], 0.90)
@@ -570,7 +870,7 @@ where
     // "Dynamic request splitting" (`glossary_enable_chapter_split`, default on): a request larger
     // than the extraction input budget is split; off, each merged group is sent whole.
     let chapter_split = config.get_bool_any(&["glossary_enable_chapter_split"], true);
-    let chunk_token_budget = glossary_input_budget(config);
+    let chunk_token_budget = glossary_input_budget_for_limit(config, g_output_limit);
     // Minimal mode's "Chapter Split Threshold": split at this many characters (0 = by tokens).
     let minimal_split_chars = if mode_lc == "minimal" {
         config.get_u64_any(&["glossary_chapter_split_threshold"], 0) as usize
@@ -581,6 +881,17 @@ where
     // conversation memory. Off, they are sent when contextual translation is on.
     let send_history = !config.get_bool_any(&["disable_glossary_history"], true)
         && config.get_bool_any(&["contextual"], false);
+    // "Manual Context Limit": the earlier exchanges remembered (rolling window), in
+    // `{book}_glossary_history.json` beside the glossary.
+    let ctx_limit = crate::glossary_sizing::context_limit(config);
+    let history_file =
+        crate::glossary_sizing::history_path(Path::new(&book.output_folder), &book.source_path);
+    let mut history = if send_history {
+        crate::glossary_sizing::load_history(&history_file)
+    } else {
+        Vec::new()
+    };
+    let glossary_csv = Path::new(&book.output_folder).join("glossary.csv");
 
     let active_gprof = profiles::list_glossary_profiles(config).ok();
     let target_bucket_key = if mode_lc == "minimal" {
@@ -616,7 +927,15 @@ where
     } else {
         g_template
     };
-    let g_system_prompt = profiles::fill_glossary_prompt(&g_template, target_bucket_key, &target_lang);
+    let g_template = match system_prompt_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(over) => over.to_string(),
+        None => g_template,
+    };
+    let g_system_prompt = glossarion_core::glossary_prompt::build_extraction_prompt(
+        &g_template,
+        target_bucket_key,
+        &prompt_settings_for(config, &target_lang),
+    );
 
     let batch_enabled =
         config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
@@ -633,6 +952,39 @@ where
         .unwrap_or_default();
 
     let mut target_chapters: Vec<&ChapterProgress> = chapters.iter().collect();
+    // An EPUB's special files are left out (`extract_glossary_from_epub`), decided over the book's
+    // whole reading order so "Never Consider in Between Files as Special" sees its real boundaries.
+    if book.source_path.to_ascii_lowercase().ends_with(".epub") {
+        let mut reading_order: Vec<String> = glossarion_core::epub::inspect_epub(Path::new(&book.source_path))
+            .map(|m| m.spine.into_iter().map(|s| s.full_path).collect())
+            .unwrap_or_default();
+        if reading_order.is_empty() {
+            let mut ordered: Vec<&ChapterProgress> = chapters.iter().collect();
+            ordered.sort_by_key(|c| c.spine_index);
+            reading_order = ordered.iter().map(|c| c.source_href.clone()).collect();
+        }
+        let flags = crate::chapter_rules::glossary_special_file_flags(config, &reading_order);
+        let special: HashSet<&str> = reading_order
+            .iter()
+            .zip(flags)
+            .filter(|(_, special)| *special)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let before = target_chapters.len();
+        target_chapters.retain(|c| !special.contains(c.source_href.as_str()));
+        let skipped = before - target_chapters.len();
+        if skipped > 0 {
+            bus.log_stage(
+                job_id,
+                &book.id,
+                "glossary",
+                "info",
+                "glossary_special_files",
+                format!("⏭️ Skipped {skipped} special file(s) (enable 'Translate Special Files' to include them)"),
+                None,
+            );
+        }
+    }
     if max_chapters_cfg > 0 && target_chapters.len() > max_chapters_cfg {
         target_chapters.truncate(max_chapters_cfg);
     }
@@ -663,6 +1015,24 @@ where
         ),
         None,
     );
+    // PySide6's start log (text_jobs): the "Format" line with the manual custom fields
+    // (`manual_custom_fields`).
+    let mut format_parts: Vec<String> = ["type", "raw_name", "translated_name", "gender"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    format_parts.extend(glossarion_core::glossary_prompt::string_list(
+        config.get("manual_custom_fields").ok().flatten(),
+    ));
+    bus.log_stage(
+        job_id,
+        &book.id,
+        "glossary",
+        "info",
+        "glossary_format",
+        format!("   Format: Simple ({})", format_parts.join(", ")),
+        None,
+    );
 
     if pending_chapters.is_empty() {
         let existing_total = glossary.list(&book.id).map(|v| v.len()).unwrap_or(0);
@@ -686,11 +1056,76 @@ where
     }
 
     let source_epub = Path::new(&book.source_path);
-    let merged_groups: Vec<(usize, Vec<&ChapterProgress>)> = pending_chapters
-        .chunks(merge_count)
-        .enumerate()
-        .map(|(idx, slice)| (idx, slice.to_vec()))
-        .collect();
+    // Minimal mode with "Smart Filtering" on: the pending chapters' text is joined and filtered
+    // once (GlossaryManager._filter_text_for_glossary), and the filtered text is sent in
+    // request-sized pieces; each piece is a group of all those chapters.
+    let use_smart_filter = is_minimal && crate::glossary_smart_filter::smart_filter_enabled(config);
+    let mut filtered_texts: Vec<(&ChapterProgress, String)> = Vec::new();
+    let merged_groups: Vec<(usize, Vec<&ChapterProgress>, Option<String>)> = if use_smart_filter {
+        let mut kept: Vec<&ChapterProgress> = Vec::new();
+        for ch in &pending_chapters {
+            let html = read_source_html(source_epub, &ch.source_href).unwrap_or_default();
+            let plain = strip_html_to_text(&html);
+            if plain.trim().is_empty()
+                || (skip_title_header_only && crate::glossary_settings::is_title_header_only(&html))
+            {
+                let _ = glossary.mark_chapter_extracted(
+                    &book.id,
+                    &progress_key(&ch.key),
+                    "completed",
+                    &model_spec,
+                    "",
+                    0,
+                    &[],
+                );
+                processed += 1;
+                continue;
+            }
+            kept.push(*ch);
+            filtered_texts.push((*ch, plain));
+        }
+        let all_text = filtered_texts
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let opts = crate::glossary_smart_filter::FilterOptions::from_config(config);
+        let filtered = crate::glossary_smart_filter::filter_text_for_glossary(&all_text, &opts);
+        bus.log_stage(
+            job_id,
+            &book.id,
+            "glossary",
+            "info",
+            "glossary_smart_filter",
+            format!(
+                "📑 Smart filter: {} → {} chars, {} sentences, {} terms (min frequency {}, max sentences {})",
+                all_text.chars().count(),
+                filtered.text.chars().count(),
+                filtered.sentences,
+                filtered.frequent_terms.len(),
+                opts.min_frequency,
+                opts.max_sentences,
+            ),
+            None,
+        );
+        if filtered.text.trim().is_empty() {
+            Vec::new()
+        } else {
+            filtered_text_chunks(&filtered.text, chapter_split, minimal_split_chars, chunk_token_budget)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, text)| (idx, kept.clone(), Some(text)))
+                .collect()
+        }
+    } else {
+        pending_chapters
+            .chunks(merge_count)
+            .enumerate()
+            .map(|(idx, slice)| (idx, slice.to_vec(), None))
+            .collect()
+    };
+    let filtered_texts = &filtered_texts;
+    let filtered_failed = AtomicBool::new(false);
     let total_batches = merged_groups.len();
     let max_retries = config.get_u64_any(&["max_retries"], 7).clamp(1, 8) as usize;
 
@@ -714,35 +1149,23 @@ where
             break;
         }
 
-        // Snapshot rolling glossary once at the start of the wave so all parallel requests in
-        // this wave share consistent existing translations, while the next wave sees everything
-        // harvested in this wave!
-        let existing_terms = glossary.list(&book.id).unwrap_or_default();
         let wave_prompt = g_system_prompt.clone();
-        // Glossarion sends earlier entries as one assistant memory message, never inside the system prompt.
-        let existing_memory: Option<ChatMessage> = if existing_terms.is_empty() || !send_history {
-            None
+        // The context history as it stands at the start of the wave (trim_context_history): the
+        // earlier answers, sent as assistant memory, never inside the system prompt.
+        let context_msgs: Vec<ChatMessage> = if send_history {
+            crate::glossary_sizing::context_messages(&history, ctx_limit, &model_spec)
         } else {
-            let listing: String = existing_terms
-                .iter()
-                .rev()
-                .take(80)
-                .map(|t| format!("- {} => {}", t.source, t.translation))
-                .collect::<Vec<_>>()
-                .join("\n");
-            Some(ChatMessage {
-                role: "assistant".into(),
-                content: format!(
-                    "[MEMORY - PREVIOUSLY EXTRACTED GLOSSARY]\nThese are previously extracted glossary entries provided for context only.\nBuild upon these but do NOT repeat these entries verbatim in your response.\n\n{listing}\n\n[END MEMORY BLOCK]\n"
-                ),
-            })
+            Vec::new()
         };
 
-        let wave_futures = wave.iter().map(|(b_idx, batch)| {
+        let wave_futures = wave.iter().map(|(b_idx, batch, prebuilt)| {
             let b_idx = *b_idx;
             let batch = batch.clone();
+            let prebuilt = prebuilt.clone();
             let wave_prompt = wave_prompt.clone();
-            let existing_memory = existing_memory.clone();
+            let context_msgs = context_msgs.clone();
+            let glossary_csv = &glossary_csv;
+            let filtered_failed = &filtered_failed;
             let model_spec = model_spec.clone();
             let g_reasoning_effort = g_reasoning_effort.clone();
             let processed_ref = &processed_atomic;
@@ -751,11 +1174,101 @@ where
 
             async move {
                 if cancel.is_cancelled() {
-                    return Ok::<(usize, usize), anyhow::Error>((0, 0));
+                    return Ok::<(usize, usize, Vec<(String, String)>), anyhow::Error>((0, 0, Vec::new()));
+                }
+
+                // The exchanges (sent text, answer) this group adds to the context history.
+                let mut exchanges: Vec<(String, String)> = Vec::new();
+                if let Some(text) = prebuilt {
+                    // A piece of Minimal mode's filtered text: one request; the chapters are marked
+                    // when every piece is done.
+                    let tag = if total_batches > 1 {
+                        format!("Filtered text part {}/{total_batches}", b_idx + 1)
+                    } else {
+                        "Filtered text".to_string()
+                    };
+                    let req = CompletionRequest {
+                        model: model_spec.clone(),
+                        system_prompt: profiles::fill_glossary_request_placeholders(&wave_prompt, &text),
+                        messages: context_msgs
+                            .iter()
+                            .cloned()
+                            .chain(std::iter::once(ChatMessage { role: "user".into(), content: text.clone() }))
+                            .collect(),
+                        temperature: Some(g_temp),
+                        max_tokens: Some(g_max_tokens),
+                        reasoning_effort: g_reasoning_effort.clone(),
+                        thinking_budget: g_thinking_budget,
+                        ..Default::default()
+                    };
+                    let res = match dispatch_completion(DispatchContext {
+                        config,
+                        providers,
+                        rotators: rotators_ref,
+                        default_model_spec: &model_spec,
+                        base_req: &req,
+                        max_retries,
+                        cancel,
+                        bus: Some(bus),
+                        job_id,
+                        book_id: &book.id,
+                        stage: "glossary",
+                        tag: &tag,
+                        chapter_key: &batch[0].key,
+                        allow_streaming: false,
+                        check_refusals: true,
+                        retry_truncated: false,
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if cancel.is_cancelled() {
+                                return Err(e);
+                            }
+                            filtered_failed.store(true, Ordering::SeqCst);
+                            let err_s = e.to_string();
+                            for ch in &batch {
+                                let _ = glossary.mark_chapter_extracted(
+                                    &book.id,
+                                    &progress_key(&ch.key),
+                                    "failed",
+                                    &model_spec,
+                                    "",
+                                    0,
+                                    std::slice::from_ref(&err_s),
+                                );
+                            }
+                            bus.log_stage(
+                                job_id,
+                                &book.id,
+                                "glossary",
+                                "error",
+                                "glossary_batch_failed",
+                                format!("❌ [Glossary {tag}] Failed after retries ({err_s}) — marked chapters failed so re-running Extract Glossary retries them."),
+                                None,
+                            );
+                            return Ok((0, 0, exchanges));
+                        }
+                    };
+                    let (added, merged, _, _, terms) = harvest_terms_for_mode(
+                        glossary,
+                        bus,
+                        job_id,
+                        book,
+                        &tag,
+                        &res.response.text,
+                        fuzzy_threshold,
+                        is_minimal,
+                    );
+                    record_gender_observations(config, glossary_csv, &book.source_path, &terms, filtered_texts);
+                    exchanges.push((text, res.response.text.clone()));
+                    return Ok((added, merged, exchanges));
                 }
 
                 // Build full text for this merged group (chunked properly if huge, never truncated!)
                 let mut combined_html = String::new();
+                let mut chapter_texts: Vec<(&ChapterProgress, String)> = Vec::new();
                 for ch in &batch {
                     let html = read_source_html(source_epub, &ch.source_href).unwrap_or_default();
                     let plain = strip_html_to_text(&html);
@@ -780,6 +1293,7 @@ where
                         combined_html.push_str("\n\n---\n\n");
                     }
                     combined_html.push_str(&format!("<p>[{}]</p>\n{}", ch.title, html));
+                    chapter_texts.push((*ch, plain));
                 }
 
                 if combined_html.trim().is_empty() {
@@ -787,7 +1301,7 @@ where
                     if let Ok(mut cb) = progress_cb_ref.lock() {
                         (*cb)(done_now, total_selected);
                     }
-                    return Ok((0, 0));
+                    return Ok((0, 0, exchanges));
                 }
 
                 let chunks = extraction_chunks(
@@ -828,12 +1342,12 @@ where
                             &wave_prompt,
                             &plain_chunk,
                         ),
-                        messages: existing_memory
+                        messages: context_msgs
                             .iter()
                             .cloned()
                             .chain(std::iter::once(ChatMessage {
                                 role: "user".into(),
-                                content: plain_chunk,
+                                content: plain_chunk.clone(),
                             }))
                             .collect(),
                         temperature: Some(g_temp),
@@ -889,7 +1403,7 @@ where
                                 format!("❌ [Glossary {tag}] Failed after retries ({err_s}) — marked chapters failed so re-running Extract Glossary retries them."),
                                 None,
                             );
-                            return Ok((batch_added, batch_merged));
+                            return Ok((batch_added, batch_merged, exchanges));
                         }
                     };
 
@@ -903,7 +1417,7 @@ where
                         },
                     );
 
-                    let (added, merged, _, _) = harvest_and_sync_glossary_for_mode(
+                    let (added, merged, _, _, terms) = harvest_terms_for_mode(
                         glossary,
                         bus,
                         job_id,
@@ -913,6 +1427,8 @@ where
                         fuzzy_threshold,
                         is_minimal,
                     );
+                    record_gender_observations(config, glossary_csv, &book.source_path, &terms, &chapter_texts);
+                    exchanges.push((plain_chunk, res.response.text.clone()));
                     batch_added += added;
                     batch_merged += merged;
                 }
@@ -934,17 +1450,53 @@ where
                         (*cb)(done_now, total_selected);
                     }
                 }
-                Ok((batch_added, batch_merged))
+                Ok((batch_added, batch_merged, exchanges))
             }
         });
 
         let results = futures::future::join_all(wave_futures).await;
+        let mut history_changed = false;
         for r in results {
-            let (added, merged) = r?;
+            let (added, merged, exchanges) = r?;
             total_added += added;
             total_merged += merged;
+            // in request order, after the wave (HistoryManager.append_to_history)
+            if send_history {
+                for (user, assistant) in exchanges {
+                    crate::glossary_sizing::append_exchange(&mut history, &user, &assistant, ctx_limit);
+                    history_changed = true;
+                }
+            }
+        }
+        if history_changed {
+            if let Err(e) = crate::glossary_sizing::save_history(&history_file, &history) {
+                tracing::warn!("could not save the glossary history: {e}");
+            }
         }
     }
+
+    // The filtered Minimal text is done: its chapters are extracted unless a piece failed.
+    if use_smart_filter && !cancel.is_cancelled() && !filtered_failed.load(Ordering::SeqCst) {
+        let done: Vec<&ChapterProgress> = filtered_texts.iter().map(|(ch, _)| *ch).collect();
+        for ch in &done {
+            let _ = glossary.mark_chapter_extracted(
+                &book.id,
+                &progress_key(&ch.key),
+                "completed",
+                &model_spec,
+                "",
+                total_added,
+                &[],
+            );
+        }
+        let done_now = processed_atomic.fetch_add(done.len(), Ordering::SeqCst) + done.len();
+        if let Ok(mut cb) = progress_cb.lock() {
+            (*cb)(done_now, total_selected);
+        }
+    }
+
+    // Tracker-confirmed gender conflicts resolved, tracker names synced with the glossary.
+    settle_tracked_genders(config, glossary, book);
 
     processed = processed_atomic.load(Ordering::SeqCst);
 
@@ -1041,145 +1593,15 @@ Critical refinement rules:
 
 Return only the refined glossary content. Do not include markdown, explanations, comments, or surrounding prose.";
 
-const SURNAME_TRACKING_PLACEHOLDER: &str = "{surname_tracking_instruction}";
-
-/// What `{surname_tracking_instruction}` expands to while its conditions hold (built in: an enabled
-/// Surnames entry type exists), word for word Glossarion's `_SURNAME_TRACKING_INSTRUCTION_TEXT`.
-const SURNAME_TRACKING_INSTRUCTION_TEXT: &str = "Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character with only a given name is an error. Preserve shared surname entries; they do NOT replace the required full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the source-language full name in raw_name and its target-language equivalent in translated_name, respecting each language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before returning the glossary, verify that no resolved character remains in a given-name-only entry.";
-
-/// The stored placeholder texts (`glossary_placeholder_texts`: an object, or its JSON text).
-fn stored_placeholder_texts(config: &ConfigStore) -> serde_json::Map<String, serde_json::Value> {
-    match crate::tsettings::Settings::new(config).value("glossary_placeholder_texts") {
-        Some(serde_json::Value::Object(m)) => m,
-        Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(&s)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default(),
-        _ => serde_json::Map::new(),
-    }
-}
-
-/// A stored condition in Glossarion's form (`normalize_placeholder_condition`), or None.
-fn normalize_placeholder_condition(value: &serde_json::Value) -> Option<String> {
-    let text = value.as_str().unwrap_or("").trim();
-    let negated = text.starts_with('!');
-    let body = if negated { text[1..].trim() } else { text };
-    let body = if let Some(name) = body.strip_prefix("entry_type:") {
-        let name = name.trim();
-        if name.is_empty() {
-            return None;
-        }
-        format!("entry_type:{name}")
-    } else if ["description", "gender_types", "gender_context", "relations"].contains(&body) {
-        body.to_string()
-    } else {
-        return None;
-    };
-    Some(if negated { format!("!{body}") } else { body })
-}
-
-/// Whether a placeholder condition holds (`PlaceholderConditionFacts.holds`, Balanced mode as the
-/// Glossary Refinement uses).
-fn placeholder_condition_holds(config: &ConfigStore, condition: &str) -> bool {
-    let s = crate::tsettings::Settings::new(config);
-    let negated = condition.starts_with('!');
-    let body = if negated { &condition[1..] } else { condition };
-    let entry_types = || -> serde_json::Map<String, serde_json::Value> {
-        match s.value("custom_entry_types") {
-            Some(serde_json::Value::Object(m)) if !m.is_empty() => m,
-            _ => crate::tsettings::taxonomy_default("custom_entry_types")
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default(),
-        }
-    };
-    let enabled = |cfg: &serde_json::Value| {
-        cfg.as_object()
-            .map(|o| o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
-            .unwrap_or(true)
-    };
-    let value = if let Some(type_name) = body.strip_prefix("entry_type:") {
-        let key = refinement_type_key(type_name);
-        entry_types()
-            .iter()
-            .any(|(name, cfg)| refinement_type_key(name) == key && enabled(cfg))
-    } else {
-        match body {
-            "description" => match s.value("custom_glossary_fields") {
-                Some(serde_json::Value::Array(a)) => a
-                    .iter()
-                    .any(|f| f.as_str().map(|f| f.trim().eq_ignore_ascii_case("description")).unwrap_or(false)),
-                _ => false,
-            },
-            "gender_types" => entry_types().values().any(|cfg| {
-                enabled(cfg) && cfg.get("has_gender").and_then(|v| v.as_bool()).unwrap_or(false)
-            }),
-            "gender_context" => s.boolean("include_gender_context", false),
-            _ => s.boolean("glossary_enable_relations_tracker", false),
-        }
-    };
-    value != negated
-}
-
-/// What `{surname_tracking_instruction}` expands to (`surname_tracking_instruction_text`): the
-/// stored ("Edit placeholder text") or built-in text while its conditions hold, else "".
-fn surname_tracking_instruction_text(config: &ConfigStore) -> String {
-    const NAME: &str = "surname_tracking_instruction";
-    let stored = stored_placeholder_texts(config);
-    let conditions: Vec<String> = match stored
-        .get("@conditions")
-        .and_then(|c| c.as_object())
-        .and_then(|c| c.get(NAME))
-        .and_then(|c| c.as_array())
-    {
-        Some(list) => {
-            let mut out: Vec<String> = Vec::new();
-            for c in list.iter().filter_map(normalize_placeholder_condition) {
-                if !out.contains(&c) {
-                    out.push(c);
-                }
-            }
-            out
-        }
-        None => vec!["entry_type:surnames".to_string()],
-    };
-    if !conditions.iter().all(|c| placeholder_condition_holds(config, c)) {
-        return String::new();
-    }
-    stored
-        .get(NAME)
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| SURNAME_TRACKING_INSTRUCTION_TEXT.to_string())
-}
-
-/// Expand a line-owning placeholder; an empty text removes every line holding only it (with an
-/// optional "- " bullet), as `_expand_line_placeholder` / `_strip_placeholder_line`.
-fn expand_line_placeholder(prompt: &str, placeholder: &str, text: &str) -> String {
-    let prompt = if text.is_empty() {
-        let re = regex::Regex::new(&format!(
-            r"(?m)^[ \t]*-?[ \t]*{}[ \t]*\r?\n?",
-            regex::escape(placeholder)
-        ))
-        .expect("placeholder line pattern");
-        re.replace_all(prompt, "").into_owned()
-    } else {
-        prompt.to_string()
-    };
-    prompt.replace(placeholder, text)
-}
-
 /// Expand `{surname_tracking_instruction}` (and `{{...}}`) in a Glossary Refinement prompt
-/// (`_apply_surname_tracking_placeholder`).
+/// (`_apply_surname_tracking_placeholder`): PySide6's text, or the user's ("Edit placeholder text"),
+/// while its conditions hold (built in: an enabled Surnames entry type exists).
 fn apply_surname_tracking_placeholder(prompt: &str, config: &ConfigStore) -> String {
-    if !prompt.contains(SURNAME_TRACKING_PLACEHOLDER) {
-        return prompt.to_string();
-    }
-    let text = surname_tracking_instruction_text(config);
-    let double = format!("{{{SURNAME_TRACKING_PLACEHOLDER}}}");
-    let prompt = expand_line_placeholder(prompt, &double, &text);
-    expand_line_placeholder(&prompt, SURNAME_TRACKING_PLACEHOLDER, &text)
+    glossarion_core::glossary_prompt::apply_surname_tracking_placeholder(
+        prompt,
+        &crate::glossary_settings::prompt_settings(config),
+    )
 }
-
 fn refinement_type_key(value: &str) -> String {
     let key = value.trim().to_lowercase();
     if key == "term" || key == "terms" {
@@ -1238,15 +1660,43 @@ fn format_csv_cell(val: &str, delimiter: char) -> String {
     }
 }
 
-fn refinement_columns(entries: &[glossarion_core::glossary::GlossaryTerm]) -> Vec<&'static str> {
-    let mut cols = vec!["type", "raw_name", "translated_name"];
-    if entries.iter().any(|t| !t.gender.trim().is_empty()) {
-        cols.push("gender");
+/// The refinement column schema (`_entry_columns`): type, raw_name, translated_name, gender, the
+/// description column while it is a custom column (`custom_fields`), then the other custom columns in
+/// their order, then any other column an entry has a value in.
+fn refinement_columns(
+    entries: &[glossarion_core::glossary::GlossaryTerm],
+    custom_fields: &[String],
+) -> Vec<String> {
+    let mut cols: Vec<String> = ["type", "raw_name", "translated_name", "gender"]
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    let standard = ["type", "raw_name", "translated_name", "gender", "description"];
+    let fields: Vec<&str> = custom_fields
+        .iter()
+        .map(|f| f.trim())
+        .filter(|f| !f.is_empty())
+        .collect();
+    if let Some(desc) = fields.iter().find(|f| f.eq_ignore_ascii_case("description")) {
+        cols.push(desc.to_string());
     }
-    if entries.iter().any(|t| !t.note.trim().is_empty()) {
-        cols.push("description");
+    for f in &fields {
+        if !standard.contains(&f.to_lowercase().as_str()) && !cols.iter().any(|c| c == f) {
+            cols.push(f.to_string());
+        }
+    }
+    for t in entries {
+        for k in t.extra.keys() {
+            if !standard.contains(&k.to_lowercase().as_str()) && !cols.iter().any(|c| c == k) {
+                cols.push(k.clone());
+            }
+        }
     }
     cols
+}
+
+fn as_strs(columns: &[String]) -> Vec<&str> {
+    columns.iter().map(String::as_str).collect()
 }
 
 fn serialize_refinement_rows(
@@ -1263,8 +1713,8 @@ fn serialize_refinement_rows(
                 "raw_name" => t.source.as_str(),
                 "translated_name" => t.translation.as_str(),
                 "gender" => t.gender.as_str(),
-                "description" => t.note.as_str(),
-                _ => "",
+                c if c.eq_ignore_ascii_case("description") => t.note.as_str(),
+                other => t.extra.get(other).map(String::as_str).unwrap_or(""),
             };
             cells.push(format_csv_cell(val, delimiter));
         }
@@ -1464,7 +1914,16 @@ fn parse_refinement_response(
         .position(|&c| c == "translated_name")
         .unwrap_or(2);
     let gender_idx = columns.iter().position(|&c| c == "gender");
-    let desc_idx = columns.iter().position(|&c| c == "description");
+    let desc_idx = columns.iter().position(|&c| c.eq_ignore_ascii_case("description"));
+    let custom_idx: Vec<(usize, &str)> = columns
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, c)| {
+            !matches!(c, "type" | "raw_name" | "translated_name" | "gender")
+                && !c.eq_ignore_ascii_case("description")
+        })
+        .collect();
 
     let mut out = Vec::new();
     let normalized = if delimiter == '\u{001F}' {
@@ -1510,6 +1969,13 @@ fn parse_refinement_response(
             .unwrap_or("")
             .trim()
             .to_string();
+        let extra: std::collections::BTreeMap<String, String> = custom_idx
+            .iter()
+            .filter_map(|&(i, c)| {
+                let v = cells.get(i).map(|s| s.trim()).unwrap_or("");
+                (!v.is_empty()).then(|| (c.to_string(), v.to_string()))
+            })
+            .collect();
         out.push(NewGlossaryTerm {
             source: src.to_string(),
             translation: tr.to_string(),
@@ -1522,6 +1988,7 @@ fn parse_refinement_response(
             aliases: Vec::new(),
             note,
             auto_inject: true,
+            extra,
         });
     }
 
@@ -1541,10 +2008,7 @@ fn parse_refinement_response(
 }
 
 fn is_truncated_finish(finish_reason: Option<&str>) -> bool {
-    matches!(
-        finish_reason.unwrap_or("").trim().to_ascii_lowercase().as_str(),
-        "length" | "max_tokens" | "max_output_tokens"
-    )
+    crate::dispatch::is_truncated_finish_reason(finish_reason)
 }
 
 /// Real LLM-driven Glossary Refinement pass matching Legacy `glossary_refinement.py`:
@@ -1611,23 +2075,12 @@ pub async fn run_glossary_refinement(
             0.3,
         )
         .clamp(0.0, 2.0) as f32;
-    let g_max_tokens = glossary_output_limit(config).clamp(1024, u32::MAX as i64) as u32;
-    let compression_factor = config
-        .get_f64_any(
-            &[
-                "glossary_refinement_compression_factor",
-                "compression_factor",
-                "glossary_compression_factor",
-            ],
-            1.3,
-        )
-        .clamp(0.5, 4.0);
-    let context_limit = config
-        .get_u64_any(&["manual_context_limit", "manual_chunk_size"], 12_000)
-        .max(2_000) as usize;
-    let available_tokens = (((g_max_tokens.saturating_sub(500)) as f64 / compression_factor).floor()
-        as usize)
-        .clamp(1_000, context_limit.saturating_sub(2_000).max(1_000));
+    // PySide6: the refinement pool's output limit (else the extraction limit), and
+    // `_compute_safe_input_tokens` with GLOSSARY_REFINEMENT_COMPRESSION_FACTOR, the main effective
+    // compression factor.
+    let (refine_out, available_tokens, compression_factor) =
+        crate::glossary_sizing::refinement_sizing(config);
+    let g_max_tokens = refine_out.clamp(1, u32::MAX as i64) as u32;
 
     let raw_system_prompt = config
         .get_str_any(&["glossary_refinement_system_prompt", "glossary_refinement_prompt"])
@@ -1700,6 +2153,7 @@ pub async fn run_glossary_refinement(
                 aliases: t.aliases.clone(),
                 note: t.note.clone(),
                 auto_inject: t.auto_inject,
+                extra: t.extra.clone(),
             });
         } else {
             to_refine.push(t.clone());
@@ -1748,6 +2202,8 @@ pub async fn run_glossary_refinement(
         .collect();
     let reopen_on_source_change =
         config.get_bool_any(&["glossary_refinement_reopen_on_source_change"], false);
+    // The glossary's custom columns: the refinement rows carry them (`_entry_columns`).
+    let refine_custom_fields = glossarion_core::glossary_output::persisted_custom_fields(config);
 
     let mut entries_by_type: Vec<(String, Vec<glossarion_core::glossary::GlossaryTerm>)> =
         Vec::new();
@@ -1778,6 +2234,7 @@ pub async fn run_glossary_refinement(
                                 aliases: t.aliases,
                                 note: t.note,
                                 auto_inject: t.auto_inject,
+                                extra: t.extra.clone(),
                             });
                         }
                         continue;
@@ -1831,7 +2288,7 @@ pub async fn run_glossary_refinement(
     struct PlannedChunk {
         idx: usize,
         label: String,
-        columns: Vec<&'static str>,
+        columns: Vec<String>,
         entries: Vec<glossarion_core::glossary::GlossaryTerm>,
         payload: String,
         tokens: usize,
@@ -1842,7 +2299,8 @@ pub async fn run_glossary_refinement(
     match chunking_mode.as_str() {
         "by_type" | "separate" => {
             for (cat, items) in &entries_by_type {
-                let cols = refinement_columns(items);
+                let cols_owned = refinement_columns(items, &refine_custom_fields);
+                let cols = as_strs(&cols_owned);
                 let parts: Vec<Vec<glossarion_core::glossary::GlossaryTerm>> =
                     partition_entries_for_budget(items, &cols, delimiter, available_tokens)
                         .into_iter()
@@ -1855,7 +2313,7 @@ pub async fn run_glossary_refinement(
                     planned.push(PlannedChunk {
                         idx: planned.len(),
                         label: cat.clone(),
-                        columns: cols.clone(),
+                        columns: cols_owned.clone(),
                         entries: part,
                         payload,
                         tokens,
@@ -1865,7 +2323,8 @@ pub async fn run_glossary_refinement(
             }
         }
         "chunked" => {
-            let cols = refinement_columns(&to_refine);
+            let cols_owned = refinement_columns(&to_refine, &refine_custom_fields);
+            let cols = as_strs(&cols_owned);
             let mut sorted = to_refine.clone();
             sorted.sort_by_key(|t| refinement_type_priority(&t.category));
             let parts: Vec<Vec<glossarion_core::glossary::GlossaryTerm>> =
@@ -1880,7 +2339,7 @@ pub async fn run_glossary_refinement(
                 planned.push(PlannedChunk {
                     idx: planned.len(),
                     label: "selected entries".into(),
-                    columns: cols.clone(),
+                    columns: cols_owned.clone(),
                     entries: part,
                     payload,
                     tokens,
@@ -1891,7 +2350,8 @@ pub async fn run_glossary_refinement(
         _ => {
             // "all" (default): single request if it fits in `available_tokens`,
             // otherwise priority-aware first-fit bin packing (Characters -> Surnames -> gendered -> rest).
-            let cols = refinement_columns(&to_refine);
+            let cols_owned = refinement_columns(&to_refine, &refine_custom_fields);
+            let cols = as_strs(&cols_owned);
             let combined: Vec<glossarion_core::glossary::GlossaryTerm> = entries_by_type
                 .iter()
                 .flat_map(|(_, items)| items.iter().cloned())
@@ -1910,7 +2370,7 @@ pub async fn run_glossary_refinement(
                 planned.push(PlannedChunk {
                     idx: planned.len(),
                     label: "selected entries".into(),
-                    columns: cols.clone(),
+                    columns: cols_owned.clone(),
                     entries: part,
                     payload,
                     tokens,
@@ -2093,13 +2553,20 @@ pub async fn run_glossary_refinement(
             async move {
                 let delim_str = if delimiter == '\u{001F}' { "\\x1F" } else { "," };
                 let fields_schema = chunk.columns.join(delim_str);
+                // `_render_prompt_placeholders`: {fields} / {columns} are "Columns:" and the comma list,
+                // {fields1} the Unit Separator list.
+                let fields_text = format!("Columns:\n{}", chunk.columns.join(", "));
+                let fields1_text = format!(
+                    "Columns (separated by Unit Separator character \\x1F):\n{}",
+                    chunk.columns.join("\u{001F}")
+                );
                 let system_prompt = raw_system_prompt
-                    .replace("{fields1}", &fields_schema)
-                    .replace("{{fields1}}", &fields_schema)
-                    .replace("{fields}", &fields_schema)
-                    .replace("{{fields}}", &fields_schema)
-                    .replace("{columns}", &fields_schema)
-                    .replace("{{columns}}", &fields_schema)
+                    .replace("{fields1}", &fields1_text)
+                    .replace("{{fields1}}", &fields1_text)
+                    .replace("{fields}", &fields_text)
+                    .replace("{{fields}}", &fields_text)
+                    .replace("{columns}", &fields_text)
+                    .replace("{{columns}}", &fields_text)
                     .replace("{entries}", &active_entries_str)
                     .replace("{language}", &target_lang)
                     .replace("{target_lang}", &target_lang);
@@ -2137,6 +2604,7 @@ pub async fn run_glossary_refinement(
                             aliases: t.aliases.clone(),
                             note: t.note.clone(),
                             auto_inject: t.auto_inject,
+                            extra: t.extra.clone(),
                         })
                         .collect()
                 };
@@ -2233,8 +2701,11 @@ pub async fn run_glossary_refinement(
                     ));
                 }
 
-                let (parsed_terms, fmt) =
-                    parse_refinement_response(&res.response.text, &chunk.columns, delimiter);
+                let (parsed_terms, fmt) = parse_refinement_response(
+                    &res.response.text,
+                    &as_strs(&chunk.columns),
+                    delimiter,
+                );
                 if parsed_terms.is_empty() {
                     bus.log_stage(
                         job_id,
@@ -2424,6 +2895,7 @@ mod refinement_tests {
             auto_inject: true,
             occurrences: 1,
             first_chapter: String::new(),
+            extra: Default::default(),
         }
     }
 
@@ -2433,8 +2905,9 @@ mod refinement_tests {
             sample_term("Species", "火鬃野猪", "Fire-Mane Wild Boar", "", "Fierce beast, tier 2"),
             sample_term("Character", "陈淮生", "Chen Huaisheng", "Male", "Protagonist"),
         ];
-        let cols = refinement_columns(&terms);
-        assert_eq!(cols, vec!["type", "raw_name", "translated_name", "gender", "description"]);
+        let cols_owned = refinement_columns(&terms, &["description".to_string()]);
+        assert_eq!(cols_owned, vec!["type", "raw_name", "translated_name", "gender", "description"]);
+        let cols = as_strs(&cols_owned);
         let csv_text = serialize_refinement_rows(&terms, &cols, ',');
         let (parsed, fmt) = parse_refinement_response(&csv_text, &cols, ',');
         assert_eq!(fmt, "csv");
@@ -2443,6 +2916,24 @@ mod refinement_tests {
         assert_eq!(parsed[0].source, "火鬃野猪");
         assert_eq!(parsed[0].note, "Fierce beast, tier 2");
         assert_eq!(parsed[1].gender, "Male");
+    }
+
+    #[test]
+    fn refinement_rows_carry_the_custom_columns() {
+        let mut lin = sample_term("Character", "林风", "Lin Feng", "Male", "Hero");
+        lin.extra.insert("power".into(), "Fire".into());
+        let fields = vec!["description".to_string(), "power".to_string()];
+        let cols_owned = refinement_columns(std::slice::from_ref(&lin), &fields);
+        assert_eq!(cols_owned, vec!["type", "raw_name", "translated_name", "gender", "description", "power"]);
+        let cols = as_strs(&cols_owned);
+        let csv_text = serialize_refinement_rows(std::slice::from_ref(&lin), &cols, ',');
+        assert_eq!(csv_text, "Character,林风,Lin Feng,Male,Hero,Fire");
+        let (parsed, _) = parse_refinement_response(&csv_text, &cols, ',');
+        assert_eq!(parsed[0].note, "Hero");
+        assert_eq!(parsed[0].extra.get("power").map(String::as_str), Some("Fire"));
+        // Without description in the custom columns, its column is not sent.
+        let cols_owned = refinement_columns(std::slice::from_ref(&lin), &["power".to_string()]);
+        assert_eq!(cols_owned, vec!["type", "raw_name", "translated_name", "gender", "power"]);
     }
 
     #[test]
@@ -2494,6 +2985,7 @@ mod settings_tests {
             aliases: vec![],
             note: String::new(),
             auto_inject: true,
+            extra: Default::default(),
         }
     }
 
@@ -2504,7 +2996,10 @@ mod settings_tests {
         let out = apply_surname_tracking_placeholder(rule, &cfg_with(&[]));
         assert_eq!(
             out,
-            format!("- Remove generic entries.\n- {SURNAME_TRACKING_INSTRUCTION_TEXT}\n- Reject useless entries.")
+            format!(
+                "- Remove generic entries.\n- {}\n- Reject useless entries.",
+                glossarion_core::glossary_prompt::spec().texts["surname_tracking_instruction"]
+            )
         );
         // Surnames off: the line is removed.
         let off = cfg_with(&[(
@@ -2556,6 +3051,34 @@ mod settings_tests {
         assert_eq!(glossary_input_budget(&cfg), 7_750);
         assert_eq!(glossary_auto_compression_factor(20_000), 1.2);
         assert_eq!(glossary_auto_compression_factor(40_000), 1.4);
+    }
+
+    #[test]
+    fn glossary_limit_follows_the_limit_a_provider_reported() {
+        // `_effective_glossary_output_limit`: lowered to the model's cached limit, and the chunk
+        // budget follows it.
+        let cfg = cfg_with(&[("max_output_tokens", serde_json::json!(40_000))]);
+        let model = "glossary-limit-test-model";
+        assert_eq!(glossary_output_limit_for_model(&cfg, model), 40_000);
+        glossarion_providers::output_limits::remember_output_limit(model, 16_000);
+        assert_eq!(glossary_output_limit_for_model(&cfg, model), 16_000);
+        // the Auto factor stays the configured limit's (40000 -> 1.4); only the limit is lowered
+        assert_eq!(glossary_input_budget_for_limit(&cfg, 16_000), 11_071);
+        assert_eq!(glossary_output_limit_for_model(&cfg, "glossary-limit-other-model"), 40_000);
+    }
+
+    #[test]
+    fn key_pool_limit_lowers_the_budget_but_not_the_auto_factor() {
+        // main 128000 (factor 1.5), glossary keys capped at 8192: (8192 - 500) / 1.5
+        let cfg = cfg_with(&[
+            ("use_glossary_keys", serde_json::json!(true)),
+            (
+                "glossary_keys",
+                serde_json::json!([{"api_key": "a", "individual_output_token_limit": 8192}]),
+            ),
+        ]);
+        assert_eq!(glossary_output_limit(&cfg), 8192);
+        assert_eq!(glossary_input_budget(&cfg), 5128);
     }
 
     #[test]

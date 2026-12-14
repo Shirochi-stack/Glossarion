@@ -535,6 +535,21 @@ async fn glossary_attach(
                 .unwrap_or(0);
             if let Some(ref dir) = out_dir_bg {
                 let _ = st_bg.glossary.export_book_files(&book_id_bg, dir);
+                // The book now holds this file: a run does not load it again until it changes.
+                glossarion_core::glossary_files::remember_loaded_glossary(dir, Path::new(&path_str_bg));
+            }
+            // "Load Glossary" for this input: `manual_glossary_map[source] = file` (PySide6
+            // `_resolve_glossary_for_env`). `manual_glossary_path` is left alone: it applies to
+            // every input without a map entry.
+            if let Ok(Some(book)) = st_bg.db.get_book(&book_id_bg) {
+                let mut map = match st_bg.config.get("manual_glossary_map").ok().flatten() {
+                    Some(Value::Object(m)) => m,
+                    _ => Map::new(),
+                };
+                map.insert(book.source_path.clone(), json!(path_str_bg));
+                let mut values = Map::new();
+                values.insert("manual_glossary_map".into(), Value::Object(map));
+                let _ = st_bg.config.patch(&values);
             }
             did = true;
         }
@@ -1252,6 +1267,7 @@ async fn qa_allow_alias(
             note: existing.note.clone(),
             aliases,
             auto_inject: existing.auto_inject,
+            extra: existing.extra.clone(),
         };
         if let Err(e) = st.glossary.upsert_or_merge(&target_book, &updated, "", 1.0) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());

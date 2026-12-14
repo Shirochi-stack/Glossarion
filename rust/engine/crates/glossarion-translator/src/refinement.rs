@@ -406,10 +406,7 @@ where
         .unwrap_or_else(|| "English".into());
     let ref_temp =
         config.get_f64_any(&["refinement_temperature", "translation_temperature"], 0.3) as f32;
-    let max_tokens = {
-        let v = config.get_u64_any(&["max_output_tokens"], 0);
-        (v > 0).then_some(v as u32)
-    };
+    let max_tokens = Some(crate::tsettings::max_output_tokens(config));
     let max_retries = config.get_u64_any(&["max_retries"], 7).clamp(1, 8) as usize;
     let write_sdlxliff = config.get_bool_any(&["output_sdlxliff", "write_sdlxliff"], true);
     let remove_ai_artifacts = crate::output_cleanup::ai_artifacts_level(config);
@@ -628,9 +625,8 @@ where
             return Ok(summary);
         }
 
-        let entries_per_req = config
-            .get_u64_any(&["partial_b2_entries_per_request"], 20)
-            .clamp(1, 60) as usize;
+        // -1 (default): automatic, from the output limit and compression factor
+        let entries_per_req = crate::glossary_sizing::partial_b2_entries_per_request(config).max(1);
         let total_batches = all_items.chunks(entries_per_req).len();
         bus.log_stage(
             job_id,
@@ -1428,6 +1424,7 @@ mod tests {
             auto_inject: true,
             occurrences: 5,
             first_chapter: String::new(),
+            extra: Default::default(),
         }];
 
         let frags = collect_qa_fragments(draft_html, raw_source, &glossary);
