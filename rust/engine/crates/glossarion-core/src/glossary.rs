@@ -3299,7 +3299,6 @@ mod tests {
         set(&store, &[("glossary_auto_backup", serde_json::json!(false))]);
         assert!(auto_backup_glossary_file(&store.settings(), tmp.path(), "before_save").is_none());
     }
-}
 
     fn g2_term(cat: &str, src: &str, tr: &str, gender: &str) -> NewGlossaryTerm {
         NewGlossaryTerm {
