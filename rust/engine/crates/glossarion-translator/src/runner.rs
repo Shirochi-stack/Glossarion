@@ -4581,12 +4581,12 @@ mod tests {
     #[test]
     fn range_numbers_follow_use_spine_order() {
         // file-name numbers by default for EPUBs; special files count as 0
-        assert_eq!(chapter_range_number(4, "OEBPS/Text/ch0012.xhtml", true, false), 12);
-        assert_eq!(chapter_range_number(0, "OEBPS/Text/cover.xhtml", true, false), 0);
-        assert_eq!(chapter_range_number(2, "OEBPS/Text/part2_chapter_07.html", true, false), 7);
-        assert_eq!(chapter_range_number(3, "OEBPS/Text/nonumber.xhtml", true, false), 0);
+        assert_eq!(crate::runner::chapter_range_number(4, "OEBPS/Text/ch0012.xhtml", true, false), 12);
+        assert_eq!(crate::runner::chapter_range_number(0, "OEBPS/Text/cover.xhtml", true, false), 0);
+        assert_eq!(crate::runner::chapter_range_number(2, "OEBPS/Text/part2_chapter_07.html", true, false), 7);
+        assert_eq!(crate::runner::chapter_range_number(3, "OEBPS/Text/nonumber.xhtml", true, false), 0);
         // spine positions with use_spine_order, and for other formats
-        assert_eq!(chapter_range_number(4, "OEBPS/Text/ch0012.xhtml", true, true), 5);
-        assert_eq!(chapter_range_number(4, "chapter_12", false, false), 5);
+        assert_eq!(crate::runner::chapter_range_number(4, "OEBPS/Text/ch0012.xhtml", true, true), 5);
+        assert_eq!(crate::runner::chapter_range_number(4, "chapter_12", false, false), 5);
     }
 }
