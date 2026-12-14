@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/glossarion-core",
+    "crates/glossarion-extras",
     "crates/glossarion-providers",
     "crates/glossarion-qa",
     "crates/glossarion-translator",

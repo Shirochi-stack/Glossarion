@@ -1176,4 +1176,158 @@ export class Api {
     this.request<MangaModelsView>(`/api/manga/models/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
+
+  // Share hosting, Google Drive sync, read-aloud and the Discord bot (engine/crates/glossarion-server/src/extras.rs)
+  /** Open a sharing-service link in the browser (the engine only accepts https links on those hosts). */
+  openLink = (url: string) =>
+    this.request<{ ok: boolean }>("/api/extras/open", { method: "POST", body: JSON.stringify({ url }) });
+  shareState = () => this.request<ShareState>("/api/extras/share");
+  shareSettings = (body: ShareSettingsBody) =>
+    this.request<ShareState>("/api/extras/share/settings", { method: "POST", body: JSON.stringify(body) });
+  shareConsent = (provider: string, file = "", size?: number) => {
+    const qs = new URLSearchParams({ provider, file });
+    if (size !== undefined) qs.set("size", String(size));
+    return this.request<ShareConsent>(`/api/extras/share/consent?${qs.toString()}`);
+  };
+  shareUpload = (provider: string, path: string, book = "") =>
+    this.request<ShareUploadResult>("/api/extras/share/upload", {
+      method: "POST",
+      body: JSON.stringify({ provider, path, book }),
+    });
+  shareDelete = (id: string, forget = false) =>
+    this.request<ShareState>("/api/extras/share/delete", { method: "POST", body: JSON.stringify({ id, forget }) });
+  shareTransferIt = (path: string, text: string, book = "") =>
+    this.request<ShareUploadResult>("/api/extras/share/transferit", {
+      method: "POST",
+      body: JSON.stringify({ path, text, book }),
+    });
+  sharePixeldrainCheck = () =>
+    this.request<{ valid: boolean }>("/api/extras/share/pixeldrain-check", { method: "POST", body: "{}" });
+
+  driveState = () => this.request<DriveState>("/api/extras/drive");
+  driveSettings = (body: Partial<{
+    enabled: boolean; mode: string; folder: string; use_own_client: boolean;
+    own_client_id: string; own_client_secret: string;
+  }>) => this.request<DriveState>("/api/extras/drive/settings", { method: "POST", body: JSON.stringify(body) });
+  driveSignIn = () => this.request<DriveState>("/api/extras/drive/signin", { method: "POST", body: "{}" });
+  driveSignOut = () => this.request<DriveState>("/api/extras/drive/signout", { method: "POST", body: "{}" });
+  driveSync = (book: string, mode?: string) =>
+    this.request<{ summary: string; state: DriveState }>("/api/extras/drive/sync", {
+      method: "POST",
+      body: JSON.stringify({ book, mode }),
+    });
+
+  ttsState = () => this.request<TtsState>("/api/extras/tts");
+  /** One clip of read-aloud audio (an object-URL-ready Blob). */
+  ttsSynthesize = async (text: string, voice?: string, instructions?: string): Promise<Blob> => {
+    const res = await fetch(`${this.conn.baseUrl}/api/extras/tts/synthesize`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.conn.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ text, voice, instructions }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new ApiError(res.status, (data as { error?: string }).error ?? res.statusText);
+    }
+    return res.blob();
+  };
+
+  discordState = () => this.request<DiscordState>("/api/extras/discord");
+  discordSettings = (body: Partial<{ token: string; autostart: boolean; allowed_users: string; allowed_guilds: string }>) =>
+    this.request<DiscordState>("/api/extras/discord/settings", { method: "POST", body: JSON.stringify(body) });
+  discordStart = () => this.request<DiscordState>("/api/extras/discord/start", { method: "POST", body: "{}" });
+  discordStop = () => this.request<DiscordState>("/api/extras/discord/stop", { method: "POST", body: "{}" });
+}
+
+export interface ShareProvider {
+  id: string;
+  label: string;
+  operator: string;
+  country: string;
+  site: string;
+  e2ee: boolean;
+  direct: boolean;
+  needs_api_key: boolean;
+  can_delete: boolean;
+  max_bytes: number | null;
+  retention: string;
+  enabled: boolean;
+  consented: boolean;
+  configured: boolean;
+  ready: boolean;
+}
+export interface ShareLink {
+  id: string;
+  book: string;
+  file_name: string;
+  provider: string;
+  url: string;
+  can_delete: boolean;
+  expires: number | null;
+  downloads_limit: number | null;
+  created: number;
+}
+export interface ShareState {
+  providers: ShareProvider[];
+  links: ShareLink[];
+  settings: { litterbox_time: string; send_expire: number; send_downloads: number; pixeldrain_key_set: boolean };
+  litterbox_times: Array<[string, string]>;
+  send_expiry_choices: number[];
+  send_download_choices: number[];
+  transferit_start_url: string;
+}
+export interface ShareSettingsBody {
+  provider?: string;
+  enabled?: boolean;
+  consent?: boolean;
+  pixeldrain_api_key?: string;
+  litterbox_time?: string;
+  send_expire?: number;
+  send_downloads?: number;
+}
+export interface ShareConsent {
+  provider: string;
+  version: number;
+  title: string;
+  lines: string[];
+  checkbox: string;
+  confirm: string;
+  terms_url: string;
+}
+export interface ShareUploadResult {
+  link?: ShareLink;
+  handoff?: boolean;
+  url?: string;
+  hint?: string;
+  file_name?: string;
+  state?: ShareState;
+}
+export interface DriveState {
+  signed_in: boolean;
+  enabled: boolean;
+  mode: string;
+  modes: Array<[string, string]>;
+  folder: { value: string; default: string; note: string };
+  use_own_client: boolean;
+  own_client_id: string;
+  own_client_secret_set: boolean;
+  last_sync: { time: number; ok: boolean; summary: string; label: string } | null;
+  signin: { phase: "idle" | "waiting" | "done" | "error"; message: string; auth_url: string };
+}
+export interface TtsState {
+  ok: boolean;
+  error: string;
+  setup: { source: string; provider: string; model: string; voice: string; extension: string } | null;
+  speeds: number[];
+  provider_choices: string[];
+  pool_enabled: boolean;
+}
+export interface DiscordState {
+  status: { state: string; message: string; bot_name: string; commands_run: number };
+  running: boolean;
+  token_set: boolean;
+  autostart: boolean;
+  allowed_users: string;
+  allowed_guilds: string;
+  commands: string[];
 }

@@ -5,7 +5,8 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 import { Download, RefreshCw, RotateCcw, X } from "lucide-react";
-import { isTauri } from "../../lib/platform";
+import { Api } from "../../lib/api";
+import { getConnection, isTauri } from "../../lib/platform";
 
 export interface AppInfo {
   version: string;
@@ -123,13 +124,26 @@ export const useUpdates = create<UpdatesStore>((set, get) => ({
   },
 }));
 
-/** Check once a day on start (the Settings button checks any time). */
-export function runStartupUpdateCheck(): void {
+/** Check once a day on start (the Settings button checks any time). Honors "Check on Startup"
+ *  (`auto_update_check`, on by default) and records `last_update_check_time` like Glossarion does. */
+export async function runStartupUpdateCheck(): Promise<void> {
   if (!isTauri()) return;
+  let api: Api | null = null;
+  try {
+    api = new Api(await getConnection());
+    const { config } = await api.config();
+    if (shouldSkipStartupCheck(config)) return;
+  } catch { /* engine not reachable yet: fall back to the default (check) */ }
   let last = 0;
   try { last = Number(localStorage.getItem(LAST_CHECK_KEY) ?? 0) || 0; } catch { /* private mode */ }
   if (Date.now() - last < CHECK_EVERY_MS) return;
-  void useUpdates.getState().check();
+  await useUpdates.getState().check();
+  try { await api?.patch({ last_update_check_time: Date.now() / 1000 }); } catch { /* not worth surfacing */ }
+}
+
+/** `auto_update_check` is on unless the user turned it off. */
+export function shouldSkipStartupCheck(config: Record<string, unknown>): boolean {
+  return config.auto_update_check === false;
 }
 
 function formatBytes(n: number): string {
@@ -146,7 +160,7 @@ export function UpdateBanner({ onOpen }: { onOpen: () => void }) {
   const { status, info, bannerDismissed, dismissBanner, loadAppInfo } = useUpdates();
   useEffect(() => {
     void loadAppInfo();
-    runStartupUpdateCheck();
+    void runStartupUpdateCheck();
   }, [loadAppInfo]);
   if (!info || bannerDismissed || !["available", "downloading", "installing", "restart"].includes(status)) return null;
   return (

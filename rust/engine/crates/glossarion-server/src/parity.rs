@@ -1676,7 +1676,7 @@ fn esc_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-async fn payloads_summary(State(st): State<AppState>, headers: HeaderMap) -> Response {
+pub(crate) async fn payloads_summary(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }

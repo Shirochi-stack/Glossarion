@@ -1,0 +1,27 @@
+[package]
+name = "glossarion-extras"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Glossarion Rust (experimental): share hosting, Google Drive sync, text-to-speech and the Discord bot"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+futures.workspace = true
+hkdf = "0.12"
+md-5 = "0.10"
+rand.workspace = true
+regex.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+tokio-tungstenite.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

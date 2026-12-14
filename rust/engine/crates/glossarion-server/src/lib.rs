@@ -1,3 +1,4 @@
+mod extras;
 mod parity;
 mod relations_view;
 mod sdlxliff_review;
@@ -16,7 +17,7 @@ use futures::{SinkExt, StreamExt};
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db, LogQuery};
 use glossarion_core::epub::{
-    default_output_folder_for, extract_html_heading, inspect_epub, is_generic_chapter_stem,
+    extract_html_heading, inspect_epub, is_generic_chapter_stem,
     read_epub_chapter_html, read_epub_entry_bytes, sanitize_chapter_filename,
 };
 use glossarion_core::glossary::{GlossaryStore, GlossaryTerm, NewGlossaryTerm};
@@ -307,7 +308,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws/events", get(ws_handler));
 
     let router = parity::attach_parity_routes(router);
-    relations_view::attach(sdlxliff_review::attach(router))
+    extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(router)))
         .layer(cors)
         .with_state(state)
 }
@@ -319,8 +320,9 @@ pub async fn start_server(
     token: String,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
     let state = AppState::open(data_dir, token)?;
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let listener = TcpListener::bind(bind_addr).await?;
+    extras::start_background(state);
     let local_addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
         axum::serve(listener, app).await?;
@@ -1654,7 +1656,7 @@ async fn import_library(
             match inspect_epub(p) {
                 Ok(meta) => {
                     let book_id = Uuid::new_v4().to_string();
-                    let out_folder = default_output_folder_for(p);
+                    let out_folder = extras::output_folder_for(&st, p);
                     let record = BookRecord {
                         id: book_id.clone(),
                         title: meta.title.clone(),
@@ -1703,7 +1705,7 @@ async fn import_library(
                     let doc = glossarion_core::srt::parse_subtitles(&raw_sub);
                     let batches = glossarion_core::srt::cues_to_html_batches(&doc, 40);
                     let book_id = Uuid::new_v4().to_string();
-                    let out_folder = default_output_folder_for(p);
+                    let out_folder = extras::output_folder_for(&st, p);
                     let src_cache_dir = out_folder.join(".source_chapters");
                     let _ = std::fs::create_dir_all(&src_cache_dir);
                     let title = p
@@ -1757,7 +1759,7 @@ async fn import_library(
             match glossarion_core::txt::split_text_file(p) {
                 Ok(chs) => {
                     let book_id = Uuid::new_v4().to_string();
-                    let out_folder = default_output_folder_for(p);
+                    let out_folder = extras::output_folder_for(&st, p);
                     let src_cache_dir = out_folder.join(".source_chapters");
                     let _ = std::fs::create_dir_all(&src_cache_dir);
                     let title = p

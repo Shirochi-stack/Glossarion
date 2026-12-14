@@ -8,6 +8,7 @@ import {
 import { ConfirmModal } from "../../components/controls";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
 import type { BookCard } from "../../lib/api";
+import { libraryGridClass, normalizeSort, sortBooks, type LibrarySort } from "../../lib/librarySettings";
 import { revealPath, toggleFloatingPill } from "../../lib/platform";
 import { useWorkspace } from "../../state/workspace";
 
@@ -111,10 +112,26 @@ export function LibraryWorkspace() {
     return { all: books.length, translating, completed, manga };
   }, [books, currentJob]);
 
+  // "Card Size" and "Sort by" from Settings; read when the Library opens.
+  const [cardSize, setCardSize] = useState<unknown>("compact");
+  const [sort, setSort] = useState<LibrarySort>("date");
+  useEffect(() => {
+    let alive = true;
+    void Promise.resolve()
+      .then(() => api?.config())
+      .then((view) => {
+        if (!alive || !view) return;
+        setCardSize(view.config.epub_library_card_size);
+        setSort(normalizeSort(view.config.epub_library_sort));
+      })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [api]);
+
   const visible = useMemo(() => {
-    if (tab === "all") return books;
-    return books.filter((b) => effectiveStatus(b) === tab);
-  }, [books, tab, currentJob]);
+    const list = tab === "all" ? books : books.filter((b) => effectiveStatus(b) === tab);
+    return sortBooks(list, sort);
+  }, [books, tab, currentJob, sort]);
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -304,7 +321,7 @@ export function LibraryWorkspace() {
               </div>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            <div className={`grid gap-4 ${libraryGridClass(cardSize)}`}>
               {visible.map((book) => {
                 const img = coverUrl(book);
                 const prog = liveProgress(book);
