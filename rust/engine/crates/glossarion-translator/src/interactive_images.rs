@@ -3240,7 +3240,13 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
     let log = |level: &str, text: String| {
         env.bus.log_stage(env.job_id, &env.book.id, "interactive_images", level, "interactive_images", text, None);
     };
-    let main_model = cfg_map.get("model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let main_model = cfg_map
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(glossarion_core::taxonomy::DEFAULT_MODEL)
+        .to_string();
     let text_model = if s.text_model.is_empty() { main_model } else { s.text_model.clone() };
     if text_model.is_empty() {
         log("error", "❌ Interactive Images: no text model (set one, or the main translation model)".into());
@@ -3333,7 +3339,11 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
     }
 
     let temperature = env.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
-    let max_tokens = env.config.get_u64_any(&["max_output_tokens", "max_tokens"], 8192).max(1) as u32;
+    // Glossarion's config always holds `max_output_tokens` (default 128000), so the runner's
+    // `max_tokens` / 8192 fallbacks only apply to a config without it.
+    let max_tokens = crate::tsettings::Settings::new(env.config)
+        .int("max_output_tokens", 128_000)
+        .clamp(1, u32::MAX as i64) as u32;
     let rotators = build_context_rotators(env.config, env.providers, KeyContext::Translation, &text_model);
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(600))

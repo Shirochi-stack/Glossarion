@@ -37,7 +37,6 @@ os.chdir(SRC)
 
 import settings_schema as ss  # noqa: E402
 import settings_rules as sr  # noqa: E402
-import glossary_refinement as gr  # noqa: E402
 
 def manga_dialog_default(key):
     """The default the PySide6 manga dialog uses for ``key``: its ``config.get(key, default)`` in manga_env.py
@@ -74,11 +73,6 @@ RUST_DIFFERS = {
         'anime_onnx',
         "PySide6's 'anime' is a Torch JIT model (needs PyTorch); Glossarion Rust runs the same model as "
         "ONNX, the choice settings_schema.UNAVAILABLE_VALUE_RULES names for builds without PyTorch"),
-    'glossary_refinement_system_prompt': (
-        gr.DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT.replace(
-            gr.SURNAME_TRACKING_PLACEHOLDER, gr._SURNAME_TRACKING_INSTRUCTION_TEXT),
-        'the Rust engine does not expand {surname_tracking_instruction} yet, so it keeps the text with the '
-        'rule written out (what PySide6 sends while an enabled Surnames entry type exists)'),
 }
 
 

@@ -104,6 +104,7 @@ pub struct QaScanOptions {
     pub mode: QaScanMode,
     pub min_duplicate_words: usize,
     pub duplicate_overlap_threshold: f64,
+    /// `foreign_char_threshold`: a paragraph is flagged when it has MORE foreign characters.
     pub max_foreign_chars: usize,
     /// When `false` (default), glossary QA checks strict proper nouns (characters, locations,
     /// sects/organizations, titles) to keep alert precision high. When `true`, soft concepts,
@@ -132,7 +133,8 @@ impl Default for QaScanOptions {
             mode: QaScanMode::Quick,
             min_duplicate_words: 300,
             duplicate_overlap_threshold: 0.78,
-            max_foreign_chars: 6,
+            // Internal callers keep flagging at 6 or more (count > 5).
+            max_foreign_chars: 5,
             strict_terms: false,
             quick_sample_size: 1000,
             ai_hunter: hunter::AiHunterConfig::default(),
@@ -1054,7 +1056,8 @@ pub fn analyze_chapter_diff(
                 checked = checked.replace(ruby.as_str(), " ");
             }
             let (foreign_count, preview) = foreign_filter.foreign_chars(&checked);
-            if foreign_count >= opts.max_foreign_chars {
+            // Flag only above the threshold, as Glossarion's `total_non_target > threshold`.
+            if foreign_count > opts.max_foreign_chars {
                 issue_seq += 1;
                 p_issues.push(QaIssue {
                     id: format!("foreign-{issue_seq}"),
@@ -1889,6 +1892,23 @@ mod tests {
         );
         assert!(diff.issues.iter().any(|i| i.category == "ai_artifact"));
         assert!(diff.issues.iter().any(|i| i.category == "untranslated"));
+    }
+
+    #[test]
+    fn foreign_char_threshold_flags_only_above_it() {
+        // Three CJK characters: flagged when the threshold is below 3, as `total_non_target >
+        // threshold` in Glossarion.
+        let tr = "<p>He said 你好吗 to her.</p>";
+        let flagged = |max: usize| {
+            let opts = QaScanOptions { max_foreign_chars: max, ..QaScanOptions::default() };
+            analyze_chapter_diff("ch1", "ch1.html", "<p>x</p>", tr, &[], &opts)
+                .issues
+                .iter()
+                .any(|i| i.category == "untranslated")
+        };
+        assert!(flagged(0));
+        assert!(flagged(2));
+        assert!(!flagged(3));
     }
 
     #[test]

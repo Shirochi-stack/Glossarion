@@ -23,6 +23,8 @@ impl ResponseFixes {
         let number_spacing = match cfg.get("number_spacing_token_fix").ok().flatten() {
             Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
             Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+            // An older saved switch: on is "1" (standard), as owner_state.py maps it.
+            Some(Value::Bool(b)) => u64::from(b),
             _ => 0,
         };
         Self {
@@ -373,6 +375,20 @@ pub fn number_spacing_fix(text: &str, mode: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_spacing_reads_a_saved_bool() {
+        let cfg = ConfigStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
+        let set = |v: Value| {
+            let mut up = serde_json::Map::new();
+            up.insert("number_spacing_token_fix".into(), v);
+            cfg.patch(&up).unwrap();
+            ResponseFixes::load(&cfg).number_spacing
+        };
+        assert_eq!(set(Value::Bool(true)), 1);
+        assert_eq!(set(Value::Bool(false)), 0);
+        assert_eq!(set(Value::String("2".into())), 2);
+    }
 
     #[test]
     fn artifact_levels_follow_glossarion() {

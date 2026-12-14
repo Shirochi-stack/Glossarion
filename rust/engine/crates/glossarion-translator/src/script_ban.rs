@@ -1025,17 +1025,11 @@ fn preset_bias(input: &BanInput<'_>) -> Map<String, Value> {
     }
     let cfg = input.config;
     let glossary = input.stage == "glossary";
-    let key = |plain: &str| -> Vec<String> {
-        if glossary {
-            vec![format!("glossary_{plain}"), plain.to_string()]
-        } else {
-            vec![plain.to_string()]
-        }
-    };
-    // The glossary stage reads its own switches first (Glossary settings' anti-duplicate tab).
+    // The glossary stage reads only its own switches (Glossary settings' anti-duplicate tab), as
+    // `_get_anti_duplicate_env` reads GLOSSARY_<KEY> with no fallback to the translation value.
     let flag = |glossary_key: &str, plain: &str| -> bool {
         if glossary {
-            cfg.get_bool_any(&[glossary_key, plain], false)
+            cfg.get_bool_any(&[glossary_key], false)
         } else {
             cfg.get_bool_any(&[plain], false)
         }

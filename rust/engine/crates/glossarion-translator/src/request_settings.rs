@@ -57,7 +57,9 @@ pub fn is_own_server(provider_id: &str, custom_endpoint: bool, base_url: &str) -
 
 fn anti_duplicate_on(cfg: &ConfigStore, stage: &str) -> bool {
     if stage == "glossary" {
-        cfg.get_bool_any(&["glossary_enable_anti_duplicate", "enable_anti_duplicate"], false)
+        // Only the Glossary tab's own copy, as `_get_anti_duplicate_env` reads GLOSSARY_<KEY>
+        // with no fallback to the translation value.
+        cfg.get_bool_any(&["glossary_enable_anti_duplicate"], false)
     } else {
         cfg.get_bool_any(&["enable_anti_duplicate"], false)
     }
@@ -71,10 +73,7 @@ pub fn min_p_for(cfg: &ConfigStore, stage: &str, provider_id: &str, own_server: 
         return None;
     }
     let (value_keys, bypass_keys): (&[&str], &[&str]) = if stage == "glossary" {
-        (
-            &["glossary_min_p", "min_p"],
-            &["glossary_bypass_min_p_allowlist", "bypass_min_p_allowlist"],
-        )
+        (&["glossary_min_p"], &["glossary_bypass_min_p_allowlist"])
     } else {
         (&["min_p"], &["bypass_min_p_allowlist"])
     };
@@ -121,10 +120,7 @@ pub fn anti_duplicate_snapshot(cfg: &ConfigStore, stage: &str, req: &CompletionR
     let mut settings = Map::new();
     for (key, default) in defaults.iter() {
         let value = if glossary {
-            cfg.get(&format!("glossary_{key}"))
-                .ok()
-                .flatten()
-                .or_else(|| cfg.get(key).ok().flatten())
+            cfg.get(&format!("glossary_{key}")).ok().flatten()
         } else {
             cfg.get(key).ok().flatten()
         };
@@ -948,6 +944,18 @@ mod tests {
             ("bypass_min_p_allowlist", json!(true)),
         ]);
         assert_eq!(min_p_for(&cfg, "translate", "openai", false), Some(1.0));
+        // The translation values never reach glossary requests (GLOSSARY_<KEY> only).
+        assert_eq!(min_p_for(&cfg, "glossary", "openai", false), None);
+        let req = CompletionRequest::default();
+        assert_eq!(anti_duplicate_snapshot(&cfg, "glossary", &req)["enabled"], json!(false));
+        let (_t, cfg) = cfg_with(&[
+            ("glossary_enable_anti_duplicate", json!(true)),
+            ("min_p", json!(0.2)),
+            ("top_k", json!(40)),
+        ]);
+        assert_eq!(min_p_for(&cfg, "glossary", "openrouter", false), None);
+        let snap = anti_duplicate_snapshot(&cfg, "glossary", &req);
+        assert!(snap["settings"].get("top_k").is_none());
         let (_t, cfg) = cfg_with(&[
             ("glossary_enable_anti_duplicate", json!(true)),
             ("glossary_min_p", json!(0.1)),

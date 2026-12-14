@@ -6,7 +6,7 @@ What does not work, or works differently from Glossarion, in the Rust app (`rust
 
 - **Works:** importing EPUB, TXT/MD, SRT/VTT, PDF, HTML, ZIP/CBZ, SDLXLIFF and the other subtitle formats; translating them (HTML-tree chunking, batch concurrency, contextual history or rolling summary with their prompt settings, glossary injection, multipass refinement, header and metadata translation, script ban); glossary extraction and LLM refinement; the QA scan in all four modes (Quick, Deep, AI Hunter, Custom) plus AI truncation detection; EPUB, PDF, MD/TXT output; SDLXLIFF review with machine translation; image translation and vision OCR; the manga pipeline (ONNX bubble detector, OCR, LaMa cleaning, typesetting); RPG Maker; text-to-speech, Google Drive sync, sharing hosts, the relations diagram, request scheduling; key pools with rotation, fallback and truncation-retry keys; most providers (rows 19-25 below); updates.
 - **Still missing:** AI image review in the QA scan, the book review generator, `autharena/` (answers with a "not available" message), Async Batch for Mistral and Groq, scanned-PDF OCR, `.mp4` and single-image input, and the Python-only manga settings (see section 1).
-- **Settings:** after the settings PR (#375), 80 of the 919 settings in taxonomy.json are shown (or edited in their own panel) and read by nothing, so changing them does nothing (down from 486). 35 more not-read settings are in the hidden list, each with its reason. 37 read settings still behave differently from PySide6 (section 1).
+- **Settings:** after the settings PR (#375), 80 of the 919 settings in taxonomy.json are shown (or edited in their own panel) and read by nothing, so changing them does nothing (down from 486). 34 more not-read settings are in the hidden list, each with its reason. 35 read settings still behave differently from PySide6 (section 1).
 - **Prompts:** the built-in prompt texts that no setting can change are listed in section 3.
 
 ## 1. Settings that do nothing
@@ -16,12 +16,12 @@ Glossarion Rust shows every setting in `rust/engine/crates/glossarion-core/src/t
 | | main before #375 | after #375 |
 |---|---|---|
 | Settings in taxonomy.json (categories plus `hidden`) | 919 | **919** (282 nested under `manga_settings`, `qa_scanner_settings` and `ai_hunter_config`) |
-| Read by the engine (script) | 446 | **784** |
-| Not read (script) | 473 | **135** |
+| Read by the engine (script) | 446 | **785** |
+| Not read (script) | 473 | **134** |
 | Shown in the Settings screen and not read (script) | 447 | **98** |
 | Of those 98, read another way (see below) | | 20 |
 | **Shown or managed, and read by nothing** | | **80** (78 shown, 2 managed) |
-| Not read and hidden (taxonomy `hidden`, with a reason) | | 35 |
+| Not read and hidden (taxonomy `hidden`, with a reason) | | 34 |
 
 **How this was counted.** A script lists every key in taxonomy.json (categories and `hidden`) and searches the engine's Rust code (`rust/engine/**/*.rs` and `rust/desktop/src-tauri/src/*.rs`, excluding `config.rs`, `#[cfg(test)]` modules and `tests/`) for the quoted key. That finds every config getter (`get_str("k")`, `get_bool_any(&["k", ...])`, `get_u64_any`, `get_f64_any`, `cfg.get("k")`). Nested keys only count when the full dotted key appears, because the store keeps them flat; the QA scanner and AI Hunter read theirs by full name. A key only mentioned in `config.rs` doesn't count; a key counts when the engine reads its alias (`config.rs` `ALIAS_PAIRS`). `enabled` and `temperature` always count as not read, because the engine quotes them as request-body and key-pool fields.
 
@@ -34,16 +34,15 @@ The script does not search the desktop frontend, so 20 of its 98 shown keys do w
 - 24 Python-only manga keys (`PYTHON_ONLY_KEYS` in `glossarion-translator/src/manga_settings.rs`): tiling, preprocessing thresholds, cloud OCR confidence, Azure merge multiplier, fallback OCR, ROI locality, RT-DETR concurrency, `font_scale`, the debug and log flags, parallel render, inpainting batch size, auto/bubble dilation iterations. The engine only reads them to say in the job log that Rust ignores them.
 - `qa_scanner_settings.truncation_embed_threshold`: Rust has no embedding model and uses Python's no-embedding fallback.
 - `max_output_tokens`: Rust has no "limit too large, retry with the provider's limit" step, so an unsaved limit is not sent.
-- `glossary_max_output_tokens`, `manual_context_limit`, `compression_factor`: the glossary engine uses its own token budgets when they are unsaved.
+- `manual_context_limit`, `compression_factor`: the glossary engine uses its own token budgets when they are unsaved.
 - `partial_b2_entries_per_request`: a fixed 20, not PySide6's automatic -1.
-- `glossary_refinement_system_prompt`: the `{surname_tracking_instruction}` placeholder is not expanded.
 - `custom_entry_types` / `custom_glossary_fields`: used for export columns and the entry-type filter; the extraction prompt placeholders keep PySide6's default texts.
-- `glossary_placeholder_texts`: user overrides are not read.
+- `glossary_placeholder_texts`: only the Glossary Refinement's `{surname_tracking_instruction}` text and conditions are read; the extraction prompt overrides are not.
 - `interactive_images_include_gender`: uses glossary genders only.
 - `epub_reader_layout`: `single_page` looks like scroll.
 - `pdf_fast_rendering`: only converts images the PDF writer cannot embed.
 
-**Hidden, with reasons.** The 35 hidden settings that nothing reads have their reason in the taxonomy's `hidden` list (`readonly` field). In short: Rust has no PyTorch, Python worker processes or Qt event loop (Qwen2-VL OCR, torch precision, ONNX conversion, worker RAM caps, model-pool cleanup, YOLO limits, the GUI yield, the thread-executor switch), pdf-extract reads a PDF in one pass (`pdf_extraction_workers`, `pdf_async_page_threshold`, `pdf_render_mode`), reqwest has no host-pool count (`http_pool_connections`), PySide6 never reads them either (`glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling`, the five `*_trim_count` fields, `glossary_translation_prompt`, `use_thread_pool_extraction`, `context_window_size`, `use_header_as_output`), or Rust keeps them elsewhere (`active_glossary_prompt_profiles`, `enabled`).
+**Hidden, with reasons.** The 34 hidden settings that nothing reads have their reason in the taxonomy's `hidden` list (`readonly` field). In short: Rust has no PyTorch, Python worker processes or Qt event loop (Qwen2-VL OCR, torch precision, ONNX conversion, worker RAM caps, model-pool cleanup, YOLO limits, the GUI yield, the thread-executor switch), pdf-extract reads a PDF in one pass (`pdf_extraction_workers`, `pdf_async_page_threshold`, `pdf_render_mode`), reqwest has no host-pool count (`http_pool_connections`), PySide6 never reads them either (`glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling`, the five `*_trim_count` fields, `glossary_translation_prompt`, `use_thread_pool_extraction`, `context_window_size`, `use_header_as_output`), or Rust keeps them elsewhere (`active_glossary_prompt_profiles`, `enabled`).
 
 The descriptions come from the setting's tooltip, or else Glossarion's tooltip in `src/settings_schema_data.py`. A `*` means neither app has a tooltip, so the description is the label and group. "Python use" names the `src/` module(s) that read the setting.
 

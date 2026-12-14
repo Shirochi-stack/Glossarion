@@ -1357,12 +1357,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         }
 
         // Apply Anti-Duplicate sampling parameters (`frequency_penalty`, `presence_penalty`,
-        // `repetition_penalty`) from Settings, honoring glossary-specific overrides on glossary stage.
+        // `repetition_penalty`) from Settings. The glossary stage reads only the Glossary tab's own
+        // values (`_get_anti_duplicate_env` reads GLOSSARY_<KEY> with no translation fallback).
         let anti_dup_enabled = if ctx.stage == "glossary" {
-            ctx.config.get_bool_any(
-                &["glossary_enable_anti_duplicate", "enable_anti_duplicate"],
-                false,
-            )
+            ctx.config.get_bool_any(&["glossary_enable_anti_duplicate"], false)
         } else {
             ctx.config.get_bool_any(&["enable_anti_duplicate"], false)
         };
@@ -1383,17 +1381,17 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         }
         if anti_dup_enabled {
             let fp_keys: &[&str] = if ctx.stage == "glossary" {
-                &["glossary_frequency_penalty", "frequency_penalty"]
+                &["glossary_frequency_penalty"]
             } else {
                 &["frequency_penalty"]
             };
             let pp_keys: &[&str] = if ctx.stage == "glossary" {
-                &["glossary_presence_penalty", "presence_penalty"]
+                &["glossary_presence_penalty"]
             } else {
                 &["presence_penalty"]
             };
             let rp_keys: &[&str] = if ctx.stage == "glossary" {
-                &["glossary_repetition_penalty", "repetition_penalty"]
+                &["glossary_repetition_penalty"]
             } else {
                 &["repetition_penalty"]
             };

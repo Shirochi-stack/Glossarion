@@ -81,7 +81,7 @@ impl Default for QaCheckSettings {
             ai_artifact_patterns: DEFAULT_AI_ARTIFACT_PATTERNS.iter().map(|s| s.to_string()).collect(),
             ai_artifact_patterns_are_regex: false,
             check_encoding_issues: false,
-            check_translation_artifacts: false,
+            check_translation_artifacts: true,
             min_text_length_for_spacing: 100,
             check_glossary_leakage: true,
             check_missing_html_tag: true,
@@ -1431,6 +1431,8 @@ mod tests {
     fn encoding_check_flags_unspaced_text_only_when_on() {
         let text = "a".repeat(300);
         assert!(encoding_issues(&text, &QaCheckSettings::default()).is_empty());
+        // PySide6 default of the translation-artifact switch (QA_Scanner_GUI.py) is on.
+        assert!(QaCheckSettings::default().check_translation_artifacts);
         let s = on(|s| s.check_encoding_issues = true);
         assert_eq!(encoding_issues(&text, &s)[0].text, "no_spacing_or_linebreaks");
     }

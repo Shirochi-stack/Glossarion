@@ -218,8 +218,7 @@ fn build_qa_options(
                 "qa_max_foreign_chars",
             ],
             0,
-        )
-        .max(1) as usize;
+        ) as usize;
     let strict_terms = cfg.get_bool_any(
         &["qa_scanner_settings.strict_terms", "qa_strict_terms"],
         false,

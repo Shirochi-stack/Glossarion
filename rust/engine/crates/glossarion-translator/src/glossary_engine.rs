@@ -279,23 +279,31 @@ pub fn filter_extracted_terms(
     before - terms.len()
 }
 
+/// Output token limit of a glossary request: `glossary_max_output_tokens` when positive, else
+/// (-1, its default, or unset) the main `max_output_tokens` (default 128000), as Glossarion's
+/// `_effective_glossary_output_limit` falls back from GLOSSARY_MAX_OUTPUT_TOKENS to
+/// MAX_OUTPUT_TOKENS.
+pub fn glossary_output_limit(config: &ConfigStore) -> i64 {
+    let s = crate::tsettings::Settings::new(config);
+    let own = s.int("glossary_max_output_tokens", -1);
+    if own > 0 {
+        return own;
+    }
+    let main = s.int("max_output_tokens", 128_000);
+    if main > 0 {
+        main
+    } else {
+        128_000
+    }
+}
+
 /// Input tokens one glossary request may carry: `(output limit - 500) / compression factor`, at
 /// least 1000, as Glossarion's extractor budgets a chunk. The output limit is
 /// `glossary_max_output_tokens` (-1 or unset: the main output token limit); the factor is the
 /// "Auto" table for that limit when `glossary_auto_compression` is on (default), otherwise
 /// `glossary_compression_factor`.
 pub fn glossary_input_budget(config: &ConfigStore) -> usize {
-    let read_i64 = |k: &str| -> Option<i64> {
-        config.get(k).ok().flatten().and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_f64().map(|f| f as i64))
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-        })
-    };
-    let main = read_i64("max_output_tokens").filter(|v| *v > 0).unwrap_or(65_536);
-    let limit = read_i64("glossary_max_output_tokens")
-        .filter(|v| *v > 0)
-        .unwrap_or(main);
+    let limit = glossary_output_limit(config);
     let factor = if config.get_bool_any(&["glossary_auto_compression"], true) {
         glossary_auto_compression_factor(limit)
     } else {
@@ -532,9 +540,7 @@ where
             0.3,
         )
         .clamp(0.0, 2.0) as f32;
-    let g_max_tokens = config
-        .get_u64_any(&["glossary_max_output_tokens"], 4096)
-        .max(512) as u32;
+    let g_max_tokens = glossary_output_limit(config).clamp(512, u32::MAX as i64) as u32;
     let target_lang = crate::glossary_settings::glossary_target_language(config);
     let fuzzy_threshold = config
         .get_f64_any(&["glossary_fuzzy_threshold"], 0.90)
@@ -551,7 +557,7 @@ where
     let max_chapters_cfg = config.get_u64_any(&["glossary_extract_chapters"], 0) as usize;
     let merge_count = if mode_lc == "balanced" {
         config
-            .get_u64_any(&["glossary_request_merge_count"], 5)
+            .get_u64_any(&["glossary_request_merge_count"], 10)
             .clamp(1, 20) as usize
     } else if mode_lc == "minimal" {
         config
@@ -1027,13 +1033,152 @@ Critical refinement rules:
 - Keep the exact same column order, do not rearrange it.
 - Remove duplicate entries, near-duplicates, and entries that only differ by trivial spacing, casing, honorifics, or punctuation.
 - Remove generic or unnecessary entries that are not useful for translation consistency.
-- Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character with only a given name is an error. Preserve shared surname entries; they do NOT replace the required full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the source-language full name in raw_name and its target-language equivalent in translated_name, respecting each language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before returning the glossary, verify that no resolved character remains in a given-name-only entry.
+- {surname_tracking_instruction}
 - Reject useless entries where raw_name and translated_name are essentially the same word or duplicate text.
 - Do not invent entries, translations, genders, descriptions, aliases, or facts that are not present in the provided glossary content.
 - If two entries conflict, keep the more specific and translation-useful one.
 - Keep active custom entry types separate; do not move entries into another type unless the current entry type is plainly wrong.
 
 Return only the refined glossary content. Do not include markdown, explanations, comments, or surrounding prose.";
+
+const SURNAME_TRACKING_PLACEHOLDER: &str = "{surname_tracking_instruction}";
+
+/// What `{surname_tracking_instruction}` expands to while its conditions hold (built in: an enabled
+/// Surnames entry type exists), word for word Glossarion's `_SURNAME_TRACKING_INSTRUCTION_TEXT`.
+const SURNAME_TRACKING_INSTRUCTION_TEXT: &str = "Strictly follow a Character & Surname Tracking and Resolution process. If a Surnames entry type exists, check EVERY character against the surname entries. Actively cross-reference raw_name, translated_name, descriptions, family membership, and relationship clues to resolve each character's surname; a pre-existing full name is NOT required when the provided glossary's evidence establishes the connection. For EVERY resolved match, you MUST combine surname and given name into ONE canonical full-name character entry, replacing the given-name-only entry and merging duplicate character entries for that person. Leaving a resolved character with only a given name is an error. Preserve shared surname entries; they do NOT replace the required full-name character entry. Never append a surname twice or include titles, nicknames, or aliases. Use the source-language full name in raw_name and its target-language equivalent in translated_name, respecting each language's name order. Keep unresolved names unchanged; never guess a surname. Splitting a character's full name into separate given-name and surname entries is allowed ONLY when no Surnames type exists. Before returning the glossary, verify that no resolved character remains in a given-name-only entry.";
+
+/// The stored placeholder texts (`glossary_placeholder_texts`: an object, or its JSON text).
+fn stored_placeholder_texts(config: &ConfigStore) -> serde_json::Map<String, serde_json::Value> {
+    match crate::tsettings::Settings::new(config).value("glossary_placeholder_texts") {
+        Some(serde_json::Value::Object(m)) => m,
+        Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(&s)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default(),
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// A stored condition in Glossarion's form (`normalize_placeholder_condition`), or None.
+fn normalize_placeholder_condition(value: &serde_json::Value) -> Option<String> {
+    let text = value.as_str().unwrap_or("").trim();
+    let negated = text.starts_with('!');
+    let body = if negated { text[1..].trim() } else { text };
+    let body = if let Some(name) = body.strip_prefix("entry_type:") {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        format!("entry_type:{name}")
+    } else if ["description", "gender_types", "gender_context", "relations"].contains(&body) {
+        body.to_string()
+    } else {
+        return None;
+    };
+    Some(if negated { format!("!{body}") } else { body })
+}
+
+/// Whether a placeholder condition holds (`PlaceholderConditionFacts.holds`, Balanced mode as the
+/// Glossary Refinement uses).
+fn placeholder_condition_holds(config: &ConfigStore, condition: &str) -> bool {
+    let s = crate::tsettings::Settings::new(config);
+    let negated = condition.starts_with('!');
+    let body = if negated { &condition[1..] } else { condition };
+    let entry_types = || -> serde_json::Map<String, serde_json::Value> {
+        match s.value("custom_entry_types") {
+            Some(serde_json::Value::Object(m)) if !m.is_empty() => m,
+            _ => crate::tsettings::taxonomy_default("custom_entry_types")
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default(),
+        }
+    };
+    let enabled = |cfg: &serde_json::Value| {
+        cfg.as_object()
+            .map(|o| o.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+            .unwrap_or(true)
+    };
+    let value = if let Some(type_name) = body.strip_prefix("entry_type:") {
+        let key = refinement_type_key(type_name);
+        entry_types()
+            .iter()
+            .any(|(name, cfg)| refinement_type_key(name) == key && enabled(cfg))
+    } else {
+        match body {
+            "description" => match s.value("custom_glossary_fields") {
+                Some(serde_json::Value::Array(a)) => a
+                    .iter()
+                    .any(|f| f.as_str().map(|f| f.trim().eq_ignore_ascii_case("description")).unwrap_or(false)),
+                _ => false,
+            },
+            "gender_types" => entry_types().values().any(|cfg| {
+                enabled(cfg) && cfg.get("has_gender").and_then(|v| v.as_bool()).unwrap_or(false)
+            }),
+            "gender_context" => s.boolean("include_gender_context", false),
+            _ => s.boolean("glossary_enable_relations_tracker", false),
+        }
+    };
+    value != negated
+}
+
+/// What `{surname_tracking_instruction}` expands to (`surname_tracking_instruction_text`): the
+/// stored ("Edit placeholder text") or built-in text while its conditions hold, else "".
+fn surname_tracking_instruction_text(config: &ConfigStore) -> String {
+    const NAME: &str = "surname_tracking_instruction";
+    let stored = stored_placeholder_texts(config);
+    let conditions: Vec<String> = match stored
+        .get("@conditions")
+        .and_then(|c| c.as_object())
+        .and_then(|c| c.get(NAME))
+        .and_then(|c| c.as_array())
+    {
+        Some(list) => {
+            let mut out: Vec<String> = Vec::new();
+            for c in list.iter().filter_map(normalize_placeholder_condition) {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+            out
+        }
+        None => vec!["entry_type:surnames".to_string()],
+    };
+    if !conditions.iter().all(|c| placeholder_condition_holds(config, c)) {
+        return String::new();
+    }
+    stored
+        .get(NAME)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| SURNAME_TRACKING_INSTRUCTION_TEXT.to_string())
+}
+
+/// Expand a line-owning placeholder; an empty text removes every line holding only it (with an
+/// optional "- " bullet), as `_expand_line_placeholder` / `_strip_placeholder_line`.
+fn expand_line_placeholder(prompt: &str, placeholder: &str, text: &str) -> String {
+    let prompt = if text.is_empty() {
+        let re = regex::Regex::new(&format!(
+            r"(?m)^[ \t]*-?[ \t]*{}[ \t]*\r?\n?",
+            regex::escape(placeholder)
+        ))
+        .expect("placeholder line pattern");
+        re.replace_all(prompt, "").into_owned()
+    } else {
+        prompt.to_string()
+    };
+    prompt.replace(placeholder, text)
+}
+
+/// Expand `{surname_tracking_instruction}` (and `{{...}}`) in a Glossary Refinement prompt
+/// (`_apply_surname_tracking_placeholder`).
+fn apply_surname_tracking_placeholder(prompt: &str, config: &ConfigStore) -> String {
+    if !prompt.contains(SURNAME_TRACKING_PLACEHOLDER) {
+        return prompt.to_string();
+    }
+    let text = surname_tracking_instruction_text(config);
+    let double = format!("{{{SURNAME_TRACKING_PLACEHOLDER}}}");
+    let prompt = expand_line_placeholder(prompt, &double, &text);
+    expand_line_placeholder(&prompt, SURNAME_TRACKING_PLACEHOLDER, &text)
+}
 
 fn refinement_type_key(value: &str) -> String {
     let key = value.trim().to_lowercase();
@@ -1466,9 +1611,7 @@ pub async fn run_glossary_refinement(
             0.3,
         )
         .clamp(0.0, 2.0) as f32;
-    let g_max_tokens = config
-        .get_u64_any(&["glossary_max_output_tokens"], 8192)
-        .max(1024) as u32;
+    let g_max_tokens = glossary_output_limit(config).clamp(1024, u32::MAX as i64) as u32;
     let compression_factor = config
         .get_f64_any(
             &[
@@ -1490,9 +1633,11 @@ pub async fn run_glossary_refinement(
         .get_str_any(&["glossary_refinement_system_prompt", "glossary_refinement_prompt"])
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_REFINEMENT_SYSTEM_PROMPT.to_string());
+    let raw_system_prompt = apply_surname_tracking_placeholder(&raw_system_prompt, config);
     let user_prompt_template = config
         .get_str("glossary_refinement_user_prompt")
         .unwrap_or_default();
+    let user_prompt_template = apply_surname_tracking_placeholder(&user_prompt_template, config);
     let delimiter = if prompt_requests_unit_separator(&raw_system_prompt, &user_prompt_template) {
         '\u{001F}'
     } else {
@@ -2353,10 +2498,54 @@ mod settings_tests {
     }
 
     #[test]
+    fn surname_tracking_line_follows_the_surnames_entry_type() {
+        let rule = "- Remove generic entries.\n- {surname_tracking_instruction}\n- Reject useless entries.";
+        // Default entry types have Surnames enabled: the rule is written out.
+        let out = apply_surname_tracking_placeholder(rule, &cfg_with(&[]));
+        assert_eq!(
+            out,
+            format!("- Remove generic entries.\n- {SURNAME_TRACKING_INSTRUCTION_TEXT}\n- Reject useless entries.")
+        );
+        // Surnames off: the line is removed.
+        let off = cfg_with(&[(
+            "custom_entry_types",
+            serde_json::json!({"character": {"enabled": true, "has_gender": true},
+                               "surnames": {"enabled": false, "has_gender": false}}),
+        )]);
+        assert_eq!(
+            apply_surname_tracking_placeholder(rule, &off),
+            "- Remove generic entries.\n- Reject useless entries."
+        );
+        // A stored text and stored conditions ("Edit placeholder text").
+        let edited = cfg_with(&[(
+            "glossary_placeholder_texts",
+            serde_json::json!({"surname_tracking_instruction": "Mine.",
+                               "@conditions": {"surname_tracking_instruction": []}}),
+        ), (
+            "custom_entry_types",
+            serde_json::json!({"surnames": {"enabled": false}}),
+        )]);
+        assert_eq!(
+            apply_surname_tracking_placeholder(rule, &edited),
+            "- Remove generic entries.\n- Mine.\n- Reject useless entries."
+        );
+        // The built-in prompt has the placeholder, as Glossarion's.
+        assert!(DEFAULT_REFINEMENT_SYSTEM_PROMPT.contains("- {surname_tracking_instruction}\n"));
+    }
+
+    #[test]
     fn input_budget_follows_auto_compression_and_factor() {
-        // Default: glossary limit inherits 65536, auto factor 1.5.
+        // Default: glossary limit inherits max_output_tokens' default 128000, auto factor 1.5.
         let cfg = cfg_with(&[]);
-        assert_eq!(glossary_input_budget(&cfg), ((65_536 - 500) as f64 / 1.5) as usize);
+        assert_eq!(glossary_input_budget(&cfg), ((128_000 - 500) as f64 / 1.5) as usize);
+        // PySide6's saved default "-1" also means "use the main limit".
+        let cfg = cfg_with(&[
+            ("glossary_max_output_tokens", serde_json::json!("-1")),
+            ("max_output_tokens", serde_json::json!(40_000)),
+        ]);
+        assert_eq!(glossary_output_limit(&cfg), 40_000);
+        assert_eq!(glossary_input_budget(&cfg), ((40_000 - 500) as f64 / 1.4) as usize);
+        assert_eq!(glossary_output_limit(&cfg_with(&[])), 128_000);
         let cfg = cfg_with(&[("glossary_max_output_tokens", serde_json::json!(16_000))]);
         assert_eq!(glossary_input_budget(&cfg), 15_500);
         let cfg = cfg_with(&[
