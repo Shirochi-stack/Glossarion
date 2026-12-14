@@ -267,9 +267,9 @@ fn find_opf_path<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> Result
         }
     }
     for i in 0..archive.len() {
-        if let Ok(f) = archive.by_index(i) {
-            if f.name().to_ascii_lowercase().ends_with(".opf") {
-                return Ok(f.name().to_string());
+        if let Ok(name) = archive.by_index(i).and_then(|f| f.name().map(|n| n.into_owned())) {
+            if name.to_ascii_lowercase().ends_with(".opf") {
+                return Ok(name);
             }
         }
     }
@@ -435,8 +435,7 @@ pub fn inspect_epub(path: &Path) -> Result<EpubMetadata> {
 
     let mut illustrations = Vec::new();
     for i in 0..archive.len() {
-        if let Ok(f) = archive.by_index(i) {
-            let name = f.name().to_string();
+        if let Ok(name) = archive.by_index(i).and_then(|f| f.name().map(|n| n.into_owned())) {
             let lc = name.to_ascii_lowercase();
             if IMAGE_EXTS.iter().any(|ext| lc.ends_with(ext)) {
                 illustrations.push(name);
@@ -508,8 +507,8 @@ pub fn read_epub_entry_bytes(epub_path: &Path, entry_path: &str) -> Result<Vec<u
     let needle_suffix = format!("/{needle}");
     let mut matched_idx = None;
     for i in 0..archive.len() {
-        if let Ok(f) = archive.by_index(i) {
-            let name_lc = f.name().to_ascii_lowercase();
+        if let Ok(name) = archive.by_index(i).and_then(|f| f.name().map(|n| n.into_owned())) {
+            let name_lc = name.to_ascii_lowercase();
             if name_lc == needle || name_lc.ends_with(&needle_suffix) {
                 matched_idx = Some(i);
                 break;
