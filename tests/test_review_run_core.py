@@ -499,6 +499,7 @@ def _review_dialog_side(handlers, root, paths, events):
     owner._get_review_path = lambda: paths[0] if paths else None
     owner._all_epub_paths = ["a.epub"]
     owner._is_volume_mode = lambda: False
+    owner._main_run_active = lambda: False  # no main-window run going
     owner.translator_gui = types.SimpleNamespace(_update_review_indicator=lambda: events.append(("indicator",)))
     owner._safe_delayed_reset = lambda button, *a, **k: events.append(("reset", button._name) + a[1:2])
     owner._append_log = lambda message: events.append(("log", message))
