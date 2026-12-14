@@ -95,15 +95,143 @@ fn cfg_str(cfg: &ConfigStore, keys: &[&str]) -> String {
 /// `azure-document-intelligence`).
 pub async fn cloud_ocr(cfg: &ConfigStore, provider: &str, crop: &RgbImage, hints: &[String]) -> Result<String> {
     let png = png_bytes(crop)?;
+    let raw = cloud_ocr_raw(cfg, provider, &png, hints).await?;
     match provider {
-        "google" => google_vision_ocr(cfg, &png, hints).await,
-        "azure" => azure_read_ocr(cfg, &png).await,
-        "azure-document-intelligence" => azure_document_ocr(cfg, &png).await,
+        "google" => parse_google_vision(&raw),
+        "azure" => parse_azure_read(&raw),
+        _ => parse_azure_document(&raw),
+    }
+}
+
+/// One text block / line of a full-page cloud OCR answer, in page pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrLine {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub confidence: f32,
+}
+
+/// The blocks (Google) or lines (Azure) of a whole image, each with its box and confidence. Google's
+/// words under `min_confidence` are left out of their block (`detect_text_regions`); Azure lines carry
+/// the fixed confidences PySide6 gives them (0.95 Read, 0.9 Document Intelligence) and are dropped as a
+/// whole when that is under the threshold.
+pub async fn cloud_ocr_lines(
+    cfg: &ConfigStore,
+    provider: &str,
+    img: &RgbImage,
+    hints: &[String],
+    min_confidence: f32,
+) -> Result<Vec<OcrLine>> {
+    let png = png_bytes(img)?;
+    let raw = cloud_ocr_raw(cfg, provider, &png, hints).await?;
+    let lines = match provider {
+        "google" => parse_google_vision_blocks(&raw, min_confidence)?,
+        "azure" => parse_azure_read_lines(&raw),
+        _ => parse_azure_document_lines(&raw),
+    };
+    Ok(lines.into_iter().filter(|l| l.confidence >= min_confidence).collect())
+}
+
+async fn cloud_ocr_raw(cfg: &ConfigStore, provider: &str, png: &[u8], hints: &[String]) -> Result<Value> {
+    match provider {
+        "google" => google_vision_ocr(cfg, png, hints).await,
+        "azure" => azure_read_ocr(cfg, png).await,
+        "azure-document-intelligence" => azure_document_ocr(cfg, png).await,
         other => Err(anyhow!("'{other}' is not a cloud OCR provider")),
     }
 }
 
-async fn google_vision_ocr(cfg: &ConfigStore, png: &[u8], hints: &[String]) -> Result<String> {
+/// `(x, y, w, h)` of a polygon given as `[{x, y}, ...]` (Google) or `[x1, y1, x2, y2, ...]` (Azure).
+fn polygon_box(v: &Value) -> Option<(f32, f32, f32, f32)> {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for (i, p) in v.as_array()?.iter().enumerate() {
+        if p.is_object() {
+            xs.push(p["x"].as_f64().unwrap_or(0.0) as f32);
+            ys.push(p["y"].as_f64().unwrap_or(0.0) as f32);
+        } else if let Some(n) = p.as_f64() {
+            if i % 2 == 0 {
+                xs.push(n as f32);
+            } else {
+                ys.push(n as f32);
+            }
+        }
+    }
+    if xs.is_empty() || ys.is_empty() {
+        return None;
+    }
+    let (x0, x1) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+    let (y0, y1) = ys.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Google's full-page blocks: the words at or above `min_confidence` joined with spaces, the average
+/// word confidence, the block's bounding box.
+pub fn parse_google_vision_blocks(v: &Value, min_confidence: f32) -> Result<Vec<OcrLine>> {
+    let r = &v["responses"][0];
+    if let Some(msg) = r["error"]["message"].as_str() {
+        return Err(anyhow!("Google Cloud Vision: {msg}"));
+    }
+    let mut out = Vec::new();
+    for page in r["fullTextAnnotation"]["pages"].as_array().into_iter().flatten() {
+        for block in page["blocks"].as_array().into_iter().flatten() {
+            let mut text = String::new();
+            let (mut total, mut count) = (0f32, 0u32);
+            for para in block["paragraphs"].as_array().into_iter().flatten() {
+                for word in para["words"].as_array().into_iter().flatten() {
+                    let conf = word["confidence"].as_f64().unwrap_or(0.0) as f32;
+                    if conf < min_confidence {
+                        continue;
+                    }
+                    for sym in word["symbols"].as_array().into_iter().flatten() {
+                        text.push_str(sym["text"].as_str().unwrap_or(""));
+                    }
+                    text.push(' ');
+                    total += conf;
+                    count += 1;
+                }
+            }
+            let text = text.trim().to_string();
+            if count == 0 || text.is_empty() {
+                continue;
+            }
+            let Some((x, y, w, h)) = polygon_box(&block["boundingBox"]["vertices"]) else { continue };
+            out.push(OcrLine { text, x, y, w, h, confidence: total / count as f32 });
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_azure_read_lines(v: &Value) -> Vec<OcrLine> {
+    let mut out = Vec::new();
+    for page in v["analyzeResult"]["readResults"].as_array().into_iter().flatten() {
+        for line in page["lines"].as_array().into_iter().flatten() {
+            let text = line["text"].as_str().unwrap_or("").trim().to_string();
+            if let (false, Some((x, y, w, h))) = (text.is_empty(), polygon_box(&line["boundingBox"])) {
+                out.push(OcrLine { text, x, y, w, h, confidence: 0.95 });
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_azure_document_lines(v: &Value) -> Vec<OcrLine> {
+    let mut out = Vec::new();
+    for page in v["analyzeResult"]["pages"].as_array().into_iter().flatten() {
+        for line in page["lines"].as_array().into_iter().flatten() {
+            let text = line["content"].as_str().unwrap_or("").trim().to_string();
+            if let (false, Some((x, y, w, h))) = (text.is_empty(), polygon_box(&line["polygon"])) {
+                out.push(OcrLine { text, x, y, w, h, confidence: 0.9 });
+            }
+        }
+    }
+    out
+}
+
+async fn google_vision_ocr(cfg: &ConfigStore, png: &[u8], hints: &[String]) -> Result<Value> {
     let setting = cfg_str(cfg, &["google_vision_credentials", "google_cloud_credentials"]);
     let path = glossarion_providers::google_auth::credentials_path(&setting).ok_or_else(|| {
         anyhow!("Google Cloud Vision needs a service-account JSON file (Manga Options > OCR > Google credentials)")
@@ -129,7 +257,7 @@ async fn google_vision_ocr(cfg: &ConfigStore, png: &[u8], hints: &[String]) -> R
     if !status.is_success() {
         return Err(anyhow!("Google Cloud Vision error {status}: {}", v["error"]["message"].as_str().unwrap_or("")));
     }
-    parse_google_vision(&v)
+    Ok(v)
 }
 
 /// Manga Settings > OCR > Text Detection Mode: `document` (default) is Google's
@@ -201,7 +329,7 @@ fn azure_endpoint(raw: &str) -> String {
     }
 }
 
-async fn azure_read_ocr(cfg: &ConfigStore, png: &[u8]) -> Result<String> {
+async fn azure_read_ocr(cfg: &ConfigStore, png: &[u8]) -> Result<Value> {
     let key = cfg_str(cfg, &["azure_vision_key"]);
     let endpoint = cfg_str(cfg, &["azure_vision_endpoint"]);
     if key.is_empty() || endpoint.is_empty() {
@@ -215,7 +343,7 @@ async fn azure_read_ocr(cfg: &ConfigStore, png: &[u8]) -> Result<String> {
         .header("Content-Type", "application/octet-stream")
         .body(png.to_vec());
     let location = azure_start(req, "Azure Computer Vision").await?;
-    parse_azure_read(&azure_poll(&http, &location, &key).await?)
+    azure_poll(&http, &location, &key).await
 }
 
 pub fn parse_azure_read(v: &Value) -> Result<String> {
@@ -230,7 +358,7 @@ pub fn parse_azure_read(v: &Value) -> Result<String> {
     Ok(join_lines(&lines))
 }
 
-async fn azure_document_ocr(cfg: &ConfigStore, png: &[u8]) -> Result<String> {
+async fn azure_document_ocr(cfg: &ConfigStore, png: &[u8]) -> Result<Value> {
     let key = cfg_str(cfg, &["azure_document_intelligence_key", "azure_vision_key"]);
     let endpoint = cfg_str(cfg, &["azure_document_intelligence_endpoint", "azure_vision_endpoint"]);
     if key.is_empty() || endpoint.is_empty() {
@@ -246,7 +374,7 @@ async fn azure_document_ocr(cfg: &ConfigStore, png: &[u8]) -> Result<String> {
         .header("Ocp-Apim-Subscription-Key", &key)
         .json(&json!({ "base64Source": b64(png) }));
     let location = azure_start(req, "Azure Document Intelligence").await?;
-    parse_azure_document(&azure_poll(&http, &location, &key).await?)
+    azure_poll(&http, &location, &key).await
 }
 
 pub fn parse_azure_document(v: &Value) -> Result<String> {

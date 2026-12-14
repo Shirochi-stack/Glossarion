@@ -174,10 +174,23 @@ impl Detector {
         chunk_height: u32,
         chunk_overlap: u32,
     ) -> Result<Vec<Detection>> {
-        let (w, h) = img.dimensions();
+        let h = img.height();
         if h <= chunk_height.saturating_add(chunk_height / 2) {
             return self.detect(img, confidence);
         }
+        self.detect_slices(img, confidence, chunk_height, chunk_overlap)
+    }
+
+    /// Detect on `chunk_height`-row slices of the page (Webtoon Mode's chunked processing), with
+    /// per-class NMS over the overlaps.
+    pub fn detect_slices(
+        &self,
+        img: &RgbImage,
+        confidence: f32,
+        chunk_height: u32,
+        chunk_overlap: u32,
+    ) -> Result<Vec<Detection>> {
+        let (w, h) = img.dimensions();
         let mut all = Vec::new();
         for (y0, y1) in slice_ranges(h, chunk_height, chunk_overlap) {
             let slice = image::imageops::crop_imm(img, 0, y0, w, y1 - y0).to_image();
@@ -510,7 +523,7 @@ fn pad_edge_gray(img: &GrayImage, pw: u32, ph: u32) -> GrayImage {
 // ---------------------------------------------------------------------------------------------
 
 /// The local models a manga run can use; each is `None` when its files are not downloaded or fail to load.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MangaModels {
     pub detector: Option<std::sync::Arc<Detector>>,
     pub ocr: Option<std::sync::Arc<MangaOcr>>,
