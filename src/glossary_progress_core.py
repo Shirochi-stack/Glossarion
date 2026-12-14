@@ -3046,6 +3046,36 @@ class ManualRefinementPreview:
         )
 
 
+def _live_refinement_limits(owner, config):
+    """``(output_tokens, compression_factor)`` a refinement started now would run with, or None each.
+
+    A run sets ``GLOSSARY_MAX_OUTPUT_TOKENS`` / ``GLOSSARY_REFINEMENT_COMPRESSION_FACTOR`` from the
+    owner's current values when it starts (``run_env``: the glossary output limit, or the main
+    Output Token Limit while it is -1, and the compression factor), so the environment still holds
+    the previous run's (or startup's) values until then. The preview reads the owner's values
+    instead; an owner without them (no GUI) keeps the environment.
+    """
+    output_tokens = None
+    glossary_cfg = config.get('glossary_max_output_tokens', -1)
+    try:
+        if str(glossary_cfg).strip() not in ('', '-1'):
+            output_tokens = int(glossary_cfg)
+        elif getattr(owner, 'max_output_tokens', None) is not None:
+            output_tokens = int(owner.max_output_tokens)
+    except (TypeError, ValueError):
+        output_tokens = None
+    if output_tokens is not None and output_tokens <= 0:
+        output_tokens = None
+    compression = None
+    raw_compression = getattr(owner, 'compression_factor_var', None)
+    if raw_compression not in (None, ''):
+        try:
+            compression = float(raw_compression)
+        except (TypeError, ValueError):
+            compression = None
+    return output_tokens, compression
+
+
 def prepare_manual_glossary_refinement(
     self,
     source_path,
@@ -3123,12 +3153,20 @@ def prepare_manual_glossary_refinement(
             plan_refinement,
         )
         config = getattr(self, 'config', {}) or {}
+        live_output_tokens, live_compression = _live_refinement_limits(self, config)
+        live = live_output_tokens is not None  # a GUI owner: its config holds the key pools as shown now
         effective_output_tokens = extractor._refinement_pool_output_limit(
-            config, extractor._effective_glossary_output_limit(config, model))
-        compression_factor = float(os.getenv(
-            'GLOSSARY_REFINEMENT_COMPRESSION_FACTOR',
-            os.getenv('COMPRESSION_FACTOR', str(config.get('compression_factor', 1.0))),
-        ))
+            config,
+            extractor._effective_glossary_output_limit(
+                config, model, output_tokens=live_output_tokens, from_config=live),
+            from_config=live)
+        if live_compression is not None:
+            compression_factor = live_compression
+        else:
+            compression_factor = float(os.getenv(
+                'GLOSSARY_REFINEMENT_COMPRESSION_FACTOR',
+                os.getenv('COMPRESSION_FACTOR', str(config.get('compression_factor', 1.0))),
+            ))
         safe_budget = extractor._compute_safe_input_tokens(
             effective_output_tokens,
             compression_factor,
@@ -3284,7 +3322,23 @@ def run_manual_glossary_refinement(
         'GLOSSARY_REFINEMENT_REOPEN_ON_SOURCE_CHANGE': '1' if config.get('glossary_refinement_reopen_on_source_change', False) else '0',
         'GLOSSARY_OUTPUT_LEGACY_JSON': '1' if config.get('glossary_output_legacy_json', False) else '0',
     }
+    # The current Output Token Limit / compression factor, set at run start as a glossary
+    # extraction run does (run_env._build_glossary_extraction_env), not the previous run's.
+    live_output_tokens, live_compression = _live_refinement_limits(self, config)
+    if live_output_tokens is not None:
+        env_updates['MAX_OUTPUT_TOKENS'] = str(live_output_tokens)
+        env_updates['GLOSSARY_MAX_OUTPUT_TOKENS'] = str(live_output_tokens)
+    if live_compression is not None:
+        env_updates['GLOSSARY_REFINEMENT_COMPRESSION_FACTOR'] = str(live_compression)
+    live = live_output_tokens is not None  # a GUI owner: its config holds the key pools as shown now
+    if live:
+        # the key pools as the Multi API Key Manager shows them now (the client reads these first)
+        env_updates['USE_MULTI_API_KEYS'] = '1' if config.get('use_multi_api_keys', False) else '0'
+        env_updates['GLOSSARY_API_KEYS'] = json.dumps(config.get('glossary_keys', []) or [])
     os.environ.update({key: str(value or '') for key, value in env_updates.items()})
+    if live:
+        import key_pools
+        key_pools.export_key_pool_env(config)
 
     entries = parse_glossary_file(glossary_path)
     if not entries:
@@ -3303,7 +3357,7 @@ def run_manual_glossary_refinement(
         context='glossary_refinement',
     )
     effective_output_tokens = extractor._refinement_pool_output_limit(
-        config, extractor._effective_glossary_output_limit(config, model))
+        config, extractor._effective_glossary_output_limit(config, model, from_config=live), from_config=live)
     compression_factor = float(os.getenv(
         'GLOSSARY_REFINEMENT_COMPRESSION_FACTOR',
         os.getenv('COMPRESSION_FACTOR', str(config.get('compression_factor', 1.0))),
