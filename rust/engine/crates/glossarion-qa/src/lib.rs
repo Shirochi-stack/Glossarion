@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub mod ai_checks;
+pub mod cache;
 pub mod checks;
 pub mod hunter;
 
@@ -116,6 +117,8 @@ pub struct QaScanOptions {
     /// The QA scanner's toggled checks (qa_scanner_settings.check_*). None (internal callers
     /// such as refinement) keeps the built-in paragraph AI-artifact check and runs none of them.
     pub checks: Option<checks::QaCheckSettings>,
+    /// The scan's performance caches (`qa_scanner_settings.cache_*`).
+    pub cache: cache::CacheConfig,
 }
 
 impl Default for QaScanOptions {
@@ -130,6 +133,7 @@ impl Default for QaScanOptions {
             ai_hunter: hunter::AiHunterConfig::default(),
             custom: hunter::CustomModeSettings::default(),
             checks: None,
+            cache: cache::CacheConfig::default(),
         }
     }
 }
@@ -1348,6 +1352,8 @@ pub fn scan_chapters(
     glossary: &[GlossaryTerm],
     opts: &QaScanOptions,
 ) -> QaScanReport {
+    // `configure_qa_cache`: every scan starts with empty caches of the configured sizes.
+    cache::configure(&opts.cache);
     let mut reports: Vec<QaChapterReport> = std::thread::scope(|s| {
         let chunk_size = (inputs.len()
             / std::thread::available_parallelism()
@@ -1414,7 +1420,7 @@ pub fn scan_chapters(
         && inputs.len() >= 2
         && !(opts.mode == QaScanMode::Quick && opts.quick_sample_size == 0)
     {
-        let word_sets: Vec<(usize, HashSet<String>)> = inputs
+        let word_sets: Vec<(usize, std::sync::Arc<HashSet<String>>)> = inputs
             .iter()
             .map(|ch| {
                 let mut plain = split_paragraphs(&ch.translated_html).join(" ");
@@ -1422,7 +1428,16 @@ pub fn scan_chapters(
                     plain = plain.chars().take(opts.quick_sample_size as usize).collect();
                 }
                 let wc = plain.split_whitespace().count();
-                (wc, word_set(&plain))
+                let key = cache::key_of::<str>(&[&plain]);
+                let set = match cache::with(|c| c.content_hashes.get(key)) {
+                    Some(s) => s,
+                    None => {
+                        let s = std::sync::Arc::new(word_set(&plain));
+                        cache::with(|c| c.content_hashes.put(key, s.clone()));
+                        s
+                    }
+                };
+                (wc, set)
             })
             .collect();
 

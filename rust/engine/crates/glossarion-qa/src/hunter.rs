@@ -576,7 +576,28 @@ const NAME_STOPWORDS: [&str; 31] = [
     "That", "This", "These",
 ];
 
-pub fn extract_features(text: &str) -> HunterFeatures {
+/// The semantic half of the features (`extract_semantic_fingerprint`): names, dialogue,
+/// speakers, numbers and action density.
+#[derive(Debug, Clone, Default)]
+pub struct SemanticFeatures {
+    characters: HashSet<String>,
+    dialogue_count: usize,
+    dialogue_lengths: Vec<usize>,
+    speakers: HashSet<String>,
+    numbers: HashSet<String>,
+    action_density: f64,
+}
+
+/// The structural half (`extract_structural_signature`): paragraph shape and pattern.
+#[derive(Debug, Clone, Default)]
+pub struct StructuralFeatures {
+    para_count: usize,
+    avg_para_length: f64,
+    dialogue_ratio: f64,
+    pattern: String,
+}
+
+pub fn extract_semantic(text: &str) -> SemanticFeatures {
     static CAP: OnceLock<Regex> = OnceLock::new();
     static QUOTE: OnceLock<Regex> = OnceLock::new();
     static SPEAKER: OnceLock<Regex> = OnceLock::new();
@@ -589,7 +610,7 @@ pub fn extract_features(text: &str) -> HunterFeatures {
     let num = NUM.get_or_init(|| Regex::new(r"\b\d+\b").unwrap());
     let ed = ED.get_or_init(|| Regex::new(r"\b\w+ed\b").unwrap());
 
-    let mut f = HunterFeatures::default();
+    let mut f = SemanticFeatures::default();
 
     let mut freq: HashMap<&str, usize> = HashMap::new();
     for m in cap.find_iter(text) {
@@ -617,6 +638,13 @@ pub fn extract_features(text: &str) -> HunterFeatures {
 
     f.numbers = num.find_iter(text).take(20).map(|m| m.as_str().to_string()).collect();
 
+    let words = text.split_whitespace().count().max(1) as f64;
+    f.action_density = ed.find_iter(text).count() as f64 / words;
+    f
+}
+
+pub fn extract_structural(text: &str) -> StructuralFeatures {
+    let mut f = StructuralFeatures::default();
     let mut para_lengths = Vec::new();
     let mut dialogue_paras = 0usize;
     for p in text.split("\n\n") {
@@ -648,12 +676,75 @@ pub fn extract_features(text: &str) -> HunterFeatures {
         }
     }
     f.pattern = pattern;
-
-    let words = text.split_whitespace().count().max(1) as f64;
-    f.action_density = ed.find_iter(text).count() as f64 / words;
     f
 }
 
+fn combine(s: SemanticFeatures, st: StructuralFeatures) -> HunterFeatures {
+    HunterFeatures {
+        characters: s.characters,
+        dialogue_count: s.dialogue_count,
+        dialogue_lengths: s.dialogue_lengths,
+        speakers: s.speakers,
+        numbers: s.numbers,
+        para_count: st.para_count,
+        avg_para_length: st.avg_para_length,
+        dialogue_ratio: st.dialogue_ratio,
+        pattern: st.pattern,
+        action_density: s.action_density,
+    }
+}
+
+pub fn extract_features(text: &str) -> HunterFeatures {
+    combine(extract_semantic(text), extract_structural(text))
+}
+
+/// `extract_features` through the scan's semantic-fingerprint and structural-signature caches.
+pub fn cached_features(text: &str) -> HunterFeatures {
+    let key = crate::cache::key_of::<str>(&[text]);
+    let sem = match crate::cache::with(|c| c.semantic_fingerprint.get(key)) {
+        Some(v) => v,
+        None => {
+            let v = extract_semantic(text);
+            crate::cache::with(|c| c.semantic_fingerprint.put(key, v.clone()));
+            v
+        }
+    };
+    let st = match crate::cache::with(|c| c.structural_signature.get(key)) {
+        Some(v) => v,
+        None => {
+            let v = extract_structural(text);
+            crate::cache::with(|c| c.structural_signature.put(key, v.clone()));
+            v
+        }
+    };
+    combine(sem, st)
+}
+
+/// `preprocess_text` through the scan's normalize-text cache.
+pub fn cached_preprocess(text: &str, cfg: &AiHunterConfig) -> String {
+    let flags = [cfg.remove_html_spacing, cfg.normalize_unicode, cfg.remove_extra_whitespace, cfg.ignore_case]
+        .iter()
+        .map(|b| if *b { '1' } else { '0' })
+        .collect::<String>();
+    let key = crate::cache::key_of::<str>(&[text, &flags]);
+    if let Some(v) = crate::cache::with(|c| c.normalize_text.get(key)) {
+        return v;
+    }
+    let v = preprocess_text(text, cfg);
+    crate::cache::with(|c| c.normalize_text.put(key, v.clone()));
+    v
+}
+
+/// `sequence_ratio` through the scan's similarity-ratio cache.
+pub fn cached_ratio(a: &str, b: &str) -> f64 {
+    let key = crate::cache::key_of::<str>(&[a, "\u{0}", b]);
+    if let Some(v) = crate::cache::with(|c| c.similarity_ratio.get(key)) {
+        return v;
+    }
+    let v = sequence_ratio(a, b);
+    crate::cache::with(|c| c.similarity_ratio.put(key, v));
+    v
+}
 // ---------------------------------------------------------------------------
 // Similarity methods
 // ---------------------------------------------------------------------------
@@ -747,10 +838,10 @@ pub fn smart_similarity(t1: &str, t2: &str, sample: usize) -> f64 {
             ]
         };
         let (s1, s2) = (parts(t1, l1), parts(t2, l2));
-        let sum: f64 = s1.iter().zip(s2.iter()).map(|(x, y)| sequence_ratio(x, y)).sum();
+        let sum: f64 = s1.iter().zip(s2.iter()).map(|(x, y)| cached_ratio(x, y)).sum();
         sum / 3.0
     } else {
-        sequence_ratio(&slice_chars(t1, 0, sample), &slice_chars(t2, 0, sample))
+        cached_ratio(&slice_chars(t1, 0, sample), &slice_chars(t2, 0, sample))
     }
 }
 
@@ -767,7 +858,7 @@ pub fn all_similarities(
         .min(clean_a.chars().count())
         .min(clean_b.chars().count());
     vec![
-        ("exact", sequence_ratio(&slice_chars(clean_a, 0, n), &slice_chars(clean_b, 0, n))),
+        ("exact", cached_ratio(&slice_chars(clean_a, 0, n), &slice_chars(clean_b, 0, n))),
         ("text", smart_similarity(clean_a, clean_b, cfg.sample_size)),
         ("semantic", semantic_similarity(feat_a, feat_b)),
         ("structural", structural_similarity(feat_a, feat_b)),
@@ -878,8 +969,8 @@ pub fn ai_hunter_pass(texts: &[String], cfg: &AiHunterConfig) -> Vec<DuplicateHi
     if !cfg.enabled || texts.len() < 2 {
         return Vec::new();
     }
-    let cleans: Vec<String> = texts.iter().map(|t| preprocess_text(t, cfg)).collect();
-    let feats: Vec<HunterFeatures> = cleans.iter().map(|c| extract_features(c)).collect();
+    let cleans: Vec<String> = texts.iter().map(|t| cached_preprocess(t, cfg)).collect();
+    let feats: Vec<HunterFeatures> = cleans.iter().map(|c| cached_features(c)).collect();
     run_parallel(texts.len(), cfg.max_workers, |i| {
         if cfg.lang_detection_enabled {
             let (detected, count) = check_non_target_language(&cleans[i], cfg);
@@ -936,8 +1027,8 @@ pub fn custom_pass(texts: &[String], custom: &CustomModeSettings, base: &AiHunte
     }
     let mut cfg = base.clone();
     cfg.sample_size = custom.sample_size;
-    let cleans: Vec<String> = texts.iter().map(|t| preprocess_text(t, &cfg)).collect();
-    let feats: Vec<HunterFeatures> = cleans.iter().map(|c| extract_features(c)).collect();
+    let cleans: Vec<String> = texts.iter().map(|t| cached_preprocess(t, &cfg)).collect();
+    let feats: Vec<HunterFeatures> = cleans.iter().map(|c| cached_features(c)).collect();
     let words: Vec<HashSet<String>> = cleans.iter().map(|c| word_set(c)).collect();
     let wcount: Vec<usize> = cleans.iter().map(|c| c.split_whitespace().count()).collect();
     run_parallel(texts.len(), base.max_workers, |j| {

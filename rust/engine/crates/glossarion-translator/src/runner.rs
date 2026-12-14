@@ -184,6 +184,7 @@ fn build_qa_options(
         ai_hunter: glossarion_qa::hunter::AiHunterConfig::from_lookup(&lookup),
         custom: glossarion_qa::hunter::CustomModeSettings::from_lookup(&lookup),
         checks: Some(qa_check_settings(cfg)),
+        cache: glossarion_qa::cache::CacheConfig::from_lookup(&lookup),
     }
 }
 
@@ -2491,6 +2492,21 @@ impl JobEngine {
                     &scan_inputs,
                     &mut report,
                 ));
+            }
+            if opts.cache.show_stats {
+                // `cache_show_stats`: the caches' hit / miss counts after the scan.
+                eng.bus.log_stage(
+                    &jid,
+                    &b.id,
+                    "qa",
+                    "info",
+                    "qa_cache_stats",
+                    format!(
+                        "\u{1F4CA} Cache Performance Statistics:\n{}",
+                        glossarion_qa::cache::stats_lines().join("\n")
+                    ),
+                    None,
+                );
             }
             for rep in &report.chapters {
                 let _ = eng.progress.set_chapter_qa(&b.id, &rep.id, rep.qa_failed, &rep.issues);
