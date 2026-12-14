@@ -2,6 +2,8 @@
 
 An experimental native desktop app for Glossarion, built with Tauri v2, React and a Rust engine. It translates EPUB novels, TXT books, subtitles (SRT/VTT), manga and RPG Maker projects with LLM providers. Glossarion's main desktop app is still the PySide6 GUI (`src/translator_gui.py`).
 
+What doesn't work yet: [KNOWN_GAPS.md](KNOWN_GAPS.md).
+
 Glossarion Rust keeps its own data folder (`io.glossarion.rust` in the platform data folder: `%APPDATA%` on Windows, `~/Library/Application Support` on macOS, `~/.local/share` on Linux). It never reads or writes Glossarion's `~/.glossarion`.
 
 ## What It Does
