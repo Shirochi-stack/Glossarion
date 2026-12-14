@@ -194,12 +194,14 @@ fn mb(id: &str) -> String {
     }
 }
 
-/// Why the PyTorch-only options are not in Glossarion Rust (also in rust/KNOWN_GAPS.md).
-pub const YOLO_REASON: &str = "Needs PyTorch (ultralytics .pt files); the model author publishes no ONNX export.";
+/// Why the PyTorch-only options are not in Glossarion Rust (also in rust/KNOWN_GAPS.md). The optional
+/// PyTorch download (`torch_deps.rs`) is the libtorch runtime alone: Glossarion Rust talks to it
+/// through its C ABI and has no TorchScript or Python model code on top, so none of these run on it.
+pub const YOLO_REASON: &str = "Needs PyTorch: the model author publishes only ultralytics .pt pickles (no ONNX or TorchScript export), and the PyTorch download has no YOLO runner here yet.";
 pub const QWEN2VL_REASON: &str = "Runs Qwen2-VL on PyTorch (transformers); no ONNX pipeline here. Use custom-api with a Qwen-VL model (for example through Ollama) instead.";
-pub const EASYOCR_REASON: &str = "Needs PyTorch; only unofficial, unverified ONNX exports exist.";
+pub const EASYOCR_REASON: &str = "Needs PyTorch (Python model code); only unofficial, unverified ONNX exports exist.";
 pub const DOCTR_REASON: &str = "Needs PyTorch or TensorFlow; the OnnxTR exports exist but their detection + recognition pipeline is not ported yet.";
-pub const MAT_REASON: &str = "Needs PyTorch (manual MAT checkpoint); no ONNX export.";
+pub const MAT_REASON: &str = "Needs PyTorch (manual MAT checkpoint, Python model code); no ONNX export.";
 pub const SD_REASON: &str = "Needs PyTorch (diffusers) and 4-8 GB of VRAM; no ONNX export. Use API (image edit model) instead.";
 pub const OLLAMA_REASON: &str = "Ollama has no image output (inpainting) API. Use API (image edit model) instead.";
 pub const RAPID_BUILTIN_REASON: &str = "The models bundled in the rapidocr Python package; choose manga or korean.";

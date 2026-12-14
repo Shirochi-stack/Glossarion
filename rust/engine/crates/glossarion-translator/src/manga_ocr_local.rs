@@ -14,20 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 fn build_session(path: &Path) -> Result<Session> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(4);
-    // Without the downloaded library `ort` would look for a system one and abort the app.
-    if !crate::manga_deps::ort_ready() {
-        return Err(anyhow!("{}", crate::manga_deps::NOT_INSTALLED));
-    }
-    let session = Session::builder()
-        .map_err(|e| anyhow!("ONNX Runtime unavailable: {e}"))?
-        .with_intra_threads(threads)
-        .map_err(|e| anyhow!("ONNX Runtime thread setup failed: {e}"))?
-        .commit_from_file(path)
-        .map_err(|e| anyhow!("cannot load model {}: {e}", path.display()))?;
-    Ok(session)
+    // CPU, or the GPU provider the CPU / GPU choice asks for (falls back to the CPU with a log line).
+    crate::manga_deps::build_session(path)
 }
 
 /// A float tensor with a zero-sized dimension (`Tensor::from_array` rejects dimensions below 1).

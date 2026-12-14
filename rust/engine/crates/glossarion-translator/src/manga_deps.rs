@@ -13,13 +13,23 @@
 //! connection. A file only gets its final name after its size and checksum match, and the runtime
 //! folder only appears (renamed from a staging folder, marker file written last) once it is complete,
 //! so a failed or cancelled run never leaves a half-installed dependency behind.
+//!
+//! CPU or GPU (`compute.rs`, the choice the welcome screen's PyTorch row sets): GPU downloads the
+//! official CUDA build (`deps/onnxruntime-gpu/<version>/`, Windows / Linux x64) and sessions ask for
+//! the CUDA execution provider; on macOS the one official build carries CoreML, which GPU turns on.
+//! When the GPU provider cannot start (no NVIDIA driver, CUDA 12 / cuDNN 9 missing) a session falls
+//! back to the CPU and says so in the log. CUDA and cuDNN come from the PyTorch GPU download when it
+//! is installed (Windows: every library ONNX Runtime asks for is in it), else from the system.
 
+use crate::compute::{self, Device};
 use crate::manga_settings::MangaSettings;
 use anyhow::{anyhow, Result};
 use futures::StreamExt;
+use ort::session::Session;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -52,6 +62,8 @@ pub struct OrtAsset {
     pub library: &'static str,
     /// Other files to take out of the archive next to it.
     pub extra: &'static [&'static str],
+    /// The CUDA build (`deps/onnxruntime-gpu/`); false for the CPU builds (macOS's carries CoreML).
+    pub gpu: bool,
 }
 
 pub const ORT_ASSETS: &[OrtAsset] = &[
@@ -63,6 +75,34 @@ pub const ORT_ASSETS: &[OrtAsset] = &[
         sha256: "174c616efc0271194488642a72f1a514e01487da4dfe84c49296d66e40ebe0da",
         library: "onnxruntime-win-x64-1.22.0/lib/onnxruntime.dll",
         extra: &["onnxruntime-win-x64-1.22.0/lib/onnxruntime_providers_shared.dll"],
+        gpu: false,
+    },
+    // CUDA 12 + cuDNN 9 builds (the TensorRT provider in the archive is left out).
+    OrtAsset {
+        os: "windows",
+        arch: "x86_64",
+        archive: "onnxruntime-win-x64-gpu-1.22.0.zip",
+        size: 312_740_706,
+        sha256: "5b5241716b2628c1ab5e79ee620be767531021149ee68f30fc46c16263fb94dd",
+        library: "onnxruntime-win-x64-gpu-1.22.0/lib/onnxruntime.dll",
+        extra: &[
+            "onnxruntime-win-x64-gpu-1.22.0/lib/onnxruntime_providers_shared.dll",
+            "onnxruntime-win-x64-gpu-1.22.0/lib/onnxruntime_providers_cuda.dll",
+        ],
+        gpu: true,
+    },
+    OrtAsset {
+        os: "linux",
+        arch: "x86_64",
+        archive: "onnxruntime-linux-x64-gpu-1.22.0.tgz",
+        size: 227_317_516,
+        sha256: "2a19dbfa403672ec27378c3d40a68f793ac7a6327712cd0e8240a86be2b10c55",
+        library: "onnxruntime-linux-x64-gpu-1.22.0/lib/libonnxruntime.so.1.22.0",
+        extra: &[
+            "onnxruntime-linux-x64-gpu-1.22.0/lib/libonnxruntime_providers_shared.so",
+            "onnxruntime-linux-x64-gpu-1.22.0/lib/libonnxruntime_providers_cuda.so",
+        ],
+        gpu: true,
     },
     OrtAsset {
         os: "windows",
@@ -72,6 +112,7 @@ pub const ORT_ASSETS: &[OrtAsset] = &[
         sha256: "7008f7ff82f8e7de563a22f2b590e08e706a1289eba606b93de2b56edfb1e04b",
         library: "onnxruntime-win-arm64-1.22.0/lib/onnxruntime.dll",
         extra: &["onnxruntime-win-arm64-1.22.0/lib/onnxruntime_providers_shared.dll"],
+        gpu: false,
     },
     OrtAsset {
         os: "linux",
@@ -81,6 +122,7 @@ pub const ORT_ASSETS: &[OrtAsset] = &[
         sha256: "8344d55f93d5bc5021ce342db50f62079daf39aaafb5d311a451846228be49b3",
         library: "onnxruntime-linux-x64-1.22.0/lib/libonnxruntime.so.1.22.0",
         extra: &[],
+        gpu: false,
     },
     OrtAsset {
         os: "linux",
@@ -90,6 +132,7 @@ pub const ORT_ASSETS: &[OrtAsset] = &[
         sha256: "bb76395092d150b52c7092dc6b8f2fe4d80f0f3bf0416d2f269193e347e24702",
         library: "onnxruntime-linux-aarch64-1.22.0/lib/libonnxruntime.so.1.22.0",
         extra: &[],
+        gpu: false,
     },
     OrtAsset {
         os: "macos",
@@ -99,6 +142,7 @@ pub const ORT_ASSETS: &[OrtAsset] = &[
         sha256: "cab6dcbd77e7ec775390e7b73a8939d45fec3379b017c7cb74f5b204c1a1cc07",
         library: "onnxruntime-osx-arm64-1.22.0/lib/libonnxruntime.1.22.0.dylib",
         extra: &[],
+        gpu: false,
     },
     OrtAsset {
         os: "macos",
@@ -108,6 +152,7 @@ pub const ORT_ASSETS: &[OrtAsset] = &[
         sha256: "e4ec94a7696de74fb1b12846569aa94e499958af6ffa186022cfde16c9d617f0",
         library: "onnxruntime-osx-x86_64-1.22.0/lib/libonnxruntime.1.22.0.dylib",
         extra: &[],
+        gpu: false,
     },
 ];
 
@@ -126,32 +171,76 @@ fn file_name_of(member: &str) -> &str {
     member.rsplit('/').next().unwrap_or(member)
 }
 
+/// The CPU build for a platform.
 pub fn ort_asset_for(os: &str, arch: &str) -> Option<&'static OrtAsset> {
-    ORT_ASSETS.iter().find(|a| a.os == os && a.arch == arch)
+    ORT_ASSETS.iter().find(|a| a.os == os && a.arch == arch && !a.gpu)
 }
 
-/// The archive for the machine the app runs on (a universal macOS app picks its running half).
+/// The build for a platform and device: GPU picks the CUDA build where there is one; elsewhere
+/// (macOS: CoreML is in the CPU build) the CPU build.
+pub fn ort_asset_for_device(os: &str, arch: &str, device: Device) -> Option<&'static OrtAsset> {
+    if device == Device::Gpu {
+        if let Some(a) = ORT_ASSETS.iter().find(|a| a.os == os && a.arch == arch && a.gpu) {
+            return Some(a);
+        }
+    }
+    ort_asset_for(os, arch)
+}
+
+/// The CPU archive for the machine the app runs on (a universal macOS app picks its running half).
 pub fn current_ort_asset() -> Option<&'static OrtAsset> {
     ort_asset_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// The archive the CPU / GPU choice picks for this machine.
+pub fn chosen_ort_asset(data_dir: &Path) -> Option<&'static OrtAsset> {
+    ort_asset_for_device(std::env::consts::OS, std::env::consts::ARCH, compute::effective(data_dir))
+}
+
+/// The execution provider GPU sessions ask for with this build: `"cuda"` for a CUDA build,
+/// `"coreml"` for a macOS build when GPU is chosen, `None` on the CPU.
+fn provider_for(asset: &OrtAsset, device: Device) -> Option<&'static str> {
+    if asset.gpu {
+        Some("cuda")
+    } else if device == Device::Gpu && asset.os == "macos" {
+        Some("coreml")
+    } else {
+        None
+    }
 }
 
 pub fn deps_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("deps")
 }
 
+/// `deps/onnxruntime/` (CPU builds).
 pub fn ort_root(data_dir: &Path) -> PathBuf {
     deps_dir(data_dir).join("onnxruntime")
 }
 
-/// `deps/onnxruntime/<version>/`: the unpacked runtime.
-pub fn ort_dir(data_dir: &Path) -> PathBuf {
-    ort_root(data_dir).join(ORT_VERSION)
+fn asset_root(data_dir: &Path, asset: &OrtAsset) -> PathBuf {
+    if asset.gpu {
+        deps_dir(data_dir).join("onnxruntime-gpu")
+    } else {
+        ort_root(data_dir)
+    }
 }
 
-/// The installed ONNX Runtime library, if the runtime folder is complete.
-pub fn ort_library_path(data_dir: &Path) -> Option<PathBuf> {
-    let asset = current_ort_asset()?;
-    let dir = ort_dir(data_dir);
+/// `deps/onnxruntime[-gpu]/<version>/`: where a build is unpacked.
+pub fn asset_dir(data_dir: &Path, asset: &OrtAsset) -> PathBuf {
+    asset_root(data_dir, asset).join(ORT_VERSION)
+}
+
+/// The unpacked runtime the CPU / GPU choice uses (`deps/onnxruntime/<version>/` for CPU).
+pub fn ort_dir(data_dir: &Path) -> PathBuf {
+    match chosen_ort_asset(data_dir) {
+        Some(a) => asset_dir(data_dir, a),
+        None => ort_root(data_dir).join(ORT_VERSION),
+    }
+}
+
+fn installed_library(data_dir: &Path, asset: &OrtAsset) -> Option<PathBuf> {
+    let dir = asset_dir(data_dir, asset);
     if !dir.join(MARKER_FILE).is_file() {
         return None;
     }
@@ -160,20 +249,61 @@ pub fn ort_library_path(data_dir: &Path) -> Option<PathBuf> {
     (len > 0).then_some(lib)
 }
 
+/// The installed ONNX Runtime library of the chosen build, if its runtime folder is complete.
+pub fn ort_library_path(data_dir: &Path) -> Option<PathBuf> {
+    installed_library(data_dir, chosen_ort_asset(data_dir)?)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------------------------
 
-static ORT_LOADED: Mutex<Option<PathBuf>> = Mutex::new(None);
+struct LoadedOrt {
+    library: PathBuf,
+    /// The GPU execution provider sessions ask for (`None`: CPU only).
+    provider: Option<&'static str>,
+}
+
+static ORT_LOADED: Mutex<Option<LoadedOrt>> = Mutex::new(None);
+/// What the last session did with the GPU provider (shown in the deps status).
+static GPU_NOTE: Mutex<Option<String>> = Mutex::new(None);
 
 /// Whether ONNX Runtime was loaded in this process ([`ensure_ort`] succeeded).
 pub fn ort_ready() -> bool {
     ORT_LOADED.lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
+fn loaded_provider() -> Option<&'static str> {
+    ORT_LOADED.lock().ok().and_then(|g| g.as_ref().and_then(|l| l.provider))
+}
+
+/// Load the CUDA and cuDNN libraries ONNX Runtime's CUDA provider needs from the PyTorch GPU
+/// download, when it holds all of them; otherwise the provider looks for them on the system.
+fn preload_cuda_from_torch(data_dir: &Path) {
+    use ort::execution_providers::cuda;
+    let Some(dir) = crate::torch_deps::cuda_library_dir(data_dir) else {
+        return;
+    };
+    let has_all = |names: &[&str]| names.iter().all(|n| dir.join(n).is_file());
+    let cuda_dir = has_all(cuda::CUDA_DYLIBS).then_some(dir.as_path());
+    let cudnn_dir = has_all(cuda::CUDNN_DYLIBS).then_some(dir.as_path());
+    if cuda_dir.is_none() && cudnn_dir.is_none() {
+        return;
+    }
+    match cuda::preload_dylibs(cuda_dir, cudnn_dir) {
+        Ok(()) => tracing::info!(
+            "ONNX Runtime GPU: CUDA{} from the PyTorch download ({})",
+            if cudnn_dir.is_some() { " and cuDNN" } else { "" },
+            dir.display()
+        ),
+        Err(e) => tracing::warn!("ONNX Runtime GPU: the PyTorch download's CUDA libraries did not load: {e}"),
+    }
+}
+
 /// Point `ort` at the downloaded library and load it, once per process. Must run before any other
 /// `ort` call: without it `ort` would look for a system `onnxruntime` library and abort the app when
-/// none is found.
+/// none is found. Loads the build the CPU / GPU choice picks; when only the other build is
+/// installed it uses that one and says so in the log.
 pub fn ensure_ort(data_dir: &Path) -> Result<()> {
     let mut loaded = ORT_LOADED.lock().map_err(|_| anyhow!("ONNX Runtime loader poisoned"))?;
     if loaded.is_some() {
@@ -186,12 +316,109 @@ pub fn ensure_ort(data_dir: &Path) -> Result<()> {
             std::env::consts::ARCH
         ));
     }
-    let lib = ort_library_path(data_dir).ok_or_else(|| anyhow!(NOT_INSTALLED))?;
+    let device = compute::effective(data_dir);
+    let chosen = chosen_ort_asset(data_dir).ok_or_else(|| anyhow!(NOT_INSTALLED))?;
+    let (asset, lib) = match installed_library(data_dir, chosen) {
+        Some(lib) => (chosen, lib),
+        None => {
+            let other = ORT_ASSETS
+                .iter()
+                .filter(|a| a.os == chosen.os && a.arch == chosen.arch && a.archive != chosen.archive)
+                .find_map(|a| installed_library(data_dir, a).map(|lib| (a, lib)));
+            match other {
+                Some((a, lib)) => {
+                    tracing::warn!(
+                        "ONNX Runtime: the {} build is not downloaded; using the installed {}",
+                        device.as_str().to_uppercase(),
+                        a.archive
+                    );
+                    (a, lib)
+                }
+                None => return Err(anyhow!(NOT_INSTALLED)),
+            }
+        }
+    };
+    if asset.gpu {
+        preload_cuda_from_torch(data_dir);
+    }
     ort::init_from(lib.to_string_lossy().into_owned())
         .commit()
         .map_err(|e| anyhow!("ONNX Runtime at {} could not start: {e}", lib.display()))?;
-    *loaded = Some(lib);
+    *loaded = Some(LoadedOrt { library: lib, provider: provider_for(asset, device) });
     Ok(())
+}
+
+/// A session for a local model file, on the GPU provider when the loaded build and the choice ask
+/// for it. When the GPU provider fails (no NVIDIA driver, CUDA / cuDNN missing, an operator CoreML
+/// refuses) the session is built again on the CPU and the log says why.
+pub fn build_session(path: &Path) -> Result<Session> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    // Without the downloaded library `ort` would look for a system one and abort the app.
+    if !ort_ready() {
+        return Err(anyhow!("{}", NOT_INSTALLED));
+    }
+    let cpu = || -> Result<Session> {
+        Session::builder()
+            .map_err(|e| anyhow!("ONNX Runtime unavailable: {e}"))?
+            .with_intra_threads(threads)
+            .map_err(|e| anyhow!("ONNX Runtime thread setup failed: {e}"))?
+            .commit_from_file(path)
+            .map_err(|e| anyhow!("cannot load model {}: {e}", path.display()))
+    };
+    let Some(provider) = loaded_provider() else {
+        return cpu();
+    };
+    let gpu = || -> Result<Session> {
+        use ort::execution_providers::{CUDAExecutionProvider, CoreMLExecutionProvider, ExecutionProviderDispatch};
+        let ep: ExecutionProviderDispatch = if provider == "cuda" {
+            CUDAExecutionProvider::default().build().error_on_failure()
+        } else {
+            CoreMLExecutionProvider::default().build().error_on_failure()
+        };
+        Session::builder()
+            .map_err(|e| anyhow!("{e}"))?
+            .with_intra_threads(threads)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_execution_providers([ep])
+            .map_err(|e| anyhow!("{e}"))?
+            .commit_from_file(path)
+            .map_err(|e| anyhow!("{e}"))
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let label = if provider == "cuda" { "CUDA" } else { "CoreML" };
+    match gpu() {
+        Ok(session) => {
+            tracing::info!("ONNX Runtime: {name} runs on the GPU ({label})");
+            set_gpu_note(format!("GPU ({label}) in use"));
+            Ok(session)
+        }
+        Err(e) => {
+            tracing::warn!("ONNX Runtime: the {label} provider failed for {name} ({e}); falling back to the CPU");
+            set_gpu_note(format!("{label} failed, running on the CPU: {e}"));
+            cpu()
+        }
+    }
+}
+
+fn set_gpu_note(note: String) {
+    if let Ok(mut g) = GPU_NOTE.lock() {
+        *g = Some(note);
+    }
+}
+
+/// The loaded runtime for the status: library file name, provider and what the last session did.
+fn loaded_summary() -> Option<String> {
+    let g = ORT_LOADED.lock().ok()?;
+    let l = g.as_ref()?;
+    let file = l.library.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let note = GPU_NOTE.lock().ok().and_then(|n| n.clone());
+    Some(match (l.provider, note) {
+        (None, _) => format!("{file} loaded (CPU)"),
+        (Some(p), None) => format!("{file} loaded ({} requested)", p.to_uppercase()),
+        (Some(_), Some(n)) => format!("{file} loaded; {n}"),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -220,6 +447,17 @@ pub struct InstallProgress {
     pub cancelled: bool,
 }
 
+/// One ONNX Runtime build the CPU / GPU choice can pick on this machine.
+#[derive(Debug, Clone, Serialize)]
+pub struct OrtVariant {
+    pub device: Device,
+    pub archive: String,
+    pub size: u64,
+    pub installed: bool,
+    /// The GPU execution provider of this build (`cuda`, `coreml`), `None` for the CPU.
+    pub provider: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DepsStatus {
     pub installed: bool,
@@ -232,21 +470,67 @@ pub struct DepsStatus {
     /// Bytes still to download for everything missing.
     pub download_bytes: u64,
     pub progress: InstallProgress,
+    /// The CPU / GPU choice in effect (`compute.rs`).
+    pub device: Device,
+    /// The builds for each choice (CPU first), so a screen can show the size of each.
+    pub ort_variants: Vec<OrtVariant>,
+    /// The runtime loaded in this process and what the GPU provider did, if it was loaded.
+    pub loaded: Option<String>,
+}
+
+fn runtime_description(asset: &OrtAsset, device: Device) -> String {
+    match provider_for(asset, device) {
+        Some("cuda") => format!(
+            "Runs the local models on an NVIDIA GPU (CUDA 12 + cuDNN 9: from the PyTorch GPU download or an NVIDIA install), \
+             on the CPU when the GPU cannot start (official Microsoft build, {}).",
+            asset.archive
+        ),
+        Some(_) => format!(
+            "Runs the local models through Apple's CoreML (GPU / Neural Engine), on the CPU for what CoreML cannot run (official Microsoft build, {}).",
+            asset.archive
+        ),
+        None => format!("Runs the local models on the CPU (official Microsoft build, {}).", asset.archive),
+    }
 }
 
 fn runtime_item(data_dir: &Path) -> DepItem {
-    let asset = current_ort_asset();
+    let device = compute::effective(data_dir);
+    let asset = chosen_ort_asset(data_dir);
     let installed = ort_library_path(data_dir).is_some();
     DepItem {
         id: "onnxruntime".into(),
-        name: format!("ONNX Runtime {ORT_VERSION}"),
+        name: match asset {
+            Some(a) if a.gpu => format!("ONNX Runtime {ORT_VERSION} (GPU)"),
+            _ => format!("ONNX Runtime {ORT_VERSION}"),
+        },
         description: match asset {
-            Some(a) => format!("Runs the local models on the CPU (official Microsoft build, {}).", a.archive),
+            Some(a) => runtime_description(a, device),
             None => "No official build for this system.".into(),
         },
         installed,
         download_bytes: if installed { 0 } else { asset.map(|a| a.size).unwrap_or(0) },
     }
+}
+
+fn ort_variants(data_dir: &Path) -> Vec<OrtVariant> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let mut devices = vec![Device::Cpu];
+    if compute::gpu_kind().is_some() {
+        devices.push(Device::Gpu);
+    }
+    devices
+        .into_iter()
+        .filter_map(|device| {
+            let a = ort_asset_for_device(os, arch, device)?;
+            Some(OrtVariant {
+                device,
+                archive: a.archive.into(),
+                size: a.size,
+                installed: installed_library(data_dir, a).is_some(),
+                provider: provider_for(a, device).map(String::from),
+            })
+        })
+        .collect()
 }
 
 fn model_items(data_dir: &Path, settings: &MangaSettings) -> Vec<DepItem> {
@@ -284,47 +568,54 @@ pub fn status(data_dir: &Path, settings: &MangaSettings) -> DepsStatus {
         models_dir: crate::manga::manga_models_dir(data_dir).to_string_lossy().into_owned(),
         download_bytes: items.iter().map(|i| i.download_bytes).sum(),
         items,
-        progress: installer(data_dir).progress(),
+        progress: installer_for(data_dir, "manga").progress(),
+        device: compute::effective(data_dir),
+        ort_variants: ort_variants(data_dir),
+        loaded: loaded_summary(),
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Install (one background run per data folder)
+// Install (one background run per data folder and kind: "manga" here, "libtorch" in torch_deps)
 // ---------------------------------------------------------------------------------------------
 
-struct Installer {
+pub(crate) struct Installer {
     progress: Mutex<InstallProgress>,
     cancel: Mutex<Option<CancellationToken>>,
 }
 
 impl Installer {
-    fn progress(&self) -> InstallProgress {
+    pub(crate) fn progress(&self) -> InstallProgress {
         self.progress.lock().map(|p| p.clone()).unwrap_or_default()
     }
 
-    fn update(&self, f: impl FnOnce(&mut InstallProgress)) {
+    pub(crate) fn update(&self, f: impl FnOnce(&mut InstallProgress)) {
         if let Ok(mut p) = self.progress.lock() {
             f(&mut p);
         }
     }
 }
 
-fn installer(data_dir: &Path) -> Arc<Installer> {
-    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<Installer>>>> = OnceLock::new();
+pub(crate) fn installer_for(data_dir: &Path, kind: &'static str) -> Arc<Installer> {
+    static REGISTRY: OnceLock<Mutex<HashMap<(PathBuf, &'static str), Arc<Installer>>>> = OnceLock::new();
     let reg = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
     guard
-        .entry(data_dir.to_path_buf())
+        .entry((data_dir.to_path_buf(), kind))
         .or_insert_with(|| {
             Arc::new(Installer { progress: Mutex::new(InstallProgress::default()), cancel: Mutex::new(None) })
         })
         .clone()
 }
 
-/// Start downloading everything missing in the background (no-op while a run is going on).
-/// Returns `false` when a run was already going on.
-pub fn start_install(data_dir: &Path, settings: &MangaSettings) -> bool {
-    let inst = installer(data_dir);
+/// Run `job` in the background as the one install of `kind` for this data folder, keeping its
+/// progress, cancel token and final phase / error. Returns `false` when one was already going on.
+pub(crate) fn spawn_install<F, Fut>(data_dir: &Path, kind: &'static str, job: F) -> bool
+where
+    F: FnOnce(Arc<Installer>, CancellationToken) -> Fut,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    let inst = installer_for(data_dir, kind);
     let token = {
         let mut slot = inst.cancel.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
@@ -335,10 +626,9 @@ pub fn start_install(data_dir: &Path, settings: &MangaSettings) -> bool {
         t
     };
     inst.update(|p| *p = InstallProgress { running: true, phase: "starting".into(), ..Default::default() });
-    let data_dir = data_dir.to_path_buf();
-    let settings = settings.clone();
+    let fut = job(inst.clone(), token.clone());
     tokio::spawn(async move {
-        let result = install_all(&data_dir, &settings, &inst, &token).await;
+        let result = fut.await;
         let cancelled = token.is_cancelled();
         inst.update(|p| {
             p.running = false;
@@ -355,13 +645,26 @@ pub fn start_install(data_dir: &Path, settings: &MangaSettings) -> bool {
     true
 }
 
-/// Stop the running download; finished files stay, the current one resumes next time.
-pub fn cancel_install(data_dir: &Path) {
-    let inst = installer(data_dir);
+/// Stop the running install of `kind`; finished files stay, the current one resumes next time.
+pub(crate) fn cancel_install_of(data_dir: &Path, kind: &'static str) {
+    let inst = installer_for(data_dir, kind);
     let token = inst.cancel.lock().ok().and_then(|slot| slot.clone());
     if let Some(t) = token {
         t.cancel();
     }
+}
+
+/// Start downloading everything missing in the background (no-op while a run is going on).
+/// Returns `false` when a run was already going on.
+pub fn start_install(data_dir: &Path, settings: &MangaSettings) -> bool {
+    let data = data_dir.to_path_buf();
+    let settings = settings.clone();
+    spawn_install(data_dir, "manga", move |inst, token| async move { install_all(&data, &settings, &inst, &token).await })
+}
+
+/// Stop the running download; finished files stay, the current one resumes next time.
+pub fn cancel_install(data_dir: &Path) {
+    cancel_install_of(data_dir, "manga");
 }
 
 async fn install_all(data_dir: &Path, settings: &MangaSettings, inst: &Installer, cancel: &CancellationToken) -> Result<()> {
@@ -400,7 +703,8 @@ async fn install_all(data_dir: &Path, settings: &MangaSettings, inst: &Installer
     Ok(())
 }
 
-/// Download, check and unpack ONNX Runtime into `deps/onnxruntime/<version>/`.
+/// Download, check and unpack the ONNX Runtime build the CPU / GPU choice picks into
+/// `deps/onnxruntime[-gpu]/<version>/`.
 pub async fn install_ort(
     client: &reqwest::Client,
     data_dir: &Path,
@@ -408,11 +712,11 @@ pub async fn install_ort(
     on_bytes: &mut (dyn FnMut(u64) + Send),
     on_phase: &(dyn Fn(&str) + Sync),
 ) -> Result<PathBuf> {
-    let asset = current_ort_asset().ok_or_else(|| anyhow!("no ONNX Runtime build for this system"))?;
-    if let Some(lib) = ort_library_path(data_dir) {
+    let asset = chosen_ort_asset(data_dir).ok_or_else(|| anyhow!("no ONNX Runtime build for this system"))?;
+    if let Some(lib) = installed_library(data_dir, asset) {
         return Ok(lib);
     }
-    let root = ort_root(data_dir);
+    let root = asset_root(data_dir, asset);
     let downloads = root.join(".downloads");
     std::fs::create_dir_all(&downloads)?;
     let archive = downloads.join(asset.archive);
@@ -428,18 +732,10 @@ pub async fn install_ort(
     Ok(lib)
 }
 
-/// Take the library out of the checked archive into a staging folder, write the marker, then rename
-/// the folder into place.
-fn unpack_ort(data_dir: &Path, asset: &OrtAsset, archive: &Path) -> Result<PathBuf> {
-    let final_dir = ort_dir(data_dir);
-    let staging = ort_root(data_dir).join(format!("{ORT_VERSION}.staging"));
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
-    }
-    std::fs::create_dir_all(&staging)?;
-    let mut wanted: Vec<&str> = vec![asset.library];
-    wanted.extend(asset.extra.iter().copied());
-    let mut found: Vec<&str> = Vec::new();
+/// Copy the members of a checked `.zip` or `.tgz` archive that `pick` accepts into `staging`, each
+/// under its own file name (no folders). Returns the member names copied. Only regular files.
+pub(crate) fn extract_members(archive: &Path, archive_name: &str, staging: &Path, pick: &dyn Fn(&str) -> bool) -> Result<Vec<String>> {
+    let mut found = Vec::new();
     let put = |member: &str, reader: &mut dyn Read| -> Result<()> {
         let out_path = staging.join(file_name_of(member));
         let mut out = std::fs::File::create(&out_path)?;
@@ -447,12 +743,18 @@ fn unpack_ort(data_dir: &Path, asset: &OrtAsset, archive: &Path) -> Result<PathB
         out.flush()?;
         Ok(())
     };
-    if asset.archive.ends_with(".zip") {
+    if archive_name.ends_with(".zip") {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
-        for member in &wanted {
-            let mut entry = zip.by_name(member).map_err(|e| anyhow!("{member} is not in {}: {e}", asset.archive))?;
-            put(*member, &mut entry)?;
-            found.push(*member);
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            if !entry.is_file() {
+                continue;
+            }
+            let name = entry.name().replace('\\', "/");
+            if pick(&name) {
+                put(&name, &mut entry)?;
+                found.push(name);
+            }
         }
     } else {
         let gz = flate2::read::GzDecoder::new(std::fs::File::open(archive)?);
@@ -463,14 +765,35 @@ fn unpack_ort(data_dir: &Path, asset: &OrtAsset, archive: &Path) -> Result<PathB
                 continue;
             }
             let name = entry.path()?.to_string_lossy().replace('\\', "/");
-            if let Some(member) = wanted.iter().find(|w| **w == name) {
-                put(*member, &mut entry)?;
-                found.push(*member);
+            if pick(&name) {
+                put(&name, &mut entry)?;
+                found.push(name);
             }
         }
     }
+    Ok(found)
+}
+
+/// Take the library out of the checked archive into a staging folder, write the marker, then rename
+/// the folder into place.
+fn unpack_ort(data_dir: &Path, asset: &OrtAsset, archive: &Path) -> Result<PathBuf> {
+    let final_dir = asset_dir(data_dir, asset);
+    let staging = asset_root(data_dir, asset).join(format!("{ORT_VERSION}.staging"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    std::fs::create_dir_all(&staging)?;
+    let mut wanted: Vec<&str> = vec![asset.library];
+    wanted.extend(asset.extra.iter().copied());
+    let found = match extract_members(archive, asset.archive, &staging, &|name: &str| wanted.contains(&name)) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
     for member in &wanted {
-        if !found.contains(member) {
+        if !found.iter().any(|f| f == member) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(anyhow!("{member} is not in {}", asset.archive));
         }
@@ -653,6 +976,56 @@ mod tests {
             assert!(a.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
             assert!(a.size > 1_000_000);
             assert!(a.url().starts_with("https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/"));
+            assert!(!a.gpu);
+        }
+    }
+
+    #[test]
+    fn gpu_picks_the_cuda_build_on_windows_and_linux_x64_and_coreml_on_macos() {
+        for (os, arch) in [("windows", "x86_64"), ("linux", "x86_64")] {
+            let g = ort_asset_for_device(os, arch, Device::Gpu).unwrap();
+            assert!(g.gpu && g.archive.contains("-gpu-") && g.archive.contains(ORT_VERSION), "{os}");
+            assert!(g.extra.iter().any(|e| e.contains("onnxruntime_providers_cuda")), "{os}");
+            assert!(g.extra.iter().any(|e| e.contains("onnxruntime_providers_shared")), "{os}");
+            assert!(!g.extra.iter().any(|e| e.contains("tensorrt")), "{os}");
+            assert!(g.library.starts_with(g.archive.trim_end_matches(".zip").trim_end_matches(".tgz")));
+            assert_eq!(g.sha256.len(), 64);
+            assert!(g.size > 200_000_000);
+            assert_eq!(provider_for(g, Device::Gpu), Some("cuda"));
+            let c = ort_asset_for_device(os, arch, Device::Cpu).unwrap();
+            assert!(!c.gpu);
+            assert_eq!(provider_for(c, Device::Cpu), None);
+        }
+        for arch in ["aarch64", "x86_64"] {
+            let g = ort_asset_for_device("macos", arch, Device::Gpu).unwrap();
+            assert_eq!(g, ort_asset_for("macos", arch).unwrap(), "one macOS build for both");
+            assert_eq!(provider_for(g, Device::Gpu), Some("coreml"));
+            assert_eq!(provider_for(g, Device::Cpu), None);
+        }
+        // no GPU build: the CPU build
+        assert_eq!(ort_asset_for_device("linux", "aarch64", Device::Gpu), ort_asset_for("linux", "aarch64"));
+    }
+
+    #[test]
+    fn the_gpu_build_has_its_own_folder_and_the_choice_switches_the_runtime_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gpu = ORT_ASSETS.iter().find(|a| a.gpu).unwrap();
+        let cpu = ort_asset_for(gpu.os, gpu.arch).unwrap();
+        assert_ne!(asset_dir(tmp.path(), gpu), asset_dir(tmp.path(), cpu));
+        assert!(asset_dir(tmp.path(), gpu).ends_with(Path::new("onnxruntime-gpu").join(ORT_VERSION)));
+        let s = settings_with(&[]);
+        let st = status(tmp.path(), &s);
+        assert_eq!(st.device, Device::Cpu);
+        assert_eq!(st.ort_variants.first().map(|v| v.device), current_ort_asset().map(|_| Device::Cpu));
+        if compute::gpu_kind().is_some() && current_ort_asset().is_some() {
+            compute::save(tmp.path(), Device::Gpu).unwrap();
+            let st = status(tmp.path(), &s);
+            assert_eq!(st.device, Device::Gpu);
+            assert_eq!(st.ort_variants.len(), 2);
+            let item = st.items.iter().find(|i| i.id == "onnxruntime").unwrap();
+            let chosen = chosen_ort_asset(tmp.path()).unwrap();
+            assert_eq!(item.download_bytes, chosen.size);
+            assert!(item.description.contains(chosen.archive));
         }
     }
 
@@ -752,6 +1125,7 @@ mod tests {
             sha256: "",
             library: "rt/lib/onnxruntime.dll",
             extra: &["rt/lib/onnxruntime_providers_shared.dll"],
+            gpu: false,
         };
         let zpath = tmp.path().join("rt.zip");
         {
@@ -778,6 +1152,7 @@ mod tests {
             sha256: "",
             library: "rt/lib/libonnxruntime.so.1.22.0",
             extra: &[],
+            gpu: false,
         };
         let tpath = tmp.path().join("rt.tgz");
         {
