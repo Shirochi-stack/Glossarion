@@ -190,6 +190,7 @@ fn build_sample_epub(dir: &Path, filename: &str, chapters: Vec<(&str, &str)>) ->
                 id: format!("ch{}", i + 1),
                 title: title.into(),
                 html: format!("<html><body><h1>{title}</h1>{body}</body></html>"),
+                source_title: String::new(),
             })
             .collect(),
         output_path: out.clone(),

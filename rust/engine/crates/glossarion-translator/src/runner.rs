@@ -85,6 +85,62 @@ pub fn chapter_in_ranges(one_based_index: usize, ranges: &[(usize, usize)]) -> b
         .any(|&(s, e)| one_based_index >= s && one_based_index <= e)
 }
 
+/// Glossarion's default special-file names (`SPECIAL_FILE_KEYWORDS` / `SPECIAL_FILE_EXACT`).
+fn is_default_special_file(name: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "cover", "title", "toc", "copyright", "preface", "nav", "message", "notice", "colophon",
+        "dedication", "epigraph", "foreword", "acknowledgment", "author", "appendix", "bibliography",
+    ];
+    const EXACT: &[&str] = &["cover", "index", "glossary", "glossary_extension", "glossary_unified"];
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    !stem.is_empty() && (EXACT.contains(&stem.as_str()) || KEYWORDS.iter().any(|k| stem.contains(k)))
+}
+
+/// The number a chapter range is matched against (`_range_allows_chapter`): the spine position with
+/// `use_spine_order` (or for non-EPUB books); otherwise, for EPUBs, the last number in the chapter's
+/// file name (special files count as 0, as the Progress Manager shows them).
+pub fn chapter_range_number(
+    spine_index: i64,
+    source_href: &str,
+    is_epub: bool,
+    use_spine_order: bool,
+) -> usize {
+    if use_spine_order || !is_epub {
+        return (spine_index.max(0) as usize) + 1;
+    }
+    let name = Path::new(source_href)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if is_default_special_file(&name) {
+        return 0;
+    }
+    let mut last: Option<&str> = None;
+    let mut start: Option<usize> = None;
+    for (i, ch) in name.char_indices() {
+        if ch.is_ascii_digit() {
+            start.get_or_insert(i);
+        } else if let Some(s) = start.take() {
+            last = Some(&name[s..i]);
+        }
+    }
+    if let Some(s) = start {
+        last = Some(&name[s..]);
+    }
+    last.and_then(|d| d.parse::<usize>().ok()).unwrap_or(0)
+}
+
+fn book_is_epub(source_path: &str) -> bool {
+    Path::new(source_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("epub"))
+        .unwrap_or(false)
+}
+
 fn format_eta_brief(secs: f64) -> String {
     let s = secs.round() as u64;
     if s < 60 {
@@ -636,8 +692,11 @@ impl JobEngine {
             );
             let mut extract_chapters = all_chapters.clone();
             if let Some(ref ranges) = chapter_range_filter {
-                extract_chapters
-                    .retain(|c| chapter_in_ranges((c.spine_index.max(0) as usize) + 1, ranges));
+                let is_epub = book_is_epub(&book.source_path);
+                let spine_order = crate::tsettings::Settings::new(&self.config).boolean("use_spine_order", false);
+                extract_chapters.retain(|c| {
+                    chapter_in_ranges(chapter_range_number(c.spine_index, &c.source_href, is_epub, spine_order), ranges)
+                });
             }
             if let Some(ref keys) = options.chapter_keys {
                 if !keys.is_empty() {
@@ -944,7 +1003,12 @@ impl JobEngine {
         let chapter_range_raw = self.config.get_str("chapter_range").unwrap_or_default();
         if let Some(ref ranges) = parse_chapter_range(&chapter_range_raw) {
             let before = pending.len();
-            pending.retain(|c| chapter_in_ranges((c.spine_index.max(0) as usize) + 1, ranges));
+            // `use_spine_order`: spine positions; otherwise the chapter numbers in the file names
+            let is_epub = book_is_epub(&book.source_path);
+            let spine_order = crate::tsettings::Settings::new(&self.config).boolean("use_spine_order", false);
+            pending.retain(|c| {
+                chapter_in_ranges(chapter_range_number(c.spine_index, &c.source_href, is_epub, spine_order), ranges)
+            });
             self.bus.log_stage(
                 job_id,
                 book_id,
@@ -1053,6 +1117,14 @@ impl JobEngine {
         let write_sdlxliff = self
             .config
             .get_bool_any(&["output_sdlxliff", "write_sdlxliff"], true);
+        // what the chapter body gets before it is sent (`ignore_header`, `remove_duplicate_h1_p`) and
+        // whether its `<title>` goes with it (`skip_title_tag_translation` / `use_title`)
+        let chapter_filters = crate::chapter_prep::ChapterFilters::from_config(&self.config);
+        let translate_title_tags = crate::chapter_prep::should_translate_title_tags(&self.config);
+        let image_only_title_prompt = crate::tsettings::Settings::new(&self.config).prompt(
+            "image_only_title_tag_system_prompt",
+            "",
+        );
         let chunk_budget = crate::tsettings::chunk_budget_tokens(&self.config);
         let budget_fingerprint = compute_budget_fingerprint(chunk_budget, max_tokens);
         let fuzzy_threshold = self
@@ -1194,6 +1266,24 @@ impl JobEngine {
                 .await;
         }
 
+        // `auto_inject_book_title` (with `include_book_title_glossary`): a glossary that was loaded rather
+        // than generated gets the book title row it lacks
+        {
+            let s = crate::tsettings::Settings::new(&self.config);
+            let mode = s.string("auto_glossary_mode", "off").trim().to_ascii_lowercase();
+            if s.boolean("include_book_title_glossary", false)
+                && s.boolean("auto_inject_book_title", false)
+                && !matches!(mode.as_str(), "balanced" | "full" | "single_pass")
+                && !self.glossary.list(&book.id).unwrap_or_default().is_empty()
+            {
+                let fresh = self.db.get_book(&book.id).ok().flatten().unwrap_or_else(|| book.clone());
+                if let Ok(true) = crate::glossary_engine::ensure_book_title_term(&self.glossary, &fresh) {
+                    let _ = self.glossary.export_book_files(&book.id, Path::new(&book.output_folder));
+                    self.bus.log_stage(job_id, &book.id, "glossary", "info", "glossary_book_title",
+                        "📑 Added the missing book title entry to the loaded glossary", None);
+                }
+            }
+        }
         let sem = Arc::new(Semaphore::new(concurrency));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let consecutive_failures = Arc::new(AtomicUsize::new(0));
@@ -1237,6 +1327,7 @@ impl JobEngine {
             let remove_ai_artifacts = remove_ai_artifacts.clone();
             let context_mode = context_mode.clone();
             let ts = ts.clone();
+            let image_only_title_prompt = image_only_title_prompt.clone();
             let target_lang = target_lang.clone();
             let budget_fingerprint = budget_fingerprint.clone();
             let rotators = rotators.clone();
@@ -1304,6 +1395,60 @@ impl JobEngine {
                     } else {
                         raw_html.clone()
                     };
+                    // Image-only page with title tag translation on: its <title> alone goes out with the
+                    // image-only title prompt and comes back into the untouched page (title_tag_translation.py)
+                    let mut passthrough_html = passthrough_html;
+                    let title_markup = if translate_title_tags && non_text_kind == "image_only" {
+                        crate::chapter_prep::title_tag_payload(&passthrough_html)
+                    } else {
+                        String::new()
+                    };
+                    if !title_markup.is_empty() && !cancel.is_cancelled() {
+                        let req = CompletionRequest {
+                            model: model_id.clone(),
+                            base_url_override: base_override.clone(),
+                            system_prompt: image_only_title_prompt.replace("{target_lang}", &target_lang),
+                            messages: vec![ChatMessage { role: "user".into(), content: title_markup.clone() }],
+                            temperature,
+                            top_p,
+                            max_tokens,
+                            ..Default::default()
+                        };
+                        let tag = format!("{} title", ch.title);
+                        if let Ok(res) = dispatch_completion(DispatchContext {
+                            config: &engine.config,
+                            providers: &engine.providers,
+                            rotators: &rotators,
+                            default_model_spec: &model_spec,
+                            base_req: &req,
+                            max_retries,
+                            cancel: &cancel,
+                            bus: Some(&engine.bus),
+                            job_id: &job_id,
+                            book_id: &book_id,
+                            stage: "translate",
+                            tag: &tag,
+                            chapter_key: &ch.key,
+                            allow_streaming: false,
+                            check_refusals: false,
+                            retry_truncated: false,
+                        })
+                        .await
+                        {
+                            match crate::chapter_prep::restore_translated_title_tags(&passthrough_html, &res.response.text) {
+                                Some(restored) => passthrough_html = restored,
+                                None => engine.bus.log_stage(
+                                    &job_id,
+                                    &book_id,
+                                    "translate",
+                                    "warn",
+                                    "title_tag_unusable",
+                                    format!("⚠️ {}: the translated <title> could not be used; keeping the original", ch.title),
+                                    None,
+                                ),
+                            }
+                        }
+                    }
                     let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
                     let _ = atomic_write(&out_path, &passthrough_html);
                     let _ = engine.progress.mark_status(&book_id, &ch.key, "completed", "COPIED");
@@ -1438,13 +1583,25 @@ impl JobEngine {
                 let content_hash = compute_content_hash(&raw_html);
                 let src_tokens = count_tokens(&raw_html);
                 let sys_tokens = count_tokens(&prompt);
-                let chunks = crate::chunker::split_html_chunks_with(
-                    &raw_html,
+                let send_html = chapter_filters.apply(&raw_html);
+                let mut chunks = crate::chunker::split_html_chunks_with(
+                    &send_html,
                     chunk_budget,
                     &crate::chunker::SplitOptions {
                         max_elements: ts.break_split_count,
                     },
                 );
+                // Title tag translation on: the chapter's `<title>` is sent with it (first request)
+                let title_payload = if translate_title_tags {
+                    crate::chapter_prep::title_tag_payload(&raw_html)
+                } else {
+                    String::new()
+                };
+                if !title_payload.is_empty() {
+                    if let Some(first) = chunks.first_mut() {
+                        *first = format!("{title_payload}\n{first}");
+                    }
+                }
                 let total_chunks = chunks.len();
                 let _ = engine
                     .progress
@@ -1712,6 +1869,17 @@ impl JobEngine {
                     }
                 } else {
                     consecutive_failures.store(0, Ordering::SeqCst);
+                    // the translated `<title>` goes into the document head, not the body
+                    let mut translated_title_tag: Option<String> = None;
+                    if !title_payload.is_empty() {
+                        for part in out_parts.iter_mut() {
+                            let (t, rest) = crate::chapter_prep::take_translated_title(part);
+                            if translated_title_tag.is_none() {
+                                translated_title_tag = t;
+                            }
+                            *part = rest;
+                        }
+                    }
                     // Wrap multi-chunk outputs with Legacy `GLOSSARION_CHUNK_START/END` markers so
                     // chunk-scoped Multipass Refinement & single-chunk retranslation work cleanly!
                     let combined_pre_regex = if total_chunks > 1 {
@@ -1734,6 +1902,10 @@ impl JobEngine {
                         &combined_pre_regex,
                         "post",
                     );
+                    let combined = match &translated_title_tag {
+                        Some(t) => crate::chapter_prep::set_document_title(&combined, t),
+                        None => combined,
+                    };
 
                     // Images inside the chapter (enable_image_translation)
                     let combined = engine
@@ -1991,6 +2163,18 @@ impl JobEngine {
             ),
             _ => (true, true, true),
         };
+        // `translate_book_title` (the whole phase), `skip_txt_title_translation`, `metadata_translation_mode`
+        let plan = crate::metadata::MetadataPlan::from_config(&self.config, Path::new(&book.source_path));
+        if !plan.enabled {
+            self.bus.log_stage(job_id, &book.id, "metadata", "info", "metadata_disabled",
+                "⏭️ Skipping title/metadata translation (disabled)", None);
+        } else if want_title && !plan.title_allowed {
+            self.bus.log_stage(job_id, &book.id, "metadata", "info", "metadata_title_skipped",
+                "📚 Skipping title translation for .txt file", None);
+        }
+        let want_title = want_title && plan.enabled && plan.title_allowed;
+        let want_desc = want_desc && plan.enabled;
+        let want_subjects = want_subjects && plan.enabled;
 
         let title_needs_llm = want_title && !book.title.is_ascii() && (force || translated_title == book.title);
         let desc_needs_llm = want_desc && !orig_desc.is_empty() && !orig_desc.is_ascii();
@@ -2032,26 +2216,8 @@ impl JobEngine {
                 ),
                 None,
             );
-            // Only the fields that still need translating are sent, as PySide6's batch request does.
-            let mut fields = serde_json::Map::new();
-            if title_needs_llm {
-                fields.insert("title".into(), json!(book.title));
-            }
-            if desc_needs_llm {
-                fields.insert("description".into(), json!(orig_desc));
-            }
-            if subjects_need_llm {
-                fields.insert("subjects".into(), json!(orig_subjects));
-            }
-            let (system_prompt, user_message) =
-                glossarion_core::profiles::metadata_batch_request(&self.config, &target_lang, &fields);
-            let req = CompletionRequest {
+            let base_req = CompletionRequest {
                 model: model_spec.clone(),
-                system_prompt,
-                messages: vec![ChatMessage {
-                    role: "user".into(),
-                    content: user_message,
-                }],
                 temperature: Some(
                     crate::tsettings::Settings::new(&self.config).float("translation_temperature", 0.3) as f32,
                 ),
@@ -2063,103 +2229,198 @@ impl JobEngine {
                 thinking_budget: meta_thinking_budget,
                 ..Default::default()
             };
-            match dispatch_completion(DispatchContext {
-                config: &self.config,
-                providers: &self.providers,
-                rotators: &rotators,
-                default_model_spec: &model_spec,
-                base_req: &req,
-                max_retries: 2,
-                cancel,
-                bus: Some(&self.bus),
-                job_id,
-                book_id: &book.id,
-                stage: "metadata",
-                tag: "metadata",
-                chapter_key: "metadata.json",
-                allow_streaming: false,
-                check_refusals: false,
-                retry_truncated: false,
-            })
-            .await
-            {
-                Ok(res) => {
-                    let raw = res.response.text.trim();
-                    if let Some(v) = parse_metadata_json_response(raw) {
-                        if want_title {
-                            if let Some(t) = v
-                                .get("title")
-                                .and_then(|x| x.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                translated_title = t.to_string();
-                            }
-                        }
-                        if want_desc {
-                            if let Some(d) = v
-                                .get("description")
-                                .and_then(|x| x.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                translated_desc = d.to_string();
-                            }
-                        }
-                        if want_subjects {
-                            if let Some(arr) = v.get("subjects").and_then(|x| x.as_array()) {
-                                let parsed: Vec<String> = arr
-                                    .iter()
-                                    .filter_map(|x| {
-                                        x.as_str()
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(String::from)
-                                    })
-                                    .collect();
-                                if !parsed.is_empty() {
-                                    translated_subjects = parsed;
-                                }
-                            }
-                        }
-                    } else if want_title && !raw.is_empty() && raw.chars().count() <= 140 && !raw.contains('{') {
-                        translated_title = raw.trim_matches('"').to_string();
-                    }
-                    let _ = self
-                        .db
-                        .set_book_translated_title(&book.id, &translated_title);
-                    self.bus.log_stage(
+            let send = |system: String, user: String, tag: &'static str| {
+                let mut req = base_req.clone();
+                req.system_prompt = system;
+                req.messages = vec![ChatMessage { role: "user".into(), content: user }];
+                let rotators = &rotators;
+                let model_spec = &model_spec;
+                async move {
+                    dispatch_completion(DispatchContext {
+                        config: &self.config,
+                        providers: &self.providers,
+                        rotators,
+                        default_model_spec: model_spec,
+                        base_req: &req,
+                        max_retries: 2,
+                        cancel,
+                        bus: Some(&self.bus),
                         job_id,
-                        &book.id,
-                        "metadata",
-                        "info",
-                        "metadata_done",
-                        format!(
-                            "💾 Translated metadata in {:.1}s: \"{}\" → \"{}\" ({} tags)",
-                            res.elapsed_secs,
-                            book.title,
-                            translated_title,
-                            translated_subjects.len()
-                        ),
-                        None,
-                    );
+                        book_id: &book.id,
+                        stage: "metadata",
+                        tag,
+                        chapter_key: "metadata.json",
+                        allow_streaming: false,
+                        check_refusals: false,
+                        retry_truncated: false,
+                    })
+                    .await
+                    .map(|res| (res.response.text, res.elapsed_secs))
                 }
-                Err(err) => {
-                    // Do NOT write an untranslated metadata.json on failure/cancellation
-                    self.bus.log_stage(
-                        job_id,
-                        &book.id,
-                        "metadata",
-                        "warn",
-                        "metadata_error",
-                        format!("⚠️ Book metadata translation failed ({err}) — will retry on next run."),
-                        None,
-                    );
-                    return Ok(());
+            };
+            let together = plan.mode == crate::metadata::MetadataMode::Together;
+            let mut failures: Vec<String> = Vec::new();
+            let mut elapsed = 0.0f64;
+
+            // 1. metadata_separate / parallel: the title on its own, with the book title prompts
+            if title_needs_llm && !together {
+                let (system, user) = crate::metadata::title_request(&self.config, &target_lang, &book.title);
+                match send(system, user, "book_title").await {
+                    Ok((text, secs)) => {
+                        elapsed += secs;
+                        match crate::metadata::clean_title_response(&text) {
+                            Some(t) => translated_title = t,
+                            None => failures.push("title (unusable answer)".into()),
+                        }
+                    }
+                    Err(e) => failures.push(format!("title ({e})")),
                 }
             }
-        }
 
+            if plan.mode == crate::metadata::MetadataMode::Parallel {
+                // 2a. parallel: one request per field, with its metadata_field_prompts entry
+                let desc_fut = async {
+                    if !desc_needs_llm {
+                        return None;
+                    }
+                    let (system, user) =
+                        crate::metadata::field_request(&self.config, &target_lang, "description", &json!(orig_desc));
+                    Some(send(system, user, "metadata description").await)
+                };
+                let subj_fut = async {
+                    if !subjects_need_llm {
+                        return None;
+                    }
+                    let (system, user) =
+                        crate::metadata::field_request(&self.config, &target_lang, "subject", &json!(orig_subjects));
+                    Some(send(system, user, "metadata subject").await)
+                };
+                let (desc_res, subj_res) = tokio::join!(desc_fut, subj_fut);
+                match desc_res {
+                    Some(Ok((text, secs))) => {
+                        elapsed += secs;
+                        let t = text.trim();
+                        if t.is_empty() {
+                            failures.push("description (empty answer)".into());
+                        } else {
+                            translated_desc = t.to_string();
+                        }
+                    }
+                    Some(Err(e)) => failures.push(format!("description ({e})")),
+                    None => {}
+                }
+                match subj_res {
+                    Some(Ok((text, secs))) => {
+                        elapsed += secs;
+                        match crate::metadata::parse_list_response(&text, orig_subjects.len()) {
+                            Some(list) => translated_subjects = list,
+                            None => failures.push("subject (unusable answer)".into()),
+                        }
+                    }
+                    Some(Err(e)) => failures.push(format!("subject ({e})")),
+                    None => {}
+                }
+            } else {
+                // 2b. together / metadata_separate: one batch request (the title only in together mode)
+                let mut fields = serde_json::Map::new();
+                if title_needs_llm && together {
+                    fields.insert("title".into(), json!(book.title));
+                }
+                if desc_needs_llm {
+                    fields.insert("description".into(), json!(orig_desc));
+                }
+                if subjects_need_llm {
+                    fields.insert("subjects".into(), json!(orig_subjects));
+                }
+                if !fields.is_empty() {
+                    let (system_prompt, user_message) =
+                        glossarion_core::profiles::metadata_batch_request(&self.config, &target_lang, &fields);
+                    let title_in_batch = fields.contains_key("title");
+                    match send(system_prompt, user_message, "metadata").await {
+                        Ok((text, secs)) => {
+                            elapsed += secs;
+                            let raw = text.trim();
+                            if let Some(v) = parse_metadata_json_response(raw) {
+                                if title_in_batch {
+                                    if let Some(t) = v
+                                        .get("title")
+                                        .and_then(|x| x.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        translated_title = t.to_string();
+                                    }
+                                }
+                                if want_desc {
+                                    if let Some(d) = v
+                                        .get("description")
+                                        .and_then(|x| x.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        translated_desc = d.to_string();
+                                    }
+                                }
+                                if want_subjects {
+                                    if let Some(arr) = v.get("subjects").and_then(|x| x.as_array()) {
+                                        let parsed: Vec<String> = arr
+                                            .iter()
+                                            .filter_map(|x| {
+                                                x.as_str()
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(String::from)
+                                            })
+                                            .collect();
+                                        if !parsed.is_empty() {
+                                            translated_subjects = parsed;
+                                        }
+                                    }
+                                }
+                            } else if title_in_batch && !raw.is_empty() && raw.chars().count() <= 140 && !raw.contains('{') {
+                                translated_title = raw.trim_matches('"').to_string();
+                            }
+                        }
+                        Err(e) => failures.push(format!("metadata ({e})")),
+                    }
+                }
+            }
+
+            if translated_title != book.title {
+                let _ = self.db.set_book_translated_title(&book.id, &translated_title);
+            }
+            if !failures.is_empty() {
+                // Do NOT write metadata.json on failure/cancellation: the next run retries
+                self.bus.log_stage(
+                    job_id,
+                    &book.id,
+                    "metadata",
+                    "warn",
+                    "metadata_error",
+                    format!(
+                        "⚠️ Book metadata translation failed ({}) — will retry on next run.",
+                        failures.join("; ")
+                    ),
+                    None,
+                );
+                return Ok(());
+            }
+            self.bus.log_stage(
+                job_id,
+                &book.id,
+                "metadata",
+                "info",
+                "metadata_done",
+                format!(
+                    "💾 Translated metadata in {:.1}s: \"{}\" → \"{}\" ({} tags)",
+                    elapsed,
+                    book.title,
+                    translated_title,
+                    translated_subjects.len()
+                ),
+                None,
+            );
+        }
         let meta_json = json!({
             "original_title": book.title,
             "translated_title": translated_title,
@@ -2585,10 +2846,71 @@ impl JobEngine {
             &glossary,
             &model_spec,
             force_retranslate,
-            update_html_files,
+            // `update_html_headers`: off keeps the translated headers in translated_headers.txt only
+            update_html_files
+                && crate::tsettings::Settings::new(&self.config).boolean("update_html_headers", true),
             cancel,
         )
         .await
+    }
+
+    /// Downloads the remote images the translated chapter files refer to and points the files at the
+    /// local copies (`_localize_remote_images`).
+    async fn localize_remote_images_inline(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        settings: crate::remote_images::RemoteImageSettings,
+    ) {
+        let out_dir = PathBuf::from(&book.output_folder);
+        let files: Vec<PathBuf> = match self.progress.list_chapters(&book.id) {
+            Ok((_, chapters)) => chapters
+                .iter()
+                .filter(|c| !c.output_file.is_empty())
+                .map(|c| out_dir.join(&c.output_file))
+                .filter(|p| p.is_file())
+                .collect(),
+            Err(_) => return,
+        };
+        let docs: Vec<(PathBuf, String)> = files
+            .into_iter()
+            .filter_map(|p| std::fs::read_to_string(&p).ok().map(|h| (p, h)))
+            .collect();
+        let urls = crate::remote_images::collect_remote_urls(docs.iter().map(|(_, h)| h.as_str()));
+        if urls.is_empty() {
+            self.bus.log_stage(job_id, &book.id, "compile", "info", "remote_images_none",
+                "Remote image download enabled: no HTTP/HTTPS image URLs found", None);
+            return;
+        }
+        self.bus.log_stage(job_id, &book.id, "compile", "info", "remote_images_start",
+            format!(
+                "⏱️ Remote image download pacing: {} thread(s), {}s between request starts ({} image(s))",
+                settings.workers.min(urls.len()),
+                settings.interval_secs,
+                urls.len()
+            ),
+            None,
+        );
+        let outcome = crate::remote_images::localize(&out_dir, &urls, settings).await;
+        for (path, html) in &docs {
+            let updated = crate::remote_images::replace_remote_refs(html, &outcome.replacements);
+            if &updated != html {
+                let _ = atomic_write(path, updated);
+            }
+        }
+        for err in &outcome.failed {
+            self.bus.log_stage(job_id, &book.id, "compile", "warn", "remote_image_failed",
+                format!("⚠️ Remote image download failed: {err}"), None);
+        }
+        self.bus.log_stage(job_id, &book.id, "compile", "info", "remote_images_done",
+            format!(
+                "🖼️ Remote images: {} downloaded, {} reused, {} failed",
+                outcome.downloaded,
+                outcome.reused,
+                outcome.failed.len()
+            ),
+            None,
+        );
     }
 
     async fn compile_book_output_inline(
@@ -2628,6 +2950,12 @@ impl JobEngine {
                 );
             }
             self.update_job_phase(job_id, "Compiling Output");
+        }
+
+        // "Download Remote Image URLs": HTTP/HTTPS images of the translated chapters become local PNGs
+        let remote_settings = crate::remote_images::RemoteImageSettings::from_config(&self.config);
+        if remote_settings.enabled && src_ext == "epub" && !cancel.is_cancelled() {
+            self.localize_remote_images_inline(job_id, book, remote_settings).await;
         }
 
         let eng = self.clone();
@@ -2719,6 +3047,17 @@ impl JobEngine {
                 .config
                 .get_str("batch_header_prepend_number_pattern")
                 .unwrap_or_default();
+            let header_settings = crate::tsettings::Settings::new(&eng.config);
+            let update_html_headers = header_settings.boolean("update_html_headers", true);
+            let allow_p_fallback = header_settings.boolean("use_p_tag_toc_fallback", false);
+            // the source TOC labels, for TOC deduplication on source titles
+            let source_spine_titles: Vec<String> = if ext == "epub" {
+                glossarion_core::epub::inspect_epub(src_path)
+                    .map(|m| m.spine.into_iter().map(|s| s.title).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut compile_chapters = Vec::new();
             for (idx, ch) in chapters.iter().enumerate() {
                 let out_path = if ch.output_file.is_empty() {
@@ -2747,11 +3086,15 @@ impl JobEngine {
                         &hdr_by_num,
                         &prepend_pattern,
                         toc_offset,
+                        allow_p_fallback,
                     );
                     let stem = crate::headers::normalize_output_stem(&out_name);
                     let has_cached_header =
                         hdr_by_stem.contains_key(&stem) || hdr_by_num.contains_key(&(idx + 1));
-                    let html = if has_cached_header || !prepend_pattern.trim().is_empty() {
+                    // the chapter's own heading is only rewritten while `update_html_headers` is on
+                    let html = if update_html_headers
+                        && (has_cached_header || !prepend_pattern.trim().is_empty())
+                    {
                         crate::headers::rewrite_html_header(&raw_html, &final_heading).0
                     } else {
                         raw_html
@@ -2760,6 +3103,11 @@ impl JobEngine {
                         id: ch.key.clone(),
                         title: final_heading,
                         html,
+                        source_title: source_spine_titles
+                            .get(ch.spine_index.max(0) as usize)
+                            .filter(|t| !t.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| ch.title.clone()),
                     });
                 }
             }
@@ -2836,6 +3184,10 @@ impl JobEngine {
                     cover_path: None,
                     source_epub: source_epub_opt,
                     custom_css_path: custom_css,
+                    extra_assets: crate::remote_images::referenced_remote_pngs(
+                        out_dir,
+                        compile_chapters.iter().map(|c| c.html.as_str()),
+                    ),
                     chapters: compile_chapters.clone(),
                     output_path: epub_out,
                     options: glossarion_core::epub_compiler::EpubBuildOptions::from_config(
@@ -4222,5 +4574,17 @@ mod tests {
         let wrapped = "Here is the translated metadata:\n{\"title\": \"Sanatorium Love\", \"description\": \"\", \"subjects\": []}\nHope this helps!";
         let v2 = parse_metadata_json_response(wrapped).expect("should parse embedded JSON");
         assert_eq!(v2["title"], "Sanatorium Love");
+    }
+
+    #[test]
+    fn range_numbers_follow_use_spine_order() {
+        // file-name numbers by default for EPUBs; special files count as 0
+        assert_eq!(chapter_range_number(4, "OEBPS/Text/ch0012.xhtml", true, false), 12);
+        assert_eq!(chapter_range_number(0, "OEBPS/Text/cover.xhtml", true, false), 0);
+        assert_eq!(chapter_range_number(2, "OEBPS/Text/part2_chapter_07.html", true, false), 7);
+        assert_eq!(chapter_range_number(3, "OEBPS/Text/nonumber.xhtml", true, false), 0);
+        // spine positions with use_spine_order, and for other formats
+        assert_eq!(chapter_range_number(4, "OEBPS/Text/ch0012.xhtml", true, true), 5);
+        assert_eq!(chapter_range_number(4, "chapter_12", false, false), 5);
     }
 }
