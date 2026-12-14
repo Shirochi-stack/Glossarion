@@ -599,6 +599,15 @@ pub fn resolve_thinking_params(
                 (None, None)
             }
         }
+        // Grok reasoning cannot be switched off: thinking off is its lowest effort (the adapter
+        // sends `low` when no effort is given), thinking on defaults to `high`.
+        "authgrok" => {
+            if cfg.get_bool_any(&["enable_gpt_thinking"], true) {
+                (cfg_effort_or("gpt_effort", "high"), None)
+            } else {
+                (None, None)
+            }
+        }
         "openai" | "openrouter" | "nvidia" | "authnd" | "literouter" | "authgpt" => {
             if cfg.get_bool_any(&["enable_gpt_thinking"], true) {
                 let eff = if cfg.get_str("gpt_effort").is_some() {

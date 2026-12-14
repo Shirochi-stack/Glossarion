@@ -807,6 +807,11 @@ impl BrowserProcess {
         Ok(Self { child })
     }
 
+    /// True once the browser process has exited (used after a graceful `Browser.close`).
+    pub(crate) fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
     fn kill(&mut self) {
         #[cfg(unix)]
         unsafe {

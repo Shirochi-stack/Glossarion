@@ -25,8 +25,10 @@ use glossarion_providers::auth::{
 };
 use glossarion_providers::manifest::AuthKind;
 use glossarion_providers::{
-    authgem_has_session, authgem_login, authgem_logout, build_adapter, AdapterKind,
-    ProviderManifest, ProviderRegistry,
+    authchatgpt_has_login, authds_has_session, authds_login, authds_logout, authgem_has_session,
+    authgem_login, authgem_logout, authgrok_begin_login, authgrok_has_login, authgrok_login_state,
+    authgrok_logout, authgrok_refresh, authnan_begin_login, authnan_complete, authnan_has_login,
+    authnan_logout, build_adapter, AdapterKind, ProviderManifest, ProviderRegistry,
 };
 use glossarion_translator::{EventBus, JobEngine, PipelineOptions};
 use serde::{Deserialize, Serialize};
@@ -515,7 +517,7 @@ fn resolve_provider_key(st: &AppState, provider_id: &str) -> String {
     if matches!(
         provider_id,
         "authcd" | "authgem" | "authgpt" | "authnd" | "opera" | "lmstudio" | "local"
-            | "ollamapull" | "koboldpull"
+            | "ollamapull" | "koboldpull" | "authds" | "authchatgpt" | "authgrok" | "authnan"
     ) || glossarion_providers::manifest::parse_numbered_account(provider_id)
         .map(|(_, _, len)| len == provider_id.len())
         .unwrap_or(false)
@@ -632,6 +634,35 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
                     }
                     AdapterKind::AuthNd => "Browser CAPTCHA".into(),
                     AdapterKind::Opera => "Opera CDP".into(),
+                    AdapterKind::AuthDs => {
+                        if authds_has_session(p) {
+                            "Signed in".into()
+                        } else {
+                            "Sign in required".into()
+                        }
+                    }
+                    // Works without a login: logged-out chatgpt.com answers guests.
+                    AdapterKind::AuthChatGpt => {
+                        if authchatgpt_has_login(p) {
+                            "Signed in".into()
+                        } else {
+                            "Guest (logged out)".into()
+                        }
+                    }
+                    AdapterKind::AuthGrok => {
+                        if authgrok_has_login(p) {
+                            "Signed in".into()
+                        } else {
+                            "Sign in required".into()
+                        }
+                    }
+                    AdapterKind::AuthNan => {
+                        if authnan_has_login(p) {
+                            "Signed in".into()
+                        } else {
+                            "Sign in required".into()
+                        }
+                    }
                     _ => "No key".into(),
                 }
             } else if has_key {
@@ -776,11 +807,16 @@ async fn poll_models(
         }
         if let Some(auth) = manifest.auth.as_ref() {
             let missing_auth = match auth.kind {
+                // ChatGPT web works logged out: its model list is read as a guest too.
+                AuthKind::Oauth if manifest.adapter == AdapterKind::AuthChatGpt => false,
                 AuthKind::Oauth => token_store::load_any_tokens(&manifest, auth)
                     .ok()
                     .flatten()
                     .is_none(),
                 AuthKind::GeminiWeb => !authgem_has_session(&manifest),
+                AuthKind::DeepseekWeb => !authds_has_session(&manifest),
+                AuthKind::NanoKey => !authnan_has_login(&manifest),
+                // Grok may also sign in from the Grok CLI's login or the environment.
                 _ => false,
             };
             if missing_auth {
@@ -879,6 +915,9 @@ fn auth_status_value(manifest: &ProviderManifest) -> Value {
         AuthKind::GeminiWeb => "gemini_web",
         AuthKind::OperaCdp => "opera_cdp",
         AuthKind::NvidiaHcaptcha => "nvidia_hcaptcha",
+        AuthKind::DeepseekWeb => "deepseek_web",
+        AuthKind::GrokDevice => "grok_device",
+        AuthKind::NanoKey => "nano_key",
     };
     let token_path = token_store::token_path(manifest, auth)
         .ok()
@@ -902,6 +941,26 @@ fn auth_status_value(manifest: &ProviderManifest) -> Value {
                 .or_else(|| signed_in.then(|| "Google (gemini.google.com)".to_string()));
             (signed_in, !signed_in, label, None, false)
         }
+        AuthKind::DeepseekWeb => {
+            let signed_in = authds_has_session(manifest);
+            (
+                signed_in,
+                !signed_in,
+                signed_in.then(|| "DeepSeek (chat.deepseek.com)".to_string()),
+                None,
+                false,
+            )
+        }
+        AuthKind::NanoKey => {
+            let signed_in = authnan_has_login(manifest);
+            (
+                signed_in,
+                !signed_in,
+                tokens.as_ref().and_then(|t| t.account_label()),
+                tokens.as_ref().and_then(|t| t.expires_at),
+                false,
+            )
+        }
         _ => {
             let has_refresh = tokens
                 .as_ref()
@@ -922,7 +981,7 @@ fn auth_status_value(manifest: &ProviderManifest) -> Value {
         }
     };
 
-    json!({
+    let mut status = json!({
         "ok": true,
         "provider": manifest.id,
         "kind": kind,
@@ -932,7 +991,21 @@ fn auth_status_value(manifest: &ProviderManifest) -> Value {
         "expires_at": expires_at,
         "has_refresh_token": has_refresh,
         "token_path": token_path,
-    })
+    });
+    // Grok's device login: the code to approve, while one is open.
+    if auth.kind == AuthKind::GrokDevice {
+        if let Some(state) = authgrok_login_state(manifest) {
+            status["pending"] = json!(state.pending);
+            status["login_error"] = json!(state.error);
+            if state.pending {
+                status["user_code"] = json!(state.login.user_code);
+                status["verification_uri"] = json!(state.login.verification_uri);
+                status["auth_url"] = json!(state.login.open_url);
+                status["expires_in"] = json!(state.login.expires_in);
+            }
+        }
+    }
+    status
 }
 
 async fn get_auth_status(
@@ -1022,6 +1095,59 @@ async fn start_auth_login(
             "status": auth_status_value(&manifest),
         }))
         .into_response(),
+        // A visible DeepSeek window on the route's own browser profile; returns once signed in.
+        AuthKind::DeepseekWeb => match authds_login(&manifest).await {
+            Ok(account) => {
+                st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+                Json(json!({
+                    "ok": true,
+                    "provider": manifest.id,
+                    "account": account,
+                    "status": auth_status_value(&manifest),
+                }))
+                .into_response()
+            }
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        },
+        // xAI device login: the code to approve and the page to open; the approval is polled in
+        // the background and the status route shows when it is done.
+        AuthKind::GrokDevice => match authgrok_begin_login(&manifest).await {
+            Ok(login) => {
+                if open_browser {
+                    glossarion_providers::auth::oauth::open_url(&login.open_url);
+                }
+                st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+                Json(json!({
+                    "ok": true,
+                    "provider": manifest.id,
+                    "auth_url": login.open_url,
+                    "manual_url": login.verification_uri,
+                    "user_code": login.user_code,
+                    "verification_uri": login.verification_uri,
+                    "expires_in": login.expires_in,
+                    "pending": true,
+                }))
+                .into_response()
+            }
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        },
+        AuthKind::NanoKey => match authnan_begin_login(&manifest).await {
+            Ok(start) => {
+                if open_browser {
+                    glossarion_providers::auth::oauth::open_url(&start.auth_url);
+                }
+                Json(json!({
+                    "ok": true,
+                    "provider": manifest.id,
+                    "auth_url": start.auth_url,
+                    "manual_url": start.manual_url,
+                    "state": start.state,
+                    "redirect_uri": start.redirect_uri,
+                }))
+                .into_response()
+            }
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        },
     }
 }
 
@@ -1048,7 +1174,17 @@ async fn complete_auth_login(
     if input.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "Missing authorization code");
     }
-    match complete_login(&manifest, input).await {
+    let completed = match manifest.adapter {
+        AdapterKind::AuthNan => authnan_complete(&manifest, input).await,
+        AdapterKind::AuthGrok => Err(anyhow::anyhow!(
+            "Grok sign-in finishes by itself once you approve the code on accounts.x.ai"
+        )),
+        AdapterKind::AuthDs => Err(anyhow::anyhow!(
+            "DeepSeek sign-in is done in its own browser window"
+        )),
+        _ => complete_login(&manifest, input).await,
+    };
+    match completed {
         Ok(tokens) => Json(json!({
             "ok": true,
             "provider": manifest.id,
@@ -1079,8 +1215,13 @@ async fn refresh_auth_login(
             "Provider has no auth configuration",
         );
     };
+    // The ChatGPT web route refreshes the shared authgpt login under authgpt's own lock.
+    let mut refresh_manifest = manifest.clone();
+    if manifest.adapter == AdapterKind::AuthChatGpt {
+        refresh_manifest.id = "authgpt".into();
+    }
     match auth.kind {
-        AuthKind::Oauth => match refresh_tokens(&manifest, &auth).await {
+        AuthKind::Oauth => match refresh_tokens(&refresh_manifest, &auth).await {
             Ok(tokens) => Json(json!({
                 "ok": true,
                 "provider": manifest.id,
@@ -1112,6 +1253,24 @@ async fn refresh_auth_login(
             "status": auth_status_value(&manifest),
         }))
         .into_response(),
+        // The DeepSeek session lives in the browser profile and a NanoGPT key has no refresh
+        // token: nothing to refresh.
+        AuthKind::DeepseekWeb | AuthKind::NanoKey => Json(json!({
+            "ok": true,
+            "provider": manifest.id,
+            "status": auth_status_value(&manifest),
+        }))
+        .into_response(),
+        AuthKind::GrokDevice => match authgrok_refresh(&manifest).await {
+            Ok(account) => Json(json!({
+                "ok": true,
+                "provider": manifest.id,
+                "account": account,
+                "status": auth_status_value(&manifest),
+            }))
+            .into_response(),
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        },
     }
 }
 
@@ -1142,6 +1301,36 @@ async fn logout_auth(
             "status": auth_status_value(&manifest),
         }))
         .into_response();
+    }
+    if auth.kind == AuthKind::DeepseekWeb {
+        let result = authds_logout(&manifest).await;
+        st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+        return match result {
+            Ok(()) => Json(json!({
+                "ok": true,
+                "provider": manifest.id,
+                "status": auth_status_value(&manifest),
+            }))
+            .into_response(),
+            Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        };
+    }
+    if matches!(auth.kind, AuthKind::GrokDevice | AuthKind::NanoKey) {
+        let result = if auth.kind == AuthKind::GrokDevice {
+            authgrok_logout(&manifest)
+        } else {
+            authnan_logout(&manifest)
+        };
+        st.poll_cache.lock().unwrap().statuses.remove(&manifest.id);
+        return match result {
+            Ok(_) => Json(json!({
+                "ok": true,
+                "provider": manifest.id,
+                "status": auth_status_value(&manifest),
+            }))
+            .into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
     }
     match token_store::token_path(&manifest, auth) {
         Ok(path) => {

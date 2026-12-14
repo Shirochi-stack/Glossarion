@@ -2,6 +2,7 @@ pub mod browser;
 pub mod oauth;
 pub mod sse;
 pub mod token_store;
+pub mod web_session;
 
 pub use browser::{
     browser_token_provider, opera_token, opera_token_force, set_browser_token_provider,
