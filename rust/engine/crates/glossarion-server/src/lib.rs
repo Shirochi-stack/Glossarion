@@ -1,3 +1,4 @@
+mod book_review;
 mod console_echo;
 mod extras;
 mod parity;
@@ -320,7 +321,7 @@ pub fn build_router(state: AppState) -> Router {
     let router = parity::attach_parity_routes(router);
     // The dependency welcome screen's routes (runtime data downloads + its remembered answer)
     let router = runtime_deps::attach(router);
-    extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(router)))
+    extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(book_review::attach(router))))
         .layer(cors)
         .with_state(state)
 }
@@ -3546,6 +3547,10 @@ async fn submit_job(
             st.jobs.submit_compile_epub(target, pdf_after_epub)
         }
         "metadata" => st.jobs.submit_metadata_job(target),
+        "review" => {
+            let all = body.params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            st.jobs.submit_review_job(body.inputs.clone(), all)
+        }
         "interactive_images" => st.jobs.submit_interactive_images_job(target),
         "translate_headers" => {
             let force = body

@@ -20993,7 +20993,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "Marks PySide6's 5-page Welcome guide as seen; the guide explains and sets PySide6's own widgets. Glossarion Rust's first-run screen is the dependency welcome, which keeps its own flag",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21081,7 +21081,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "PySide6's main-window file field state; the Rust desktop reopens the last book from its own state and lists the files in the Library",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -21103,7 +21103,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "",
+      "readonly": "PySide6 restores its main-window file selection from it on startup; the Rust desktop's file list is the Library, and it reopens the last book from its own state",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
