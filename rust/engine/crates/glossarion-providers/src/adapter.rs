@@ -61,7 +61,8 @@ pub(crate) fn attach_images_openai(msgs: &mut [Value], images: &[ImageAttachment
         .and_then(|c| c.as_str())
         .unwrap_or("")
         .to_string();
-    let mut parts = vec![json!({ "type": "text", "text": text })];
+    // an image-only message (Python's single-request image chunks) has no text part
+    let mut parts = if text.is_empty() { Vec::new() } else { vec![json!({ "type": "text", "text": text })] };
     for img in images {
         parts.push(json!({ "type": "image_url", "image_url": { "url": img.data_uri() } }));
     }
@@ -90,7 +91,9 @@ pub(crate) fn attach_images_anthropic(msgs: &mut [Value], images: &[ImageAttachm
             })
         })
         .collect();
-    parts.push(json!({ "type": "text", "text": text }));
+    if !text.is_empty() {
+        parts.push(json!({ "type": "text", "text": text }));
+    }
     msgs[idx]["content"] = Value::Array(parts);
 }
 
@@ -153,6 +156,16 @@ impl CompletionRequest {
         }
         default.to_string()
     }
+
+    /// Seconds an answer may repeat the same text before Forced Truncation stops it
+    /// (`forced_truncation_seconds`, Glossarion's `FORCED_TRUNCATION_SECONDS`, default 3).
+    pub fn forced_truncation_secs(&self) -> f64 {
+        self.setting("forced_truncation_seconds", "FORCED_TRUNCATION_SECONDS", "3")
+            .parse::<f64>()
+            .ok()
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .unwrap_or(3.0)
+    }
 }
 
 /// Reserved top-level keys that per-key `request_parameters` must never overwrite.
@@ -183,6 +196,94 @@ fn merge_extra_params(body: &mut Value, extra: Option<&Map<String, Value>>) {
             continue;
         }
         obj.insert(k.clone(), v.clone());
+    }
+}
+
+/// Adjustable Gemini harm categories in Glossarion's send order (`GEMINI_SAFETY_CATEGORIES`,
+/// `src/gemini_policy.py`). The bool marks the ones google-genai documents as Vertex AI only.
+const GEMINI_SAFETY_CATEGORIES: &[(&str, bool)] = &[
+    ("HARM_CATEGORY_HATE_SPEECH", false),
+    ("HARM_CATEGORY_DANGEROUS_CONTENT", false),
+    ("HARM_CATEGORY_SEXUALLY_EXPLICIT", false),
+    ("HARM_CATEGORY_HARASSMENT", false),
+    ("HARM_CATEGORY_CIVIC_INTEGRITY", false),
+    ("HARM_CATEGORY_JAILBREAK", true),
+];
+const GEMINI_SAFETY_THRESHOLDS: &[&str] = &[
+    "OFF",
+    "BLOCK_NONE",
+    "BLOCK_ONLY_HIGH",
+    "BLOCK_MEDIUM_AND_ABOVE",
+    "BLOCK_LOW_AND_ABOVE",
+];
+
+fn setting_flag(req: &CompletionRequest, key: &str, default: bool) -> bool {
+    match req.provider_settings.get(key).map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "1" | "true" | "yes" | "on") => true,
+        Some(v) if matches!(v.as_str(), "0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
+/// `[(category, threshold)]` the way `gemini_safety_thresholds` builds it: each category's own
+/// threshold from `gemini_safety_category_thresholds` (JSON object), else `gemini_safety_threshold`
+/// (taxonomy default `BLOCK_NONE`), else `OFF`. `vertex` keeps the Vertex-only categories.
+pub fn gemini_safety_pairs(req: &CompletionRequest, vertex: bool) -> Vec<(&'static str, String)> {
+    let mut base = req
+        .provider_settings
+        .get("gemini_safety_threshold")
+        .map(|v| v.trim().to_ascii_uppercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "BLOCK_NONE".into());
+    if !GEMINI_SAFETY_THRESHOLDS.contains(&base.as_str()) {
+        base = "OFF".into();
+    }
+    let overrides: Map<String, Value> = req
+        .provider_settings
+        .get("gemini_safety_category_thresholds")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    GEMINI_SAFETY_CATEGORIES
+        .iter()
+        .filter(|(_, vertex_only)| vertex || !vertex_only)
+        .map(|(cat, _)| {
+            let own = overrides
+                .get(*cat)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| GEMINI_SAFETY_THRESHOLDS.contains(&s.as_str()));
+            (*cat, own.unwrap_or_else(|| base.clone()))
+        })
+        .collect()
+}
+
+/// The `safetySettings` of a Gemini request: `None` (Gemini's own defaults) unless
+/// `disable_gemini_safety` is on (taxonomy default on, as before this setting was read).
+pub fn gemini_safety_settings(req: &CompletionRequest, vertex: bool) -> Option<Value> {
+    if !setting_flag(req, "disable_gemini_safety", true) {
+        return None;
+    }
+    Some(Value::Array(
+        gemini_safety_pairs(req, vertex)
+            .into_iter()
+            .map(|(cat, thr)| json!({ "category": cat, "threshold": thr }))
+            .collect(),
+    ))
+}
+
+/// OpenRouter's `provider` body for `openrouter_preferred_provider` (`_openrouter_provider_routing`):
+/// none for `Auto`, a tier slug (`…/flex`, `…/priority`) pinned without fallbacks, else an order.
+pub fn openrouter_provider_routing(preferred: &str) -> Option<Value> {
+    let preferred = preferred.trim();
+    if preferred.is_empty() || preferred == "Auto" {
+        return None;
+    }
+    let lc = preferred.to_ascii_lowercase();
+    if lc.ends_with("/flex") || lc.ends_with("/priority") {
+        Some(json!({ "only": [preferred], "allow_fallbacks": false }))
+    } else {
+        Some(json!({ "order": [preferred] }))
     }
 }
 
@@ -240,7 +341,7 @@ pub trait ModelProvider: Send + Sync {
     ) -> Result<Vec<ModelEntry>>;
 }
 
-static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+static SHARED_HTTP_CLIENT: OnceLock<Mutex<Option<(HttpClientKey, Client)>>> = OnceLock::new();
 static SHARED_AUTH_CLIENT: OnceLock<Client> = OnceLock::new();
 static TEMP_REJECTED_MODELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -287,18 +388,49 @@ fn claude_uses_adaptive_thinking(model: &str) -> bool {
         || lc.contains("mythos")
 }
 
-/// Shared connection-pooled HTTP client for LLM completions (generous timeout for long streaming).
+/// What the shared completion client is built from (Settings > HTTP & Proxy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HttpClientKey {
+    pub connect: Duration,
+    pub read: Option<Duration>,
+    pub pool_max_idle_per_host: usize,
+}
+
+impl HttpClientKey {
+    pub(crate) fn from_settings(s: &crate::http_settings::HttpSettings) -> Self {
+        let (connect, read) = s.timeouts();
+        Self { connect, read, pool_max_idle_per_host: s.pool_max_idle_per_host() }
+    }
+}
+
+/// Glossarion's pooled `requests.Session`: connect timeout, socket read timeout (also between the
+/// chunks of a stream) and `pool_maxsize` connections per host; no limit on the whole request.
+pub(crate) fn build_http_client(key: &HttpClientKey) -> reqwest::ClientBuilder {
+    let mut builder = Client::builder()
+        .connect_timeout(key.connect)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(key.pool_max_idle_per_host);
+    if let Some(read) = key.read {
+        builder = builder.read_timeout(read);
+    }
+    builder
+}
+
+/// Shared connection-pooled HTTP client for LLM completions, rebuilt when the HTTP settings change.
 pub fn shared_http_client() -> Client {
-    SHARED_HTTP_CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .connect_timeout(Duration::from_secs(20))
-                .timeout(Duration::from_secs(600))
-                .pool_idle_timeout(Duration::from_secs(90))
-                .build()
-                .expect("Failed to build shared reqwest client")
-        })
-        .clone()
+    let key = HttpClientKey::from_settings(&crate::http_settings::current());
+    let cell = SHARED_HTTP_CLIENT.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((built_for, client)) = guard.as_ref() {
+        if *built_for == key {
+            return client.clone();
+        }
+    }
+    let client = build_http_client(&key)
+        .build()
+        .expect("Failed to build shared reqwest client");
+    *guard = Some((key, client.clone()));
+    client
 }
 
 /// Shared connection-pooled HTTP client for OAuth / CDP / control requests (60s timeout).
@@ -480,8 +612,201 @@ impl OpenAiCompatibleAdapter {
                 }
             }
         }
+        if self.manifest.id == "openrouter" {
+            // `openrouter_preferred_provider` (Python `_openrouter_provider_routing`)
+            let preferred = req
+                .provider_settings
+                .get("openrouter_preferred_provider")
+                .cloned()
+                .unwrap_or_default();
+            if let Some(routing) = openrouter_provider_routing(&preferred) {
+                body["provider"] = routing;
+            }
+        }
+        // `disable_gemini_safety` also turns off the safety flags the OpenAI-compatible providers
+        // accept (`_apply_openai_safety`); OpenRouter's is a header (see `send_once`).
+        if setting_flag(req, "disable_gemini_safety", true) {
+            match self.manifest.id.as_str() {
+                "fireworks" => body["moderation"] = json!(false),
+                "poe" => body["safe_mode"] = json!(false),
+                _ => {}
+            }
+        }
         merge_extra_params(&mut body, req.extra_params.as_ref());
         body
+    }
+
+    /// Request headers the settings add: OpenRouter's `X-Safe-Mode: false` with
+    /// `disable_gemini_safety`, and `Accept-Encoding: identity` with `openrouter_accept_identity`.
+    fn setting_headers(&self, req: &CompletionRequest) -> Vec<(&'static str, &'static str)> {
+        let mut out = Vec::new();
+        if self.manifest.id == "openrouter" {
+            if setting_flag(req, "disable_gemini_safety", true) {
+                out.push(("X-Safe-Mode", "false"));
+            }
+            if setting_flag(req, "openrouter_accept_identity", false) {
+                out.push(("Accept-Encoding", "identity"));
+            }
+        }
+        out
+    }
+
+    /// A Responses API body (`/responses`) as Glossarion builds it for DeepSeek: system text in
+    /// `instructions`, messages as `input` blocks (`output_text` for the assistant), the output
+    /// limit as `max_output_tokens` and the DeepSeek effort (none/low/high/max) as `reasoning`.
+    pub(crate) fn build_responses_body(&self, req: &CompletionRequest) -> Value {
+        let mut input = Vec::new();
+        let mut instructions: Vec<String> = Vec::new();
+        if !req.system_prompt.trim().is_empty() {
+            instructions.push(req.system_prompt.clone());
+        }
+        for m in &req.messages {
+            if m.role == "system" || m.role == "developer" {
+                instructions.push(m.content.clone());
+                continue;
+            }
+            let kind = if m.role == "assistant" { "output_text" } else { "input_text" };
+            input.push(json!({ "role": m.role, "content": [{ "type": kind, "text": m.content }] }));
+        }
+        if let Some(prefill) = req
+            .assistant_prefill
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            input.push(json!({ "role": "assistant", "content": [{ "type": "output_text", "text": prefill }] }));
+        }
+        let mut body = json!({ "model": self.manifest.wire_model(&req.model), "input": input });
+        if let Some(t) = req.temperature {
+            body["temperature"] = json!(t);
+        }
+        if !instructions.is_empty() {
+            body["instructions"] = json!(instructions.join("\n\n"));
+        }
+        if let Some(max) = req.max_tokens {
+            body["max_output_tokens"] = json!(max);
+        }
+        let effort = req
+            .reasoning_effort
+            .as_deref()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "high".into());
+        let effort = match effort.as_str() {
+            "none" | "low" => effort.clone(),
+            "medium" => "low".into(),
+            "max" | "heavy" => "max".into(),
+            _ => "high".into(),
+        };
+        body["reasoning"] = json!({ "effort": effort });
+        merge_extra_params(&mut body, req.extra_params.as_ref());
+        body
+    }
+
+    async fn send_responses(
+        &self,
+        req: &CompletionRequest,
+        on_delta: Option<&StreamCallback>,
+    ) -> Result<CompletionResponse> {
+        let default_base = self.manifest.effective_base_url();
+        let base = req
+            .base_url_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&default_base)
+            .trim_end_matches('/');
+        let url = format!("{base}/responses");
+        let body = self.build_responses_body(req);
+        let mut builder = self.client.post(&url).json(&body);
+        if let Some(timeout_s) = req.read_timeout_secs.filter(|&s| s > 0) {
+            builder = builder.timeout(Duration::from_secs(timeout_s));
+        }
+        if !req.api_key.is_empty() {
+            builder = builder.header(
+                &self.manifest.api_key_header,
+                format!("{}{}", self.manifest.api_key_prefix, req.api_key),
+            );
+        }
+        for (k, v) in &self.manifest.extra_headers {
+            builder = builder.header(k, v);
+        }
+        if let Some(cb) = on_delta {
+            cb(StreamDelta::Status(format!(
+                "📝 [{}] Using /v1/responses for model '{}'.",
+                self.manifest.id, req.model
+            )));
+        }
+        let t0 = Instant::now();
+        let resp = builder.send().await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let raw_body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format_http_error(status, &headers, &raw_body));
+        }
+        let val: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+        let mut text = String::new();
+        let mut thinking = String::new();
+        for item in val.get("output").and_then(Value::as_array).into_iter().flatten() {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    for block in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                }
+                Some("reasoning") => {
+                    for block in item.get("summary").and_then(Value::as_array).into_iter().flatten() {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            thinking.push_str(t);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if text.is_empty() {
+            text = val.get("output_text").and_then(Value::as_str).unwrap_or("").to_string();
+        }
+        let (text, inline_think) = extract_thinking_and_content(&text);
+        if thinking.is_empty() {
+            thinking = inline_think;
+        }
+        if let Some(cb) = on_delta {
+            if !thinking.is_empty() {
+                cb(StreamDelta::Thinking(thinking.clone()));
+            }
+            if !text.is_empty() {
+                cb(StreamDelta::Content(text.clone()));
+            }
+        }
+        let finish_reason = match val.get("status").and_then(Value::as_str) {
+            Some("incomplete") => Some("length".to_string()),
+            Some("completed") => Some("stop".to_string()),
+            _ => None,
+        };
+        Ok(CompletionResponse {
+            text,
+            thinking_text: thinking,
+            raw_text: raw_body.clone(),
+            model: val
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(&req.model)
+                .to_string(),
+            input_tokens: val.pointer("/usage/input_tokens").and_then(Value::as_u64),
+            output_tokens: val.pointer("/usage/output_tokens").and_then(Value::as_u64),
+            reasoning_tokens: val
+                .pointer("/usage/output_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64),
+            cached_tokens: val
+                .pointer("/usage/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64),
+            finish_reason,
+            ttft_ms: Some(t0.elapsed().as_millis() as u64),
+            was_streamed: false,
+            forced_truncated: false,
+        })
     }
 
     async fn send_once(
@@ -500,8 +825,31 @@ impl OpenAiCompatibleAdapter {
             .trim_end_matches('/');
         let url = format!("{base}/chat/completions");
         let body = self.build_request_body(req, stream, allow_temp);
+        let setting_headers = self.setting_headers(req);
 
-        let mut builder = self.client.post(&url).json(&body);
+        // "Enable TOR Proxy Rotation" applies to ocz/ (OpenCode Zen free models): each request
+        // through its own Tor circuit, never a direct fallback.
+        let tor_route = if self.manifest.id == "ocz" && crate::tor::enabled() {
+            let route = crate::tor::request_route(on_delta)
+                .await
+                .map_err(|e| anyhow!("OpenCode Zen Tor proxy: {e}"))?;
+            if let Some(cb) = on_delta {
+                cb(StreamDelta::Status(format!(
+                    "🧄 OpenCode Zen: routing request through Tor (127.0.0.1:{}, fresh circuit identity {})",
+                    route.port,
+                    route.circuit_label()
+                )));
+            }
+            Some(route)
+        } else {
+            None
+        };
+        let client = tor_route
+            .as_ref()
+            .map(|r| r.client.clone())
+            .unwrap_or_else(|| self.client.clone());
+
+        let mut builder = client.post(&url).json(&body);
         if let Some(timeout_s) = req.read_timeout_secs.filter(|&s| s > 0) {
             builder = builder.timeout(Duration::from_secs(timeout_s));
         }
@@ -517,6 +865,9 @@ impl OpenAiCompatibleAdapter {
             );
         }
         for (k, v) in &self.manifest.extra_headers {
+            builder = builder.header(k, v);
+        }
+        for (k, v) in setting_headers {
             builder = builder.header(k, v);
         }
 
@@ -540,7 +891,13 @@ impl OpenAiCompatibleAdapter {
 
         if !status.is_success() {
             let raw_body = resp.text().await.unwrap_or_default();
-            return Err(format_http_error(status, &headers, &raw_body));
+            let err = format_http_error(status, &headers, &raw_body);
+            if let Some(route) = tor_route.as_ref() {
+                if crate::tor::looks_blocked(&err.to_string()) {
+                    route.notify_block(on_delta).await;
+                }
+            }
+            return Err(err);
         }
 
         // Check if server actually returned SSE (some proxies return JSON even when stream=true)
@@ -624,9 +981,9 @@ impl OpenAiCompatibleAdapter {
         let mut think_parser = InlineThinkParser::default();
         let mut rep_watch = req
             .enable_repetition_watch
-            .then(|| RepetitionWatch::new(3, 3.0));
+            .then(|| RepetitionWatch::new(3, req.forced_truncation_secs()));
         let chunk_timeout =
-            Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
+            crate::http_settings::stall_timeout(req.read_timeout_secs);
 
         'outer: loop {
             let next_chunk = tokio::time::timeout(chunk_timeout, byte_stream.next()).await;
@@ -799,6 +1156,12 @@ impl ModelProvider for OpenAiCompatibleAdapter {
         on_delta: Option<StreamCallback>,
     ) -> Result<CompletionResponse> {
         let mut req = req;
+        // DeepSeek "Use Responses API" (`deepseek_use_responses_api`): /responses, not chat.
+        if self.manifest.id == "deepseek"
+            && req.setting("deepseek_use_responses_api", "DEEPSEEK_USE_RESPONSES_API", "0") == "1"
+        {
+            return self.send_responses(&req, on_delta.as_ref()).await;
+        }
         // NanoGPT-style providers drop a long non-streaming request: always stream those.
         if self.manifest.force_stream {
             req.stream = true;
@@ -927,7 +1290,10 @@ impl AnthropicNativeAdapter {
         }
 
         let mut max_tok = req.max_tokens.unwrap_or(8192);
-        let adaptive = claude_uses_adaptive_thinking(&req.model);
+        // Force Adaptive Thinking (`anthropic_force_adaptive`): adaptive thinking for every Claude
+        // model, effort low/medium/high/xhigh/max (anything else is high).
+        let force_adaptive = req.setting("anthropic_force_adaptive", "", "0") == "1";
+        let adaptive = claude_uses_adaptive_thinking(&req.model) || force_adaptive;
         let has_thinking = req.thinking_budget.filter(|&b| b >= 1024).is_some()
             || (adaptive
                 && req
@@ -964,6 +1330,16 @@ impl AnthropicNativeAdapter {
                 if let Some(effort) = req.reasoning_effort.as_deref().map(str::trim).filter(|s| {
                     !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "off" | "none")
                 }) {
+                    let effort = if force_adaptive && !claude_uses_adaptive_thinking(&req.model) {
+                        let lc = effort.to_ascii_lowercase();
+                        if matches!(lc.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                            lc
+                        } else {
+                            "high".to_string()
+                        }
+                    } else {
+                        effort.to_string()
+                    };
                     body["output_config"] = json!({ "effort": effort });
                 }
             } else if let Some(budget) = req.thinking_budget.filter(|&b| b >= 1024) {
@@ -1127,9 +1503,9 @@ impl AnthropicNativeAdapter {
         let mut forced_truncated = false;
         let mut rep_watch = req
             .enable_repetition_watch
-            .then(|| RepetitionWatch::new(3, 3.0));
+            .then(|| RepetitionWatch::new(3, req.forced_truncation_secs()));
         let chunk_timeout =
-            Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
+            crate::http_settings::stall_timeout(req.read_timeout_secs);
 
         'outer: loop {
             let next_chunk = tokio::time::timeout(chunk_timeout, byte_stream.next()).await;
@@ -1430,18 +1806,22 @@ impl GeminiNativeAdapter {
             }
         }
         if !think_cfg.is_empty() {
-            think_cfg.insert("includeThoughts".into(), json!(true));
+            // Include Model Reasoning Metadata (`enable_thoughts`) or streamed thinking logs; the
+            // dispatcher passes the result as `gemini_include_thoughts`.
+            let include = req.setting("gemini_include_thoughts", "", "1") != "0";
+            think_cfg.insert("includeThoughts".into(), json!(include));
             gen_cfg["thinkingConfig"] = Value::Object(think_cfg);
         }
 
         body["generationConfig"] = gen_cfg;
-        body["safetySettings"] = json!([
-            { "category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE" },
-            { "category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE" },
-            { "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE" },
-            { "category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE" },
-            { "category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "BLOCK_NONE" }
-        ]);
+        let base = req
+            .base_url_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.manifest.base_url);
+        if let Some(safety) = gemini_safety_settings(req, base.contains("aiplatform.googleapis.com")) {
+            body["safetySettings"] = safety;
+        }
         merge_extra_params(&mut body, req.extra_params.as_ref());
         body
     }
@@ -1589,9 +1969,9 @@ impl ModelProvider for GeminiNativeAdapter {
         let mut forced_truncated = false;
         let mut rep_watch = req
             .enable_repetition_watch
-            .then(|| RepetitionWatch::new(3, 3.0));
+            .then(|| RepetitionWatch::new(3, req.forced_truncation_secs()));
         let chunk_timeout =
-            Duration::from_secs(req.read_timeout_secs.unwrap_or(180).clamp(15, 600));
+            crate::http_settings::stall_timeout(req.read_timeout_secs);
 
         'outer: loop {
             let next_chunk = tokio::time::timeout(chunk_timeout, byte_stream.next()).await;
@@ -1754,5 +2134,151 @@ mod tests {
         let raw =
             "<think>Let me translate this carefully...</think>\n```html\n<p>Hello world.</p>\n```";
         assert_eq!(strip_thinking_tags(raw), "<p>Hello world.</p>");
+    }
+
+    fn builtin(id: &str) -> ProviderManifest {
+        crate::manifest::builtin_manifests()
+            .into_iter()
+            .find(|m| m.id == id)
+            .unwrap()
+    }
+
+    fn req_with(settings: &[(&str, &str)]) -> CompletionRequest {
+        let mut req = CompletionRequest {
+            model: "gemini-2.5-flash".into(),
+            messages: vec![ChatMessage { role: "user".into(), content: "hi".into() }],
+            ..Default::default()
+        };
+        for (k, v) in settings {
+            req.provider_settings.insert(k.to_string(), v.to_string());
+        }
+        req
+    }
+
+    #[test]
+    fn gemini_safety_follows_the_settings() {
+        let adapter = GeminiNativeAdapter { manifest: builtin("gemini"), client: Client::new() };
+        // Untouched settings: safety off at BLOCK_NONE, the Gemini API categories only.
+        let body = adapter.build_request_body(&req_with(&[]));
+        let cats = body["safetySettings"].as_array().unwrap();
+        assert_eq!(cats.len(), 5);
+        assert!(cats.iter().all(|c| c["threshold"] == "BLOCK_NONE"));
+        assert_eq!(cats[0]["category"], "HARM_CATEGORY_HATE_SPEECH");
+        // The toggle off sends no safetySettings (Gemini's defaults).
+        let body = adapter.build_request_body(&req_with(&[("disable_gemini_safety", "0")]));
+        assert!(body.get("safetySettings").is_none());
+        // Main threshold plus a per-category override; an unknown override falls back.
+        let body = adapter.build_request_body(&req_with(&[
+            ("disable_gemini_safety", "1"),
+            ("gemini_safety_threshold", "BLOCK_ONLY_HIGH"),
+            (
+                "gemini_safety_category_thresholds",
+                r#"{"HARM_CATEGORY_HARASSMENT":"OFF","HARM_CATEGORY_HATE_SPEECH":"nonsense"}"#,
+            ),
+        ]));
+        let cats = body["safetySettings"].as_array().unwrap();
+        let get = |c: &str| cats.iter().find(|x| x["category"] == c).unwrap()["threshold"].clone();
+        assert_eq!(get("HARM_CATEGORY_HARASSMENT"), "OFF");
+        assert_eq!(get("HARM_CATEGORY_HATE_SPEECH"), "BLOCK_ONLY_HIGH");
+        assert_eq!(get("HARM_CATEGORY_CIVIC_INTEGRITY"), "BLOCK_ONLY_HIGH");
+        // Vertex endpoints also get the Vertex-only jailbreak category.
+        let mut vreq = req_with(&[]);
+        vreq.base_url_override = Some("https://us-central1-aiplatform.googleapis.com/v1/x".into());
+        assert_eq!(adapter.build_request_body(&vreq)["safetySettings"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn openrouter_routing_safety_and_encoding() {
+        assert_eq!(openrouter_provider_routing("Auto"), None);
+        assert_eq!(openrouter_provider_routing(""), None);
+        assert_eq!(openrouter_provider_routing("DeepInfra"), Some(json!({ "order": ["DeepInfra"] })));
+        assert_eq!(
+            openrouter_provider_routing("google-vertex/flex"),
+            Some(json!({ "only": ["google-vertex/flex"], "allow_fallbacks": false }))
+        );
+        let or = OpenAiCompatibleAdapter { manifest: builtin("openrouter"), client: Client::new() };
+        let req = req_with(&[
+            ("openrouter_preferred_provider", "Together"),
+            ("openrouter_accept_identity", "1"),
+        ]);
+        let body = or.build_request_body(&req, false, true);
+        assert_eq!(body["provider"], json!({ "order": ["Together"] }));
+        let headers = or.setting_headers(&req);
+        assert!(headers.contains(&("Accept-Encoding", "identity")));
+        assert!(headers.contains(&("X-Safe-Mode", "false")));
+        let plain = req_with(&[("disable_gemini_safety", "0")]);
+        assert!(or.setting_headers(&plain).is_empty());
+        assert!(or.build_request_body(&plain, false, true).get("provider").is_none());
+
+        let mut fw_manifest = builtin("openrouter");
+        fw_manifest.id = "fireworks".into();
+        let fw = OpenAiCompatibleAdapter { manifest: fw_manifest, client: Client::new() };
+        assert_eq!(fw.build_request_body(&req_with(&[]), false, true)["moderation"], json!(false));
+        assert!(fw
+            .build_request_body(&req_with(&[("disable_gemini_safety", "false")]), false, true)
+            .get("moderation")
+            .is_none());
+    }
+
+    fn request(model: &str) -> CompletionRequest {
+        CompletionRequest {
+            model: model.into(),
+            system_prompt: "Rules".into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "Text".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gemini_include_thoughts_follows_the_setting() {
+        let a = GeminiNativeAdapter {
+            manifest: builtin("gemini"),
+            client: shared_http_client(),
+        };
+        let mut req = request("gemini-2.5-flash");
+        req.thinking_budget = Some(1024);
+        let body = a.build_request_body(&req);
+        assert_eq!(body["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
+        req.provider_settings
+            .insert("gemini_include_thoughts".into(), "0".into());
+        let body = a.build_request_body(&req);
+        assert_eq!(body["generationConfig"]["thinkingConfig"]["includeThoughts"], false);
+    }
+
+    #[test]
+    fn anthropic_force_adaptive_uses_adaptive_thinking_for_every_claude() {
+        let a = AnthropicNativeAdapter {
+            manifest: builtin("anthropic"),
+            client: shared_http_client(),
+        };
+        let mut req = request("claude-sonnet-4-5");
+        req.thinking_budget = Some(10_000);
+        req.reasoning_effort = Some("ultra".into());
+        let body = a.build_request_body(&req, false, true);
+        assert_eq!(body["thinking"]["type"], "enabled");
+        req.provider_settings
+            .insert("anthropic_force_adaptive".into(), "1".into());
+        let body = a.build_request_body(&req, false, true);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "high");
+    }
+
+    #[test]
+    fn deepseek_responses_body_matches_glossarion() {
+        let a = OpenAiCompatibleAdapter {
+            manifest: builtin("deepseek"),
+            client: shared_http_client(),
+        };
+        let mut req = request("deepseek-v4-pro");
+        req.max_tokens = Some(4000);
+        req.reasoning_effort = Some("medium".into());
+        let body = a.build_responses_body(&req);
+        assert_eq!(body["instructions"], "Rules");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(body["max_output_tokens"], 4000);
+        assert_eq!(body["reasoning"]["effort"], "low");
     }
 }

@@ -1,5 +1,7 @@
+mod console_echo;
 mod extras;
 mod parity;
+mod payload_images;
 mod relations_view;
 mod runtime_deps;
 mod sdlxliff_review;
@@ -17,6 +19,8 @@ use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 /// Call first thing in `main`: PDF imports run in a worker process (pdf-extract panics on malformed files).
 pub use glossarion_core::pdf_book::run_pdf_worker_if_requested;
+/// "Show CMD": echo the run log to standard output while the console window is shown.
+pub use console_echo::set_console_echo;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db, LogQuery};
 use glossarion_core::epub::{
@@ -187,7 +191,7 @@ impl AppState {
                 }
             }
         }
-        let glossary = GlossaryStore::new(db.clone());
+        let glossary = GlossaryStore::new(db.clone()).with_logs_dir(paths.logs_dir.clone());
         let progress = ProgressStore::new(db.clone());
         let providers = Arc::new(Mutex::new(ProviderRegistry::load(&paths.providers_dir)?));
         let jobs = JobEngine::new(
@@ -330,6 +334,7 @@ pub async fn start_server(
     let state = AppState::open(data_dir, token)?;
     let app = build_router(state.clone());
     let listener = TcpListener::bind(bind_addr).await?;
+    console_echo::start(state.bus.clone());
     extras::start_background(state);
     let local_addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
@@ -530,6 +535,7 @@ fn format_model_id(p: &ProviderManifest, raw: &str) -> String {
 fn apply_provider_settings(st: &AppState) {
     if let Ok(all) = st.config.get_all() {
         glossarion_providers::provider_settings::apply(&all);
+        glossarion_providers::http_settings::apply(&all);
     }
 }
 
@@ -547,6 +553,63 @@ fn resolve_provider_key(st: &AppState, provider_id: &str) -> String {
         return String::new();
     }
     glossarion_translator::dispatch::resolve_api_key_for_provider(&st.config, provider_id)
+}
+
+/// `merge_saved_model_options` plus the picker filter: the saved order first (saved entries are
+/// never tombstoned), then new catalog models that are not removed (case-insensitive); with
+/// `hide_unpolled` only polled models stay. The active model is always kept.
+pub(crate) fn apply_model_list_settings(
+    models: Vec<Value>,
+    saved: Option<Vec<String>>,
+    removed: &[String],
+    hide_unpolled: bool,
+    active: &str,
+) -> Vec<Value> {
+    use std::collections::{HashMap, HashSet};
+    let id_of = |m: &Value| m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let removed: HashSet<String> = removed.iter().map(|s| s.trim().to_lowercase()).collect();
+    let mut by_key: HashMap<String, Value> = HashMap::new();
+    let mut catalog_order = Vec::new();
+    for m in models {
+        let key = id_of(&m).to_lowercase();
+        if !by_key.contains_key(&key) {
+            catalog_order.push(key.clone());
+            by_key.insert(key, m);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in saved.unwrap_or_default() {
+        let key = id.to_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        out.push(by_key.remove(&key).unwrap_or_else(|| {
+            json!({ "id": id, "provider": "custom", "polled": false, "custom": true })
+        }));
+    }
+    for key in catalog_order {
+        if seen.contains(&key) || removed.contains(&key) {
+            continue;
+        }
+        if let Some(m) = by_key.remove(&key) {
+            seen.insert(key);
+            out.push(m);
+        }
+    }
+    let active_key = active.trim().to_lowercase();
+    if hide_unpolled {
+        out.retain(|m| {
+            m.get("polled").and_then(|v| v.as_bool()).unwrap_or(false)
+                || id_of(m).to_lowercase() == active_key
+        });
+    }
+    if !active_key.is_empty() && !out.iter().any(|m| id_of(m).to_lowercase() == active_key) {
+        if let Some(m) = by_key.remove(&active_key) {
+            out.push(m);
+        }
+    }
+    out
 }
 
 pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> Value {
@@ -734,6 +797,26 @@ pub(crate) fn build_models_view(st: &AppState, poll_summary: Option<String>) -> 
             }
         }
     }
+
+    // The Model Manager's saved order (custom_model_list), its deletion tombstones
+    // (model_manager_removed_models) and "Hide unpolled models", as Glossarion's picker uses them.
+    let str_list = |key: &str| -> Option<Vec<String>> {
+        st.config.get(key).ok().flatten().and_then(|v| {
+            v.as_array().map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+        })
+    };
+    let models = apply_model_list_settings(
+        models,
+        str_list("custom_model_list"),
+        &str_list("model_manager_removed_models").unwrap_or_default(),
+        st.config.get_bool_any(&["model_manager_hide_unpolled_models"], false),
+        &active,
+    );
 
     let (active_provider, needs_key, has_key) = if active.is_empty() {
         (String::new(), false, false)
@@ -1616,6 +1699,39 @@ fn make_chapter_row(
     }
 }
 
+/// The extensions Glossarion's Select Folder picks up (`browse_folder`).
+const FOLDER_IMPORT_EXTENSIONS: &[&str] = &[
+    "epub", "zip", "cbz", "pdf", "html", "htm", "xhtml", "txt", "json", "csv", "md", "sdlxliff",
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "mp4", "exe",
+];
+
+/// The supported files of a dropped / picked folder, sorted: its own files, or with `deep_scan` ("include
+/// subfolders") every file below it, as Glossarion's Select Folder lists them.
+fn folder_import_files(dir: &Path, deep_scan: bool) -> Vec<String> {
+    fn supported(p: &Path) -> bool {
+        let ext = glossarion_core::book_formats::ext_of(p);
+        FOLDER_IMPORT_EXTENSIONS.contains(&ext.as_str())
+            || glossarion_core::subtitle_formats::SUBTITLE_EXTENSIONS.contains(&ext.as_str())
+    }
+    fn walk(dir: &Path, deep: bool, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if deep {
+                    walk(&p, deep, out);
+                }
+            } else if p.is_file() && supported(&p) {
+                out.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, deep_scan, &mut files);
+    files.sort();
+    files
+}
+
 async fn import_library(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1630,7 +1746,21 @@ async fn import_library(
     let mut selected_path: Option<String> = None;
     let now = Utc::now().timestamp();
 
-    let mut all_paths = body.paths;
+    // A folder brings in its supported files (with its subfolders when `deep_scan` is on).
+    let deep_scan = st.config.get_bool_any(&["deep_scan"], false);
+    let mut all_paths = Vec::with_capacity(body.paths.len());
+    for raw in body.paths {
+        let dir = Path::new(&raw);
+        if dir.is_dir() {
+            let found = folder_import_files(dir, deep_scan);
+            if found.is_empty() {
+                errors.push(format!("No supported files found in: {raw}"));
+            }
+            all_paths.extend(found);
+        } else {
+            all_paths.push(raw);
+        }
+    }
     // Materialize browser drag-and-drop base64 uploads into `<library_dir>/imports/`
     if !body.files.is_empty() {
         let imports_dir = st.paths.library_dir.join("imports");
@@ -1727,9 +1857,15 @@ async fn import_library(
                         errors.push(e.to_string());
                         continue;
                     }
+                    // `retain_source_extension`: outputs keep the source file names
+                    let retain_names = st.config.get_bool_any(&["retain_source_extension"], false);
+                    let mut used_names = std::collections::HashSet::new();
                     for ch in &meta.spine {
                         let key = format!("{}", ch.spine_index + 1);
-                        let safe_out = sanitize_chapter_filename(ch.spine_index, &ch.title);
+                        let safe_out = retain_names
+                            .then(|| glossarion_core::epub::retained_chapter_filename(&ch.href, &mut used_names))
+                            .flatten()
+                            .unwrap_or_else(|| sanitize_chapter_filename(ch.spine_index, &ch.title));
                         let _ = st.progress.upsert_chapter(&make_chapter_row(
                             book_id.clone(),
                             key,
@@ -2087,6 +2223,9 @@ async fn epub_preview(
                 .collect()
         })
         .unwrap_or_default();
+    let reader = reader_settings_json(&st.config);
+    // "Use the Book's Own Table of Contents": the chapter list shows the book's TOC labels.
+    let native_toc = reader["native_toc"].as_bool().unwrap_or(false);
     let mut chapters_json = Vec::new();
     let mut active_html = String::new();
     let mut active_source_mode = "original";
@@ -2114,7 +2253,9 @@ async fn epub_preview(
             } else {
                 ch.title.clone()
             };
-            let display_title = if source_pref != "original" {
+            let display_title = if native_toc && !epub_title.trim().is_empty() {
+                epub_title.to_string()
+            } else if source_pref != "original" {
                 let stem = glossarion_translator::headers::normalize_output_stem(
                     if !ch.output_file.is_empty() {
                         &ch.output_file
@@ -2203,9 +2344,42 @@ async fn epub_preview(
         "html": active_html,
         "source_mode": active_source_mode,
         "has_translation": active_has_translation,
+        "reader": reader,
         "valid": true,
     }))
     .into_response()
+}
+
+/// The EPUB reader's saved look (Glossarion's reader: `epub_reader_font_size` in pt,
+/// `epub_reader_line_spacing`, `epub_reader_theme` = index into its six colour themes,
+/// `epub_reader_layout`, `epub_reader_native_toc`).
+pub fn reader_settings_json(cfg: &ConfigStore) -> Value {
+    // (name, background, text, heading, link): `epub_library._READER_THEMES`
+    const THEMES: [(&str, &str, &str, &str, &str); 6] = [
+        ("Dark", "#1e1e1e", "#d4d4d4", "#c8c8f0", "#6c9bd2"),
+        ("Light", "#faf9f6", "#2c2c2c", "#333333", "#1a73e8"),
+        ("Sepia", "#f4ecd8", "#5b4636", "#3e2c1c", "#8b5e3c"),
+        ("Midnight", "#0d1117", "#c9d1d9", "#58a6ff", "#58a6ff"),
+        ("Forest", "#1a2e1a", "#c8d8c8", "#7ec87e", "#5dbd5d"),
+        ("Rose", "#2e1a2e", "#e0c8e0", "#d89ad8", "#c074c0"),
+    ];
+    let s = glossarion_translator::tsettings::Settings::new(cfg);
+    let theme_index = s.int("epub_reader_theme", 0);
+    let theme_index = if (0..THEMES.len() as i64).contains(&theme_index) { theme_index as usize } else { 0 };
+    let (name, bg, fg, heading, link) = THEMES[theme_index];
+    let layout = s.string("epub_reader_layout", "single_page");
+    let layout = if matches!(layout.as_str(), "scroll" | "single_page" | "double_page" | "all_scroll") {
+        layout
+    } else {
+        "single_page".to_string()
+    };
+    json!({
+        "font_size_pt": s.int("epub_reader_font_size", 12).clamp(8, 32),
+        "line_spacing": s.float("epub_reader_line_spacing", 1.6).clamp(1.0, 3.0),
+        "theme": { "index": theme_index, "name": name, "bg": bg, "fg": fg, "heading": heading, "link": link },
+        "layout": layout,
+        "native_toc": s.boolean("epub_reader_native_toc", false),
+    })
 }
 
 async fn epub_asset(
@@ -2466,10 +2640,31 @@ async fn patch_glossary_entry(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
+    let old_translation = st
+        .glossary
+        .list(&book_id)
+        .ok()
+        .and_then(|terms| terms.into_iter().find(|t| t.id == entry_id))
+        .map(|t| t.translation);
     match st.glossary.update(entry_id, &body.fields) {
         Ok(()) => {
             if let Some(ref dir) = out_dir {
                 let _ = st.glossary.export_book_files(&book_id, dir);
+                // "Update output files on save": the changed translated name in the book's files too
+                let new_translation = body.fields.get("translation").and_then(|v| v.as_str());
+                if let (Some(old), Some(new)) = (old_translation, new_translation) {
+                    if glossarion_core::glossary_output::update_html_on_save(&st.config) {
+                        let (files, repl) = glossarion_core::glossary_output::update_output_files(
+                            dir,
+                            &[(old.trim().to_string(), new.trim().to_string())],
+                        );
+                        if files > 0 {
+                            tracing::info!(
+                                "Updated {files} files with translated-name changes ({repl} replacements)."
+                            );
+                        }
+                    }
+                }
             }
             record_glossary_history(&st, &book_id, out_dir.as_deref(), "editor_save", false, "");
             let total = st.glossary.list(&book_id).map(|v| v.len()).unwrap_or(0);
@@ -2514,6 +2709,12 @@ async fn delete_glossary_entries(
     for r in &body.refs {
         if let Some(parsed) = parse_entry_id(None, Some(r)) {
             all_ids.push(parsed);
+        }
+    }
+    if let Some(ref dir) = out_dir {
+        if !all_ids.is_empty() {
+            let op = format!("before_delete_{}", all_ids.len());
+            let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, &op);
         }
     }
     let _ = st.glossary.delete_many(&all_ids);
@@ -2571,6 +2772,9 @@ async fn replace_glossary_entries(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
+    if let Some(ref dir) = out_dir {
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_save");
+    }
     match st.glossary.bulk_replace(
         &book_id,
         &body.find,
@@ -2623,6 +2827,9 @@ async fn reset_glossary(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
+    if let (Some(dir), false) = (out_dir.as_deref(), body.progress_only) {
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_clean");
+    }
     match st
         .glossary
         .clear_book_glossary(&book_id, out_dir.as_deref(), body.progress_only)
@@ -2667,6 +2874,9 @@ async fn deduplicate_glossary(
         &body.path
     };
     let (book_id, name, out_dir) = resolve_glossary_target(&st, raw_ref);
+    if let Some(ref dir) = out_dir {
+        let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.config, dir, "before_remove_dupes");
+    }
     let removed = st.glossary.deduplicate(&book_id).unwrap_or(0);
     if let Some(ref dir) = out_dir {
         let _ = st.glossary.export_book_files(&book_id, dir);
@@ -3319,6 +3529,7 @@ async fn submit_job(
             st.jobs.submit_compile_epub(target, pdf_after_epub)
         }
         "metadata" => st.jobs.submit_metadata_job(target),
+        "interactive_images" => st.jobs.submit_interactive_images_job(target),
         "translate_headers" => {
             let force = body
                 .params
@@ -3614,7 +3825,71 @@ async fn handle_ws(socket: WebSocket, st: AppState, after_seq: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reader_settings_follow_the_epub_reader_keys() {
+        let cfg = super::ConfigStore::new(super::Db::open_in_memory().unwrap());
+        let d = super::reader_settings_json(&cfg);
+        assert_eq!(d["font_size_pt"], 12);
+        assert_eq!(d["theme"]["name"], "Dark");
+        assert_eq!(d["layout"], "single_page");
+        assert_eq!(d["native_toc"], false);
+        let mut up = serde_json::Map::new();
+        up.insert("epub_reader_font_size".into(), serde_json::json!(40));
+        up.insert("epub_reader_line_spacing".into(), serde_json::json!(2.2));
+        up.insert("epub_reader_theme".into(), serde_json::json!(2));
+        up.insert("epub_reader_layout".into(), serde_json::json!("all_scroll"));
+        up.insert("epub_reader_native_toc".into(), serde_json::json!(true));
+        cfg.patch(&up).unwrap();
+        let r = super::reader_settings_json(&cfg);
+        assert_eq!(r["font_size_pt"], 32);
+        assert_eq!(r["line_spacing"], 2.2);
+        assert_eq!(r["theme"]["bg"], "#f4ecd8");
+        assert_eq!(r["layout"], "all_scroll");
+        assert_eq!(r["native_toc"], true);
+    }
+
     use super::*;
+
+    #[test]
+    fn folder_import_lists_supported_files_and_subfolders_with_deep_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("b.epub"), b"x").unwrap();
+        std::fs::write(root.join("a.srt"), b"x").unwrap();
+        std::fs::write(root.join("notes.docx"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("c.txt"), b"x").unwrap();
+        let names = |files: Vec<String>| -> Vec<String> {
+            files
+                .iter()
+                .map(|f| Path::new(f).file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(folder_import_files(root, false)), vec!["a.srt", "b.epub"]);
+        let deep = folder_import_files(root, true);
+        assert_eq!(deep.len(), 3);
+        assert!(names(deep).contains(&"c.txt".to_string()));
+    }
+    #[test]
+    fn model_list_keeps_saved_order_tombstones_and_hides_unpolled() {
+        let m = |id: &str, polled: bool| json!({ "id": id, "provider": "x", "polled": polled, "custom": false });
+        let catalog = vec![m("a", true), m("b", false), m("c", true), m("Gone", true)];
+        let ids = |v: &[Value]| v.iter().map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let out = apply_model_list_settings(catalog.clone(), None, &["gone".into()], false, "");
+        assert_eq!(ids(&out), ["a", "b", "c"]);
+        let out = apply_model_list_settings(
+            catalog.clone(),
+            Some(vec!["c".into(), "mine".into()]),
+            &[],
+            false,
+            "",
+        );
+        assert_eq!(ids(&out), ["c", "mine", "a", "b", "Gone"]);
+        let out = apply_model_list_settings(catalog.clone(), None, &[], true, "b");
+        assert_eq!(ids(&out), ["a", "b", "c", "Gone"]);
+        let out = apply_model_list_settings(catalog, None, &["gone".into()], true, "");
+        assert_eq!(ids(&out), ["a", "c"]);
+    }
 
     #[test]
     fn epub_asset_names_stay_inside_the_book_folder() {

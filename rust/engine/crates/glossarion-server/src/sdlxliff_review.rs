@@ -339,7 +339,58 @@ struct RowCtx {
     diff: glossarion_qa::QaDiffData,
 }
 
+/// "Manual editing (Chapters ⋯)" (`retranslation_manual_editing`, off by default): Not Translated
+/// chapters can be translated by hand in the review; their HTML output is created when a target row is
+/// first edited (PySide6's source-only manual sidecars).
+const MANUAL_EDITING_KEY: &str = "retranslation_manual_editing";
+
+fn manual_editing_enabled(cfg: &ConfigStore) -> bool {
+    cfg.get_bool_any(&[MANUAL_EDITING_KEY], false)
+}
+
+/// The output file a manually edited chapter gets: its progress entry's output file, else
+/// `chapter_NNNN.html`.
+fn manual_output_path(output_folder: &str, output_file: &str, spine_index: i64) -> PathBuf {
+    let name = output_file.trim();
+    if name.is_empty() {
+        return Path::new(output_folder).join(format!("chapter_{:04}.html", spine_index + 1));
+    }
+    let p = Path::new(name);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(output_folder).join(p)
+    }
+}
+
+/// The source chapter's HTML (the progress entry's source file, or its document in the source EPUB).
+fn source_chapter_html(source_path: &str, source_href: &str) -> Option<String> {
+    let direct = Path::new(source_href);
+    if !source_href.is_empty() && direct.is_file() {
+        return std::fs::read_to_string(direct).ok();
+    }
+    let epub = Path::new(source_path);
+    if epub.is_file() {
+        return glossarion_core::epub::read_epub_chapter_html(epub, source_href).ok();
+    }
+    None
+}
+
+/// Create the HTML output of a manually edited chapter from the source chapter's markup, so the
+/// edited row can be written into it (the rows not edited yet keep the source text).
+fn create_manual_output(path: &Path, source_html: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, source_html).map_err(|e| e.to_string())
+}
+
 fn row_ctx(st: &AppState, folder: &str, piece_index: usize) -> Result<RowCtx, String> {
+    row_ctx_for(st, folder, piece_index, false)
+}
+
+/// `create`: the request writes a target row, so a manually edited chapter's output is created now.
+fn row_ctx_for(st: &AppState, folder: &str, piece_index: usize, create: bool) -> Result<RowCtx, String> {
     let book = st
         .db
         .get_book(folder)
@@ -353,8 +404,24 @@ fn row_ctx(st: &AppState, folder: &str, piece_index: usize) -> Result<RowCtx, St
     let ch = chapters
         .get(piece_index)
         .ok_or_else(|| "Piece not found".to_string())?;
-    let path = resolve_chapter_file(st, folder, &ch.key)
-        .ok_or_else(|| "Chapter translation file not found".to_string())?;
+    let path = match resolve_chapter_file(st, folder, &ch.key) {
+        Some(p) => p,
+        None if manual_editing_enabled(&st.config) => {
+            let p = manual_output_path(&book.output_folder, &ch.output_file, ch.spine_index);
+            if create && !p.is_file() {
+                let src = source_chapter_html(&book.source_path, &ch.source_href)
+                    .ok_or_else(|| "Source chapter not found".to_string())?;
+                create_manual_output(&p, &src)?;
+            }
+            p
+        }
+        None => {
+            return Err(
+                "Chapter translation file not found (turn on Manual editing to translate it by hand)"
+                    .to_string(),
+            )
+        }
+    };
     let diff = build_qa_diff(st, folder, &ch.key);
     let output_name = Path::new(&ch.output_file)
         .file_name()
@@ -503,7 +570,7 @@ async fn save_row(State(st): State<AppState>, headers: HeaderMap, Json(body): Js
     let text = body_str(&body, "text");
     let st2 = st.clone();
     let res = blocking(move || -> Result<String, String> {
-        let ctx = row_ctx(&st2, &folder, piece_index)?;
+        let ctx = row_ctx_for(&st2, &folder, piece_index, true)?;
         record_original(&st2, &ctx, row_index);
         apply_text(&ctx, row_index, &text)?;
         Ok(folder)
@@ -553,7 +620,10 @@ async fn mt_inject(State(st): State<AppState>, headers: HeaderMap, Json(body): J
     let row_index = body_usize(&body, "row_index");
     let st2 = st.clone();
     let res = blocking(move || -> Result<(String, String), String> {
-        let ctx = row_ctx(&st2, &folder, piece_index)?;
+        let has_preview = row_ctx(&st2, &folder, piece_index)
+            .map(|c| lookup_preview(&st2, &c, row_index).is_some())
+            .unwrap_or(false);
+        let ctx = row_ctx_for(&st2, &folder, piece_index, has_preview)?;
         let message = match lookup_preview(&st2, &ctx, row_index) {
             Some(preview) => {
                 record_original(&st2, &ctx, row_index);
@@ -1036,6 +1106,29 @@ mod tests {
         assert_eq!(parse_google(body).unwrap(), "Hello world");
         assert!(parse_google("[]").is_err());
         assert!(parse_google("not json").is_err());
+    }
+
+    #[test]
+    fn manual_editing_output_is_created_from_the_source_and_takes_the_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().to_string_lossy().into_owned();
+        assert_eq!(
+            manual_output_path(&out, "", 4),
+            tmp.path().join("chapter_0005.html")
+        );
+        let path = manual_output_path(&out, "response_005_ch5.html", 4);
+        assert_eq!(path, tmp.path().join("response_005_ch5.html"));
+
+        let src_file = tmp.path().join("src.xhtml");
+        let source = "<html><body><h1>第一章</h1><p>你好</p><p>世界</p></body></html>";
+        std::fs::write(&src_file, source).unwrap();
+        let src = source_chapter_html("", &src_file.to_string_lossy()).expect("source");
+        create_manual_output(&path, &src).unwrap();
+        glossarion_qa::apply_paragraph_fix_range(&path, 2, 2, "Hello").unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("<p>Hello</p>"));
+        assert!(written.contains("<h1>第一章</h1>"));
+        assert!(written.contains("<p>世界</p>"));
     }
 
     #[test]

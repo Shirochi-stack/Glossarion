@@ -8,10 +8,11 @@ import {
   SlidersHorizontal, Sparkles, Square, Target, Thermometer, Trash2, Wrench, XCircle,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { SelectDropdown, Toggle } from "../../components/controls";
+import { isWheelLocked, SelectDropdown, Toggle, useWheelSelect } from "../../components/controls";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
 import { pickGlossaryFile, revealPath } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
+import { configModel, DEFAULT_DELAY, DEFAULT_DELAY_MAX, DEFAULT_TEMPERATURE, postQaScanEnabled } from "../../lib/defaults";
 import { useWorkspace } from "../../state/workspace";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { Modal } from "../../components/Modal";
@@ -171,12 +172,14 @@ export function parseDelayRange(text: string): [number, number] | null {
   return [lo, Math.max(lo, hi)];
 }
 
-/** What the delay field shows for the stored `delay` / `delay_max`: "5" or "5-7" (default 3, fixed). */
+/** What the delay field shows for the stored `delay` / `delay_max`: "5" or "5-7". A config without a
+ * delay is a new user: PySide6's 3-7 range (settings_rules.delay_range_for). */
 export function formatDelayRange(low: unknown, high: unknown): string {
-  const n = Number(low ?? 3);
-  const lo = Number.isFinite(n) && n >= 0 ? n : 3;
-  const h = Number(high);
-  const hi = high !== "" && high != null && Number.isFinite(h) && h > lo ? h : lo;
+  const n = Number(low ?? DEFAULT_DELAY);
+  const lo = Number.isFinite(n) && n >= 0 ? n : DEFAULT_DELAY;
+  const max = low == null ? (high ?? DEFAULT_DELAY_MAX) : high;
+  const h = Number(max);
+  const hi = max !== "" && max != null && Number.isFinite(h) && h > lo ? h : lo;
   return hi > lo ? `${lo}-${hi}` : String(lo);
 }
 
@@ -315,12 +318,18 @@ export function TranslateWorkspace() {
   }, [books, activeBookPath]);
   const activeCoverUrl = api && activeBook?.cover_url ? api.assetUrl(activeBook.cover_url) : null;
 
-  const model = String(config.model ?? "gpt-4o");
+  const model = configModel(config);
+  // "Lock Mouse Wheel" off: the wheel over the Model cell steps through the model list (model_mousewheel_locked)
+  const modelItems = useWorkspace((s) => s.modelItems);
+  const modelIds = useMemo(() => modelItems.map((m) => m.id), [modelItems]);
+  const modelButtonRef = useRef<HTMLButtonElement>(null);
+  useWheelSelect(modelButtonRef, !isWheelLocked(config, "model_mousewheel_locked"), modelIds, model,
+    (id) => setValue("model", id), modelModalOpen);
   const contextMode = deriveContextMode(config);
   const contextMeta = CONTEXT_MODES.find((m) => m.value === contextMode) ?? CONTEXT_MODES[0];
   const isRollingSummary = contextMode === "rolling_summary_replace" || contextMode === "rolling_summary_append";
   const glossaryMode = String(config.auto_glossary_mode ?? "off");
-  const temp = Number(config.translation_temperature ?? 0.7);
+  const temp = Number(config.translation_temperature ?? DEFAULT_TEMPERATURE);
   const multipassEnabled = Boolean(config.multipass_mode ?? false);
   const multipassMode = String(config.multipass_refinement_mode ?? "full");
   const multipassMeta = MULTIPASS_MODES.find((m) => m.value === multipassMode) ?? MULTIPASS_MODES[0];
@@ -349,7 +358,9 @@ export function TranslateWorkspace() {
                 ? "QA Scanning"
                 : jobKind === "compile"
                   ? "Compiling Output"
-                  : "Translating";
+                  : jobKind === "interactive_images"
+                    ? "Interactive Images"
+                    : "Translating";
   const jobUnitLabel = isGlossaryRefineJob ? "Chunk" : jobKind === "metadata" ? "Step" : "Chapter";
 
   const jobMatchesActive =
@@ -733,6 +744,14 @@ export function TranslateWorkspace() {
                       <span>Translate Chapter Headers</span>
                       <span className="text-[11px] text-muted">Batch TOC</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => { setOpenPill(null); void runJob("interactive_images"); }}
+                      className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg hover:bg-card-hover"
+                    >
+                      <span>Interactive Images</span>
+                      <span className="text-[11px] text-muted">Pictures</span>
+                    </button>
                     <div className="my-1 border-t border-hairline" />
                     <button
                       type="button"
@@ -818,6 +837,7 @@ export function TranslateWorkspace() {
               const mb = formatModelBadge(model);
               return (
                 <button
+                  ref={modelButtonRef}
                   onClick={() => setModelModalOpen(true)}
                   title={model || "Select model"}
                   className={`${cellBtnCls(modelModalOpen)} rounded-l-[11px]`}
@@ -1104,6 +1124,7 @@ export function TranslateWorkspace() {
                   value={activeProfile}
                   onChange={(name) => void switchProfile(name)}
                   options={profiles.map((p) => ({ value: p, label: p }))}
+                  wheelSelect={!isWheelLocked(config, "profile_mousewheel_locked")}
                   className="w-48"
                 />
               )}
@@ -1165,8 +1186,18 @@ export function TranslateWorkspace() {
                 placeholder="New profile name (e.g. Xianxia_VN)…"
                 value={newProfileName}
                 onChange={(e) => setNewProfileName(e.target.value)}
+                /* Profile name autofill: completes existing profile names while typing (on by default). */
+                list={config.profile_name_autofill !== false ? "profile-name-autofill" : undefined}
+                autoComplete="off"
                 className="h-8 flex-1 rounded-[7px] border border-hairline bg-field px-3 text-[12.5px] outline-none focus:border-accent"
               />
+              {config.profile_name_autofill !== false && (
+                <datalist id="profile-name-autofill" data-testid="profile-name-autofill">
+                  {profiles.map((p) => (
+                    <option key={p} value={p} />
+                  ))}
+                </datalist>
+              )}
               <button type="submit" disabled={!newProfileName.trim()} className="h-8 rounded-[7px] bg-accent px-3 text-[12px] font-medium text-white disabled:opacity-40">
                 Create & Save
               </button>
@@ -1453,7 +1484,7 @@ export function TranslateWorkspace() {
                   onClick={() => setOpenPill(openPill === "run_opts" ? null : "run_opts")}
                   title="Quick pacing, chapter range, token limits & post-QA options"
                   className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 transition-colors ${
-                    String(config.chapter_range ?? "").trim() || Boolean(config.post_qa_scan)
+                    String(config.chapter_range ?? "").trim() || postQaScanEnabled(config)
                       ? "bg-accent-soft text-accent hover:ring-1 hover:ring-accent/45"
                       : "bg-[var(--hairline)] text-muted hover:text-fg"
                   }`}
@@ -1462,7 +1493,7 @@ export function TranslateWorkspace() {
                   <span>
                     {String(config.chapter_range ?? "").trim()
                       ? `Range: ${String(config.chapter_range).trim()}`
-                      : Boolean(config.post_qa_scan)
+                      : postQaScanEnabled(config)
                         ? "Run Options · Auto QA"
                         : "Run Options"}
                   </span>
@@ -1517,7 +1548,7 @@ export function TranslateWorkspace() {
                     <label className="flex items-center justify-between text-[12px] text-fg">
                       <span>Stream Tokens Live (SSE)</span>
                       <Toggle
-                        checked={Boolean(config.enable_streaming ?? true)}
+                        checked={Boolean(config.enable_streaming ?? false)}
                         label="Enable live token streaming"
                         onChange={(v) => setValue("enable_streaming", v)}
                       />
@@ -1541,7 +1572,7 @@ export function TranslateWorkspace() {
                     <label className="flex items-center justify-between text-[12px] text-fg">
                       <span>Post-Translation QA Scan</span>
                       <Toggle
-                        checked={Boolean(config.post_qa_scan ?? false)}
+                        checked={postQaScanEnabled(config)}
                         label="Auto-run QA scan after translation"
                         onChange={(v) => setValue("post_qa_scan", v)}
                       />
@@ -1549,7 +1580,7 @@ export function TranslateWorkspace() {
                     <label className="flex items-center justify-between text-[12px] text-fg">
                       <span>Auto-Compile Output</span>
                       <Toggle
-                        checked={Boolean(config.auto_compile_output ?? false)}
+                        checked={Boolean(config.auto_compile_output ?? true)}
                         label="Auto-compile EPUB/TXT/SRT when translation completes"
                         onChange={(v) => setValue("auto_compile_output", v)}
                       />

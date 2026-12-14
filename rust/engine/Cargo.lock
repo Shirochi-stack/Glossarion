@@ -642,6 +642,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "fancy-regex",
  "futures",
  "glossarion-core",
  "glossarion-providers",

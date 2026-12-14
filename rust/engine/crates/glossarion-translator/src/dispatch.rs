@@ -23,8 +23,11 @@ use tokio_util::sync::CancellationToken;
 // ---------------------------------------------------------------------------------------------
 
 /// Default delay of a config without `delay` (settings_rules.DEFAULT_DELAY, the `delay`
-/// default in the Settings screen); without `delay_max` it is fixed.
+/// default in the Settings screen).
 const DEFAULT_DELAY_SECS: f64 = 3.0;
+/// Range max of a config without `delay` (settings_rules.DEFAULT_DELAY_MAX): a new user waits
+/// 3-7 s, as in PySide6. A saved `delay` without `delay_max` is fixed.
+const DEFAULT_DELAY_MAX_SECS: f64 = 7.0;
 
 static STAGGER_STATE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
@@ -81,7 +84,7 @@ pub fn global_delay_range(cfg: &ConfigStore) -> (f64, f64) {
     let max_num = max_raw.as_ref().and_then(delay_number);
     match raw {
         None => {
-            let hi = max_num.unwrap_or(DEFAULT_DELAY_SECS);
+            let hi = max_num.unwrap_or(DEFAULT_DELAY_MAX_SECS);
             (DEFAULT_DELAY_SECS, hi.max(DEFAULT_DELAY_SECS))
         }
         Some(v) => {
@@ -279,6 +282,28 @@ pub fn provider_settings_from_config(
             out.insert("google_cloud_credentials".into(), v);
         }
     }
+    // Request-shaping settings the adapters read (Gemini safety, OpenRouter routing and encoding),
+    // with the Settings screen defaults.
+    let s = crate::tsettings::Settings::new(cfg);
+    for (key, default) in [("disable_gemini_safety", true), ("openrouter_accept_identity", false)] {
+        out.insert(key.to_string(), if s.boolean(key, default) { "1" } else { "0" }.to_string());
+    }
+    out.insert(
+        "gemini_safety_threshold".into(),
+        s.string("gemini_safety_threshold", "BLOCK_NONE"),
+    );
+    out.insert(
+        "openrouter_preferred_provider".into(),
+        s.string("openrouter_preferred_provider", "Auto"),
+    );
+    if let Some(Value::Object(map)) = s.value("gemini_safety_category_thresholds") {
+        if !map.is_empty() {
+            out.insert(
+                "gemini_safety_category_thresholds".into(),
+                Value::Object(map).to_string(),
+            );
+        }
+    }
     out
 }
 
@@ -447,7 +472,7 @@ pub fn build_context_rotators(
     context: KeyContext,
     default_model_spec: &str,
 ) -> ContextRotators {
-    let force_rot = cfg.get_bool_any(&["force_key_rotation"], false);
+    let force_rot = cfg.get_bool_any(&["force_key_rotation"], true);
     let rot_freq = cfg.get_u64_any(&["rotation_frequency"], 1).max(1) as usize;
     let mut next_id = 1i64;
 
@@ -521,7 +546,7 @@ pub fn build_context_rotators(
         }
     }
     // Optional main-key fallback if `use_main_key_fallback` is true and primary is a multi-key pool
-    if cfg.get_bool_any(&["use_main_key_fallback"], false) && primary_pool_name != "main" {
+    if cfg.get_bool_any(&["use_main_key_fallback"], true) && primary_pool_name != "main" {
         let (manifest_id, requires_key) = {
             let reg = providers.lock().unwrap();
             let (m, _) = reg.resolve_model(default_model_spec);
@@ -621,6 +646,79 @@ pub fn is_safety_finish_reason(fr: Option<&str>) -> bool {
     )
 }
 
+/// The answer checks Glossarion's `UnifiedClient` applies to every response, read from Settings with
+/// the Settings screen defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResponseChecks {
+    /// "Refusal Pattern Length Limit": only answers shorter than this are checked for refusal phrases.
+    pub refusal_length_limit: usize,
+    /// Off "Disable Empty Response = Safety Filter Check": an empty answer counts as a safety block.
+    pub empty_is_safety_block: bool,
+    /// "Unknown Finish as Prohibited": an answer without a finish reason counts as prohibited content.
+    pub missing_finish_is_prohibited: bool,
+    /// "Forced Truncation Seconds".
+    pub forced_truncation_seconds: i64,
+    /// "Mark Glossary Forced Truncation as Complete".
+    pub glossary_forced_truncation_complete: bool,
+}
+
+impl ResponseChecks {
+    pub fn load(cfg: &ConfigStore) -> Self {
+        let s = crate::tsettings::Settings::new(cfg);
+        let limit = s.int("refusal_pattern_length_limit", 1000);
+        Self {
+            refusal_length_limit: if limit <= 0 { 1000 } else { limit as usize },
+            empty_is_safety_block: !s.boolean("disable_empty_safety_heuristic", true),
+            missing_finish_is_prohibited: s.boolean("unknown_finish_as_prohibited", false),
+            forced_truncation_seconds: s.int("forced_truncation_seconds", 3).max(0),
+            glossary_forced_truncation_complete: s.boolean("mark_glossary_forced_truncation_complete", false),
+        }
+    }
+
+    /// The finish reason a response is blocked with, or `None` (Glossarion's `_detect_safety_filter`
+    /// order: a missing finish reason forced to `prohibited_content`, an explicit block, then the
+    /// empty-response heuristic, which skips truncation and error finish reasons).
+    pub fn blocked_finish_reason(&self, text: &str, finish_reason: Option<&str>) -> Option<String> {
+        let normalized = finish_reason.map(|f| f.trim().to_ascii_lowercase()).unwrap_or_default();
+        if self.missing_finish_is_prohibited && normalized.is_empty() {
+            return Some("prohibited_content".into());
+        }
+        if is_safety_finish_reason(finish_reason) {
+            return Some(finish_reason.unwrap_or("safety").to_string());
+        }
+        const NON_SAFETY: &[&str] = &[
+            "error",
+            "length",
+            "max_tokens",
+            "max_length",
+            "truncated",
+            "incomplete",
+            "stop_sequence_limit",
+            "malformed_function_call",
+            "other_error",
+            "unexpected_tool_call",
+        ];
+        if self.empty_is_safety_block && text.trim().is_empty() && !NON_SAFETY.contains(&normalized.as_str()) {
+            return Some(if normalized.is_empty() { "empty".into() } else { normalized });
+        }
+        None
+    }
+
+    /// Forced Truncation on a glossary request: with "Mark Glossary Forced Truncation as Complete" the
+    /// stopped answer ends with `stop` instead of counting as truncated.
+    pub fn complete_glossary_forced_truncation(&self, stage: &str, resp: &mut CompletionResponse) -> bool {
+        if self.glossary_forced_truncation_complete
+            && resp.forced_truncated
+            && stage.to_ascii_lowercase().contains("glossary")
+        {
+            resp.forced_truncated = false;
+            resp.finish_reason = Some("stop".into());
+            return true;
+        }
+        false
+    }
+}
+
 pub fn is_truncated_finish_reason(fr: Option<&str>) -> bool {
     let Some(raw) = fr else {
         return false;
@@ -637,6 +735,52 @@ pub fn parse_retry_after_secs(msg: &str) -> Option<u64> {
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     let secs = digits.parse::<u64>().ok()?;
     Some(secs.clamp(1, 300))
+}
+
+/// The wait a rate-limited server asked for (`retry_after=Ns` in the error), honoured up to
+/// `RETRY_AFTER_MAX_SECONDS` like Glossarion's `_server_retry_after`.
+pub fn server_retry_after_secs(msg: &str) -> Option<u64> {
+    let idx = msg.find("retry_after=")?;
+    let rest = &msg[idx + "retry_after=".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let secs = digits.parse::<u64>().ok()?;
+    Some(secs.clamp(1, glossarion_providers::http_settings::RETRY_AFTER_MAX_SECONDS))
+}
+
+/// "Use HTTP-only for OpenRouter/NVIDIA (Bypass SDK)": the provider requests that Glossarion then
+/// sends over its direct HTTP path instead of the OpenAI SDK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpOnlyRoute {
+    OpenRouter,
+    Nvidia,
+}
+
+pub fn http_only_route(enabled: bool, provider_id: &str) -> Option<HttpOnlyRoute> {
+    if !enabled {
+        return None;
+    }
+    match provider_id {
+        "openrouter" => Some(HttpOnlyRoute::OpenRouter),
+        "nvidia" => Some(HttpOnlyRoute::Nvidia),
+        _ => None,
+    }
+}
+
+/// The direct HTTP paths answer in one JSON response (no stream); NVIDIA's
+/// (`_send_nvidia_http`) sends only the model, messages, temperature and max_tokens.
+pub fn apply_http_only(req: &mut CompletionRequest, route: HttpOnlyRoute) {
+    req.stream = false;
+    if route == HttpOnlyRoute::Nvidia {
+        req.top_p = None;
+        req.top_k = None;
+        req.frequency_penalty = None;
+        req.presence_penalty = None;
+        req.stop_sequences = None;
+        req.logit_bias = None;
+        req.reasoning_effort = None;
+        req.thinking_budget = None;
+        req.extra_params = None;
+    }
 }
 
 /// Resolve provider-appropriate `(reasoning_effort, thinking_budget)` from `ConfigStore`,
@@ -777,6 +921,22 @@ pub struct DispatchContext<'a> {
     pub retry_truncated: bool,
 }
 
+/// A safety block or refusal: the error message plus the text the provider did return, which
+/// Save Prohibited Results writes to the chapter (`_failure_output_for_save`).
+#[derive(Debug, Clone)]
+pub struct BlockedResponse {
+    pub reason: String,
+    pub text: String,
+}
+
+impl std::fmt::Display for BlockedResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for BlockedResponse {}
+
 #[derive(Debug, Clone)]
 pub struct DispatchResult {
     pub response: CompletionResponse,
@@ -818,7 +978,15 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
     // project, AuthZA access mode).
     if let Ok(all) = ctx.config.get_all() {
         glossarion_providers::provider_settings::apply(&all);
+        // Settings > HTTP & Proxy: timeouts, pool, Retry-After policy, AuthND helpers, Tor.
+        glossarion_providers::http_settings::apply(&all);
     }
+    let http = glossarion_providers::http_settings::current();
+    let chunk_timeout = http.chunk_timeout();
+    let max_timeout_retries = http.timeout_retries();
+    let mut timeout_retries_used = 0usize;
+    // "Show Debug Buttons" is Glossarion's debug mode: extra retry and payload notices in the log.
+    let debug_mode = ctx.config.get_bool_any(&["show_debug_buttons"], false);
     let attempts = ctx.max_retries.max(1);
     let mut last_err = anyhow!("No attempts executed");
     let mut escalate_to_fallback = false;
@@ -828,15 +996,20 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
     let mut trunc_retries_used = 0usize;
     let max_trunc_retries = ctx
         .config
-        .get_u64_any(&["truncation_retry_attempts"], 1)
+        .get_u64_any(&["truncation_retry_attempts"], 3)
         .clamp(0, 3) as usize;
     let enable_streaming =
-        ctx.allow_streaming && ctx.config.get_bool_any(&["enable_streaming"], true);
-    let stream_thinking_logs = ctx.config.get_bool_any(&["stream_thinking_logs"], true);
+        ctx.allow_streaming && ctx.config.get_bool_any(&["enable_streaming"], false);
+    let stream_thinking_logs = ctx.config.get_bool_any(&["stream_thinking_logs"], false);
     let save_payloads = ctx
         .config
         .get_bool_any(&["debug_payload_logging", "save_payloads"], false);
-    let disable_refusal_checks = ctx.config.get_bool_any(&["disable_refusal_checks"], false);
+    let disable_refusal_checks = ctx.config.get_bool_any(&["disable_refusal_checks"], true);
+    let mut response_checks = ResponseChecks::load(ctx.config);
+    // "Treat Missing Finish Reason as Prohibited" (`missing_finish_as_prohibited`) is the same
+    // switch as `unknown_finish_as_prohibited`.
+    response_checks.missing_finish_is_prohibited |=
+        crate::request_settings::missing_finish_is_prohibited(ctx.config, None);
     let custom_refusal_patterns: Vec<String> = ctx
         .config
         .get("refusal_patterns")
@@ -850,12 +1023,20 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         })
         .unwrap_or_default();
 
-    let total_budget_attempts = attempts + ctx.rotators.fallback.len() + max_trunc_retries + 2;
+    // Fallback Key Shuffle: a fallback key still inside its own API call delay is skipped for the
+    // next one; when every key was skipped the dispatcher waits as usual.
+    let fallback_shuffle = ctx.config.get_bool_any(&["fallback_key_shuffle"], false);
+    let mut shuffled_ids: HashSet<i64> = HashSet::new();
+    let mut shuffle_exhausted = false;
+
+    let total_budget_attempts =
+        attempts + ctx.rotators.fallback.len() * 2 + max_trunc_retries + max_timeout_retries + 2;
 
     for attempt in 0..total_budget_attempts {
         if ctx.cancel.is_cancelled() {
             return Err(anyhow!("Cancelled"));
         }
+        let fallback_skip: HashSet<i64> = tried_fallback_ids.union(&shuffled_ids).copied().collect();
 
         // Select pool & entry
         let (pool_tag, is_fallback, is_trunc, chosen_entry): (&str, bool, bool, KeyPoolEntry) =
@@ -882,9 +1063,15 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 match ctx
                     .rotators
                     .fallback
-                    .pick_for(Some(ctx.rotators.context), &tried_fallback_ids)
+                    .pick_for(Some(ctx.rotators.context), &fallback_skip)
                 {
                     PoolPick::Ready(e) => ("fallback", true, false, e),
+                    PoolPick::Empty if !shuffled_ids.is_empty() => {
+                        // every fallback key was on its delay: wait for one as usual
+                        shuffled_ids.clear();
+                        shuffle_exhausted = true;
+                        continue;
+                    }
                     PoolPick::AllCoolingDown { wait_secs, soonest } => {
                         let w = wait_secs.min(60);
                         if let Some(eb) = ctx.bus {
@@ -922,7 +1109,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                         if let PoolPick::Ready(fb) = ctx
                             .rotators
                             .fallback
-                            .pick_for(Some(ctx.rotators.context), &tried_fallback_ids)
+                            .pick_for(Some(ctx.rotators.context), &fallback_skip)
                         {
                             ("fallback", true, false, fb)
                         } else {
@@ -952,7 +1139,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                         if let PoolPick::Ready(fb) = ctx
                             .rotators
                             .fallback
-                            .pick_for(Some(ctx.rotators.context), &tried_fallback_ids)
+                            .pick_for(Some(ctx.rotators.context), &fallback_skip)
                         {
                             ("fallback", true, false, fb)
                         } else {
@@ -975,9 +1162,56 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             }
         }
 
+        // Fallback Key Shuffle: skip a fallback key whose own delay has not passed yet.
+        let shuffle_this_key =
+            is_fallback && fallback_shuffle && !shuffle_exhausted && chosen_entry.api_call_delay_ms > 0;
+        if shuffle_this_key {
+            let own_delay = Duration::from_millis(chosen_entry.api_call_delay_ms);
+            if let Some(left) = crate::request_settings::fallback_key_busy(
+                &chosen_entry.api_key,
+                &chosen_entry.model,
+                own_delay,
+            ) {
+                shuffled_ids.insert(chosen_entry.id);
+                if let Some(eb) = ctx.bus {
+                    eb.log_stage(
+                        ctx.job_id,
+                        ctx.book_id,
+                        "api",
+                        "info",
+                        "fallback_shuffle",
+                        format!(
+                            "⏩ [{}] {} on cooldown ({:.1}s left) — shuffling to next key",
+                            ctx.tag,
+                            chosen_entry.name,
+                            left.as_secs_f64()
+                        ),
+                        None,
+                    );
+                }
+                continue;
+            }
+        }
+        shuffle_exhausted = false;
+
+        // Threading Delay (`thread_submission_delay`): parallel calls start at least this far
+        // apart.
+        let submit_wait = crate::request_settings::reserve_submission_slot(
+            crate::request_settings::thread_submission_delay(ctx.config),
+        );
+        if !submit_wait.is_zero() {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
+                _ = tokio::time::sleep(submit_wait) => {}
+            }
+        }
+
         // API call delay: a key's own delay wins over the global `delay` setting. The guard
-        // marks the end of this call for the next one's wait when it goes out of scope.
-        let delay_range = if chosen_entry.api_call_delay_ms > 0 {
+        // marks the end of this call for the next one's wait when it goes out of scope. A
+        // shuffled fallback key already claimed its own slot above.
+        let delay_range = if shuffle_this_key {
+            (0.0, 0.0)
+        } else if chosen_entry.api_call_delay_ms > 0 {
             let lo = chosen_entry.api_call_delay_ms as f64 / 1000.0;
             let hi = (chosen_entry.api_call_delay_max_ms as f64 / 1000.0).max(lo);
             (lo, hi)
@@ -987,7 +1221,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         let _pacing = wait_api_call_turn(&ctx, delay_range).await?;
 
         // Resolve manifest + model cleanly for THIS key (cross-provider safe!)
-        let (manifest, model_id) = {
+        let (mut manifest, mut model_id) = {
             let reg = ctx.providers.lock().unwrap();
             reg.resolve_for_key(
                 &chosen_entry.provider,
@@ -995,6 +1229,27 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 ctx.default_model_spec,
             )
         };
+        // Custom prefixes, Force Native Anthropic, the Anthropic base URL and the Gemini
+        // endpoints (request_settings::route_request).
+        let route = {
+            let spec = if chosen_entry.model.trim().is_empty() {
+                ctx.default_model_spec
+            } else {
+                chosen_entry.model.as_str()
+            };
+            crate::request_settings::route_request(
+                ctx.config,
+                spec,
+                &mut manifest,
+                &mut model_id,
+                &chosen_entry.custom_endpoint,
+            )
+        };
+        if let (Some(note), Some(eb)) = (route.note.as_ref(), ctx.bus) {
+            if crate::script_ban::log_once(note) {
+                eb.log_stage(ctx.job_id, ctx.book_id, ctx.stage, "info", "route", format!("🔀 {note}"), None);
+            }
+        }
         if !ctx.base_req.images.is_empty()
             && matches!(
                 manifest.adapter,
@@ -1014,11 +1269,17 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         req.api_key = chosen_entry.api_key.clone();
         // NanoGPT-style providers drop long non-streaming requests: they always stream.
         req.stream = (enable_streaming && manifest.supports_streaming) || manifest.force_stream;
+        let http_only = http_only_route(http.openrouter_use_http_only, &manifest.id);
         req.enable_repetition_watch = ctx.config.get_bool_any(
             &["forced_truncation_enabled", "enable_repetition_watch"],
-            true,
+            false,
         );
         req.provider_settings = provider_settings_from_config(ctx.config);
+        // Forced Truncation: how long the same text may repeat before the stream is stopped.
+        req.provider_settings.insert(
+            "forced_truncation_seconds".into(),
+            response_checks.forced_truncation_seconds.to_string(),
+        );
 
         if !chosen_entry.custom_endpoint.trim().is_empty() {
             req.base_url_override = Some(chosen_entry.custom_endpoint.trim().to_string());
@@ -1032,6 +1293,9 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             {
                 req.base_url_override = Some(url);
             }
+        }
+        if let Some(over) = route.base_url_override.clone() {
+            req.base_url_override = over;
         }
         // Resolve thinking/reasoning params for the ACTUAL chosen key's provider (handles
         // cross-provider key pools, fallback keys, metadata, glossary, refinement, etc.)
@@ -1052,7 +1316,14 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     false,
                 ));
         if !stage_thinking_disabled {
-            let (resolved_eff, resolved_bud) = resolve_thinking_params(ctx.config, &manifest.id);
+            // Book title, metadata and TOC requests think a little (Lightweight thinking level)
+            // when their "skip thinking" switch is on.
+            let (resolved_eff, resolved_bud) =
+                if crate::request_settings::lightweight_context(ctx.config, ctx.stage, ctx.tag).is_some() {
+                    crate::request_settings::lightweight_thinking(ctx.config, &manifest.id, &model_id)
+                } else {
+                    resolve_thinking_params(ctx.config, &manifest.id)
+                };
             req.reasoning_effort = resolved_eff;
             req.thinking_budget = resolved_bud;
         }
@@ -1086,28 +1357,41 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         }
 
         // Apply Anti-Duplicate sampling parameters (`frequency_penalty`, `presence_penalty`,
-        // `repetition_penalty`) from Settings, honoring glossary-specific overrides on glossary stage.
+        // `repetition_penalty`) from Settings. The glossary stage reads only the Glossary tab's own
+        // values (`_get_anti_duplicate_env` reads GLOSSARY_<KEY> with no translation fallback).
         let anti_dup_enabled = if ctx.stage == "glossary" {
-            ctx.config.get_bool_any(
-                &["glossary_enable_anti_duplicate", "enable_anti_duplicate"],
-                false,
-            )
+            ctx.config.get_bool_any(&["glossary_enable_anti_duplicate"], false)
         } else {
             ctx.config.get_bool_any(&["enable_anti_duplicate"], false)
         };
+        if anti_dup_enabled && ctx.stage == "glossary" {
+            // The Glossary Manager's own Top-P / Top-K / Min-P
+            let glossary_base_url = req
+                .base_url_override
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&manifest.base_url)
+                .to_string();
+            crate::glossary_settings::apply_glossary_sampling(
+                ctx.config,
+                &manifest.id,
+                &glossary_base_url,
+                &mut req,
+            );
+        }
         if anti_dup_enabled {
             let fp_keys: &[&str] = if ctx.stage == "glossary" {
-                &["glossary_frequency_penalty", "frequency_penalty"]
+                &["glossary_frequency_penalty"]
             } else {
                 &["frequency_penalty"]
             };
             let pp_keys: &[&str] = if ctx.stage == "glossary" {
-                &["glossary_presence_penalty", "presence_penalty"]
+                &["glossary_presence_penalty"]
             } else {
                 &["presence_penalty"]
             };
             let rp_keys: &[&str] = if ctx.stage == "glossary" {
-                &["glossary_repetition_penalty", "repetition_penalty"]
+                &["glossary_repetition_penalty"]
             } else {
                 &["repetition_penalty"]
             };
@@ -1141,6 +1425,63 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             let tk = ctx.config.get_u64_any(&["top_k"], 0);
             if tk > 0 {
                 req.top_k = Some(tk as u32);
+            }
+        }
+
+        // Request settings PySide6 applies to every call (request_settings.rs).
+        {
+            use crate::request_settings as rs;
+            if rs::temperature_disabled(ctx.config) {
+                req.temperature = None;
+            }
+            let effective_base = req
+                .base_url_override
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| manifest.effective_base_url());
+            let custom_endpoint = manifest.adapter == AdapterKind::OpenaiCompatible
+                && req
+                    .base_url_override
+                    .as_deref()
+                    .map(|u| !u.trim().is_empty() && u.trim_end_matches('/') != manifest.base_url.trim_end_matches('/'))
+                    .unwrap_or(false);
+            let own_server = rs::is_own_server(&manifest.id, custom_endpoint, &effective_base);
+            if manifest.adapter == AdapterKind::OpenaiCompatible {
+                if let Some(min_p) = rs::min_p_for(ctx.config, ctx.stage, &manifest.id, own_server) {
+                    let extra = req.extra_params.get_or_insert_with(serde_json::Map::new);
+                    if !extra.contains_key("min_p") {
+                        extra.insert("min_p".into(), json!(min_p));
+                    }
+                }
+            }
+            let key_sets_tier = req
+                .extra_params
+                .as_ref()
+                .map(|m| m.contains_key("service_tier") || m.contains_key("serviceTier"))
+                .unwrap_or(false);
+            if !key_sets_tier {
+                if let Some((field, tier)) =
+                    rs::service_tier_for(ctx.config, &manifest.id, manifest.adapter, &model_id)
+                {
+                    req.extra_params
+                        .get_or_insert_with(serde_json::Map::new)
+                        .insert(field.into(), json!(tier));
+                }
+            }
+            // Read by the adapters (CompletionRequest::setting).
+            let include_thoughts =
+                stream_thinking_logs || ctx.config.get_bool_any(&["enable_thoughts"], true);
+            req.provider_settings.insert(
+                "gemini_include_thoughts".into(),
+                if include_thoughts { "1" } else { "0" }.into(),
+            );
+            if ctx.config.get_bool_any(&["anthropic_force_adaptive"], false) {
+                req.provider_settings
+                    .insert("anthropic_force_adaptive".into(), "1".into());
+            }
+            if ctx.config.get_bool_any(&["deepseek_use_responses_api"], false) {
+                req.provider_settings
+                    .insert("deepseek_use_responses_api".into(), "1".into());
             }
         }
 
@@ -1191,6 +1532,15 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             guard_source = source_text;
         }
 
+        // System Prompt to User (`_merge_system_into_user`), after the script ban read the source.
+        if ctx.config.get_bool_any(&["system_prompt_to_user"], false) {
+            crate::request_settings::merge_system_into_user(&mut req);
+        }
+
+        if let Some(route) = http_only {
+            apply_http_only(&mut req, route);
+        }
+
         let key_label = if is_fallback {
             format!("fallback:{}", chosen_entry.name)
         } else if is_trunc {
@@ -1198,6 +1548,10 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         } else {
             format!("{pool_tag}:{}", chosen_entry.name)
         };
+
+        // Streamed tokens in batch mode follow Allow Streaming Logs During Batch Mode (and the
+        // forced-stream sign-in routes their own switch).
+        let stream_logs_on = crate::request_settings::stream_logs_allowed(ctx.config, &manifest.id);
 
         // Verbose dispatch log
         let ep_hint = req
@@ -1275,7 +1629,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     "endpoint": req.base_url_override.as_deref().unwrap_or(&manifest.base_url),
                 })),
             );
-            if req.stream {
+            if req.stream && stream_logs_on {
                 eb.emit_stream_delta(ctx.job_id, ctx.chapter_key, "content", "", true);
             }
         }
@@ -1289,7 +1643,7 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             let bid = ctx.book_id.to_string();
             let stg = ctx.stage.to_string();
             let ckey = ctx.chapter_key.to_string();
-            let emit_tokens = req.stream;
+            let emit_tokens = req.stream && stream_logs_on;
             let send_think = stream_thinking_logs;
             Arc::new(move |delta: StreamDelta| match delta {
                 StreamDelta::Content(s) => {
@@ -1316,11 +1670,28 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
             Duration::from_secs(90),
         );
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // "Timeout After" with "Auto-retry Slow Processing" on: the whole request may take that
+        // long, then it is abandoned and sent again (Timeout Attempts).
+        let request_deadline = async move {
+            match chunk_timeout {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(request_deadline);
+        let mut request_timed_out = false;
 
         let res = loop {
             tokio::select! {
                 _ = ctx.cancel.cancelled() => break Err(anyhow!("Cancelled")),
                 r = &mut fut => break r,
+                _ = &mut request_deadline => {
+                    request_timed_out = true;
+                    break Err(anyhow!(
+                        "API call timed out after {} seconds",
+                        chunk_timeout.map(|d| d.as_secs()).unwrap_or(0)
+                    ));
+                }
                 _ = heartbeat.tick() => {
                     if let Some(eb) = ctx.bus {
                         let secs = call_t0.elapsed().as_secs();
@@ -1361,47 +1732,83 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                     }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 };
-                eb.record_payload(
-                    ctx.stage,
-                    ctx.tag,
-                    &json!({
-                        "stage": ctx.stage,
-                        "tag": ctx.tag,
-                        "provider": manifest.id,
-                        "model": model_id,
-                        "key": key_label,
-                        "elapsed_secs": elapsed,
-                        "system_prompt": req.system_prompt,
-                        "messages": req.messages,
-                        "response": resp_val,
-                    }),
-                );
+                let mut record = json!({
+                    "stage": ctx.stage,
+                    "tag": ctx.tag,
+                    "provider": manifest.id,
+                    "model": model_id,
+                    "key": key_label,
+                    "elapsed_secs": elapsed,
+                    "system_prompt": req.system_prompt,
+                    "messages": req.messages,
+                    "response": resp_val,
+                    "anti_duplicate": crate::request_settings::anti_duplicate_snapshot(ctx.config, ctx.stage, &req),
+                });
+                if !req.images.is_empty() {
+                    // The request's inline images, as sent (the payload summary can decode them).
+                    record["images"] = json!(req
+                        .images
+                        .iter()
+                        .map(|img| json!({ "mime": img.mime, "data_b64": img.data_b64 }))
+                        .collect::<Vec<_>>());
+                }
+                let saved = eb.record_payload(ctx.stage, ctx.tag, &record);
+                if debug_mode {
+                    if let Some(path) = saved {
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            ctx.stage,
+                            "info",
+                            "payload_saved",
+                            format!("📁 Saved payload: {}", path.display()),
+                            None,
+                        );
+                    }
+                }
             }
         }
 
         match res {
-            Ok(resp) => {
+            Ok(mut resp) => {
+                // Forced Truncation of a glossary request may count as complete (Settings).
+                if response_checks.complete_glossary_forced_truncation(ctx.stage, &mut resp) {
+                    if let Some(eb) = ctx.bus {
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            ctx.stage,
+                            "info",
+                            "forced_truncation_complete",
+                            format!("✂️ [{}] Forced Truncation: this glossary request counts as complete", ctx.tag),
+                            None,
+                        );
+                    }
+                }
                 // 1. Check safety block or AI refusal -> escalate to fallback pool!
-                let safety_block = is_safety_finish_reason(resp.finish_reason.as_deref());
+                let blocked_finish =
+                    response_checks.blocked_finish_reason(&resp.text, resp.finish_reason.as_deref());
+                let safety_block = blocked_finish.is_some();
                 let refusal_hit = if ctx.check_refusals && !disable_refusal_checks {
-                    detect_refusal(&resp.text, &custom_refusal_patterns, 1000)
+                    detect_refusal(&resp.text, &custom_refusal_patterns, response_checks.refusal_length_limit)
                 } else {
                     None
                 };
 
                 if safety_block || refusal_hit.is_some() {
-                    let reason = if safety_block {
-                        format!(
-                            "Provider blocked output (finish_reason={})",
-                            resp.finish_reason.as_deref().unwrap_or("safety")
-                        )
+                    let reason = if let Some(fr) = blocked_finish.as_deref() {
+                        format!("Provider blocked output (finish_reason={fr})")
                     } else {
                         format!(
                             "AI safety refusal detected (matched '{}')",
                             refusal_hit.unwrap_or_default()
                         )
                     };
-                    last_err = anyhow!("{reason}");
+                    // Keeps the blocked text for Save Prohibited Results (runner.rs).
+                    last_err = anyhow::Error::new(BlockedResponse {
+                        reason: reason.clone(),
+                        text: resp.text.clone(),
+                    });
                     if is_fallback {
                         tried_fallback_ids.insert(chosen_entry.id);
                     }
@@ -1594,6 +2001,43 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 if ctx.cancel.is_cancelled() {
                     return Err(anyhow!("Cancelled"));
                 }
+                if request_timed_out {
+                    // Glossarion's timeout retries: their own budget (Timeout Attempts), the same
+                    // key again after the usual API call delay.
+                    if timeout_retries_used < max_timeout_retries {
+                        timeout_retries_used += 1;
+                        if let Some(eb) = ctx.bus {
+                            eb.log_stage(
+                                ctx.job_id,
+                                ctx.book_id,
+                                ctx.stage,
+                                "warn",
+                                "timeout_retry",
+                                format!(
+                                    "⚠️ [{}] {msg}, retrying ({timeout_retries_used}/{max_timeout_retries})...",
+                                    ctx.tag
+                                ),
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(eb) = ctx.bus {
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            ctx.stage,
+                            "error",
+                            "timeout_retry",
+                            format!(
+                                "❌ [{}] Max timeout retries ({max_timeout_retries}) reached - marking chunk as failed",
+                                ctx.tag
+                            ),
+                            None,
+                        );
+                    }
+                    return Err(last_err);
+                }
                 if is_fallback {
                     ctx.rotators.fallback.record_error(chosen_entry.id, &msg);
                     tried_fallback_ids.insert(chosen_entry.id);
@@ -1644,7 +2088,13 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 }
 
                 let rate_limited = is_rate_limit_error(&msg);
-                let retry_after = parse_retry_after_secs(&msg);
+                // "Respect Provider Wait Time (Retry-After)" / "Ignore provider wait time": without
+                // it a 429 uses the key cooldown and the local backoff.
+                let retry_after = if http.respect_retry_after_enabled() {
+                    server_retry_after_secs(&msg)
+                } else {
+                    None
+                };
                 let pool_has_multiple_keys = !is_fallback && ctx.rotators.primary.len() > 1;
 
                 // ONLY rate-limit (429/quota) errors cool down a key — NEVER cool down on a
@@ -1760,6 +2210,22 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                         ),
                         None,
                     );
+                    if debug_mode {
+                        eb.log_stage(
+                            ctx.job_id,
+                            ctx.book_id,
+                            "api",
+                            "info",
+                            "debug",
+                            format!(
+                                "    [DEBUG] HTTP retry attempt {}/{}, max_tokens in payload: {}",
+                                attempt + 2,
+                                attempts,
+                                req.max_tokens.map(|m| m.to_string()).unwrap_or_else(|| "None".into())
+                            ),
+                            None,
+                        );
+                    }
                 }
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => return Err(anyhow!("Cancelled")),
@@ -1774,6 +2240,87 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn checks_cfg(entries: &[(&str, Value)]) -> ConfigStore {
+        let cfg = ConfigStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
+        let mut map = serde_json::Map::new();
+        for (k, v) in entries {
+            map.insert((*k).to_string(), v.clone());
+        }
+        cfg.patch(&map).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn response_checks_follow_the_settings_like_unified_api_client() {
+        // defaults: empty-response heuristic off, missing finish reason allowed, 1000-char refusal limit
+        let d = ResponseChecks::load(&checks_cfg(&[]));
+        assert_eq!(d.refusal_length_limit, 1000);
+        assert_eq!(d.forced_truncation_seconds, 3);
+        assert_eq!(d.blocked_finish_reason("", None), None);
+        assert_eq!(d.blocked_finish_reason("text", Some("content_filter")).as_deref(), Some("content_filter"));
+
+        let on = ResponseChecks::load(&checks_cfg(&[
+            ("disable_empty_safety_heuristic", json!(false)),
+            ("unknown_finish_as_prohibited", json!(true)),
+            ("refusal_pattern_length_limit", json!(0)),
+            ("forced_truncation_seconds", json!(8)),
+        ]));
+        assert_eq!(on.refusal_length_limit, 1000);
+        assert_eq!(on.forced_truncation_seconds, 8);
+        assert_eq!(on.blocked_finish_reason("translated", None).as_deref(), Some("prohibited_content"));
+        assert_eq!(on.blocked_finish_reason("translated", Some("stop")), None);
+        assert_eq!(on.blocked_finish_reason("  ", Some("stop")).as_deref(), Some("stop"));
+        // an empty answer cut by the token limit is a truncation, not a safety block
+        assert_eq!(on.blocked_finish_reason("", Some("length")), None);
+    }
+
+    #[test]
+    fn glossary_forced_truncation_can_count_as_complete() {
+        let mut resp = CompletionResponse {
+            text: "a".into(),
+            forced_truncated: true,
+            finish_reason: Some("length".into()),
+            ..Default::default()
+        };
+        let off = ResponseChecks::load(&checks_cfg(&[]));
+        assert!(!off.complete_glossary_forced_truncation("glossary", &mut resp));
+        let on = ResponseChecks::load(&checks_cfg(&[("mark_glossary_forced_truncation_complete", json!(true))]));
+        assert!(!on.complete_glossary_forced_truncation("translate", &mut resp));
+        assert!(on.complete_glossary_forced_truncation("glossary", &mut resp));
+        assert!(!resp.forced_truncated);
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn respected_retry_after_waits_up_to_an_hour() {
+        assert_eq!(server_retry_after_secs("HTTP 429 (retry_after=12s): slow down"), Some(12));
+        assert_eq!(server_retry_after_secs("HTTP 429 (retry_after=86400s)"), Some(3600));
+        assert_eq!(server_retry_after_secs("HTTP 429 rate limit"), None);
+    }
+
+    #[test]
+    fn http_only_sends_openrouter_and_nvidia_without_a_stream() {
+        assert_eq!(http_only_route(false, "openrouter"), None);
+        assert_eq!(http_only_route(true, "openai"), None);
+        let mut req = CompletionRequest {
+            stream: true,
+            temperature: Some(0.3),
+            max_tokens: Some(1000),
+            top_p: Some(0.9),
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let mut openrouter = req.clone();
+        apply_http_only(&mut openrouter, http_only_route(true, "openrouter").unwrap());
+        assert!(!openrouter.stream);
+        assert_eq!(openrouter.top_p, Some(0.9));
+        assert_eq!(openrouter.reasoning_effort.as_deref(), Some("high"));
+        apply_http_only(&mut req, http_only_route(true, "nvidia").unwrap());
+        assert!(!req.stream);
+        assert_eq!((req.temperature, req.max_tokens), (Some(0.3), Some(1000)));
+        assert_eq!((req.top_p, req.reasoning_effort), (None, None));
+    }
 
     #[test]
     fn served_model_spec_follows_an_authgem_swap_only() {
@@ -1816,8 +2363,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = Db::open(&tmp.path().join("cfg.db")).unwrap();
         let cfg = ConfigStore::new(db);
-        // a new user: the Settings screen's default, fixed
-        assert_eq!(global_delay_range(&cfg), (3.0, 3.0));
+        // a new user: PySide6's default range (settings_rules.delay_range_for: 3-7)
+        assert_eq!(global_delay_range(&cfg), (3.0, 7.0));
         let mut up = Map::new();
         up.insert("delay".into(), json!(0.5));
         cfg.patch(&up).unwrap();

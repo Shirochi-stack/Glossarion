@@ -594,6 +594,8 @@ async fn add_custom_model(
     }
     let mut updates = Map::new();
     updates.insert("custom_models".into(), Value::Array(custom));
+    // An explicit re-add clears the model's deletion tombstone and joins the saved order.
+    model_list_edit(&st, model, false, &mut updates);
     if select {
         updates.insert("model".into(), Value::String(model.to_string()));
     }
@@ -623,6 +625,8 @@ async fn remove_model(
     custom.retain(|v| v.as_str() != Some(model));
     let mut updates = Map::new();
     updates.insert("custom_models".into(), Value::Array(custom));
+    // Removing a catalog model tombstones it so later polls do not bring it back.
+    model_list_edit(&st, model, true, &mut updates);
     let _ = st.config.patch(&updates);
     build_models_response(&st)
 }
@@ -631,11 +635,49 @@ async fn restore_models(State(st): State<AppState>, headers: HeaderMap) -> Respo
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
+    // Restore removed models: the deletion tombstones are cleared.
+    let mut updates = Map::new();
+    updates.insert("model_manager_removed_models".into(), Value::Array(Vec::new()));
+    let _ = st.config.patch(&updates);
     build_models_response(&st)
 }
 
 fn build_models_response(st: &AppState) -> Response {
     Json(crate::build_models_view(st, None)).into_response()
+}
+
+/// The Model Manager lists of Glossarion for one add (`remove = false`) or removal:
+/// `model_manager_removed_models` (case-insensitive tombstones) and the saved order
+/// `custom_model_list` (only edited when the user has one).
+fn model_list_edit(st: &AppState, model: &str, remove: bool, updates: &mut Map<String, Value>) {
+    let model = model.trim();
+    if model.is_empty() {
+        return;
+    }
+    let key = model.to_lowercase();
+    let list = |k: &str| -> Option<Vec<Value>> {
+        st.config.get(k).ok().flatten().and_then(|v| v.as_array().cloned())
+    };
+    let same = |v: &Value| v.as_str().is_some_and(|s| s.trim().to_lowercase() == key);
+    let mut removed = list("model_manager_removed_models").unwrap_or_default();
+    let had_tombstone = removed.iter().any(|v| same(v));
+    removed.retain(|v| !same(v));
+    if remove {
+        removed.push(Value::String(model.to_string()));
+    }
+    if remove || had_tombstone {
+        updates.insert("model_manager_removed_models".into(), Value::Array(removed));
+    }
+    if let Some(mut saved) = list("custom_model_list") {
+        let present = saved.iter().any(|v| same(v));
+        if remove && present {
+            saved.retain(|v| !same(v));
+            updates.insert("custom_model_list".into(), Value::Array(saved));
+        } else if !remove && !present {
+            saved.push(Value::String(model.to_string()));
+            updates.insert("custom_model_list".into(), Value::Array(saved));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -790,7 +832,7 @@ async fn test_api_key(
     let default_model = st
         .config
         .get_str("model")
-        .unwrap_or_else(|| "gpt-4o".into());
+        .unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
 
     let (api_key, provider_hint, model_hint, endpoint_override) = if pool_id != "main" {
         if let Some(idx) = index {
@@ -1243,6 +1285,12 @@ pub(crate) fn build_qa_diff(
     build_qa_diff_with_opts(st, folder, chapter_key, false)
 }
 
+/// A .txt or .pdf source: the QA Scanner checks such books in text file mode.
+fn is_text_source(source_path: &str) -> bool {
+    let lc = source_path.to_ascii_lowercase();
+    lc.ends_with(".txt") || lc.ends_with(".pdf")
+}
+
 fn build_qa_diff_with_opts(
     st: &AppState,
     folder: &str,
@@ -1283,8 +1331,16 @@ fn build_qa_diff_with_opts(
     if terms.is_empty() {
         terms = st.glossary.list("global").unwrap_or_default();
     }
+    // the per-file checks follow the QA Scanner settings (qa_scanner_settings.*)
+    let mut checks =
+        glossarion_qa::file_checks::QaCheckSettings::from_lookup(&|k| st.config.get(k).ok().flatten());
+    if book.as_ref().is_some_and(|b| is_text_source(&b.source_path)) {
+        checks.text_file_mode = true;
+    }
     let opts = glossarion_qa::QaScanOptions {
         strict_terms,
+        checks: Some(glossarion_translator::runner::qa_check_settings(&st.config)),
+        file_checks: checks,
         ..Default::default()
     };
     glossarion_qa::analyze_chapter_diff(
@@ -1689,7 +1745,14 @@ pub(crate) async fn payloads_summary(State(st): State<AppState>, headers: Header
     let _ = std::fs::create_dir_all(&dir);
     let summary = dir.join("summary.html");
 
-    let mut entries: Vec<(String, u64, String)> = Vec::new();
+    // Payloads > "Decode Images": the requests' inline images go to details/images and show in
+    // their cards (about three quarters of their base64 size on disk). The previous summary's
+    // images are removed first.
+    let decode_images = st.config.get_bool_any(&["payload_summary_decode_images"], false);
+    let images_dir = dir.join("details").join("images");
+    let _ = std::fs::remove_dir_all(&images_dir);
+
+    let mut files: Vec<(String, u64, std::path::PathBuf)> = Vec::new();
     let mut total_bytes = 0u64;
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
@@ -1700,28 +1763,55 @@ pub(crate) async fn payloads_summary(State(st): State<AppState>, headers: Header
             }
             let size = e.metadata().map(|m| m.len()).unwrap_or(0);
             total_bytes += size;
-            let preview: String = std::fs::read_to_string(&p)
-                .unwrap_or_default()
-                .chars()
-                .take(4000)
-                .collect();
-            entries.push((name, size, preview));
+            files.push((name, size, p));
         }
     }
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut entries: Vec<(String, u64, String, Vec<String>)> = Vec::new();
+    for (number, (name, size, path)) in files.into_iter().enumerate() {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let images = if decode_images {
+            serde_json::from_str::<Value>(&text)
+                .map(|data| {
+                    crate::payload_images::write_images(&data, &images_dir, number + 1, "details/images")
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let preview: String = text.chars().take(4000).collect();
+        entries.push((name, size, preview, images));
+    }
 
     let mut rows = String::new();
-    for (name, size, preview) in &entries {
+    for (name, size, preview, images) in &entries {
         let kb = (*size as f64) / 1024.0;
+        let pictures: String = images
+            .iter()
+            .enumerate()
+            .map(|(k, src)| {
+                format!(
+                    r#"<a href="{src}" target="_blank"><img src="{src}" loading="lazy" alt="image {n}"></a>"#,
+                    src = esc_html(src),
+                    n = k + 1
+                )
+            })
+            .collect();
+        let pictures = if pictures.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<div class="imgs">{pictures}</div>"#)
+        };
         rows.push_str(&format!(
             r#"<details class="card" data-search="{search}">
   <summary><strong class="mono">{name}</strong><span class="meta">{kb:.1} KB</span></summary>
-  <pre>{preview}</pre>
+  {pictures}<pre>{preview}</pre>
 </details>
 "#,
             search = esc_html(&name.to_lowercase()),
             name = esc_html(name),
             kb = kb,
+            pictures = pictures,
             preview = esc_html(preview),
         ));
     }
@@ -1755,6 +1845,8 @@ pub(crate) async fn payloads_summary(State(st): State<AppState>, headers: Header
   .mono {{ font-family:"JetBrains Mono",ui-monospace,monospace; font-size:12.5px; }}
   .meta {{ font-size:12px; color:var(--muted); }}
   pre {{ margin:0; padding:14px 16px; border-top:1px solid var(--line); font-family:"JetBrains Mono",ui-monospace,monospace; font-size:11.5px; overflow-x:auto; white-space:pre-wrap; word-break:break-word; max-height:420px; }}
+  .imgs {{ display:flex; flex-wrap:wrap; gap:8px; padding:12px 16px; border-top:1px solid var(--line); }}
+  .imgs img {{ max-width:320px; max-height:320px; border-radius:6px; border:1px solid var(--line); }}
   .empty {{ text-align:center; padding:44px 20px; color:var(--muted); background:var(--card); border:1px solid var(--line); border-radius:12px; font-size:13.5px; }}
 </style>
 </head>

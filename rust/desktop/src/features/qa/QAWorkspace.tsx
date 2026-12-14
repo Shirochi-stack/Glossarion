@@ -10,6 +10,7 @@ import { Modal } from "../../components/Modal";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { SdlxliffReviewModal } from "../progress/SdlxliffReviewModal";
+import { qaAutoSearchOutput, qaScanInputs, qaScanReady } from "./scanTarget";
 
 const SCAN_MODES = [
   {
@@ -123,6 +124,7 @@ export function QAWorkspace() {
   const [savingAlias, setSavingAlias] = useState(false);
   const [scanModalOpen, setScanModalOpen] = useState(false);
   const [selectedScanMode, setSelectedScanMode] = useState<string>("quick-scan");
+  const [manualScanFolder, setManualScanFolder] = useState("");
   const [sdlReviewKey, setSdlReviewKey] = useState<string | null>(null);
   const [retransNotice, setRetransNotice] = useState("");
   const rowRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -341,6 +343,8 @@ export function QAWorkspace() {
       force: true,
     });
   };
+
+  const autoSearchOutput = qaAutoSearchOutput(config as Record<string, unknown>);
 
   const quickSampleSize = Number(
     (config.qa_scanner_settings as Record<string, unknown> | undefined)?.quick_scan_sample_size ?? 1000,
@@ -1005,6 +1009,30 @@ export function QAWorkspace() {
             />
           </div>
 
+          {!autoSearchOutput && (
+            <label className="mt-4 flex items-center justify-between gap-3 rounded-[9px] border border-hairline bg-field px-3.5 py-2.5">
+              <div>
+                <div className="text-[12.5px] font-medium text-fg">Output folder to scan</div>
+                <div className="text-[11px] text-muted">Auto-search Output is off: pick the folder</div>
+              </div>
+              <select
+                aria-label="Output folder to scan"
+                value={manualScanFolder}
+                onChange={(e) => setManualScanFolder(e.target.value)}
+                className="h-8 max-w-[260px] rounded-[7px] border border-hairline bg-card px-2 text-[12.5px] text-fg outline-none focus:border-accent"
+              >
+                <option value="">Choose a folder...</option>
+                {books
+                  .filter((b) => b.output_folder)
+                  .map((b) => (
+                    <option key={b.output_folder} value={b.output_folder}>
+                      {b.output_folder}
+                    </option>
+                  ))}
+              </select>
+            </label>
+          )}
+
           <div className="mt-4 flex items-center justify-between gap-2 border-t border-hairline pt-4">
             <button
               type="button"
@@ -1027,11 +1055,11 @@ export function QAWorkspace() {
               </button>
               <button
                 type="button"
-                disabled={!activeBookPath || isScanning}
+                disabled={!qaScanReady(autoSearchOutput, activeBookPath, manualScanFolder) || isScanning}
                 onClick={() => {
                   setScanModalOpen(false);
                   void useSettings.getState().flushNow().then(() =>
-                    runJob("qa", undefined, { mode: selectedScanMode }),
+                    runJob("qa", qaScanInputs(autoSearchOutput, manualScanFolder), { mode: selectedScanMode }),
                   );
                 }}
                 className="flex items-center gap-1.5 rounded-[8px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40"

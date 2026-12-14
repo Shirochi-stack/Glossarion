@@ -1169,7 +1169,7 @@ async fn tts_synthesize(State(st): State<AppState>, headers: HeaderMap, Json(bod
         Ok(s) => s,
         Err(e) => return bad(e),
     };
-    let retries = st.config.get_u64_any(&["max_retries"], 3).clamp(1, 10) as u32;
+    let retries = st.config.get_u64_any(&["max_retries"], 7).clamp(1, 10) as u32;
     match tts::synthesize(
         &http_client(),
         &setup,

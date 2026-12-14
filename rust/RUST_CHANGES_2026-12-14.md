@@ -132,13 +132,11 @@ The full list is in `rust/KNOWN_GAPS.md`. The main ones:
   - request merging;
   - async batch for Gemini, Mistral and Groq;
   - the review generator;
-  - Interactive Images picture generation;
   - AI image review in QA;
-  - most per-check QA toggles;
   - autharena (registered, but answers "not available yet").
 - **Inputs:** scanned-PDF OCR, single images and `.mp4` aren't supported.
 - **Keys:** `ENC:` encrypted keys can't be imported. The key file lives beside the PySide6 install, so Rust can't decrypt them, and you re-enter them instead.
-- **Settings:** 486 of 919 settings still do nothing in Rust (down from 805).
+- **Settings:** after the settings PR (#375), 80 of 919 settings still do nothing in Rust (down from 486, and 805 before that): the unified glossary, fuzzy auto mapping, the Minimal smart filter, the gender tracker, the Glossary Name Check, chapter-number offsets, the review generator, image/video/audio output modes, AI image review and a few that PySide6 ignores too. 35 more are hidden, each with its reason (no PyTorch, worker processes or Qt in Rust, or PySide6 never reads them). 37 read settings still behave differently, mostly the 24 Python-only manga settings. The list is in `rust/KNOWN_GAPS.md` section 1.
 
 ---
 

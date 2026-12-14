@@ -6,6 +6,8 @@ import type {
   Api, SdlxliffMtSettings, SdlxliffMtSettingsPatch, SdlxliffPieceDetail, SdlxliffPieceSummary, SdlxliffReviewRow,
 } from "../../lib/api";
 import { revealPath } from "../../lib/platform";
+import { initialReviewView, twoColumnLayoutEnabled, TWO_COLUMN_LAYOUT_KEY } from "../../lib/reviewLayout";
+import { useSettings } from "../../state/settings";
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -351,7 +353,16 @@ export function SdlxliffReviewModal({
   const [pieces, setPieces] = useState<SdlxliffPieceSummary[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [piece, setPiece] = useState<SdlxliffPieceDetail | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>("cards");
+  // Opens in the layout PySide6 remembers: Compact (sdlxliff_two_column_layout on, the default) or Notepad
+  const settingsConfig = useSettings((st) => st.config);
+  const setSetting = useSettings((st) => st.setValue);
+  const [viewMode, setViewModeState] = useState<ViewMode>(() => initialReviewView(settingsConfig));
+  const setViewMode = (m: ViewMode) => {
+    setViewModeState(m);
+    if (m !== "cards" && (m === "compact") !== twoColumnLayoutEnabled(settingsConfig)) {
+      setSetting(TWO_COLUMN_LAYOUT_KEY, m === "compact");
+    }
+  };
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [chapterQuery, setChapterQuery] = useState("");
   const [maximized, setMaximized] = useState(false);

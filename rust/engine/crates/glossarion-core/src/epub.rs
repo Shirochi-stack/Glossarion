@@ -568,6 +568,23 @@ pub fn sanitize_chapter_filename(spine_index: usize, title_or_href: &str) -> Str
     }
 }
 
+/// `retain_source_extension`: the chapter's output keeps its source file name (no `response_` prefix,
+/// its own extension), as Glossarion's `should_retain_source_extension` names it. `None` when the name
+/// is unusable or an earlier chapter already took it (that chapter then gets the usual name).
+pub fn retained_chapter_filename(
+    href: &str,
+    used: &mut std::collections::HashSet<String>,
+) -> Option<String> {
+    let name = Path::new(&href.replace('\\', "/"))
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())?;
+    let bad = |c: char| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+    if name.trim().is_empty() || name.contains(bad) || !used.insert(name.to_lowercase()) {
+        return None;
+    }
+    Some(name)
+}
+
 /// Compute a stable SHA-256 hex digest for chapter content identity.
 pub fn compute_content_hash(content: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -581,6 +598,13 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[test]
+    fn retained_names_keep_the_source_file_name_once() {
+        let mut used = std::collections::HashSet::new();
+        assert_eq!(retained_chapter_filename("Text/Section0001.xhtml", &mut used).as_deref(), Some("Section0001.xhtml"));
+        assert_eq!(retained_chapter_filename("Other/section0001.XHTML", &mut used), None);
+        assert_eq!(retained_chapter_filename("", &mut used), None);
+    }
     #[test]
     fn parses_epub_metadata_and_spine_order() {
         let dir = tempfile::tempdir().unwrap();

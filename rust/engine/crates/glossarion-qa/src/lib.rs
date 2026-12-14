@@ -7,6 +7,9 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub mod ai_checks;
+pub mod cache;
+pub mod checks;
+pub mod file_checks;
 pub mod hunter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +104,7 @@ pub struct QaScanOptions {
     pub mode: QaScanMode,
     pub min_duplicate_words: usize,
     pub duplicate_overlap_threshold: f64,
+    /// `foreign_char_threshold`: a paragraph is flagged when it has MORE foreign characters.
     pub max_foreign_chars: usize,
     /// When `false` (default), glossary QA checks strict proper nouns (characters, locations,
     /// sects/organizations, titles) to keep alert precision high. When `true`, soft concepts,
@@ -112,6 +116,15 @@ pub struct QaScanOptions {
     pub ai_hunter: hunter::AiHunterConfig,
     /// Custom mode settings (qa_scanner_settings.custom_mode_settings.*).
     pub custom: hunter::CustomModeSettings,
+    /// The QA scanner's toggled checks (qa_scanner_settings.check_*). None (internal callers
+    /// such as refinement) keeps the built-in paragraph AI-artifact check and runs none of them.
+    pub checks: Option<checks::QaCheckSettings>,
+    /// The scan's performance caches (`qa_scanner_settings.cache_*`).
+    pub cache: cache::CacheConfig,
+    /// Per-file checks of the QA Scanner (qa_scanner_settings.*).
+    pub file_checks: file_checks::QaCheckSettings,
+    /// The optional AI thinking preamble check; `None` when it is off.
+    pub thinking_preamble: Option<ThinkingPreambleCheck>,
 }
 
 impl Default for QaScanOptions {
@@ -120,12 +133,65 @@ impl Default for QaScanOptions {
             mode: QaScanMode::Quick,
             min_duplicate_words: 300,
             duplicate_overlap_threshold: 0.78,
-            max_foreign_chars: 6,
+            // Internal callers keep flagging at 6 or more (count > 5).
+            max_foreign_chars: 5,
             strict_terms: false,
             quick_sample_size: 1000,
             ai_hunter: hunter::AiHunterConfig::default(),
             custom: hunter::CustomModeSettings::default(),
+            checks: None,
+            cache: cache::CacheConfig::default(),
+            file_checks: file_checks::QaCheckSettings::default(),
+            thinking_preamble: None,
         }
+    }
+}
+
+/// Glossarion's "AI thinking preamble" check (`qa_scanner_settings.check_ai_thinking_preamble`):
+/// phrases of leaked model reasoning searched in the first `sample_size` characters.
+#[derive(Debug, Clone)]
+pub struct ThinkingPreambleCheck {
+    pub patterns: Vec<String>,
+    pub are_regex: bool,
+    pub sample_size: usize,
+}
+
+/// `DEFAULT_AI_THINKING_PREAMBLE_PATTERNS` of the QA Scanner.
+pub const DEFAULT_THINKING_PREAMBLE_PATTERNS: &[&str] = &[
+    "The user wants a ",
+    "The user wants me to ",
+    "I need to translate",
+    "I need to analyze",
+    "I need to verify",
+    "Let me translate",
+    "Let me analyze",
+    "Let me verify",
+];
+
+impl ThinkingPreambleCheck {
+    /// The phrases found at the start of `text` (case-insensitive; invalid regexes are skipped,
+    /// as `detect_ai_artifacts` does).
+    pub fn hits(&self, text: &str) -> Vec<String> {
+        let zone: String = text.chars().take(self.sample_size.max(1)).collect();
+        let mut hits = Vec::new();
+        for pattern in &self.patterns {
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                continue;
+            }
+            let src = if self.are_regex {
+                pattern.to_string()
+            } else {
+                regex::escape(pattern)
+            };
+            let Ok(re) = regex::RegexBuilder::new(&src).case_insensitive(true).build() else {
+                continue;
+            };
+            if let Some(m) = re.find(&zone) {
+                hits.push(m.as_str().trim().chars().take(80).collect());
+            }
+        }
+        hits
     }
 }
 
@@ -254,17 +320,6 @@ pub fn split_paragraphs(raw: &str) -> Vec<String> {
         }
     }
     out
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x4E00..=0x9FFF
-            | 0x3400..=0x4DBF
-            | 0x3040..=0x309F
-            | 0x30A0..=0x30FF
-            | 0xAC00..=0xD7AF
-    )
 }
 
 fn is_character_category(cat: &str) -> bool {
@@ -879,43 +934,6 @@ fn align_paragraphs(
     rows
 }
 
-fn count_open_tag(html: &str, tag: &str) -> usize {
-    let bytes = html.as_bytes();
-    let needle = format!("<{tag}");
-    let nlen = needle.len();
-    let lc = html.to_ascii_lowercase();
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    while let Some(rel) = lc[pos..].find(&needle) {
-        let idx = pos + rel;
-        let next_idx = idx + nlen;
-        if let Some(&b) = bytes.get(next_idx) {
-            if b == b'>' || b.is_ascii_whitespace() {
-                count += 1;
-            }
-        }
-        pos = next_idx;
-    }
-    count
-}
-
-fn has_unbalanced_tags(html: &str) -> Option<&'static str> {
-    let lc = html.to_ascii_lowercase();
-    for (tag, close, label) in [
-        ("p", "</p>", "<p>"),
-        ("i", "</i>", "<i>"),
-        ("b", "</b>", "<b>"),
-        ("em", "</em>", "<em>"),
-    ] {
-        let o = count_open_tag(html, tag);
-        let c = lc.matches(close).count();
-        if o != c {
-            return Some(label);
-        }
-    }
-    None
-}
-
 /// Build a paragraph-by-paragraph diff and inline issue list for QA Studio.
 /// Uses banded DP alignment (`1:1`, `2:1`, `1:2`) + morphological/alias matching +
 /// tiered strictness + `±1` neighbor window suppression so LLM merges and natural
@@ -998,6 +1016,10 @@ pub fn analyze_chapter_diff(
     let mut paragraphs = Vec::with_capacity(aligned.len());
     let mut all_issues = Vec::new();
     let mut issue_seq = 0usize;
+    // Foreign-character filters (target language, excluded characters, emoticons, ruby text).
+    let foreign_filter = file_checks::ForeignFilter::new(&opts.file_checks);
+    let ruby_texts =
+        if foreign_filter.exclude_ruby { file_checks::ruby_texts(translated_html) } else { Vec::new() };
 
     for (r_idx, row) in aligned.iter().enumerate() {
         let src = row.source.clone();
@@ -1005,11 +1027,13 @@ pub fn analyze_chapter_diff(
         let para_num = r_idx + 1;
         let mut p_issues = Vec::new();
 
-        // 1. AI Artifacts / Refusals
+        // 1. AI Artifacts / Refusals. With the scanner's settings the AI artifact check is the
+        // Python one (`check_ai_artifacts`, step 6) instead.
         if matches!(
             opts.mode,
             QaScanMode::Quick | QaScanMode::Full | QaScanMode::AiHunter | QaScanMode::Custom
-        ) {
+        ) && opts.checks.is_none()
+        {
             if let Some(m) = ai_artifact_re().find(&tr) {
                 issue_seq += 1;
                 p_issues.push(QaIssue {
@@ -1027,10 +1051,14 @@ pub fn analyze_chapter_diff(
 
         // 2. Untranslated foreign / CJK characters
         if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom) {
-            let foreign: String = tr.chars().filter(|&c| is_cjk(c)).collect();
-            if foreign.chars().count() >= opts.max_foreign_chars {
+            let mut checked = tr.clone();
+            for ruby in &ruby_texts {
+                checked = checked.replace(ruby.as_str(), " ");
+            }
+            let (foreign_count, preview) = foreign_filter.foreign_chars(&checked);
+            // Flag only above the threshold, as Glossarion's `total_non_target > threshold`.
+            if foreign_count > opts.max_foreign_chars {
                 issue_seq += 1;
-                let preview: String = foreign.chars().take(16).collect();
                 p_issues.push(QaIssue {
                     id: format!("foreign-{issue_seq}"),
                     paragraph: para_num,
@@ -1170,76 +1198,36 @@ pub fn analyze_chapter_diff(
         });
     }
 
-    // 5. Document-level broken HTML tags, missing images, repetition loops & severe length truncation
-    if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom) {
-        if let Some(tag) = has_unbalanced_tags(translated_html) {
+    // 5. Per-file checks of the QA Scanner (qa_scanner_settings.*): LLM token issues, translation
+    // artifacts, images, punctuation, quotation marks, HTML structure, headers, word-count ratio,
+    // repetition and potential truncation.
+    if opts.mode != QaScanMode::GlossaryOnly {
+        for fi in file_checks::run_file_checks(
+            &opts.file_checks,
+            source_html,
+            translated_html,
+            trans_path,
+            opts.min_duplicate_words,
+        ) {
             issue_seq += 1;
-            let tag_issue = QaIssue {
-                id: format!("tag-{issue_seq}"),
+            let file_issue = QaIssue {
+                id: format!("file-{issue_seq}"),
                 paragraph: 1,
-                category: "tags".into(),
-                label: format!("Unbalanced {tag} tags"),
-                token: tag.to_string(),
+                category: fi.class.into(),
+                label: fi.code,
+                token: String::new(),
                 expected: String::new(),
                 severity: "high".into(),
-                reason: "Opening and closing HTML tags do not match".into(),
+                reason: "QA Scanner file check".into(),
             };
-            all_issues.push(tag_issue.clone());
+            all_issues.push(file_issue.clone());
             if let Some(first) = paragraphs.first_mut() {
-                first.issues.push(tag_issue);
+                first.issues.push(file_issue);
             }
         }
+    }
 
-        // 5b. Missing <img> tags vs source HTML
-        let img_re = Regex::new(r#"(?is)<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#).unwrap();
-        let src_img_count = img_re.captures_iter(source_html).count();
-        let tr_img_count = img_re.captures_iter(translated_html).count();
-        if src_img_count > tr_img_count {
-            issue_seq += 1;
-            let img_issue = QaIssue {
-                id: format!("img-{issue_seq}"),
-                paragraph: 1,
-                category: "missing_image".into(),
-                label: format!("Missing {} image(s)", src_img_count - tr_img_count),
-                token: format!("{tr_img_count}/{src_img_count} images"),
-                expected: format!("{src_img_count} images"),
-                severity: "high".into(),
-                reason: "Translated chapter has fewer <img> tags than source".into(),
-            };
-            all_issues.push(img_issue.clone());
-            if let Some(first) = paragraphs.first_mut() {
-                first.issues.push(img_issue);
-            }
-        }
-
-        // 5c. Degenerate repetition loop (same 30+ char paragraph repeated 3+ times)
-        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for p in &tr_paras {
-            let norm = p.trim().to_ascii_lowercase();
-            if norm.chars().count() >= 30 {
-                let c = counts.entry(norm.clone()).or_insert(0);
-                *c += 1;
-                if *c == 3 {
-                    issue_seq += 1;
-                    let rep_issue = QaIssue {
-                        id: format!("rep-{issue_seq}"),
-                        paragraph: 1,
-                        category: "repetition".into(),
-                        label: "Repetition loop detected".into(),
-                        token: p.chars().take(36).collect(),
-                        expected: String::new(),
-                        severity: "high".into(),
-                        reason: "Identical paragraph repeated 3 or more times".into(),
-                    };
-                    all_issues.push(rep_issue.clone());
-                    if let Some(first) = paragraphs.first_mut() {
-                        first.issues.push(rep_issue);
-                    }
-                    break;
-                }
-            }
-        }
-
+    if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full | QaScanMode::Custom) {
         // 5d. Chapter-level severe length truncation
         let src_total_chars: usize = src_paras.iter().map(|s| s.chars().count()).sum();
         let tr_total_chars: usize = tr_paras.iter().map(|s| s.chars().count()).sum();
@@ -1258,6 +1246,42 @@ pub fn analyze_chapter_diff(
             all_issues.push(trunc_issue.clone());
             if let Some(first) = paragraphs.first_mut() {
                 first.issues.push(trunc_issue);
+            }
+        }
+    }
+
+    // 6. The scanner's toggled checks (AI artifacts, encoding, glossary leakage, HTML structure,
+    // all text in one header, custom tags, link targets), reported on the chapter as a whole.
+    if let Some(check_settings) = opts.checks.as_ref() {
+        if opts.mode != QaScanMode::GlossaryOnly {
+            let lower_path = trans_path.to_ascii_lowercase();
+            let html_file = lower_path.is_empty()
+                || [".html", ".xhtml", ".htm"].iter().any(|e| lower_path.ends_with(e));
+            let source = (!source_html.trim().is_empty()).then_some(source_html);
+            for found in checks::chapter_check_issues(
+                translated_html,
+                source,
+                trans_path,
+                check_settings,
+                opts.mode == QaScanMode::Quick,
+                html_file,
+            ) {
+                issue_seq += 1;
+                let token = if found.example.is_empty() { found.text.clone() } else { found.example };
+                let doc_issue = QaIssue {
+                    id: format!("{}-{issue_seq}", found.class),
+                    paragraph: 1,
+                    category: found.class.to_string(),
+                    label: found.text,
+                    token,
+                    expected: String::new(),
+                    severity: found.severity.to_string(),
+                    reason: String::new(),
+                };
+                all_issues.push(doc_issue.clone());
+                if let Some(first) = paragraphs.first_mut() {
+                    first.issues.push(doc_issue);
+                }
             }
         }
     }
@@ -1306,6 +1330,8 @@ pub fn scan_chapters(
     glossary: &[GlossaryTerm],
     opts: &QaScanOptions,
 ) -> QaScanReport {
+    // `configure_qa_cache`: every scan starts with empty caches of the configured sizes.
+    cache::configure(&opts.cache);
     let mut reports: Vec<QaChapterReport> = std::thread::scope(|s| {
         let chunk_size = (inputs.len()
             / std::thread::available_parallelism()
@@ -1319,6 +1345,21 @@ pub fn scan_chapters(
                 chunk
                     .iter()
                     .map(|ch| {
+                        // min_file_length: files with less text are not scanned
+                        if opts.file_checks.min_file_length > 0
+                            && file_checks::text_length(&ch.translated_html) < opts.file_checks.min_file_length
+                        {
+                            return QaChapterReport {
+                                id: ch.id.clone(),
+                                title: ch.title.clone(),
+                                output_file: ch.output_file.clone(),
+                                qa_failed: false,
+                                issue_count: 0,
+                                issues: Vec::new(),
+                                issue_classes: Vec::new(),
+                                issue_previews: Vec::new(),
+                            };
+                        }
                         let diff = analyze_chapter_diff(
                             &ch.id,
                             &ch.output_file,
@@ -1336,7 +1377,9 @@ pub fn scan_chapters(
                             .iter()
                             .take(12)
                             .map(|i| {
-                                if i.expected.is_empty() {
+                                if i.token.is_empty() {
+                                    format!("¶{}: {}", i.paragraph, i.label)
+                                } else if i.expected.is_empty() {
                                     format!("¶{}: {} ({})", i.paragraph, i.label, i.token)
                                 } else {
                                     format!(
@@ -1367,20 +1410,50 @@ pub fn scan_chapters(
             .collect()
     });
 
+    if let Some(check) = opts.thinking_preamble.as_ref() {
+        for (rep, ch) in reports.iter_mut().zip(inputs) {
+            let text = split_paragraphs(&ch.translated_html).join("\n");
+            let hits = check.hits(&text);
+            if let Some(first) = hits.first() {
+                let first: String = first.chars().take(40).collect();
+                let msg = if hits.len() > 1 {
+                    format!("ai_thinking_preamble: '{first}' (+{} more)", hits.len() - 1)
+                } else {
+                    format!("ai_thinking_preamble: '{first}'")
+                };
+                push_chapter_issue(rep, "ai_thinking_preamble", msg);
+            }
+        }
+    }
+
     // Duplicate detection across consecutive chapters (or all pairs in Full mode)
     if matches!(opts.mode, QaScanMode::Quick | QaScanMode::Full)
         && inputs.len() >= 2
         && !(opts.mode == QaScanMode::Quick && opts.quick_sample_size == 0)
     {
-        let word_sets: Vec<(usize, HashSet<String>)> = inputs
+        let word_sets: Vec<(usize, std::sync::Arc<HashSet<String>>)> = inputs
             .iter()
             .map(|ch| {
+                if opts.file_checks.min_file_length > 0
+                    && file_checks::text_length(&ch.translated_html) < opts.file_checks.min_file_length
+                {
+                    return (0, std::sync::Arc::new(HashSet::new()));
+                }
                 let mut plain = split_paragraphs(&ch.translated_html).join(" ");
                 if opts.mode == QaScanMode::Quick && opts.quick_sample_size > 0 {
                     plain = plain.chars().take(opts.quick_sample_size as usize).collect();
                 }
                 let wc = plain.split_whitespace().count();
-                (wc, word_set(&plain))
+                let key = cache::key_of::<str>(&[&plain]);
+                let set = match cache::with(|c| c.content_hashes.get(key)) {
+                    Some(s) => s,
+                    None => {
+                        let s = std::sync::Arc::new(word_set(&plain));
+                        cache::with(|c| c.content_hashes.put(key, s.clone()));
+                        s
+                    }
+                };
+                (wc, set)
             })
             .collect();
 
@@ -1428,6 +1501,15 @@ pub fn scan_chapters(
         };
         let label = if opts.mode == QaScanMode::AiHunter { "AI Hunter" } else { "Custom scan" };
         for hit in hits {
+            if let Some(n) = hit.non_target_chars {
+                let msg = format!(
+                    "{label}: non-target language detected ({n} characters not in {}, threshold {})",
+                    opts.ai_hunter.resolved_target_language(),
+                    opts.ai_hunter.lang_threshold
+                );
+                push_chapter_issue(&mut reports[hit.index], "duplicate", msg);
+                continue;
+            }
             let msg = format!(
                 "Duplicate of {} ({label}: {:.0}% via {})",
                 inputs[hit.earlier].title,
@@ -1813,6 +1895,23 @@ mod tests {
     }
 
     #[test]
+    fn foreign_char_threshold_flags_only_above_it() {
+        // Three CJK characters: flagged when the threshold is below 3, as `total_non_target >
+        // threshold` in Glossarion.
+        let tr = "<p>He said 你好吗 to her.</p>";
+        let flagged = |max: usize| {
+            let opts = QaScanOptions { max_foreign_chars: max, ..QaScanOptions::default() };
+            analyze_chapter_diff("ch1", "ch1.html", "<p>x</p>", tr, &[], &opts)
+                .issues
+                .iter()
+                .any(|i| i.category == "untranslated")
+        };
+        assert!(flagged(0));
+        assert!(flagged(2));
+        assert!(!flagged(3));
+    }
+
+    #[test]
     fn applies_paragraph_fix_preserving_dom_markup() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ch1.html");
@@ -1831,11 +1930,57 @@ mod tests {
     fn detects_repetition_loop_and_missing_images() {
         let src = r#"<p>Hello</p><img src="a.jpg"/><img src="b.jpg"/>"#;
         let line = "This exact translated sentence is repeated over and over again.";
-        let tr = format!("<p>{line}</p><p>{line}</p><p>{line}</p><img src=\"a.jpg\"/>");
+        // the QA Scanner flags a sentence repeated 10+ times (has_repeating_sentences)
+        let tr = format!("{}<img src=\"a.jpg\"/>", format!("<p>{line}</p>").repeat(12));
         let diff =
             analyze_chapter_diff("ch1", "ch1.html", src, &tr, &[], &QaScanOptions::default());
-        assert!(diff.issues.iter().any(|i| i.category == "repetition"));
-        assert!(diff.issues.iter().any(|i| i.category == "missing_image"));
+        assert!(diff.issues.iter().any(|i| i.category == "repetition" && i.label == "excessive_repetition"));
+        assert!(diff
+            .issues
+            .iter()
+            .any(|i| i.category == "missing_image" && i.label == "missing_images_1_lost_(1/2)"));
+
+        // both checks follow their qa_scanner_settings switches
+        let mut opts = QaScanOptions::default();
+        opts.file_checks = file_checks::QaCheckSettings::from_lookup(&|k| match k {
+            "qa_scanner_settings.check_repetition" | "qa_scanner_settings.check_missing_images" => {
+                Some(serde_json::Value::Bool(false))
+            }
+            _ => None,
+        });
+        let diff = analyze_chapter_diff("ch1", "ch1.html", src, &tr, &[], &opts);
+        assert!(!diff.issues.iter().any(|i| i.category == "repetition" || i.category == "missing_image"));
+    }
+
+    #[test]
+    fn scan_reports_file_checks_and_skips_short_files() {
+        let src = "<p>Why? Really!</p>";
+        let inputs = vec![
+            ChapterScanInput {
+                id: "1".into(),
+                title: "One".into(),
+                output_file: "c1.html".into(),
+                source_html: src.into(),
+                translated_html: "<p>Why. Really.</p>".into(),
+            },
+            ChapterScanInput {
+                id: "2".into(),
+                title: "Two".into(),
+                output_file: "c2.html".into(),
+                source_html: src.into(),
+                translated_html: "<p>Hi</p>".into(),
+            },
+        ];
+        let mut opts = QaScanOptions::default();
+        opts.file_checks.check_punctuation_mismatch = true;
+        let report = scan_chapters(&inputs, &[], &opts);
+        assert!(report.chapters[0].issues.iter().any(|m| m == "¶1: ?_punctuation_100%_lost_(0/1)"), "{:?}", report.chapters[0].issues);
+        assert!(report.chapters[0].issue_classes.iter().any(|c| c == "punctuation"));
+        // min_file_length: files with less visible text are not scanned
+        opts.file_checks.min_file_length = 5;
+        let report = scan_chapters(&inputs, &[], &opts);
+        assert!(report.chapters[0].qa_failed);
+        assert!(!report.chapters[1].qa_failed && report.chapters[1].issues.is_empty());
     }
 
     #[test]
@@ -2129,6 +2274,36 @@ mod mode_tests {
     }
 
     #[test]
+    fn thinking_preamble_check_flags_leaked_reasoning_at_the_start() {
+        let leaked = "The user wants me to translate this. Let me translate it. Hello.";
+        let clean = "Hello there. Let me translate this later, she said.";
+        let inputs = vec![chapter("1", leaked), chapter("2", clean)];
+        let off = scan_chapters(&inputs, &[], &QaScanOptions::default());
+        assert!(!off.chapters[0].issue_classes.iter().any(|c| c == "ai_thinking_preamble"));
+        let opts = QaScanOptions {
+            thinking_preamble: Some(ThinkingPreambleCheck {
+                patterns: DEFAULT_THINKING_PREAMBLE_PATTERNS.iter().map(|s| s.to_string()).collect(),
+                are_regex: false,
+                sample_size: 20,
+            }),
+            ..Default::default()
+        };
+        let report = scan_chapters(&inputs, &[], &opts);
+        assert!(report.chapters[0]
+            .issues
+            .iter()
+            .any(|i| i == "ai_thinking_preamble: 'The user wants me to'"));
+        // Only the first sample_size characters are searched.
+        assert!(!report.chapters[1].issue_classes.iter().any(|c| c == "ai_thinking_preamble"));
+        let regex = ThinkingPreambleCheck {
+            patterns: vec![r"^the user wants (me|a)\b".into(), "(".into()],
+            are_regex: true,
+            sample_size: 500,
+        };
+        assert_eq!(regex.hits("The user wants me to"), vec!["The user wants me".to_string()]);
+    }
+
+    #[test]
     fn quick_sample_size_zero_disables_the_duplicate_check() {
         let body: String = (0..400).map(|i| format!("alpha{i} ")).collect();
         let inputs = vec![chapter("1", &body), chapter("2", &body)];
@@ -2138,5 +2313,47 @@ mod mode_tests {
         let r_off = scan_chapters(&inputs, &[], &off);
         assert!(r_on.chapters[1].issue_classes.iter().any(|c| c == "duplicate"));
         assert!(!r_off.chapters[1].issue_classes.iter().any(|c| c == "duplicate"));
+    }
+
+    #[test]
+    fn scanner_settings_switch_the_toggled_checks_in_a_scan() {
+        let html = "<html><body><p>Sure, here is the translation:</p><h1>One</h1><p>He walked home.</p></body></html>";
+        let input = ChapterScanInput {
+            id: "1".into(),
+            title: "Chapter 1".into(),
+            output_file: "1.html".into(),
+            source_html: "<html><body><h1>One</h1><p>x</p></body></html>".into(),
+            translated_html: html.into(),
+        };
+        // Python default: AI artifact check off, so the paragraph check is off too.
+        let defaults = QaScanOptions { checks: Some(checks::QaCheckSettings::default()), ..Default::default() };
+        let r = scan_chapters(std::slice::from_ref(&input), &[], &defaults);
+        assert!(!r.chapters[0].issue_classes.iter().any(|c| c == "ai_artifact"), "{:?}", r.chapters[0].issues);
+        let mut on = checks::QaCheckSettings::default();
+        on.check_ai_artifacts = true;
+        let r = scan_chapters(
+            std::slice::from_ref(&input),
+            &[],
+            &QaScanOptions { checks: Some(on), ..Default::default() },
+        );
+        assert!(r.chapters[0].issues.iter().any(|i| i.contains("ai_artifact_leading_line")), "{:?}", r.chapters[0].issues);
+        // Internal callers without scanner settings keep the paragraph check.
+        let legacy = analyze_chapter_diff("1", "1.html", &input.source_html, html, &[], &QaScanOptions::default());
+        assert!(legacy.issues.iter().any(|i| i.category == "ai_artifact"));
+        // Header lost in the translation while the source had one: missing_header_tags.
+        let no_header = "<html><body><p>He walked home with a long sentence here.</p></body></html>";
+        let d = analyze_chapter_diff("1", "1.html", &input.source_html, no_header, &[], &defaults);
+        assert!(d.issues.iter().any(|i| i.label == "missing_header_tags"), "{:?}", d.issues);
+        let mut off = checks::QaCheckSettings::default();
+        off.check_missing_header_tags = false;
+        let d = analyze_chapter_diff(
+            "1",
+            "1.html",
+            &input.source_html,
+            no_header,
+            &[],
+            &QaScanOptions { checks: Some(off), ..Default::default() },
+        );
+        assert!(!d.issues.iter().any(|i| i.label == "missing_header_tags"));
     }
 }

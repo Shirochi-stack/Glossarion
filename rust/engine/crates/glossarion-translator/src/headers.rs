@@ -526,6 +526,39 @@ fn build_batch_glossary_hint(
     }
 }
 
+/// The first entry of each distinct (trimmed) source title, as Glossarion's TOC translation sends them
+/// when `skip_duplicate_toc_translation` is on.
+fn unique_by_title(pending: &[(usize, String)]) -> Vec<(usize, String)> {
+    let mut seen = HashSet::new();
+    pending
+        .iter()
+        .filter(|(_, t)| seen.insert(t.trim().to_string()))
+        .cloned()
+        .collect()
+}
+
+/// Duplicates reuse the translation of the first entry with the same source title. Returns how many
+/// entries were filled.
+fn copy_translations_to_duplicates(cache: &mut HeaderCache) -> usize {
+    let mut by_title: HashMap<String, String> = HashMap::new();
+    for (num, orig) in &cache.source_headers {
+        if let Some(tr) = cache.translated_headers.get(num) {
+            by_title.entry(orig.trim().to_string()).or_insert_with(|| tr.clone());
+        }
+    }
+    let mut filled = 0usize;
+    for (num, orig) in &cache.source_headers {
+        if cache.translated_headers.contains_key(num) {
+            continue;
+        }
+        if let Some(tr) = by_title.get(orig.trim()) {
+            cache.translated_headers.insert(*num, tr.clone());
+            filled += 1;
+        }
+    }
+    filled
+}
+
 /// Split headers into batches honoring `headers_per_batch` (when `> 0`) or Legacy's auto-sizing
 /// (`<= 0`, packing up to 80 headers / ~6,000 chars per request).
 fn partition_header_batches(
@@ -588,6 +621,7 @@ pub async fn translate_book_headers(
     model_spec: &str,
     force_retranslate: bool,
     update_html_files: bool,
+    toc_per_batch: Option<i64>,
     cancel: &CancellationToken,
 ) -> Result<BatchHeaderOutcome> {
     std::fs::create_dir_all(output_dir)?;
@@ -685,15 +719,21 @@ pub async fn translate_book_headers(
             .unwrap_or_else(|| DEFAULT_BATCH_HEADER_PROMPT.into());
         let system_prompt = sys_tmpl.replace("{target_lang}", &output_lang);
         let user_prompt_base = user_tmpl.replace("{target_lang}", &output_lang);
-        let headers_per_batch = config
-            .get("headers_per_batch")
-            .ok()
-            .flatten()
-            .and_then(|v| v.as_i64())
-            .unwrap_or(-1);
+        // A TOC-only run (Translate TOC with batch header translation off) uses "TOC Entries per
+        // Batch" (`toc_ncx_per_batch`, -1 = auto).
+        let headers_per_batch = toc_per_batch.unwrap_or_else(|| {
+            config
+                .get("headers_per_batch")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1)
+        });
         let max_retry_rounds = config
             .get_u64_any(&["failed_translation_retry_attempts"], 3)
             .min(10) as usize;
+        let skip_duplicates =
+            crate::tsettings::Settings::new(config).boolean("skip_duplicate_toc_translation", false);
 
         bus.log_stage(
             job_id,
@@ -739,7 +779,13 @@ pub async fn translate_book_headers(
                 );
             }
 
-            let batches = partition_header_batches(remaining.clone(), headers_per_batch);
+            // `skip_duplicate_toc_translation`: identical source titles are sent once
+            let to_send = if skip_duplicates {
+                unique_by_title(&remaining)
+            } else {
+                remaining.clone()
+            };
+            let batches = partition_header_batches(to_send, headers_per_batch);
             let total_batches = batches.len();
 
             for (b_idx, batch) in batches.into_iter().enumerate() {
@@ -843,6 +889,10 @@ pub async fn translate_book_headers(
                 }
             }
 
+            if skip_duplicates {
+                newly_translated += copy_translations_to_duplicates(&mut cache);
+            }
+
             // Persist incrementally after every round so Stop/Resume never loses work!
             let _ = write_header_cache(&headers_path, &cache);
 
@@ -924,8 +974,38 @@ pub fn load_translated_headers_by_stem(
     (by_stem, by_num)
 }
 
+/// `TitleExtractor.extract_from_html`'s first-paragraph candidates, used only with
+/// `use_p_tag_toc_fallback`: `Chapter X: Title` gives the title part, else a short paragraph (3-100
+/// characters) is the title.
+pub fn first_paragraph_title(html: &str) -> Option<String> {
+    static P_RE: OnceLock<Regex> = OnceLock::new();
+    static CH_RE: OnceLock<Regex> = OnceLock::new();
+    let p_re = P_RE.get_or_init(|| Regex::new(r"(?is)<p\b[^>]*>(.*?)</p\s*>").unwrap());
+    let ch_re = CH_RE.get_or_init(|| {
+        Regex::new(r"(?i)^(Chapter\s+[\dIVXLCDM]+\s*[:\-\x{2013}\x{2014}]\s*)(.{2,100})(?:\.|$)").unwrap()
+    });
+    let inner = p_re.captures(html)?.get(1)?.as_str().to_string();
+    let text: String = crate::chunker::strip_tags(&inner)
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(c) = ch_re.captures(&text) {
+        let part = c[2].trim();
+        if !part.is_empty() {
+            return Some(part.to_string());
+        }
+    }
+    let n = text.chars().count();
+    (n > 2 && n <= 100).then_some(text)
+}
+
 /// Convenience helper for compile-time fallback: resolves a translated title from
-/// `translated_headers.txt` -> `extract_html_heading(html)` -> `fallback_title`,
+/// `translated_headers.txt` -> `extract_html_heading(html)` -> (with `use_p_tag_toc_fallback`) the
+/// first paragraph -> `fallback_title`,
 /// then applies `batch_header_prepend_number_pattern` if configured.
 pub fn resolve_compile_chapter_title(
     chapter_num: usize,
@@ -936,6 +1016,7 @@ pub fn resolve_compile_chapter_title(
     by_num: &BTreeMap<usize, String>,
     prepend_pattern: &str,
     toc_offset: usize,
+    allow_p_fallback: bool,
 ) -> String {
     let stem = normalize_output_stem(output_file);
     let base = by_stem
@@ -943,6 +1024,7 @@ pub fn resolve_compile_chapter_title(
         .or_else(|| by_num.get(&chapter_num))
         .cloned()
         .or_else(|| extract_html_heading(html))
+        .or_else(|| if allow_p_fallback { first_paragraph_title(html) } else { None })
         .unwrap_or_else(|| fallback_title.to_string());
     prepend_number_pattern(prepend_pattern, &base, toc_offset)
 }
@@ -1041,6 +1123,32 @@ mod tests {
         assert!(changed2);
         assert!(out2.contains("<h1>Prologue</h1>"));
         assert!(out2.contains("<p>Only paragraph</p>"));
+    }
+
+    #[test]
+    fn duplicate_titles_are_sent_once_and_share_the_translation() {
+        let pending = vec![(1, "서장".to_string()), (2, "제1화".to_string()), (3, " 서장 ".to_string())];
+        assert_eq!(unique_by_title(&pending).iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![1, 2]);
+        let mut cache = HeaderCache::default();
+        for (n, t) in &pending {
+            cache.source_headers.insert(*n, t.clone());
+        }
+        cache.translated_headers.insert(1, "Prologue".into());
+        assert_eq!(copy_translations_to_duplicates(&mut cache), 1);
+        assert_eq!(cache.translated_headers.get(&3).map(String::as_str), Some("Prologue"));
+        assert!(!cache.translated_headers.contains_key(&2));
+    }
+
+    #[test]
+    fn paragraph_fallback_titles() {
+        let html = "<body><p>Chapter 3: The Road.</p><p>Text</p></body>";
+        assert_eq!(first_paragraph_title(html).as_deref(), Some("The Road."));
+        assert_eq!(first_paragraph_title("<p>Prologue</p>").as_deref(), Some("Prologue"));
+        assert!(first_paragraph_title(&format!("<p>{}</p>", "word ".repeat(40))).is_none());
+        let (by_stem, by_num) = (HashMap::new(), BTreeMap::new());
+        let doc = "<p>Prologue</p>";
+        assert_eq!(resolve_compile_chapter_title(1, "a.html", doc, "Chapter 1", &by_stem, &by_num, "", 0, false), "Chapter 1");
+        assert_eq!(resolve_compile_chapter_title(1, "a.html", doc, "Chapter 1", &by_stem, &by_num, "", 0, true), "Prologue");
     }
 
     #[test]

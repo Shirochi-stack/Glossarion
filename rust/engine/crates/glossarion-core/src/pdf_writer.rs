@@ -35,6 +35,14 @@ pub struct PdfOptions {
     pub rtl: bool,
     pub author: String,
     pub font_size: f32,
+    /// "Fast Rendering" (`pdf_fast_rendering`): images the writer cannot embed as they are go in as
+    /// JPEG (quality 80); off, as lossless PNG.
+    pub fast_rendering: bool,
+    /// "Use Rapid Workspace Compiler" (`pdf_use_rapid_workspace_compiler`): chapters are parsed in
+    /// parallel batches; off (and with a generated table of contents) one after another.
+    pub rapid_compiler: bool,
+    /// "Render Batch Size" (`pdf_render_batch_size`): chapters parsed in one parallel batch.
+    pub render_batch_size: usize,
 }
 
 impl Default for PdfOptions {
@@ -50,6 +58,9 @@ impl Default for PdfOptions {
             rtl: false,
             author: String::new(),
             font_size: 11.0,
+            fast_rendering: true,
+            rapid_compiler: true,
+            render_batch_size: 50,
         }
     }
 }
@@ -91,8 +102,63 @@ impl PdfOptions {
             rtl: cfg.get_bool_any(&["pdf_rtl_paragraph_layout"], d.rtl),
             author: author.to_string(),
             font_size: d.font_size,
+            fast_rendering: cfg.get_bool_any(&["pdf_fast_rendering"], d.fast_rendering),
+            rapid_compiler: cfg.get_bool_any(&["pdf_use_rapid_workspace_compiler"], d.rapid_compiler),
+            render_batch_size: cfg
+                .get_u64_any(&["pdf_render_batch_size"], d.render_batch_size as u64)
+                .clamp(1, 1000) as usize,
         }
     }
+}
+
+/// An image the writer cannot embed as it is (WebP, GIF, BMP, 16-bit or palette PNG...) decoded and
+/// re-encoded: JPEG at quality 80 with Fast Rendering (transparency flattened on white, as Glossarion
+/// does), PNG otherwise.
+fn convert_image(bytes: &[u8], fast: bool) -> Option<PdfImage> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    if fast {
+        let rgba = decoded.to_rgba8();
+        let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
+        for (x, y, p) in rgba.enumerate_pixels() {
+            let a = p[3] as u32;
+            let blend = |c: u8| ((c as u32 * a + 255 * (255 - a)) / 255) as u8;
+            rgb.put_pixel(x, y, image::Rgb([blend(p[0]), blend(p[1]), blend(p[2])]));
+        }
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
+            .encode_image(&rgb)
+            .ok()?;
+        jpeg_image(out.get_ref())
+    } else {
+        let rgb = decoded.to_rgb8();
+        rgb.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        png_image(out.get_ref())
+    }
+}
+
+/// The blocks of every chapter. With the rapid compiler the chapters are parsed on parallel threads,
+/// `render_batch_size` at a time; the result is the same either way.
+fn parse_chapters(chapters: &[PdfChapter], opts: &PdfOptions) -> Vec<Vec<Block>> {
+    if !opts.rapid_compiler || opts.generate_toc || chapters.len() < 2 {
+        return chapters.iter().map(|c| html_to_blocks(&c.html)).collect();
+    }
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).max(1);
+    let mut out = Vec::with_capacity(chapters.len());
+    for batch in chapters.chunks(opts.render_batch_size.max(1)) {
+        let per = batch.len().div_ceil(threads).max(1);
+        let parsed: Vec<Vec<Vec<Block>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = batch
+                .chunks(per)
+                .map(|part| s.spawn(move || part.iter().map(|c| html_to_blocks(&c.html)).collect::<Vec<_>>()))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        out.extend(parsed.into_iter().flatten());
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -1054,12 +1120,13 @@ pub fn render_pdf(
     // body pages (chapters) first, so the table of contents knows the page numbers
     let mut layout = Layout::new(&mode, opts);
     let mut chapter_starts: Vec<usize> = Vec::new();
+    let mut parsed = parse_chapters(chapters, opts).into_iter();
     for (ci, ch) in chapters.iter().enumerate() {
         if ci > 0 || layout.pages.last().map(|p| !p.content.is_empty()).unwrap_or(false) {
             layout.new_page();
         }
         chapter_starts.push(layout.pages.len() - 1);
-        let blocks = html_to_blocks(&ch.html);
+        let blocks = parsed.next().unwrap_or_else(|| html_to_blocks(&ch.html));
         let has_heading = blocks
             .iter()
             .any(|b| matches!(b, Block::Heading { level: 1..=2, .. }));
@@ -1101,7 +1168,10 @@ pub fn render_pdf(
                 }
                 Block::Image { src } => {
                     if let Some(bytes) = load_image(&ch.base_dir, &src) {
-                        if let Some(img) = jpeg_image(&bytes).or_else(|| png_image(&bytes)) {
+                        if let Some(img) = jpeg_image(&bytes)
+                            .or_else(|| png_image(&bytes))
+                            .or_else(|| convert_image(&bytes, opts.fast_rendering))
+                        {
                             layout.image(img);
                         }
                     }
@@ -1452,6 +1522,35 @@ mod tests {
         );
         assert_eq!(b[3], Block::Image { src: "../img/a.jpg".into() });
         assert_eq!(resolve_path("OEBPS/text", "../img/a.jpg"), "OEBPS/img/a.jpg");
+    }
+
+    #[test]
+    fn unsupported_images_are_converted_by_the_fast_rendering_setting() {
+        let mut img = image::RgbaImage::new(3, 2);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 0]));
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img).write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
+        let bmp = bmp.into_inner();
+        assert!(jpeg_image(&bmp).is_none() && png_image(&bmp).is_none());
+        assert!(convert_image(&bmp, true).is_some());
+        assert!(convert_image(&bmp, false).is_some());
+        assert!(convert_image(b"not an image", true).is_none());
+    }
+
+    #[test]
+    fn rapid_compiler_parses_chapters_like_the_plain_loop() {
+        let chapters: Vec<PdfChapter> = (0..7)
+            .map(|i| PdfChapter {
+                title: format!("C{i}"),
+                html: format!("<body><h1>C{i}</h1><p>text {i}</p></body>"),
+                base_dir: String::new(),
+            })
+            .collect();
+        let plain: Vec<Vec<Block>> = chapters.iter().map(|c| html_to_blocks(&c.html)).collect();
+        let rapid = PdfOptions { render_batch_size: 3, ..Default::default() };
+        assert_eq!(parse_chapters(&chapters, &rapid), plain);
+        let off = PdfOptions { rapid_compiler: false, ..Default::default() };
+        assert_eq!(parse_chapters(&chapters, &off), plain);
     }
 
     #[test]

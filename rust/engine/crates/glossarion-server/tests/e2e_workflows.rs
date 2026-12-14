@@ -190,6 +190,7 @@ fn build_sample_epub(dir: &Path, filename: &str, chapters: Vec<(&str, &str)>) ->
                 id: format!("ch{}", i + 1),
                 title: title.into(),
                 html: format!("<html><body><h1>{title}</h1>{body}</body></html>"),
+                source_title: String::new(),
             })
             .collect(),
         output_path: out.clone(),
@@ -283,9 +284,9 @@ async fn flow1_full_pipeline_extract_gate_stream_refine_qa_compile() {
             let refined = if call.user_prompt.contains("Chapter 1")
                 || call.user_prompt.contains("林风来到")
             {
-                "<p>Refined: Lin Feng stepped boldly into the Heavenly Sword Sect.</p>"
+                "<h1>Chapter 1</h1><p>Refined: Lin Feng stepped boldly into the Heavenly Sword Sect.</p>"
             } else {
-                "<p>Refined: The elders of the Heavenly Sword Sect welcomed Lin Feng.</p>"
+                "<h1>Chapter 2</h1><p>Refined: The elders of the Heavenly Sword Sect welcomed Lin Feng.</p>"
             };
             if call.stream {
                 return (
@@ -299,9 +300,9 @@ async fn flow1_full_pipeline_extract_gate_stream_refine_qa_compile() {
         }
         // Translation call (SSE streaming with thinking + content chunks)
         let html = if call.user_prompt.contains("林风来到") {
-            "<p>Lin Feng arrived at the Heavenly Sword Sect.</p>"
+            "<h1>Chapter 1</h1><p>Lin Feng arrived at the Heavenly Sword Sect.</p>"
         } else {
-            "<p>The elders of the Heavenly Sword Sect greeted Lin Feng.</p>"
+            "<h1>Chapter 2</h1><p>The elders of the Heavenly Sword Sect greeted Lin Feng.</p>"
         };
         if call.stream {
             (
@@ -415,7 +416,8 @@ async fn flow1_full_pipeline_extract_gate_stream_refine_qa_compile() {
         .unwrap();
     assert_eq!(gl["rows"].as_array().unwrap().len(), 2);
     assert!(out_folder.join("glossary.csv").is_file());
-    assert!(out_folder.join("glossary.json").is_file());
+    // glossary.json only with "Output legacy JSON format" (off by default, as in PySide6)
+    assert!(!out_folder.join("glossary.json").exists());
 
     // Approve Review Gate
     let ans: Value = client
@@ -845,7 +847,7 @@ async fn flow4_and_5_standalone_glossary_extract_refine_and_standalone_multipass
         .await["state"],
         "done"
     );
-    assert!(out_folder.join("glossary.json").is_file());
+    assert!(out_folder.join("glossary.csv").is_file());
 
     // Standalone LLM Glossary Refinement Only
     let j_gref: Value = client
@@ -1020,6 +1022,8 @@ async fn flow6_key_pools_masking_429_rotation_and_refusal_fallback() {
             "delay": 0,
             "auto_glossary_mode": "no_glossary",
             "enable_streaming": false,
+            // PySide6 turns refusal checks off by default; this flow tests them.
+            "disable_refusal_checks": false,
             "batch_translation": false,
             "multipass_mode": false
         }))

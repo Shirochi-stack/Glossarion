@@ -2,49 +2,17 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-/// Strip common AI preamble/epilogue artifacts (`"Here is the translation:"`, `"Note: ..."`, etc.)
-/// according to the `remove_ai_artifacts` setting (`off | light | medium | strong`).
+/// Remove AI Artifacts (`REMOVE_AI_ARTIFACTS`: off / low / medium / high; the older `light` and
+/// `strong` names are low and high), exactly as Glossarion's `clean_ai_artifacts`
+/// (see `output_cleanup.rs`).
 pub fn strip_ai_artifacts(html: &str, level: &str) -> String {
-    let lvl = level.trim().to_ascii_lowercase();
-    if lvl.is_empty() || lvl == "off" || lvl == "none" || lvl == "false" {
-        return html.to_string();
-    }
-    let prefixes = [
-        "here is the translation",
-        "here's the translation",
-        "sure, here is",
-        "certainly! here is",
-        "translation:",
-        "translated text:",
-    ];
-    let suffixes = [
-        "note: i have translated",
-        "translator's note:",
-        "let me know if you",
-        "hope this helps",
-    ];
-    let mut lines: Vec<&str> = html.lines().collect();
-    while let Some(first) = lines.first() {
-        let lc = first.trim().to_ascii_lowercase();
-        let plain = lc.trim_start_matches("<p>").trim_end_matches("</p>").trim();
-        if prefixes.iter().any(|p| plain.starts_with(p)) && plain.len() < 120 {
-            lines.remove(0);
-        } else {
-            break;
-        }
-    }
-    if lvl == "medium" || lvl == "strong" || lvl == "high" {
-        while let Some(last) = lines.last() {
-            let lc = last.trim().to_ascii_lowercase();
-            let plain = lc.trim_start_matches("<p>").trim_end_matches("</p>").trim();
-            if suffixes.iter().any(|p| plain.starts_with(p)) && plain.len() < 180 {
-                lines.pop();
-            } else {
-                break;
-            }
-        }
-    }
-    lines.join("\n")
+    let lvl = match level.trim().to_ascii_lowercase().as_str() {
+        "light" | "low" => "low",
+        "medium" | "true" => "medium",
+        "strong" | "high" => "high",
+        _ => "off",
+    };
+    crate::output_cleanup::clean_ai_artifacts(html, lvl)
 }
 
 const VALID_HTML_TAGS: &[&str] = &[
@@ -240,13 +208,22 @@ pub fn extract_body_inner(html: &str) -> String {
 
 /// Full post-processing pipeline applied to translated chapter HTML before saving to disk.
 pub fn sanitize_translated_html(source_html: &str, raw_translated: &str) -> String {
+    sanitize_translated_html_opts(source_html, raw_translated, true)
+}
+
+/// [`sanitize_translated_html`] with the missing-image restore switchable: the translation run
+/// restores dropped images only with "Emergency Image Restoration" (`emergency_image_restore`), as
+/// Glossarion does.
+pub fn sanitize_translated_html_opts(source_html: &str, raw_translated: &str, restore_images: bool) -> String {
     let mut s = preamble_re()
         .replace(raw_translated.trim(), "")
         .into_owned();
     s = extract_body_inner(&s);
     s = unescape_valid_html_tag_entities(&s);
     s = escape_invalid_html_tags(&s);
-    s = restore_missing_images(source_html, &s);
+    if restore_images {
+        s = restore_missing_images(source_html, &s);
+    }
 
     // If the output has no block tags at all, wrap lines in <p>...</p>
     let lc = s.to_ascii_lowercase();

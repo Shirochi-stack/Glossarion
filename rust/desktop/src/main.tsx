@@ -5,13 +5,26 @@ import "@fontsource-variable/jetbrains-mono";
 import "./styles/tokens.css";
 import { AppShell } from "./components/AppShell";
 import { FloatingProgressPill } from "./features/translate/FloatingProgressPill";
-import { isMacTauri } from "./lib/platform";
+import { applyGuiScale } from "./lib/guiScale";
+import { isMac, isMacTauri, isTauri } from "./lib/platform";
 import { useSettings } from "./state/settings";
 import { useWorkspace, type WorkspaceId } from "./state/workspace";
 
 if (isMacTauri()) {
   document.documentElement.dataset.platform = "macos";
 }
+
+// GUI Scale Factor / Auto DPI Scale / GUI Font Scale (Settings > General > Appearance), applied when the
+// settings load and whenever one of them changes.
+let appliedScaleSettings = "";
+useSettings.subscribe((s) => {
+  if (s.loading || s.error) return;
+  const c = s.config;
+  const key = JSON.stringify([c.auto_dpi_scale ?? null, c.gui_scale_factor ?? null, c.gui_font_scale ?? null]);
+  if (key === appliedScaleSettings) return;
+  appliedScaleSettings = key;
+  void applyGuiScale(c, { tauri: isTauri(), mac: isMac() });
+});
 
 const isPillWindow = new URLSearchParams(window.location.search).get("pill") === "1";
 

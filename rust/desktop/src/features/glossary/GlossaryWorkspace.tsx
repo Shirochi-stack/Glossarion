@@ -7,7 +7,9 @@ import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls"
 import { Modal } from "../../components/Modal";
 import type { GlossaryData, GlossaryRow } from "../../lib/api";
 import { isTauri, pickGlossaryFile } from "../../lib/platform";
+import { DEFAULT_GLOSSARY_TEMPERATURE } from "../../lib/defaults";
 import { useSettings } from "../../state/settings";
+import { glossaryRowHeight, glossaryTreeFontPx, zoomGlossaryTreeFont } from "./treeFont";
 import { useWorkspace } from "../../state/workspace";
 import { GlossaryHistoryModal } from "./GlossaryHistoryModal";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
@@ -278,12 +280,24 @@ export function GlossaryWorkspace() {
       draftCategory !== (selected.category ?? "") ||
       draftNote !== (selected.note ?? ""));
 
+  const treeFontPx = glossaryTreeFontPx(config.glossary_editor_tree_font_size);
+  const rowHeight = glossaryRowHeight(treeFontPx);
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 46,
+    estimateSize: () => rowHeight,
     overscan: 12,
   });
+  useEffect(() => {
+    rowVirtualizer.measure();
+  }, [rowHeight, rowVirtualizer]);
+  const zoomTreeFont = (e: React.KeyboardEvent) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    const delta = e.key === "+" || e.key === "=" ? 1 : e.key === "-" ? -1 : 0;
+    if (!delta) return;
+    e.preventDefault();
+    setValue("glossary_editor_tree_font_size", zoomGlossaryTreeFont(config.glossary_editor_tree_font_size, delta));
+  };
 
   const patch = async (ref: string | number, fields: Record<string, unknown>) => {
     if (!api) return;
@@ -794,7 +808,7 @@ export function GlossaryWorkspace() {
             <span>Category</span>
           </div>
 
-          <div ref={parentRef} className="flex-1 overflow-y-auto">
+          <div ref={parentRef} onKeyDown={zoomTreeFont} className="flex-1 overflow-y-auto">
             {rows.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-muted">
                 <div className="text-[14px] font-medium text-fg">
@@ -820,6 +834,7 @@ export function GlossaryWorkspace() {
                         width: "100%",
                         height: `${vRow.size}px`,
                         transform: `translateY(${vRow.start}px)`,
+                        ...(treeFontPx !== null ? { fontSize: `${treeFontPx}px` } : {}),
                       }}
                       className={`grid grid-cols-[1.2fr_1.5fr_140px] items-center border-b border-hairline px-6 text-left text-[13px] transition-colors ${
                         isSel ? "bg-accent-soft text-fg" : "hover:bg-card-hover"
@@ -1282,7 +1297,7 @@ export function GlossaryWorkspace() {
                       min={0}
                       max={2}
                       step={0.05}
-                      value={Number(config.manual_glossary_temperature ?? 0.1)}
+                      value={Number(config.manual_glossary_temperature ?? DEFAULT_GLOSSARY_TEMPERATURE)}
                       onChange={(e) => setValue("manual_glossary_temperature", Number(e.target.value))}
                       className="mt-1 h-8 w-full rounded-[6px] border border-hairline bg-field px-2 font-mono text-[12.5px] text-fg tabular-nums outline-none focus:border-accent"
                     />

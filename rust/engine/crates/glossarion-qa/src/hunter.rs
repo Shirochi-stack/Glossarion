@@ -142,7 +142,44 @@ pub struct AiHunterConfig {
     pub min_length_ratio: f64,
     pub lookback: usize,
     pub max_workers: usize,
+    /// `language_detection.*`: flag a chapter whose non-target-language letters reach
+    /// `lang_threshold` (`_check_non_target_language`).
+    pub lang_detection_enabled: bool,
+    pub target_language: String,
+    pub lang_threshold: usize,
+    /// `language_detection.languages.<name>`: the language codes of each language name. A target
+    /// language given as one of these codes counts as that language.
+    pub languages: Vec<(String, Vec<String>)>,
+    /// `retry_attempts`: how many times a chapter found to be a duplicate is translated again.
+    pub retry_attempts: usize,
+    /// `disable_temperature_change`: keep the temperature on duplicate retries.
+    pub disable_temperature_change: bool,
 }
+
+/// `language_detection.languages` defaults (`default_ai_hunter_config`).
+pub const DEFAULT_LANGUAGES: [(&str, &[&str]); 21] = [
+    ("english", &["en"]),
+    ("japanese", &["ja", "jp"]),
+    ("korean", &["ko", "kr"]),
+    ("chinese", &["zh", "zh-cn", "zh-tw"]),
+    ("spanish", &["es"]),
+    ("french", &["fr"]),
+    ("german", &["de"]),
+    ("russian", &["ru"]),
+    ("arabic", &["ar"]),
+    ("hindi", &["hi"]),
+    ("portuguese", &["pt"]),
+    ("italian", &["it"]),
+    ("dutch", &["nl"]),
+    ("thai", &["th"]),
+    ("vietnamese", &["vi"]),
+    ("turkish", &["tr"]),
+    ("polish", &["pl"]),
+    ("swedish", &["sv"]),
+    ("danish", &["da"]),
+    ("norwegian", &["no"]),
+    ("finnish", &["fi"]),
+];
 
 impl Default for AiHunterConfig {
     fn default() -> Self {
@@ -179,15 +216,24 @@ impl Default for AiHunterConfig {
             min_length_ratio: 0.7,
             lookback: 5,
             max_workers: 0,
+            lang_detection_enabled: false,
+            target_language: "english".into(),
+            lang_threshold: 500,
+            languages: DEFAULT_LANGUAGES
+                .iter()
+                .map(|(n, codes)| (n.to_string(), codes.iter().map(|c| c.to_string()).collect()))
+                .collect(),
+            retry_attempts: 6,
+            disable_temperature_change: false,
         }
     }
 }
 
-fn val_f64(v: &Value) -> Option<f64> {
+pub(crate) fn val_f64(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
-fn val_bool(v: &Value) -> Option<bool> {
+pub(crate) fn val_bool(v: &Value) -> Option<bool> {
     v.as_bool().or_else(|| {
         v.as_str().map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
     })
@@ -198,22 +244,22 @@ impl AiHunterConfig {
     /// keys keep the Python defaults.
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<Value>) -> Self {
         let mut c = Self::default();
-        let f = |k: &str| get(&format!("ai_hunter_config.{k}")).as_ref().and_then(val_f64);
-        let b = |k: &str| get(&format!("ai_hunter_config.{k}")).as_ref().and_then(val_bool);
-        if let Some(v) = b("enabled") {
+        let f = |k: &str| get(k).as_ref().and_then(val_f64);
+        let b = |k: &str| get(k).as_ref().and_then(val_bool);
+        if let Some(v) = b("ai_hunter_config.enabled") {
             c.enabled = v;
         }
-        if let Some(v) = f("sample_size") {
+        if let Some(v) = f("ai_hunter_config.sample_size") {
             c.sample_size = (v.max(1.0)) as usize;
         }
-        if let Some(v) = f("ai_hunter_max_workers") {
+        if let Some(v) = f("ai_hunter_config.ai_hunter_max_workers") {
             c.max_workers = v.max(0.0) as usize;
         }
         for m in METHODS {
-            if let Some(v) = f(&format!("thresholds.{m}")) {
+            if let Some(v) = f(&format!("ai_hunter_config.thresholds.{m}")) {
                 c.thresholds.insert(m.into(), v);
             }
-            if let Some(v) = f(&format!("weights.{m}")) {
+            if let Some(v) = f(&format!("ai_hunter_config.weights.{m}")) {
                 c.weights.insert(m.into(), v);
             }
         }
@@ -224,7 +270,7 @@ impl AiHunterConfig {
                 _ => DetectionMode::WeightedAverage,
             };
         }
-        if let Some(v) = f("multi_method_requirements.methods_required") {
+        if let Some(v) = f("ai_hunter_config.multi_method_requirements.methods_required") {
             c.methods_required = v.max(0.0) as usize;
         }
         match get("ai_hunter_config.multi_method_requirements.min_methods") {
@@ -240,31 +286,75 @@ impl AiHunterConfig {
             }
             _ => {}
         }
-        if let Some(v) = b("preprocessing.remove_html_spacing") {
+        if let Some(v) = b("ai_hunter_config.preprocessing.remove_html_spacing") {
             c.remove_html_spacing = v;
         }
-        if let Some(v) = b("preprocessing.normalize_unicode") {
+        if let Some(v) = b("ai_hunter_config.preprocessing.normalize_unicode") {
             c.normalize_unicode = v;
         }
-        if let Some(v) = b("preprocessing.ignore_case") {
+        if let Some(v) = b("ai_hunter_config.preprocessing.ignore_case") {
             c.ignore_case = v;
         }
-        if let Some(v) = b("preprocessing.remove_extra_whitespace") {
+        if let Some(v) = b("ai_hunter_config.preprocessing.remove_extra_whitespace") {
             c.remove_extra_whitespace = v;
         }
-        if let Some(v) = f("edge_filters.min_text_length") {
+        if let Some(v) = f("ai_hunter_config.edge_filters.min_text_length") {
             c.min_text_length = v.max(0.0) as usize;
         }
-        if let Some(v) = f("edge_filters.max_length_ratio") {
+        if let Some(v) = f("ai_hunter_config.edge_filters.max_length_ratio") {
             c.max_length_ratio = v;
         }
-        if let Some(v) = f("edge_filters.min_length_ratio") {
+        if let Some(v) = f("ai_hunter_config.edge_filters.min_length_ratio") {
             c.min_length_ratio = v;
         }
         if let Some(v) = get("duplicate_lookback_chapters").as_ref().and_then(val_f64) {
             c.lookback = v.max(1.0) as usize;
         }
+        if let Some(v) = b("ai_hunter_config.language_detection.enabled") {
+            c.lang_detection_enabled = v;
+        }
+        if let Some(Value::String(s)) = get("ai_hunter_config.language_detection.target_language") {
+            if !s.trim().is_empty() {
+                c.target_language = s.trim().to_string();
+            }
+        }
+        if let Some(v) = f("ai_hunter_config.language_detection.threshold_characters") {
+            c.lang_threshold = v.max(0.0) as usize;
+        }
+        for (name, codes) in c.languages.iter_mut() {
+            match get(&format!("ai_hunter_config.language_detection.languages.{name}")) {
+                Some(Value::Array(a)) => {
+                    *codes = a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect();
+                }
+                Some(Value::String(s)) => {
+                    *codes = s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                }
+                _ => {}
+            }
+        }
+        if let Some(v) = f("ai_hunter_config.retry_attempts") {
+            c.retry_attempts = v.max(0.0) as usize;
+        }
+        if let Some(v) = b("ai_hunter_config.disable_temperature_change") {
+            c.disable_temperature_change = v;
+        }
         c
+    }
+
+    /// The language whose character ranges the language check uses: the target language by
+    /// name, or the language whose `languages` codes list it. Unknown names fall back to English,
+    /// like `language_ranges.get(target_language, language_ranges['english'])`.
+    pub fn resolved_target_language(&self) -> String {
+        let t = self.target_language.trim().to_lowercase();
+        if language_ranges(&t).is_some() {
+            return t;
+        }
+        for (name, codes) in &self.languages {
+            if codes.iter().any(|c| c.trim().eq_ignore_ascii_case(&t)) {
+                return name.clone();
+            }
+        }
+        "english".into()
     }
 
     fn threshold(&self, method: &str) -> f64 {
@@ -316,7 +406,10 @@ impl CustomModeSettings {
         let f = |k: &str| get(&format!("{p}.{k}")).as_ref().and_then(val_f64);
         // Thresholds are stored as fractions; tolerate percent values (> 1).
         let frac = |v: f64| if v > 1.0 { v / 100.0 } else { v };
-        if let Some(v) = f("thresholds.similarity") {
+        if let Some(v) = get("qa_scanner_settings.custom_mode_settings.thresholds.similarity")
+            .as_ref()
+            .and_then(val_f64)
+        {
             c.similarity = frac(v);
         }
         if let Some(v) = f("thresholds.semantic") {
@@ -328,13 +421,19 @@ impl CustomModeSettings {
         if let Some(v) = f("thresholds.word_overlap") {
             c.word_overlap = frac(v);
         }
-        if let Some(v) = f("thresholds.minhash_threshold") {
+        if let Some(v) = get("qa_scanner_settings.custom_mode_settings.thresholds.minhash_threshold")
+            .as_ref()
+            .and_then(val_f64)
+        {
             c.minhash_threshold = frac(v);
         }
         if let Some(v) = f("consecutive_chapters") {
             c.consecutive_chapters = v.max(1.0) as usize;
         }
-        if let Some(v) = get(&format!("{p}.check_all_pairs")).as_ref().and_then(val_bool) {
+        if let Some(v) = get("qa_scanner_settings.custom_mode_settings.check_all_pairs")
+            .as_ref()
+            .and_then(val_bool)
+        {
             c.check_all_pairs = v;
         }
         if let Some(v) = f("sample_size") {
@@ -364,14 +463,18 @@ fn ws_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\s+").unwrap())
 }
 
-/// `_preprocess_text`. Unicode NFC normalisation is not available without an extra crate; text
-/// that comes from the translator is already composed, so it is left as is.
+/// `_preprocess_text`: tags removed (with or without a space), Unicode NFC normalisation,
+/// whitespace collapsed, lower case.
 pub fn preprocess_text(text: &str, cfg: &AiHunterConfig) -> String {
     let mut t = if cfg.remove_html_spacing {
         tag_re().replace_all(text, " ").into_owned()
     } else {
         tag_re().replace_all(text, "").into_owned()
     };
+    if cfg.normalize_unicode {
+        use unicode_normalization::UnicodeNormalization;
+        t = t.nfc().collect();
+    }
     if cfg.remove_extra_whitespace {
         t = ws_re().replace_all(&t, " ").into_owned();
     }
@@ -381,6 +484,57 @@ pub fn preprocess_text(text: &str, cfg: &AiHunterConfig) -> String {
     } else {
         t
     }
+}
+
+const LATIN: &[(u32, u32)] = &[(0x0000, 0x007F), (0x0080, 0x00FF), (0x0100, 0x017F), (0x0180, 0x024F)];
+
+/// Character ranges of each language (`_check_non_target_language`).
+pub fn language_ranges(language: &str) -> Option<&'static [(u32, u32)]> {
+    Some(match language {
+        "english" => &[
+            (0x0000, 0x007F),
+            (0x0080, 0x00FF),
+            (0x0100, 0x017F),
+            (0x0180, 0x024F),
+            (0x2000, 0x206F),
+            (0x20A0, 0x20CF),
+            (0xFF00, 0xFFEF),
+        ],
+        "japanese" => &[(0x3040, 0x309F), (0x30A0, 0x30FF), (0x4E00, 0x9FAF), (0x3400, 0x4DBF), (0xFF66, 0xFF9F)],
+        "korean" => &[(0xAC00, 0xD7AF), (0x1100, 0x11FF), (0x3130, 0x318F), (0xA960, 0xA97F), (0xD7B0, 0xD7FF)],
+        "chinese" => &[
+            (0x4E00, 0x9FAF),
+            (0x3400, 0x4DBF),
+            (0x20000, 0x2A6DF),
+            (0x2A700, 0x2B73F),
+            (0x2B740, 0x2B81F),
+            (0x3000, 0x303F),
+        ],
+        "arabic" => &[(0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)],
+        "russian" => &[(0x0400, 0x04FF), (0x0500, 0x052F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F)],
+        "thai" => &[(0x0E00, 0x0E7F)],
+        "hindi" => &[(0x0900, 0x097F), (0xA8E0, 0xA8FF)],
+        "vietnamese" => &[(0x0000, 0x007F), (0x0080, 0x00FF), (0x0100, 0x017F), (0x0180, 0x024F), (0x1EA0, 0x1EFF)],
+        "spanish" | "french" | "german" | "portuguese" | "italian" | "dutch" | "turkish" | "polish"
+        | "swedish" | "danish" | "norwegian" | "finnish" => LATIN,
+        _ => return None,
+    })
+}
+
+/// `_check_non_target_language`: `(detected, non-target letter count)`. Whitespace and digits are
+/// not counted; a letter outside every range of the target language is.
+pub fn check_non_target_language(text: &str, cfg: &AiHunterConfig) -> (bool, usize) {
+    let target = cfg.resolved_target_language();
+    let ranges = language_ranges(&target).unwrap_or(LATIN);
+    let count = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_numeric())
+        .filter(|c| {
+            let code = *c as u32;
+            !ranges.iter().any(|(s, e)| *s <= code && code <= *e)
+        })
+        .count();
+    (count >= cfg.lang_threshold, count)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -403,7 +557,28 @@ const NAME_STOPWORDS: [&str; 31] = [
     "That", "This", "These",
 ];
 
-pub fn extract_features(text: &str) -> HunterFeatures {
+/// The semantic half of the features (`extract_semantic_fingerprint`): names, dialogue,
+/// speakers, numbers and action density.
+#[derive(Debug, Clone, Default)]
+pub struct SemanticFeatures {
+    characters: HashSet<String>,
+    dialogue_count: usize,
+    dialogue_lengths: Vec<usize>,
+    speakers: HashSet<String>,
+    numbers: HashSet<String>,
+    action_density: f64,
+}
+
+/// The structural half (`extract_structural_signature`): paragraph shape and pattern.
+#[derive(Debug, Clone, Default)]
+pub struct StructuralFeatures {
+    para_count: usize,
+    avg_para_length: f64,
+    dialogue_ratio: f64,
+    pattern: String,
+}
+
+pub fn extract_semantic(text: &str) -> SemanticFeatures {
     static CAP: OnceLock<Regex> = OnceLock::new();
     static QUOTE: OnceLock<Regex> = OnceLock::new();
     static SPEAKER: OnceLock<Regex> = OnceLock::new();
@@ -416,7 +591,7 @@ pub fn extract_features(text: &str) -> HunterFeatures {
     let num = NUM.get_or_init(|| Regex::new(r"\b\d+\b").unwrap());
     let ed = ED.get_or_init(|| Regex::new(r"\b\w+ed\b").unwrap());
 
-    let mut f = HunterFeatures::default();
+    let mut f = SemanticFeatures::default();
 
     let mut freq: HashMap<&str, usize> = HashMap::new();
     for m in cap.find_iter(text) {
@@ -444,6 +619,13 @@ pub fn extract_features(text: &str) -> HunterFeatures {
 
     f.numbers = num.find_iter(text).take(20).map(|m| m.as_str().to_string()).collect();
 
+    let words = text.split_whitespace().count().max(1) as f64;
+    f.action_density = ed.find_iter(text).count() as f64 / words;
+    f
+}
+
+pub fn extract_structural(text: &str) -> StructuralFeatures {
+    let mut f = StructuralFeatures::default();
     let mut para_lengths = Vec::new();
     let mut dialogue_paras = 0usize;
     for p in text.split("\n\n") {
@@ -475,12 +657,75 @@ pub fn extract_features(text: &str) -> HunterFeatures {
         }
     }
     f.pattern = pattern;
-
-    let words = text.split_whitespace().count().max(1) as f64;
-    f.action_density = ed.find_iter(text).count() as f64 / words;
     f
 }
 
+fn combine(s: SemanticFeatures, st: StructuralFeatures) -> HunterFeatures {
+    HunterFeatures {
+        characters: s.characters,
+        dialogue_count: s.dialogue_count,
+        dialogue_lengths: s.dialogue_lengths,
+        speakers: s.speakers,
+        numbers: s.numbers,
+        para_count: st.para_count,
+        avg_para_length: st.avg_para_length,
+        dialogue_ratio: st.dialogue_ratio,
+        pattern: st.pattern,
+        action_density: s.action_density,
+    }
+}
+
+pub fn extract_features(text: &str) -> HunterFeatures {
+    combine(extract_semantic(text), extract_structural(text))
+}
+
+/// `extract_features` through the scan's semantic-fingerprint and structural-signature caches.
+pub fn cached_features(text: &str) -> HunterFeatures {
+    let key = crate::cache::key_of::<str>(&[text]);
+    let sem = match crate::cache::with(|c| c.semantic_fingerprint.get(key)) {
+        Some(v) => v,
+        None => {
+            let v = extract_semantic(text);
+            crate::cache::with(|c| c.semantic_fingerprint.put(key, v.clone()));
+            v
+        }
+    };
+    let st = match crate::cache::with(|c| c.structural_signature.get(key)) {
+        Some(v) => v,
+        None => {
+            let v = extract_structural(text);
+            crate::cache::with(|c| c.structural_signature.put(key, v.clone()));
+            v
+        }
+    };
+    combine(sem, st)
+}
+
+/// `preprocess_text` through the scan's normalize-text cache.
+pub fn cached_preprocess(text: &str, cfg: &AiHunterConfig) -> String {
+    let flags = [cfg.remove_html_spacing, cfg.normalize_unicode, cfg.remove_extra_whitespace, cfg.ignore_case]
+        .iter()
+        .map(|b| if *b { '1' } else { '0' })
+        .collect::<String>();
+    let key = crate::cache::key_of::<str>(&[text, &flags]);
+    if let Some(v) = crate::cache::with(|c| c.normalize_text.get(key)) {
+        return v;
+    }
+    let v = preprocess_text(text, cfg);
+    crate::cache::with(|c| c.normalize_text.put(key, v.clone()));
+    v
+}
+
+/// `sequence_ratio` through the scan's similarity-ratio cache.
+pub fn cached_ratio(a: &str, b: &str) -> f64 {
+    let key = crate::cache::key_of::<str>(&[a, "\u{0}", b]);
+    if let Some(v) = crate::cache::with(|c| c.similarity_ratio.get(key)) {
+        return v;
+    }
+    let v = sequence_ratio(a, b);
+    crate::cache::with(|c| c.similarity_ratio.put(key, v));
+    v
+}
 // ---------------------------------------------------------------------------
 // Similarity methods
 // ---------------------------------------------------------------------------
@@ -574,10 +819,10 @@ pub fn smart_similarity(t1: &str, t2: &str, sample: usize) -> f64 {
             ]
         };
         let (s1, s2) = (parts(t1, l1), parts(t2, l2));
-        let sum: f64 = s1.iter().zip(s2.iter()).map(|(x, y)| sequence_ratio(x, y)).sum();
+        let sum: f64 = s1.iter().zip(s2.iter()).map(|(x, y)| cached_ratio(x, y)).sum();
         sum / 3.0
     } else {
-        sequence_ratio(&slice_chars(t1, 0, sample), &slice_chars(t2, 0, sample))
+        cached_ratio(&slice_chars(t1, 0, sample), &slice_chars(t2, 0, sample))
     }
 }
 
@@ -594,7 +839,7 @@ pub fn all_similarities(
         .min(clean_a.chars().count())
         .min(clean_b.chars().count());
     vec![
-        ("exact", sequence_ratio(&slice_chars(clean_a, 0, n), &slice_chars(clean_b, 0, n))),
+        ("exact", cached_ratio(&slice_chars(clean_a, 0, n), &slice_chars(clean_b, 0, n))),
         ("text", smart_similarity(clean_a, clean_b, cfg.sample_size)),
         ("semantic", semantic_similarity(feat_a, feat_b)),
         ("structural", structural_similarity(feat_a, feat_b)),
@@ -671,6 +916,9 @@ pub struct DuplicateHit {
     pub earlier: usize,
     pub confidence: f64,
     pub methods: Vec<String>,
+    /// Set when the language check flagged the chapter (non-target letters found); `earlier`
+    /// is then the chapter itself.
+    pub non_target_chars: Option<usize>,
 }
 
 fn run_parallel<T: Send, F>(n: usize, workers: usize, f: F) -> Vec<T>
@@ -702,9 +950,21 @@ pub fn ai_hunter_pass(texts: &[String], cfg: &AiHunterConfig) -> Vec<DuplicateHi
     if !cfg.enabled || texts.len() < 2 {
         return Vec::new();
     }
-    let cleans: Vec<String> = texts.iter().map(|t| preprocess_text(t, cfg)).collect();
-    let feats: Vec<HunterFeatures> = cleans.iter().map(|c| extract_features(c)).collect();
+    let cleans: Vec<String> = texts.iter().map(|t| cached_preprocess(t, cfg)).collect();
+    let feats: Vec<HunterFeatures> = cleans.iter().map(|c| cached_features(c)).collect();
     run_parallel(texts.len(), cfg.max_workers, |i| {
+        if cfg.lang_detection_enabled {
+            let (detected, count) = check_non_target_language(&cleans[i], cfg);
+            if detected {
+                return Some(DuplicateHit {
+                    index: i,
+                    earlier: i,
+                    confidence: 1.0,
+                    methods: vec!["language".into()],
+                    non_target_chars: Some(count),
+                });
+            }
+        }
         if cleans[i].chars().count() < cfg.min_text_length {
             return None;
         }
@@ -726,6 +986,7 @@ pub fn ai_hunter_pass(texts: &[String], cfg: &AiHunterConfig) -> Vec<DuplicateHi
                     earlier: p,
                     confidence: conf,
                     methods: methods.into_iter().map(String::from).collect(),
+                    non_target_chars: None,
                 });
             }
         }
@@ -747,8 +1008,8 @@ pub fn custom_pass(texts: &[String], custom: &CustomModeSettings, base: &AiHunte
     }
     let mut cfg = base.clone();
     cfg.sample_size = custom.sample_size;
-    let cleans: Vec<String> = texts.iter().map(|t| preprocess_text(t, &cfg)).collect();
-    let feats: Vec<HunterFeatures> = cleans.iter().map(|c| extract_features(c)).collect();
+    let cleans: Vec<String> = texts.iter().map(|t| cached_preprocess(t, &cfg)).collect();
+    let feats: Vec<HunterFeatures> = cleans.iter().map(|c| cached_features(c)).collect();
     let words: Vec<HashSet<String>> = cleans.iter().map(|c| word_set(c)).collect();
     let wcount: Vec<usize> = cleans.iter().map(|c| c.split_whitespace().count()).collect();
     run_parallel(texts.len(), base.max_workers, |j| {
@@ -778,7 +1039,7 @@ pub fn custom_pass(texts: &[String], custom: &CustomModeSettings, base: &AiHunte
             // A strong text match, or semantic and structural similarity together, confirm a candidate pair.
             if !methods.is_empty() && (text >= custom.similarity || (sem >= custom.semantic && st >= custom.structural)) {
                 let conf = text.max(overlap);
-                return Some(DuplicateHit { index: j, earlier: i, confidence: conf, methods });
+                return Some(DuplicateHit { index: j, earlier: i, confidence: conf, methods, non_target_chars: None });
             }
         }
         None
@@ -869,5 +1130,104 @@ mod tests {
         let hits = custom_pass(&texts, &c, &AiHunterConfig::default());
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].index, 1);
+    }
+
+    fn lookup(pairs: Vec<(&'static str, Value)>) -> impl Fn(&str) -> Option<Value> {
+        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn preprocessing_settings_change_the_cleaned_text() {
+        let raw = "<p>Caf\u{0065}\u{0301}</p><p>ONE   two</p>";
+        let mut cfg = AiHunterConfig::default();
+        assert_eq!(preprocess_text(raw, &cfg), "caf\u{e9} one two");
+        cfg.normalize_unicode = false;
+        assert_eq!(preprocess_text(raw, &cfg), "cafe\u{0301} one two");
+        cfg.ignore_case = false;
+        cfg.remove_html_spacing = false;
+        assert_eq!(preprocess_text(raw, &cfg), "Cafe\u{0301}ONE two");
+        cfg.remove_extra_whitespace = false;
+        assert_eq!(preprocess_text(raw, &cfg), "Cafe\u{0301}ONE   two");
+        let read = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.preprocessing.normalize_unicode", Value::Bool(false)),
+            ("ai_hunter_config.preprocessing.ignore_case", Value::Bool(false)),
+            ("ai_hunter_config.preprocessing.remove_html_spacing", Value::Bool(false)),
+            ("ai_hunter_config.preprocessing.remove_extra_whitespace", Value::Bool(false)),
+        ]));
+        assert_eq!(preprocess_text(raw, &read), "Cafe\u{0301}ONE   two");
+    }
+
+    #[test]
+    fn edge_ratio_and_methods_required_are_read_and_used() {
+        let c = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.edge_filters.max_length_ratio", Value::from(1.1)),
+            ("ai_hunter_config.edge_filters.min_length_ratio", Value::from(0.9)),
+            ("ai_hunter_config.multi_method_requirements.methods_required", Value::from(6)),
+        ]));
+        assert_eq!((c.max_length_ratio, c.min_length_ratio, c.methods_required), (1.1, 0.9, 6));
+        // A chapter twice as long as the earlier one is outside the ratio window: not compared.
+        let body = "\"Where is Marcus?\" Anna asked. Marcus walked in and Marcus bowed. ".repeat(12);
+        let texts = vec![body.clone(), format!("{body}{body}")];
+        let mut cfg = AiHunterConfig { detection_mode: DetectionMode::SingleMethod, ..Default::default() };
+        cfg.max_length_ratio = 2.5;
+        assert!(!ai_hunter_pass(&texts, &cfg).is_empty());
+        cfg.max_length_ratio = 1.3;
+        assert!(ai_hunter_pass(&texts, &cfg).is_empty());
+        // Multi-method: requiring all six methods (pattern/character can't all pass) finds nothing.
+        let same = vec![body.clone(), body.clone()];
+        let mut multi = AiHunterConfig { detection_mode: DetectionMode::MultiMethod, ..Default::default() };
+        multi.methods_required = 2;
+        assert!(!ai_hunter_pass(&same, &multi).is_empty());
+        multi.methods_required = 7;
+        assert!(ai_hunter_pass(&same, &multi).is_empty());
+    }
+
+    #[test]
+    fn language_detection_threshold_and_language_codes() {
+        let korean = "\u{C548}\u{B155}\u{D558}\u{C138}\u{C694} ".repeat(20); // 100 Hangul letters
+        let english = "plain english text ".repeat(40);
+        let mut cfg = AiHunterConfig { lang_detection_enabled: true, lang_threshold: 50, ..Default::default() };
+        assert_eq!(check_non_target_language(&korean, &cfg), (true, 100));
+        let hits = ai_hunter_pass(&[english.clone(), korean.clone()], &cfg);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].non_target_chars, Some(100));
+        cfg.lang_threshold = 500;
+        assert!(!check_non_target_language(&korean, &cfg).0);
+        // Target given as a language code from the `languages` lists.
+        let c = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.language_detection.target_language", Value::from("kr")),
+            ("ai_hunter_config.language_detection.threshold_characters", Value::from(10)),
+        ]));
+        assert_eq!(c.resolved_target_language(), "korean");
+        assert!(!check_non_target_language(&korean, &c).0);
+        assert!(check_non_target_language(&english, &c).0);
+        // Danish's codes list edited: "da" no longer names Danish, so "dk" does.
+        let d = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.language_detection.target_language", Value::from("dk")),
+            ("ai_hunter_config.language_detection.languages.danish", serde_json::json!(["dk"])),
+        ]));
+        assert_eq!(d.resolved_target_language(), "danish");
+        for name in ["dutch", "finnish", "norwegian", "polish", "swedish"] {
+            let code = DEFAULT_LANGUAGES.iter().find(|(n, _)| *n == name).unwrap().1[0];
+            let c = AiHunterConfig { target_language: code.into(), ..Default::default() };
+            assert_eq!(c.resolved_target_language(), name);
+            let key = format!("ai_hunter_config.language_detection.languages.{name}");
+            let custom = AiHunterConfig::from_lookup(&|k: &str| (k == key).then(|| serde_json::json!(["zz"])));
+            let custom = AiHunterConfig { target_language: "zz".into(), ..custom };
+            assert_eq!(custom.resolved_target_language(), name);
+        }
+    }
+
+    #[test]
+    fn duplicate_retry_settings_are_read() {
+        // The translator's Retry Duplicate Bodies loop (glossarion-translator duplicate_retry.rs)
+        // uses these two settings.
+        let c = AiHunterConfig::from_lookup(&lookup(vec![
+            ("ai_hunter_config.retry_attempts", Value::from(4)),
+            ("ai_hunter_config.disable_temperature_change", Value::Bool(true)),
+        ]));
+        assert_eq!(c.retry_attempts, 4);
+        assert!(c.disable_temperature_change);
+        assert_eq!(AiHunterConfig::from_lookup(&lookup(vec![])).retry_attempts, 6);
     }
 }

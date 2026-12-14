@@ -9,6 +9,8 @@ ab_glyph = "0.2"
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
+# Lookaround regexes ported from Glossarion (number spacing fix, missing tag bracket fix).
+fancy-regex = "0.13"
 flate2.workspace = true
 futures.workspace = true
 glossarion-core = { path = "../glossarion-core" }
@@ -27,6 +29,8 @@ regex.workspace = true
 reqwest.workspace = true
 # FxHashMap: the map type tiktoken-rs's CoreBPE::new takes (tables load from downloaded files)
 rustc-hash = "1.1"
+# FFT for Advanced Watermark Removal (watermark.rs: numpy.fft in image_translator.py)
+rustfft = "6"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

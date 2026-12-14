@@ -51,7 +51,28 @@ interface UpdatesStore {
 }
 
 const LAST_CHECK_KEY = "gl-update-last-check";
-const CHECK_EVERY_MS = 24 * 60 * 60 * 1000;
+/** update_core._check_cache_duration: a startup check is skipped within 30 minutes of the last one. */
+export const CHECK_CACHE_SECS = 1800;
+
+/** The last check (epoch seconds): Glossarion's `last_update_check_time`, else this window's own record. */
+export function lastUpdateCheckSecs(config: Record<string, unknown>, storedMs: number): number {
+  const saved = Number(config.last_update_check_time ?? 0);
+  return Math.max(Number.isFinite(saved) ? saved : 0, storedMs > 0 ? storedMs / 1000 : 0);
+}
+
+/** `time.time() - last_update_check_time < 1800`: too soon for another automatic check. */
+export function checkedRecently(config: Record<string, unknown>, storedMs: number, nowMs: number): boolean {
+  return nowMs / 1000 - lastUpdateCheckSecs(config, storedMs) < CHECK_CACHE_SECS;
+}
+
+/** _save_last_check_time: every performed check is recorded in `last_update_check_time`. */
+async function recordCheckTime(): Promise<void> {
+  try { localStorage.setItem(LAST_CHECK_KEY, String(Date.now())); } catch { /* private mode */ }
+  try {
+    const api = new Api(await getConnection());
+    await api.patch({ last_update_check_time: Date.now() / 1000 });
+  } catch { /* not worth surfacing */ }
+}
 
 async function invokeCmd<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import("@tauri-apps/api/core");
@@ -87,7 +108,7 @@ export const useUpdates = create<UpdatesStore>((set, get) => ({
     set({ status: "checking", message: "" });
     try {
       const info = await invokeCmd<UpdateInfo | null>("check_for_updates");
-      try { localStorage.setItem(LAST_CHECK_KEY, String(Date.now())); } catch { /* private mode */ }
+      void recordCheckTime();
       set(info ? { status: "available", info, bannerDismissed: false } : { status: "none", info: null });
     } catch (err) {
       set({ status: "error", message: errText(err) });
@@ -124,21 +145,20 @@ export const useUpdates = create<UpdatesStore>((set, get) => ({
   },
 }));
 
-/** Check once a day on start (the Settings button checks any time). Honors "Check on Startup"
+/** Check on start unless the last check was under 30 minutes ago (the Settings button checks any time). Honors "Check on Startup"
  *  (`auto_update_check`, on by default) and records `last_update_check_time` like Glossarion does. */
 export async function runStartupUpdateCheck(): Promise<void> {
   if (!isTauri()) return;
-  let api: Api | null = null;
+  let config: Record<string, unknown> = {};
   try {
-    api = new Api(await getConnection());
-    const { config } = await api.config();
+    const api = new Api(await getConnection());
+    config = (await api.config()).config;
     if (shouldSkipStartupCheck(config)) return;
   } catch { /* engine not reachable yet: fall back to the default (check) */ }
-  let last = 0;
-  try { last = Number(localStorage.getItem(LAST_CHECK_KEY) ?? 0) || 0; } catch { /* private mode */ }
-  if (Date.now() - last < CHECK_EVERY_MS) return;
+  let stored = 0;
+  try { stored = Number(localStorage.getItem(LAST_CHECK_KEY) ?? 0) || 0; } catch { /* private mode */ }
+  if (checkedRecently(config, stored, Date.now())) return;
   await useUpdates.getState().check();
-  try { await api?.patch({ last_update_check_time: Date.now() / 1000 }); } catch { /* not worth surfacing */ }
 }
 
 /** `auto_update_check` is on unless the user turned it off. */

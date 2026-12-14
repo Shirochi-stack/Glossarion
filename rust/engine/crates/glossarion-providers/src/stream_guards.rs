@@ -37,13 +37,16 @@ pub const DEFAULT_REFUSAL_PATTERNS: &[&str] = &[
 ];
 
 /// Detect if a model response is an AI safety refusal rather than an actual translation.
-/// Only checks responses up to `max_len` chars (default 1000) to avoid false positives on long chapters.
+/// Only responses shorter than `max_len` chars are checked (Glossarion's `_check_for_refusal_patterns`:
+/// "Refusal Pattern Length Limit", `refusal_pattern_length_limit`, 0 or less means 1000), so a long
+/// chapter that quotes such a phrase is never taken for a refusal.
 pub fn detect_refusal(text: &str, custom_patterns: &[String], max_len: usize) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.chars().count() > max_len.max(100) {
+    let limit = if max_len == 0 { 1000 } else { max_len };
+    if text.chars().count() >= limit {
         return None;
     }
     let lc = trimmed.to_ascii_lowercase();
@@ -366,6 +369,16 @@ mod tests {
         assert!(rw.observe(phrase).is_none());
         assert!(rw.observe(phrase).is_none());
         assert!(rw.observe(phrase).is_some());
+    }
+
+    #[test]
+    fn refusal_check_skips_answers_at_or_over_the_length_limit() {
+        let text = "I cannot translate this content.";
+        let n = text.chars().count();
+        assert!(detect_refusal(text, &[], n + 1).is_some());
+        assert!(detect_refusal(text, &[], n).is_none());
+        // 0 means the default 1000, like Glossarion's `limit <= 0`
+        assert!(detect_refusal(text, &[], 0).is_some());
     }
 
     #[test]

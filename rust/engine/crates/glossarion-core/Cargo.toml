@@ -10,6 +10,9 @@ base64.workspace = true
 chrono.workspace = true
 csv.workspace = true
 flate2.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+# Pillow's encoders for image compression (image_codec.rs): progressive JPEG, lossy WebP (libwebp).
+jpeg-encoder = "0.7"
 lopdf.workspace = true
 pdf-extract.workspace = true
 quick-xml.workspace = true
@@ -22,6 +25,7 @@ thiserror.workspace = true
 ttf-parser.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+webp = { version = "0.3", default-features = false }
 zip.workspace = true
 
 [build-dependencies]

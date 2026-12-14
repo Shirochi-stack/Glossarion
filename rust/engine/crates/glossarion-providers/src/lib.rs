@@ -12,6 +12,8 @@ pub mod adapter_search_gemini;
 pub mod managed_auth;
 pub mod managed_runtime;
 pub mod provider_settings;
+pub mod http_settings;
+pub mod tor;
 pub mod adapter_authgem;
 pub mod adapter_authgpt;
 pub mod adapter_authgrok;

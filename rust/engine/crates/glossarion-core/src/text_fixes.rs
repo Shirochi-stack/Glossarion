@@ -128,9 +128,92 @@ pub fn fix_stray_p_gt_artifacts(text: &str) -> String {
     re.replace_all(text, "$1").into_owned()
 }
 
+/// Every tag `fix_empty_attr_tags` would rewrite (2+ empty attributes, or one on a non-standard
+/// tag), as literal matches. Port of `_iter_rewritable` (`src/_empty_attr_fix.py`).
+fn rewritable_empty_attr_tags(text: &str) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(&format!(r"(?s)<({TAG_NAME})((?:\s+{EMPTY_ATTR})+)\s*/?>")).unwrap()
+    });
+    re.captures_iter(text)
+        .filter(|c| should_rewrite(&c[1], &attr_names(&c[2])))
+        .map(|c| c[0].to_string())
+        .collect()
+}
+
+/// `count_empty_attr_tags` of `src/_empty_attr_fix.py`: how many empty-attribute tags the fix
+/// would rewrite (the QA scanner's "LLM token issue" count).
+pub fn count_empty_attr_tags(text: &str) -> usize {
+    rewritable_empty_attr_tags(text).len()
+}
+
+/// `find_empty_attr_tags`: up to `limit` of the tags counted by [`count_empty_attr_tags`].
+pub fn find_empty_attr_tags(text: &str, limit: usize) -> Vec<String> {
+    rewritable_empty_attr_tags(text).into_iter().take(limit).collect()
+}
+
+fn missing_bracket_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // `<p"Hello"</p>`: an opening tag whose `>` was dropped right before a quote.
+    RE.get_or_init(|| {
+        Regex::new("(?i)<(?:p|h[1-6]|li|div|blockquote)[\"'\u{201c}\u{2018}\u{300c}\u{300e}]").unwrap()
+    })
+}
+
+/// `count_missing_tag_brackets` of `src/_empty_attr_fix.py`.
+pub fn count_missing_tag_brackets(text: &str) -> usize {
+    missing_bracket_re().find_iter(text).count()
+}
+
+/// `find_missing_tag_brackets`: previews from the broken tag to the next `>` / `&gt;` (or 80 chars).
+pub fn find_missing_tag_brackets(text: &str, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in missing_bracket_re().find_iter(text) {
+        // the match ends after the quote; Python's lookahead ends before it
+        let quote_len = text[m.start()..m.end()].chars().last().map(|c| c.len_utf8()).unwrap_or(0);
+        let name_end = m.end() - quote_len;
+        let rest = &text[name_end..];
+        // the earliest `>` or `&gt;` (start, end)
+        let close = [rest.find('>').map(|i| (i, i + 1)), rest.find("&gt;").map(|i| (i, i + 4))]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(start, _)| *start);
+        let end = match close {
+            Some((_, e)) => name_end + e,
+            None => {
+                let mut e = name_end;
+                for (n, (i, ch)) in rest.char_indices().enumerate() {
+                    if n == 80 {
+                        break;
+                    }
+                    e = name_end + i + ch.len_utf8();
+                }
+                e
+            }
+        };
+        out.push(text[m.start()..end].to_string());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_rewritable_empty_attr_tags_and_missing_brackets() {
+        let t = "<p class=\"\">ok</p><status effects=\"\" high=\"\"></status><x a=\"\"/>";
+        assert_eq!(count_empty_attr_tags(t), 2);
+        assert_eq!(find_empty_attr_tags(t, 1), vec!["<status effects=\"\" high=\"\">".to_string()]);
+        let b = "<p\"Well, it's just a part.\"</p><p>fine</p><h2\u{201c}Hi\u{201d}&gt; x";
+        assert_eq!(count_missing_tag_brackets(b), 2);
+        let found = find_missing_tag_brackets(b, 10);
+        assert_eq!(found[0], "<p\"Well, it's just a part.\"</p>");
+        assert_eq!(found[1], "<h2\u{201c}Hi\u{201d}&gt;");
+    }
 
     #[test]
     fn rewrites_empty_attribute_tags() {

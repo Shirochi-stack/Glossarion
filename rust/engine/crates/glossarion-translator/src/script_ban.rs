@@ -1025,26 +1025,23 @@ fn preset_bias(input: &BanInput<'_>) -> Map<String, Value> {
     }
     let cfg = input.config;
     let glossary = input.stage == "glossary";
-    let key = |plain: &str| -> Vec<String> {
+    // The glossary stage reads only its own switches (Glossary settings' anti-duplicate tab), as
+    // `_get_anti_duplicate_env` reads GLOSSARY_<KEY> with no fallback to the translation value.
+    let flag = |glossary_key: &str, plain: &str| -> bool {
         if glossary {
-            vec![format!("glossary_{plain}"), plain.to_string()]
+            cfg.get_bool_any(&[glossary_key], false)
         } else {
-            vec![plain.to_string()]
+            cfg.get_bool_any(&[plain], false)
         }
     };
-    let flag = |plain: &str| -> bool {
-        let keys = key(plain);
-        let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-        cfg.get_bool_any(&refs, false)
-    };
-    if !flag("logit_bias_enabled") {
+    if !flag("glossary_logit_bias_enabled", "logit_bias_enabled") {
         return out;
     }
     let mut words: Vec<&str> = Vec::new();
-    if flag("bias_common_words") {
+    if flag("glossary_bias_common_words", "bias_common_words") {
         words.extend(["the", "and", "said"]);
     }
-    if flag("bias_repetitive_phrases") {
+    if flag("glossary_bias_repetitive_phrases", "bias_repetitive_phrases") {
         words.extend([
             "suddenly", "instantly", "immediately", "slightly", "faintly", "indeed", "however",
             "actually", "really", "very",
@@ -1059,9 +1056,12 @@ fn preset_bias(input: &BanInput<'_>) -> Map<String, Value> {
     let Some(bpe) = bpe_for(name) else {
         return out;
     };
-    let strength_keys = key("logit_bias_strength");
-    let refs: Vec<&str> = strength_keys.iter().map(|s| s.as_str()).collect();
-    let strength = cfg.get_f64_any(&refs, 1.0);
+    // Bias Strength: the Glossary Manager's own (-0.5 by default) for glossary requests
+    let strength = if glossary {
+        cfg.get_f64_any(&["glossary_logit_bias_strength"], -0.5)
+    } else {
+        cfg.get_f64_any(&["logit_bias_strength"], 1.0)
+    };
     let value = -(strength.abs().min(100.0));
     if value == 0.0 {
         return out;

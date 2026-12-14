@@ -11,6 +11,10 @@ pub struct CompileChapter {
     pub id: String,
     pub title: String,
     pub html: String,
+    /// The chapter's untranslated title (TOC deduplication compares these unless
+    /// `deduplicate_toc_use_translated` is on). Empty means `title`.
+    #[serde(default)]
+    pub source_title: String,
 }
 
 /// How the EPUB is built (the `epub_*`, navigation, cover, gallery and repair settings; defaults are
@@ -38,8 +42,22 @@ pub struct EpubBuildOptions {
     pub fix_stray_p_gt: bool,
     /// `deduplicate_toc`.
     pub deduplicate_toc: bool,
+    /// `deduplicate_toc_use_translated`: deduplicate on the translated titles instead of the source ones.
+    pub deduplicate_toc_use_translated: bool,
     /// `Interactive_Images/glossarion_interactive.css` of the book when `interactive_css_enabled` is on.
     pub interactive_css: Option<PathBuf>,
+    /// `enable_image_compression`: the book's images become WebP (`_compress_images` of
+    /// `epub_converter.py`).
+    pub compress_images: bool,
+    /// `image_compression_quality`: WebP quality of the compressed images.
+    pub compression_quality: u8,
+    /// `exclude_cover_compression`: the cover keeps its format.
+    pub exclude_cover_compression: bool,
+    /// `exclude_gif_compression`: GIF images are left out of the compression.
+    pub exclude_gif_compression: bool,
+    /// Worker threads that prepare the chapter pages (`enable_parallel_extraction` /
+    /// `extraction_workers`; 1 = one after another).
+    pub workers: usize,
 }
 
 impl Default for EpubBuildOptions {
@@ -55,9 +73,46 @@ impl Default for EpubBuildOptions {
             fix_empty_attr_tags: false,
             fix_stray_p_gt: false,
             deduplicate_toc: false,
+            deduplicate_toc_use_translated: false,
             interactive_css: None,
+            compress_images: false,
+            compression_quality: 80,
+            exclude_cover_compression: true,
+            exclude_gif_compression: true,
+            workers: 1,
         }
     }
+}
+
+/// Glossarion's extraction worker count: `extraction_workers` (default half the CPU cores,
+/// 2..8) when Enable Parallel Processing (`enable_parallel_extraction`) is on, else 1.
+pub fn extraction_workers(cfg: &crate::config::ConfigStore) -> usize {
+    if !cfg.get_bool_any(&["enable_parallel_extraction"], true) {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let default = (cpus / 2).clamp(2, 8) as u64;
+    cfg.get_u64_any(&["extraction_workers"], default).clamp(1, 64) as usize
+}
+
+/// Run `f` over `items` on up to `workers` threads; results keep the input order.
+fn parallel_map<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = workers.clamp(1, items.len().max(1));
+    if workers == 1 {
+        return items.iter().map(&f).collect();
+    }
+    let size = items.len().div_ceil(workers);
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(size)
+            .map(|chunk| s.spawn(move || chunk.iter().map(f).collect::<Vec<R>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("chapter worker panicked"))
+            .collect()
+    })
 }
 
 impl EpubBuildOptions {
@@ -88,7 +143,20 @@ impl EpubBuildOptions {
                 .get_bool_any(&["fix_empty_attr_tags_epub"], d.fix_empty_attr_tags),
             fix_stray_p_gt: cfg.get_bool_any(&["fix_stray_p_gt_epub"], d.fix_stray_p_gt),
             deduplicate_toc: cfg.get_bool_any(&["deduplicate_toc"], d.deduplicate_toc),
+            deduplicate_toc_use_translated: cfg.get_bool_any(
+                &["deduplicate_toc_use_translated"],
+                d.deduplicate_toc_use_translated,
+            ),
             interactive_css: (interactive_enabled && css.is_file()).then_some(css),
+            compress_images: cfg.get_bool_any(&["enable_image_compression"], d.compress_images),
+            compression_quality: cfg
+                .get_u64_any(&["image_compression_quality"], d.compression_quality as u64)
+                .clamp(1, 100) as u8,
+            exclude_cover_compression: cfg
+                .get_bool_any(&["exclude_cover_compression"], d.exclude_cover_compression),
+            exclude_gif_compression: cfg
+                .get_bool_any(&["exclude_gif_compression"], d.exclude_gif_compression),
+            workers: extraction_workers(cfg),
         }
     }
 }
@@ -111,6 +179,9 @@ pub struct CompileEpubRequest {
     pub custom_css_path: Option<PathBuf>,
     pub chapters: Vec<CompileChapter>,
     pub output_path: PathBuf,
+    /// Extra images written to `assets/` (remote images downloaded to `<output>/images`).
+    #[serde(default)]
+    pub extra_assets: Vec<PathBuf>,
     #[serde(default)]
     pub options: EpubBuildOptions,
 }
@@ -296,6 +367,56 @@ fn wrap_xhtml(title: &str, body_or_html: &str, o: &WrapOptions) -> String {
     )
 }
 
+/// The Interactive Images pictures a chapter shows (`src="Interactive_Images/NAME"`, files in
+/// `picture_dir`): the chapter with those sources pointed at `{up}assets/NAME`, and the names. A
+/// source whose file is missing stays as it is.
+pub fn embed_interactive_pictures(html: &str, picture_dir: &Path, up: &str) -> (String, Vec<String>) {
+    let Ok(re) = regex::Regex::new(r#"(?i)(\bsrc\s*=\s*["'])Interactive_Images/([^"'/\\]+)(["'])"#) else {
+        return (html.to_string(), Vec::new());
+    };
+    let mut names: Vec<String> = Vec::new();
+    let out = re.replace_all(html, |c: &regex::Captures| {
+        let name = c[2].to_string();
+        let lc = name.to_ascii_lowercase();
+        if asset_media_type(&lc).map_or(true, |m| !m.starts_with("image/")) || !picture_dir.join(&name).is_file() {
+            return c[0].to_string();
+        }
+        if !names.contains(&name) {
+            names.push(name.clone());
+        }
+        format!("{}{up}assets/{name}{}", &c[1], &c[3])
+    });
+    (out.into_owned(), names)
+}
+
+/// `_compress_single_image` of `epub_converter.py`: a raster image becomes WebP at the compression
+/// quality (transparency kept). `None` keeps the image as it is: compression off for it (the cover
+/// or a GIF when those are excluded), an SVG, or an image that cannot be decoded. A GIF that is not
+/// excluded keeps its bytes (Python only re-saves it in place with `optimize=True`).
+fn compress_epub_image(bytes: &[u8], base: &str, opts: &EpubBuildOptions, is_cover: bool) -> Option<(Vec<u8>, String)> {
+    let lc = base.to_ascii_lowercase();
+    if !opts.compress_images || (is_cover && opts.exclude_cover_compression) {
+        return None;
+    }
+    if lc.ends_with(".gif") || lc.ends_with(".svg") || asset_media_type(&lc).map(|m| !m.starts_with("image/")).unwrap_or(true) {
+        return None;
+    }
+    let img = image::load_from_memory(bytes).ok()?;
+    let keep_alpha = crate::image_codec::has_alpha(&img);
+    let out = crate::image_codec::encode_webp(&img, Some(opts.compression_quality as f32), keep_alpha).ok()?;
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base);
+    Some((out, format!("{stem}.webp")))
+}
+
+/// Point the `assets/` references of a chapter at the renamed (compressed) images.
+fn rename_asset_refs(xhtml: &str, renamed: &[(String, String)]) -> String {
+    let mut out = xhtml.to_string();
+    for (old, new) in renamed {
+        out = out.replace(&format!("assets/{old}"), &format!("assets/{new}"));
+    }
+    out
+}
+
 fn asset_media_type(lc_name: &str) -> Option<&'static str> {
     if lc_name.ends_with(".jpg") || lc_name.ends_with(".jpeg") {
         Some("image/jpeg")
@@ -408,6 +529,16 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
     let mut asset_manifest = String::new();
     let mut asset_names: Vec<String> = Vec::new();
     let mut seen_assets = std::collections::HashSet::new();
+    // Compressed images renamed to .webp: (old base name, new base name)
+    let mut renamed_assets: Vec<(String, String)> = Vec::new();
+    let source_cover_base: Option<String> = if opts.compress_images {
+        source_epub
+            .and_then(|p| crate::epub::inspect_epub(p).ok())
+            .and_then(|m| m.cover_path)
+            .and_then(|cp| Path::new(&cp).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+    } else {
+        None
+    };
     if let Some(src_epub) = source_epub {
         if let Ok(src_file) = File::open(src_epub) {
             if let Ok(mut src_zip) = ZipArchive::new(src_file) {
@@ -436,6 +567,21 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
                             }
                             let mut buf = Vec::new();
                             if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
+                                let mut base = base;
+                                let mut mt = mt;
+                                if opts.compress_images {
+                                    let is_cover = source_cover_base.as_deref() == Some(base.to_ascii_lowercase().as_str());
+                                    if let Some((bytes, new_base)) = compress_epub_image(&buf, &base, opts, is_cover) {
+                                        if new_base == base || seen_assets.insert(new_base.to_ascii_lowercase()) {
+                                            if new_base != base {
+                                                renamed_assets.push((base.clone(), new_base.clone()));
+                                            }
+                                            buf = bytes;
+                                            base = new_base;
+                                            mt = "image/webp";
+                                        }
+                                    }
+                                }
                                 let rel_href = format!("assets/{base}");
                                 if zip
                                     .start_file(format!("OEBPS/{rel_href}"), deflated)
@@ -456,6 +602,30 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
                     }
                 }
             }
+        }
+    }
+
+    // 3c. Extra images (downloaded remote images)
+    for path in &req.extra_assets {
+        let Some(base) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let Some(mt) = asset_media_type(&base.to_ascii_lowercase()) else {
+            continue;
+        };
+        if !seen_assets.insert(base.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Ok(buf) = std::fs::read(path) {
+            let rel_href = format!("assets/{base}");
+            zip.start_file(format!("OEBPS/{rel_href}"), deflated)?;
+            zip.write_all(&buf)?;
+            asset_manifest.push_str(&format!(
+                "    <item id=\"extra_asset_{}\" href=\"{}\" media-type=\"{mt}\"/>\n",
+                asset_names.len() + seen_assets.len(),
+                xml_escape(&rel_href)
+            ));
+            asset_names.push(base);
         }
     }
 
@@ -492,6 +662,12 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
         None
     };
 
+    let cover_bytes_ext = cover_bytes_ext.map(|(bytes, ext)| {
+        match compress_epub_image(&bytes, &format!("cover.{ext}"), opts, true) {
+            Some((webp, _)) => (webp, "webp".to_string()),
+            None => (bytes, ext),
+        }
+    });
     if let Some((bytes, ext)) = cover_bytes_ext {
         let mime = match ext.as_str() {
             "png" => "image/png",
@@ -511,7 +687,7 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
     }
 
     // 5. Chapters + manifest/spine/nav/ncx entries
-    let rewrite_assets = source_epub.is_some();
+    let rewrite_assets = source_epub.is_some() || !req.extra_assets.is_empty();
     let wrap_opts = WrapOptions {
         rewrite_assets,
         up,
@@ -525,8 +701,9 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
     let mut ncx_points = String::new();
     let mut seen_titles = std::collections::HashSet::new();
     let mut nav_count = 0usize;
-    let mut add_nav = |href: &str, title: &str, nav_links: &mut String, ncx_points: &mut String| {
-        if opts.deduplicate_toc && !seen_titles.insert(title.trim().to_lowercase()) {
+    // `dedup_key` is the source title unless `deduplicate_toc_use_translated` (exact match, as Glossarion)
+    let mut add_nav = |href: &str, title: &str, dedup_key: &str, nav_links: &mut String, ncx_points: &mut String| {
+        if opts.deduplicate_toc && !seen_titles.insert(dedup_key.trim().to_string()) {
             return;
         }
         nav_count += 1;
@@ -552,11 +729,14 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
         }
     }
 
-    for (idx, ch) in req.chapters.iter().enumerate() {
-        let num = idx + 1;
-        let filename = format!("chapter_{num:04}.xhtml");
-        let href = format!("{dir_prefix}{filename}");
-        let item_id = format!("ch_{num:04}");
+    let picture_dir = req
+        .output_path
+        .parent()
+        .map(|p| p.join("Interactive_Images"))
+        .filter(|p| p.is_dir());
+    let mut picture_idx = 0usize;
+    // The chapter pages are prepared on the extraction workers, then written in order.
+    let pages = parallel_map(&req.chapters, opts.workers, |ch| {
         let mut html = ch.html.clone();
         if opts.fix_empty_attr_tags {
             html = crate::text_fixes::fix_empty_attr_tags(&html);
@@ -564,7 +744,38 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
         if opts.fix_stray_p_gt {
             html = crate::text_fixes::fix_stray_p_gt_artifacts(&html);
         }
-        let xhtml = wrap_xhtml(&ch.title, &html, &wrap_opts);
+        // Interactive Images pictures of the output folder go into the book (the files are
+        // written below, in chapter order)
+        let mut pictures = Vec::new();
+        if let Some(dir) = &picture_dir {
+            let (rewritten, names) = embed_interactive_pictures(&html, dir, up);
+            html = rewritten;
+            pictures = names;
+        }
+        (rename_asset_refs(&wrap_xhtml(&ch.title, &html, &wrap_opts), &renamed_assets), pictures)
+    });
+    for (idx, (ch, (xhtml, pictures))) in req.chapters.iter().zip(pages).enumerate() {
+        if let Some(dir) = &picture_dir {
+            for name in pictures {
+                if !seen_assets.insert(name.to_ascii_lowercase()) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(dir.join(&name)) else { continue };
+                let mt = asset_media_type(&name.to_ascii_lowercase()).unwrap_or("image/png");
+                let rel_href = format!("assets/{name}");
+                zip.start_file(format!("OEBPS/{rel_href}"), deflated)?;
+                zip.write_all(&bytes)?;
+                picture_idx += 1;
+                asset_manifest.push_str(&format!(
+                    "    <item id=\"glx_img_{picture_idx}\" href=\"{}\" media-type=\"{mt}\"/>\n",
+                    xml_escape(&rel_href)
+                ));
+            }
+        }
+        let num = idx + 1;
+        let filename = format!("chapter_{num:04}.xhtml");
+        let href = format!("{dir_prefix}{filename}");
+        let item_id = format!("ch_{num:04}");
         zip.start_file(format!("OEBPS/{href}"), deflated)?;
         zip.write_all(xhtml.as_bytes())?;
 
@@ -572,7 +783,12 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
             "    <item id=\"{item_id}\" href=\"{href}\" media-type=\"application/xhtml+xml\"/>\n"
         ));
         spine_items.push_str(&format!("    <itemref idref=\"{item_id}\"/>\n"));
-        add_nav(&href, &ch.title, &mut nav_links, &mut ncx_points);
+        let dedup_key = if opts.deduplicate_toc_use_translated || ch.source_title.trim().is_empty() {
+            ch.title.as_str()
+        } else {
+            ch.source_title.as_str()
+        };
+        add_nav(&href, &ch.title, dedup_key, &mut nav_links, &mut ncx_points);
     }
 
     // optional gallery page of the book's images
@@ -594,7 +810,7 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
             "    <item id=\"gallery\" href=\"{href}\" media-type=\"application/xhtml+xml\"/>\n"
         ));
         spine_items.push_str("    <itemref idref=\"gallery\"/>\n");
-        add_nav(&href, "Gallery", &mut nav_links, &mut ncx_points);
+        add_nav(&href, "Gallery", "Gallery", &mut nav_links, &mut ncx_points);
     }
 
     // 6. OEBPS/nav.xhtml (EPUB 3 navigation)
@@ -805,11 +1021,13 @@ mod tests {
                     id: "ch1".into(),
                     title: "Chapter 1".into(),
                     html: "<p>Hello world.</p>".into(),
+                    source_title: String::new(),
                 },
                 CompileChapter {
                     id: "ch2".into(),
                     title: "Chapter 2".into(),
                     html: "<p>Second chapter.</p>".into(),
+                    source_title: String::new(),
                 },
             ],
             output_path: out.clone(),
@@ -833,11 +1051,13 @@ mod tests {
                     id: "1".into(),
                     title: "Same".into(),
                     html: "<p>One<br>two</p>".into(),
+                    source_title: String::new(),
                 },
                 CompileChapter {
                     id: "2".into(),
                     title: "Same".into(),
                     html: "<p>Two</p>".into(),
+                    source_title: String::new(),
                 },
             ],
             output_path: out,
@@ -850,6 +1070,32 @@ mod tests {
         crate::epub::read_epub_entry_bytes(path, name)
             .ok()
             .map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
+    #[test]
+    fn interactive_images_pictures_are_packaged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pictures = tmp.path().join("Interactive_Images");
+        std::fs::create_dir_all(&pictures).unwrap();
+        std::fs::write(pictures.join("Glossarion_ch001_1.png"), b"\x89PNGdata").unwrap();
+        let out = tmp.path().join("book.epub");
+        let mut req = sample_request(out.clone(), EpubBuildOptions::default());
+        req.chapters[0].html = "<p>One</p><figure class=\"glx-figure\" data-glx=\"img\"><img class=\"glx-illustration\" src=\"Interactive_Images/Glossarion_ch001_1.png\" alt=\"\"/></figure><img src=\"Interactive_Images/missing.png\"/>".into();
+        compile_epub(&req).unwrap();
+        let ch = read_entry(&out, "OEBPS/chapter_0001.xhtml").unwrap();
+        assert!(ch.contains("src=\"assets/Glossarion_ch001_1.png\""), "{ch}");
+        assert!(ch.contains("src=\"Interactive_Images/missing.png\""));
+        let bytes = crate::epub::read_epub_entry_bytes(&out, "OEBPS/assets/Glossarion_ch001_1.png").unwrap();
+        assert_eq!(bytes, b"\x89PNGdata");
+        let opf = read_entry(&out, "OEBPS/content.opf").unwrap();
+        assert!(opf.contains("href=\"assets/Glossarion_ch001_1.png\" media-type=\"image/png\""));
+        let (html, names) = embed_interactive_pictures(
+            "<img src='Interactive_Images/Glossarion_ch001_1.png'/>",
+            &pictures,
+            "../",
+        );
+        assert_eq!(html, "<img src='../assets/Glossarion_ch001_1.png'/>");
+        assert_eq!(names, vec!["Glossarion_ch001_1.png"]);
     }
 
     #[test]
@@ -871,6 +1117,31 @@ mod tests {
         assert!(read_entry(&v3, "OEBPS/nav.xhtml").is_some());
         assert!(read_entry(&v3, "OEBPS/content.opf").unwrap().contains("version=\"3.0\""));
         assert!(validate_epub_path(&v3).valid);
+    }
+
+    #[test]
+    fn extraction_workers_prepare_pages_in_order() {
+        let items: Vec<usize> = (0..23).collect();
+        assert_eq!(parallel_map(&items, 4, |i| i * 2), items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = crate::config::ConfigStore::new(crate::db::Db::open(&tmp.path().join("c.db")).unwrap());
+        assert!((2..=8).contains(&extraction_workers(&cfg)));
+        let mut up = serde_json::Map::new();
+        up.insert("extraction_workers".into(), serde_json::json!(5));
+        cfg.patch(&up).unwrap();
+        assert_eq!(extraction_workers(&cfg), 5);
+        up.insert("enable_parallel_extraction".into(), serde_json::json!(false));
+        cfg.patch(&up).unwrap();
+        assert_eq!(extraction_workers(&cfg), 1);
+        let one = tmp.path().join("one.epub");
+        let many = tmp.path().join("many.epub");
+        compile_epub(&sample_request(one.clone(), EpubBuildOptions::default())).unwrap();
+        compile_epub(&sample_request(many.clone(), EpubBuildOptions { workers: 4, ..Default::default() })).unwrap();
+        assert!(read_entry(&many, "OEBPS/chapter_0001.xhtml").is_some());
+        assert_eq!(
+            read_entry(&one, "OEBPS/chapter_0001.xhtml"),
+            read_entry(&many, "OEBPS/chapter_0001.xhtml")
+        );
     }
 
     #[test]
@@ -919,4 +1190,83 @@ mod tests {
         req.options.attach_css_to_chapters = true;
         compile_epub(&req).unwrap();
         assert!(read_entry(&out, "OEBPS/style.css").unwrap().contains("color: red"));
-    }}
+    }
+
+    fn png_bytes() -> Vec<u8> {
+        let img = image::RgbImage::from_fn(16, 16, |x, y| image::Rgb([(x * 16) as u8, (y * 16) as u8, 7]));
+        crate::image_codec::encode_png(&image::DynamicImage::ImageRgb8(img), 6).unwrap()
+    }
+
+    #[test]
+    fn image_compression_makes_webp_and_honours_exclusions() {
+        let mut opts = EpubBuildOptions::default();
+        assert!(compress_epub_image(&png_bytes(), "a.png", &opts, false).is_none());
+        opts.compress_images = true;
+        let (webp, name) = compress_epub_image(&png_bytes(), "a.png", &opts, false).unwrap();
+        assert_eq!(name, "a.webp");
+        assert_eq!(crate::image_codec::sniff_format(&webp), Some("webp"));
+        // the cover and GIFs are excluded by default
+        assert!(compress_epub_image(&png_bytes(), "cover.png", &opts, true).is_none());
+        assert!(compress_epub_image(b"GIF89a", "x.gif", &opts, false).is_none());
+        opts.exclude_cover_compression = false;
+        assert!(compress_epub_image(&png_bytes(), "cover.png", &opts, true).is_some());
+        let renamed = vec![("a.png".to_string(), "a.webp".to_string())];
+        assert_eq!(
+            rename_asset_refs("<img src=\"assets/a.png\"/><img src=\"assets/ba.png\"/>", &renamed),
+            "<img src=\"assets/a.webp\"/><img src=\"assets/ba.png\"/>"
+        );
+    }
+
+    #[test]
+    fn compressed_cover_is_written_as_webp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cover = tmp.path().join("c.png");
+        std::fs::write(&cover, png_bytes()).unwrap();
+        let out = tmp.path().join("c.epub");
+        let mut req = sample_request(
+            out.clone(),
+            EpubBuildOptions { compress_images: true, exclude_cover_compression: false, ..Default::default() },
+        );
+        req.cover_path = Some(cover.clone());
+        compile_epub(&req).unwrap();
+        assert!(crate::epub::read_epub_entry_bytes(&out, "OEBPS/cover.webp").is_ok());
+        assert!(read_entry(&out, "OEBPS/content.opf").unwrap().contains("image/webp"));
+        req.options.exclude_cover_compression = true;
+        compile_epub(&req).unwrap();
+        assert!(crate::epub::read_epub_entry_bytes(&out, "OEBPS/cover.png").is_ok());
+    }
+
+    #[test]
+    fn toc_dedup_uses_source_titles_unless_translated_is_chosen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut req = sample_request(
+            tmp.path().join("d.epub"),
+            EpubBuildOptions { deduplicate_toc: true, ..Default::default() },
+        );
+        // same translated title, different source titles: both stay unless the translated ones are compared
+        req.chapters[0].source_title = "제1화".into();
+        req.chapters[1].source_title = "제2화".into();
+        compile_epub(&req).unwrap();
+        let ncx = read_entry(&req.output_path, "OEBPS/toc.ncx").unwrap();
+        assert_eq!(ncx.matches("<navPoint").count(), 2);
+        req.options.deduplicate_toc_use_translated = true;
+        compile_epub(&req).unwrap();
+        let ncx = read_entry(&req.output_path, "OEBPS/toc.ncx").unwrap();
+        assert_eq!(ncx.matches("<navPoint").count(), 1);
+    }
+
+    #[test]
+    fn extra_assets_are_packed_and_referenced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("remote_0123456789abcdef0123.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+        let mut req = sample_request(tmp.path().join("e.epub"), EpubBuildOptions::default());
+        req.chapters[0].html = "<p><img src=\"images/remote_0123456789abcdef0123.png\"/></p>".into();
+        req.extra_assets = vec![img];
+        compile_epub(&req).unwrap();
+        assert!(read_entry(&req.output_path, "OEBPS/assets/remote_0123456789abcdef0123.png").is_some());
+        let ch = read_entry(&req.output_path, "OEBPS/chapter_0001.xhtml").unwrap();
+        assert!(ch.contains("src=\"assets/remote_0123456789abcdef0123.png\""), "{ch}");
+        assert!(read_entry(&req.output_path, "OEBPS/content.opf").unwrap().contains("assets/remote_0123456789abcdef0123.png"));
+    }
+}
