@@ -14,7 +14,7 @@ futures.workspace = true
 glossarion-core = { path = "../glossarion-core" }
 glossarion-providers = { path = "../glossarion-providers" }
 glossarion-qa = { path = "../glossarion-qa" }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 # ONNX Runtime is NOT linked or bundled: load-dynamic opens the library the user downloads at runtime
 # (manga_deps.rs: deps/onnxruntime/1.22.0, the release matching this ort version's C API 22).
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }

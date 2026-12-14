@@ -8,10 +8,8 @@ use crate::events::EventBus;
 use crate::manga::{MangaBubble, MangaPageTranslation};
 use crate::manga_render as render;
 use crate::manga_settings::{MangaSettings, OCR_UNAVAILABLE_MARKER};
-use crate::manga_vision::{
-    inpainter_candidates, Detection, Detector, Inpainter, MangaModels, MangaOcr, DETECTOR_FILE,
-    OCR_DECODER_FILE, OCR_ENCODER_FILE, OCR_VOCAB_FILE,
-};
+use crate::manga_ocr_local::{HayaiOcr, RapidOcr};
+use crate::manga_vision::{Detection, Detector, Inpainter, MangaModels, MangaOcr};
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use futures::StreamExt;
@@ -105,68 +103,101 @@ pub fn apply_language(prompt: &str, language: &str) -> String {
 // Models
 // ---------------------------------------------------------------------------------------------
 
-/// Load the downloaded local models the settings ask for. Missing models are not an error: the
-/// pipeline falls back to the vision LLM, and `notes` tells the job log why.
+/// Load the downloaded local models the settings ask for (`manga_options::required_models`). Missing
+/// models are not an error: the pipeline falls back to the vision LLM (OCR) or the surrounding colour
+/// (cleaning), and `notes` tells the job log why.
 pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
     let mut models = MangaModels::default();
     if data_dir.as_os_str().is_empty() {
         models.notes.push("no data folder, local manga models are unavailable".into());
         return models;
     }
-    // ONNX Runtime is downloaded at runtime (Manga tab > Download dependencies), never bundled.
-    let wants_any = s.bubble_detection_enabled || !s.skip_inpainting || s.ocr_provider.to_ascii_lowercase().contains("manga");
-    if wants_any {
-        if let Err(e) = crate::manga_deps::ensure_ort(data_dir) {
-            models.notes.push(format!("local manga models are unavailable: {e}"));
-            return models;
-        }
+    if !crate::manga_options::needs_runtime(s) {
+        return models;
     }
-    let dir = crate::manga::manga_models_dir(data_dir);
-    if s.bubble_detection_enabled {
-        let custom = PathBuf::from(s.bubble_model_path.trim());
-        let path = if !s.bubble_model_path.trim().is_empty() && custom.is_file() {
-            custom
-        } else {
-            dir.join(DETECTOR_FILE)
-        };
-        if path.is_file() {
-            match Detector::load(&path) {
+    // ONNX Runtime is downloaded at runtime (Manga tab > Download dependencies), never bundled.
+    if let Err(e) = crate::manga_deps::ensure_ort(data_dir) {
+        models.notes.push(format!("local manga models are unavailable: {e}"));
+        return models;
+    }
+    let path = |id: &str, i: usize| crate::manga::model_file_path(data_dir, id, i).unwrap_or_default();
+    let installed = |id: &str| crate::manga::model_installed(data_dir, id);
+
+    // detector: the chosen RT-DETR export, or the user's own file
+    let detector_path = if crate::manga_options::custom_detector(s) {
+        Some(PathBuf::from(s.bubble_model_path.trim()))
+    } else {
+        crate::manga_options::detector_model(s).map(|id| path(id, 0))
+    };
+    if let Some(p) = detector_path {
+        if p.is_file() {
+            match Detector::load(&p) {
                 Ok(d) => models.detector = Some(Arc::new(d)),
                 Err(e) => models.notes.push(format!("bubble detector not loaded: {e}")),
             }
         } else {
-            models
-                .notes
-                .push("bubble detector is not installed (Manga Studio > On-Demand Models); using the whole page".into());
+            models.notes.push(format!(
+                "bubble detector {} is not installed (Manga Studio > On-Demand Models); using the whole page",
+                p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            ));
         }
+    } else if s.bubble_detection_enabled && s.detector_type.eq_ignore_ascii_case("yolo") {
+        models.notes.push(format!("YOLOv8 detectors are not available here ({}); using the whole page", crate::manga_options::YOLO_REASON));
     }
-    let wants_local_ocr = s.ocr_provider.to_ascii_lowercase().contains("manga");
-    if wants_local_ocr {
-        let (e, d, v) = (dir.join(OCR_ENCODER_FILE), dir.join(OCR_DECODER_FILE), dir.join(OCR_VOCAB_FILE));
-        if e.is_file() && d.is_file() && v.is_file() {
-            match MangaOcr::load(&e, &d, &v) {
-                Ok(o) => models.ocr = Some(Arc::new(o)),
-                Err(err) => models.notes.push(format!("MangaOCR not loaded: {err}")),
+
+    match s.ocr_provider.to_ascii_lowercase().as_str() {
+        "manga-ocr" => {
+            if installed("manga_ocr_onnx") {
+                match MangaOcr::load(&path("manga_ocr_onnx", 0), &path("manga_ocr_onnx", 1), &path("manga_ocr_onnx", 2)) {
+                    Ok(o) => models.ocr = Some(Arc::new(o)),
+                    Err(err) => models.notes.push(format!("Manga OCR not loaded: {err}")),
+                }
+            } else {
+                models.notes.push("Manga OCR is not installed; reading text with the vision model instead".into());
+            }
+        }
+        "hayai-ocr" => {
+            if installed("hayai_ocr") {
+                match HayaiOcr::load(&path("hayai_ocr", 0), &path("hayai_ocr", 1), &path("hayai_ocr", 2)) {
+                    Ok(o) => models.hayai = Some(Arc::new(o)),
+                    Err(err) => models.notes.push(format!("Hayai OCR not loaded: {err}")),
+                }
+            } else {
+                models.notes.push("Hayai OCR is not installed; reading text with the vision model instead".into());
+            }
+        }
+        "rapidocr" => {
+            let ids = crate::manga_options::rapidocr_models(s);
+            if ids.iter().all(|id| installed(*id)) {
+                let recognizers: Vec<(PathBuf, PathBuf)> =
+                    ids.iter().skip(1).map(|id| (path(*id, 0), path(*id, 1))).collect();
+                match RapidOcr::load(&path(ids[0], 0), &recognizers) {
+                    Ok(o) => models.rapid = Some(Arc::new(o)),
+                    Err(err) => models.notes.push(format!("RapidOCR not loaded: {err}")),
+                }
+            } else {
+                models.notes.push("RapidOCR models are not installed; reading text with the vision model instead".into());
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(id) = crate::manga_options::inpaint_model(s) {
+        if installed(id) {
+            match Inpainter::load(&path(id, 0)) {
+                Ok(i) => models.inpainter = Some(Arc::new(i)),
+                Err(e) => models.notes.push(format!("inpainter {id} not loaded: {e}")),
             }
         } else {
             models
                 .notes
-                .push("MangaOCR is not installed; reading text with the vision model instead".into());
+                .push(format!("inpainter {id} is not installed; the text area is filled with the surrounding color"));
         }
-    }
-    if !s.skip_inpainting {
-        let found = inpainter_candidates(&dir, &s.local_inpaint_method)
-            .into_iter()
-            .find(|p| p.is_file());
-        match found {
-            Some(p) => match Inpainter::load(&p) {
-                Ok(i) => models.inpainter = Some(Arc::new(i)),
-                Err(e) => models.notes.push(format!("LaMa inpainter not loaded: {e}")),
-            },
-            None => models
-                .notes
-                .push("LaMa inpainter is not installed; the text area is filled with the surrounding color".into()),
-        }
+    } else if crate::manga_options::uses_local_inpainting(s) {
+        models.notes.push(format!(
+            "the local inpainting model '{}' needs PyTorch and is not available here; the text area is filled with the surrounding color",
+            s.local_inpaint_method
+        ));
     }
     models
 }
@@ -464,11 +495,38 @@ async fn detect(env: &PageEnv<'_>, img: &RgbImage) -> Result<Vec<Detection>> {
     Ok(dets)
 }
 
-/// Read the text of every region, locally with MangaOCR or with the vision model.
+/// A loaded local OCR model.
+#[derive(Clone)]
+enum LocalReader {
+    MangaOcr(Arc<MangaOcr>),
+    Hayai(Arc<HayaiOcr>),
+    Rapid(Arc<RapidOcr>),
+}
+
+impl LocalReader {
+    fn recognize(&self, crop: &RgbImage) -> Result<String> {
+        match self {
+            Self::MangaOcr(o) => o.recognize(crop),
+            Self::Hayai(o) => o.recognize(crop),
+            Self::Rapid(o) => o.recognize(crop),
+        }
+    }
+}
+
+/// Read the text of every region: a local model (Manga OCR, Hayai OCR, RapidOCR), a cloud OCR API
+/// (Google Cloud Vision, Azure) or the vision model.
 async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection]) -> Vec<String> {
     let s = env.settings;
     let (w, h) = img.dimensions();
-    let local = env.models.ocr.clone();
+    let local: Option<LocalReader> = if let Some(o) = env.models.hayai.clone() {
+        Some(LocalReader::Hayai(o))
+    } else if let Some(o) = env.models.rapid.clone() {
+        Some(LocalReader::Rapid(o))
+    } else {
+        env.models.ocr.clone().map(LocalReader::MangaOcr)
+    };
+    let provider = s.ocr_provider.to_ascii_lowercase();
+    let cloud = matches!(provider.as_str(), "google" | "azure" | "azure-document-intelligence").then_some(provider);
     let format = request_format(s).to_string();
     let ocr_prompt = apply_language(&s.ocr_prompt, &s.target_language);
     let max_tokens = Some(s.output_token_limit(env.config).unwrap_or(8192));
@@ -477,6 +535,7 @@ async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection]) -> 
     let results: Vec<(usize, String)> = futures::stream::iter(jobs)
         .map(|(i, d)| {
             let local = local.clone();
+            let cloud = cloud.clone();
             let format = format.clone();
             let ocr_prompt = ocr_prompt.clone();
             async move {
@@ -493,12 +552,17 @@ async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection]) -> 
                     return (i, String::new());
                 }
                 let crop = image::imageops::crop_imm(img, x, y, cw, ch).to_image();
-                let text = if let Some(ocr) = local {
+                let text = if let Some(reader) = local {
                     let c = crop.clone();
-                    tokio::task::spawn_blocking(move || ocr.recognize(&c))
+                    tokio::task::spawn_blocking(move || reader.recognize(&c))
                         .await
                         .map_err(|e| anyhow!("OCR task failed: {e}"))
                         .and_then(|r| r)
+                } else if let Some(provider) = cloud {
+                    if s.ocr_request_delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(s.ocr_request_delay_ms)).await;
+                    }
+                    crate::manga_cloud::cloud_ocr(env.config, &provider, &crop, &s.language_hints).await
                 } else {
                     let mut crop = crop;
                     let (cw, ch) = crop.dimensions();
@@ -617,22 +681,149 @@ pub async fn translate_snippet(env: &PageEnv<'_>, text: &str) -> Result<String> 
     Ok(glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string())
 }
 
-/// Remove the original text from `img` for every region with a translation.
-async fn clean_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]) -> Result<()> {
-    let s = env.settings;
+/// The text mask of one region (text pixels grown by the dilation settings).
+fn region_mask(s: &MangaSettings, img: &RgbImage, r: &Region, mask: &mut GrayImage) {
     let (w, h) = img.dimensions();
-    for r in regions.iter().filter(|r| !r.translation.trim().is_empty()) {
+    let iterations = s.dilation_iterations_for(r.det.class_id);
+    let grow = s.mask_dilation + s.inpaint_dilation.min(30) + iterations * (s.dilation_kernel_size / 2).max(1);
+    let rect = int_rect(&r.det, w, h, 0);
+    if rect.2 == 0 || rect.3 == 0 {
+        return;
+    }
+    text_pixels(img, rect, grow.min(40), mask);
+}
+
+/// Paint the masked pixels of `rect` with the rect's median colour (no inpainter).
+fn fill_with_surroundings(img: &mut RgbImage, rect: (u32, u32, u32, u32), mask: &GrayImage) {
+    let fill = median_color(img, rect);
+    for py in rect.1..rect.1 + rect.3 {
+        for px in rect.0..rect.0 + rect.2 {
+            if mask.get_pixel(px, py)[0] > 127 {
+                img.put_pixel(px, py, fill);
+            }
+        }
+    }
+}
+
+/// Row bands (`[y0, y1)`) of the area to send to an image edit model or Replicate: the box around
+/// every masked pixel plus a margin, cut into `chunk` rows for tall webtoon pages.
+pub fn edit_bands(mask: &GrayImage, margin: u32, chunk: u32) -> Option<(u32, u32, Vec<(u32, u32)>)> {
+    let (w, h) = mask.dimensions();
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    for (x, y, p) in mask.enumerate_pixels() {
+        if p[0] > 127 {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+    }
+    if x0 == u32::MAX {
+        return None;
+    }
+    let x0 = x0.saturating_sub(margin);
+    let y0 = y0.saturating_sub(margin);
+    let x1 = (x1 + margin).min(w);
+    let y1 = (y1 + margin).min(h);
+    let bands = crate::manga_vision::slice_ranges(y1 - y0, chunk.max(256), 0)
+        .into_iter()
+        .map(|(a, b)| (y0 + a, y0 + b))
+        .collect();
+    Some((x0, x1, bands))
+}
+
+/// Clean the whole page through an image edit model or Replicate: one request per band, then only the
+/// masked pixels of the answer are kept.
+async fn clean_remote(env: &PageEnv<'_>, img: &mut RgbImage, mask: &GrayImage, replicate: bool) -> Result<()> {
+    let s = env.settings;
+    let Some((x0, x1, bands)) = edit_bands(mask, 32, s.chunk_height) else {
+        return Ok(());
+    };
+    let route = if replicate {
+        None
+    } else {
+        Some(crate::manga_cloud::resolve_edit_route(env.config, env.providers, s, env.model_spec)?)
+    };
+    for (y0, y1) in bands {
         if env.cancel.is_cancelled() {
             return Err(anyhow!("stopped"));
         }
-        let iterations = s.dilation_iterations_for(r.det.class_id);
-        let grow = s.mask_dilation + s.inpaint_dilation.min(30) + iterations * (s.dilation_kernel_size / 2).max(1);
+        let (cw, ch) = (x1 - x0, y1 - y0);
+        let crop_img = image::imageops::crop_imm(img, x0, y0, cw, ch).to_image();
+        let crop_mask = image::imageops::crop_imm(mask, x0, y0, cw, ch).to_image();
+        if !crop_mask.pixels().any(|p| p[0] > 127) {
+            continue;
+        }
+        let edited = match &route {
+            Some(r) => crate::manga_cloud::image_edit(r, s, &crop_img, &crop_mask).await?,
+            None => crate::manga_cloud::replicate_inpaint(env.config, s, &crop_img, &crop_mask).await?,
+        };
+        for py in 0..ch {
+            for px in 0..cw {
+                if crop_mask.get_pixel(px, py)[0] > 127 {
+                    img.put_pixel(x0 + px, y0 + py, *edited.get_pixel(px, py));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove the original text from `img` for every region with a translation, with the chosen cleaning
+/// method: a local inpainter (`local`), an image edit model (`api`), Replicate (`cloud`), the local
+/// model else Replicate (`hybrid`); the surrounding colour when none is available or a request fails.
+async fn clean_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]) -> Result<()> {
+    let s = env.settings;
+    if s.skip_inpainting {
+        return Ok(());
+    }
+    let (w, h) = img.dimensions();
+    let todo: Vec<&Region> = regions.iter().filter(|r| !r.translation.trim().is_empty()).collect();
+    let remote = match s.inpaint_method.as_str() {
+        "api" => Some(false),
+        "cloud" => Some(true),
+        "hybrid" if env.models.inpainter.is_none() => Some(true),
+        _ => None,
+    };
+    if let Some(replicate) = remote {
+        let mut mask = GrayImage::new(w, h);
+        for r in &todo {
+            region_mask(s, img, r, &mut mask);
+        }
+        let original = img.clone();
+        match clean_remote(env, img, &mask, replicate).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.to_string() == "stopped" => return Err(e),
+            Err(e) => {
+                *img = original;
+                env.log(
+                    "warn",
+                    "manga_clean",
+                    format!(
+                        "{} cleaning failed ({e}); the text area is filled with the surrounding color",
+                        if replicate { "Replicate" } else { "Image edit" }
+                    ),
+                );
+                for r in &todo {
+                    let rect = int_rect(&r.det, w, h, 0);
+                    if rect.2 > 0 && rect.3 > 0 {
+                        fill_with_surroundings(img, rect, &mask);
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    for r in todo {
+        if env.cancel.is_cancelled() {
+            return Err(anyhow!("stopped"));
+        }
         let rect = int_rect(&r.det, w, h, 0);
         if rect.2 == 0 || rect.3 == 0 {
             continue;
         }
         let mut mask = GrayImage::new(w, h);
-        text_pixels(img, rect, grow.min(40), &mut mask);
+        region_mask(s, img, r, &mut mask);
         if let Some(inp) = env.models.inpainter.clone() {
             let margin = s.hd_strategy_crop_margin.clamp(16, 512) as i32;
             let (cx, cy, cw, ch) = int_rect(&r.det, w, h, margin);
@@ -655,14 +846,7 @@ async fn clean_regions(env: &PageEnv<'_>, img: &mut RgbImage, regions: &[Region]
             }
         } else {
             // No local inpainter: paint the text pixels with the region's surrounding color.
-            let fill = median_color(img, rect);
-            for py in rect.1..rect.1 + rect.3 {
-                for px in rect.0..rect.0 + rect.2 {
-                    if mask.get_pixel(px, py)[0] > 127 {
-                        img.put_pixel(px, py, fill);
-                    }
-                }
-            }
+            fill_with_surroundings(img, rect, &mask);
         }
     }
     Ok(())
@@ -921,5 +1105,19 @@ mod tests {
         assert_eq!(encode_image(&img, "png", &s).unwrap().1, "image/png");
         assert_eq!(encode_image(&img, "jpeg", &s).unwrap().1, "image/jpeg");
         assert_eq!(encode_image(&img, "webp", &s).unwrap().1, "image/webp");
+    }
+
+    #[test]
+    fn edit_bands_box_the_mask_and_split_tall_pages() {
+        let mut m = GrayImage::new(100, 5000);
+        assert!(edit_bands(&m, 32, 2000).is_none());
+        m.put_pixel(50, 100, Luma([255]));
+        m.put_pixel(60, 4000, Luma([255]));
+        let (x0, x1, bands) = edit_bands(&m, 10, 2000).unwrap();
+        assert_eq!((x0, x1), (40, 71));
+        assert_eq!(bands.first().unwrap().0, 90);
+        assert_eq!(bands.last().unwrap().1, 4011);
+        assert!(bands.len() >= 2);
+        assert!(bands.iter().all(|(a, b)| b - a <= 2000));
     }
 }
