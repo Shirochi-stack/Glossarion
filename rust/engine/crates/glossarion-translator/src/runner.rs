@@ -183,7 +183,68 @@ fn build_qa_options(
             .unwrap_or(1000),
         ai_hunter: glossarion_qa::hunter::AiHunterConfig::from_lookup(&lookup),
         custom: glossarion_qa::hunter::CustomModeSettings::from_lookup(&lookup),
+        checks: Some(qa_check_settings(cfg)),
+        cache: glossarion_qa::cache::CacheConfig::from_lookup(&lookup),
     }
+}
+
+/// The QA scanner's toggled checks from the settings, with the refusal patterns the AI artifact
+/// check uses (`refusal_patterns`, else the built-in list; `refusal_pattern_length_limit`).
+pub fn qa_check_settings(cfg: &ConfigStore) -> glossarion_qa::checks::QaCheckSettings {
+    let lookup = |k: &str| cfg.get(k).ok().flatten();
+    let mut s = glossarion_qa::checks::QaCheckSettings::from_lookup(&lookup);
+    let custom: Vec<String> = cfg
+        .get("refusal_patterns")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .map(|a| a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    s.refusal_patterns = if custom.is_empty() {
+        glossarion_providers::stream_guards::DEFAULT_REFUSAL_PATTERNS
+            .iter()
+            .map(|p| p.to_string())
+            .collect()
+    } else {
+        custom
+    };
+    s.refusal_length_limit = cfg.get_u64_any(&["refusal_pattern_length_limit"], 900) as usize;
+    s
+}
+
+/// The AI truncation detector's own API Key and Endpoint URL (`ai_truncation_api_key`,
+/// `ai_truncation_endpoint_url`). Like Python, they replace the main key and the OpenAI-compatible
+/// base URL; a key pool (AI truncation, QA scan or multi-key) keeps its own keys.
+fn apply_ai_truncation_api_overrides(cfg: &ConfigStore, rotators: &mut crate::dispatch::ContextRotators) {
+    if rotators.primary_pool_name != "main" {
+        return;
+    }
+    let key = cfg
+        .get_str("qa_scanner_settings.ai_truncation_api_key")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let url = cfg
+        .get_str("qa_scanner_settings.ai_truncation_endpoint_url")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if key.is_empty() && url.is_empty() {
+        return;
+    }
+    if let Some(mut entry) = rotators.primary.next_available() {
+        if !key.is_empty() {
+            entry.api_key = key;
+            entry.keyless = false;
+        }
+        if !url.is_empty() {
+            entry.custom_endpoint = url;
+        }
+        rotators.primary = glossarion_providers::keys::KeyRotator::new(vec![entry]);
+    }
+}
+
+/// `qa_scanner_settings.auto_save_report`: write qa_report.json / qa_report.html after a scan.
+fn qa_auto_save_report(cfg: &ConfigStore) -> bool {
+    cfg.get_bool_any(&["qa_scanner_settings.auto_save_report"], true)
 }
 
 #[derive(Default)]
@@ -2252,12 +2313,13 @@ impl JobEngine {
             .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
             .unwrap_or(0.0);
 
-        let rotators = build_context_rotators(
+        let mut rotators = build_context_rotators(
             &self.config,
             &self.providers,
             KeyContext::AiTruncation,
             &model_spec,
         );
+        apply_ai_truncation_api_overrides(cfg, &mut rotators);
         let provider_id = {
             let reg = self.providers.lock().unwrap();
             reg.resolve_model(&model_spec).0.id.clone()
@@ -2433,6 +2495,21 @@ impl JobEngine {
                     &mut report,
                 ));
             }
+            if opts.cache.show_stats {
+                // `cache_show_stats`: the caches' hit / miss counts after the scan.
+                eng.bus.log_stage(
+                    &jid,
+                    &b.id,
+                    "qa",
+                    "info",
+                    "qa_cache_stats",
+                    format!(
+                        "\u{1F4CA} Cache Performance Statistics:\n{}",
+                        glossarion_qa::cache::stats_lines().join("\n")
+                    ),
+                    None,
+                );
+            }
             for rep in &report.chapters {
                 let _ = eng.progress.set_chapter_qa(&b.id, &rep.id, rep.qa_failed, &rep.issues);
                 eng.bus.emit_chapter_updated(
@@ -2446,11 +2523,21 @@ impl JobEngine {
                     1,
                 );
             }
-            std::fs::create_dir_all(out_dir)?;
             let report_path = out_dir.join("qa_report.json");
-            atomic_write(&report_path, serde_json::to_string_pretty(&report)?)?;
             let html_report_path = out_dir.join("qa_report.html");
-            atomic_write(&html_report_path, glossarion_qa::render_qa_report_html(&b.title, &report))?;
+            let saved = if qa_auto_save_report(&eng.config) {
+                std::fs::create_dir_all(out_dir)?;
+                atomic_write(&report_path, serde_json::to_string_pretty(&report)?)?;
+                atomic_write(&html_report_path, glossarion_qa::render_qa_report_html(&b.title, &report))?;
+                "saved qa_report.html & qa_report.json"
+            } else {
+                // Automatically Save Report After Scan is off: no report files. An older report
+                // would show stale results in the QA tab, so it is removed; the chapters' QA
+                // results stay in the progress file.
+                let _ = std::fs::remove_file(&report_path);
+                let _ = std::fs::remove_file(&html_report_path);
+                "reports not saved (auto-save disabled)"
+            };
             eng.bus.log_stage(
                 &jid,
                 &b.id,
@@ -2458,7 +2545,7 @@ impl JobEngine {
                 "info",
                 "qa_done",
                 format!(
-                    "✅ QA scan ({mode:?}) complete: {} / {} chapters flagged (saved qa_report.html & qa_report.json)",
+                    "✅ QA scan ({mode:?}) complete: {} / {} chapters flagged ({saved})",
                     report.flagged_count, report.total_chapters
                 ),
                 None,
@@ -3272,20 +3359,12 @@ impl JobEngine {
                         },
                     );
                     let out_dir = Path::new(&book.output_folder);
-                    engine.push_job_output(
-                        &jid,
-                        out_dir
-                            .join("qa_report.html")
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
-                    engine.push_job_output(
-                        &jid,
-                        out_dir
-                            .join("qa_report.json")
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
+                    for name in ["qa_report.html", "qa_report.json"] {
+                        let p = out_dir.join(name);
+                        if p.is_file() {
+                            engine.push_job_output(&jid, p.to_string_lossy().into_owned());
+                        }
+                    }
                     Ok(())
                 }
                 Err(e) => Err(e),

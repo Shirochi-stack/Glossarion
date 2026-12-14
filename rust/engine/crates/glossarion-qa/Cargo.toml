@@ -10,6 +10,7 @@ glossarion-core = { path = "../glossarion-core" }
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
