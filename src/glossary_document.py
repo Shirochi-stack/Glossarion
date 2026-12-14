@@ -51,6 +51,7 @@ import types as _types
 
 from gender_tracking import (
     BINARY_GENDERS,
+    VALID_DECISIONS,
     collapse_tracked_gender_variants,
     display_gender,
     editor_gender_status,
@@ -1440,8 +1441,9 @@ def entry_gender_status(entry, tracker_data, settings):
 
 
 def can_resolve_gender(status):
-    """Whether a row's gender status offers "Resolve Gender…" (a tracked conflict)."""
-    return isinstance(status, dict) and bool(status.get('conflict'))
+    """Whether a row's gender status offers "Resolve Gender…" (a tracked conflict, or a name whose
+    gender column is excluded, so the decision can be changed back)."""
+    return isinstance(status, dict) and bool(status.get('conflict') or status.get('excluded'))
 
 
 def format_tracker_location(occurrence):
@@ -1458,9 +1460,9 @@ def format_tracker_location(occurrence):
 
 
 def current_gender_decision(tracker_entry):
-    """The stored decision for the resolution dialog: 'auto', 'male' or 'female'."""
+    """The stored decision for the resolution dialog: 'auto', 'male', 'female' or 'exclude'."""
     current_decision = normalize_gender(tracker_entry.get('decision', 'auto'))
-    if current_decision not in {'auto', *BINARY_GENDERS}:
+    if current_decision not in VALID_DECISIONS:
         current_decision = 'auto'
     return current_decision
 
@@ -4094,7 +4096,8 @@ class GlossaryDocument:
         return new_value, new_ref
 
     def resolve_gender(self, ref, decision):
-        """Resolve Gender for a conflicted row: 'auto', 'male' or 'female' (saved on Save)."""
+        """Resolve Gender for a conflicted (or excluded) row: 'auto', 'male', 'female' or 'exclude'
+        (saved on Save)."""
         data_entry = self.entry(ref)
         if not can_resolve_gender(self.gender_status(data_entry)):
             return False

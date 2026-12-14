@@ -15,7 +15,8 @@ female, female - both are tracked conflicts the editor shows as "Male / Female";
 * every row shows ✎ Edit; each conflicting row (and only those, like the desktop context menu) has a separate
   gender button right next to Edit;
 * the gender button's popup lists the desktop Glossary Manager's choices with the desktop labels, read from
-  GlossaryManager_GUI.py (the "Resolve Tracked Gender" decisions Auto / Male / Female and the context menu's
+  GlossaryManager_GUI.py (the "Resolve Tracked Gender" decisions Auto / Male / Female / Exclude Gender Column
+  and the context menu's
   "Resolve Gender…"), the tracker's current decision checked;
 * picking Male updates that row at once like the desktop row (the label the desktop's
   ``entry_gender_status`` gives, no unresolved pink, marked updated), nothing is written before Save; the
@@ -472,6 +473,7 @@ def test_issue10_edit_and_gender_buttons_on_the_phone(iso, offline, monkeypatch)
     original = {path: path.read_bytes(), tracker_path: tracker_path.read_bytes()}
     decisions, menu_label = _desktop_choices()
     choice_labels = [label for _value, label in decisions]
+    assert choice_labels == ["Auto", "Male", "Female", "Exclude Gender Column"], choice_labels
     results: dict = {}
 
     async def open_glossary(app, tester, driver):

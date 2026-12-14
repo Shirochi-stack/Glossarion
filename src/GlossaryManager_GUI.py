@@ -89,7 +89,15 @@ def _apply_editor_gender_presentation(item, status, gender_column=None):
     item.setData(0, _EDITOR_GENDER_STATUS_ROLE, status)
     if isinstance(status, dict) and gender_column is not None:
         item.setText(gender_column, status.get("label", item.text(gender_column)))
-        if status.get("conflict"):
+        if status.get("excluded"):
+            item.setToolTip(
+                gender_column,
+                _wrapped_tooltip_html(
+                    "Gender column excluded: no gender is assigned to this name. "
+                    "Double-click to review or change."
+                ),
+            )
+        elif status.get("conflict"):
             stats = status.get("stats", {})
             item.setToolTip(
                 gender_column,
@@ -10909,7 +10917,8 @@ Do not stop after the glossary."""
             choice_layout = QHBoxLayout(choice_group)
             buttons = QButtonGroup(choice_group)
             radios = {}
-            for decision, label in (("auto", "Auto"), ("male", "Male"), ("female", "Female")):
+            for decision, label in (("auto", "Auto"), ("male", "Male"), ("female", "Female"),
+                                    ("exclude", "Exclude Gender Column")):
                 radio = QRadioButton(label)
                 radio.setChecked(current_decision == decision)
                 buttons.addButton(radio)

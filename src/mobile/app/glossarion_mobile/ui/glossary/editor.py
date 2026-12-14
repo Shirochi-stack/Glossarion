@@ -11,8 +11,9 @@ Anatomy
     step): raw (title) → translated, type badge, gender chip, ⚠ tracked-gender conflict,
     "edited" when the translated name differs from the saved one or a Resolve Gender
     decision waits for Save (desktop orange rows); on the right ✎ Edit (the EntrySheet)
-    and, for a row whose tracked gender conflicts, the gender menu next to it (the desktop
-    context menu's "Resolve Gender…": the decisions Auto / Male / Female applied at once,
+    and, for a row whose tracked gender conflicts or is excluded, the gender menu next to it (the
+    desktop context menu's "Resolve Gender…": the decisions Auto / Male / Female / Exclude Gender
+    Column applied at once,
     and "Resolve Gender…" for the full sheet with the tracking history);
     tap → EntrySheet, long-press → selection (Delete · Export selection · Change type),
     swipe left → delete with Undo;
@@ -78,6 +79,7 @@ from glossarion_mobile.ui.components.windowed_list import WINDOW_ROWS, WindowedL
 from glossarion_mobile.ui.foreground import poll_sleep
 from glossarion_mobile.ui.glossary.common import ask, chip, quiet
 from glossarion_mobile.ui.glossary.entry_sheet import (
+    EXCLUDED_GENDER_LABEL,
     GENDER_DECISIONS,
     RESOLVE_GENDER_LABEL,
     EntrySheet,
@@ -789,7 +791,10 @@ class EditorPane:
         tracked = label if label and not conflict else ""
         if gender or tracked:
             badges.append(chip(tracked or gender, bgcolor=ft.Colors.TERTIARY_CONTAINER, key="gender"))
-        if conflict:
+        if decision == "exclude":
+            # "Exclude Gender Column": the gender column stays empty (desktop: an empty cell)
+            badges.append(chip(EXCLUDED_GENDER_LABEL, key="gender-excluded", tooltip=RESOLVE_GENDER_LABEL))
+        elif conflict:
             badges.append(chip(f"⚠ {label or 'Gender conflict'}", bgcolor=ft.Colors.ERROR_CONTAINER,
                                key="conflict", tooltip=RESOLVE_GENDER_LABEL))
         if updated:
@@ -836,7 +841,7 @@ class EditorPane:
 
     def _gender_menu(self, spec: RowSpec, decision: str) -> ft.PopupMenuButton:
         """The row's gender menu (desktop context menu "Resolve Gender…" for a tracked conflict): the desktop
-        decisions Auto / Male / Female (the current one checked), applied at once like the desktop dialog's
+        decisions (``GENDER_DECISIONS``, the current one checked), applied at once like the desktop dialog's
         Apply (undoable; written to the tracker on Save), and "Resolve Gender…" for the full sheet."""
         items = [ft.PopupMenuItem(content=label, checked=value == decision,
                                   on_click=quiet(lambda k=spec.key, s=spec, v=value: self.apply_gender_key(k, v, s)),
@@ -909,7 +914,7 @@ class EditorPane:
         return self.open_entry(spec)
 
     def apply_gender_key(self, key: str, decision: str, fallback: Optional[RowSpec] = None) -> bool:
-        """The gender menu's Auto / Male / Female."""
+        """The gender menu's decisions (``GENDER_DECISIONS``)."""
         spec = self._current_spec(key, fallback)
         return self.apply_gender(spec, decision) if spec is not None else False
 
@@ -1127,8 +1132,9 @@ class EditorPane:
         if doc is None:
             return None
         status = self.service.gender_status(doc, spec.entry)
-        conflict = (f"Tracked gender conflict: {status.get('label')}" if isinstance(status, dict)
-                    and status.get("conflict") else None)
+        status = status if isinstance(status, dict) else {}
+        conflict = (EXCLUDED_GENDER_LABEL if status.get("excluded")
+                    else f"Tracked gender conflict: {status.get('label')}" if status.get("conflict") else None)
         sheet = EntrySheet(self.ctx, fields=self.fields, values=spec.entry, types=self._types(),
                            conflict=conflict, text_size=self.text_size,
                            on_save=lambda values, s=spec: self.save_entry(s, values),

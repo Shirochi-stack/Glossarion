@@ -26,7 +26,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 BINARY_GENDERS = ("male", "female")
 # "empty": what a model writes when it is told to leave the gender empty
 UNKNOWN_GENDERS = {"", "unknown", "n/a", "na", "none", "-", "empty"}
-VALID_DECISIONS = {"auto", *BINARY_GENDERS}
+#: The "Exclude Gender Column" decision: the name is not one character with one gender (a title
+#: such as "Senior Researcher" used for several people). Its gender column stays blank and the
+#: tracker never assigns it a gender; the occurrences are kept so the decision can be changed back.
+EXCLUDE_DECISION = "exclude"
+VALID_DECISIONS = {"auto", *BINARY_GENDERS, EXCLUDE_DECISION}
 
 
 def normalize_gender(value: Any) -> str:
@@ -204,6 +208,11 @@ def normalized_decision(entry: Optional[Mapping[str, Any]]) -> str:
     return decision if decision in VALID_DECISIONS else "auto"
 
 
+def gender_excluded(entry: Optional[Mapping[str, Any]]) -> bool:
+    """The entry's decision is "Exclude Gender Column": no gender, ever."""
+    return normalized_decision(entry) == EXCLUDE_DECISION
+
+
 def normalized_occurrences(entry: Optional[Mapping[str, Any]]) -> List[Tuple[Dict[str, Any], str]]:
     if not isinstance(entry, Mapping):
         return []
@@ -329,6 +338,8 @@ def resolved_storage_gender(entry: Optional[Mapping[str, Any]], existing_gender:
     decision = normalized_decision(entry)
     if decision in BINARY_GENDERS:
         return decision
+    if decision == EXCLUDE_DECISION:
+        return ""
     return automatic_storage_gender(entry, existing_gender)
 
 
@@ -396,6 +407,8 @@ def effective_gender(
     decision = normalized_decision(entry)
     if decision in BINARY_GENDERS:
         return decision
+    if decision == EXCLUDE_DECISION:
+        return ""  # not the stored gender either: that is what the decision excludes
     if isinstance(chapter_ref, Mapping) and chapter_ref.get("use_storage_gender"):
         return (
             resolved_storage_gender(entry, stored_gender)
@@ -421,6 +434,8 @@ def editor_gender_status(
     unresolved = conflict and decision == "auto"
     if decision in BINARY_GENDERS:
         label = decision.title()
+    elif decision == EXCLUDE_DECISION:
+        label = ""  # the gender column stays empty
     elif unresolved and len(viable) > 1:
         label = "Male / Female"
     elif unresolved and len(viable) == 1:
@@ -431,6 +446,7 @@ def editor_gender_status(
         "decision": decision,
         "conflict": conflict,
         "unresolved": unresolved,
+        "excluded": decision == EXCLUDE_DECISION,
         "storage_gender": storage_gender,
         "viable_genders": viable,
         "label": label,
@@ -449,7 +465,9 @@ def collapse_tracked_gender_variants(
 
     Rows are collapsed only when the associated tracker has evidence for both
     male and female.  This keeps ordinary/manual same-name rows unchanged when
-    there is no tracker evidence.
+    there is no tracker evidence.  A name whose decision is "Exclude Gender
+    Column" always ends as one row with an empty gender, with or without a
+    conflict.
     """
     copied = [dict(entry) if isinstance(entry, dict) else entry for entry in entries or []]
     groups: Dict[str, List[int]] = {}
@@ -459,11 +477,15 @@ def collapse_tracked_gender_variants(
             continue
         if has_gender is not None and not has_gender(entry):
             continue
+        key = tracker_key(entry.get("raw_name", ""))
+        tracker_entry = tracker_entry_for_raw(tracker, entry.get("raw_name", ""))
+        if key and gender_excluded(tracker_entry):
+            groups.setdefault(key, []).append(index)
+            tracker_items[key] = tracker_entry
+            continue
         gender = normalize_gender(entry.get("gender", ""))
         if gender not in BINARY_GENDERS:
             continue
-        key = tracker_key(entry.get("raw_name", ""))
-        tracker_entry = tracker_entry_for_raw(tracker, entry.get("raw_name", ""))
         if not key or not has_binary_conflict(tracker_entry):
             continue
         groups.setdefault(key, []).append(index)
@@ -771,10 +793,11 @@ def set_tracker_gender(
     """Set a gender entry in a gender tracker dict (in place); True when it changed.
 
     ``chapter`` None: the gender for every chapter (the entry's ``decision``, as the
-    Glossary Editor sets it; ``"auto"`` or ``""`` clears it). With a chapter number: that
-    chapter's observations are replaced by one hand-set occurrence (``"manual": True``,
-    which a later extraction of the chapter does not override) and a decision is reset to
-    ``auto`` so the chapter's gender shows; ``""`` / ``"auto"`` removes the chapter's
+    Glossary Editor sets it, ``"exclude"`` included; ``"auto"`` or ``""`` clears it). With a
+    chapter number: that chapter's observations are replaced by one hand-set occurrence
+    (``"manual": True``, which a later extraction of the chapter does not override) and a
+    decision (male / female / exclude) is reset to ``auto`` so the chapter's gender shows;
+    ``"exclude"`` is refused there; ``""`` / ``"auto"`` removes the chapter's
     observations. The entry is created when missing.
     """
     raw = str(raw_name or "").strip()
@@ -783,8 +806,8 @@ def set_tracker_gender(
     wanted = normalize_gender(gender)
     if wanted in UNKNOWN_GENDERS:
         wanted = "auto"
-    if wanted not in VALID_DECISIONS:
-        return False
+    if wanted not in VALID_DECISIONS or (wanted == EXCLUDE_DECISION and chapter is not None):
+        return False  # "exclude" is a decision for every chapter, not a chapter's gender
     entries = tracker.setdefault("entries", {})
     key = tracker_key(raw)
     item = entries.get(key)
@@ -825,7 +848,7 @@ def set_tracker_gender(
             })
             item.setdefault("genders", {}).setdefault(wanted, {
                 "first_seen_chapter": chapter, "first_seen_file": chapter_file})
-            if normalize_gender(item.get("decision", "auto")) in BINARY_GENDERS:
+            if normalize_gender(item.get("decision", "auto")) in (*BINARY_GENDERS, EXCLUDE_DECISION):
                 item["decision"] = "auto"
         item["occurrences"] = kept
         genders = item.get("genders")

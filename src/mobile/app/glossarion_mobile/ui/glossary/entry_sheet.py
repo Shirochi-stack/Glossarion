@@ -10,7 +10,7 @@ when cleared). "＋ Entry" opens the same sheet for a new row.
 
 Resolve Gender: the desktop "Resolve Tracked Gender" dialog - the Auto result, the
 tracking history per gender (count / ratio / first / last), the flips, and the decision
-Auto / Male / Female (``GlossaryService.resolve_gender``).
+Auto / Male / Female / Exclude Gender Column (``GlossaryService.resolve_gender``).
 """
 
 from __future__ import annotations
@@ -22,14 +22,17 @@ import flet as ft
 from glossarion_mobile.ui.components._handlers import call_handler
 from glossarion_mobile.ui.glossary.common import SheetHost, sheet
 
-__all__ = ["EntrySheet", "GENDER_DECISIONS", "GENDER_OPTIONS", "GenderSheet", "RESOLVE_GENDER_LABEL", "field_label",
+__all__ = ["EntrySheet", "EXCLUDED_GENDER_LABEL", "GENDER_DECISIONS", "GENDER_OPTIONS", "GenderSheet", "RESOLVE_GENDER_LABEL", "field_label",
            "offered_fields"]
 
 GENDER_OPTIONS = ("", "Male", "Female", "Unknown")
 #: The desktop "Resolve Tracked Gender" decisions (GlossaryManager_GUI ``_open_gender_resolution``: the
 #: Decision radios) in the desktop order, with the desktop labels: the sheet's radios and the editor
 #: row's gender menu.
-GENDER_DECISIONS = (("auto", "Auto"), ("male", "Male"), ("female", "Female"))
+GENDER_DECISIONS = (("auto", "Auto"), ("male", "Male"), ("female", "Female"), ("exclude", "Exclude Gender Column"))
+#: What a row whose decision is "Exclude Gender Column" shows instead of a gender (desktop: an empty
+#: Gender cell with this in its tooltip).
+EXCLUDED_GENDER_LABEL = "Gender column excluded"
 #: The desktop editor's context-menu entry for a row with a tracked gender conflict.
 RESOLVE_GENDER_LABEL = "Resolve Gender…"
 
@@ -192,7 +195,7 @@ def _text(value: Any) -> str:
 class GenderSheet:
     """"Resolve Tracked Gender" (``_open_gender_resolution``) from ``GlossaryService.gender_model``:
     heading, overview, the "Tracking history" lines (``gender_history_line``), the flips
-    (``gender_flip_line``), the note and the Auto / Male / Female decision."""
+    (``gender_flip_line``), the note and the Auto / Male / Female / Exclude Gender Column decision."""
 
     def __init__(self, ctx: Any, model: Mapping[str, Any], *, on_apply: Callable[[str], Any]) -> None:
         self.ctx = ctx
