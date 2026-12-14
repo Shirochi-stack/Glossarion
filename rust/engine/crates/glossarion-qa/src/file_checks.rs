@@ -51,6 +51,10 @@ pub struct QaCheckSettings {
     pub truncation_cheap_threshold: f64,
     pub truncation_borderline_score: f64,
     pub truncation_length_threshold: f64,
+    /// `truncation_embed_threshold`: in PySide6 the sentence-embedding similarity under which a
+    /// borderline tail is flagged. It only applies when the sentence-transformers model (PyTorch) can
+    /// load; without it PySide6 takes the `cheap_only_fallback` branch (flagged under 0.5), which is
+    /// what [`silent_truncation_verdict`] always does: this build has no sentence-embedding model.
     pub truncation_embed_threshold: f64,
     pub min_file_length: usize,
     pub min_text_length_for_spacing: usize,
@@ -1618,7 +1622,10 @@ pub fn silent_truncation_tails(source_html: &str, translated_html: &str, min_tai
 /// The verdict of the silent truncation check for a back-translated source tail: `(flagged,
 /// score, details)`. A cheap score (text similarity, keyword overlap, length ratio) decides
 /// clear cases; borderline ones are judged as the Python scanner does without the
-/// sentence-transformer model (`cheap_only_fallback`: flagged under 0.5).
+/// sentence-transformer model (`cheap_only_fallback`: flagged under 0.5). PySide6 compares the
+/// tails' sentence embeddings with `truncation_embed_threshold` only when that PyTorch model loads;
+/// the Rust build has no embedding model, so the setting has no effect here (as in a PySide6 build
+/// without sentence-transformers).
 pub fn silent_truncation_verdict(raw_tail_translated: &str, trans_tail: &str, s: &QaCheckSettings) -> (bool, f64, String) {
     static TAG: OnceLock<Regex> = OnceLock::new();
     static KW: OnceLock<Regex> = OnceLock::new();
