@@ -27,6 +27,8 @@ regex.workspace = true
 reqwest.workspace = true
 # FxHashMap: the map type tiktoken-rs's CoreBPE::new takes (tables load from downloaded files)
 rustc-hash = "1.1"
+# FFT for Advanced Watermark Removal (watermark.rs: numpy.fft in image_translator.py)
+rustfft = "6"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

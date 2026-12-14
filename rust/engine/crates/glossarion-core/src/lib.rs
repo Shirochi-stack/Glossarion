@@ -9,6 +9,7 @@ pub mod glossary_history;
 pub mod glossary_rules;
 pub mod glossary_output;
 pub mod html_book;
+pub mod image_codec;
 pub mod image_archive;
 pub mod pdf_book;
 pub mod pdf_writer;

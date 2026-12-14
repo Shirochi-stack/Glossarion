@@ -7,6 +7,7 @@ pub mod events;
 pub mod glossary_engine;
 pub mod glossary_settings;
 pub mod headers;
+pub mod image_prep;
 pub mod image_translate;
 pub mod interactive_images;
 pub mod manga;
@@ -27,6 +28,7 @@ pub mod runtime_data;
 pub mod script_ban;
 pub mod torch_deps;
 pub mod tsettings;
+pub mod watermark;
 
 pub use chunker::split_html_chunks;
 pub use eta::EtaEstimator;

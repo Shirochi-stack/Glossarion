@@ -4164,7 +4164,9 @@ impl JobEngine {
         html: &str,
         cancel: &CancellationToken,
     ) -> (String, usize) {
-        let img_settings = crate::image_translate::ImageSettings::load(&self.config);
+        let mut img_settings = crate::image_translate::ImageSettings::load(&self.config);
+        // compressed / cleaned copies (Save Compressed Images, Save Cleaned Images) go to <output>/OCR
+        img_settings.output_dir = Some(PathBuf::from(&book.output_folder));
         if !img_settings.enabled || !html.to_ascii_lowercase().contains("<img") {
             return (html.to_string(), 0);
         }

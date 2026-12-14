@@ -113,7 +113,7 @@ async fn google_vision_ocr(cfg: &ConfigStore, png: &[u8], hints: &[String]) -> R
     let body = json!({
         "requests": [{
             "image": { "content": b64(png) },
-            "features": [{ "type": "DOCUMENT_TEXT_DETECTION" }],
+            "features": [{ "type": google_feature_type(cfg) }],
             "imageContext": { "languageHints": hints },
         }]
     });
@@ -130,6 +130,15 @@ async fn google_vision_ocr(cfg: &ConfigStore, png: &[u8], hints: &[String]) -> R
         return Err(anyhow!("Google Cloud Vision error {status}: {}", v["error"]["message"].as_str().unwrap_or("")));
     }
     parse_google_vision(&v)
+}
+
+/// Manga Settings > OCR > Text Detection Mode: `document` (default) is Google's
+/// DOCUMENT_TEXT_DETECTION, anything else TEXT_DETECTION (`manga_translator.py`).
+pub fn google_feature_type(cfg: &ConfigStore) -> &'static str {
+    match cfg.get_str("manga_settings.ocr.text_detection_mode") {
+        Some(m) if m.trim() != "document" => "TEXT_DETECTION",
+        _ => "DOCUMENT_TEXT_DETECTION",
+    }
 }
 
 pub fn parse_google_vision(v: &Value) -> Result<String> {
@@ -285,6 +294,19 @@ pub fn edit_base(endpoint: &str) -> String {
     e
 }
 
+/// LocalInpainter's `model_path_is_url`: an http(s) URL, or a local server address that is not a file.
+pub fn model_path_is_url(path: &str) -> bool {
+    let p = path.trim();
+    if p.is_empty() {
+        return false;
+    }
+    if p.starts_with("http://") || p.starts_with("https://") {
+        return true;
+    }
+    let lc = p.to_ascii_lowercase();
+    !std::path::Path::new(p).exists() && ["localhost", "127.", "0.0.0.0", "/v1"].iter().any(|m| lc.contains(m))
+}
+
 /// Pick the image edit route PySide6 would: the custom image edit endpoint when it is on and set,
 /// else the Image Gen / Edit key pool, else the main model and key.
 pub fn resolve_edit_route(
@@ -296,7 +318,16 @@ pub fn resolve_edit_route(
     let rotators =
         crate::dispatch::build_context_rotators(cfg, providers, KeyContext::Inpainter, main_model_spec);
     let entry = rotators.primary.next_available();
-    if s.use_custom_image_edit_endpoint && !s.custom_image_edit_endpoint.trim().is_empty() {
+    // `_resolve_custom_image_edit_endpoint`: the override endpoint when it is on, else a URL typed in
+    // the method's Image Edit URL box (`manga_custom-image-edit_model_path`)
+    let explicit = if s.use_custom_image_edit_endpoint && !s.custom_image_edit_endpoint.trim().is_empty() {
+        Some(s.custom_image_edit_endpoint.clone())
+    } else if model_path_is_url(&s.custom_image_edit_model_path) {
+        Some(s.custom_image_edit_model_path.clone())
+    } else {
+        None
+    };
+    if let Some(endpoint) = explicit {
         let model = [
             s.custom_image_edit_model.clone(),
             entry.as_ref().map(|e| e.model.clone()).unwrap_or_default(),
@@ -313,7 +344,7 @@ pub fn resolve_edit_route(
         .into_iter()
         .find(|k| !k.trim().is_empty())
         .unwrap_or_default();
-        return Ok(EditRoute::OpenAi { base: edit_base(&s.custom_image_edit_endpoint), api_key, model });
+        return Ok(EditRoute::OpenAi { base: edit_base(&endpoint), api_key, model });
     }
     let entry = entry.ok_or_else(|| anyhow!("no enabled key for image edit requests (Image Gen / Edit pool or main key)"))?;
     let model = if !s.custom_image_edit_model.trim().is_empty() {
@@ -502,7 +533,7 @@ pub async fn image_edit(route: &EditRoute, s: &MangaSettings, img: &RgbImage, ma
                 serde_json::from_str(&text).map_err(|e| anyhow!("image edit reply is not JSON: {e}"))?
             } else if matches!(status.as_u16(), 400 | 404 | 405 | 415 | 422) {
                 // PySide6: a server that only speaks JSON gets a chat request with image output.
-                chat_image_request(&http, base, api_key, model, &prompt, &png).await?
+                chat_image_request(&http, base, api_key, model, &prompt, &png, &s.image_output_resolution).await?
             } else {
                 return Err(anyhow!("image edit endpoint error {status}: {}", text.chars().take(400).collect::<String>()));
             };
@@ -520,19 +551,9 @@ async fn chat_image_request(
     model: &str,
     prompt: &str,
     png: &[u8],
+    resolution: &str,
 ) -> Result<Value> {
-    let payload = json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": prompt },
-            { "role": "user", "content": [
-                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", b64(png)) } },
-            ]},
-        ],
-        "modalities": ["image", "text"],
-        "response_modalities": ["IMAGE", "TEXT"],
-        "image_generation_config": { "image_size": "1K" },
-    });
+    let payload = chat_image_payload(model, prompt, png, resolution);
     let mut req = http.post(format!("{base}/chat/completions")).json(&payload);
     if !api_key.trim().is_empty() {
         req = req.bearer_auth(api_key);
@@ -544,6 +565,26 @@ async fn chat_image_request(
         return Err(anyhow!("image edit chat error {status}: {}", text.chars().take(400).collect::<String>()));
     }
     serde_json::from_str(&text).map_err(|e| anyhow!("image edit chat reply is not JSON: {e}"))
+}
+
+/// The JSON image edit request; `image_size` is the Output Resolution (`image_output_resolution`).
+pub fn chat_image_payload(model: &str, prompt: &str, png: &[u8], resolution: &str) -> Value {
+    let size = match resolution.trim().to_ascii_uppercase().as_str() {
+        r @ ("1K" | "2K" | "4K") => r.to_string(),
+        _ => "1K".to_string(),
+    };
+    json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": prompt },
+            { "role": "user", "content": [
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", b64(png)) } },
+            ]},
+        ],
+        "modalities": ["image", "text"],
+        "response_modalities": ["IMAGE", "TEXT"],
+        "image_generation_config": { "image_size": size },
+    })
 }
 
 /// Resize a model's output back to the size that was sent.
@@ -661,6 +702,42 @@ pub async fn replicate_inpaint(cfg: &ConfigStore, s: &MangaSettings, img: &RgbIm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store(values: &[(&str, Value)]) -> (tempfile::TempDir, ConfigStore) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap();
+        let cfg = ConfigStore::new(db);
+        let mut m = serde_json::Map::new();
+        for (k, v) in values {
+            m.insert(k.to_string(), v.clone());
+        }
+        cfg.patch(&m).unwrap();
+        (tmp, cfg)
+    }
+
+    #[test]
+    fn text_detection_mode_picks_the_google_feature() {
+        let (_t, c) = store(&[]);
+        assert_eq!(google_feature_type(&c), "DOCUMENT_TEXT_DETECTION");
+        let (_t, c) = store(&[("manga_settings", json!({ "ocr": { "text_detection_mode": "text" } }))]);
+        assert_eq!(google_feature_type(&c), "TEXT_DETECTION");
+    }
+
+    #[test]
+    fn image_edit_url_in_the_model_path_is_an_endpoint() {
+        assert!(model_path_is_url("https://edit.example/v1"));
+        assert!(model_path_is_url("localhost:8000/v1"));
+        assert!(!model_path_is_url(""));
+        assert!(!model_path_is_url("C:/models/lama.onnx"));
+    }
+
+    #[test]
+    fn output_resolution_goes_into_the_json_edit_request() {
+        let p = chat_image_payload("m", "clean", b"x", "2k");
+        assert_eq!(p["image_generation_config"]["image_size"], "2K");
+        let p = chat_image_payload("m", "clean", b"x", "8K");
+        assert_eq!(p["image_generation_config"]["image_size"], "1K");
+    }
 
     #[test]
     fn joins_cjk_without_spaces_and_latin_with_spaces() {

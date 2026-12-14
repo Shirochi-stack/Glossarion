@@ -40,6 +40,15 @@ pub struct EpubBuildOptions {
     pub deduplicate_toc: bool,
     /// `Interactive_Images/glossarion_interactive.css` of the book when `interactive_css_enabled` is on.
     pub interactive_css: Option<PathBuf>,
+    /// `enable_image_compression`: the book's images become WebP (`_compress_images` of
+    /// `epub_converter.py`).
+    pub compress_images: bool,
+    /// `image_compression_quality`: WebP quality of the compressed images.
+    pub compression_quality: u8,
+    /// `exclude_cover_compression`: the cover keeps its format.
+    pub exclude_cover_compression: bool,
+    /// `exclude_gif_compression`: GIF images are left out of the compression.
+    pub exclude_gif_compression: bool,
 }
 
 impl Default for EpubBuildOptions {
@@ -56,6 +65,10 @@ impl Default for EpubBuildOptions {
             fix_stray_p_gt: false,
             deduplicate_toc: false,
             interactive_css: None,
+            compress_images: false,
+            compression_quality: 80,
+            exclude_cover_compression: true,
+            exclude_gif_compression: true,
         }
     }
 }
@@ -89,6 +102,14 @@ impl EpubBuildOptions {
             fix_stray_p_gt: cfg.get_bool_any(&["fix_stray_p_gt_epub"], d.fix_stray_p_gt),
             deduplicate_toc: cfg.get_bool_any(&["deduplicate_toc"], d.deduplicate_toc),
             interactive_css: (interactive_enabled && css.is_file()).then_some(css),
+            compress_images: cfg.get_bool_any(&["enable_image_compression"], d.compress_images),
+            compression_quality: cfg
+                .get_u64_any(&["image_compression_quality"], d.compression_quality as u64)
+                .clamp(1, 100) as u8,
+            exclude_cover_compression: cfg
+                .get_bool_any(&["exclude_cover_compression"], d.exclude_cover_compression),
+            exclude_gif_compression: cfg
+                .get_bool_any(&["exclude_gif_compression"], d.exclude_gif_compression),
         }
     }
 }
@@ -318,6 +339,34 @@ pub fn embed_interactive_pictures(html: &str, picture_dir: &Path, up: &str) -> (
     (out.into_owned(), names)
 }
 
+/// `_compress_single_image` of `epub_converter.py`: a raster image becomes WebP at the compression
+/// quality (transparency kept). `None` keeps the image as it is: compression off for it (the cover
+/// or a GIF when those are excluded), an SVG, or an image that cannot be decoded. A GIF that is not
+/// excluded keeps its bytes (Python only re-saves it in place with `optimize=True`).
+fn compress_epub_image(bytes: &[u8], base: &str, opts: &EpubBuildOptions, is_cover: bool) -> Option<(Vec<u8>, String)> {
+    let lc = base.to_ascii_lowercase();
+    if !opts.compress_images || (is_cover && opts.exclude_cover_compression) {
+        return None;
+    }
+    if lc.ends_with(".gif") || lc.ends_with(".svg") || asset_media_type(&lc).map(|m| !m.starts_with("image/")).unwrap_or(true) {
+        return None;
+    }
+    let img = image::load_from_memory(bytes).ok()?;
+    let keep_alpha = crate::image_codec::has_alpha(&img);
+    let out = crate::image_codec::encode_webp(&img, Some(opts.compression_quality as f32), keep_alpha).ok()?;
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base);
+    Some((out, format!("{stem}.webp")))
+}
+
+/// Point the `assets/` references of a chapter at the renamed (compressed) images.
+fn rename_asset_refs(xhtml: &str, renamed: &[(String, String)]) -> String {
+    let mut out = xhtml.to_string();
+    for (old, new) in renamed {
+        out = out.replace(&format!("assets/{old}"), &format!("assets/{new}"));
+    }
+    out
+}
+
 fn asset_media_type(lc_name: &str) -> Option<&'static str> {
     if lc_name.ends_with(".jpg") || lc_name.ends_with(".jpeg") {
         Some("image/jpeg")
@@ -430,6 +479,16 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
     let mut asset_manifest = String::new();
     let mut asset_names: Vec<String> = Vec::new();
     let mut seen_assets = std::collections::HashSet::new();
+    // Compressed images renamed to .webp: (old base name, new base name)
+    let mut renamed_assets: Vec<(String, String)> = Vec::new();
+    let source_cover_base: Option<String> = if opts.compress_images {
+        source_epub
+            .and_then(|p| crate::epub::inspect_epub(p).ok())
+            .and_then(|m| m.cover_path)
+            .and_then(|cp| Path::new(&cp).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+    } else {
+        None
+    };
     if let Some(src_epub) = source_epub {
         if let Ok(src_file) = File::open(src_epub) {
             if let Ok(mut src_zip) = ZipArchive::new(src_file) {
@@ -458,6 +517,21 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
                             }
                             let mut buf = Vec::new();
                             if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
+                                let mut base = base;
+                                let mut mt = mt;
+                                if opts.compress_images {
+                                    let is_cover = source_cover_base.as_deref() == Some(base.to_ascii_lowercase().as_str());
+                                    if let Some((bytes, new_base)) = compress_epub_image(&buf, &base, opts, is_cover) {
+                                        if new_base == base || seen_assets.insert(new_base.to_ascii_lowercase()) {
+                                            if new_base != base {
+                                                renamed_assets.push((base.clone(), new_base.clone()));
+                                            }
+                                            buf = bytes;
+                                            base = new_base;
+                                            mt = "image/webp";
+                                        }
+                                    }
+                                }
                                 let rel_href = format!("assets/{base}");
                                 if zip
                                     .start_file(format!("OEBPS/{rel_href}"), deflated)
@@ -514,6 +588,12 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
         None
     };
 
+    let cover_bytes_ext = cover_bytes_ext.map(|(bytes, ext)| {
+        match compress_epub_image(&bytes, &format!("cover.{ext}"), opts, true) {
+            Some((webp, _)) => (webp, "webp".to_string()),
+            None => (bytes, ext),
+        }
+    });
     if let Some((bytes, ext)) = cover_bytes_ext {
         let mime = match ext.as_str() {
             "png" => "image/png",
@@ -612,7 +692,7 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
                 ));
             }
         }
-        let xhtml = wrap_xhtml(&ch.title, &html, &wrap_opts);
+        let xhtml = rename_asset_refs(&wrap_xhtml(&ch.title, &html, &wrap_opts), &renamed_assets);
         zip.start_file(format!("OEBPS/{href}"), deflated)?;
         zip.write_all(xhtml.as_bytes())?;
 
@@ -993,4 +1073,48 @@ mod tests {
         req.options.attach_css_to_chapters = true;
         compile_epub(&req).unwrap();
         assert!(read_entry(&out, "OEBPS/style.css").unwrap().contains("color: red"));
+    }
+
+    fn png_bytes() -> Vec<u8> {
+        let img = image::RgbImage::from_fn(16, 16, |x, y| image::Rgb([(x * 16) as u8, (y * 16) as u8, 7]));
+        crate::image_codec::encode_png(&image::DynamicImage::ImageRgb8(img), 6).unwrap()
+    }
+
+    #[test]
+    fn image_compression_makes_webp_and_honours_exclusions() {
+        let mut opts = EpubBuildOptions::default();
+        assert!(compress_epub_image(&png_bytes(), "a.png", &opts, false).is_none());
+        opts.compress_images = true;
+        let (webp, name) = compress_epub_image(&png_bytes(), "a.png", &opts, false).unwrap();
+        assert_eq!(name, "a.webp");
+        assert_eq!(crate::image_codec::sniff_format(&webp), Some("webp"));
+        // the cover and GIFs are excluded by default
+        assert!(compress_epub_image(&png_bytes(), "cover.png", &opts, true).is_none());
+        assert!(compress_epub_image(b"GIF89a", "x.gif", &opts, false).is_none());
+        opts.exclude_cover_compression = false;
+        assert!(compress_epub_image(&png_bytes(), "cover.png", &opts, true).is_some());
+        let renamed = vec![("a.png".to_string(), "a.webp".to_string())];
+        assert_eq!(
+            rename_asset_refs("<img src=\"assets/a.png\"/><img src=\"assets/ba.png\"/>", &renamed),
+            "<img src=\"assets/a.webp\"/><img src=\"assets/ba.png\"/>"
+        );
+    }
+
+    #[test]
+    fn compressed_cover_is_written_as_webp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cover = tmp.path().join("c.png");
+        std::fs::write(&cover, png_bytes()).unwrap();
+        let out = tmp.path().join("c.epub");
+        let mut req = sample_request(
+            out.clone(),
+            EpubBuildOptions { compress_images: true, exclude_cover_compression: false, ..Default::default() },
+        );
+        req.cover_path = Some(cover.clone());
+        compile_epub(&req).unwrap();
+        assert!(crate::epub::read_epub_entry_bytes(&out, "OEBPS/cover.webp").is_ok());
+        assert!(read_entry(&out, "OEBPS/content.opf").unwrap().contains("image/webp"));
+        req.options.exclude_cover_compression = true;
+        compile_epub(&req).unwrap();
+        assert!(crate::epub::read_epub_entry_bytes(&out, "OEBPS/cover.png").is_ok());
     }}

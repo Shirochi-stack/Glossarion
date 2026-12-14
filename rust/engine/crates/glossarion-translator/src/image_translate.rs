@@ -1,16 +1,24 @@
 //! Translation of the images inside EPUB chapters (`src/image_translator.py`, the image part of
 //! `TransateKRtoEN.py`) and vision OCR of image-only books (`vision_ocr_source_epub.py`).
 //!
-//! Each `<img>` of a chapter goes to a vision model through the shared dispatcher. Tall images are
-//! cut into overlapping chunks. In "vision" output mode the chunks are read first (OCR prompts) and the
-//! text is then translated; otherwise the model reads and translates in one request. Every prompt is a
-//! setting whose default is Python's wording.
+//! Each `<img>` of a chapter goes to a vision model through the shared dispatcher. Before that the
+//! image is compressed (Compression settings) and cleaned of watermarks, as PySide6 does
+//! (`image_prep.rs`). Tall images are cut into chunks (at whitespace gaps with Smart Line-boundary
+//! Chunking, else overlapping slices). In "vision" output mode the chunks are read first (OCR prompts,
+//! several at once with Batch Vision API Requests), merged, and the text is then translated; otherwise
+//! the model reads and translates each chunk, or every chunk in one request in the direct-image legacy
+//! mode. Every prompt is a setting whose default is Python's wording.
 
-use crate::manga_pipeline::{attachment, PageEnv};
-use crate::manga_vision::slice_ranges;
+use crate::image_prep::{self, CompressionSettings, WatermarkSettings};
+use crate::manga_pipeline::PageEnv;
 use anyhow::{anyhow, Result};
+use base64::Engine as _;
+use futures::StreamExt;
 use glossarion_core::config::ConfigStore;
+use glossarion_providers::ImageAttachment;
+use image::DynamicImage;
 use regex::Regex;
+use std::path::PathBuf;
 
 pub const DEFAULT_VISION_OCR_PROMPT: &str = "Extract all readable text that is physically present in the image, in natural reading order. Return Markdown only, not HTML. \
 Output plain text by default. Use Markdown only to preserve visible source structure or styling when it is actually present in the image: paragraph breaks, meaningful line breaks, bullet lists, numbered lists, blockquotes, tables, bold, italic, strikethrough/deleted text, inline code/code blocks, or visibly printed Markdown characters. \
@@ -59,6 +67,58 @@ pub struct ImageSettings {
     pub ocr_user_prompt: String,
     pub combined_context_prompt: String,
     pub translation_user_prompt: String,
+    /// `hide_image_translation_label`: no image beside the translation, web links removed.
+    pub hide_label: bool,
+    /// `webnovel_min_height`: taller (and narrow) images are long text images; the original is
+    /// folded into a "View Original Image" box.
+    pub webnovel_min_height: u32,
+    /// `image_smart_chunking`
+    pub smart_chunking: bool,
+    /// `single_api_image_chunks`: every chunk of a tall image in one request.
+    pub single_api_chunks: bool,
+    /// `vision_ocr_fuzzy_chunk_dedupe`
+    pub fuzzy_chunk_dedupe: bool,
+    /// Parallel OCR requests for the chunks of one image (`vision_ocr_batch_translation`,
+    /// `vision_ocr_batch_size`); 1 when batching is off.
+    pub ocr_parallel: usize,
+    pub compression: CompressionSettings,
+    pub watermark: WatermarkSettings,
+    /// The book's output folder: compressed / cleaned copies are saved under its `OCR/`.
+    pub output_dir: Option<PathBuf>,
+}
+
+fn int_setting(cfg: &ConfigStore, key: &str, default: i64) -> i64 {
+    cfg.get(key)
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .unwrap_or(default)
+}
+
+/// `_vision_ocr_batch_size_for_run`: Vision OCR Batch Size when set (shared between the chapter
+/// workers of Batch Translation), else the Batch Translation size per chapter worker, else 1.
+/// Python counts every one of `batch_size` chapter workers as busy unless a scheduler says otherwise.
+pub fn vision_ocr_parallel(cfg: &ConfigStore) -> usize {
+    if !cfg.get_bool_any(&["vision_ocr_batch_translation"], true) {
+        return 1;
+    }
+    let batch_enabled =
+        cfg.get_bool_any(&["batch_translation"], true) && cfg.get_bool_any(&["enable_batch_translation"], true);
+    let batch_size = cfg.get_u64_any(&["batch_size"], 5).clamp(1, 64) as i64;
+    let chapter_workers = batch_size.max(1);
+    let requested = int_setting(cfg, "vision_ocr_batch_size", -1);
+    let n = if requested <= 0 {
+        if batch_enabled {
+            (batch_size / chapter_workers).max(1)
+        } else {
+            1
+        }
+    } else if batch_enabled && chapter_workers > 1 {
+        (requested / chapter_workers).max(1)
+    } else {
+        requested
+    };
+    n.clamp(1, 64) as usize
 }
 
 fn prompt_or(cfg: &ConfigStore, key: &str, default: &str) -> String {
@@ -101,17 +161,31 @@ impl ImageSettings {
                 "vision_ocr_translation_user_prompt",
                 DEFAULT_VISION_OCR_TRANSLATION_USER_PROMPT,
             ),
+            hide_label: cfg.get_bool_any(&["hide_image_translation_label"], true),
+            webnovel_min_height: cfg.get_u64_any(&["webnovel_min_height"], 1000) as u32,
+            smart_chunking: cfg.get_bool_any(&["image_smart_chunking"], true),
+            single_api_chunks: cfg.get_bool_any(&["single_api_image_chunks"], false),
+            fuzzy_chunk_dedupe: cfg.get_bool_any(&["vision_ocr_fuzzy_chunk_dedupe"], false),
+            ocr_parallel: vision_ocr_parallel(cfg),
+            compression: CompressionSettings::load(cfg),
+            watermark: WatermarkSettings::load(cfg),
+            output_dir: None,
         }
     }
 }
 
-/// `[start, end)` rows of each chunk of an image `height` pixels tall.
+/// `[start, end)` rows of each chunk of an image `height` pixels tall (plain overlapping slices;
+/// `translate_image_bytes` uses the smart whitespace cuts when they are on).
 pub fn chunk_ranges(height: u32, s: &ImageSettings) -> Vec<(u32, u32)> {
     if s.chunk_height == 0 || height <= s.chunk_height {
         return vec![(0, height)];
     }
-    let pct = (s.chunk_height as f32 * s.overlap_percent / 100.0).round() as u32;
-    slice_ranges(height, s.chunk_height, pct.max(s.min_overlap_px))
+    image_prep::plan_chunks(None, height, s.chunk_height, s.overlap_percent, s.min_overlap_px, false)
+}
+
+/// Python's `is_long_text`: a tall, narrow web-novel text image.
+pub fn is_long_text(width: u32, height: u32, min_height: u32) -> bool {
+    height > min_height && height > 0 && (width as f64 / height as f64) < 0.5
 }
 
 /// An OCR reply that means "no story text here".
@@ -132,6 +206,55 @@ fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+fn url_re() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"https?://[^\s<>"{}|\\^`\[\]]+(?:\.[^\s<>"{}|\\^`\[\]]+)*"#).unwrap())
+}
+
+/// `_remove_http_links`: web links removed and whitespace runs collapsed.
+pub fn remove_http_links(text: &str) -> String {
+    let no_urls = url_re().replace_all(text, "");
+    no_urls.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Hide Image Translation Label: links removed from the translation (`_create_html_output`).
+pub fn hidden_label_text(text: &str) -> String {
+    let cleaned = remove_http_links(text);
+    let trimmed = text.trim();
+    let only_url = url_re().find(trimmed).map(|m| m.start() == 0 && m.end() == trimmed.len()).unwrap_or(false);
+    if cleaned.is_empty() && only_url {
+        "[Image contains only URL]".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// The image of a long web-novel text image, folded away as in Python's `_create_html_output`.
+pub fn webnovel_image_html(img_tag: &str) -> String {
+    format!("<details>\n<summary>📖 View Original Image</summary>\n{img_tag}\n</details>")
+}
+
+/// The translation block with the image as PySide6 lays it out: no image (and no links) with Hide
+/// Image Translation Label, the image folded in a details box for long text images, else beside it.
+pub fn image_output_html(img_tag: &str, text: &str, keep_image: bool, hide_label: bool, long_text: bool) -> String {
+    if hide_label {
+        return translation_html(img_tag, &hidden_label_text(text), false);
+    }
+    if keep_image && long_text {
+        let block = translation_html("", text, false);
+        let inner = block
+            .strip_prefix("<div class=\"translated-text-only\">")
+            .and_then(|b| b.strip_suffix("</div>"))
+            .unwrap_or(&block)
+            .to_string();
+        return format!(
+            "<div class=\"image-with-translation webnovel-image\">{}{inner}</div>",
+            webnovel_image_html(img_tag)
+        );
+    }
+    translation_html(img_tag, text, keep_image)
+}
+
 /// The translated text as the `image-translation` block Python writes under the image.
 pub fn translation_html(img_tag: &str, text: &str, keep_image: bool) -> String {
     let paragraphs: String = text
@@ -149,13 +272,66 @@ pub fn translation_html(img_tag: &str, text: &str, keep_image: bool) -> String {
     }
 }
 
+/// One image's translation and whether it is a long web-novel text image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageText {
+    pub text: String,
+    pub long_text: bool,
+}
+
+fn to_attachment(bytes: Vec<u8>, format: &str) -> ImageAttachment {
+    ImageAttachment {
+        mime: glossarion_core::image_codec::mime_for(format).to_string(),
+        data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    }
+}
+
+/// The image the model sees: compressed first (Compression settings), then cleaned of watermarks,
+/// as `translate_image` does. Failures keep the image as it was (Python logs and goes on).
+pub fn prepare_image(env: Option<&PageEnv<'_>>, s: &ImageSettings, bytes: &[u8], name: &str) -> Result<DynamicImage> {
+    let warn = |text: String| {
+        if let Some(env) = env {
+            env.bus.log_stage(env.job_id, env.book_id, "translate", "warn", "image_prep", text, None);
+        }
+    };
+    let out_dir = s.output_dir.as_deref();
+    let mut work_name = name.to_string();
+    let compressed = match image_prep::compress_image(bytes, name, s.chunk_height.max(1), &s.compression, out_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            warn(format!("image compression of {name} failed: {e}"));
+            None
+        }
+    };
+    let img = match &compressed {
+        Some(c) => {
+            let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            let stem = base.rsplit_once('.').map(|(a, _)| a).unwrap_or(base);
+            work_name = format!("{stem}_compressed.{}", c.format);
+            image::load_from_memory(&c.bytes).map_err(|e| anyhow!("cannot decode the compressed image {name}: {e}"))?
+        }
+        None => image::load_from_memory(bytes).map_err(|e| anyhow!("cannot decode image {name}: {e}"))?,
+    };
+    match image_prep::preprocess_for_watermarks(&img, &work_name, &s.watermark, out_dir) {
+        Ok((cleaned, _)) => Ok(cleaned),
+        Err(e) => {
+            warn(format!("watermark preprocessing of {name} failed: {e}"));
+            Ok(img)
+        }
+    }
+}
+
 /// Read and translate one image's bytes; `None` when the image has no story text.
-pub async fn translate_image_bytes(env: &PageEnv<'_>, s: &ImageSettings, bytes: &[u8], tag: &str) -> Result<Option<String>> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| anyhow!("cannot decode image {tag}: {e}"))?
-        .to_rgb8();
-    let (w, h) = img.dimensions();
-    let ranges = chunk_ranges(h, s);
+pub async fn translate_image_bytes(env: &PageEnv<'_>, s: &ImageSettings, bytes: &[u8], tag: &str) -> Result<Option<ImageText>> {
+    let original_format = glossarion_core::image_codec::sniff_format(bytes);
+    let img = prepare_image(Some(env), s, bytes, tag)?;
+    let (w, h) = (img.width(), img.height());
+    let long_text = is_long_text(w, h, s.webnovel_min_height);
+    let ranges = if s.chunk_height == 0 || h <= s.chunk_height {
+        vec![(0, h)]
+    } else {
+        image_prep::plan_chunks(Some(&img), h, s.chunk_height, s.overlap_percent, s.min_overlap_px, s.smart_chunking)
+    };
     let total = ranges.len();
     let max_tokens = Some(env.settings.output_token_limit(env.config).unwrap_or(8192));
     let language = env.settings.target_language.clone();
@@ -172,65 +348,134 @@ pub async fn translate_image_bytes(env: &PageEnv<'_>, s: &ImageSettings, bytes: 
         .map(|g| g.prompt_block)
         .unwrap_or_default();
     let system = format!("{main_prompt}{glossary}");
-    let format = "png";
+    let crop = |y0: u32, y1: u32| img.crop_imm(0, y0, w, y1 - y0);
+    let wrap = |text: String| Some(ImageText { text, long_text });
+
+    if s.vision_mode {
+        // OCR-first: read every chunk (several at once with Batch Vision API Requests), merge, translate
+        let mut atts = Vec::with_capacity(total);
+        for (y0, y1) in &ranges {
+            let (b, f) = image_prep::chunk_bytes(&crop(*y0, *y1), &s.compression, None)?;
+            atts.push(to_attachment(b, &f));
+        }
+        let user = fill(&s.ocr_user_prompt, &[("context", String::new())]);
+        let system_ocr = s.ocr_prompt.clone();
+        let results: Vec<Result<String>> = futures::stream::iter(atts.into_iter().enumerate().map(|(i, att)| {
+            let user = user.clone();
+            let system_ocr = system_ocr.clone();
+            let chunk_tag = format!("{tag}#{}", i + 1);
+            async move {
+                if env.cancel.is_cancelled() {
+                    return Err(anyhow!("stopped"));
+                }
+                env.call("image_translate", &chunk_tag, &system_ocr, &user, vec![att], max_tokens).await
+            }
+        }))
+        .buffered(s.ocr_parallel.max(1))
+        .collect()
+        .await;
+        let mut pieces = Vec::new();
+        for r in results {
+            let ocr = glossarion_providers::adapter::strip_thinking_tags(&r?).trim().to_string();
+            if !is_ocr_no(&ocr) {
+                pieces.push(ocr);
+            }
+        }
+        if pieces.is_empty() {
+            return Ok(None);
+        }
+        let joined = if total > 1 {
+            image_prep::combine_ocr_chunks(&pieces, s.fuzzy_chunk_dedupe)
+        } else {
+            pieces.join("\n\n")
+        };
+        if s.skip_translation {
+            return Ok(wrap(joined));
+        }
+        let context = if total > 1 {
+            fill(
+                &s.combined_context_prompt,
+                &[
+                    ("chunk_count", total.to_string()),
+                    ("ocr_overlap_instruction", DEFAULT_VISION_OCR_OVERLAP_INSTRUCTION.to_string()),
+                ],
+            )
+        } else {
+            String::new()
+        };
+        let user = fill(&s.translation_user_prompt, &[("context", context), ("ocr_text", joined)]);
+        let raw = env
+            .call("image_translate", &format!("{tag}#translate"), &system, &user, Vec::new(), max_tokens)
+            .await?;
+        let text = glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string();
+        return Ok(if text.is_empty() { None } else { wrap(text) });
+    }
+
+    if total > 1 && s.single_api_chunks {
+        // every chunk in one request; the user message is the images only (Python's single API mode)
+        let original = original_format.filter(|_| s.compression.preserve_original_format);
+        let prepared: Result<Vec<ImageAttachment>> = ranges
+            .iter()
+            .map(|(y0, y1)| {
+                let chunk = crop(*y0, *y1);
+                let (b, f) = if !s.compression.enabled && original == Some("gif") {
+                    (glossarion_core::image_codec::encode_gif(&chunk)?, "gif".to_string())
+                } else {
+                    image_prep::chunk_bytes(&chunk, &s.compression, original)?
+                };
+                Ok(to_attachment(b, &f))
+            })
+            .collect();
+        match prepared {
+            Ok(atts) => {
+                if env.cancel.is_cancelled() {
+                    return Err(anyhow!("stopped"));
+                }
+                let raw = env.call("image_translate", &format!("{tag}#all"), &system, "", atts, max_tokens).await?;
+                let text = glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string();
+                return Ok(if text.is_empty() { None } else { wrap(text) });
+            }
+            Err(e) => {
+                // Python falls back to one request per chunk when the chunks cannot be prepared
+                env.bus.log_stage(
+                    env.job_id,
+                    env.book_id,
+                    "translate",
+                    "warn",
+                    "image_prep",
+                    format!("preparing the chunks of {tag} failed ({e}); sending them one by one"),
+                    None,
+                );
+            }
+        }
+    }
 
     let mut pieces: Vec<String> = Vec::new();
     for (i, (y0, y1)) in ranges.iter().enumerate() {
         if env.cancel.is_cancelled() {
             return Err(anyhow!("stopped"));
         }
-        let chunk = image::imageops::crop_imm(&img, 0, *y0, w, y1 - y0).to_image();
-        let att = attachment(&chunk, format, env.settings)?;
+        let (b, f) = image_prep::chunk_bytes(&crop(*y0, *y1), &s.compression, None)?;
+        let att = to_attachment(b, &f);
         let chunk_tag = format!("{tag}#{}", i + 1);
         let pairs = [
             ("chunk_idx", (i + 1).to_string()),
             ("total_chunks", total.to_string()),
             ("context", String::new()),
         ];
-        if s.vision_mode {
-            let user = fill(&s.ocr_user_prompt, &[("context", String::new())]);
-            let raw = env
-                .call("image_translate", &chunk_tag, &s.ocr_prompt, &user, vec![att], max_tokens)
-                .await?;
-            let ocr = glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string();
-            if !is_ocr_no(&ocr) {
-                pieces.push(ocr);
-            }
-        } else {
-            let user = fill(&s.chunk_prompt, &pairs);
-            let raw = env
-                .call("image_translate", &chunk_tag, &system, &user, vec![att], max_tokens)
-                .await?;
-            let text = glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string();
-            if !text.is_empty() {
-                pieces.push(text);
-            }
+        let user = fill(&s.chunk_prompt, &pairs);
+        let raw = env
+            .call("image_translate", &chunk_tag, &system, &user, vec![att], max_tokens)
+            .await?;
+        let text = glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string();
+        if !text.is_empty() {
+            pieces.push(text);
         }
     }
     if pieces.is_empty() {
         return Ok(None);
     }
-    let joined = pieces.join("\n\n");
-    if !s.vision_mode || s.skip_translation {
-        return Ok(Some(joined));
-    }
-    let context = if total > 1 {
-        fill(
-            &s.combined_context_prompt,
-            &[
-                ("chunk_count", total.to_string()),
-                ("ocr_overlap_instruction", DEFAULT_VISION_OCR_OVERLAP_INSTRUCTION.to_string()),
-            ],
-        )
-    } else {
-        String::new()
-    };
-    let user = fill(&s.translation_user_prompt, &[("context", context), ("ocr_text", joined)]);
-    let raw = env
-        .call("image_translate", &format!("{tag}#translate"), &system, &user, Vec::new(), max_tokens)
-        .await?;
-    let text = glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string();
-    Ok(if text.is_empty() { None } else { Some(text) })
+    Ok(wrap(pieces.join("\n\n")))
 }
 
 /// Entry path inside the EPUB for an `<img src>` of the chapter at `chapter_href`
@@ -279,7 +524,12 @@ where
 {
     let img_re = Regex::new(r#"(?is)<img\b[^>]*>"#).map_err(|e| anyhow!("{e}"))?;
     let src_re = Regex::new(r#"(?is)\bsrc\s*=\s*["']([^"']+)["']"#).map_err(|e| anyhow!("{e}"))?;
-    let keep_image = env.config.get_bool_any(&["vision_ocr_keep_images"], !s.vision_mode);
+    // Vision OCR pages follow Keep Images; the image translator follows Hide Image Translation Label
+    let (keep_image, hide_label) = if s.vision_mode {
+        (env.config.get_bool_any(&["vision_ocr_keep_images"], false), false)
+    } else {
+        (!s.hide_label, s.hide_label)
+    };
     let mut out = String::with_capacity(html.len());
     let mut last = 0usize;
     let mut done = 0usize;
@@ -311,8 +561,8 @@ where
             continue;
         };
         match translate_image_bytes(env, s, &bytes, &format!("{chapter}:{src}")).await {
-            Ok(Some(text)) => {
-                out.push_str(&translation_html(tag, &text, keep_image));
+            Ok(Some(res)) => {
+                out.push_str(&image_output_html(tag, &res.text, keep_image, hide_label, res.long_text));
                 done += 1;
             }
             Ok(None) => out.push_str(tag),
@@ -395,6 +645,80 @@ mod tests {
         assert_eq!(resolve_epub_ref("a/ch1.xhtml", "/img/a.png").as_deref(), Some("img/a.png"));
         assert_eq!(resolve_epub_ref("ch1.xhtml", "data:image/png;base64,AAAA"), None);
         assert_eq!(resolve_epub_ref("ch1.xhtml", "https://x.test/a.png"), None);
+    }
+
+    fn put(c: &ConfigStore, key: &str, v: serde_json::Value) {
+        let mut m = serde_json::Map::new();
+        m.insert(key.to_string(), v);
+        c.patch(&m).unwrap();
+    }
+
+    fn store() -> (tempfile::TempDir, ConfigStore) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap();
+        (tmp, ConfigStore::new(db))
+    }
+
+    #[test]
+    fn image_settings_defaults_match_pyside6() {
+        let s = settings();
+        assert!(s.hide_label);
+        assert_eq!(s.webnovel_min_height, 1000);
+        assert!(s.smart_chunking);
+        assert!(!s.single_api_chunks);
+        assert!(!s.fuzzy_chunk_dedupe);
+        assert!(s.watermark.enabled);
+        assert!(!s.compression.enabled);
+    }
+
+    #[test]
+    fn vision_ocr_batch_size_follows_python() {
+        let (_t, c) = store();
+        // default: Batch Translation on, 5 chapter workers sharing 5 slots
+        assert_eq!(vision_ocr_parallel(&c), 1);
+        put(&c, "vision_ocr_batch_size", serde_json::json!(20));
+        assert_eq!(vision_ocr_parallel(&c), 4);
+        put(&c, "batch_translation", serde_json::json!(false));
+        assert_eq!(vision_ocr_parallel(&c), 20);
+        put(&c, "vision_ocr_batch_translation", serde_json::json!(false));
+        assert_eq!(vision_ocr_parallel(&c), 1);
+    }
+
+    #[test]
+    fn hidden_label_drops_the_image_and_links() {
+        let h = image_output_html("<img src=\"a.png\"/>", "See https://x.test/a now", false, true, false);
+        assert!(h.starts_with("<div class=\"translated-text-only\">"));
+        assert!(!h.contains("<img") && !h.contains("https://"));
+        assert!(h.contains("See now"));
+        assert_eq!(hidden_label_text(" https://x.test/a "), "[Image contains only URL]");
+    }
+
+    #[test]
+    fn long_text_images_are_folded() {
+        assert!(is_long_text(400, 3000, 1000));
+        assert!(!is_long_text(800, 1200, 1000));
+        assert!(!is_long_text(400, 900, 1000));
+        let h = image_output_html("<img src=\"a.png\"/>", "Text", true, false, true);
+        assert!(h.starts_with("<div class=\"image-with-translation webnovel-image\"><details>"));
+        assert!(h.contains("View Original Image"));
+        assert!(h.contains("<div class=\"image-translation\"><p>Text</p></div>"));
+        let plain = image_output_html("<img src=\"a.png\"/>", "Text", true, false, false);
+        assert!(plain.starts_with("<div class=\"image-with-translation\"><img"));
+    }
+
+    #[test]
+    fn prepare_image_compresses_and_cleans() {
+        let (t, c) = store();
+        put(&c, "enable_image_compression", serde_json::json!(true));
+        put(&c, "max_image_dimension", serde_json::json!(50));
+        put(&c, "save_cleaned_images", serde_json::json!(true));
+        let mut s = ImageSettings::load(&c);
+        s.output_dir = Some(t.path().to_path_buf());
+        let src = image::RgbImage::from_fn(200, 100, |x, y| image::Rgb([(x % 256) as u8, (y * 2) as u8, 90]));
+        let png = glossarion_core::image_codec::encode_png(&DynamicImage::ImageRgb8(src), 6).unwrap();
+        let img = prepare_image(None, &s, &png, "ch1:Images/p.png").unwrap();
+        assert_eq!((img.width(), img.height()), (50, 25));
+        assert!(t.path().join("OCR").join("cleaned").join("p_compressed_cleaned.jpeg").is_file());
     }
 
     #[test]
