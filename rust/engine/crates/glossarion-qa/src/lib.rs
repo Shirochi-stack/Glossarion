@@ -1284,6 +1284,7 @@ pub fn analyze_chapter_diff(
             for found in checks::chapter_check_issues(
                 translated_html,
                 source,
+                trans_path,
                 check_settings,
                 opts.mode == QaScanMode::Quick,
                 html_file,

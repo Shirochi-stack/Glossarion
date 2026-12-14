@@ -61,6 +61,14 @@ pub struct QaCheckSettings {
     /// `check_missing_images` (its own setting): the source-resource check link targets belong to.
     pub check_missing_images: bool,
     pub check_link_targets: bool,
+    /// `check_missing_beautifulsoup_tags`: compare the p / h1-h6 / li units of the source and the
+    /// output (from the chapter's SDLXLIFF sidecar, else the source chapter).
+    pub check_missing_beautifulsoup_tags: bool,
+    /// `sdlxliff_tag_retention_threshold`, `sdlxliff_tag_surplus_tolerance`,
+    /// `sdlxliff_min_source_paragraph_tags` (their own settings).
+    pub sdlxliff_tag_retention_threshold: f64,
+    pub sdlxliff_tag_surplus_tolerance: f64,
+    pub sdlxliff_min_source_paragraph_tags: usize,
     /// `refusal_patterns` / `refusal_pattern_length_limit` (the AI artifact check's refusal part).
     pub refusal_patterns: Vec<String>,
     pub refusal_length_limit: usize,
@@ -84,6 +92,10 @@ impl Default for QaCheckSettings {
             check_invalid_tag_mismatch: false,
             check_missing_images: true,
             check_link_targets: false,
+            check_missing_beautifulsoup_tags: false,
+            sdlxliff_tag_retention_threshold: 0.9,
+            sdlxliff_tag_surplus_tolerance: 0.05,
+            sdlxliff_min_source_paragraph_tags: 20,
             refusal_patterns: Vec::new(),
             refusal_length_limit: 900,
         }
@@ -143,6 +155,9 @@ impl QaCheckSettings {
         if let Some(v) = b("check_link_targets") {
             c.check_link_targets = v;
         }
+        if let Some(v) = b("check_missing_beautifulsoup_tags") {
+            c.check_missing_beautifulsoup_tags = v;
+        }
         c
     }
 }
@@ -178,7 +193,7 @@ const VOID_TAGS: [&str; 22] = [
 
 #[derive(Debug, Clone)]
 enum Tok<'a> {
-    Open { name: String, self_closing: bool },
+    Open { name: String, self_closing: bool, class_u: bool },
     Close { name: String },
     Text(&'a str),
     /// Comments, doctypes, processing instructions and script/style/template bodies: no text.
@@ -192,8 +207,17 @@ fn tag_name(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn tokenize(html: &str) -> Vec<Tok<'_>> {
-    let mut out = Vec::new();
+/// Whether a start tag's `class` attribute lists the class `u` (SDLXLIFF review units).
+fn has_class_u(raw_tag: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"(?is)\sclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap());
+    re.captures(raw_tag)
+        .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+        .map(|m| m.as_str().split_whitespace().any(|c| c.to_lowercase() == "u"))
+        .unwrap_or(false)
+}
+
+fn tokenize(html: &str) -> Vec<Tok<'_>> {    let mut out = Vec::new();
     let bytes = html.as_bytes();
     let mut i = 0usize;
     let n = html.len();
@@ -224,7 +248,7 @@ fn tokenize(html: &str) -> Vec<Tok<'_>> {
                 let name = tag_name(&html[i + 1..end]);
                 let self_closing = raw.trim_end_matches('>').trim_end().ends_with('/');
                 let rawtext = matches!(name.as_str(), "script" | "style" | "template") && !self_closing;
-                out.push(Tok::Open { name: name.clone(), self_closing });
+                out.push(Tok::Open { name: name.clone(), self_closing, class_u: has_class_u(raw) });
                 i = end;
                 if rawtext {
                     let lc = html[i..].to_ascii_lowercase();
@@ -1153,10 +1177,160 @@ pub fn link_target_issues(translated_html: &str, source_html: Option<&str>, s: &
     out
 }
 
+// ---------------------------------------------------------------------------
+// Source -> output p / h tags (`check_missing_beautifulsoup_tags`)
+// ---------------------------------------------------------------------------
+
+const REVIEW_TAGS: [&str; 8] = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "li"];
+
+/// `_count_beautifulsoup_review_tags`: non-empty p / h1-h6 / li units (an `<hr>` and a
+/// `<div class="u">` without such units inside count as p), as the SDLXLIFF viewer shows them.
+pub fn review_tag_counts(html: &str) -> BTreeMap<String, usize> {
+    struct Unit {
+        name: String,
+        has_text: bool,
+        div_u: bool,
+        disqualified: bool,
+    }
+    let mut units: Vec<Unit> = Vec::new();
+    let mut stack: Vec<(String, Option<usize>)> = Vec::new();
+    for tok in tokenize(html) {
+        match tok {
+            Tok::Open { name, self_closing, class_u } => {
+                let review = REVIEW_TAGS.contains(&name.as_str()) || name == "hr";
+                if review {
+                    for (_, slot) in &stack {
+                        if let Some(i) = slot {
+                            if units[*i].div_u {
+                                units[*i].disqualified = true;
+                            }
+                        }
+                    }
+                }
+                let div_u = name == "div" && class_u;
+                let slot = if review || div_u {
+                    units.push(Unit { name: name.clone(), has_text: name == "hr", div_u, disqualified: false });
+                    Some(units.len() - 1)
+                } else {
+                    None
+                };
+                if VOID_TAGS.contains(&name.as_str()) || self_closing || name == "hr" {
+                    continue;
+                }
+                stack.push((name, slot));
+            }
+            Tok::Close { name } => {
+                if let Some(pos) = stack.iter().rposition(|(n, _)| *n == name) {
+                    stack.truncate(pos);
+                }
+            }
+            Tok::Text(s) => {
+                let u = unescape_entities(s);
+                let visible: String = u
+                    .chars()
+                    .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{2060}'))
+                    .map(|c| if c == '\u{a0}' { ' ' } else { c })
+                    .collect();
+                if visible.trim().is_empty() {
+                    continue;
+                }
+                for (_, slot) in &stack {
+                    if let Some(i) = slot {
+                        units[*i].has_text = true;
+                    }
+                }
+            }
+            Tok::Hidden => {}
+        }
+    }
+    let mut counts = BTreeMap::new();
+    for u in units {
+        if !u.has_text || (u.div_u && u.disqualified) {
+            continue;
+        }
+        let name = if u.name == "div" || u.name == "hr" { "p".to_string() } else { u.name };
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// `_missing_beautifulsoup_tags_issue`.
+pub fn missing_review_tags_issue(
+    source: &BTreeMap<String, usize>,
+    output: &BTreeMap<String, usize>,
+    s: &QaCheckSettings,
+) -> Option<String> {
+    let get = |m: &BTreeMap<String, usize>, k: &str| *m.get(k).unwrap_or(&0) as i64;
+    if get(source, "p") + get(source, "li") < s.sdlxliff_min_source_paragraph_tags as i64 {
+        return None;
+    }
+    let total_source: i64 = REVIEW_TAGS.iter().map(|t| get(source, t)).sum();
+    let total_output: i64 = REVIEW_TAGS.iter().map(|t| get(output, t)).sum();
+    let delta = total_output - total_source;
+    if delta == 0 {
+        return None;
+    }
+    if delta < 0 && total_source > 0 {
+        let threshold = s.sdlxliff_tag_retention_threshold.clamp(0.0, 1.0);
+        if total_output as f64 / total_source as f64 >= threshold {
+            return None;
+        }
+    }
+    if delta > 0 && total_source > 0 {
+        let tolerance = s.sdlxliff_tag_surplus_tolerance.clamp(0.0, 1.0);
+        if delta as f64 / total_source as f64 <= tolerance {
+            return None;
+        }
+    }
+    Some(format!("missing_tags: {total_source}/{total_output} ({delta:+})"))
+}
+
+/// The `<source>` segments of an SDLXLIFF sidecar, joined (their markup decoded).
+fn sidecar_source_html(xml: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?s)<(?:[\w.-]+:)?source\b[^>]*>(.*?)</(?:[\w.-]+:)?source>").unwrap());
+    re.captures_iter(xml)
+        .map(|c| unescape_entities(c.get(1).map(|m| m.as_str()).unwrap_or("")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The source -> output tag check: the chapter's `SDLXLIFF/<output name>.sdlxliff` sidecar next to
+/// the output file gives the source units; without one, the source chapter does.
+pub fn review_tag_issues(
+    translated_html: &str,
+    source_html: Option<&str>,
+    output_path: &str,
+    s: &QaCheckSettings,
+) -> Vec<CheckIssue> {
+    if !s.check_missing_beautifulsoup_tags || translated_html.is_empty() {
+        return Vec::new();
+    }
+    let path = std::path::Path::new(output_path);
+    let sidecar = match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) if !output_path.is_empty() => {
+            let mut file = name.to_os_string();
+            file.push(".sdlxliff");
+            std::fs::read_to_string(dir.join("SDLXLIFF").join(file)).ok()
+        }
+        _ => None,
+    };
+    let source_counts = match (sidecar, source_html) {
+        (Some(xml), _) => review_tag_counts(&sidecar_source_html(&xml)),
+        (None, Some(src)) if !src.is_empty() => review_tag_counts(src),
+        _ => return Vec::new(),
+    };
+    let output_counts = review_tag_counts(translated_html);
+    missing_review_tags_issue(&source_counts, &output_counts, s)
+        .map(|text| vec![issue("html_structure", text, "", "medium")])
+        .unwrap_or_default()
+}
+
 /// Every toggled check on one chapter, in the order the Python scanner reports them.
 pub fn chapter_check_issues(
     translated_html: &str,
     source_html: Option<&str>,
+    output_path: &str,
     s: &QaCheckSettings,
     quick_scan: bool,
     html_file: bool,
@@ -1171,6 +1345,7 @@ pub fn chapter_check_issues(
     if html_file {
         out.extend(html_structure_issues(translated_html, source_html, s));
         out.extend(all_text_in_header_issue(translated_html, s));
+        out.extend(review_tag_issues(translated_html, source_html, output_path, s));
         out.extend(invalid_tag_issues(translated_html, source_html, s));
     }
     out.extend(encoding_issues(&text, s));
@@ -1228,10 +1403,10 @@ mod tests {
     #[test]
     fn ai_artifact_check_is_off_by_default() {
         let html = "<html><body><h1>Ch</h1><p>Sure, here is the translation:</p></body></html>";
-        let issues = chapter_check_issues(html, None, &QaCheckSettings::default(), true, true);
+        let issues = chapter_check_issues(html, None, "", &QaCheckSettings::default(), true, true);
         assert!(!issues.iter().any(|i| i.class == "ai_artifact"));
         let s = on(|s| s.check_ai_artifacts = true);
-        let issues = chapter_check_issues(html, None, &s, true, true);
+        let issues = chapter_check_issues(html, None, "", &s, true, true);
         assert!(issues.iter().any(|i| i.class == "ai_artifact"));
     }
 
@@ -1320,5 +1495,41 @@ mod tests {
         assert_eq!(found[0].text, "missing_link_targets_1_lost_(1/2)");
         let changed = r#"<p><a href="ch2.xhtml#n1">1</a> <a href="https://y.org">x</a></p>"#;
         assert_eq!(link_target_issues(changed, Some(src), &s)[0].text, "changed_link_targets_1_found");
+    }
+
+    #[test]
+    fn missing_beautifulsoup_tags_compares_source_and_output_units() {
+        let counts = review_tag_counts(
+            r#"<h1>T</h1><p>a</p><p> </p><hr/><div class="u">x</div><div class="u"><p>y</p></div><li>z</li>"#,
+        );
+        assert_eq!(counts.get("h1"), Some(&1));
+        // a, hr, the plain class="u" div and the inner p of the second div.
+        assert_eq!(counts.get("p"), Some(&4));
+        assert_eq!(counts.get("li"), Some(&1));
+
+        let src: String = (0..30).map(|i| format!("<p>line {i}</p>")).collect();
+        let short: String = (0..20).map(|i| format!("<p>line {i}</p>")).collect();
+        let off = QaCheckSettings::default();
+        assert!(review_tag_issues(&short, Some(&src), "", &off).is_empty());
+        let s = on(|s| s.check_missing_beautifulsoup_tags = true);
+        let found = review_tag_issues(&short, Some(&src), "", &s);
+        assert_eq!(found[0].text, "missing_tags: 30/20 (-10)");
+        // Within the retention threshold (0.9): no issue.
+        let close: String = (0..28).map(|i| format!("<p>line {i}</p>")).collect();
+        assert!(review_tag_issues(&close, Some(&src), "", &s).is_empty());
+        // Fewer than 20 source paragraphs: not checked.
+        let small: String = (0..10).map(|i| format!("<p>{i}</p>")).collect();
+        assert!(review_tag_issues("<p>x</p>", Some(&small), "", &s).is_empty());
+        // The SDLXLIFF sidecar gives the source units when there is one.
+        let dir = std::env::temp_dir().join(format!("qa_review_tags_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("SDLXLIFF")).unwrap();
+        let units: String = (0..25)
+            .map(|i| format!("<trans-unit id=\"{i}\"><source>&lt;p&gt;s{i}&lt;/p&gt;</source></trans-unit>"))
+            .collect();
+        std::fs::write(dir.join("SDLXLIFF").join("ch1.html.sdlxliff"), format!("<xliff><body>{units}</body></xliff>")).unwrap();
+        let out = dir.join("ch1.html");
+        let found = review_tag_issues(&short, None, out.to_str().unwrap(), &s);
+        assert_eq!(found[0].text, "missing_tags: 25/20 (-5)");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
