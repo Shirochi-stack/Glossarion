@@ -7,12 +7,6 @@
 //! its own tag, so every chunk keeps its tags balanced and no cut falls inside a tag.
 use regex::Regex;
 use std::sync::OnceLock;
-use tiktoken_rs::{o200k_base, CoreBPE};
-
-fn bpe() -> &'static CoreBPE {
-    static BPE: OnceLock<CoreBPE> = OnceLock::new();
-    BPE.get_or_init(|| o200k_base().expect("o200k_base BPE vocabulary must initialize"))
-}
 
 fn data_uri_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -20,15 +14,23 @@ fn data_uri_re() -> &'static Regex {
 }
 
 /// Count exact BPE tokens (o200k_base), stripping base64 data URIs so embedded images don't explode budgets.
+/// The o200k_base table downloads on first use (runtime_data.rs); until it is there this returns the
+/// character estimate.
 pub fn count_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
-    if text.contains("data:image/") {
-        let stripped = data_uri_re().replace_all(text, "data:image/stripped");
-        return bpe().encode_with_special_tokens(&stripped).len();
+    let stripped;
+    let text = if text.contains("data:image/") {
+        stripped = data_uri_re().replace_all(text, "data:image/stripped");
+        &*stripped
+    } else {
+        text
+    };
+    match crate::runtime_data::o200k() {
+        Some(bpe) => bpe.encode_with_special_tokens(text).len(),
+        None => crate::runtime_data::estimate_tokens(text),
     }
-    bpe().encode_with_special_tokens(text).len()
 }
 
 /// Generic wrapper tags the splitter may descend into when one of them alone exceeds the budget

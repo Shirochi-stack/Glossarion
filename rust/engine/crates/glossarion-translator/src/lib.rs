@@ -17,6 +17,7 @@ pub mod refinement;
 pub mod rpg_translate;
 pub mod rpgmaker;
 pub mod runner;
+pub mod runtime_data;
 pub mod script_ban;
 pub mod tsettings;
 

@@ -250,6 +250,35 @@ jobs:
           bin=target/release/glossarion-rust
           size -A "$bin" | tee ../../../sections.txt
           nm -C --size-sort -S "$bin" | tail -40 | tac | tee ../../../data-symbols.txt
+          # Code + data per crate (nm symbol sizes), and the unnamed constants (string literals,
+          # include_str!/include_bytes! data) that no symbol covers.
+          nm -C --size-sort -S "$bin" > ../../../syms.txt
+          python3 - ../../../syms.txt ../../../sections.txt <<'PY' | tee ../../../crates-all.txt
+          import re, sys
+          code, data = {}, {}
+          named_ro = 0
+          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+              parts = line.rstrip("\n").split(" ", 3)
+              if len(parts) < 4:
+                  continue
+              size, kind, name = int(parts[1], 16), parts[2], parts[3]
+              m = re.match(r"^[<&*\s(]*(?:dyn\s+|const\s+|mut\s+)*([A-Za-z_][A-Za-z0-9_]*)::", name)
+              crate = m.group(1) if m else ("[C / unnamed]" if not name.startswith("_ZN") else "[rust, unmangled]")
+              if kind in "rR":
+                  named_ro += size
+              (code if kind in "tTwW" else data)[crate] = (code if kind in "tTwW" else data).get(crate, 0) + size
+          rodata = 0
+          for line in open(sys.argv[2]):
+              f = line.split()
+              if len(f) >= 2 and f[0] == ".rodata":
+                  rodata = int(f[1])
+          crates = sorted(set(code) | set(data), key=lambda c: -(code.get(c, 0) + data.get(c, 0)))
+          print(f"{'total KiB':>10} {'code KiB':>9} {'data KiB':>9}  crate")
+          for c in crates[:40]:
+              t = code.get(c, 0) + data.get(c, 0)
+              print(f"{t/1024:10.1f} {code.get(c,0)/1024:9.1f} {data.get(c,0)/1024:9.1f}  {c}")
+          print(f"\n.rodata {rodata/1024:.1f} KiB: named symbols {named_ro/1024:.1f} KiB, unnamed constants (literals, include_str!/include_bytes!) {(rodata-named_ro)/1024:.1f} KiB")
+          PY
           strip -o stripped "$bin"
           echo "stripped binary: $(stat -c %s stripped) bytes" | tee -a ../../../sections.txt
           {
@@ -259,6 +288,8 @@ jobs:
             echo
             echo '### cargo bloat --crates (.text only)'
             echo '```'; cat ../../../bloat-crates.txt; echo '```'
+            echo '### Code and data per crate (symbol sizes)'
+            echo '```'; cat ../../../crates-all.txt; echo '```'
             echo '### Sections'
             echo '```'; cat ../../../sections.txt; echo '```'
             echo '### Largest symbols (code and data)'
@@ -319,9 +350,11 @@ jobs:
           ls -la dist-rust
           7z l "dist-rust/$ASSET"
           # no ONNX Runtime and no models in the release file (they download at runtime)
-          if 7z l "dist-rust/$ASSET" | grep -Ei 'onnxruntime|\.onnx'; then echo "::error::the zip carries ONNX Runtime or a model"; exit 1; fi
+          if 7z l "dist-rust/$ASSET" | grep -Ei 'onnxruntime|\.onnx|\.tiktoken'; then echo "::error::the zip carries ONNX Runtime, a model or a tokenizer table"; exit 1; fi
           if grep -aq 'inference_session\.cc' "$exe"; then echo "::error::ONNX Runtime is linked into the exe"; exit 1; fi
+          if perl -0777 -ne 'exit(index($_, "IQ== 0\nIg== 1\nIw== 2\n") >= 0 ? 0 : 1)' "$exe"; then echo "::error::a tiktoken BPE table is compiled into the exe"; exit 1; fi
           echo "No ONNX Runtime or models inside ($(stat -c %s "dist-rust/$ASSET") bytes)"
+          echo "Windows: exe $(stat -c %s "$exe") bytes, zip $(stat -c %s "dist-rust/$ASSET") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -393,13 +426,16 @@ jobs:
           mnt="$(mktemp -d)"
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist-rust/$ASSET" >/dev/null
           { find "$mnt" -print 2>/dev/null || true; } | sed "s|^$mnt|dmg:|"
-          bad="$(find "$mnt" \( -iname '*onnxruntime*' -o -iname '*.onnx' \) -print 2>/dev/null || true)"
+          bad="$(find "$mnt" \( -iname '*onnxruntime*' -o -iname '*.onnx' -o -iname '*.tiktoken' \) -print 2>/dev/null || true)"
           app_bin="$( (find "$mnt" -path '*/Contents/MacOS/*' -type f 2>/dev/null || true) | sed -n 1p)"
           linked=0
           if [ -n "$app_bin" ] && grep -aq 'inference_session\.cc' "$app_bin"; then linked=1; fi
+          if [ -n "$app_bin" ] && perl -0777 -ne 'exit(index($_, "IQ== 0\nIg== 1\nIw== 2\n") >= 0 ? 0 : 1)' "$app_bin"; then linked=2; fi
+          if [ -n "$app_bin" ] && perl -0777 -ne 'exit(index($_, "IQ== 0\nIg== 1\nIw== 2\n") >= 0 ? 0 : 1)' "$app_bin"; then linked=2; fi
           hdiutil detach "$mnt" >/dev/null
           if [ -n "$bad" ]; then echo "::error::the dmg carries ONNX Runtime or a model: $bad"; exit 1; fi
           if [ "$linked" = 1 ]; then echo "::error::ONNX Runtime is linked into the app binary"; exit 1; fi
+          if [ "$linked" = 2 ]; then echo "::error::a tiktoken BPE table is compiled into the app binary"; exit 1; fi
           echo "No ONNX Runtime or models inside ($(stat -f %z "dist-rust/$ASSET") bytes)"
 
       - name: Upload artifact
@@ -476,9 +512,11 @@ jobs:
           # no ONNX Runtime and no models inside the AppImage (they download at runtime)
           (cd dist-rust && ./stage/Glossarion_Rust-x86_64.AppImage --appimage-extract >/dev/null)
           find dist-rust/squashfs-root -type f | sed 's|^dist-rust/squashfs-root|AppImage:|' | sort
-          bad="$(find dist-rust/squashfs-root \( -iname '*onnxruntime*' -o -iname '*.onnx' \) -print)"
+          bad="$(find dist-rust/squashfs-root \( -iname '*onnxruntime*' -o -iname '*.onnx' -o -iname '*.tiktoken' \) -print)"
           if [ -n "$bad" ]; then echo "::error::the AppImage carries ONNX Runtime or a model: $bad"; exit 1; fi
           if grep -aq 'inference_session\.cc' dist-rust/squashfs-root/usr/bin/*; then echo "::error::ONNX Runtime is linked into the binary"; exit 1; fi
+          if perl -0777 -ne 'exit(index($_, "IQ== 0\nIg== 1\nIw== 2\n") >= 0 ? 0 : 1)' dist-rust/squashfs-root/usr/bin/glossarion-rust; then echo "::error::a tiktoken BPE table is compiled into the binary"; exit 1; fi
+          echo "Linux: binary $(stat -c %s dist-rust/squashfs-root/usr/bin/glossarion-rust) bytes, AppImage $(stat -c %s dist-rust/stage/Glossarion_Rust-x86_64.AppImage) bytes, zip $(stat -c %s "dist-rust/$ASSET") bytes" | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf dist-rust/squashfs-root
           echo "No ONNX Runtime or models inside ($(stat -c %s "dist-rust/$ASSET") bytes)"
 

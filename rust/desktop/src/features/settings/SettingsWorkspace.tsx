@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, Info, Lock, Moon, RefreshCw, Search, Sun, Upload, X } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, HardDrive, Info, Lock, Moon, RefreshCw, Search, Sun, Upload, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, SettingControl, Segmented } from "../../components/controls";
 import { CategoryIcon } from "../../components/icons";
 import type { SettingMeta } from "../../lib/api";
@@ -12,6 +12,7 @@ import { KeyPoolsPanel } from "../tools/KeyPoolsPanel";
 import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
 import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
+import { useDepsWelcome } from "../deps/DependencyWelcome";
 
 const WIDE_TYPES = new Set(["list", "dict", "json"]);
 
@@ -460,6 +461,12 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
           >
             <Info size={16} className={showAbout ? "text-accent" : "text-muted"} />
             About &amp; Updates
+          </button>          <button
+            onClick={() => useDepsWelcome.getState().setOpen(true)}
+            className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left text-[13.5px] font-medium tracking-[-0.01em] text-fg/80 transition-colors hover:bg-[var(--hairline)] hover:text-fg"
+          >
+            <HardDrive size={16} className="text-muted" />
+            Optional downloads
           </button>
         </div>
       </nav>

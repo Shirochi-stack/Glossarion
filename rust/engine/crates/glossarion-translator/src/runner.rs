@@ -924,6 +924,9 @@ impl JobEngine {
         soft_stop: &Arc<AtomicBool>,
     ) -> Result<()> {
         let book_id = book.id.as_str();
+        // Exact token counts need the o200k_base table: it downloads the first time (logged); until then
+        // chunking uses the character estimate.
+        crate::runtime_data::prepare(&crate::runtime_data::O200K_BASE, cancel).await;
         let (_, chapters) = self.progress.list_chapters(book_id)?;
         let mut pending: Vec<_> = chapters
             .iter()

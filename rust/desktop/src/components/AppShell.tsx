@@ -8,6 +8,7 @@ import type { ComponentType } from "react";
 import { clearRemoteConfig, getRemoteConfig, isMacTauri, setMinimizeToTray, subscribeMenuActions } from "../lib/platform";
 import { UpdateBanner, useUpdates } from "../features/updates/UpdatePanel";
 import { CommandPalette } from "../features/command-palette/CommandPalette";
+import { DependencyWelcome } from "../features/deps/DependencyWelcome";
 import { EpubStudioWorkspace } from "../features/epub-studio/EpubStudioWorkspace";
 import { GlossaryWorkspace } from "../features/glossary/GlossaryWorkspace";
 import { LibraryWorkspace } from "../features/library/LibraryWorkspace";
@@ -143,6 +144,7 @@ export function AppShell() {
           onToggleTheme={toggleTheme}
         />
         <CommandPalette />
+        <DependencyWelcome />
       </>
     );
   }
@@ -257,6 +259,7 @@ export function AppShell() {
       </div>
 
       <CommandPalette />
+      <DependencyWelcome />
     </div>
   );
 }
