@@ -6,7 +6,7 @@ use anyhow::{anyhow, Result};
 use image::{imageops::FilterType, GrayImage, Rgb, RgbImage};
 use ort::session::Session;
 use ort::value::Tensor;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 /// What the RT-DETR detector found. Coordinates are pixels of the image given to [`Detector::detect`].
@@ -98,20 +98,8 @@ fn to_chw_unit(img: &RgbImage) -> Vec<f32> {
 }
 
 fn build_session(path: &Path) -> Result<Session> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(4);
-    // Without the downloaded library `ort` would look for a system one and abort the app.
-    if !crate::manga_deps::ort_ready() {
-        return Err(anyhow!("{}", crate::manga_deps::NOT_INSTALLED));
-    }
-    let session = Session::builder()
-        .map_err(|e| anyhow!("ONNX Runtime unavailable: {e}"))?
-        .with_intra_threads(threads)
-        .map_err(|e| anyhow!("ONNX Runtime thread setup failed: {e}"))?
-        .commit_from_file(path)
-        .map_err(|e| anyhow!("cannot load model {}: {e}", path.display()))?;
-    Ok(session)
+    // CPU, or the GPU provider the CPU / GPU choice asks for (falls back to the CPU with a log line).
+    crate::manga_deps::build_session(path)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -381,6 +369,8 @@ pub struct Inpainter {
     mask_input: String,
     /// The anime / manga LaMa expects the masked area blanked in the input image.
     mask_input_image: bool,
+    /// AOT (`aot.onnx`): image in -1..1 with the masked area blanked, output in -1..1.
+    aot: bool,
 }
 
 impl Inpainter {
@@ -391,6 +381,7 @@ impl Inpainter {
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         let fixed_512 = name.contains("lama_fp32") || name.contains("carve");
+        let aot = name.contains("aot");
         let mut names = session.inputs.iter().map(|i| i.name.clone());
         let image_input = names.next().unwrap_or_else(|| "image".into());
         let mask_input = names.next().unwrap_or_else(|| "mask".into());
@@ -400,6 +391,7 @@ impl Inpainter {
             image_input,
             mask_input,
             mask_input_image: !fixed_512,
+            aot,
         })
     }
 
@@ -431,9 +423,11 @@ impl Inpainter {
             let mv = if m[0] > 127 { 1.0 } else { 0.0 };
             mask_data[i] = mv;
             let keep = if self.mask_input_image { 1.0 - mv } else { 1.0 };
-            img_data[i] = p[0] as f32 / 255.0 * keep;
-            img_data[plane + i] = p[1] as f32 / 255.0 * keep;
-            img_data[2 * plane + i] = p[2] as f32 / 255.0 * keep;
+            let aot = self.aot;
+            let norm = |v: u8| if aot { v as f32 / 127.5 - 1.0 } else { v as f32 / 255.0 };
+            img_data[i] = norm(p[0]) * keep;
+            img_data[plane + i] = norm(p[1]) * keep;
+            img_data[2 * plane + i] = norm(p[2]) * keep;
         }
         let img_t = Tensor::from_array((vec![1i64, 3, pad_h as i64, pad_w as i64], img_data))
             .map_err(|e| anyhow!("inpaint image: {e}"))?;
@@ -460,7 +454,12 @@ impl Inpainter {
         for y in 0..oh {
             for x in 0..ow {
                 let i = (y * ow + x) as usize;
-                let c = |plane_i: usize| (data[plane_i * oplane + i] * scale).round().clamp(0.0, 255.0) as u8;
+                let aot = self.aot;
+                let c = |plane_i: usize| {
+                    let v = data[plane_i * oplane + i];
+                    let v = if aot { (v + 1.0) * 127.5 } else { v * scale };
+                    v.round().clamp(0.0, 255.0) as u8
+                };
                 raw.put_pixel(x, y, Rgb([c(0), c(1), c(2)]));
             }
         }
@@ -516,28 +515,12 @@ pub struct MangaModels {
     pub detector: Option<std::sync::Arc<Detector>>,
     pub ocr: Option<std::sync::Arc<MangaOcr>>,
     pub inpainter: Option<std::sync::Arc<Inpainter>>,
+    /// Hayai OCR (`hayai-ocr` provider).
+    pub hayai: Option<std::sync::Arc<crate::manga_ocr_local::HayaiOcr>>,
+    /// RapidOCR with the PP-OCR manga / Korean models (`rapidocr` provider).
+    pub rapid: Option<std::sync::Arc<crate::manga_ocr_local::RapidOcr>>,
     /// Why a model that was wanted could not be loaded (shown in the job log).
     pub notes: Vec<String>,
-}
-
-/// File names of the downloadable models under `manga_models_dir`.
-pub const DETECTOR_FILE: &str = "rtdetr_bubble_v1.onnx";
-pub const LAMA_CARVE_FILE: &str = "lama_fp32.onnx";
-pub const LAMA_MANGA_FILE: &str = "lama-manga-dynamic.onnx";
-pub const OCR_ENCODER_FILE: &str = "manga_ocr_encoder.onnx";
-pub const OCR_DECODER_FILE: &str = "manga_ocr_decoder.onnx";
-pub const OCR_VOCAB_FILE: &str = "manga_ocr_vocab.txt";
-
-/// Which inpainter file `manga_settings.inpainting.local_method` selects: `anime` / `manga` use the
-/// manga LaMa, `lama` / `lama_onnx` the Carve LaMa; the other installed one is the fallback.
-pub fn inpainter_candidates(dir: &Path, local_method: &str) -> Vec<PathBuf> {
-    let prefer_carve = matches!(local_method, "lama" | "lama_onnx" | "lama_official" | "carve");
-    let (a, b) = if prefer_carve {
-        (LAMA_CARVE_FILE, LAMA_MANGA_FILE)
-    } else {
-        (LAMA_MANGA_FILE, LAMA_CARVE_FILE)
-    };
-    vec![dir.join(a), dir.join(b)]
 }
 
 #[cfg(test)]
@@ -599,12 +582,5 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(decode_tokens(&vocab, &[2, 5, 6, 7, 8, 9, 3]), "こんにちは");
-    }
-
-    #[test]
-    fn inpainter_candidates_follow_the_chosen_method() {
-        let d = Path::new("m");
-        assert!(inpainter_candidates(d, "anime")[0].ends_with(LAMA_MANGA_FILE));
-        assert!(inpainter_candidates(d, "lama_onnx")[0].ends_with(LAMA_CARVE_FILE));
     }
 }

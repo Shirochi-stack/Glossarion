@@ -1,6 +1,7 @@
 mod extras;
 mod parity;
 mod relations_view;
+mod runtime_deps;
 mod sdlxliff_review;
 mod sdlxliff_text;
 
@@ -14,6 +15,8 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
+/// Call first thing in `main`: PDF imports run in a worker process (pdf-extract panics on malformed files).
+pub use glossarion_core::pdf_book::run_pdf_worker_if_requested;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db, LogQuery};
 use glossarion_core::epub::{
@@ -150,6 +153,8 @@ impl AppState {
             paths.logs_dir.clone(),
             paths.payloads_dir.clone(),
         );
+        // Runtime data (tokenizer tables) downloads into this data folder and logs to the Live Activity.
+        glossarion_translator::runtime_data::init(&paths.data_dir, Some(bus.clone()));
         // First-boot migration: if SQLite settings are empty, auto-import legacy config.json if present.
         if config.get_all().map(|m| m.is_empty()).unwrap_or(false) {
             let candidates = [
@@ -309,6 +314,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws/events", get(ws_handler));
 
     let router = parity::attach_parity_routes(router);
+    // The dependency welcome screen's routes (runtime data downloads + its remembered answer)
+    let router = runtime_deps::attach(router);
     extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(router)))
         .layer(cors)
         .with_state(state)
@@ -3321,7 +3328,7 @@ async fn submit_job(
             st.jobs.submit_translate_headers_job(target, force)
         }
         "async_batch" => st.jobs.submit_async_batch_job(target),
-        "manga" => st.jobs.submit_manga_job(target),
+        "manga" => st.jobs.submit_manga_inputs(body.inputs.clone()),
         "rpgmaker" => st.jobs.submit_rpgmaker_job(target),
         "glossary" => {
             let want_refine = body

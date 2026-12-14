@@ -54,8 +54,17 @@ pub fn build_single_pass_system_prompt(
                 })
                 .unwrap_or_else(|| p.prompt.clone())
         })
-        .unwrap_or_default()
-        .replace("{language}", target_lang);
+        .unwrap_or_default();
+    let glossary_prompt = if glossary_prompt.trim().is_empty() {
+        profiles::default_glossary_prompt("balanced_full").to_string()
+    } else {
+        glossary_prompt
+    };
+    // {glossary_prompt} of the Single Pass Header is the Balanced/Full prompt as its builder makes it.
+    let glossary_prompt = profiles::fill_glossary_request_placeholders(
+        &profiles::fill_glossary_prompt(&glossary_prompt, "balanced_full", target_lang),
+        "",
+    );
     let header = config.get_str("single_pass_glossary_header_prompt").unwrap_or_default();
     crate::tsettings::build_single_pass_prompt(&header, glossary_prompt.trim(), base_system_prompt)
 }
@@ -272,16 +281,13 @@ where
         .as_ref()
         .map(|(lbl, _)| lbl.clone())
         .unwrap_or_else(|| "Default".into());
-    let mut g_system_prompt = resolved_gprof
+    // The active profile's prompt (PySide6's default when empty), its placeholders filled as PySide6's
+    // builders fill them; {marker} is filled for each request.
+    let g_template = resolved_gprof
         .map(|(_, pr)| pr.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            "Extract key proper nouns (characters, locations, organizations, titles, unique items, skills) as a strict JSON array of objects: [{\"source\": \"...\", \"translation\": \"...\", \"category\": \"Character|Location|Organization|Title|Item|Skill|Concept\", \"gender\": \"\", \"note\": \"\"}]. Output ONLY valid JSON.".into()
-        });
-    g_system_prompt = g_system_prompt.replace("{language}", &target_lang);
-    if !g_system_prompt.to_ascii_lowercase().contains("json") {
-        g_system_prompt.push_str("\n\nReturn ONLY a strict JSON array: [{\"source\": \"...\", \"translation\": \"...\", \"category\": \"Character|Location|Organization|Title|Item|Skill|Concept\", \"gender\": \"\", \"note\": \"\"}].");
-    }
+        .unwrap_or_else(|| profiles::default_glossary_prompt(target_bucket_key).to_string());
+    let g_system_prompt = profiles::fill_glossary_prompt(&g_template, target_bucket_key, &target_lang);
 
     let batch_enabled =
         config.get_bool_any(&["batch_translation", "enable_batch_translation"], true);
@@ -479,7 +485,10 @@ where
 
                     let req = CompletionRequest {
                         model: model_spec.clone(),
-                        system_prompt: wave_prompt.clone(),
+                        system_prompt: profiles::fill_glossary_request_placeholders(
+                            &wave_prompt,
+                            &plain_chunk,
+                        ),
                         messages: existing_memory
                             .iter()
                             .cloned()

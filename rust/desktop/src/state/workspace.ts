@@ -9,6 +9,7 @@ import {
   type ProviderSummary,
   type RouteReadiness,
 } from "../lib/api";
+import { routeNativeDrop } from "../lib/dropTargets";
 import { EtaTracker, formatEta } from "../lib/eta";
 import { getConnection, notifyOS, pickFiles, subscribeNativeFileDrop, updateTrayStatus } from "../lib/platform";
 import { useSettings } from "./settings";
@@ -468,7 +469,8 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => ({
 
     if (!injected) {
       if (unsubDrop) unsubDrop();
-      void subscribeNativeFileDrop((paths) => {
+      void subscribeNativeFileDrop((paths, position) => {
+        if (routeNativeDrop(paths, position)) return;
         void get().importPathsDirect(paths);
       }).then((fn) => { unsubDrop = fn; });
     }

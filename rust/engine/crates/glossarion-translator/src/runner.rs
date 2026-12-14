@@ -924,6 +924,9 @@ impl JobEngine {
         soft_stop: &Arc<AtomicBool>,
     ) -> Result<()> {
         let book_id = book.id.as_str();
+        // Exact token counts need the o200k_base table: it downloads the first time (logged); until then
+        // chunking uses the character estimate.
+        crate::runtime_data::prepare(&crate::runtime_data::O200K_BASE, cancel).await;
         let (_, chapters) = self.progress.list_chapters(book_id)?;
         let mut pending: Vec<_> = chapters
             .iter()
@@ -982,9 +985,11 @@ impl JobEngine {
             .config
             .get_str("output_language")
             .unwrap_or_else(|| "English".into());
-        let base_system_prompt = self.config.get_str("system_prompt").unwrap_or_else(|| {
-            format!("You are a professional literary novel translator. Translate faithfully into natural {target_lang} while preserving all HTML tags.")
-        });
+        // The active profile's prompt (Universal when nothing is saved), filled as PySide6 fills it.
+        let base_system_prompt = glossarion_core::profiles::fill_translation_system_prompt(
+            &glossarion_core::profiles::active_system_prompt(&self.config),
+            &target_lang,
+        );
         let system_prompt = if is_single_pass {
             build_single_pass_system_prompt(&self.config, &base_system_prompt, &target_lang)
         } else {
@@ -2027,29 +2032,25 @@ impl JobEngine {
                 ),
                 None,
             );
-            let payload = json!({
-                "title": if want_title { book.title.as_str() } else { "" },
-                "description": if want_desc { orig_desc.as_str() } else { "" },
-                "subjects": if want_subjects { orig_subjects.as_slice() } else { &[] },
-            });
-            let custom_sys = self
-                .config
-                .get_str("metadata_system_prompt")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let system_prompt = custom_sys
-                .map(|s| s.replace("{target_lang}", &target_lang).replace("{language}", &target_lang))
-                .unwrap_or_else(|| {
-                    format!(
-                        "You are a literary translator. Translate the JSON fields `title`, `description`, and `subjects` into natural {target_lang}. Do NOT translate the author name. Return ONLY valid raw JSON with keys `title`, `description`, `subjects`."
-                    )
-                });
+            // Only the fields that still need translating are sent, as PySide6's batch request does.
+            let mut fields = serde_json::Map::new();
+            if title_needs_llm {
+                fields.insert("title".into(), json!(book.title));
+            }
+            if desc_needs_llm {
+                fields.insert("description".into(), json!(orig_desc));
+            }
+            if subjects_need_llm {
+                fields.insert("subjects".into(), json!(orig_subjects));
+            }
+            let (system_prompt, user_message) =
+                glossarion_core::profiles::metadata_batch_request(&self.config, &target_lang, &fields);
             let req = CompletionRequest {
                 model: model_spec.clone(),
                 system_prompt,
                 messages: vec![ChatMessage {
                     role: "user".into(),
-                    content: payload.to_string(),
+                    content: user_message,
                 }],
                 temperature: Some(
                     crate::tsettings::Settings::new(&self.config).float("translation_temperature", 0.3) as f32,
@@ -3552,9 +3553,13 @@ impl JobEngine {
                         (m.clone(), id, key)
                     }
                 };
-                let sys_base = engine.config.get_str("system_prompt").unwrap_or_else(|| {
-                    "You are a literary translator. Preserve all HTML tags.".into()
-                });
+                let sys_base = glossarion_core::profiles::fill_translation_system_prompt(
+                    &glossarion_core::profiles::active_system_prompt(&engine.config),
+                    &engine
+                        .config
+                        .get_str("output_language")
+                        .unwrap_or_else(|| "English".into()),
+                );
                 let temp = engine
                     .config
                     .get("translation_temperature")
@@ -3739,10 +3744,18 @@ impl JobEngine {
     }
 
     pub fn submit_manga_job(&self, folder: String) -> Result<JobInfo> {
-        let pages = crate::manga::discover_manga_pages(Path::new(&folder))?;
+        self.submit_manga_inputs(vec![folder])
+    }
+
+    /// Translate the pages of several inputs in order (the Manga Studio's image list): image files as
+    /// they are, folders and archives expanded. Each page's output goes to `translated/` beside it.
+    pub fn submit_manga_inputs(&self, inputs: Vec<String>) -> Result<JobInfo> {
+        let pages = crate::manga::discover_manga_inputs(&inputs)?;
+        let folder = inputs.first().cloned().unwrap_or_default();
         if pages.is_empty() {
             return Err(anyhow!(
-                "No manga images (.png/.jpg/.webp) found in {folder}"
+                "No manga images (.png/.jpg/.jpeg/.webp/.bmp/.gif) found in {}",
+                inputs.join(", ")
             ));
         }
         let job_id = Uuid::new_v4().to_string();
@@ -3751,7 +3764,7 @@ impl JobEngine {
             kind: "manga".into(),
             state: "running".into(),
             phase: "Translating Manga".into(),
-            inputs: vec![folder.clone()],
+            inputs: inputs.clone(),
             progress: JobProgress {
                 completed: 0,
                 total: pages.len(),
@@ -3817,7 +3830,8 @@ impl JobEngine {
                     }
                     let name = page.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                     engine.bus.log_stage(&jid, &book_id, "translate", "info", "manga_page", format!("🔄 [{}/{}] Translating manga page {name}…", idx + 1, pages.len()), None);
-                    match crate::manga_pipeline::translate_page(&env, page, &out_dir).await {
+                    let page_out = page.parent().map(|d| d.join("translated")).unwrap_or_else(|| out_dir.clone());
+                    match crate::manga_pipeline::translate_page(&env, page, &page_out).await {
                         Ok(outcome) => {
                             let parsed = outcome.translation;
                             let _ = crate::manga::save_page_translation(
@@ -3949,12 +3963,11 @@ impl JobEngine {
                 // Target language, prompt, temperature, token limits and glossary come from the same
                 // settings as the book translator.
                 let language = engine.config.get_str("output_language").unwrap_or_else(|| "English".into());
-                let base_prompt = engine
-                    .config
-                    .get_str("system_prompt")
-                    .unwrap_or_default()
-                    .replace("{language}", &language)
-                    .replace("{target_lang}", &language);
+                let base_prompt = glossarion_core::profiles::fill_translation_system_prompt(
+                    &glossarion_core::profiles::active_system_prompt(&engine.config),
+                    &language,
+                )
+                .replace("{language}", &language);
                 let temperature = engine.config.get_f64_any(&["translation_temperature", "temperature"], 0.3) as f32;
                 let max_out = engine.config.get_u64_any(&["max_output_tokens"], 8192) as usize;
                 let compression = engine.config.get_f64_any(&["compression_factor"], 1.0).max(0.1);

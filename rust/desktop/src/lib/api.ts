@@ -103,7 +103,12 @@ export interface JobsSnapshot {
 export interface ProfileItem {
   name: string;
   content: string;
+  /** Can't be deleted: "Delete" resets it to its built-in text. */
   protected: boolean;
+  /** One of PySide6's built-in profiles (listed first, in PySide6's order). */
+  builtin?: boolean;
+  /** A built-in profile whose saved text differs from the built-in text. */
+  modified?: boolean;
 }
 
 export interface ProfilesView {
@@ -698,6 +703,45 @@ export interface MangaModelInfo {
   installed: boolean;
   size_bytes: number;
   path: string;
+  /** The PySide6 setting value this model is selected by (e.g. "detector_int8.onnx", "aot_onnx", "hayai-ocr"). */
+  variant: string;
+}
+
+/** One choice of a manga option (detector, OCR provider, inpainter ...), from GET /api/manga/options. */
+export interface MangaOptionChoice {
+  value: string;
+  label: string;
+  available: boolean;
+  /** Why the choice cannot be used here (shown when available is false). */
+  reason?: string;
+  /** Model ids this choice needs. */
+  models: string[];
+  /** Bytes still to download for those models (0 = installed or nothing local). */
+  download_bytes: number;
+  description?: string;
+}
+
+export interface MangaOptionsView {
+  /** manga_settings.ocr.detector_type */
+  detector_types: MangaOptionChoice[];
+  /** manga_settings.ocr.rtdetr_onnx_variant */
+  rtdetr_variants: MangaOptionChoice[];
+  /** manga_ocr_provider */
+  ocr_providers: MangaOptionChoice[];
+  /** rapidocr_language */
+  rapidocr_languages: MangaOptionChoice[];
+  /** manga_inpaint_method */
+  inpaint_methods: MangaOptionChoice[];
+  /** manga_local_inpaint_model */
+  local_inpaint_models: MangaOptionChoice[];
+  /** manga_settings.cloud_inpaint_model */
+  cloud_inpaint_models: MangaOptionChoice[];
+  /** Current value of every option key, keyed by the dotted config key. */
+  values: Record<string, unknown>;
+  /** Model ids the current settings need. */
+  required_models: string[];
+  /** Bytes still to download for the current settings (0 = nothing to download). */
+  download_bytes: number;
 }
 
 export interface MangaModelsView {
@@ -736,6 +780,49 @@ export interface MangaDepsStatus {
   models_dir: string;
   items: MangaDepItem[];
   download_bytes: number;
+  progress: MangaDepsProgress;
+  /** The CPU / GPU choice in effect (engine compute.rs). */
+  device?: ComputeDevice;
+  /** The ONNX Runtime build for each choice (CPU first), with its size. */
+  ort_variants?: OrtVariant[];
+  /** The runtime loaded in this process and what the GPU provider did. */
+  loaded?: string | null;
+}
+
+/** CPU, or GPU: CUDA on Windows / Linux x64 (PyTorch + ONNX Runtime), CoreML on macOS (ONNX Runtime). */
+export type ComputeDevice = "cpu" | "gpu";
+
+export interface OrtVariant {
+  device: ComputeDevice;
+  archive: string;
+  size: number;
+  installed: boolean;
+  provider: string | null;
+}
+
+/** One libtorch build (engine torch_deps.rs). */
+export interface TorchVariant {
+  device: ComputeDevice;
+  label: string;
+  archive: string;
+  url: string;
+  size: number;
+  unpacked_bytes: number;
+  installed: boolean;
+}
+
+/** PyTorch (libtorch), an optional runtime download loaded at runtime (engine torch_deps.rs). */
+export interface TorchStatus {
+  version: string;
+  supported: boolean;
+  platform: string;
+  gpu_kind: string | null;
+  variants: TorchVariant[];
+  device: ComputeDevice;
+  installed: ComputeDevice | null;
+  nvidia_gpus: number | null;
+  check: { ok: boolean; build: string; cuda_loaded: boolean; error: string | null } | null;
+  note: string;
   progress: MangaDepsProgress;
 }
 
@@ -1193,6 +1280,11 @@ export class Api {
 
   mangaPages = (folder?: string) =>
     this.request<MangaPagesData>(`/api/manga/pages${folder ? `?folder=${encodeURIComponent(folder)}` : ""}`);
+  /** Pages for an explicit image list (the Manga Studio image panel), in the given order; folder is "". */
+  mangaPagesForFiles = (files: string[]) =>
+    this.request<MangaPagesData>("/api/manga/pages", { method: "POST", body: JSON.stringify({ files }) });
+  /** Detector / OCR / cleaning choices with availability and download sizes, plus the current values. */
+  mangaOptions = () => this.request<MangaOptionsView>("/api/manga/options");
   saveMangaTranslation = (pagePath: string, translation: string) =>
     this.request<{ ok: boolean; translation: string }>("/api/manga/save_translation", {
       method: "POST",
@@ -1271,6 +1363,47 @@ export class Api {
     }
     return res.blob();
   };
+
+  // Dependency welcome screen: runtime data files (engine runtime_data.rs / runtime_deps.rs)
+  runtimeDeps = () => this.request<RuntimeDepsStatus>("/api/runtime-deps");
+  downloadRuntimeDeps = (ids: string[]) =>
+    this.request<RuntimeDepsStatus>("/api/runtime-deps/download", { method: "POST", body: JSON.stringify({ ids }) });
+  cancelRuntimeDeps = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/cancel", { method: "POST", body: "{}" });
+  saveDepsWelcome = (choice: Record<string, boolean | string>) =>
+    this.request<RuntimeDepsStatus>("/api/runtime-deps/welcome", { method: "POST", body: JSON.stringify({ choice }) });
+  /** The CPU / GPU choice: picks the PyTorch build and the ONNX Runtime build the Manga downloads use. */
+  setComputeDevice = (device: ComputeDevice) =>
+    this.request<RuntimeDepsStatus>("/api/runtime-deps/compute", { method: "POST", body: JSON.stringify({ device }) });
+  downloadTorch = (device: ComputeDevice) =>
+    this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/download", { method: "POST", body: JSON.stringify({ device }) });
+  cancelTorch = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/cancel", { method: "POST", body: "{}" });
+  checkTorch = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/check", { method: "POST", body: "{}" });
+}
+
+/** One data file the engine downloads when first needed (tokenizer tables). */
+export interface RuntimeDataItem {
+  id: string;
+  group: string;
+  name: string;
+  description: string;
+  fallback: string;
+  version: string;
+  file: string;
+  url: string;
+  size: number;
+  sha256: string;
+  installed: boolean;
+  path: string;
+  progress: { running: boolean; done_bytes: number; error: string | null };
+}
+
+export interface RuntimeDepsStatus {
+  items: RuntimeDataItem[];
+  welcome: { done: boolean; choice: Record<string, boolean | string> | null };
+  deps_dir: string;
+  /** The CPU / GPU choice (engine compute.rs). */
+  compute?: { device: ComputeDevice; gpu_kind: string | null };
+  torch?: TorchStatus;
 }
 
 export interface ShareProvider {

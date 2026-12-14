@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod chunker;
+pub mod compute;
 pub mod dispatch;
 pub mod eta;
 pub mod events;
@@ -8,6 +9,9 @@ pub mod headers;
 pub mod image_translate;
 pub mod manga;
 pub mod manga_deps;
+pub mod manga_cloud;
+pub mod manga_ocr_local;
+pub mod manga_options;
 pub mod manga_pipeline;
 pub mod manga_render;
 pub mod manga_settings;
@@ -17,7 +21,9 @@ pub mod refinement;
 pub mod rpg_translate;
 pub mod rpgmaker;
 pub mod runner;
+pub mod runtime_data;
 pub mod script_ban;
+pub mod torch_deps;
 pub mod tsettings;
 
 pub use chunker::split_html_chunks;

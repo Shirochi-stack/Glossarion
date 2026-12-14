@@ -1,12 +1,15 @@
 //! PDF files as books (port of the text path of `src/pdf_extractor.py`): the text of every page is
 //! extracted, and pages are grouped into chapters by the PDF's bookmarks (outline) or kept one per page.
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use lopdf::{Dictionary, Document, Object, ObjectId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutlineEntry {
     pub level: u32,
     pub title: String,
@@ -373,37 +376,170 @@ fn read_outline(doc: &Document) -> Vec<OutlineEntry> {
         .collect()
 }
 
-fn extract_pages(bytes: &[u8], doc: Option<&Document>) -> Result<Vec<String>> {
-    let attempt = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem_by_pages(bytes));
-    if let Ok(Ok(pages)) = attempt {
-        if pages.iter().any(|p| !p.trim().is_empty()) {
-            return Ok(pages);
-        }
-    }
-    // fall back to lopdf's own extraction
-    let Some(doc) = doc else {
-        bail!("Could not extract text from the PDF");
-    };
-    let numbers: Vec<u32> = doc.get_pages().keys().copied().collect();
-    let mut pages = Vec::with_capacity(numbers.len());
-    for n in numbers {
-        pages.push(doc.extract_text(&[n]).unwrap_or_default());
-    }
-    Ok(pages)
+/// Run one step of the PDF parsers and turn a panic inside it into an error.
+///
+/// pdf-extract (and, more rarely, lopdf) panic on malformed files instead of returning an error. This
+/// only helps where panics unwind (tests, the standalone engine): the desktop app's release profile
+/// aborts on a panic (smaller binary), so there the parsers run in a worker process instead
+/// ([`read_pdf`], [`run_pdf_worker_if_requested`]) and a panic only ends that process.
+fn guarded<T>(what: &str, f: impl FnOnce() -> T) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+        let detail = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "internal error".into());
+        anyhow!("{what} failed on this file ({detail})")
+    })
 }
 
-/// Read the text and the bookmarks of a PDF file.
-pub fn read_pdf(path: &Path) -> Result<PdfBook> {
-    let bytes = std::fs::read(path)?;
-    let doc = Document::load_mem(&bytes).ok();
+fn extract_pages(bytes: &[u8], doc: Option<&Document>) -> Result<Vec<String>> {
+    let first_error = match guarded("The PDF text extractor", || pdf_extract::extract_text_from_mem_by_pages(bytes)) {
+        Ok(Ok(pages)) if pages.iter().any(|p| !p.trim().is_empty()) => return Ok(pages),
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    // fall back to lopdf's own extraction
+    let Some(doc) = doc else {
+        match first_error {
+            Some(e) => bail!("Could not extract text from the PDF: {e}"),
+            None => bail!("Could not extract text from the PDF"),
+        }
+    };
+    guarded("Reading the PDF pages", || {
+        let numbers: Vec<u32> = doc.get_pages().keys().copied().collect();
+        numbers.into_iter().map(|n| doc.extract_text(&[n]).unwrap_or_default()).collect::<Vec<String>>()
+    })
+}
+
+fn read_pdf_bytes(bytes: &[u8]) -> Result<PdfBook> {
+    let doc = guarded("Reading the PDF structure", || Document::load_mem(bytes)).ok().and_then(|r| r.ok());
     if let Some(d) = &doc {
         if d.is_encrypted() {
             bail!("The PDF is encrypted");
         }
     }
-    let pages = extract_pages(&bytes, doc.as_ref())?;
-    let outline = doc.as_ref().map(read_outline).unwrap_or_default();
+    let pages = extract_pages(bytes, doc.as_ref())?;
+    // Bookmarks are optional: a broken outline only loses the chapter grouping.
+    let outline = doc
+        .as_ref()
+        .map(|d| guarded("Reading the PDF bookmarks", || read_outline(d)).unwrap_or_default())
+        .unwrap_or_default();
     Ok(PdfBook { pages, outline })
+}
+
+/// Stack of the thread that parses a PDF: pdf-extract and lopdf recurse into nested objects, and a
+/// stack overflow aborts the process whatever the panic strategy.
+const PDF_THREAD_STACK: usize = 64 * 1024 * 1024;
+
+/// Parse PDF bytes on a thread with a large stack; panics become errors where they unwind.
+fn read_on_thread(bytes: Vec<u8>) -> Result<PdfBook> {
+    let worker = std::thread::Builder::new()
+        .name("pdf-import".into())
+        .stack_size(PDF_THREAD_STACK)
+        .spawn(move || read_pdf_bytes(&bytes))?;
+    worker
+        .join()
+        .map_err(|_| anyhow!("the PDF reader stopped unexpectedly"))
+        .and_then(|r| r)
+}
+
+/// The argument that makes the app's own executable a one-shot PDF reader:
+/// `<exe> --glossarion-pdf-worker <file>` prints the book as JSON on stdout and exits.
+pub const PDF_WORKER_ARG: &str = "--glossarion-pdf-worker";
+
+/// Set by [`run_pdf_worker_if_requested`]: PDF imports go through a worker process.
+static USE_WORKER: AtomicBool = AtomicBool::new(false);
+
+/// Call first thing in `main` of a binary whose panics abort (the desktop app; also used by the
+/// standalone engine). Started as a PDF worker, it reads the file, prints the result and exits the
+/// process; otherwise it turns on worker imports for this process and returns.
+///
+/// Why: pdf-extract panics on malformed files, and with `panic = "abort"` (the desktop release
+/// profile, which keeps the Windows exe about 11 MB smaller than unwinding) a panic cannot be caught.
+/// In a worker the panic, or even a stack overflow, ends only the worker, and the import fails with
+/// a message while the app keeps running.
+pub fn run_pdf_worker_if_requested() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.len() == 3 && args[1] == PDF_WORKER_ARG {
+        let path = PathBuf::from(&args[2]);
+        let result = std::fs::read(&path).map_err(anyhow::Error::from).and_then(read_on_thread);
+        let out = worker_output(result);
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(out.as_bytes());
+        let _ = stdout.flush();
+        std::process::exit(0);
+    }
+    USE_WORKER.store(true, Ordering::SeqCst);
+}
+
+#[derive(Serialize, Deserialize)]
+struct WorkerReply {
+    #[serde(default)]
+    pages: Vec<String>,
+    #[serde(default)]
+    outline: Vec<OutlineEntry>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// What a worker prints for a result.
+fn worker_output(result: Result<PdfBook>) -> String {
+    let reply = match result {
+        Ok(book) => WorkerReply { pages: book.pages, outline: book.outline, error: None },
+        Err(e) => WorkerReply { pages: Vec::new(), outline: Vec::new(), error: Some(e.to_string()) },
+    };
+    serde_json::to_string(&reply).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+}
+
+/// The book from a worker's exit status and stdout.
+fn parse_worker_reply(success: bool, status: &str, stdout: &[u8]) -> Result<PdfBook> {
+    if !success {
+        bail!("the PDF reader stopped on this file ({status})");
+    }
+    let reply: WorkerReply =
+        serde_json::from_slice(stdout).map_err(|e| anyhow!("the PDF reader returned no result ({e})"))?;
+    if let Some(e) = reply.error {
+        bail!("{e}");
+    }
+    Ok(PdfBook { pages: reply.pages, outline: reply.outline })
+}
+
+fn read_in_worker(path: &Path) -> Result<PdfBook> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(PDF_WORKER_ARG)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().map_err(|e| anyhow!("the PDF reader could not start ({e})"))?;
+    if !out.status.success() {
+        let tail = String::from_utf8_lossy(&out.stderr);
+        let last = tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        tracing::warn!("PDF worker for {} exited with {}: {last}", path.display(), out.status);
+    }
+    parse_worker_reply(out.status.success(), &out.status.to_string(), &out.stdout)
+}
+
+/// Read the text and the bookmarks of a PDF file. A malformed file returns an error and never takes
+/// the app down: in the desktop app the parsers run in a worker process (see
+/// [`run_pdf_worker_if_requested`]); elsewhere on their own thread, where their panics become errors.
+pub fn read_pdf(path: &Path) -> Result<PdfBook> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let result = if USE_WORKER.load(Ordering::SeqCst) {
+        read_in_worker(path)
+    } else {
+        std::fs::read(path).map_err(anyhow::Error::from).and_then(read_on_thread)
+    };
+    result.map_err(|e| anyhow!("Could not import {name}: {e}. The file may be damaged or not a text PDF."))
 }
 
 #[cfg(test)]
@@ -438,6 +574,110 @@ mod tests {
         assert_eq!(p[0], "The quick brown fox jumps over the lazydog and keeps running far away.");
         assert_eq!(p[1], "Short end.");
         assert_eq!(p[2], "Next block of text");
+    }
+
+    #[test]
+    fn a_panic_in_a_parser_step_becomes_an_error() {
+        let err = guarded("The PDF text extractor", || -> u32 { panic!("missing font F9") }).unwrap_err();
+        assert!(err.to_string().contains("The PDF text extractor failed on this file (missing font F9)"), "{err}");
+        assert_eq!(guarded("x", || 7).unwrap(), 7);
+    }
+
+    /// A one-page PDF whose text uses a font its page never defines (pdf-extract panics on such
+    /// files instead of returning an error).
+    fn pdf_with_an_undefined_font() -> Vec<u8> {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Stream};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F9".into(), 12.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Hello")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => dictionary! {},
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+                "MediaBox" => vec![Object::Integer(0), Object::Integer(0), Object::Integer(595), Object::Integer(842)],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_malformed_pdf_fails_only_the_import() {
+        let tmp = tempfile::tempdir().unwrap();
+        // not a PDF behind the header, a PDF cut off half way, and an empty file: an error each
+        let whole = pdf_with_an_undefined_font();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("garbage.pdf", b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 9 0 R >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF".to_vec()),
+            ("cut.pdf", whole[..whole.len() / 3].to_vec()),
+            ("empty.pdf", Vec::new()),
+        ];
+        for (name, bytes) in cases {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            let err = read_pdf(&p).err().unwrap_or_else(|| panic!("{name} imported"));
+            let msg = err.to_string();
+            assert!(msg.starts_with(&format!("Could not import {name}:")), "{msg}");
+            assert!(msg.contains("damaged"), "{msg}");
+        }
+        // a structurally valid PDF that makes pdf-extract panic: the import returns (lopdf's text or
+        // an error), the process keeps running
+        let p = tmp.path().join("undefined-font.pdf");
+        std::fs::write(&p, &whole).unwrap();
+        match read_pdf(&p) {
+            Ok(book) => assert_eq!(book.pages.len(), 1),
+            Err(e) => assert!(e.to_string().starts_with("Could not import undefined-font.pdf:"), "{e}"),
+        }
+    }
+
+    #[test]
+    fn a_worker_reply_round_trips_and_a_dead_worker_is_an_error() {
+        let book = PdfBook { pages: vec!["Hello".into(), "".into()], outline: vec![e(1, "Part", 2)] };
+        let out = worker_output(Ok(book));
+        let back = parse_worker_reply(true, "exit code: 0", out.as_bytes()).unwrap();
+        assert_eq!(back.pages, vec!["Hello".to_string(), String::new()]);
+        assert_eq!(back.outline, vec![e(1, "Part", 2)]);
+
+        let out = worker_output(Err(anyhow!("The PDF is encrypted")));
+        assert_eq!(parse_worker_reply(true, "exit code: 0", out.as_bytes()).err().unwrap().to_string(), "The PDF is encrypted");
+
+        // a panic (abort) or a stack overflow in the worker: the import fails, nothing else
+        let err = parse_worker_reply(false, "exit code: 0xc0000409", b"").err().unwrap().to_string();
+        assert!(err.contains("the PDF reader stopped on this file (exit code: 0xc0000409)"), "{err}");
+        assert!(parse_worker_reply(true, "exit code: 0", b"thread panicked").is_err());
+    }
+
+    /// `catch_unwind` cannot catch a panic where panics abort (the desktop release profile), so the
+    /// desktop app and the standalone engine must start PDF imports in a worker process.
+    #[test]
+    fn aborting_binaries_read_pdfs_in_a_worker_process() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        for main in ["desktop/src-tauri/src/main.rs", "engine/crates/glossarion-server/src/main.rs"] {
+            let text = std::fs::read_to_string(root.join(main)).unwrap();
+            let hook = text.find("run_pdf_worker_if_requested()").unwrap_or_else(|| panic!("{main} does not start the PDF worker hook"));
+            assert!(hook < text.find("tracing_subscriber::fmt()").unwrap_or(usize::MAX), "{main}: the hook must run before logging starts");
+        }
+        assert!(PDF_WORKER_ARG.starts_with("--"));
     }
 
     #[test]

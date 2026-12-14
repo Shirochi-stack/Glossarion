@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import type { QaChapter, QaDiffData, QaIssue } from "../../lib/api";
 import { openFile } from "../../lib/platform";
+import { Modal } from "../../components/Modal";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
 import { SdlxliffReviewModal } from "../progress/SdlxliffReviewModal";
@@ -942,109 +943,104 @@ export function QAWorkspace() {
 
       {/* QA Scan Mode Selection Modal (matches legacy QA Scanner mode picker) */}
       {scanModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-sm"
-          onMouseDown={(e) => e.target === e.currentTarget && setScanModalOpen(false)}
-        >
-          <div className="w-full max-w-[540px] rounded-[14px] border border-hairline-strong bg-card p-5 shadow-[var(--shadow-lg)]">
-            <div className="mb-4 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Zap size={16} className="text-accent" />
-                <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-fg">Run Post-Translation QA Scan</h2>
-              </div>
+        <Modal onClose={() => setScanModalOpen(false)} maxWidth={540} scroll className="rounded-[14px] border border-hairline-strong bg-card p-5 shadow-[var(--shadow-lg)]">
+          <div className="mb-4 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Zap size={16} className="text-accent" />
+              <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-fg">Run Post-Translation QA Scan</h2>
+            </div>
+            <button
+              type="button"
+              aria-label="Close QA scan dialog"
+              onClick={() => setScanModalOpen(false)}
+              className="rounded-[6px] p-1 text-muted hover:bg-card-hover hover:text-fg"
+            >
+              <X size={15} />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            {SCAN_MODES.map((m) => {
+              const active = selectedScanMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setSelectedScanMode(m.id)}
+                  className={`flex flex-col rounded-[10px] border p-3 text-left transition-colors ${
+                    active
+                      ? "border-accent bg-accent-soft"
+                      : "border-hairline bg-field hover:border-hairline-strong hover:bg-card-hover"
+                  }`}
+                >
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <span className="text-[13px] font-semibold text-fg">{m.title}</span>
+                    <span className="rounded-full bg-[var(--hairline)] px-2 py-0.5 text-[10px] font-medium text-muted">
+                      {m.badge}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[11.5px] leading-snug text-muted">{m.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-4 flex items-center justify-between gap-3 rounded-[9px] border border-hairline bg-field px-3.5 py-2.5">
+            <div>
+              <div className="text-[12.5px] font-medium text-fg">Duplicate Check Sample Size (chars)</div>
+              <div className="text-[11px] text-muted">-1 = all text · 0 = disable duplicate check</div>
+            </div>
+            <input
+              type="number"
+              min={-1}
+              step={500}
+              value={Number.isFinite(quickSampleSize) ? quickSampleSize : 1000}
+              onChange={(e) => {
+                const val = parseInt(e.target.value, 10);
+                if (Number.isFinite(val)) {
+                  setValue("qa_scanner_settings.quick_scan_sample_size", val);
+                }
+              }}
+              className="h-8 w-24 rounded-[7px] border border-hairline bg-card px-2.5 text-right font-mono text-[12.5px] text-fg outline-none focus:border-accent"
+            />
+          </div>
+
+          <div className="mt-4 flex items-center justify-between gap-2 border-t border-hairline pt-4">
+            <button
+              type="button"
+              onClick={() => {
+                setScanModalOpen(false);
+                setWorkspace("settings");
+                goTo("qa_scanner_settings.quick_scan_sample_size");
+              }}
+              className="flex items-center gap-1.5 text-[12px] font-medium text-muted hover:text-accent"
+            >
+              <SlidersHorizontal size={13} /> Advanced QA Settings →
+            </button>
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                aria-label="Close QA scan dialog"
                 onClick={() => setScanModalOpen(false)}
-                className="rounded-[6px] p-1 text-muted hover:bg-card-hover hover:text-fg"
+                className="rounded-[8px] border border-hairline px-3 py-1.5 text-[12.5px] font-medium text-muted hover:text-fg"
               >
-                <X size={15} />
+                Cancel
               </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              {SCAN_MODES.map((m) => {
-                const active = selectedScanMode === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => setSelectedScanMode(m.id)}
-                    className={`flex flex-col rounded-[10px] border p-3 text-left transition-colors ${
-                      active
-                        ? "border-accent bg-accent-soft"
-                        : "border-hairline bg-field hover:border-hairline-strong hover:bg-card-hover"
-                    }`}
-                  >
-                    <div className="flex w-full items-center justify-between gap-2">
-                      <span className="text-[13px] font-semibold text-fg">{m.title}</span>
-                      <span className="rounded-full bg-[var(--hairline)] px-2 py-0.5 text-[10px] font-medium text-muted">
-                        {m.badge}
-                      </span>
-                    </div>
-                    <p className="mt-1.5 text-[11.5px] leading-snug text-muted">{m.desc}</p>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="mt-4 flex items-center justify-between gap-3 rounded-[9px] border border-hairline bg-field px-3.5 py-2.5">
-              <div>
-                <div className="text-[12.5px] font-medium text-fg">Duplicate Check Sample Size (chars)</div>
-                <div className="text-[11px] text-muted">-1 = all text · 0 = disable duplicate check</div>
-              </div>
-              <input
-                type="number"
-                min={-1}
-                step={500}
-                value={Number.isFinite(quickSampleSize) ? quickSampleSize : 1000}
-                onChange={(e) => {
-                  const val = parseInt(e.target.value, 10);
-                  if (Number.isFinite(val)) {
-                    setValue("qa_scanner_settings.quick_scan_sample_size", val);
-                  }
-                }}
-                className="h-8 w-24 rounded-[7px] border border-hairline bg-card px-2.5 text-right font-mono text-[12.5px] text-fg outline-none focus:border-accent"
-              />
-            </div>
-
-            <div className="mt-4 flex items-center justify-between gap-2 border-t border-hairline pt-4">
               <button
                 type="button"
+                disabled={!activeBookPath || isScanning}
                 onClick={() => {
                   setScanModalOpen(false);
-                  setWorkspace("settings");
-                  goTo("qa_scanner_settings.quick_scan_sample_size");
+                  void useSettings.getState().flushNow().then(() =>
+                    runJob("qa", undefined, { mode: selectedScanMode }),
+                  );
                 }}
-                className="flex items-center gap-1.5 text-[12px] font-medium text-muted hover:text-accent"
+                className="flex items-center gap-1.5 rounded-[8px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40"
               >
-                <SlidersHorizontal size={13} /> Advanced QA Settings →
+                <Play size={12} fill="currentColor" /> Start QA Scan
               </button>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setScanModalOpen(false)}
-                  className="rounded-[8px] border border-hairline px-3 py-1.5 text-[12.5px] font-medium text-muted hover:text-fg"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={!activeBookPath || isScanning}
-                  onClick={() => {
-                    setScanModalOpen(false);
-                    void useSettings.getState().flushNow().then(() =>
-                      runJob("qa", undefined, { mode: selectedScanMode }),
-                    );
-                  }}
-                  className="flex items-center gap-1.5 rounded-[8px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40"
-                >
-                  <Play size={12} fill="currentColor" /> Start QA Scan
-                </button>
-              </div>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
 
       {/* SDLXLIFF Review Modal launched directly from a QA-flagged chapter */}
