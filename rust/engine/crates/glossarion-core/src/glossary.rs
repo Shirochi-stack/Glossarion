@@ -1735,6 +1735,29 @@ impl GlossaryStore {
         max_chars_budget: usize,
         include_global: bool,
     ) -> Result<GlossaryInjection> {
+        self.format_glossary_prompt_with_genders(
+            book_id,
+            source_html,
+            exclude_applied_in_translated,
+            max_chars_budget,
+            include_global,
+            None,
+        )
+    }
+
+    /// [`Self::format_glossary_prompt`] with the Relations & Gender Tracker applied
+    /// (glossary_compressor `_gender_variant_allowed` / `_emitted_gender`): a gendered entry is
+    /// sent with the gender the tracker gives this chapter ("Ignore Rare Gender Flips" and "Bias"),
+    /// and of an Auto name's male / female rows only the chapter's own one is sent.
+    pub fn format_glossary_prompt_with_genders(
+        &self,
+        book_id: &str,
+        source_html: &str,
+        exclude_applied_in_translated: Option<&str>,
+        max_chars_budget: usize,
+        include_global: bool,
+        genders: Option<&crate::gender_tracking::GenderContext>,
+    ) -> Result<GlossaryInjection> {
         let (mut matched, total_in_glossary, relaxed) =
             self.match_terms_for_text(book_id, source_html, include_global)?;
         // "Add Additional Glossary": the glossary extension is sent alongside, filtered by the
@@ -1758,6 +1781,24 @@ impl GlossaryStore {
         let mut used_chars = 0usize;
         let budget = max_chars_budget.max(1000);
 
+        // The gender variants each raw name has among the matched rows (`_remember_available_gender`).
+        let mut available: HashMap<String, Vec<String>> = HashMap::new();
+        let gender_types = genders.map(|_| crate::glossary_output::custom_entry_types(&self.settings()));
+        if genders.is_some() {
+            for m in &matched {
+                let g = crate::gender_tracking::normalize_gender(&m.term.gender);
+                if crate::gender_tracking::is_unknown_gender(&g) {
+                    continue;
+                }
+                let list = available
+                    .entry(crate::gender_tracking::tracker_key(&m.term.source))
+                    .or_default();
+                if !list.contains(&g) {
+                    list.push(g);
+                }
+            }
+        }
+
         for m in matched {
             let t = m.term;
             if let Some(ref tr_text) = translated_lc {
@@ -1772,10 +1813,26 @@ impl GlossaryStore {
             } else {
                 t.category.trim().to_string()
             };
-            let gender_tag = if t.gender.trim().is_empty() {
+            let mut gender_text = t.gender.trim().to_string();
+            if let (Some(ctx), Some(types)) = (genders, gender_types.as_ref()) {
+                let avail = available
+                    .get(&crate::gender_tracking::tracker_key(&t.source))
+                    .cloned()
+                    .unwrap_or_default();
+                if !ctx.variant_allowed(&t.source, &t.gender, &avail) {
+                    continue;
+                }
+                let is_gender_entry =
+                    crate::gender_tracking::type_has_gender(types, &t.category) || !gender_text.is_empty();
+                let emitted = ctx.emitted_gender(&t.source, &t.gender, &avail);
+                if is_gender_entry && crate::gender_tracking::BINARY_GENDERS.contains(&emitted.as_str()) {
+                    gender_text = crate::gender_tracking::display_gender(&emitted);
+                }
+            }
+            let gender_tag = if gender_text.is_empty() {
                 String::new()
             } else {
-                format!(" [{}]", t.gender.trim())
+                format!(" [{gender_text}]")
             };
             let note_tag = if t.note.trim().is_empty() {
                 String::new()

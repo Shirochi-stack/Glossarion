@@ -10,6 +10,8 @@ pub mod events;
 pub mod extraction;
 pub mod glossary_engine;
 pub mod glossary_settings;
+pub mod glossary_sizing;
+pub mod glossary_smart_filter;
 pub mod headers;
 pub mod image_prep;
 pub mod image_translate;

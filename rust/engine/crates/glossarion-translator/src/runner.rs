@@ -1977,12 +1977,21 @@ impl JobEngine {
                 // Dynamic per-chapter glossary matching (re-reads SQLite LIVE so Single Pass Ch 1 terms feed Ch 2!)
                 let mut prompt = system_prompt.clone();
                 if !no_glossary {
-                    if let Ok(inj) = engine.glossary.format_glossary_prompt(
+                    // The Relations & Gender Tracker's gender for this chapter ("Ignore Rare Gender
+                    // Flips", "Bias"), when the book has a tracker.
+                    let gender_ctx = glossarion_core::gender_tracking::GenderContext::for_chapter(
+                        &engine.config,
+                        &Path::new(&book_clone.output_folder).join("glossary.csv"),
+                        Some((ch.spine_index + 1) as f64),
+                        &ch.source_href,
+                    );
+                    if let Ok(inj) = engine.glossary.format_glossary_prompt_with_genders(
                         &book_id,
                         &raw_html,
                         None,
                         16_000,
                         true,
+                        gender_ctx.as_ref(),
                     ) {
                         if ts.append_glossary && !inj.prompt_block.is_empty() {
                             prompt.push_str(&crate::tsettings::apply_append_glossary_prompt(

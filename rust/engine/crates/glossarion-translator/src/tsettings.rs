@@ -345,18 +345,22 @@ pub fn chunk_budget_tokens(cfg: &ConfigStore) -> usize {
             return manual.max(minimum) as usize;
         }
     }
-    let factor = if auto {
-        auto_compression_factor(output_limit)
-    } else {
-        let f = s.float("compression_factor", 3.0);
-        if f <= 0.0 {
-            0.000_000_000_001
-        } else {
-            f
-        }
-    };
+    let factor = effective_compression_factor(cfg);
+    let factor = if factor <= 0.0 { 0.000_000_000_001 } else { factor };
     let raw = ((output_limit - margin) as f64 / factor) as i64;
     raw.max(minimum) as usize
+}
+
+/// The main "Input->Output Compression" factor (`get_effective_compression_factor`, also
+/// GLOSSARY_REFINEMENT_COMPRESSION_FACTOR): with Auto Compression Factor on (default) the table for
+/// the main output token limit, otherwise the stored `compression_factor` (default 3.0).
+pub fn effective_compression_factor(cfg: &ConfigStore) -> f64 {
+    let s = Settings::new(cfg);
+    if s.boolean("auto_compression_factor", true) {
+        auto_compression_factor(s.int("max_output_tokens", 128_000).max(1))
+    } else {
+        s.float("compression_factor", 3.0)
+    }
 }
 
 /// `ConfigStateMixin._update_auto_compression_factor` thresholds.
