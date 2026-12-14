@@ -1,13 +1,23 @@
+pub mod book_formats;
 pub mod config;
 pub mod db;
 pub mod epub;
 pub mod epub_compiler;
+pub mod epub_package;
 pub mod glossary;
 pub mod glossary_history;
+pub mod html_book;
+pub mod image_archive;
+pub mod pdf_book;
+pub mod pdf_writer;
 pub mod profiles;
 pub mod progress;
 pub mod sdlxliff;
+pub mod sdlxliff_book;
+pub mod sidecar;
 pub mod srt;
+pub mod subtitle_formats;
+pub mod text_fixes;
 pub mod taxonomy;
 pub mod txt;
 

@@ -22,9 +22,12 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 csv = "1.3"
 dirs = "6"
+flate2 = "1"
 futures = "0.3"
+lopdf = "0.34"
 open = "5"
 quick-xml = "0.37"
+pdf-extract = "0.7"
 rand = "0.9"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -33,6 +36,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+ttf-parser = "0.25"
 tiktoken-rs = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }

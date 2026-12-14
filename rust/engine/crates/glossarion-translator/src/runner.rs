@@ -883,7 +883,7 @@ impl JobEngine {
             let (sum, _) = self.progress.list_chapters(book_id)?;
             if sum.completed > 0 {
                 self.update_job_phase(job_id, "Compiling Output");
-                if let Ok(compiled_path) = self.compile_book_output_inline(job_id, &book, cancel).await {
+                if let Ok(compiled_path) = self.compile_book_output_inline(job_id, &book, cancel, false).await {
                     self.push_job_output(job_id, compiled_path.to_string_lossy().into_owned());
                 }
             }
@@ -2354,6 +2354,7 @@ impl JobEngine {
         job_id: &str,
         book: &BookRecord,
         cancel: &CancellationToken,
+        pdf_after_epub: bool,
     ) -> Result<PathBuf> {
         let src_ext = Path::new(&book.source_path)
             .extension()
@@ -2363,7 +2364,8 @@ impl JobEngine {
 
         // Legacy-parity: before compiling EPUB, run batch header translation (or reuse
         // `translated_headers.txt` / `TOC.txt`) for translated chapters when enabled.
-        if !matches!(src_ext.as_str(), "srt" | "vtt" | "txt" | "md")
+        if !glossarion_core::book_formats::is_cue_book_ext(&src_ext)
+            && !matches!(src_ext.as_str(), "txt" | "md")
             && self.config.get_bool_any(&["batch_translate_headers"], true)
         {
             self.update_job_phase(job_id, "Translating Chapter Headers");
@@ -2399,9 +2401,7 @@ impl JobEngine {
                 .unwrap_or_else(|| "epub".into());
 
             // 1. SRT / VTT Subtitle Rebuild via `glossarion_core::srt`!
-            if matches!(ext.as_str(), "srt" | "vtt") && src_path.is_file() {
-                let raw_src = std::fs::read_to_string(src_path)?;
-                let doc = glossarion_core::srt::parse_subtitles(&raw_src);
+            if glossarion_core::book_formats::is_cue_book_ext(&ext) && src_path.is_file() {
                 let mut translated_cues = Vec::new();
                 for ch in &chapters {
                     let out_path = out_dir.join(&ch.output_file);
@@ -2412,13 +2412,11 @@ impl JobEngine {
                         );
                     }
                 }
-                let rebuilt = glossarion_core::srt::rebuild_subtitles(&doc, &translated_cues);
-                let stem = src_path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "subtitles".into());
-                let out_sub = out_dir.join(format!("{stem}_translated.{ext}"));
-                atomic_write(&out_sub, rebuilt)?;
+                let (out_sub, replaced) = glossarion_core::book_formats::rebuild_cue_output(
+                    src_path,
+                    &translated_cues,
+                    out_dir,
+                )?;
                 eng.bus.log_stage(
                     &jid,
                     &b.id,
@@ -2426,8 +2424,7 @@ impl JobEngine {
                     "info",
                     "compile_done",
                     format!(
-                        "📦 Rebuilt {} subtitle cues to {}",
-                        doc.cues.len(),
+                        "📦 Rebuilt {replaced} subtitle cues to {}",
                         out_sub.display()
                     ),
                     None,
@@ -2599,8 +2596,62 @@ impl JobEngine {
                     custom_css_path: custom_css,
                     chapters: compile_chapters.clone(),
                     output_path: epub_out,
+                    options: glossarion_core::epub_compiler::EpubBuildOptions::from_config(
+                        &eng.config,
+                        out_dir,
+                    ),
                 },
             )?;
+            // Markdown / plain text sidecars of the translated chapters (MD/ and TXT/)
+            let do_md = eng.config.get_bool_any(&["output_md"], false);
+            let do_txt = eng.config.get_bool_any(&["output_txt"], false);
+            if do_md || do_txt {
+                let (ok, failed, total) =
+                    glossarion_core::sidecar::generate_for_output_dir(out_dir, do_md, do_txt);
+                eng.bus.log_stage(
+                    &jid,
+                    &b.id,
+                    "compile",
+                    "info",
+                    "compile_sidecars",
+                    format!("📝 MD/TXT sidecars: {ok} of {total} chapters written ({failed} failed)"),
+                    None,
+                );
+            }
+            // PDF output: the Export PDF action, "Enable PDF Output", or a PDF book set to PDF output
+            let want_pdf = pdf_after_epub
+                || eng.config.get_bool_any(&["enable_pdf_output"], false)
+                || (ext == "pdf"
+                    && eng
+                        .config
+                        .get_str("pdf_output_format")
+                        .map(|s| !s.trim().eq_ignore_ascii_case("epub"))
+                        .unwrap_or(true));
+            if want_pdf {
+                let pdf_out = compiled.with_extension("pdf");
+                let opts =
+                    glossarion_core::pdf_writer::PdfOptions::from_config(&eng.config, &b.author);
+                match glossarion_core::pdf_writer::epub_to_pdf(&compiled, &pdf_out, &opts) {
+                    Ok(pages) => eng.bus.log_stage(
+                        &jid,
+                        &b.id,
+                        "compile",
+                        "info",
+                        "compile_pdf",
+                        format!("📄 Wrote {pages} PDF pages to {}", pdf_out.display()),
+                        None,
+                    ),
+                    Err(e) => eng.bus.log_stage(
+                        &jid,
+                        &b.id,
+                        "compile",
+                        "warn",
+                        "compile_pdf_failed",
+                        format!("⚠️ PDF output failed: {e}"),
+                        None,
+                    ),
+                }
+            }
             eng.bus.log_stage(
                 &jid,
                 &b.id,
@@ -3000,7 +3051,11 @@ impl JobEngine {
         Ok(info)
     }
 
-    pub fn submit_compile_epub(&self, book_id_or_path: String) -> Result<JobInfo> {
+    pub fn submit_compile_epub(
+        &self,
+        book_id_or_path: String,
+        pdf_after_epub: bool,
+    ) -> Result<JobInfo> {
         let book = self
             .db
             .get_book(&book_id_or_path)?
@@ -3031,7 +3086,10 @@ impl JobEngine {
         let jid = job_id.clone();
         let total = chapters.len();
         tokio::spawn(async move {
-            let res = match engine.compile_book_output_inline(&jid, &book, &cancel).await {
+            let res = match engine
+                .compile_book_output_inline(&jid, &book, &cancel, pdf_after_epub)
+                .await
+            {
                 Ok(path) => {
                     engine.update_job_progress(
                         &jid,
