@@ -72,18 +72,6 @@ Four settings that the Rust app's own screens set directly also do nothing:
 | Manual Editing (Chapters ⋯) | `retranslation_manual_editing` | * Library & Retranslation: Manual Editing (Chapters ⋯) | `progress_core.py`, `sdlxliff_review_core.py` |
 | Show Model Info in the Chapter List | `retranslation_show_model_info` | * Library & Retranslation: Show Model Info in the Chapter List | `progress_core.py` |
 | Sort by | `epub_library_sort` | Default sort order for books in the Library workspace (date modified, title, or progress). | `epub_library.py` |
-| Direct Text Attachment Prompt Role | `direct_text_attachment_prompt_role` | Role used for text typed alongside an attached file. | `translator_gui.py` |
-| Direct Text Disable Auto Scroll | `direct_text_disable_auto_scroll` | * Direct Text Translator: Direct Text Disable Auto Scroll | `translator_gui.py` |
-| Direct Text Force No Glossary | `direct_text_force_no_glossary` | * Direct Text Translator: Direct Text Force No Glossary | `direct_text_store.py` |
-| Direct Text Glossary Override Mode | `direct_text_glossary_override_mode` | * Direct Text Translator: Direct Text Glossary Override Mode | `direct_text_store.py`, `translator_gui.py` |
-| Direct Text Manual Glossary | `direct_text_manual_glossary` | * Direct Text Translator: Direct Text Manual Glossary | `direct_text_store.py` |
-| Direct Text Output Mode | `direct_text_output_mode` | * Direct Text Translator: Direct Text Output Mode | `translator_gui.py` |
-| Direct Text Rendered Card Limit | `direct_text_rendered_card_limit` | * Direct Text Translator: Direct Text Rendered Card Limit | `translator_gui.py` |
-| Force Multipass Off | `direct_text_force_multipass_off` | Disables Multipass only for Direct Text runs. | `translator_gui.py` |
-| Force Simple Mode | `direct_text_force_simple_mode` | Disables Multipass only for Direct Text runs. | `translator_gui.py` |
-| Skip Prompt Profile | `direct_text_skip_prompt_profile` | Ignore the selected main-window prompt profile during Direct Text, regardless of whether that profile uses the system or user role. | `translator_gui.py` |
-| Skip Prompt Profile (System Prompt) | `direct_text_skip_system_prompt_profile` | Ignore the selected main-window prompt profile during Direct Text, regardless of whether that profile uses the system or user role. | `translator_gui.py` |
-| Skip Prompt Profile (User Prompt) | `direct_text_skip_user_prompt_profile` | Ignore the selected main-window prompt profile during Direct Text, regardless of whether that profile uses the system or user role. | `translator_gui.py` |
 | Review Chunk Mode | `review_chunk_mode` | * Review & SDLXLIFF: Review Chunk Mode | `review_dialog.py` |
 | Review Chunk Wrap | `review_chunk_wrap` | * Review & SDLXLIFF: Review Chunk Wrap | `review_dialog.py` |
 | Review Final Prompt | `review_final_prompt` | * Review & SDLXLIFF: Review Final Prompt | `review_generator.py` |
