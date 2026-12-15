@@ -461,6 +461,71 @@ export interface RelationsGraph {
   has_gender_tracker?: boolean;
 }
 
+/** The "Resolve Tracked Gender" dialog's content (`/api/relations/gender`). */
+export interface GenderResolution {
+  found: boolean;
+  message?: string;
+  raw_name?: string;
+  translated_name?: string;
+  current_decision?: string;
+  can_resolve?: boolean;
+  calculated_auto_gender?: string;
+  calculated_auto_label?: string;
+  editor_label?: string;
+  threshold_percent?: string;
+  bias_label?: string;
+  total?: number;
+  history_lines?: string[];
+  flip_count?: number;
+  flip_lines?: string[];
+  note?: string;
+  decisions?: Array<{ value: string; label: string }>;
+}
+
+export interface GenderStatus {
+  label: string;
+  decision: string;
+  conflict: boolean;
+  can_resolve: boolean;
+}
+
+export interface InteractiveCharacter {
+  name: string;
+  profile: string;
+  profile_source: string;
+  profile_updated: string;
+  user_images: string[];
+  drawn_images: string[];
+}
+
+export interface InteractiveReferences {
+  characters: InteractiveCharacter[];
+  style: string[];
+  book_images: string[];
+  style_book: string | null;
+  style_reference: string;
+  style_reference_label: string;
+  style_reference_options: Array<{ value: string; label: string }>;
+  style_reference_hint: string;
+}
+
+export interface InteractivePrompt {
+  key: string;
+  label: string;
+  default: string;
+  value: string;
+  placeholders: string[];
+}
+
+export interface InteractiveStyles {
+  enabled: boolean;
+  active: string;
+  default: string;
+  class_vocabulary: string[];
+  presets: Array<{ name: string; builtin: boolean; css: string; classes: string[] }>;
+  warnings?: string[];
+}
+
 export interface RelationsHistory {
   found: boolean;
   raw_name?: string;
@@ -1274,6 +1339,57 @@ export class Api {
     this.request<RelationsHistory>("/api/relations/history", {
       method: "POST",
       body: JSON.stringify(body),
+    });
+  genderStatuses = (folder: string) =>
+    this.request<{ found: boolean; statuses: Record<string, GenderStatus> }>("/api/relations/gender/statuses", {
+      method: "POST",
+      body: JSON.stringify({ folder }),
+    });
+  genderResolution = (folder: string, raw_name: string) =>
+    this.request<GenderResolution>("/api/relations/gender", {
+      method: "POST",
+      body: JSON.stringify({ folder, raw_name }),
+    });
+  setGenderDecision = (folder: string, raw_name: string, decision: string) =>
+    this.request<{ ok: boolean; decision: string; updated_rows: number }>("/api/relations/gender/decision", {
+      method: "POST",
+      body: JSON.stringify({ folder, raw_name, decision }),
+    });
+  interactiveReferences = (folder: string) =>
+    this.request<InteractiveReferences>("/api/interactive-images/references", {
+      method: "POST",
+      body: JSON.stringify({ folder }),
+    });
+  editInteractiveReferences = (body: {
+    folder: string;
+    action: "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book";
+    name?: string;
+    text?: string;
+    path?: string;
+    rel?: string;
+  }) =>
+    this.request<InteractiveReferences>("/api/interactive-images/references/edit", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  /** A thumbnail URL: `rel` inside Interactive_Images/, or (`book`) relative to the output folder. */
+  interactivePictureUrl = (folder: string, rel: string, book = false): string =>
+    this.assetUrl(
+      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&rel=${encodeURIComponent(rel)}${book ? "&book=1" : ""}`,
+    ) ?? "";
+  builtinStylePictureUrl = (value: string): string =>
+    this.assetUrl(`/api/interactive-images/picture?builtin=${encodeURIComponent(value)}`) ?? "";
+  interactivePrompts = () => this.request<{ prompts: InteractivePrompt[] }>("/api/interactive-images/prompts");
+  interactiveStyles = () => this.request<InteractiveStyles>("/api/interactive-images/styles");
+  saveInteractiveStyle = (name: string, css: string) =>
+    this.request<InteractiveStyles>("/api/interactive-images/styles/save", {
+      method: "POST",
+      body: JSON.stringify({ name, css }),
+    });
+  deleteInteractiveStyle = (name: string) =>
+    this.request<InteractiveStyles>("/api/interactive-images/styles/delete", {
+      method: "POST",
+      body: JSON.stringify({ name }),
     });
   glossarySummary = (book?: string) =>
     this.request<GlossarySummary>(`/api/glossary/summary${book ? `?book=${encodeURIComponent(book)}` : ""}`);

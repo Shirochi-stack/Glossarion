@@ -2,6 +2,7 @@ mod book_review;
 mod console_echo;
 mod extras;
 mod glossary_files_routes;
+mod interactive_images_routes;
 mod parity;
 mod payload_images;
 mod relations_view;
@@ -326,6 +327,8 @@ pub fn build_router(state: AppState) -> Router {
     let router = glossary_files_routes::attach(router);
     // The dependency welcome screen's routes (runtime data downloads + its remembered answer)
     let router = runtime_deps::attach(router);
+    // The Interactive Images editors (references, prompts, styles)
+    let router = interactive_images_routes::attach(router);
     extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(book_review::attach(router))))
         .layer(cors)
         .with_state(state)

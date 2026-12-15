@@ -350,6 +350,12 @@ pub struct Settings {
     pub image_skip_range: (u64, u64),
     pub gif_skip_range: (u64, u64),
     pub gif_range_set: bool,
+    /// Enable TTS narration (`interactive_images_tts`): one narration file per chapter.
+    pub tts: bool,
+    /// The Art style reference choice (`STYLE_REFERENCE_OPTIONS` stored value).
+    pub style_reference: String,
+    /// The "Your own image" file.
+    pub style_reference_path: String,
 }
 
 impl Default for Settings {
@@ -560,6 +566,9 @@ impl Settings {
             image_skip_range: crate::interactive_gifs::skip_range(m, crate::interactive_gifs::SKIP_RANGE_KEY),
             gif_skip_range: crate::interactive_gifs::skip_range(m, crate::interactive_gifs::GIF_SKIP_RANGE_KEY),
             gif_range_set: crate::interactive_gifs::skip_range_is_set(m, crate::interactive_gifs::GIF_SKIP_RANGE_KEY),
+            tts: boolean("interactive_images_tts", false),
+            style_reference: coerce_style_reference(get("interactive_images_style_reference").map(py_str).as_deref().unwrap_or("")),
+            style_reference_path: get("interactive_images_style_reference_path").map(py_str).unwrap_or_default().trim().to_string(),
         }
     }
 
@@ -1066,19 +1075,72 @@ pub fn wrap_book_body(html: &str) -> String {
     }
 }
 
-/// Insert the figures (`(offset, src)`, in order) into `html` (already stripped).
-pub fn apply_plan(html: &str, images: &[(usize, String)], book_class: bool) -> String {
-    let mut by_offset: Vec<(usize, String)> = Vec::new();
-    for (offset, src) in images {
-        match by_offset.iter_mut().find(|(o, _)| o == offset) {
-            Some((_, figs)) => figs.push_str(&figure_html(src)),
-            None => by_offset.push((*offset, figure_html(src))),
+/// `_add_classes_to_start_tag`: the start tag with `classes` added to `class` and listed in
+/// `data-glx-cls` (so [`strip_injections`] can take them off again).
+pub fn add_classes_to_start_tag(tag: &str, classes: &[String]) -> String {
+    let existing = get_attr(tag, "class");
+    let current: Vec<String> = existing.as_deref().unwrap_or("").split_whitespace().map(String::from).collect();
+    let marked: Vec<String> = get_attr(tag, "data-glx-cls")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    let mut new: Vec<String> = Vec::new();
+    for c in classes {
+        if !current.contains(c) {
+            new.push(c.clone());
         }
     }
-    by_offset.sort_by(|a, b| b.0.cmp(&a.0));
+    if new.is_empty() {
+        return tag.to_string();
+    }
+    let close = if tag.ends_with("/>") { "/>" } else { ">" };
+    let mut head = tag[..tag.len() - close.len()].to_string();
+    match attr_span(&head, "class") {
+        None => head.push_str(&format!(" class=\"{}\"", new.join(" "))),
+        Some((_, vs, ve, _)) => {
+            let old = head[vs..ve].to_string();
+            let value = if old.is_empty() { new.join(" ") } else { format!("{old} {}", new.join(" ")) };
+            head.replace_range(vs..ve, &value);
+        }
+    }
+    let all_marked: Vec<String> = marked.iter().cloned().chain(new.iter().cloned()).collect();
+    match attr_span(&head, "data-glx-cls") {
+        Some((_, vs, ve, _)) if !marked.is_empty() => head.replace_range(vs..ve, &all_marked.join(" ")),
+        _ => head.push_str(&format!(" data-glx-cls=\"{}\"", new.join(" "))),
+    }
+    head + close
+}
+
+/// Insert the figures (`(offset, src)`, in order) and the style classes (`(block, class)`) into
+/// `html` (already stripped).
+pub fn apply_plan(html: &str, images: &[(usize, String)], classes: &[(Block, String)], book_class: bool) -> String {
+    // (start, end, is_tag, payload): insertions at an offset, or start-tag rewrites
+    let mut edits: Vec<(usize, usize, bool, Vec<String>)> = Vec::new();
+    for (block, name) in classes {
+        match edits.iter_mut().find(|e| e.2 && e.0 == block.start) {
+            Some(e) => e.3.push(name.clone()),
+            None => edits.push((block.start, block.open_end, true, vec![name.clone()])),
+        }
+    }
+    for (offset, src) in images {
+        match edits.iter_mut().find(|e| !e.2 && e.0 == *offset) {
+            Some(e) => e.3[0].push_str(&figure_html(src)),
+            None => edits.push((*offset, *offset, false, vec![figure_html(src)])),
+        }
+    }
+    // Python: sorted by (offset, 0 if insert else 1), reversed
+    edits.sort_by(|a, b| (b.0, b.2 as u8).cmp(&(a.0, a.2 as u8)));
     let mut out = html.to_string();
-    for (offset, figs) in by_offset {
-        out.insert_str(offset.min(out.len()), &figs);
+    for (start, end, is_tag, payload) in edits {
+        let start = start.min(out.len());
+        if is_tag {
+            let end = end.min(out.len()).max(start);
+            let tag = add_classes_to_start_tag(&out[start..end], &payload);
+            out.replace_range(start..end, &tag);
+        } else {
+            out.insert_str(start, &payload[0]);
+        }
     }
     if book_class {
         out = wrap_book_body(&out);
@@ -1099,6 +1161,181 @@ pub fn remove_figure(html: &str, src: &str) -> String {
         Ok(re) => re.replacen(html, 1, "").into_owned(),
         Err(_) => html.to_string(),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Enable TTS narration (PySide6 `_narrate_chapter` / `tts_core.chapter_audio`)
+// ---------------------------------------------------------------------------------------------
+
+/// The folder (inside Interactive_Images) of the narration files.
+pub const AUDIO_SUBFOLDER: &str = "audio";
+pub const AUDIO_EXTENSIONS: [&str; 7] = ["mp3", "wav", "ogg", "m4a", "opus", "flac", "aac"];
+/// A chapter longer than this is narrated in pieces (`tts_core.CHAPTER_CHUNK_CHARS`).
+pub const CHAPTER_CHUNK_CHARS: usize = 4000;
+/// Formats whose parts can be joined into one file.
+pub const JOINABLE_EXTENSIONS: [&str; 3] = ["mp3", "wav", "pcm"];
+pub const TTS_NO_TTS: &str = "no_tts";
+pub const TTS_IN_PROGRESS: &str = "in_progress";
+pub const TTS_COMPLETED: &str = "tts_completed";
+pub const TTS_FAILED: &str = "failed";
+
+/// `Glossarion_ch012`: the file stem of a chapter's narration.
+pub fn audio_stem(chapter_position: usize) -> String {
+    format!("{IMAGE_PREFIX}ch{chapter_position:03}")
+}
+
+/// `Interactive_Images/audio/Glossarion_ch012.mp3`.
+pub fn audio_src(filename: &str) -> String {
+    format!("{INTERACTIVE_FOLDER}/{AUDIO_SUBFOLDER}/{filename}")
+}
+
+pub fn audio_dir(output_dir: &Path) -> PathBuf {
+    interactive_dir(output_dir).join(AUDIO_SUBFOLDER)
+}
+
+/// The name of a chapter's non-empty narration file in the audio folder, or None.
+pub fn chapter_audio_on_disk(output_dir: &Path, chapter_position: usize) -> Option<String> {
+    let stem = audio_stem(chapter_position);
+    AUDIO_EXTENSIONS.iter().map(|ext| format!("{stem}.{ext}")).find(|name| {
+        std::fs::metadata(audio_dir(output_dir).join(name)).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+    })
+}
+
+pub fn audio_html(src: &str) -> String {
+    format!(
+        "<audio class=\"glx-audio\" data-glx=\"audio\" controls=\"controls\" preload=\"none\" src=\"{}\"></audio>",
+        src.replace('"', "%22")
+    )
+}
+
+/// `apply_audio`: `html` with the narration player as the first thing of the chapter body (inside
+/// the `glx-book` wrapper when there is one). An earlier player is replaced.
+pub fn apply_audio(html: &str, src: &str) -> String {
+    let text = audio_re().replace_all(html, "").into_owned();
+    let at = match text.find(BOOK_WRAPPER_OPEN) {
+        Some(w) => w + BOOK_WRAPPER_OPEN.len(),
+        None => {
+            static BODY: OnceLock<Regex> = OnceLock::new();
+            rx(&BODY, r"(?i)<body\b[^>]*>").find(&text).map(|b| b.end()).unwrap_or(0)
+        }
+    };
+    format!("{}{}{}", &text[..at], audio_html(src), &text[at..])
+}
+
+pub fn has_audio(html: &str) -> bool {
+    audio_re().is_match(html)
+}
+
+/// `sniff_audio`: "mp3" / "wav" / "" from the first bytes.
+pub fn sniff_audio(data: &[u8]) -> &'static str {
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        return "wav";
+    }
+    if data.starts_with(b"ID3") || (data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0) {
+        return "mp3";
+    }
+    ""
+}
+
+/// `(format chunk, sample data)` of a WAV file.
+fn wav_parts(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    if sniff_audio(data) != "wav" {
+        return Err(anyhow!("not a WAV file"));
+    }
+    let (mut fmt, mut samples) = (None, None);
+    let mut i = 12usize;
+    while i + 8 <= data.len() {
+        let id = &data[i..i + 4];
+        let size = u32::from_le_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]) as usize;
+        let start = i + 8;
+        let end = (start + size).min(data.len());
+        if id == b"fmt " {
+            fmt = Some(data[start..end].to_vec());
+        } else if id == b"data" {
+            samples = Some(data[start..end].to_vec());
+        }
+        i = start + size + (size & 1);
+    }
+    match (fmt, samples) {
+        (Some(f), Some(s)) => Ok((f, s)),
+        _ => Err(anyhow!("a WAV part has no format or data chunk")),
+    }
+}
+
+/// `join_wav`: one WAV from several with the same sample format.
+pub fn join_wav(parts: &[Vec<u8>]) -> Result<Vec<u8>> {
+    let mut fmt: Option<Vec<u8>> = None;
+    let mut samples = Vec::new();
+    for part in parts.iter().filter(|p| !p.is_empty()) {
+        let (f, s) = wav_parts(part)?;
+        // channels, sample rate and bits per sample decide whether the parts can be joined
+        let shape = |f: &[u8]| (f.get(2..8).map(<[u8]>::to_vec), f.get(14..16).map(<[u8]>::to_vec));
+        match &fmt {
+            None => fmt = Some(f),
+            Some(first) if shape(first) != shape(&f) => {
+                return Err(anyhow!("the WAV parts differ in format and cannot be joined"))
+            }
+            _ => {}
+        }
+        samples.extend_from_slice(&s);
+    }
+    let Some(fmt) = fmt else { return Ok(Vec::new()) };
+    let mut out = Vec::with_capacity(samples.len() + fmt.len() + 28);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((4 + 8 + fmt.len() + 8 + samples.len()) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+    out.extend_from_slice(&fmt);
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    out.extend_from_slice(&samples);
+    Ok(out)
+}
+
+/// `join_audio_parts`: `(data, ext)` from the parts of a chapter, by what the parts really are (a
+/// part with no recognisable header counts as `expected`).
+pub fn join_audio_parts(blobs: &[Vec<u8>], expected: &str) -> Result<(Vec<u8>, String)> {
+    let blobs: Vec<Vec<u8>> = blobs.iter().filter(|b| !b.is_empty()).cloned().collect();
+    if blobs.is_empty() {
+        return Ok((Vec::new(), String::new()));
+    }
+    let mut kinds: Vec<String> = Vec::new();
+    for b in &blobs {
+        let k = match sniff_audio(b) {
+            "" => expected.to_string(),
+            k => k.to_string(),
+        };
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    }
+    if blobs.len() == 1 {
+        return Ok((blobs.into_iter().next().unwrap_or_default(), kinds.remove(0)));
+    }
+    match kinds.as_slice() {
+        [k] if k == "mp3" => Ok((glossarion_extras::tts::join_mp3(&blobs), "mp3".into())),
+        [k] if k == "wav" => Ok((join_wav(&blobs)?, "wav".into())),
+        [k] if k == "pcm" => Ok((blobs.concat(), "pcm".into())),
+        _ => Err(anyhow!(
+            "the audio parts of this chapter are not all MP3 or all WAV and cannot be joined; set the TTS audio format to mp3"
+        )),
+    }
+}
+
+/// `tts_record`: a chapter's narration record (the Audio output mode's keys).
+pub fn tts_record(status: &str, rel_path: &str, error: &str) -> Value {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let mut record = json!({"tts_status": status, "tts_at": at});
+    if !rel_path.is_empty() {
+        record["tts_file"] = json!(rel_path);
+    }
+    if !error.is_empty() {
+        record["tts_error"] = json!(error);
+    }
+    record
 }
 
 /// `html` (rebuilt from the stripped original) with the original's narration player put back.
@@ -1136,8 +1373,16 @@ pub struct PlannedImage {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlannedClass {
+    pub paragraph: i64,
+    pub quote: String,
+    pub css_class: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Plan {
     pub images: Vec<PlannedImage>,
+    pub classes: Vec<PlannedClass>,
     pub warnings: Vec<String>,
 }
 
@@ -1145,7 +1390,7 @@ pub struct Plan {
 pub fn extract_json_object(text: &str) -> Result<Map<String, Value>> {
     static FENCE: OnceLock<Regex> = OnceLock::new();
     let mut candidates: Vec<&str> = Vec::new();
-    if let Some(c) = rx(&FENCE, r"(?is)``(?:json)?\s*\n?(.*?)``").captures(text) {
+    if let Some(c) = rx(&FENCE, r"(?is)```(?:json)?\s*\n?(.*?)```").captures(text) {
         candidates.push(c.get(1).map(|m| m.as_str()).unwrap_or(""));
     }
     candidates.push(text);
@@ -1192,8 +1437,13 @@ pub fn match_name(name: &str, glossary_names: &[(String, String)]) -> Option<Str
 }
 
 /// A planner reply as a [`Plan`]: images capped at `max_images`, entries without a prompt dropped.
-/// Style classes are dropped (no class is offered: `{css_classes}` is empty).
-pub fn parse_plan(text: &str, max_images: usize, glossary_names: &[(String, String)]) -> Result<Plan> {
+/// Style classes keep only names in `allowed_classes` (the active style's assignable classes).
+pub fn parse_plan(
+    text: &str,
+    allowed_classes: &[String],
+    max_images: usize,
+    glossary_names: &[(String, String)],
+) -> Result<Plan> {
     let data = extract_json_object(text)?;
     let mut plan = Plan::default();
     if let Some(Value::Array(items)) = data.get("images") {
@@ -1239,23 +1489,30 @@ pub fn parse_plan(text: &str, max_images: usize, glossary_names: &[(String, Stri
             let Some(obj) = item.as_object() else { continue };
             let name = obj.get("class").map(py_str).unwrap_or_default();
             let name = name.trim().trim_start_matches('.').to_string();
-            if name.is_empty() || plan_int(obj.get("paragraph")).is_none() {
+            let Some(number) = plan_int(obj.get("paragraph")) else { continue };
+            if name.is_empty() {
                 continue;
             }
-            plan.warnings.push(format!("dropped unknown class '{name}'"));
+            if !allowed_classes.iter().any(|c| *c == name) {
+                plan.warnings.push(format!("dropped unknown class '{name}'"));
+                continue;
+            }
+            plan.classes.push(PlannedClass { paragraph: number, quote: value_text(obj.get("quote")), css_class: name });
         }
     }
     Ok(plan)
 }
 
-/// One plan from per-chunk plans: images sorted by paragraph, capped.
+/// One plan from per-chunk plans: images and classes sorted by paragraph, images capped.
 pub fn merge_plans(plans: Vec<Plan>, max_images: usize) -> Plan {
     let mut merged = Plan::default();
     for p in plans {
         merged.images.extend(p.images);
+        merged.classes.extend(p.classes);
         merged.warnings.extend(p.warnings);
     }
     merged.images.sort_by_key(|i| i.after_paragraph);
+    merged.classes.sort_by_key(|c| c.paragraph);
     merged.images.truncate(max_images);
     merged
 }
@@ -1303,6 +1560,7 @@ pub fn build_planner_prompts(
     blocks: &[Block],
     title: &str,
     names: &[String],
+    css_classes: &[String],
     budget: usize,
     per_chapter: usize,
 ) -> Vec<(String, Vec<Block>, usize)> {
@@ -1313,7 +1571,7 @@ pub fn build_planner_prompts(
                 ("images_per_chapter", count.to_string()),
                 ("character_names", names.join("\n")),
                 ("image_subjects", s.subjects_text()),
-                ("css_classes", String::new()),
+                ("css_classes", css_classes.join("\n")),
                 ("chapter_title", title.to_string()),
                 ("paragraphs", paragraphs),
             ],
@@ -2291,9 +2549,16 @@ impl References {
     }
 
     pub fn set_profile(&mut self, name: &str, text: &str) {
+        self.set_profile_from(name, text, "auto");
+    }
+
+    /// `set_profile` with its source: `auto` (the profile prompt's reply) or `edited` (the user;
+    /// auto generation never overwrites it). An empty text removes the profile.
+    pub fn set_profile_from(&mut self, name: &str, text: &str, source: &str) {
         let text = text.trim().to_string();
         let updated = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-        let profile = Profile { text: text.clone(), source: "auto".into(), updated };
+        let source = if source == "edited" { "edited" } else { "auto" };
+        let profile = Profile { text: text.clone(), source: source.into(), updated };
         match lookup(&self.profiles, name) {
             Some(i) if text.is_empty() => {
                 self.profiles.remove(i);
@@ -2309,6 +2574,93 @@ impl References {
         let paths = lookup(&self.characters, name).map(|i| self.characters[i].1.clone()).unwrap_or_default();
         let (drawn, user): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| self.generated.contains(p));
         (user, drawn)
+    }
+
+    /// The profile entry of a character (text, source, updated).
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        lookup(&self.profiles, name).map(|i| &self.profiles[i].1)
+    }
+
+    /// `add_reference_image`: copy a picture into `Interactive_Images/references/` and list it under
+    /// `character` (None = an art-style reference). Only PNG / JPEG / WebP pictures are taken.
+    pub fn add_reference_image(&mut self, output_dir: &Path, source: &Path, character: Option<&str>) -> Result<String> {
+        if !is_reference_image(source) {
+            return Err(anyhow!("{} is not a PNG, JPEG or WebP picture", source.display()));
+        }
+        let folder = interactive_dir(output_dir).join(REFERENCES_SUBFOLDER);
+        std::fs::create_dir_all(&folder)?;
+        let ext = source
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+            .filter(|e| IMAGE_EXTENSIONS.contains(&e.as_str()))
+            .unwrap_or_else(|| ".png".into());
+        let stem = match character {
+            Some(c) => safe_stem(c),
+            None => "style".into(),
+        };
+        let mut k = 1;
+        while folder.join(format!("{stem}_{k}{ext}")).exists() {
+            k += 1;
+        }
+        let file = format!("{stem}_{k}{ext}");
+        std::fs::copy(source, folder.join(&file))?;
+        let rel = format!("{REFERENCES_SUBFOLDER}/{file}");
+        match character {
+            Some(c) => match lookup(&self.characters, c) {
+                Some(i) => self.characters[i].1.push(rel.clone()),
+                None => self.characters.push((c.to_string(), vec![rel.clone()])),
+            },
+            None => self.style.push(rel.clone()),
+        }
+        Ok(rel)
+    }
+
+    /// `remove_reference_image`: take `rel` off every list (and delete the file when it was listed).
+    pub fn remove_reference_image(&mut self, output_dir: &Path, rel: &str) -> bool {
+        let mut changed = false;
+        for (_, paths) in self.characters.iter_mut() {
+            let before = paths.len();
+            paths.retain(|p| p != rel);
+            changed |= paths.len() != before;
+        }
+        let before = self.style.len();
+        self.style.retain(|p| p != rel);
+        changed |= self.style.len() != before;
+        self.generated.retain(|p| p != rel);
+        if changed && !rel.contains("..") {
+            let _ = std::fs::remove_file(interactive_dir(output_dir).join(rel));
+        }
+        changed
+    }
+
+    /// A character added by hand (no pictures or profile yet).
+    pub fn add_character(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || lookup(&self.characters, name).is_some() {
+            return false;
+        }
+        self.characters.push((name.to_string(), Vec::new()));
+        true
+    }
+
+    /// Remove a character: its pictures (files too) and its profile.
+    pub fn remove_character(&mut self, output_dir: &Path, name: &str) -> bool {
+        let mut changed = false;
+        if let Some(i) = lookup(&self.characters, name) {
+            let (_, paths) = self.characters.remove(i);
+            for rel in paths {
+                self.generated.retain(|p| *p != rel);
+                if !rel.contains("..") {
+                    let _ = std::fs::remove_file(interactive_dir(output_dir).join(&rel));
+                }
+            }
+            changed = true;
+        }
+        if let Some(i) = lookup(&self.profiles, name) {
+            self.profiles.remove(i);
+            changed = true;
+        }
+        changed
     }
 
     /// File a picture Glossarion drew as one of `character`'s reference images.
@@ -2388,10 +2740,23 @@ pub fn select_references(refs: &References, scene: &[String], max_refs: usize) -
 /// `[(name, relative path)]` attached to the reference-art request of `name`: the art-style images
 /// first, then the user's own images of the other characters, up to `max_refs`. Pictures
 /// Glossarion drew are never attached.
-pub fn own_art_references(refs: &References, name: &str, max_refs: usize) -> Vec<(Option<String>, String)> {
+///
+/// `style_reference` is the Art style reference setting's picture (an absolute path): it is the
+/// art-style image when the book has none of its own, and takes one of the `max_refs` slots.
+pub fn own_art_references(
+    refs: &References,
+    name: &str,
+    max_refs: usize,
+    style_reference: Option<&str>,
+) -> Vec<(Option<String>, String)> {
     let own = lookup(&refs.characters, name).map(|i| refs.characters[i].0.clone());
-    let mut picked: Vec<(Option<String>, String)> =
-        refs.style.iter().take(max_refs).map(|p| (None, p.clone())).collect();
+    let mut styles = refs.style.clone();
+    if styles.is_empty() {
+        if let Some(path) = style_reference {
+            styles.push(path.to_string());
+        }
+    }
+    let mut picked: Vec<(Option<String>, String)> = styles.into_iter().take(max_refs).map(|p| (None, p)).collect();
     let lists: Vec<(String, Vec<String>)> = refs
         .characters
         .iter()
@@ -2409,6 +2774,211 @@ pub fn own_art_references(refs: &References, name: &str, max_refs: usize) -> Vec
         depth += 1;
     }
     picked
+}
+
+// ---------------------------------------------------------------------------------------------
+// Art style reference (PySide6 `STYLE_REFERENCE_*`, `book_images`, `style_reference_file`)
+// ---------------------------------------------------------------------------------------------
+
+pub const STYLE_REFERENCE_KEY: &str = "interactive_images_style_reference";
+pub const STYLE_REFERENCE_PATH_KEY: &str = "interactive_images_style_reference_path";
+pub const STYLE_REFERENCE_NONE: &str = "none";
+pub const STYLE_REFERENCE_CUSTOM: &str = "custom";
+pub const STYLE_REFERENCE_BOOK: &str = "book";
+pub const STYLE_REFERENCE_DEFAULT: &str = "halgakos_human";
+/// `(stored value, label)`: the dropdown of every app.
+pub const STYLE_REFERENCE_OPTIONS: [(&str, &str); 6] = [
+    (STYLE_REFERENCE_NONE, "None"),
+    ("halgakos_human", "Halgakos (human)"),
+    ("halgakos_features", "Halgakos (full features)"),
+    ("lilith", "Lilith"),
+    (STYLE_REFERENCE_BOOK, "Book's own image"),
+    (STYLE_REFERENCE_CUSTOM, "Your own image"),
+];
+pub const STYLE_REFERENCE_HINT: &str = "Attached as the art style to every character reference-sheet request, so the drawn characters follow its look. A book's own art-style images (below) take its place; it counts against the image model's reference limit.";
+/// The output folder's subfolder where extraction saves the source book's pictures.
+pub const BOOK_IMAGES_SUBFOLDER: &str = "images";
+/// Where the source EPUB's pictures are copied when the output folder has none (inside Interactive_Images).
+pub const BOOK_IMAGES_CACHE: &str = "book_images";
+const IMAGE_EXTENSIONS: [&str; 4] = [".png", ".jpg", ".jpeg", ".webp"];
+
+/// The built-in pictures (PySide6 `src/art_style_refs`), shipped inside the engine.
+const STYLE_REFERENCE_BUILTINS: [(&str, &str, &[u8]); 3] = [
+    ("halgakos_human", "halgakos_human.jpg", include_bytes!("../assets/art_style_refs/halgakos_human.jpg")),
+    ("halgakos_features", "halgakos_features.jpg", include_bytes!("../assets/art_style_refs/halgakos_features.jpg")),
+    ("lilith", "lilith.jpg", include_bytes!("../assets/art_style_refs/lilith.jpg")),
+];
+
+/// `coerce_style_reference`: a stored value (a dropdown label also works); unknown = the default.
+pub fn coerce_style_reference(value: &str) -> String {
+    let text = value.trim();
+    for (stored, label) in STYLE_REFERENCE_OPTIONS {
+        if text == stored || text.to_lowercase() == label.to_lowercase() {
+            return stored.to_string();
+        }
+    }
+    STYLE_REFERENCE_DEFAULT.to_string()
+}
+
+pub fn style_reference_label(value: &str) -> &'static str {
+    let v = coerce_style_reference(value);
+    STYLE_REFERENCE_OPTIONS.iter().find(|(s, _)| *s == v).map(|(_, l)| *l).unwrap_or("None")
+}
+
+/// The bytes of a built-in picture (None for None / Book's own image / Your own image).
+pub fn builtin_style_reference(value: &str) -> Option<(&'static str, &'static [u8])> {
+    let v = coerce_style_reference(value);
+    STYLE_REFERENCE_BUILTINS.iter().find(|(s, _, _)| *s == v).map(|(_, f, b)| (*f, *b))
+}
+
+/// `builtin_style_reference_path`: the built-in picture as a file (written once into the system
+/// temp folder: request code attaches pictures by path).
+pub fn builtin_style_reference_path(value: &str) -> Option<PathBuf> {
+    let (file, bytes) = builtin_style_reference(value)?;
+    let folder = std::env::temp_dir().join("glossarion_art_style_refs");
+    let path = folder.join(file);
+    let current = std::fs::metadata(&path).map(|m| m.len() == bytes.len() as u64).unwrap_or(false);
+    if !current {
+        std::fs::create_dir_all(&folder).ok()?;
+        write_bytes_atomic(&path, bytes).ok()?;
+    }
+    Some(path)
+}
+
+fn has_image_extension(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    IMAGE_EXTENSIONS.iter().any(|e| lower.ends_with(e))
+}
+
+/// `is_reference_image`: a PNG / JPEG / WebP file (by extension and by its first bytes).
+pub fn is_reference_image(path: &Path) -> bool {
+    if !has_image_extension(&path.to_string_lossy()) {
+        return false;
+    }
+    let mut head = [0u8; 16];
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    use std::io::Read;
+    let n = f.read(&mut head).unwrap_or(0);
+    sniff_ext(&head[..n]).is_ok()
+}
+
+fn book_image_sort_key(path: &Path) -> (u8, String) {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    (if name.contains("cover") { 0 } else { 1 }, name)
+}
+
+fn listed_book_images(folder: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut paths: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            has_image_extension(&name) && !generated_image_re().is_match(&name) && p.is_file()
+        })
+        .collect();
+    paths.sort_by_key(|p| book_image_sort_key(p));
+    paths
+}
+
+fn is_interactive_member(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    if parts.len() > 1 && parts[..parts.len() - 1].iter().any(|p| p.eq_ignore_ascii_case(INTERACTIVE_FOLDER)) {
+        return true;
+    }
+    parts.last().is_some_and(|n| generated_image_re().is_match(n))
+}
+
+/// `book_images`: the pictures of the book's own source file (PNG / JPEG / WebP, the cover first):
+/// the ones extraction saved in the output folder's `images` folder, else the source EPUB's
+/// pictures copied into `Interactive_Images/book_images`. Glossarion's own pictures never count.
+pub fn book_images(output_dir: &Path, source_epub: Option<&Path>) -> Vec<PathBuf> {
+    let found = listed_book_images(&output_dir.join(BOOK_IMAGES_SUBFOLDER));
+    if !found.is_empty() {
+        return found;
+    }
+    let cache = interactive_dir(output_dir).join(BOOK_IMAGES_CACHE);
+    let found = listed_book_images(&cache);
+    if !found.is_empty() {
+        return found;
+    }
+    let Some(source) = source_epub.filter(|p| p.is_file()) else { return Vec::new() };
+    let copy = || -> Result<()> {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(source)?)?;
+        let members: Vec<String> = zip
+            .file_names()
+            .filter_map(|n| n.ok().map(|c| c.into_owned()))
+            .filter(|n| has_image_extension(n) && !is_interactive_member(n))
+            .collect();
+        // zip order (Python's namelist order): file_names() is unordered, so sort by index
+        let mut indexed: Vec<(usize, String)> =
+            members.into_iter().filter_map(|n| zip.index_for_name(&n).map(|i| (i, n))).collect();
+        indexed.sort();
+        if indexed.is_empty() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&cache)?;
+        let mut used: HashSet<String> = HashSet::new();
+        for (index, member) in indexed {
+            let base = member.rsplit('/').next().filter(|b| !b.is_empty()).unwrap_or("image").to_string();
+            let (stem, ext) = match base.rfind('.') {
+                Some(i) if i > 0 => (base[..i].to_string(), base[i..].to_string()),
+                _ => (base.clone(), String::new()),
+            };
+            let mut name = base.clone();
+            let mut k = 1;
+            while used.contains(&name.to_lowercase()) {
+                k += 1;
+                name = format!("{stem}_{k}{ext}");
+            }
+            used.insert(name.to_lowercase());
+            let mut entry = zip.by_index(index)?;
+            let mut out = std::fs::File::create(cache.join(&name))?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
+        Ok(())
+    };
+    if copy().is_err() {
+        return Vec::new();
+    }
+    listed_book_images(&cache)
+}
+
+/// `book_style_image`: the picture "Book's own image" uses: the one picked (`style_book`) while it
+/// exists, else the book's first picture (its cover when it has one).
+pub fn book_style_image(output_dir: &Path, refs: &References, source_epub: Option<&Path>) -> Option<PathBuf> {
+    if let Some(rel) = &refs.style_book {
+        let path = output_dir.join(rel);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    book_images(output_dir, source_epub).into_iter().next()
+}
+
+/// `set_book_style_image`: remember `path` (one of [`book_images`]) as the book's art style picture.
+pub fn set_book_style_image(output_dir: &Path, refs: &mut References, path: &Path) {
+    let rel = path.strip_prefix(output_dir).unwrap_or(path);
+    refs.style_book = Some(rel.to_string_lossy().replace('\\', "/"));
+}
+
+/// `style_reference_file`: the Art style reference picture to attach, or None (None chosen, or the
+/// file is missing / not an image: a moved own image is skipped, never an error).
+pub fn style_reference_file(
+    s: &Settings,
+    output_dir: Option<&Path>,
+    refs: &References,
+    source_epub: Option<&Path>,
+) -> Option<PathBuf> {
+    let path = match s.style_reference.as_str() {
+        STYLE_REFERENCE_CUSTOM => {
+            let own = s.style_reference_path.trim();
+            (!own.is_empty()).then(|| PathBuf::from(own))
+        }
+        STYLE_REFERENCE_BOOK => output_dir.and_then(|o| book_style_image(o, refs, source_epub)),
+        other => builtin_style_reference_path(other),
+    }?;
+    (path.is_file() && is_reference_image(&path)).then_some(path)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3070,6 +3640,9 @@ pub struct RunResult {
     pub no_image_model: String,
     pub changed_files: Vec<String>,
     pub errors: Vec<String>,
+    /// Enable TTS: chapters narrated / failed.
+    pub tts_done: usize,
+    pub tts_failed: usize,
     /// The book should be recompiled: something changed, `interactive_images_recompile_after` is
     /// on, the run was not stopped and the output folder has a compiled EPUB / PDF.
     pub recompile: bool,
@@ -3138,6 +3711,8 @@ struct Ctx<'a> {
     skip_unmentioned: bool,
     max_refs: usize,
     budget: usize,
+    /// The classes the planner may assign (the active style's, empty while styles are off).
+    css_classes: Vec<String>,
     progress: Value,
     result: RunResult,
     /// GIF mode: what each chapter gets, the video model and its key pool, the downloaded ffmpeg.
@@ -3175,7 +3750,7 @@ impl Ctx<'_> {
         self.save_progress();
     }
 
-    fn entry(&self, ch: &BookChapter, status: &str, html: &str, images: Vec<Value>, error: &str) -> Value {
+    fn entry(&self, ch: &BookChapter, status: &str, html: &str, images: Vec<Value>, classes: Vec<Value>, error: &str) -> Value {
         json!({
             "chapter": ch.position,
             "status": status,
@@ -3184,13 +3759,173 @@ impl Ctx<'_> {
             "text_model": self.text_model,
             "image_model": self.image_model,
             "images": images,
-            "classes": [],
+            "classes": classes,
             "error": error,
         })
     }
 
     fn stopped(&self) -> bool {
         self.env.cancel.is_cancelled()
+    }
+
+    fn set_tts(&mut self, key: &str, record: Value) {
+        if !self.progress.get("tts").map(Value::is_object).unwrap_or(false) {
+            self.progress["tts"] = json!({});
+        }
+        self.progress["tts"][key] = record;
+        self.save_progress();
+    }
+
+    /// A stopped narration: its `in_progress` record goes, so the next run picks the chapter up.
+    fn clear_tts_in_progress(&mut self, key: &str) {
+        let in_progress = self.progress["tts"].get(key).and_then(|r| r.get("tts_status")).and_then(Value::as_str)
+            == Some(TTS_IN_PROGRESS);
+        if in_progress {
+            if let Some(m) = self.progress["tts"].as_object_mut() {
+                m.remove(key);
+            }
+            self.save_progress();
+        }
+    }
+
+    /// `_narrate_chapter`: one chapter's narration file and player. `Ok("done" / "failed" /
+    /// "skipped")`; `Err` only for the stop. A failure is recorded and never touches the
+    /// chapter's image status.
+    async fn narrate_chapter(&mut self, ch: &BookChapter, turn: usize, http: &reqwest::Client, retries: u32) -> Result<&'static str> {
+        match self.narrate_inner(ch, turn, http, retries).await {
+            Ok(o) => Ok(o),
+            Err(_) if self.stopped() => {
+                self.clear_tts_in_progress(&ch.key);
+                Err(anyhow!(STOPPED))
+            }
+            Err(e) => {
+                self.log("warn", format!("⚠️ {}: TTS failed: {e}", ch.key));
+                self.set_tts(&ch.key, tts_record(TTS_FAILED, "", &e.to_string()));
+                Ok("failed")
+            }
+        }
+    }
+
+    async fn narrate_inner(&mut self, ch: &BookChapter, turn: usize, http: &reqwest::Client, retries: u32) -> Result<&'static str> {
+        use glossarion_extras::tts;
+        {
+            let original = std::fs::read_to_string(&ch.path)?;
+            let base = strip_injections(&original);
+            let text = crate::audio_output::html_to_tts_text(&base);
+            if text.trim().is_empty() {
+                self.set_tts(&ch.key, tts_record(TTS_NO_TTS, "", ""));
+                return Ok("skipped");
+            }
+            let stem = audio_stem(ch.position);
+            let folder = audio_dir(&self.out_dir);
+            let existing = chapter_audio_on_disk(&self.out_dir, ch.position);
+            let resumed = existing.is_some();
+            let name = match existing {
+                Some(name) => name,
+                None => {
+                    self.set_tts(&ch.key, tts_record(TTS_IN_PROGRESS, "", ""));
+                    if self.stopped() {
+                        return Err(anyhow!(STOPPED));
+                    }
+                    let cfg = self.env.config.get_all().unwrap_or_default();
+                    let setup = tts::resolve_setup(&cfg, turn).map_err(|e| anyhow!(e))?;
+                    let ext = tts::preferred_extension(&setup);
+                    let pieces = tts::split_tts_text(&text, CHAPTER_CHUNK_CHARS, false);
+                    if pieces.len() > 1 && !JOINABLE_EXTENSIONS.contains(&ext) {
+                        let error = format!(
+                            "this chapter needs {} TTS requests and only MP3 or WAV parts can be joined; set the TTS audio format to mp3",
+                            pieces.len()
+                        );
+                        self.set_tts(&ch.key, tts_record(TTS_FAILED, "", &error));
+                        self.log("warn", format!("⚠️ {}: TTS failed: {error}", ch.key));
+                        return Ok("failed");
+                    }
+                    let mut blobs = Vec::new();
+                    let mut written_ext = String::new();
+                    for piece in &pieces {
+                        if self.stopped() {
+                            return Err(anyhow!(STOPPED));
+                        }
+                        let audio = tokio::select! {
+                            _ = self.env.cancel.cancelled() => return Err(anyhow!(STOPPED)),
+                            r = tts::synthesize(http, &setup, piece, None, None, retries) => r?,
+                        };
+                        if written_ext.is_empty() {
+                            written_ext = audio.ext.to_string();
+                        }
+                        blobs.push(audio.bytes);
+                    }
+                    let expected = if AUDIO_EXTENSIONS.contains(&written_ext.as_str()) { written_ext.clone() } else { ext.to_string() };
+                    let (data, kind) = join_audio_parts(&blobs, &expected)?;
+                    if data.is_empty() {
+                        return Err(anyhow!("empty audio"));
+                    }
+                    let real_ext = if kind.is_empty() { expected } else { kind };
+                    let name = format!("{stem}.{real_ext}");
+                    std::fs::create_dir_all(&folder)?;
+                    write_bytes_atomic(&folder.join(&name), &data)?;
+                    name
+                }
+            };
+            let latest = apply_audio(&original, &audio_src(&name));
+            if let Err(hint) = check_text_unchanged(&original, &latest) {
+                return Err(anyhow!("the narration player would change the text ({hint})"));
+            }
+            if latest != original {
+                write_text_atomic(&ch.path, &latest)?;
+            }
+            let rel = format!("{AUDIO_SUBFOLDER}/{name}");
+            self.set_tts(&ch.key, tts_record(TTS_COMPLETED, &rel, ""));
+            self.log("info", format!("🔊 {}: narration {} as {name}", ch.key, if resumed { "reused" } else { "saved" }));
+            Ok("done")
+        }
+    }
+
+    /// `_tts_pass`: narrate the translated chapters (an existing narration file is reused).
+    async fn tts_pass(&mut self, chapters: &[BookChapter]) {
+        let cfg = self.env.config.get_all().unwrap_or_default();
+        if let Err(e) = glossarion_extras::tts::resolve_setup(&cfg, 0) {
+            self.log("warn", format!("⚠️ Interactive Images TTS: {e}"));
+            self.result.errors.push("no TTS provider".into());
+            return;
+        }
+        let todo: Vec<&BookChapter> = chapters.iter().filter(|c| c.translation_completed()).collect();
+        if todo.is_empty() {
+            return;
+        }
+        self.log("info", format!("🔊 Interactive Images TTS: {} chapter(s) through the Audio / TTS key pool", todo.len()));
+        let retries = self.env.config.get_u64_any(&["max_retries"], 7).clamp(1, 10) as u32;
+        let http = self.http.clone();
+        for (turn, ch) in todo.into_iter().enumerate() {
+            if self.stopped() {
+                self.result.stopped = true;
+                break;
+            }
+            match self.narrate_chapter(ch, turn, &http, retries).await {
+                Ok("done") => {
+                    self.result.tts_done += 1;
+                    if !self.result.changed_files.contains(&ch.key) {
+                        self.result.changed_files.push(ch.key.clone());
+                    }
+                }
+                Ok("failed") => self.result.tts_failed += 1,
+                Ok(_) => {}
+                Err(_) => {
+                    self.result.stopped = true;
+                    break;
+                }
+            }
+        }
+        if self.stopped() {
+            self.result.stopped = true;
+        }
+        self.log(
+            "info",
+            format!(
+                "🔊 Interactive Images TTS done: {} narrated, {} failed",
+                self.result.tts_done, self.result.tts_failed
+            ),
+        );
     }
 
     /// One text request through the shared dispatcher (every provider, key pool and retry).
@@ -3549,10 +4284,23 @@ impl Ctx<'_> {
         let art: Vec<String> = plan.iter().filter(|p| p.2).map(|p| p.0.clone()).collect();
         if !art.is_empty() {
             let limit = effective_reference_count(&self.image_model, self.s.max_references);
+            // the Art style reference setting's picture (None, or a missing own image: nothing is attached)
+            let source = PathBuf::from(&self.env.book.source_path);
+            let style_reference = style_reference_file(&self.s, Some(&self.out_dir), &self.refs, Some(&source))
+                .map(|p| p.to_string_lossy().into_owned());
+            if style_reference.is_some() && self.refs.style.is_empty() {
+                self.log(
+                    "info",
+                    format!(
+                        "🎨 Interactive Images: art style reference {} is attached to the reference images",
+                        style_reference_label(&self.s.style_reference)
+                    ),
+                );
+            }
             let jobs: Vec<ImageJob> = art
                 .iter()
                 .map(|name| {
-                    let picked = own_art_references(&self.refs, name, limit);
+                    let picked = own_art_references(&self.refs, name, limit, style_reference.as_deref());
                     let prompt = reference_request_text(
                         &self.s,
                         name,
@@ -3628,12 +4376,14 @@ impl Ctx<'_> {
             self.names.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect();
         let title = chapter_title(&base, if ch.title.is_empty() { &ch.key } else { &ch.title });
         let mut plans = Vec::new();
-        for (prompt, _chunk, share) in build_planner_prompts(&self.s, &blocks, &title, &planner_names, self.budget, per_chapter) {
+        for (prompt, _chunk, share) in
+            build_planner_prompts(&self.s, &blocks, &title, &planner_names, &self.css_classes, self.budget, per_chapter)
+        {
             if self.stopped() {
                 return Err(anyhow!(STOPPED));
             }
             let reply = self.ask(&prompt, Vec::new(), &ch.key).await?;
-            plans.push(parse_plan(&reply, share, &self.name_map)?);
+            plans.push(parse_plan(&reply, &self.css_classes, share, &self.name_map)?);
         }
         if self.s.subjects == "backgrounds" {
             for p in plans.iter_mut() {
@@ -3662,11 +4412,22 @@ impl Ctx<'_> {
             }
         }
         placed.sort_by_key(|(b, _)| b.n);
+        let mut placed_classes: Vec<(Block, String)> = Vec::new();
+        for item in &plan.classes {
+            match locate_block(&blocks, item.paragraph, &item.quote) {
+                Some(b) => placed_classes.push((b.clone(), item.css_class.clone())),
+                None => self.log(
+                    "info",
+                    format!("ℹ️ {}: class '{}' could not be placed (paragraph {})", ch.key, item.css_class, item.paragraph),
+                ),
+            }
+        }
         let pending: Vec<(usize, String)> =
             placed.iter().enumerate().map(|(k, (b, _))| (b.insert_at, format!("{PENDING_SRC}{}", k + 1))).collect();
-        let draft = apply_plan(&base, &pending, self.s.css_enabled);
+        let draft = apply_plan(&base, &pending, &placed_classes, self.s.css_enabled);
         if let Err(hint) = check_text_unchanged(&original, &draft) {
-            let entry = self.entry(ch, "rejected", &original, Vec::new(), &format!("plan would change the text: {hint}"));
+            let entry =
+                self.entry(ch, "rejected", &original, Vec::new(), Vec::new(), &format!("plan would change the text: {hint}"));
             self.set_entry(&ch.key, entry);
             self.log("warn", format!("🚫 {}: rejected, the plan would change the chapter text ({hint})", ch.key));
             return Ok("rejected".into());
@@ -3792,7 +4553,7 @@ impl Ctx<'_> {
         }
         let done = kept.len();
         let images: Vec<Value> = records.into_iter().map(Value::Object).collect();
-        if !placed.is_empty() && done == 0 {
+        if !placed.is_empty() && done == 0 && placed_classes.is_empty() {
             // nothing to show: the chapter file and an earlier build stay as they were
             let error: String = images
                 .iter()
@@ -3844,7 +4605,7 @@ impl Ctx<'_> {
             for name in &kept {
                 let _ = std::fs::remove_file(folder.join(name));
             }
-            let entry = self.entry(ch, "rejected", &original, images, &format!("text changed: {hint}"));
+            let entry = self.entry(ch, "rejected", &original, images, Vec::new(), &format!("text changed: {hint}"));
             self.set_entry(&ch.key, entry);
             self.log("warn", format!("🚫 {}: rejected ({hint})", ch.key));
             return Ok("rejected".into());
@@ -3852,14 +4613,17 @@ impl Ctx<'_> {
         if final_html != original {
             write_text_atomic(&ch.path, &final_html)?;
         }
-        let entry = self.entry(ch, status, &final_html, images, error);
+        let classes: Vec<Value> =
+            placed_classes.iter().map(|(b, name)| json!({"paragraph": b.n, "class": name})).collect();
+        let class_count = classes.len();
+        let entry = self.entry(ch, status, &final_html, images, classes, error);
         self.set_entry(&ch.key, entry);
         if gif_mode {
             self.result.gifs += done;
         } else {
             self.result.images += done;
         }
-        self.log("info", format!("✅ {}: {done} {kind}(s), 0 class(es) ({status})", ch.key));
+        self.log("info", format!("✅ {}: {done} {kind}(s), {class_count} class(es) ({status})", ch.key));
         Ok(status.into())
     }
 }
@@ -3869,6 +4633,31 @@ fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<()> {
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// `prepare_stylesheet`: write (or remove) the book's interactive stylesheet for this run; returns
+/// its assignable classes and the style's name (None while interactive styles are off).
+pub fn prepare_stylesheet(
+    config: &Map<String, Value>,
+    s: &Settings,
+    output_dir: &Path,
+    log: &dyn Fn(String),
+) -> (Vec<String>, Option<String>) {
+    use crate::interactive_css as css;
+    if !s.css_enabled {
+        css::remove_book_stylesheet(output_dir);
+        return (Vec::new(), None);
+    }
+    let (name, text) = css::chosen_style(config);
+    match css::write_book_stylesheet(output_dir, &text) {
+        Ok(warnings) => {
+            for w in warnings {
+                log(format!("⚠️ Interactive styles '{name}': {w}"));
+            }
+        }
+        Err(e) => log(format!("⚠️ Interactive styles '{name}': could not write the stylesheet: {e}")),
+    }
+    (css::assignable_classes(&text), Some(name))
 }
 
 /// The book's translated chapters in book order.
@@ -3979,7 +4768,29 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
     let workers = image_workers(&s, batch_on, batch_size);
 
     let chapters = book_chapters(env.progress, env.book)?;
-    let progress = read_progress(&out_dir);
+    let (css_classes, preset_name) = prepare_stylesheet(&cfg_map, &s, &out_dir, &|t| log("warn", t));
+    let mut progress = read_progress(&out_dir);
+    let stylesheet = match &preset_name {
+        Some(name) => {
+            use md5::{Digest, Md5};
+            let css_text = crate::interactive_css::read_book_stylesheet(&out_dir);
+            let hash: String = Md5::digest(css_text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            json!({"preset": name, "hash": hash})
+        }
+        None => json!({}),
+    };
+    if !progress.is_object() {
+        progress = json!({});
+    }
+    progress["profile"] = json!(cfg_map
+        .get("active_interactive_images_prompt_profile")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("Default"));
+    progress["stylesheet"] = stylesheet;
+    if let Err(e) = write_json_atomic(&progress_path(&out_dir), &progress) {
+        log("warn", format!("⚠️ Interactive Images: could not save the progress file: {e}"));
+    }
     // the Media setting and the skip ranges: what each chapter gets ("" = left out by a skip range)
     let keys: Vec<String> = chapters.iter().map(|c| c.key.clone()).collect();
     let media_plan = crate::interactive_gifs::plan_media(
@@ -4110,6 +4921,7 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
         skip_unmentioned,
         max_refs,
         budget,
+        css_classes,
         progress,
         result,
         media_plan,
@@ -4158,6 +4970,10 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
             }
         }
         on_progress(i + 1, total, ctx.result.failed);
+    }
+    if s.tts && !ctx.result.stopped && !ctx.stopped() {
+        // Enable TTS: after the image work, whatever it made of each chapter (a TTS failure never changes it)
+        ctx.tts_pass(&chapters).await;
     }
     let mut result = ctx.result;
     log(
@@ -4329,7 +5145,7 @@ mod tests {
     fn apply_strip_and_text_check_round_trip() {
         let html = "<html><body><p>Hello.</p><p>World.</p></body></html>";
         let blocks = number_blocks(html);
-        let placed = apply_plan(html, &[(blocks[0].insert_at, image_src("Glossarion_ch001_1.png"))], true);
+        let placed = apply_plan(html, &[(blocks[0].insert_at, image_src("Glossarion_ch001_1.png"))], &[], true);
         assert!(placed.contains("<figure class=\"glx-figure\" data-glx=\"img\"><img class=\"glx-illustration\" src=\"Interactive_Images/Glossarion_ch001_1.png\" alt=\"\"/></figure><p>World.</p>"));
         assert!(placed.contains(BOOK_WRAPPER_OPEN));
         assert!(check_text_unchanged(html, &placed).is_ok());
@@ -4344,16 +5160,25 @@ mod tests {
 
     #[test]
     fn plans_parse_cap_and_match_glossary_names() {
-        let reply = "Here you go:\n``json\n{\"images\":[{\"after_paragraph\":\"[2]\",\"quote\":\"World\",\"characters\":\"mira, Bob\",\"prompt\":\"Mira waves\"},{\"after_paragraph\":1,\"prompt\":\"\"},{\"after_paragraph\":1,\"prompt\":\"second\"}],\"classes\":[{\"paragraph\":1,\"class\":\"glx-x\"}]}\n``";
+        let reply = "Here you go:\n```json\n{\"images\":[{\"after_paragraph\":\"[2]\",\"quote\":\"World\",\"characters\":\"mira, Bob\",\"prompt\":\"Mira waves\"},{\"after_paragraph\":1,\"prompt\":\"\"},{\"after_paragraph\":1,\"prompt\":\"second\"}],\"classes\":[{\"paragraph\":1,\"class\":\"glx-x\"}]}\n```";
         let map = vec![("Mira".to_string(), "Mira Valen".to_string())];
-        let plan = parse_plan(reply, 1, &map).unwrap();
+        let plan = parse_plan(reply, &[], 1, &map).unwrap();
         assert_eq!(plan.images.len(), 1);
         assert_eq!(plan.images[0].after_paragraph, 2);
         assert_eq!(plan.images[0].characters, vec!["mira", "Bob"]);
         assert_eq!(plan.images[0].matched, vec![("mira".to_string(), "Mira Valen".to_string())]);
         assert!(plan.warnings.iter().any(|w| w == "kept 1 of 2 images"));
         assert!(plan.warnings.iter().any(|w| w.contains("dropped unknown class")));
-        assert!(parse_plan("no json here", 1, &map).is_err());
+        assert!(parse_plan("no json here", &[], 1, &map).is_err());
+        // a class of the active style is kept (with its paragraph), any other dropped
+        let allowed = vec!["glx-x".to_string()];
+        let plan = parse_plan(reply, &allowed, 1, &map).unwrap();
+        assert_eq!(plan.classes, vec![PlannedClass { paragraph: 1, quote: String::new(), css_class: "glx-x".into() }]);
+        assert!(!plan.warnings.iter().any(|w| w.contains("dropped unknown class")));
+        let a = Plan { classes: vec![PlannedClass { paragraph: 5, ..Default::default() }], ..Default::default() };
+        let b = Plan { classes: vec![PlannedClass { paragraph: 2, ..Default::default() }], ..Default::default() };
+        let merged = merge_plans(vec![a, b], 1);
+        assert_eq!(merged.classes.iter().map(|c| c.paragraph).collect::<Vec<_>>(), vec![2, 5]);
     }
 
     #[test]
@@ -4469,6 +5294,43 @@ mod tests {
         assert!(!g.contains_key("Guard"));
     }
 
+    /// End to end: what translation's glossary extraction records in the Relations & Gender
+    /// Tracker (and a decision the gender editor stores) is what the run reads for `confident_gender`.
+    #[test]
+    fn the_tracker_file_written_by_extraction_and_decisions_feeds_confident_gender() {
+        use glossarion_core::gender_tracking as gt;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = glossarion_core::config::ConfigStore::new(glossarion_core::db::Db::open_in_memory().unwrap());
+        // the same glossary path translation and the gender editor use for the book
+        let gpath = tmp.path().join("glossary.csv");
+        let chapter = |n: i64| gt::ChapterRef { index: Some(n - 1), num: Some(n), file: format!("ch{n:03}.xhtml") };
+        let seen = |raw: &'static str, gender: &'static str| gt::Observed {
+            raw_name: raw,
+            translated_name: "",
+            gender,
+            entry_type: "character",
+        };
+        assert!(load_gender_tracker(tmp.path()).is_none());
+        gt::update_tracker_file(&config, &gpath, "book.epub", &[seen("미라", "female"), seen("보", "male")], &chapter(1)).unwrap();
+        gt::update_tracker_file(&config, &gpath, "book.epub", &[seen("보", "female")], &chapter(2)).unwrap();
+        let entries = vec![entry("character", "Mira", "미라", "", ""), entry("character", "Bo", "보", "", "")];
+
+        let tracker = load_gender_tracker(tmp.path()).expect("the run finds the tracker translation wrote");
+        let g = character_genders(&entries, Some(&tracker), Some(3.0));
+        // the tracker alone gives Mira a gender; Bo flip-flops, so no gender is sent
+        assert_eq!(g.get("Mira").map(String::as_str), Some("female"));
+        assert!(!g.contains_key("Bo"));
+
+        // the gender decision editor resolves Bo, and the next run sends it
+        assert!(gt::set_decisions(&config, &gpath, &[("보".into(), "male".into())]).unwrap());
+        let tracker = load_gender_tracker(tmp.path()).unwrap();
+        assert_eq!(character_genders(&entries, Some(&tracker), Some(3.0)).get("Bo").map(String::as_str), Some("male"));
+        // "Exclude Gender Column" takes the gender away again
+        assert!(gt::set_decisions(&config, &gpath, &[("미라".into(), gt::EXCLUDE_DECISION.into())]).unwrap());
+        let tracker = load_gender_tracker(tmp.path()).unwrap();
+        assert!(!character_genders(&entries, Some(&tracker), Some(3.0)).contains_key("Mira"));
+    }
+
     #[test]
     fn aspect_ratio_is_fixed_or_picked_from_the_ticked_ratios() {
         let fixed = settings(json!({"interactive_images_aspect_ratio": "16:9"}));
@@ -4501,10 +5363,15 @@ mod tests {
                 (Some("mira".into()), "references/mira_2.png".into()),
             ]
         );
-        let own = own_art_references(&refs, "Bob", 5);
+        let own = own_art_references(&refs, "Bob", 5, Some("/abs/style.jpg"));
         assert_eq!(own[0], (None, "references/style_1.png".to_string()));
         assert_eq!(own.len(), 3);
-        assert!(own_art_references(&refs, "Mira", 5).iter().all(|(_, p)| p != "references/bob_1.png"));
+        assert!(own_art_references(&refs, "Mira", 5, None).iter().all(|(_, p)| p != "references/bob_1.png"));
+        // the Art style reference picture stands in when the book has no art-style image of its own
+        let no_style = References { style: Vec::new(), ..refs.clone() };
+        let own = own_art_references(&no_style, "Bob", 5, Some("/abs/style.jpg"));
+        assert_eq!(own[0], (None, "/abs/style.jpg".to_string()));
+        assert_eq!(own_art_references(&no_style, "Bob", 0, Some("/abs/style.jpg")), Vec::new());
         assert_eq!(effective_reference_count("gpt-image-1", 5), 1);
         assert_eq!(effective_reference_count("dall-e-3", 5), 0);
         assert_eq!(effective_reference_count("gemini-3-pro-image-preview", 20), 20.min(14));
@@ -4523,7 +5390,28 @@ mod tests {
         refs.save(tmp.path()).unwrap();
         let back = References::load(tmp.path());
         assert_eq!(back.profile_text("mira"), "Tall, silver hair.");
-        assert_eq!(back.character_images("Mira Valen!"), (Vec::new(), vec![rel]));
+        assert_eq!(back.character_images("Mira Valen!"), (Vec::new(), vec![rel.clone()]));
+
+        // the references editor: an edited profile, the user's own pictures, removals
+        let mut refs = back;
+        refs.set_profile_from("Mira", "Edited.", "edited");
+        assert_eq!(refs.profile("mira").map(|p| p.source.as_str()), Some("edited"));
+        let own = tmp.path().join("own.png");
+        std::fs::write(&own, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let added = refs.add_reference_image(tmp.path(), &own, Some("Mira Valen!")).unwrap();
+        assert_eq!(added, "references/mira_valen_2.png");
+        assert_eq!(refs.character_images("Mira Valen!").0, vec![added.clone()]);
+        let style = refs.add_reference_image(tmp.path(), &own, None).unwrap();
+        assert_eq!(refs.style, vec![style.clone()]);
+        let text = tmp.path().join("notes.txt");
+        std::fs::write(&text, b"hello").unwrap();
+        assert!(refs.add_reference_image(tmp.path(), &text, None).is_err());
+        assert!(refs.remove_reference_image(tmp.path(), &style));
+        assert!(!interactive_dir(tmp.path()).join(&style).exists());
+        assert!(refs.add_character("Bo") && !refs.add_character("bo"));
+        assert!(refs.remove_character(tmp.path(), "Mira Valen!"));
+        assert!(!interactive_dir(tmp.path()).join(&rel).exists());
+        assert!(refs.generated.is_empty());
     }
 
     #[test]
@@ -4556,17 +5444,149 @@ mod tests {
     fn planner_prompt_lists_characters_and_paragraphs() {
         let s = Settings::default();
         let blocks = number_blocks("<p>One.</p><p>Two.</p>");
-        let prompts = build_planner_prompts(&s, &blocks, "Ch 1", &["Mira (female)".into()], 0, 2);
+        let prompts = build_planner_prompts(&s, &blocks, "Ch 1", &["Mira (female)".into()], &[], 0, 2);
         assert_eq!(prompts.len(), 1);
         let p = &prompts[0].0;
         assert!(p.contains("Pick up to 2 moments worth illustrating.\nPick moments"));
         assert!(p.contains("Characters in this book:\nMira (female)\n"));
         assert!(p.ends_with("Chapter: Ch 1\n[1] One.\n[2] Two."));
         let bg = settings(json!({"interactive_images_subjects": "backgrounds"}));
-        let p = &build_planner_prompts(&bg, &blocks, "Ch 1", &[], 0, 1)[0].0;
+        let p = &build_planner_prompts(&bg, &blocks, "Ch 1", &[], &[], 0, 1)[0].0;
         assert!(p.contains("Illustrate scenery and places only"));
         assert_eq!(chunk_image_share(3, 1, 4), 1);
         assert_eq!(chunk_image_share(3, 3, 4), 3);
+    }
+
+    #[test]
+    fn planner_lists_the_style_classes_and_they_land_on_paragraphs() {
+        let s = Settings::default();
+        let blocks = number_blocks("<p>One.</p><p>Two.</p>");
+        let classes = vec!["glx-dialogue".to_string(), "glx-thought".to_string()];
+        let p = &build_planner_prompts(&s, &blocks, "Ch 1", &[], &classes, 0, 1)[0].0;
+        assert!(p.contains("glx-dialogue\nglx-thought"));
+        let html = "<html><body><p class=\"mine\">Hello.</p><p>World.</p></body></html>";
+        let blocks = number_blocks(html);
+        let placed = apply_plan(
+            html,
+            &[(blocks[0].insert_at, image_src("Glossarion_ch001_1.png"))],
+            &[(blocks[0].clone(), "glx-dialogue".into()), (blocks[1].clone(), "glx-thought".into())],
+            true,
+        );
+        assert!(placed.contains("<p class=\"mine glx-dialogue\" data-glx-cls=\"glx-dialogue\">Hello.</p><figure"));
+        assert!(placed.contains("<p class=\"glx-thought\" data-glx-cls=\"glx-thought\">World.</p>"));
+        assert!(check_text_unchanged(html, &placed).is_ok());
+        assert_eq!(strip_injections(&placed), html);
+        // a class the tag already has is not added twice
+        assert_eq!(add_classes_to_start_tag("<p class=\"glx-x\">", &["glx-x".into()]), "<p class=\"glx-x\">");
+        assert_eq!(
+            add_classes_to_start_tag("<p class=\"a glx-x\" data-glx-cls=\"glx-x\">", &["glx-y".into()]),
+            "<p class=\"a glx-x glx-y\" data-glx-cls=\"glx-x glx-y\">"
+        );
+    }
+
+    #[test]
+    fn the_stylesheet_is_prepared_only_while_styles_are_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let off = Map::new();
+        let (classes, name) = prepare_stylesheet(&off, &Settings::from_map(&off), tmp.path(), &|_| {});
+        assert!(classes.is_empty() && name.is_none());
+        let on = json!({"interactive_css_enabled": true, "interactive_css_preset": "Halgakos Rose"});
+        let on = on.as_object().unwrap();
+        let (classes, name) = prepare_stylesheet(on, &Settings::from_map(on), tmp.path(), &|_| {});
+        assert_eq!(name.as_deref(), Some("Halgakos Rose"));
+        assert!(!classes.is_empty() && !classes.iter().any(|c| c == "glx-book"));
+        assert!(crate::interactive_css::book_stylesheet_path(tmp.path()).exists());
+        prepare_stylesheet(&off, &Settings::from_map(&off), tmp.path(), &|_| {});
+        assert!(!crate::interactive_css::book_stylesheet_path(tmp.path()).exists());
+    }
+
+    #[test]
+    fn art_style_reference_follows_the_choice() {
+        assert_eq!(Settings::default().style_reference, "halgakos_human");
+        assert_eq!(coerce_style_reference("Lilith"), "lilith");
+        assert_eq!(coerce_style_reference("book's own image"), "book");
+        assert_eq!(coerce_style_reference("nope"), "halgakos_human");
+        assert_eq!(style_reference_label("custom"), "Your own image");
+        let refs = References::default();
+        // a built-in picture ships inside the engine
+        let path = style_reference_file(&Settings::default(), None, &refs, None).unwrap();
+        assert!(is_reference_image(&path));
+        assert!(std::fs::read(&path).unwrap().starts_with(b"\xff\xd8\xff"));
+        assert!(style_reference_file(&settings(json!({"interactive_images_style_reference": "none"})), None, &refs, None).is_none());
+        // Your own image: a missing file is skipped
+        let custom = settings(json!({"interactive_images_style_reference": "custom", "interactive_images_style_reference_path": "/no/such.png"}));
+        assert!(style_reference_file(&custom, None, &refs, None).is_none());
+
+        // Book's own image: the output folder's images, else the source EPUB's (cover first)
+        let tmp = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\n0000";
+        let epub = tmp.path().join("book.epub");
+        {
+            use std::io::Write;
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&epub).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in ["OEBPS/images/a.png", "OEBPS/Interactive_Images/Glossarion_ch001_1.png", "OEBPS/images/cover.png"] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(png).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let out = tmp.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let book = settings(json!({"interactive_images_style_reference": "book"}));
+        assert!(style_reference_file(&book, Some(&out), &refs, None).is_none());
+        let found = book_images(&out, Some(&epub));
+        let names: Vec<String> = found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["cover.png", "a.png"]);
+        assert_eq!(style_reference_file(&book, Some(&out), &refs, Some(&epub)).unwrap(), found[0]);
+        let mut picked = References::default();
+        set_book_style_image(&out, &mut picked, &found[1]);
+        assert_eq!(picked.style_book.as_deref(), Some("Interactive_Images/book_images/a.png"));
+        assert_eq!(book_style_image(&out, &picked, None).unwrap(), out.join("Interactive_Images/book_images/a.png"));
+    }
+
+    #[test]
+    fn narration_player_files_and_joins() {
+        assert_eq!(audio_stem(12), "Glossarion_ch012");
+        assert_eq!(audio_src("Glossarion_ch012.mp3"), "Interactive_Images/audio/Glossarion_ch012.mp3");
+        let html = "<html><body><p>Hello.</p></body></html>";
+        let wrapped = wrap_book_body(html);
+        let with = apply_audio(&wrapped, &audio_src("Glossarion_ch001.mp3"));
+        assert!(with.contains(&format!("{BOOK_WRAPPER_OPEN}<audio class=\"glx-audio\" data-glx=\"audio\" controls=\"controls\" preload=\"none\" src=\"Interactive_Images/audio/Glossarion_ch001.mp3\"></audio><p>")));
+        // a rerun replaces the player, and the chapter text never changes
+        let again = apply_audio(&with, &audio_src("Glossarion_ch001.wav"));
+        assert_eq!(again.matches("<audio").count(), 1);
+        assert!(check_text_unchanged(html, &again).is_ok());
+        assert_eq!(strip_injections(&again), html);
+        assert!(apply_audio(html, "x.mp3").starts_with("<html><body><audio"));
+        // an image rebuild keeps the player
+        assert!(carry_audio(&again, &wrapped).contains("Glossarion_ch001.wav"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(chapter_audio_on_disk(tmp.path(), 3).is_none());
+        std::fs::create_dir_all(audio_dir(tmp.path())).unwrap();
+        std::fs::write(audio_dir(tmp.path()).join("Glossarion_ch003.mp3"), b"").unwrap();
+        assert!(chapter_audio_on_disk(tmp.path(), 3).is_none());
+        std::fs::write(audio_dir(tmp.path()).join("Glossarion_ch003.wav"), b"RIFF").unwrap();
+        assert_eq!(chapter_audio_on_disk(tmp.path(), 3).as_deref(), Some("Glossarion_ch003.wav"));
+
+        let wav = |samples: &[u8]| glossarion_extras::tts::wav_from_pcm(samples, 24000);
+        assert_eq!(sniff_audio(&wav(&[1, 2])), "wav");
+        assert_eq!(sniff_audio(b"ID3\x04"), "mp3");
+        assert_eq!(sniff_audio(b"\xff\xfb\x90"), "mp3");
+        assert_eq!(sniff_audio(b"OggS"), "");
+        let (joined, kind) = join_audio_parts(&[wav(&[1, 2]), wav(&[3, 4, 5, 6])], "mp3").unwrap();
+        assert_eq!(kind, "wav");
+        assert_eq!(joined, wav(&[1, 2, 3, 4, 5, 6]));
+        let (one, kind) = join_audio_parts(&[b"rawpcm".to_vec()], "pcm").unwrap();
+        assert_eq!((one.as_slice(), kind.as_str()), (&b"rawpcm"[..], "pcm"));
+        assert!(join_audio_parts(&[wav(&[1, 2]), b"ID3xx".to_vec()], "mp3").is_err());
+        let record = tts_record(TTS_COMPLETED, "audio/Glossarion_ch001.mp3", "");
+        assert_eq!(record["tts_status"], "tts_completed");
+        assert_eq!(record["tts_file"], "audio/Glossarion_ch001.mp3");
+        assert!(record.get("tts_error").is_none());
+        assert!(!Settings::default().tts);
+        assert!(settings(json!({"interactive_images_tts": true})).tts);
     }
 
     #[test]

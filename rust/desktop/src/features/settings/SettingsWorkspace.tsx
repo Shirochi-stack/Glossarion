@@ -14,6 +14,7 @@ import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
 import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
 import { useDepsWelcome } from "../deps/DependencyWelcome";
+import { InteractiveImagesPanel } from "./InteractiveImagesPanel";
 
 const WIDE_TYPES = new Set(["list", "dict", "json"]);
 
@@ -427,6 +428,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
   const showCloudPanel = !results && cat.id === "general" && sub?.title === "Library & Tools";
   const showPayloadsPanel = !results && ((cat.id === "network" && sub?.title === "Payloads & Debug") || (cat.id === "output" && sub?.title === "EPUB & Diagnostics"));
   const showContextModePanel = !results && cat.id === "context" && sub?.title === "Rolling Summary";
+  const showInteractivePanel = !results && cat.id === "output" && sub?.title === "Interactive Images";
   const currentContextMode =
     typeof config.context_mode === "string" && config.context_mode
       ? config.context_mode
@@ -554,6 +556,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
               </section>
             )}
             {showPayloadsPanel && <PayloadsActionsPanel />}
+            {showInteractivePanel && <InteractiveImagesPanel />}
             {showContextModePanel && (
               <section className="surface-card mb-5 rounded-[12px] px-5 py-4">
                 <div className="flex flex-wrap items-center justify-between gap-4 sm:flex-nowrap">

@@ -23,6 +23,179 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/relations/graph", post(graph_route))
         .route("/api/relations/history", post(history_route))
+        .route("/api/relations/gender/statuses", post(gender_statuses_route))
+        .route("/api/relations/gender", post(gender_summary_route))
+        .route("/api/relations/gender/decision", post(gender_decision_route))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The gender decision editor (PySide6 "Resolve Tracked Gender": GlossaryManager_GUI +
+// glossary_document.gender_resolution_summary / apply_gender_decision)
+// ---------------------------------------------------------------------------------------------
+
+/// The glossary path whose gender tracker translation keeps for the book (glossary extraction and
+/// Interactive Images use the same one).
+fn book_glossary_csv(output_folder: &str) -> PathBuf {
+    Path::new(output_folder).join("glossary.csv")
+}
+
+fn gender_settings(st: &AppState) -> (f64, String) {
+    use glossarion_core::gender_tracking as gt;
+    (st.config.get_f64_any(&["glossary_gender_noise_threshold"], 10.0), gt::tracking_bias(&st.config))
+}
+
+/// `{tracker key: {label, can_resolve, decision}}` for every tracked name: the glossary views show
+/// "Resolve Gender…" where `can_resolve` is true.
+async fn gender_statuses_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        use glossarion_core::gender_tracking as gt;
+        let book = st2.db.get_book(&folder).ok().flatten().ok_or_else(|| "Book not found".to_string())?;
+        let Some(tracker) = gt::load_for_glossary(&st2.config, &book_glossary_csv(&book.output_folder)) else {
+            return Ok(json!({"found": false, "statuses": {}}));
+        };
+        let (threshold, bias) = gender_settings(&st2);
+        let threshold = gt::normalize_threshold(threshold);
+        let stored: HashMap<String, String> = st2
+            .glossary
+            .list(&book.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (tracker_key(&t.source), t.gender))
+            .collect();
+        let mut statuses = serde_json::Map::new();
+        if let Some(entries) = tracker.get("entries").and_then(Value::as_object) {
+            for (key, entry) in entries {
+                if !entry.is_object() {
+                    continue;
+                }
+                let status = gt::editor_gender_status(
+                    Some(entry),
+                    stored.get(key).map(String::as_str).unwrap_or(""),
+                    threshold,
+                    &bias,
+                );
+                statuses.insert(
+                    key.clone(),
+                    json!({
+                        "label": status["label"],
+                        "decision": status["decision"],
+                        "conflict": status["conflict"],
+                        "can_resolve": gt::can_resolve_gender(&status),
+                    }),
+                );
+            }
+        }
+        Ok(json!({"found": true, "statuses": statuses}))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Gender statuses failed"),
+    }
+}
+
+/// The "Resolve Tracked Gender" dialog's content for one raw name.
+async fn gender_summary_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let raw_name = body.get("raw_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        use glossarion_core::gender_tracking as gt;
+        let book = st2.db.get_book(&folder).ok().flatten().ok_or_else(|| "Book not found".to_string())?;
+        let Some(tracker) = gt::load_for_glossary(&st2.config, &book_glossary_csv(&book.output_folder)) else {
+            return Ok(json!({"found": false, "message": "This book has no gender tracker yet (glossary extraction writes it), or gender tracking is off."}));
+        };
+        let Some(entry) = gt::tracker_entry(&tracker, &raw_name) else {
+            return Ok(json!({"found": false, "message": format!("The gender tracker has no record of {raw_name}.")}));
+        };
+        let term = st2
+            .glossary
+            .list(&book.id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|t| tracker_key(&t.source) == tracker_key(&raw_name));
+        let stored = term.as_ref().map(|t| t.gender.clone()).unwrap_or_default();
+        let (threshold, bias) = gender_settings(&st2);
+        let mut summary = gt::gender_resolution_summary(Some(entry), &stored, threshold, &bias);
+        summary["found"] = json!(true);
+        summary["raw_name"] = json!(raw_name);
+        summary["translated_name"] = json!(term
+            .map(|t| t.translation)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| s(entry.get("translated_name"))));
+        summary["note"] = json!("Counts are unique chapter/file tracker observations, not textual mention counts.");
+        Ok(summary)
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Gender summary failed"),
+    }
+}
+
+/// Apply a decision (`apply_gender_decision` + the save's `set_gender_tracker_decisions`): the
+/// tracker records it, and the book's glossary rows of that raw name take the resolved gender.
+async fn gender_decision_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let raw_name = body.get("raw_name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let decision = body.get("decision").and_then(|v| v.as_str()).unwrap_or("auto").trim().to_lowercase();
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        use glossarion_core::gender_tracking as gt;
+        if !gt::DECISION_CHOICES.iter().any(|(v, _)| *v == decision) {
+            return Err(format!("Unknown decision '{decision}'"));
+        }
+        let book = st2.db.get_book(&folder).ok().flatten().ok_or_else(|| "Book not found".to_string())?;
+        let gpath = book_glossary_csv(&book.output_folder);
+        if gt::load_for_glossary(&st2.config, &gpath)
+            .as_ref()
+            .and_then(|t| gt::tracker_entry(t, &raw_name))
+            .is_none()
+        {
+            return Err(format!("The gender tracker has no record of {raw_name}"));
+        }
+        gt::set_decisions(&st2.config, &gpath, &[(raw_name.clone(), decision.clone())]).map_err(|e| e.to_string())?;
+        let tracker = gt::load_for_glossary(&st2.config, &gpath).unwrap_or_else(|| json!({}));
+        let entry = gt::tracker_entry(&tracker, &raw_name);
+        let types = glossarion_core::glossary_output::custom_entry_types(&st2.config);
+        let mut updated = 0usize;
+        for t in st2.glossary.list(&book.id).unwrap_or_default() {
+            if tracker_key(&t.source) != tracker_key(&raw_name) || !gt::type_has_gender(&types, &t.category) {
+                continue;
+            }
+            let gender = gt::display_gender(&gt::resolved_storage_gender(entry, &t.gender));
+            if gender != t.gender {
+                let mut patch = serde_json::Map::new();
+                patch.insert("gender".into(), json!(gender));
+                if st2.glossary.update(t.id, &patch).is_ok() {
+                    updated += 1;
+                }
+            }
+        }
+        if updated > 0 {
+            let _ = st2.glossary.export_book_files(&book.id, Path::new(&book.output_folder));
+        }
+        Ok(json!({"ok": true, "decision": gt::current_gender_decision(entry), "updated_rows": updated}))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Gender decision failed"),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
