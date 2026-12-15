@@ -893,6 +893,21 @@ export interface TorchStatus {
   progress: MangaDepsProgress;
 }
 
+/** ffmpeg, an optional runtime download (engine ffmpeg_deps.rs): a pinned static build, never bundled. */
+export interface FfmpegStatus {
+  version: string;
+  supported: boolean;
+  platform: string;
+  installed: boolean;
+  path: string | null;
+  archive: string;
+  url: string;
+  size: number;
+  unpacked_bytes: number;
+  note: string;
+  progress: MangaDepsProgress;
+}
+
 export interface GlossaryBackupRow {
   path: string;
   name: string;
@@ -1584,6 +1599,8 @@ export class Api {
     this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/download", { method: "POST", body: JSON.stringify({ device }) });
   cancelTorch = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/cancel", { method: "POST", body: "{}" });
   checkTorch = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/check", { method: "POST", body: "{}" });
+  downloadFfmpeg = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/ffmpeg/download", { method: "POST", body: "{}" });
+  cancelFfmpeg = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/ffmpeg/cancel", { method: "POST", body: "{}" });
 }
 
 /** One data file the engine downloads when first needed (tokenizer tables). */
@@ -1610,6 +1627,7 @@ export interface RuntimeDepsStatus {
   /** The CPU / GPU choice (engine compute.rs). */
   compute?: { device: ComputeDevice; gpu_kind: string | null };
   torch?: TorchStatus;
+  ffmpeg?: FfmpegStatus;
 }
 
 export interface ShareProvider {

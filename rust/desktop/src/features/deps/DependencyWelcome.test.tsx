@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Api, MangaDepsStatus, RuntimeDepsStatus, TorchStatus } from "../../lib/api";
+import type { Api, FfmpegStatus, MangaDepsStatus, RuntimeDepsStatus, TorchStatus } from "../../lib/api";
 import { useWorkspace } from "../../state/workspace";
 import { DependencyWelcome, useDepsWelcome } from "./DependencyWelcome";
 
@@ -14,6 +14,14 @@ function torchStatus(): TorchStatus {
       { device: "gpu", label: "GPU (CUDA 12.6, NVIDIA)", archive: "libtorch-win-shared-with-deps-2.14.1+cu126.zip", url: "", size: 5_158_600_319, unpacked_bytes: 4_022_519_501, installed: false },
     ],
     device: "cpu", installed: null, nvidia_gpus: 1, check: null, note: "libtorch 2.14.1", progress: idle,
+  };
+}
+
+function ffmpegStatus(): FfmpegStatus {
+  return {
+    version: "6.1.1", supported: true, platform: "windows x86_64", installed: false, path: null,
+    archive: "ffmpeg-win32-x64.gz", url: "", size: 30_408_843, unpacked_bytes: 82_391_552,
+    note: "ffmpeg 6.1.1, a static build downloaded at runtime.", progress: idle,
   };
 }
 
@@ -32,6 +40,7 @@ function runtime(done: boolean): RuntimeDepsStatus {
     deps_dir: "/data/deps",
     compute: { device: "cpu", gpu_kind: "cuda" },
     torch: torchStatus(),
+    ffmpeg: ffmpegStatus(),
   };
 }
 
@@ -55,6 +64,8 @@ function fakeApi(done: boolean) {
     downloadTorch: vi.fn(async (device: string) => { calls.push(`torch:${device}`); return runtime(true); }),
     cancelTorch: vi.fn(async () => runtime(true)),
     checkTorch: vi.fn(async () => runtime(true)),
+    downloadFfmpeg: vi.fn(async () => { calls.push("ffmpeg"); return runtime(true); }),
+    cancelFfmpeg: vi.fn(async () => runtime(true)),
   };
   useWorkspace.setState({ api: api as unknown as Api });
   return { api, calls };
@@ -116,7 +127,7 @@ describe("DependencyWelcome", () => {
     expect(api.downloadMangaDeps).not.toHaveBeenCalled();
     expect(api.downloadTorch).not.toHaveBeenCalled();
     expect(api.setComputeDevice).not.toHaveBeenCalled();
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: false, torch: false, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: false, torch: false, ffmpeg: false, device: "cpu" });
   });
 
   it("Continue follows the toggles", async () => {
@@ -128,7 +139,7 @@ describe("DependencyWelcome", () => {
     fireEvent.click(screen.getByText("Continue"));
     await waitFor(() => expect(api.downloadMangaDeps).toHaveBeenCalledTimes(1));
     expect(api.downloadRuntimeDeps).not.toHaveBeenCalled();
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: false, manga: true, torch: false, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: false, manga: true, torch: false, ffmpeg: false, device: "cpu" });
   });
 
   it("the QA sentence embeddings row is off by default and downloads only when turned on", async () => {
@@ -143,7 +154,7 @@ describe("DependencyWelcome", () => {
     fireEvent.click(screen.getByText("Continue"));
     await waitFor(() => expect(api.downloadRuntimeDeps).toHaveBeenCalledWith(["minilm_onnx", "minilm_vocab"]));
     expect(api.downloadRuntimeDeps).toHaveBeenCalledTimes(1);
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: true, manga: false, torch: false, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: true, manga: false, torch: false, ffmpeg: false, device: "cpu" });
   });
 
   it("PyTorch on downloads the CPU build by default", async () => {
@@ -168,7 +179,7 @@ describe("DependencyWelcome", () => {
     expect(api.downloadTorch).toHaveBeenCalledWith("gpu");
     expect(api.setComputeDevice).toHaveBeenCalledWith("gpu");
     expect(calls.indexOf("compute:gpu")).toBeLessThan(calls.indexOf("manga"));
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: true, torch: true, device: "gpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: true, torch: true, ffmpeg: false, device: "gpu" });
   });
 
   it("Skip downloads nothing and remembers the answer", async () => {
@@ -180,6 +191,31 @@ describe("DependencyWelcome", () => {
     expect(api.downloadRuntimeDeps).not.toHaveBeenCalled();
     expect(api.downloadMangaDeps).not.toHaveBeenCalled();
     expect(api.downloadTorch).not.toHaveBeenCalled();
+    expect(api.downloadFfmpeg).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, manga: false, torch: false, ffmpeg: false, skipped: true });
+  });
+
+  it("ffmpeg is off by default, shows its size and downloads only when turned on", async () => {
+    const { api } = fakeApi(false);
+    render(<DependencyWelcome />);
+    const sw = await screen.findByRole("switch", { name: "ffmpeg" });
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText("29 MB download, 79 MB on disk")).toBeTruthy();
+    fireEvent.click(sw);
+    await waitFor(() => expect((screen.getByText("Continue") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByText("Continue"));
+    await waitFor(() => expect(api.downloadFfmpeg).toHaveBeenCalledTimes(1));
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, manga: false, torch: false, ffmpeg: true, device: "cpu" });
+  });
+
+  it("ffmpeg without a build for this system is shown disabled with the reason", async () => {
+    const { api } = fakeApi(false);
+    const unsupported = { ...runtime(false), ffmpeg: { ...ffmpegStatus(), supported: false, size: 0, unpacked_bytes: 0, note: "No ffmpeg build is offered for windows aarch64." } };
+    api.runtimeDeps.mockImplementation(async () => unsupported);
+    render(<DependencyWelcome />);
+    const sw = await screen.findByRole("switch", { name: "ffmpeg" });
+    await waitFor(() => expect(sw.hasAttribute("disabled") || sw.getAttribute("aria-disabled") === "true").toBe(true));
+    expect(screen.getByText("No ffmpeg build is offered for windows aarch64.")).toBeTruthy();
   });
 });

@@ -149,6 +149,17 @@ pub const DEFAULT_PLANNER_PROMPT: &str = concat!(
 
 pub const DEFAULT_IMAGE_SYSTEM_PROMPT: &str = "";
 
+/// GIF mode: the request the video model gets for each scene (PySide6
+/// `DEFAULT_INTERACTIVE_IMAGES_GIF_PROMPT`, verbatim; `interactive_images_gif_prompt` replaces it).
+pub const DEFAULT_GIF_PROMPT: &str = concat!(
+    "Animate this scene as a {duration}-second clip.\n",
+    "Art style: {art_style}\n",
+    "{scene_prompt}\n",
+    "Characters: {characters}\n",
+    "{reference_list}\n",
+    "Show action and scenery only: no voiceover, narration, dialogue, music, subtitles or on-screen text. Characters never look at or face the camera (no fourth-wall breaks)."
+);
+
 pub const DEFAULT_IMAGE_PROMPT: &str = concat!(
     "Art style: {art_style}\n",
     "{scene_prompt}\n",
@@ -326,6 +337,19 @@ pub struct Settings {
     pub reference_max_characters: usize,
     pub reference_auto: bool,
     pub profile_max_passages: usize,
+    /// Media: `images` / `gifs` / `mixed` (`interactive_images_media`).
+    pub media: String,
+    /// GIF mode's request to the video model (`interactive_images_gif_prompt`).
+    pub gif_prompt: String,
+    /// `interactive_images_video_model` ('' = the main model when it is a video model).
+    pub video_model: String,
+    /// The clip length in seconds and its resolution (`interactive_gifs::video_value`).
+    pub video_duration: String,
+    pub video_resolution: String,
+    /// The image and GIF skip ranges `(min, max)` chapter gaps; `gif_range_set`: the GIF field holds anything.
+    pub image_skip_range: (u64, u64),
+    pub gif_skip_range: (u64, u64),
+    pub gif_range_set: bool,
 }
 
 impl Default for Settings {
@@ -527,6 +551,15 @@ impl Settings {
             ),
             reference_auto: boolean("interactive_images_reference_auto", true),
             profile_max_passages: clamped("interactive_images_profile_max_passages", 12, 1, MAX_PROFILE_PASSAGES),
+            media: crate::interactive_gifs::normalize_media(&get("interactive_images_media").map(py_str).unwrap_or_default())
+                .to_string(),
+            gif_prompt: nonblank("interactive_images_gif_prompt", DEFAULT_GIF_PROMPT),
+            video_model: text_or("interactive_images_video_model", "", "").trim().to_string(),
+            video_duration: crate::interactive_gifs::video_value(m, crate::interactive_gifs::VIDEO_DURATION_KEY),
+            video_resolution: crate::interactive_gifs::video_value(m, crate::interactive_gifs::VIDEO_RESOLUTION_KEY),
+            image_skip_range: crate::interactive_gifs::skip_range(m, crate::interactive_gifs::SKIP_RANGE_KEY),
+            gif_skip_range: crate::interactive_gifs::skip_range(m, crate::interactive_gifs::GIF_SKIP_RANGE_KEY),
+            gif_range_set: crate::interactive_gifs::skip_range_is_set(m, crate::interactive_gifs::GIF_SKIP_RANGE_KEY),
         }
     }
 
@@ -1112,7 +1145,7 @@ pub struct Plan {
 pub fn extract_json_object(text: &str) -> Result<Map<String, Value>> {
     static FENCE: OnceLock<Regex> = OnceLock::new();
     let mut candidates: Vec<&str> = Vec::new();
-    if let Some(c) = rx(&FENCE, r"(?is)```(?:json)?\s*\n?(.*?)```").captures(text) {
+    if let Some(c) = rx(&FENCE, r"(?is)``(?:json)?\s*\n?(.*?)``").captures(text) {
         candidates.push(c.get(1).map(|m| m.as_str()).unwrap_or(""));
     }
     candidates.push(text);
@@ -3020,6 +3053,8 @@ pub struct RunEnv<'a> {
     pub book: &'a BookRecord,
     pub job_id: &'a str,
     pub cancel: &'a CancellationToken,
+    /// The app's data folder (GIF mode finds the downloaded ffmpeg there).
+    pub data_dir: &'a Path,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3030,6 +3065,7 @@ pub struct RunResult {
     pub rejected: usize,
     pub skipped: usize,
     pub images: usize,
+    pub gifs: usize,
     pub stopped: bool,
     pub no_image_model: String,
     pub changed_files: Vec<String>,
@@ -3104,6 +3140,11 @@ struct Ctx<'a> {
     budget: usize,
     progress: Value,
     result: RunResult,
+    /// GIF mode: what each chapter gets, the video model and its key pool, the downloaded ffmpeg.
+    media_plan: HashMap<String, crate::interactive_gifs::ChapterMedia>,
+    video_model: String,
+    video_rotators: Option<ContextRotators>,
+    ffmpeg: Option<PathBuf>,
 }
 
 impl Ctx<'_> {
@@ -3182,6 +3223,147 @@ impl Ctx<'_> {
         })
         .await?;
         Ok(res.response.text)
+    }
+
+    /// GIF mode's video request (PySide6's video client: `_force_video_output_mode`, the clip length
+    /// and resolution of GIF mode, the picture's ratio as the video aspect). The clip the model returns
+    /// is moved into `Interactive_Images/videos/<stem>.<ext>`.
+    async fn request_clip(&self, job: &ImageJob, stem: &str, tag: &str) -> Result<PathBuf> {
+        let videos = crate::interactive_gifs::videos_dir(&self.out_dir);
+        std::fs::create_dir_all(&videos)?;
+        let mut settings: std::collections::BTreeMap<String, String> = [
+            ("video_output_mode", "1".to_string()),
+            ("image_output_mode", "0".to_string()),
+            ("force_video_output_mode", "1".to_string()),
+            ("nanogpt_video_duration", format!("{}s", self.s.video_duration)),
+            ("nanogpt_video_resolution", self.s.video_resolution.clone()),
+            ("media_output_dir", videos.to_string_lossy().into_owned()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let aspect = crate::interactive_gifs::video_aspect(&job.aspect);
+        if !aspect.is_empty() {
+            settings.insert("nanogpt_video_aspect_ratio".into(), aspect);
+        }
+        let req = CompletionRequest {
+            model: self.video_model.clone(),
+            messages: vec![ChatMessage { role: "user".into(), content: job.prompt.clone() }],
+            temperature: Some(self.temperature),
+            max_tokens: Some(self.max_tokens),
+            images: job
+                .images
+                .iter()
+                .take(1)
+                .map(|(mime, data)| ImageAttachment { mime: mime.clone(), data_b64: b64(data) })
+                .collect(),
+            provider_settings: settings,
+            ..Default::default()
+        };
+        let rotators = self.video_rotators.as_ref().unwrap_or(&self.rotators);
+        let res = dispatch_completion(DispatchContext {
+            config: self.env.config,
+            providers: self.env.providers,
+            rotators,
+            default_model_spec: &self.video_model,
+            base_req: &req,
+            max_retries: 3,
+            cancel: self.env.cancel,
+            bus: Some(self.env.bus),
+            job_id: self.env.job_id,
+            book_id: &self.env.book.id,
+            stage: "interactive_images",
+            tag,
+            chapter_key: tag,
+            allow_streaming: false,
+            check_refusals: false,
+            retry_truncated: false,
+        })
+        .await?;
+        let source = glossarion_providers::media_output::generated_media_path(&res.response.text).ok_or_else(|| {
+            anyhow!("the video model returned no video: {}", res.response.text.chars().take(200).collect::<String>())
+        })?;
+        let ext = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "mp4".into());
+        let target = videos.join(format!("{stem}.{ext}"));
+        if source != target {
+            let _ = std::fs::remove_file(&target);
+            if std::fs::rename(&source, &target).is_err() {
+                std::fs::copy(&source, &target)?;
+                let _ = std::fs::remove_file(&source);
+            }
+        }
+        Ok(target)
+    }
+
+    /// GIF mode's `make_clip`: the clip (a kept clip of an earlier run whose GIF could not be made,
+    /// else a new video request), kept in `videos/`, converted to the GIF the chapter embeds. Fills
+    /// `record` (`file` = the GIF, `video` = the kept clip, `media` = `gif`).
+    async fn make_clip(&self, ch: &BookChapter, k: usize, job: &ImageJob, record: &mut Map<String, Value>) -> Result<String> {
+        let stem = image_filename(ch.position, k, "gif").trim_end_matches(".gif").to_string();
+        let folder = interactive_dir(&self.out_dir);
+        let name = format!("{stem}.gif");
+        let target = folder.join(&name);
+        let video = match crate::interactive_gifs::kept_clip(&self.out_dir, &stem, &target) {
+            Some(v) => {
+                let rel = crate::interactive_gifs::video_relpath(&v.file_name().unwrap_or_default().to_string_lossy());
+                self.log("info", format!("♻️ {}: reusing the kept clip {rel}", ch.key));
+                v
+            }
+            None => self.request_clip(job, &stem, &ch.key).await?,
+        };
+        let video_rel = crate::interactive_gifs::video_relpath(&video.file_name().unwrap_or_default().to_string_lossy());
+        record.insert("media".into(), json!("gif"));
+        record.insert("video".into(), json!(video_rel));
+        record.insert("duration".into(), json!(self.s.video_duration));
+        record.insert("resolution".into(), json!(self.s.video_resolution));
+        if self.stopped() {
+            return Err(anyhow!(STOPPED));
+        }
+        let ffmpeg = self.ffmpeg.clone().ok_or_else(|| anyhow!(crate::ffmpeg_deps::NOT_INSTALLED))?;
+        let (resolution, cancel) = (self.s.video_resolution.clone(), self.env.cancel.clone());
+        let (v, t) = (video.clone(), target.clone());
+        let converted = tokio::task::spawn_blocking(move || {
+            let lines = Mutex::new(Vec::new());
+            let r = crate::interactive_gifs::video_to_gif(&ffmpeg, &v, &t, &resolution, Some(&cancel), &|l| {
+                if let Ok(mut g) = lines.lock() {
+                    g.push(l);
+                }
+            });
+            (r, lines.into_inner().unwrap_or_default())
+        })
+        .await
+        .map_err(|e| anyhow!("the GIF conversion stopped: {e}"))?;
+        let (result, lines) = converted;
+        for line in lines {
+            self.log("info", line);
+        }
+        let info = match result {
+            Ok(info) => info,
+            Err(e) => {
+                if self.stopped() {
+                    return Err(anyhow!(STOPPED));
+                }
+                self.log("warn", format!("⚠️ {}: the clip is kept as {video_rel} but the GIF could not be made ({e})", ch.key));
+                return Err(e);
+            }
+        };
+        for other in chapter_images_on_disk(&self.out_dir, ch.position) {
+            if other != name && other.rsplit_once('.').map(|(s, _)| s) == Some(stem.as_str()) {
+                let _ = std::fs::remove_file(folder.join(&other)); // an earlier still image of this slot
+            }
+        }
+        record.insert("file".into(), json!(name));
+        record.insert("status".into(), json!("completed"));
+        self.log(
+            "info",
+            format!(
+                "🎞 {}: GIF {k} saved as {name} ({} frames, {} KB); the video is kept as {video_rel}",
+                ch.key,
+                info.frames,
+                info.bytes / 1024
+            ),
+        );
+        Ok(name)
     }
 
     /// The picture requests of `jobs`, at most `workers` at once. `Err` = the run stops (Stop, or
@@ -3490,7 +3672,8 @@ impl Ctx<'_> {
             return Ok("rejected".into());
         }
 
-        // 3. pictures
+        // 3. pictures (GIF mode: video clips converted to GIFs)
+        let gif_mode = self.media_plan.get(&ch.key) == Some(&crate::interactive_gifs::ChapterMedia::Gif);
         let mut jobs = Vec::new();
         let mut records: Vec<Map<String, Value>> = Vec::new();
         for (k, (block, item)) in placed.iter().enumerate() {
@@ -3500,24 +3683,27 @@ impl Ctx<'_> {
                 .iter()
                 .map(|n| item.matched.iter().find(|(p, _)| p == n).map(|(_, g)| g.clone()).unwrap_or_else(|| n.clone()))
                 .collect();
-            let picked = select_references(&self.refs, &scene, self.max_refs);
+            // a video route takes at most one image: the first reference goes along
+            let picked = select_references(&self.refs, &scene, if gif_mode { 1 } else { self.max_refs });
             let ratio = pick_aspect_ratio(&self.s, ch.position, k);
             let characters = scene.iter().map(|n| format_character(n, genders.get(n), &self.s)).collect::<Vec<_>>().join(", ");
-            let prompt = fill_placeholders(
-                &self.s.image_prompt,
-                &[
-                    ("scene_prompt", item.prompt.clone()),
-                    ("characters", characters),
-                    ("art_style", self.s.art_style.clone()),
-                    ("glossary_entries", relevant_glossary_entries_text(&self.entries, &scene, &item.prompt, &self.s)),
-                    ("character_profiles", character_profiles_text(&self.refs, &scene, &self.s)),
-                    (
-                        "reference_list",
-                        reference_list_text(&picked, &self.s.reference_line, &self.s.placeholder_text("style_reference")),
-                    ),
-                ],
-                &LINE_DROP_PLACEHOLDERS,
-            );
+            let mut values: Vec<(&str, String)> = Vec::new();
+            if gif_mode {
+                values.push(("duration", self.s.video_duration.clone()));
+            }
+            values.extend([
+                ("scene_prompt", item.prompt.clone()),
+                ("characters", characters),
+                ("art_style", self.s.art_style.clone()),
+                ("glossary_entries", relevant_glossary_entries_text(&self.entries, &scene, &item.prompt, &self.s)),
+                ("character_profiles", character_profiles_text(&self.refs, &scene, &self.s)),
+                (
+                    "reference_list",
+                    reference_list_text(&picked, &self.s.reference_line, &self.s.placeholder_text("style_reference")),
+                ),
+            ]);
+            let template = if gif_mode { &self.s.gif_prompt } else { &self.s.image_prompt };
+            let prompt = fill_placeholders(template, &values, &LINE_DROP_PLACEHOLDERS);
             let mut record = Map::new();
             record.insert("file".into(), json!(""));
             record.insert("after_paragraph".into(), json!(block.n));
@@ -3532,42 +3718,66 @@ impl Ctx<'_> {
             records.push(record);
             jobs.push(ImageJob { prompt, images: self.read_images(&picked), aspect: ratio });
         }
-        let outcomes = self.draw(&jobs).await?;
         let folder = interactive_dir(&self.out_dir);
         std::fs::create_dir_all(&folder)?;
+        // each slot's file name, or why it has none
+        let mut saved: Vec<Result<String>> = Vec::with_capacity(jobs.len());
+        if gif_mode {
+            for (idx, job) in jobs.iter().enumerate() {
+                if self.stopped() {
+                    return Err(anyhow!(STOPPED));
+                }
+                let mut record = std::mem::take(&mut records[idx]);
+                let r = self.make_clip(ch, idx + 1, job, &mut record).await;
+                records[idx] = record;
+                if r.is_err() && self.stopped() {
+                    return Err(anyhow!(STOPPED));
+                }
+                saved.push(r);
+            }
+        } else {
+            let outcomes = self.draw(&jobs).await?;
+            for (idx, outcome) in outcomes.into_iter().enumerate() {
+                saved.push(outcome.and_then(|(data, ext)| {
+                    let name = image_filename(ch.position, idx + 1, ext);
+                    write_bytes_atomic(&folder.join(&name), &data).map(|_| name)
+                }));
+            }
+        }
+        let kind = if gif_mode { "GIF" } else { "image" };
         let mut final_html = draft;
         let mut kept: HashSet<String> = HashSet::new();
-        for (idx, outcome) in outcomes.into_iter().enumerate() {
+        for (idx, outcome) in saved.into_iter().enumerate() {
             let k = idx + 1;
             let placeholder = format!("{PENDING_SRC}{k}");
-            let saved = match outcome {
-                Ok((data, ext)) => {
-                    let name = image_filename(ch.position, k, ext);
-                    write_bytes_atomic(&folder.join(&name), &data).map(|_| name)
-                }
-                Err(e) => Err(e),
-            };
-            match saved {
+            match outcome {
                 Ok(name) => {
-                    let stem = name.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_default();
-                    for other in chapter_images_on_disk(&self.out_dir, ch.position) {
-                        if other != name && other.rsplit_once('.').map(|(s, _)| s) == Some(stem.as_str()) {
-                            let _ = std::fs::remove_file(folder.join(&other));
+                    if !gif_mode {
+                        let stem = name.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_default();
+                        for other in chapter_images_on_disk(&self.out_dir, ch.position) {
+                            if other != name && other.rsplit_once('.').map(|(s, _)| s) == Some(stem.as_str()) {
+                                let _ = std::fs::remove_file(folder.join(&other));
+                            }
                         }
+                        records[idx].insert("file".into(), json!(name));
+                        records[idx].insert("status".into(), json!("completed"));
+                        self.log("info", format!("🖼 {}: image {k} saved as {name}", ch.key));
                     }
                     final_html = replace_image_src(&final_html, &placeholder, &image_src(&name));
-                    records[idx].insert("file".into(), json!(name));
-                    records[idx].insert("status".into(), json!("completed"));
-                    self.log("info", format!("🖼 {}: image {k} saved as {name}", ch.key));
                     kept.insert(name);
                 }
                 Err(e) => {
                     records[idx].insert("error".into(), json!(e.to_string()));
                     final_html = remove_figure(&final_html, &placeholder);
-                    self.log("warn", format!("⚠️ {}: image {k} failed: {e}", ch.key));
+                    self.log("warn", format!("⚠️ {}: {kind} {k} failed: {e}", ch.key));
                 }
             }
         }
+        let kept_videos: HashSet<String> = records
+            .iter()
+            .filter_map(|r| r.get("video").and_then(|v| v.as_str()))
+            .map(|v| v.rsplit('/').next().unwrap_or(v).to_string())
+            .collect();
         for item in &unplaced {
             let mut r = Map::new();
             r.insert("file".into(), json!(""));
@@ -3593,14 +3803,31 @@ impl Ctx<'_> {
                 .take(500)
                 .collect();
             let error = if error.is_empty() { "no image was generated".to_string() } else { error };
-            self.set_status(&ch.key, "failed", &error);
+            // the records of kept clips go into the entry (a retry converts them again)
+            let clips: Vec<Value> = images.iter().filter(|r| r.get("video").is_some()).cloned().collect();
+            if clips.is_empty() {
+                self.set_status(&ch.key, "failed", &error);
+            } else {
+                let entry = self.entry(ch, "failed", &original, clips.clone(), &error);
+                self.set_entry(&ch.key, entry);
+            }
             self.log("warn", format!("❌ {}: no image was generated; the chapter is unchanged", ch.key));
+            for clip in &clips {
+                let file = clip["video"].as_str().unwrap_or("");
+                let path = crate::interactive_gifs::videos_dir(&self.out_dir).join(file.rsplit('/').next().unwrap_or(file));
+                self.log("info", format!("ℹ️ {}: the clip {} was kept", ch.key, path.display()));
+            }
             return Ok("failed".into());
         }
-        // pictures of an earlier run that this run does not have any more
+        // pictures of an earlier run that this run does not have any more (and the clips of GIFs that are gone)
         for other in chapter_images_on_disk(&self.out_dir, ch.position) {
             if !kept.contains(&other) {
                 let _ = std::fs::remove_file(folder.join(&other));
+            }
+        }
+        for other in crate::interactive_gifs::chapter_videos_on_disk(&self.out_dir, ch.position) {
+            if !kept_videos.contains(&other) {
+                let _ = std::fs::remove_file(crate::interactive_gifs::videos_dir(&self.out_dir).join(&other));
             }
         }
         let (status, error) = if !placed.is_empty() && done < placed.len() {
@@ -3627,8 +3854,12 @@ impl Ctx<'_> {
         }
         let entry = self.entry(ch, status, &final_html, images, error);
         self.set_entry(&ch.key, entry);
-        self.result.images += done;
-        self.log("info", format!("✅ {}: {done} image(s), 0 class(es) ({status})", ch.key));
+        if gif_mode {
+            self.result.gifs += done;
+        } else {
+            self.result.images += done;
+        }
+        self.log("info", format!("✅ {}: {done} {kind}(s), 0 class(es) ({status})", ch.key));
         Ok(status.into())
     }
 }
@@ -3655,6 +3886,20 @@ pub fn book_chapters(progress: &ProgressStore, book: &BookRecord) -> Result<Vec<
             BookChapter { key, position: c.spine_index.max(0) as usize + 1, path, status: c.status, title: c.title }
         })
         .collect())
+}
+
+/// `resolve_video_model`: the Video model setting, else the main model when it is a video model
+/// (by name, as the API client routes them), else ''.
+pub fn resolve_video_model(s: &Settings, cfg: &Map<String, Value>) -> String {
+    if !s.video_model.is_empty() {
+        return s.video_model.clone();
+    }
+    let main = cfg.get("model").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    if !main.is_empty() && glossarion_providers::media_output::is_video_gen_model(main) {
+        main.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Run Interactive Images on one book's output folder (PySide6 `run_interactive_images`).
@@ -3735,7 +3980,17 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
 
     let chapters = book_chapters(env.progress, env.book)?;
     let progress = read_progress(&out_dir);
-    let work: Vec<BookChapter> = chapters
+    // the Media setting and the skip ranges: what each chapter gets ("" = left out by a skip range)
+    let keys: Vec<String> = chapters.iter().map(|c| c.key.clone()).collect();
+    let media_plan = crate::interactive_gifs::plan_media(
+        &keys,
+        &s.media,
+        s.image_skip_range,
+        s.gif_skip_range,
+        s.gif_range_set,
+        &out_dir,
+    );
+    let candidates: Vec<BookChapter> = chapters
         .iter()
         .filter(|c| c.translation_completed())
         .filter(|c| {
@@ -3744,6 +3999,55 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
         })
         .cloned()
         .collect();
+    let (work, ranged): (Vec<BookChapter>, Vec<BookChapter>) = candidates
+        .into_iter()
+        .partition(|c| media_plan.get(&c.key) != Some(&crate::interactive_gifs::ChapterMedia::None));
+    let makes_gifs = crate::interactive_gifs::makes_gifs(&s.media);
+    let gif_count = work
+        .iter()
+        .filter(|c| media_plan.get(&c.key) == Some(&crate::interactive_gifs::ChapterMedia::Gif))
+        .count();
+    let video_model = if makes_gifs { resolve_video_model(&s, &cfg_map) } else { String::new() };
+    let ffmpeg = crate::ffmpeg_deps::ffmpeg_path(env.data_dir);
+    if wants_images && gif_count > 0 {
+        // (Mixed with a blank GIF range has no GIF chapter: it needs no video model)
+        if video_model.is_empty() {
+            log("error", format!("❌ Interactive Images: {}", crate::interactive_gifs::NO_VIDEO_MODEL_MESSAGE));
+            result.errors.push(crate::interactive_gifs::NO_VIDEO_MODEL_MESSAGE.into());
+            return Ok(result);
+        }
+        let provider = env
+            .providers
+            .lock()
+            .map(|reg| reg.resolve_model(&video_model).0.id.clone())
+            .unwrap_or_default();
+        if provider != "nanogpt" && provider != "authnan" {
+            let message = format!(
+                "GIF mode in Glossarion Rust makes clips through NanoGPT's video API only (a nanogpt/ or authnan/ video model); {video_model} is a {provider} model"
+            );
+            log("error", format!("❌ Interactive Images: {message}"));
+            result.errors.push(message);
+            return Ok(result);
+        }
+        if ffmpeg.is_none() {
+            // every clip would be paid for and then fail to become a GIF
+            let message = format!("GIF mode needs ffmpeg to turn the clips into GIFs. {}", crate::ffmpeg_deps::NOT_INSTALLED);
+            log("error", format!("❌ Interactive Images: {message}"));
+            result.errors.push(message);
+            return Ok(result);
+        }
+    }
+    if !ranged.is_empty() {
+        let mut parts = Vec::new();
+        for (label, (low, high)) in [("image", s.image_skip_range), ("GIF", s.gif_skip_range)] {
+            if high > 1 && (label == "image" || makes_gifs) {
+                let shown = if high == low { low.to_string() } else { format!("{low}-{high}") };
+                parts.push(if makes_gifs { format!("{label} {shown}") } else { shown });
+            }
+        }
+        let parts = if parts.is_empty() { "set".to_string() } else { parts.join(", ") };
+        log("info", format!("⏩ Interactive Images skip range {parts}: {} chapter(s) left out", ranged.len()));
+    }
     let per_chapter_text = if s.per_chapter_auto {
         format!("Auto (one per character mentioned, up to {})", s.auto_limit)
     } else {
@@ -3755,7 +4059,16 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
             "🖼 Interactive Images: {} chapter(s), {per_chapter_text} image(s) per chapter, text model {text_model}{}",
             work.len(),
             if wants_images { format!(", image model {image_model} ({source})") } else { String::new() }
-        ),
+        ) + &if makes_gifs {
+            format!(
+                "; GIF mode ({}): {gif_count} chapter(s) get GIFs from {video_model}, {} s at {} (experimental, expensive)",
+                crate::interactive_gifs::media_label(&s.media),
+                s.video_duration,
+                s.video_resolution
+            )
+        } else {
+            String::new()
+        },
     );
     if probe && wants_images {
         log("info", format!("ℹ️ Interactive Images: the text model {image_model} draws the pictures; it is not known whether it can, so its first image request is the test"));
@@ -3799,6 +4112,11 @@ pub async fn run_book(env: &RunEnv<'_>, mut on_progress: impl FnMut(usize, usize
         budget,
         progress,
         result,
+        media_plan,
+        video_model: video_model.clone(),
+        video_rotators: (!video_model.is_empty())
+            .then(|| build_context_rotators(env.config, env.providers, KeyContext::Translation, &video_model)),
+        ffmpeg,
     };
 
     // the characters first, so this run's pictures already use their profiles and pictures
@@ -3874,6 +4192,45 @@ mod tests {
             gender: gender.into(),
             description: description.into(),
         }
+    }
+
+    #[test]
+    fn gif_mode_settings_use_pyside6_defaults() {
+        let s = Settings::default();
+        assert_eq!(s.media, "images");
+        assert_eq!(s.gif_prompt, DEFAULT_GIF_PROMPT);
+        assert!(s.gif_prompt.starts_with("Animate this scene as a {duration}-second clip.\nArt style: {art_style}\n"));
+        assert_eq!((s.video_duration.as_str(), s.video_resolution.as_str()), ("5", "480p"));
+        assert_eq!((s.image_skip_range, s.gif_skip_range, s.gif_range_set), ((1, 1), (1, 1), false));
+        assert_eq!(s.video_model, "");
+        let s = settings(json!({
+            "interactive_images_media": "Mixed (experimental, expensive)",
+            "interactive_images_gif_prompt": "  ",
+            "interactive_images_video_model": " nanogpt/kling-v2 ",
+            "interactive_images_gif_skip_range": "10",
+            "nanogpt_video_duration": "10",
+        }));
+        assert_eq!(s.media, "mixed");
+        assert_eq!(s.gif_prompt, DEFAULT_GIF_PROMPT, "a blank GIF prompt is the default");
+        assert_eq!(s.video_model, "nanogpt/kling-v2");
+        assert_eq!((s.gif_skip_range, s.gif_range_set), ((10, 10), true));
+        assert_eq!(s.video_duration, "10");
+        let cfg = json!({"model": "nanogpt/seedance-lite"});
+        assert_eq!(resolve_video_model(&Settings::default(), cfg.as_object().unwrap()), "nanogpt/seedance-lite");
+        let cfg = json!({"model": "gpt-4o"});
+        assert_eq!(resolve_video_model(&Settings::default(), cfg.as_object().unwrap()), "");
+        let filled = fill_placeholders(
+            DEFAULT_GIF_PROMPT,
+            &[
+                ("duration", "5".into()),
+                ("scene_prompt", "A duel at dawn.".into()),
+                ("characters", "Mira".into()),
+                ("art_style", "".into()),
+                ("reference_list", "".into()),
+            ],
+            &LINE_DROP_PLACEHOLDERS,
+        );
+        assert!(filled.starts_with("Animate this scene as a 5-second clip.\nA duel at dawn.\nCharacters: Mira\n"), "{filled}");
     }
 
     #[test]
@@ -3987,7 +4344,7 @@ mod tests {
 
     #[test]
     fn plans_parse_cap_and_match_glossary_names() {
-        let reply = "Here you go:\n```json\n{\"images\":[{\"after_paragraph\":\"[2]\",\"quote\":\"World\",\"characters\":\"mira, Bob\",\"prompt\":\"Mira waves\"},{\"after_paragraph\":1,\"prompt\":\"\"},{\"after_paragraph\":1,\"prompt\":\"second\"}],\"classes\":[{\"paragraph\":1,\"class\":\"glx-x\"}]}\n```";
+        let reply = "Here you go:\n``json\n{\"images\":[{\"after_paragraph\":\"[2]\",\"quote\":\"World\",\"characters\":\"mira, Bob\",\"prompt\":\"Mira waves\"},{\"after_paragraph\":1,\"prompt\":\"\"},{\"after_paragraph\":1,\"prompt\":\"second\"}],\"classes\":[{\"paragraph\":1,\"class\":\"glx-x\"}]}\n``";
         let map = vec![("Mira".to_string(), "Mira Valen".to_string())];
         let plan = parse_plan(reply, 1, &map).unwrap();
         assert_eq!(plan.images.len(), 1);

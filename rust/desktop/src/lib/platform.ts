@@ -87,7 +87,11 @@ export async function pickFiles(): Promise<string[]> {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const picked = await open({
       multiple: true,
-      filters: [{ name: "Books & Glossaries", extensions: ["epub", "pdf", "txt", "md", "html", "htm", "xhtml", "zip", "cbz", "srt", "vtt", "ass", "ssa", "sbv", "lrc", "sdlxliff", "csv", "json"] }],
+      filters: [
+        { name: "Books & Glossaries", extensions: ["epub", "pdf", "txt", "md", "html", "htm", "xhtml", "zip", "cbz", "srt", "vtt", "ass", "ssa", "sbv", "lrc", "sdlxliff", "csv", "json"] },
+        // single pictures and videos (engine image_job.rs): each file is translated as one request
+        { name: "Images & Videos", extensions: ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "svg", "ico", "heic", "heif", "avif", "jxl", "mp4", "mov", "avi", "mkv", "webm"] },
+      ],
     });
     return picked ? ([] as string[]).concat(picked) : [];
   } catch {

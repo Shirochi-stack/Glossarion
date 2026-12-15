@@ -18901,6 +18901,107 @@
               "visible_rule": null
             },
             {
+              "key": "interactive_images_media",
+              "label": "Media",
+              "tooltip": "",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "images",
+              "choices": [
+                [
+                  "images",
+                  "Images"
+                ],
+                [
+                  "gifs",
+                  "GIFs (experimental, expensive)"
+                ],
+                [
+                  "mixed",
+                  "Mixed (experimental, expensive)"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Interactive Images",
+              "section": "other.meta_data",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "interactive_images_skip_range",
+              "label": "Image skip range",
+              "tooltip": "Blank = an image in every chapter.\n3 = only every 3rd chapter gets images.\nA range like 3-7 makes the gap to the next chapter with images random between the two (the same chapters on every run of this book).\nChapters left out show as Skipped in the progress.",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Interactive Images",
+              "section": "other.meta_data",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "interactive_images_gif_skip_range",
+              "label": "GIF skip range",
+              "tooltip": "Which chapters get a GIF.\nGIFs: blank = a GIF in every chapter; 10 = every 10th chapter only.\nMixed: blank = no GIFs; 10 = a GIF instead of the image in every 10th chapter (the other chapters keep their image).\nA range like 8-12 makes the gap random between the two (the same chapters on every run of this book).",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Interactive Images",
+              "section": "other.meta_data",
+              "group": "",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "interactive_images_video_model",
+              "label": "Video model",
+              "tooltip": "",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "Interactive Images",
+              "section": "other.meta_data",
+              "group": "Models",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
               "key": "interactive_images_auto_after_translation",
               "label": "Run Interactive Images After Each Translation",
               "tooltip": "",
@@ -22383,5 +22484,5 @@
       "visible_rule": null
     }
   ],
-  "total": 898
+  "total": 902
 }

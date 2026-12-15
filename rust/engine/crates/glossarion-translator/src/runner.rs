@@ -797,6 +797,12 @@ impl JobEngine {
             .ok_or_else(|| anyhow!("Book disappeared: {book_id}"))?;
         std::fs::create_dir_all(&book.output_folder)?;
 
+        // Picture and video files (single image / .mp4 input): PySide6's image job, not the chapter pipeline
+        let (_, media_rows) = self.progress.list_chapters(book_id)?;
+        if crate::image_job::is_media_book(&media_rows) {
+            return self.run_media_book(job_id, &book, media_rows, options, cancel, soft_stop).await;
+        }
+
         // Phase 0: Reconcile missing output files on disk so deleted files are re-translated
         if let Ok(missing) = self
             .progress
@@ -1409,6 +1415,57 @@ impl JobEngine {
         log("info", format!("🔊 Audio done: {processed} made, {skipped} skipped, {failed} failed"));
     }
 
+    /// A book of picture / video files: each file through the image job (`image_job.rs`).
+    async fn run_media_book(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        rows: Vec<glossarion_core::progress::ChapterProgress>,
+        options: &PipelineOptions,
+        cancel: &CancellationToken,
+        soft_stop: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        self.update_job_phase(job_id, "Translating Images");
+        let combined = rows.len() > 1;
+        let mut rows = rows;
+        let picked = options.chapter_keys.as_ref().filter(|k| !k.is_empty());
+        if let Some(keys) = picked {
+            rows.retain(|r| keys.iter().any(|k| k == &r.key));
+        }
+        let env = crate::image_job::MediaEnv {
+            config: &self.config,
+            providers: &self.providers,
+            bus: &self.bus,
+            glossary: &self.glossary,
+            progress: &self.progress,
+            book,
+            job_id,
+            cancel,
+            soft_stop: soft_stop.as_ref(),
+            data_dir: &self.data_dir,
+        };
+        let result = crate::image_job::run_book(&env, rows, combined, picked.is_some(), |done, total, failed| {
+            let percent = if total == 0 { 100.0 } else { done as f64 * 100.0 / total as f64 };
+            self.update_job_progress(job_id, JobProgress { completed: done, total, failed, percent, eta_seconds: None });
+        })
+        .await?;
+        self.bus.log_stage(
+            job_id,
+            &book.id,
+            "translate",
+            "info",
+            "image_job",
+            format!(
+                "🖼️ Images done: {} translated, {} skipped, {} failed{}",
+                result.completed,
+                result.skipped,
+                result.failed,
+                if result.stopped { " (stopped)" } else { "" }
+            ),
+            None,
+        );
+        Ok(())
+    }
     /// Interactive Images on a book's output folder, then the recompile when
     /// `interactive_images_recompile_after` asks for it.
     async fn run_interactive_images_inline(
@@ -1426,6 +1483,7 @@ impl JobEngine {
             book,
             job_id,
             cancel,
+            data_dir: &self.data_dir,
         };
         let result = crate::interactive_images::run_book(&env, |done, total, failed| {
             let percent = if total == 0 { 100.0 } else { done as f64 * 100.0 / total as f64 };
@@ -1454,6 +1512,9 @@ impl JobEngine {
         }
         if result.errors.iter().any(|e| e == "no text model") {
             return Err(anyhow!("Interactive Images: no text model (set one, or the main translation model)"));
+        }
+        if let Some(e) = result.errors.iter().find(|e| e.starts_with("GIF mode")) {
+            return Err(anyhow!("Interactive Images: {e}"));
         }
         Ok(result)
     }
