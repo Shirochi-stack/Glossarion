@@ -905,7 +905,7 @@ pub fn editor_gender_status(entry: Option<&Value>, stored: &str, threshold: f64,
     } else if unresolved && viable.len() == 1 {
         format!("{}*", title(&viable[0]))
     } else {
-        title(if storage.is_empty() { &normalize_gender(stored) } else { &storage }.as_str())
+        if storage.is_empty() { title(&normalize_gender(stored)) } else { title(&storage) }
     };
     let mut stats = serde_json::Map::new();
     for (g, count, total, ratio) in rarity_stats(entry) {
