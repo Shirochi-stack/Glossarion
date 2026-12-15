@@ -948,6 +948,7 @@ def test_authza_account_auto_poll_is_credentialed_and_ttl_scoped(tmp_path, monke
     assert model_options.due_provider_catalog_for_model("authza4/glm-5.3") is None
 
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="authza3/glm-5.3",
         only_provider="authza:3",
         timeout=0.1,
@@ -979,6 +980,7 @@ def test_authza_catalog_cache_isolated_by_access_mode(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "glm_proxy", fake_authza)
 
     login_result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="authza/glm-login",
         only_provider="authza",
         timeout=0.1,
@@ -992,6 +994,7 @@ def test_authza_catalog_cache_isolated_by_access_mode(tmp_path, monkeypatch):
     assert "authza" not in model_options.get_last_successful_provider_models()
 
     general_result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="authza/glm-general",
         only_provider="authza",
         timeout=0.1,
@@ -1366,6 +1369,7 @@ def test_http_catalog_failure_reports_status_and_safe_response_detail(tmp_path, 
 
     monkeypatch.setattr(model_options, "_http_get_json", fake_get)
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="grok-3-mini",
         active_api_key="xai-secret-that-must-not-appear",
         timeout=0.1,
@@ -1395,6 +1399,7 @@ def test_a_corrected_key_polls_at_once_after_a_rejected_one(tmp_path, monkeypatc
 
     monkeypatch.setattr(model_options, "_http_get_json", fake_get)
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="gemini-3.8-flash", active_api_key="sk-ant-wrong", only_provider="gemini", timeout=0.1)
     assert result.statuses["gemini"].startswith("static fallback (HTTP 400")
     cache_text = (tmp_path / "model_catalog_cache.json").read_text(encoding="utf-8")
@@ -1403,6 +1408,7 @@ def test_a_corrected_key_polls_at_once_after_a_rejected_one(tmp_path, monkeypatc
     assert model_options.due_provider_catalog_for_model("gemini-3.8-flash", "sk-ant-wrong") is None
     assert model_options.due_provider_catalog_for_model("gemini-3.8-flash", "good-gemini-key") == "gemini"
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="gemini-3.8-flash", active_api_key="good-gemini-key", only_provider="gemini", timeout=0.1)
     assert result.provider_models["gemini"] == ["gemini-4-argon"] and sent == ["sk-ant-wrong", "good-gemini-key"]
     # after a success the TTL holds for every key again
@@ -1450,6 +1456,7 @@ def test_scoped_auto_poll_contacts_only_selected_provider_once_per_day(tmp_path,
     ) == "xai"
 
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="grok-3-mini",
         active_api_key="xai-secret",
         only_provider="xai",
@@ -1473,6 +1480,23 @@ def test_scoped_auto_poll_contacts_only_selected_provider_once_per_day(tmp_path,
     ) == "xai"
 
 
+
+def test_a_manual_poll_does_not_use_up_the_auto_poll_wait(tmp_path, monkeypatch):
+    # owner 2026-12-15: "manual poll shouldn't consume the auto poll cache"
+    _isolated_cache(tmp_path, monkeypatch)
+    now = 1_800_000_000.0
+    monkeypatch.setattr(model_options.time, "time", lambda: now)
+    monkeypatch.setattr(model_options, "_http_get_json", lambda url, headers, timeout: {"data": [{"id": "grok-current"}]})
+    poll = dict(active_model="grok-3-mini", active_api_key="xai-secret", only_provider="xai", timeout=0.1)
+
+    manual = model_options.refresh_provider_model_catalogs(**poll)
+    assert manual.provider_models["xai"] == ["grok-current"]
+    assert model_options.due_provider_catalog_for_model("grok-3-mini", "xai-secret") == "xai"
+
+    model_options.refresh_provider_model_catalogs(automatic=True, **poll)
+    assert model_options.due_provider_catalog_for_model("grok-3-mini", "xai-secret") is None
+
+
 def test_proxy_start_poll_ignores_failed_attempt_but_reuses_fresh_success(tmp_path, monkeypatch):
     _isolated_cache(tmp_path, monkeypatch)
     now = 1_800_000_000.0
@@ -1486,6 +1510,7 @@ def test_proxy_start_poll_ignores_failed_attempt_but_reuses_fresh_success(tmp_pa
         ),
     )
     model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="antigravity/gemini-3-flash",
         only_provider="antigravity",
         timeout=0.1,
@@ -1504,6 +1529,7 @@ def test_proxy_start_poll_ignores_failed_attempt_but_reuses_fresh_success(tmp_pa
         },
     )
     model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="antigravity/gemini-3-flash",
         only_provider="antigravity",
         timeout=0.1,
@@ -1544,7 +1570,7 @@ def test_arena_startup_respects_persisted_successful_cache(tmp_path, monkeypatch
     monkeypatch.setattr(autharena_proxy, "list_accounts", lambda: [{"slot": 0}])
     monkeypatch.setattr(autharena_proxy, "check_proxy_health", lambda: {"running": True})
     monkeypatch.setattr(autharena_proxy, "list_models", lambda **kwargs: [{"id": "test-model"}])
-    model_options.refresh_provider_model_catalogs(active_model="autharena/test-model", only_provider="autharena")
+    model_options.refresh_provider_model_catalogs(automatic=True, active_model="autharena/test-model", only_provider="autharena")
     # Discard process memory to exercise the on-disk cache used after restart.
     monkeypatch.setattr(model_options, "_MODEL_CATALOG_MEMORY_CACHE", None)
     monkeypatch.setattr(translator_gui, "provider_model_catalog_refresh_due", model_options.provider_model_catalog_refresh_due)
@@ -3307,10 +3333,13 @@ def test_manage_models_poll_explicitly_polls_selected_authnd_before_full_refresh
 
 
 @pytest.mark.parametrize(
-    "active_model",
-    ("or/openai/gpt-5", "authza/glm-5.3", "authza4/glm-5.2"),
+    ("active_model", "expected_provider"),
+    (("or/openai/gpt-5", "openrouter"), ("authza/glm-5.3", "authza"), ("authza4/glm-5.2", "authza:4"),
+     ("authchatgpt/", "authchatgpt")),
 )
-def test_manage_models_poll_uses_one_full_refresh_for_non_authnd_selection(active_model):
+def test_refresh_online_models_polls_the_typed_provider_first(active_model, expected_provider):
+    # owner 2026-12-15: "the refresh online models button always tries to poll everything at once,
+    # it doesn't check my current prefix typed in and poll it first"
     import translator_gui
 
     starts = []
@@ -3325,6 +3354,22 @@ def test_manage_models_poll_uses_one_full_refresh_for_non_authnd_selection(activ
         gui,
         show_feedback=True,
     )
+    assert gui._provider_model_catalog_full_refresh_pending is True
+    assert starts == [{"show_feedback": True, "only_provider": expected_provider}]
+
+
+def test_refresh_online_models_without_a_provider_is_one_full_sweep():
+    import translator_gui
+
+    starts = []
+    gui = SimpleNamespace(
+        config={},
+        model_combo=SimpleNamespace(currentText=lambda: ""),
+        _normalize_custom_prefix_routes=lambda _routes: [],
+        _start_provider_model_catalog_refresh=lambda **kwargs: starts.append(kwargs) or True,
+    )
+
+    assert translator_gui.TranslatorGUI._start_selected_provider_then_full_catalog_refresh(gui, show_feedback=True)
     assert not hasattr(gui, '_provider_model_catalog_full_refresh_pending')
     assert starts == [{"show_feedback": True}]
 
@@ -3725,6 +3770,7 @@ def test_local_openai_catalog_routes_poll_running_server(
     assert model_options.due_provider_catalog_for_model(model) == provider
 
     result = model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model=model, only_provider=provider, timeout=0.25,
     )
 
@@ -3842,6 +3888,7 @@ def test_desktop_antigravity_auto_poll_stays_due_until_a_successful_poll(tmp_pat
 
     monkeypatch.setattr(model_options, "_http_get_json", offline)
     model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="antigravity/", only_provider="antigravity", timeout=0.1,
     )
     assert model_options.due_provider_catalog_for_model(
@@ -3854,6 +3901,7 @@ def test_desktop_antigravity_auto_poll_stays_due_until_a_successful_poll(tmp_pat
         lambda url, headers, timeout: {"data": [{"id": "gemini-4-argon"}]},
     )
     model_options.refresh_provider_model_catalogs(
+        automatic=True,
         active_model="antigravity/", only_provider="antigravity", timeout=0.1,
     )
     assert model_options.due_provider_catalog_for_model(

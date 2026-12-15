@@ -1078,11 +1078,13 @@ class ModelCatalogService:
         # refresh reports Arena / OcAgy / OpenCode Zen as "unavailable in this build" instead of failing;
         # apply_refresh shows every excluded provider as EXCLUDED_STATUS.
         previous_models = list(self.snapshot.models)
+        # only an automatic poll starts the 24-hour auto-poll wait (a manual one never uses it up)
+        auto = {} if explicit else {"automatic": True}
         try:
             result = options.refresh_provider_model_catalogs(
                 active_model=creds["active_model"], active_api_key=creds["active_api_key"],
                 provider_keys=creds["provider_keys"], custom_routes=creds["custom_routes"],
-                timeout=timeout, only_provider=provider,
+                timeout=timeout, only_provider=provider, **auto,
             )
         except Exception as exc:  # ImportError included: a module this build does not bundle
             log.warning("catalog refresh failed: %s", exc)

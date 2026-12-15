@@ -1020,6 +1020,9 @@ def _empty_model_catalog_cache() -> dict:
         "last_successful": {},
         "attempts": {},
         "attempt_variants": {},
+        # provider -> {"at", "ok", "variant"} of its last AUTOMATIC poll: the 24-hour auto-poll wait
+        # counts from these only, so a manual poll never uses it up (owner 2026-12-15)
+        "auto_polls": {},
     }
 
 
@@ -1050,6 +1053,8 @@ def _load_model_catalog_cache(*, force_disk: bool = False) -> dict:
                 loaded["attempt_variants"] = {}
             if not isinstance(loaded.get("rejected_keys"), dict):
                 loaded["rejected_keys"] = {}
+            if not isinstance(loaded.get("auto_polls"), dict):
+                loaded["auto_polls"] = {}
         except (OSError, ValueError, TypeError):
             loaded = _empty_model_catalog_cache()
         _MODEL_CATALOG_MEMORY_CACHE = loaded
@@ -1846,47 +1851,32 @@ def provider_model_catalog_refresh_due(
 ) -> bool:
     """Return whether an automatic provider poll is due under the persisted TTL.
 
+    Only automatic polls count (``auto_polls``): a manual Refresh / Poll never uses up the
+    24-hour wait (owner 2026-12-15: "manual poll shouldn't consume the auto poll cache").
+
     ``successful_only`` is used when a previously unavailable local service has
     just become ready. In that case, an earlier failed attempt must not suppress
-    the first usable poll, while a successful catalog from the last 24 hours
+    the first usable poll, while a successful automatic poll from the last 24 hours
     should still be reused. Failed local-server polls have a shorter retry window.
     """
     provider = str(provider or "").strip()
     if not provider:
         return False
     cache = _load_model_catalog_cache()
-    attempts = cache.get("attempts", {})
-    attempt_variants = cache.get("attempt_variants", {})
-    providers = cache.get("providers", {})
-    last_successful = cache.get("last_successful", {})
-    expected_variant = _provider_catalog_variant(provider)
-    timestamps: List[float] = []
-    if not successful_only:
-        try:
-            if expected_variant is None or attempt_variants.get(provider) == expected_variant:
-                attempted_at = float(attempts.get(provider, 0) or 0)
-                if provider not in {"ollamapull", "ollama", "lmstudio", "local"} or (
-                    time.time() - attempted_at
-                    < min(max(0, int(max_age)), _OLLAMAPULL_OFFLINE_RETRY_SECONDS)
-                ):
-                    timestamps.append(attempted_at)
-        except (AttributeError, TypeError, ValueError):
-            pass
+    record = (cache.get("auto_polls", {}) or {}).get(provider) or {}
     try:
-        provider_record = providers.get(provider, {}) or {}
-        if _catalog_record_matches_variant(provider, provider_record):
-            timestamps.append(float(provider_record.get("fetched_at", 0) or 0))
+        if not isinstance(record, dict) or not _catalog_record_matches_variant(provider, record):
+            return True
+        polled_at = float(record.get("at", 0) or 0)
+        ok = bool(record.get("ok"))
     except (AttributeError, TypeError, ValueError):
-        pass
-    if successful_only:
-        try:
-            successful_record = last_successful.get(provider, {}) or {}
-            if _catalog_record_matches_variant(provider, successful_record):
-                timestamps.append(float(successful_record.get("fetched_at", 0) or 0))
-        except (AttributeError, TypeError, ValueError):
-            pass
-    last_attempt = max(timestamps or [0.0])
-    return (time.time() - last_attempt) >= max(0, int(max_age))
+        return True
+    if successful_only and not ok:
+        return True
+    window = max(0, int(max_age))
+    if not ok and provider in {"ollamapull", "ollama", "lmstudio", "local"}:
+        window = min(window, _OLLAMAPULL_OFFLINE_RETRY_SECONDS)
+    return (time.time() - polled_at) >= window
 
 
 def ollamapull_installed() -> bool:
@@ -2012,12 +2002,14 @@ def refresh_provider_model_catalogs(
     timeout: float = 8.0,
     max_workers: int = 6,
     only_provider: Optional[str] = None,
+    automatic: bool = False,
 ) -> ModelCatalogRefreshResult:
     """Fetch eligible provider catalogs and atomically update the local cache.
 
     The generic active key is sent only to the provider resolved from
     ``active_model``. Other providers are queried only when they are public or
-    have a provider-specific credential.
+    have a provider-specific credential. ``automatic``: an auto-poll, the only kind
+    that starts the 24-hour auto-poll wait (``auto_polls``).
     """
     active_provider = catalog_provider_for_model(active_model, custom_routes)
     only_provider = str(only_provider or "").strip() or None
@@ -2197,6 +2189,14 @@ def refresh_provider_model_catalogs(
             variant = _provider_catalog_variant(name)
             if variant is not None:
                 attempt_variants[name] = variant
+        if automatic:
+            auto_polls = cache.setdefault("auto_polls", {})
+            for name in attempted:
+                auto_record = {"at": now, "ok": name in successful}
+                variant = _provider_catalog_variant(name)
+                if variant is not None:
+                    auto_record["variant"] = variant
+                auto_polls[name] = auto_record
         cache["version"] = _MODEL_CATALOG_CACHE_VERSION
         cache["updated_at"] = now
         _write_model_catalog_cache(cache)
@@ -2235,6 +2235,7 @@ def refresh_ollamapull_model_catalog(*, timeout: float = 8.0) -> ModelCatalogRef
         active_model="ollamapull/",
         only_provider="ollamapull",
         timeout=timeout,
+        automatic=True,  # the app's own refresh, not a user's Poll
     )
 
 
