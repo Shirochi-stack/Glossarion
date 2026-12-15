@@ -4569,7 +4569,7 @@ impl Ctx<'_> {
             if clips.is_empty() {
                 self.set_status(&ch.key, "failed", &error);
             } else {
-                let entry = self.entry(ch, "failed", &original, clips.clone(), &error);
+                let entry = self.entry(ch, "failed", &original, clips.clone(), Vec::new(), &error);
                 self.set_entry(&ch.key, entry);
             }
             self.log("warn", format!("❌ {}: no image was generated; the chapter is unchanged", ch.key));
