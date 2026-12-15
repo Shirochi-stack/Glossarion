@@ -616,7 +616,11 @@ class WelcomeModelPage(QWidget):
                                        "started": False, "note": ""}
             self.select_route(route, "")
             self._advance_pending()
-            return None
+            if "signin" in self._pending:  # polling, or waiting for the sign-in
+                return None
+            # no catalog to poll: picked at once (the fallback)
+            current = self._model()
+            return current if current.lower().startswith(route) else None
         if pick:
             self._set_model(pick)
         else:
@@ -1009,8 +1013,7 @@ class WelcomeModelPage(QWidget):
         if field == "signin":
             if pick:
                 self._set_model(pick)
-            if self._sign_in_route == target:
-                self.select_route(target, pick or "")
+            self.select_route(target, pick or "")  # the route picked stays shown (also a Model field it misses)
         elif self.provider_combo.currentData() == target:
             self._set_field_models(self.key_model_combo, models, pick or "")
         # the note line only: _show_current_model would point the API key panel back at the Model field's provider
