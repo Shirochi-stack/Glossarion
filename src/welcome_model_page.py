@@ -22,6 +22,7 @@ prefix and that Model Manager lists them.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
@@ -838,20 +839,39 @@ class WelcomeModelPage(QWidget):
             pass
 
     def _mark_polled(self, combo: QComboBox) -> None:
+        """✓ marks on the box and its search popup. "Hide unpolled models" hides the unpolled ones, except in a box
+        with no polled model at all: it lists them rather than open empty (owner 2026-12-16, OpenAI's dropdown was
+        empty with no OpenAI model polled)."""
         if combo not in self._model_search_combos:
             return
         try:
             from multi_api_key_manager import MultiAPIKeyDialog
 
-            MultiAPIKeyDialog._apply_model_combo_poll_rows(combo, *MultiAPIKeyDialog._current_model_poll_state(self))
+            keys, icon, hide = MultiAPIKeyDialog._current_model_poll_state(self)
         except Exception:
-            pass
+            return
+        if hide and not self._polled([combo.itemText(i) for i in range(combo.count())]):
+            hide = False
+        update = getattr(getattr(combo, "_model_completer_proxy", None), "set_polled_state", None)
+        if callable(update):
+            update(keys, icon, hide)
+        try:
+            MultiAPIKeyDialog._apply_model_combo_poll_rows(combo, keys, icon, hide)
+        except Exception as exc:
+            logging.getLogger(__name__).debug("poll marks on a Connect model box: %s", exc)
 
     def _refresh_model_poll_markers(self) -> None:
         """Called by the main window after a catalog poll."""
-        from multi_api_key_manager import MultiAPIKeyDialog
-
-        MultiAPIKeyDialog._refresh_model_poll_markers(self)
+        live = []
+        for combo in list(self._model_search_combos):
+            try:
+                combo.count()
+            except RuntimeError:  # deleted
+                continue
+            live.append(combo)
+        self._model_search_combos = live
+        for combo in live:
+            self._mark_polled(combo)
 
     def _set_all_model_poll_borders_active(self, active: bool) -> None:
         """Called by the main window when a catalog poll ends (also one that failed)."""
