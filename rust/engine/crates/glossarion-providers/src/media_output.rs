@@ -168,13 +168,166 @@ pub fn video_body(req: &CompletionRequest, model: &str) -> Value {
     if prompt.is_empty() {
         prompt = "Generate a video".into();
     }
-    json!({
+    let mut body = json!({
         "model": model,
         "prompt": prompt,
         "duration": req.setting("nanogpt_video_duration", "NANOGPT_VIDEO_DURATION", "60s"),
         "aspect_ratio": req.setting("nanogpt_video_aspect_ratio", "NANOGPT_VIDEO_ASPECT_RATIO", "16:9"),
         "resolution": clamp_video_resolution(&req.setting("nanogpt_video_resolution", "NANOGPT_VIDEO_RESOLUTION", "720p")),
-    })
+    });
+    // a GIF client's (`_force_video_output_mode`) reference picture is the clip's first frame
+    if flag(req, "force_video_output_mode") {
+        if let Some(first) = req.images.first() {
+            body["imageDataUrl"] = json!(first.data_uri());
+        }
+    }
+    // a source video (`NANOGPT_SOURCE_VIDEO_PATH`): its length / size, and the file itself up to 15 MB
+    let source = req.setting("nanogpt_source_video_path", "", "");
+    if !source.is_empty() && Path::new(&source).is_file() {
+        let path = Path::new(&source);
+        let precomputed: Option<serde_json::Map<String, Value>> = req
+            .provider_settings
+            .get("nanogpt_source_video_meta")
+            .and_then(|s| serde_json::from_str(s).ok())
+            .filter(|m: &serde_json::Map<String, Value>| !m.is_empty());
+        let meta = sane_video_metadata(precomputed.unwrap_or_else(|| mp4_video_metadata(path)));
+        for (k, v) in meta {
+            body[k] = v;
+        }
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+        if size <= MAX_VIDEO_DATA_SIZE {
+            if let Ok(bytes) = std::fs::read(path) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                body["videoDataUrl"] = json!(format!("data:{};base64,{b64}", video_mime_for(path)));
+            }
+        }
+    }
+    body
+}
+
+/// `MAX_VIDEO_DATA_SIZE`: a source video up to this size goes inline as `videoDataUrl`.
+pub const MAX_VIDEO_DATA_SIZE: u64 = 15 * 1024 * 1024;
+
+/// `mimetypes.guess_type` of a video file (default `video/mp4`).
+pub fn video_mime_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("mov") => "video/quicktime",
+        Some("avi") => "video/avi",
+        Some("mkv") => "video/x-matroska",
+        Some("webm") => "video/webm",
+        _ => "video/mp4",
+    }
+}
+
+/// `_send_nanogpt_video`'s sanity checks: a duration outside (0, 86400] s or a side over 16384 px
+/// is dropped.
+pub fn sane_video_metadata(mut meta: serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    if let Some(d) = meta.get("videoDuration").and_then(|v| v.as_str()).map(str::to_string) {
+        match d.trim().parse::<f64>() {
+            Ok(f) if f > 0.0 && f <= 86_400.0 => {}
+            _ => {
+                meta.remove("videoDuration");
+            }
+        }
+    }
+    if let Some(r) = meta.get("videoResolution").and_then(|v| v.as_str()).map(str::to_string) {
+        let ok = r
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse::<u64>().ok()?, h.parse::<u64>().ok()?)))
+            .is_some_and(|(w, h)| w <= 16_384 && h <= 16_384);
+        if !ok {
+            meta.remove("videoResolution");
+        }
+    }
+    meta
+}
+
+/// Python's `round(x)` (halves to the even number) as a whole number.
+fn round_half_even(x: f64) -> i64 {
+    let floor = x.floor();
+    let diff = x - floor;
+    if (diff - 0.5).abs() < f64::EPSILON {
+        if (floor as i64) % 2 == 0 {
+            floor as i64
+        } else {
+            floor as i64 + 1
+        }
+    } else {
+        x.round() as i64
+    }
+}
+
+/// `_probe_video_metadata`'s fallback: the MP4 box walk (the top-level `moov`, then its `mvhd`
+/// duration / timescale and its first `tkhd` size). Empty when the file is no MP4 / QuickTime file.
+pub fn mp4_video_metadata(path: &Path) -> serde_json::Map<String, Value> {
+    let mut meta = serde_json::Map::new();
+    let Ok(moov) = find_moov(path) else { return meta };
+    let Some(moov) = moov else { return meta };
+    let be32 = |b: &[u8], at: usize| -> Option<u32> { b.get(at..at + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]])) };
+    let find = |needle: &[u8]| moov.windows(4).position(|w| w == needle);
+    if let Some(idx) = find(b"mvhd") {
+        let parsed = match moov.get(idx + 4) {
+            Some(0) => be32(&moov, idx + 16).zip(be32(&moov, idx + 20).map(u64::from)),
+            Some(_) => be32(&moov, idx + 24).zip(
+                moov.get(idx + 28..idx + 36).map(|s| u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])),
+            ),
+            None => None,
+        };
+        if let Some((timescale, dur)) = parsed {
+            if timescale > 0 {
+                meta.insert("videoDuration".into(), json!(round_half_even(dur as f64 / timescale as f64).to_string()));
+            }
+        }
+    }
+    if let Some(idx) = find(b"tkhd") {
+        let (wi, hi) = if moov.get(idx + 4) == Some(&0) { (idx + 76, idx + 80) } else { (idx + 88, idx + 92) };
+        if let (Some(w), Some(h)) = (be32(&moov, wi), be32(&moov, hi)) {
+            let (w, h) = (w >> 16, h >> 16);
+            if w > 0 && h > 0 {
+                meta.insert("videoResolution".into(), json!(format!("{w}x{h}")));
+            }
+        }
+    }
+    meta
+}
+
+fn find_moov(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let file_size = f.seek(SeekFrom::End(0))?;
+    let mut pos = 0u64;
+    while pos < file_size {
+        f.seek(SeekFrom::Start(pos))?;
+        let mut header = [0u8; 8];
+        if f.read_exact(&mut header).is_err() {
+            break;
+        }
+        let mut size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+        if size == 1 {
+            let mut ext = [0u8; 8];
+            if f.read_exact(&mut ext).is_err() {
+                break;
+            }
+            size = u64::from_be_bytes(ext);
+        } else if size == 0 {
+            size = file_size - pos;
+        }
+        if size < 8 {
+            break;
+        }
+        if &header[4..8] == b"moov" {
+            let payload = size - 8;
+            if payload > 50 * 1024 * 1024 {
+                break;
+            }
+            f.seek(SeekFrom::Start(pos + 8))?;
+            let mut buf = Vec::new();
+            f.take(payload).read_to_end(&mut buf)?;
+            return Ok(Some(buf));
+        }
+        pos = pos.saturating_add(size);
+    }
+    Ok(None)
 }
 
 fn status(cb: Option<&StreamCallback>, text: String) {
@@ -553,6 +706,60 @@ mod tests {
         assert_eq!(image_prompt(&r), "draw");
         assert_eq!(nanogpt_host("https://nano-gpt.com/api/v1"), "https://nano-gpt.com");
         assert_eq!(nanogpt_host("https://nano-gpt.com/api/subscription/v1/"), "https://nano-gpt.com");
+    }
+
+    /// A minimal MP4: `ftyp`, then `moov` with a version-0 `mvhd` (timescale 1000, 5500 units) and a
+    /// version-0 `tkhd` of 1280x720.
+    fn tiny_mp4() -> Vec<u8> {
+        let mut mvhd = vec![0u8; 100];
+        mvhd[0..4].copy_from_slice(b"mvhd");
+        mvhd[16..20].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[20..24].copy_from_slice(&5500u32.to_be_bytes());
+        let mut tkhd = vec![0u8; 84];
+        tkhd[0..4].copy_from_slice(b"tkhd");
+        tkhd[76..80].copy_from_slice(&(1280u32 << 16).to_be_bytes());
+        tkhd[80..84].copy_from_slice(&(720u32 << 16).to_be_bytes());
+        let mut body = Vec::new();
+        body.extend_from_slice(&((mvhd.len() + 4) as u32).to_be_bytes());
+        body.extend_from_slice(&mvhd);
+        body.extend_from_slice(&((tkhd.len() + 4) as u32).to_be_bytes());
+        body.extend_from_slice(&tkhd);
+        let mut file = Vec::new();
+        file.extend_from_slice(&16u32.to_be_bytes());
+        file.extend_from_slice(b"ftypisom\0\0\0\0");
+        file.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+        file.extend_from_slice(b"moov");
+        file.extend_from_slice(&body);
+        file
+    }
+
+    #[test]
+    fn source_videos_and_reference_frames_go_into_the_video_body() {
+        let path = std::env::temp_dir().join(format!("glossarion_mp4_{:08x}.mp4", rand::random::<u32>()));
+        std::fs::write(&path, tiny_mp4()).unwrap();
+        let meta = mp4_video_metadata(&path);
+        // 5.5 s rounds to the even 6 (Python round)
+        assert_eq!(meta["videoDuration"], "6");
+        assert_eq!(meta["videoResolution"], "1280x720");
+        let mut r = req(&[("nanogpt_source_video_path", path.to_str().unwrap())]);
+        r.images.push(ImageAttachment { mime: "image/png".into(), data_b64: "AAA".into() });
+        let v = video_body(&r, "kling");
+        assert_eq!(v["videoDuration"], "6");
+        assert_eq!(v["videoResolution"], "1280x720");
+        assert!(v["videoDataUrl"].as_str().unwrap().starts_with("data:video/mp4;base64,"));
+        assert!(v.get("imageDataUrl").is_none(), "only a GIF client sends its reference picture");
+        // ffmpeg's numbers win over the box walk; nonsense is dropped
+        r.provider_settings.insert("nanogpt_source_video_meta".into(), r#"{"videoDuration":"0","videoResolution":"640x360"}"#.into());
+        r.provider_settings.insert("force_video_output_mode".into(), "1".into());
+        let v = video_body(&r, "kling");
+        assert!(v.get("videoDuration").is_none());
+        assert_eq!(v["videoResolution"], "640x360");
+        assert_eq!(v["imageDataUrl"], "data:image/png;base64,AAA");
+        let _ = std::fs::remove_file(&path);
+        assert!(mp4_video_metadata(Path::new("no/such/file.mp4")).is_empty());
+        assert_eq!(video_mime_for(Path::new("a.MOV")), "video/quicktime");
+        assert_eq!(round_half_even(2.5), 2);
+        assert_eq!(round_half_even(3.5), 4);
     }
 
     #[test]

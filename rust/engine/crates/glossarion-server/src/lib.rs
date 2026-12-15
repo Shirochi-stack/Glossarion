@@ -1790,6 +1790,53 @@ async fn import_library(
         }
     }
 
+    // Picture and video files (single image / .mp4 input, PySide6's image job): one file is a book of
+    // its own; several picked together are one book named after their folder, as PySide6 runs them
+    // into one combined output folder (with an `images/` subfolder for covers and skipped pictures).
+    let (media_paths, all_paths): (Vec<String>, Vec<String>) = all_paths.into_iter().partition(|p| {
+        let p = Path::new(p);
+        p.is_file() && glossarion_translator::image_job::is_media_path(p)
+    });
+    let media_files: Vec<std::path::PathBuf> = media_paths.iter().map(std::path::PathBuf::from).collect();
+    if let Some(plan) = glossarion_translator::image_job::plan_import(&media_files) {
+        let source = plan.source.to_string_lossy().into_owned();
+        if let Ok(Some(existing)) = st.db.get_book(&source) {
+            selected_path = Some(existing.source_path);
+            skipped.extend(media_paths.iter().cloned());
+        } else {
+            let book_id = Uuid::new_v4().to_string();
+            let out_folder = extras::output_folder_for(&st, &plan.folder_basis);
+            let record = BookRecord {
+                id: book_id.clone(),
+                title: plan.title.clone(),
+                translated_title: None,
+                author: String::new(),
+                source_path: source.clone(),
+                output_folder: out_folder.to_string_lossy().to_string(),
+                cover_href: None,
+                accent: "#10b981".into(),
+                total_chapters: plan.files.len() as i64,
+                completed_chapters: 0,
+                status: "ready".into(),
+                created_at: now,
+                updated_at: now,
+            };
+            match st.db.upsert_book(&record) {
+                Ok(_) => {
+                    let _ = std::fs::create_dir_all(&out_folder);
+                    if plan.files.len() > 1 {
+                        let _ = std::fs::create_dir_all(out_folder.join("images"));
+                    }
+                    for row in glossarion_translator::image_job::chapter_rows(&book_id, &plan.files) {
+                        let _ = st.progress.upsert_chapter(&row);
+                    }
+                    selected_path = Some(source);
+                    imported.extend(media_paths.iter().cloned());
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+    }
     for raw_path in all_paths {
         let mut raw_path = raw_path;
         // HTML files, HTML / image ZIP archives and CBZ are wrapped into an EPUB first (as Glossarion

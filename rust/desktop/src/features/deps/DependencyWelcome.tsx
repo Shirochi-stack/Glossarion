@@ -7,6 +7,9 @@
 // The PyTorch row (off by default) carries the CPU / GPU choice. The same choice picks the ONNX Runtime
 // build the Manga row downloads (CPU, CUDA on Windows / Linux x64, CoreML on macOS), so it is saved
 // (engine deps/compute.json) before the Manga download starts.
+//
+// The ffmpeg row (off by default): the pinned static ffmpeg build (engine ffmpeg_deps.rs), used for the
+// Interactive Images GIF mode and the length / size of video inputs. Never part of the app download.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { create } from "zustand";
 import { HardDrive, X } from "lucide-react";
@@ -25,8 +28,8 @@ export function formatSize(bytes: number): string {
   return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
 }
 
-type Choice = { tokenizer: boolean; manga: boolean; torch: boolean };
-const DEFAULTS: Choice = { tokenizer: true, manga: false, torch: false };
+type Choice = { tokenizer: boolean; manga: boolean; torch: boolean; ffmpeg: boolean };
+const DEFAULTS: Choice = { tokenizer: true, manga: false, torch: false, ffmpeg: false };
 
 function Row({ title, size, note, checked, onChange, disabled, status, pct, children }: {
   title: string; size: string; note: string; checked: boolean; onChange: (v: boolean) => void;
@@ -132,7 +135,14 @@ export function DependencyWelcome() {
   const tp = torch?.progress;
   const torchRunning = !!tp?.running;
 
-  const running = tokRunning || mangaRunning || torchRunning;
+  // ffmpeg: one pinned build per platform (none for some, e.g. Windows on Arm)
+  const ffmpeg = data?.ffmpeg;
+  const ffmpegSupported = !!ffmpeg?.supported;
+  const ffmpegInstalled = !!ffmpeg?.installed;
+  const fp = ffmpeg?.progress;
+  const ffmpegRunning = !!fp?.running;
+
+  const running = tokRunning || mangaRunning || torchRunning || ffmpegRunning;
   useEffect(() => {
     if (!open || !started || !running) return;
     const t = setInterval(() => { void load().catch(() => undefined); }, 700);
@@ -153,7 +163,7 @@ export function DependencyWelcome() {
   };
 
   const skip = async () => {
-    await persist({ tokenizer: false, manga: false, torch: false, skipped: true });
+    await persist({ tokenizer: false, manga: false, torch: false, ffmpeg: false, skipped: true });
     close();
   };
 
@@ -173,6 +183,10 @@ export function DependencyWelcome() {
         setData(await api.downloadTorch(device));
         any = true;
       }
+      if (choice.ffmpeg && ffmpegSupported && !ffmpegInstalled) {
+        setData(await api.downloadFfmpeg());
+        any = true;
+      }
       if (choice.manga && !mangaInstalled && mangaSupported) {
         setManga(await api.downloadMangaDeps());
         any = true;
@@ -189,6 +203,13 @@ export function DependencyWelcome() {
     ? Math.min(100, Math.round((tokDone / tokBytes) * 100)) : null;
   const mangaPct = progressPct(mp, started, mangaInstalled);
   const torchPct = progressPct(tp, started, torchInstalled);
+  const ffmpegPct = progressPct(fp, started, ffmpegInstalled);
+  const ffmpegStatus = ffmpeg && !ffmpeg.supported
+    ? ffmpeg.note
+    : ffmpegInstalled ? `Installed (ffmpeg ${ffmpeg?.version})`
+    : started && fp && !fp.running && fp.error ? `Failed: ${fp.error}`
+    : started && fp?.running && fp.phase && fp.phase !== "downloading" ? `${fp.phase[0].toUpperCase()}${fp.phase.slice(1)}...`
+    : undefined;
 
   const tokStatus = tokInstalled ? "Installed" : started && tokError ? `Failed: ${tokError}` : undefined;
   const mangaStatus = !mangaSupported
@@ -276,6 +297,16 @@ export function DependencyWelcome() {
             {sizeLine && <p className="mt-1 text-[11px] text-muted">{sizeLine}</p>}
             {noNvidia && <p className="mt-1 text-[11px] text-fg/80">No NVIDIA driver found: GPU builds will fall back to the CPU here.</p>}
           </Row>
+          <Row
+            title="ffmpeg"
+            size={ffmpegInstalled || !ffmpeg?.supported ? "" : `${formatSize(ffmpeg.size)} download, ${formatSize(ffmpeg.unpacked_bytes)} on disk`}
+            note={ffmpeg?.supported ? ffmpeg.note : "Video tool for Interactive Images GIFs and video inputs."}
+            checked={ffmpegInstalled || choice.ffmpeg}
+            disabled={ffmpegInstalled || !ffmpegSupported || started}
+            onChange={(v) => setChoice((c) => ({ ...c, ffmpeg: v }))}
+            status={ffmpegStatus}
+            pct={ffmpegPct}
+          />
         </ul>
 
         {data && <p className="mt-1 break-all text-[11px] text-muted">Saved in {data.deps_dir}</p>}
@@ -292,6 +323,7 @@ export function DependencyWelcome() {
                     void api.cancelRuntimeDeps();
                     if (mangaRunning) void api.cancelMangaDeps();
                     if (torchRunning) void api.cancelTorch();
+                    if (ffmpegRunning) void api.cancelFfmpeg();
                   }}
                   className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
                 >
