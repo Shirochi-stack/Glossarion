@@ -1,0 +1,47 @@
+const clientStickyMap = new Map<string, string>();
+const roundRobinLastEmail = new Map<string, string>();
+export function getAccounts() { return accounts; }
+
+export async function getAccountByEmail(email: string): Promise<AntigravityAccount | null> {
+  const normalized = (email || "").trim().toLowerCase();
+  if (!normalized) return null;
+  const account = accounts.find(a => a.email.toLowerCase() === normalized);
+  if (!account || !account.refreshToken || account.challenge) return null;
+  return await ensureAccountReady(account);
+}
+export function selectRoundRobinCandidate<T extends { email: string }>(candidates: T[], rotationKey: string): T | null {
+  if (candidates.length === 0) return null;
+
+  const lastEmail = roundRobinLastEmail.get(rotationKey);
+  const lastIndex = lastEmail ? candidates.findIndex(candidate => candidate.email === lastEmail) : -1;
+  const selected = candidates[(lastIndex + 1) % candidates.length];
+  roundRobinLastEmail.set(rotationKey, selected.email);
+  return selected;
+}
+
+export async function getBestAccount(pool?: 'cli' | 'sandbox', model?: string, clientId?: string, excludeEmails: string[] = [], skipRescue: boolean = false, forceRoundRobin: boolean = false): Promise<AntigravityAccount | null> {
+    if (candidates.length === 0) return null;
+
+    if (forceRoundRobin) {
+      const selected = selectRoundRobinCandidate(candidates, `${pool}|${family}`);
+      return selected ? await ensureAccountReady(selected) : null;
+    }
+    
+    if (clientId && excludeEmails.length === 0) {
+    }
+}
+        account.modelScores = {};
+        account.capabilities = {};
+        account.history = [];
+      delete (account as any).authError;
+      await saveAccounts(accounts);
+    } catch (e) {
+      // Glossarion: Google refused the refresh token (expired or revoked), so only a new sign-in helps.
+      const authMessage = String((e as any)?.message || e || "");
+      if (/invalid_grant|expired or revoked/i.test(authMessage)) {
+        console.log(`[Auth] Google sign-in expired or was revoked for ${account.email}: sign in again.`);
+        (account as any).authError = { reason: "invalid_grant", message: authMessage.slice(0, 500), detectedAt: Date.now() };
+      }
+      account.healthScore = Math.max(0, account.healthScore - 20);
+    }
+  if (existing) { delete (existing as any).authError; Object.assign(existing, account); }

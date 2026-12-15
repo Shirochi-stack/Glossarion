@@ -7,9 +7,11 @@
 //! clamps, the Google sign-in through the proxy's `/oauth/start`, the stored-account summary and
 //! sign-out. Chat itself is the OpenAI adapter pointed at the proxy.
 //!
-//! Not ported: the JavaScript patches `antigravity_proxy.py` applies to the downloaded proxy
-//! (finish-reason mapping, forced-account headers, encrypted account storage, login-expired
-//! errors). Only the client-version patch is applied, so account forcing relies on the proxy.
+//! The downloaded proxy gets the same source patches as in Glossarion
+//! ([`crate::antigravity_patches`]: finish-reason mapping, prompt blocks, account reset, forced
+//! accounts, the selected-account header, automatic rotation, verbose access-denied errors, no
+//! proxy-side timeout, expired sign-ins), and a cached runtime from an older patch set is patched
+//! in place. Not applied: the encrypted account file (see that module).
 
 use crate::adapter::{
     build_adapter, shared_auth_client, CompletionRequest, CompletionResponse, ModelEntry,
@@ -24,7 +26,6 @@ use crate::managed_runtime::{
 use crate::manifest::ProviderManifest;
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -200,34 +201,23 @@ pub fn status(manifest: &ProviderManifest) -> (bool, Option<String>) {
 // Runtime
 // ---------------------------------------------------------------------------
 
-fn parse_semver(value: &str) -> (u32, u32, u32) {
-    let mut parts = value
-        .trim()
-        .trim_start_matches('v')
-        .split('.')
-        .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
-    let mut next = || parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
-    (next(), next(), next())
-}
+use crate::antigravity_patches::{
+    apply_behaviour_patches, cached_runtime_needs_patch, patch_cached_runtime, patch_client_version,
+    patch_package_json, runtime_has_fork_features, runtime_metadata, write_metadata,
+    PROXY_DEFAULT_VERSION,
+};
 
-/// Set `ANTIGRAVITY_VERSION` in the proxy's `src/utils/headers.ts` (never downgrading it).
-fn patch_client_version(runtime_dir: &Path, version: &str) -> Result<bool> {
-    let headers_path = runtime_dir.join("src").join("utils").join("headers.ts");
-    let Ok(content) = std::fs::read_to_string(&headers_path) else {
-        return Ok(false);
-    };
-    let re = Regex::new(r#"const\s+ANTIGRAVITY_VERSION\s*=\s*["']([^"']+)["'];"#)?;
-    let Some(found) = re.captures(&content) else {
-        return Ok(false);
-    };
-    let current = found.get(1).map(|m| m.as_str()).unwrap_or("");
-    if parse_semver(current) >= parse_semver(version) {
-        return Ok(true);
+/// The release version of a revision: the pinned one's is known, another's is its package.json.
+fn release_version(revision: &str, root: &Path) -> String {
+    if revision == PROXY_DEFAULT_REVISION {
+        return PROXY_DEFAULT_VERSION.to_string();
     }
-    let replacement = format!("const ANTIGRAVITY_VERSION = \"{version}\";");
-    let updated = re.replacen(&content, 1, replacement.as_str()).to_string();
-    std::fs::write(&headers_path, updated)?;
-    Ok(true)
+    std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+        .filter(|v| crate::antigravity_patches::parse_semver(v) != (0, 0, 0))
+        .unwrap_or_else(|| PROXY_DEFAULT_VERSION.to_string())
 }
 
 fn client_version() -> String {
@@ -277,14 +267,25 @@ async fn download_runtime(revision: &str, runtime_dir: &Path, log: &LogFn) -> Re
     let result = (|| -> Result<()> {
         let root = find_archive_root(&staging, "src/server.ts")
             .ok_or_else(|| anyhow!("The downloaded proxy archive has no src/server.ts"))?;
+        // `_download_proxy_runtime`: package.json, the client version, then every source patch.
+        let version = release_version(revision, &root);
+        patch_package_json(&root, &version)?;
         if !patch_client_version(&root, &client_version())? {
-            bail!("The downloaded proxy archive did not contain ANTIGRAVITY_VERSION");
+            bail!("Downloaded proxy archive did not contain ANTIGRAVITY_VERSION");
         }
-        std::fs::write(
-            root.join(".glossarion-runtime.json"),
-            format!(
-                "{{\"revision\": \"{revision}\", \"client_version\": \"{}\"}}\n",
-                client_version()
+        if !runtime_has_fork_features(&root) {
+            bail!("Downloaded proxy archive lacks the fork's native model routing");
+        }
+        if !apply_behaviour_patches(&root)? {
+            log("Antigravity: could not patch the proxy to report expired Google sign-ins; reading its errors instead.");
+        }
+        write_metadata(
+            &root,
+            &runtime_metadata(
+                &format!("main-{}", &revision[..12]),
+                &version,
+                &client_version(),
+                &url,
             ),
         )?;
         install_runtime_dir(&root, runtime_dir)
@@ -302,17 +303,32 @@ async fn ensure_runtime(manifest: &ProviderManifest, log: &LogFn) -> Result<Path
         .unwrap_or_else(|| PROXY_DEFAULT_REVISION.to_string());
     let dir = root.join(safe_segment(&format!("main-{}", &revision[..12])));
     if runtime_ready(&dir) {
+        // A runtime patched by an older build gets this build's patches (`_patch_cached_runtime`).
+        if cached_runtime_needs_patch(&dir, &client_version()) {
+            repatch(&dir, log);
+        }
         return Ok(dir);
     }
     match download_runtime(&revision, &dir, log).await {
         Ok(()) => Ok(dir),
         Err(err) => match latest_existing_runtime(&root) {
             Some(cached) => {
+                if cached_runtime_needs_patch(&cached, &client_version()) {
+                    repatch(&cached, log);
+                }
                 log(&format!("Antigravity: update failed, using the cached proxy ({err})"));
                 Ok(cached)
             }
             None => Err(err.context("Could not install the Antigravity proxy")),
         },
+    }
+}
+
+fn repatch(dir: &Path, log: &LogFn) {
+    match patch_cached_runtime(dir, PROXY_DEFAULT_VERSION, &client_version()) {
+        Ok(true) => log("Antigravity: patched cached proxy runtime in place."),
+        Ok(false) => tracing::debug!("Antigravity: cached proxy runtime left unpatched"),
+        Err(error) => tracing::debug!("Could not patch cached Antigravity proxy runtime: {error}"),
     }
 }
 
