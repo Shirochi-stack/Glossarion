@@ -487,6 +487,8 @@ export interface ReviewState {
   tokens: number | null;
   default_system_prompt: string;
   default_final_prompt: string;
+  /** The built-in review prompt profiles (Default, On-device) with their shipped texts. */
+  builtin_profiles?: { name: string; system: string; final: string }[];
   backup?: string | null;
 }
 
