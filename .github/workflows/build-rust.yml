@@ -177,6 +177,33 @@ jobs:
       - name: Engine tests
         run: cargo test --manifest-path rust/engine/Cargo.toml --workspace
 
+      # The Hayai OCR decoder (empty past-key-value first step, KV cache, tokenizer) on a real crop, checked
+      # against PySide6's hayai_ocr.py output for the same image. ONNX Runtime and the model files download
+      # here for this test only, with the app's pinned size + SHA-256; nothing goes into a build.
+      - name: Hayai OCR on a real crop (downloaded ONNX Runtime and model)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/hayai-test"
+          mkdir -p "$dir"
+          fetch() { # url file size sha256
+            curl -fsSL --retry 5 --retry-delay 10 -o "$dir/$2" "$1"
+            [ "$(stat -c %s "$dir/$2")" = "$3" ] || { echo "::error::$2 is not $3 bytes"; exit 1; }
+            echo "$4  $dir/$2" | sha256sum -c -
+          }
+          fetch https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz \
+            onnxruntime-linux-x64-1.22.0.tgz 7798730 8344d55f93d5bc5021ce342db50f62079daf39aaafb5d311a451846228be49b3
+          tar -xzf "$dir/onnxruntime-linux-x64-1.22.0.tgz" -C "$dir"
+          hf=https://huggingface.co/bixii/hayai-ocr-v2.5-nova-onnx/resolve/23653e3c09c6e07b9172668cf7fa238f6411ab14
+          fetch "$hf/hayai-ocr-vision.onnx" hayai-ocr-vision.onnx 343538300 379ec20e7d5b134e6bd0e7c5cf0a4e705318129bfb710e25e69c6ca027b84021
+          fetch "$hf/hayai-ocr-decoder.onnx" hayai-ocr-decoder.onnx 255717567 23342ad16efee65486347b7ac15c98d5f78412eb4c4bee3236d03d8478cb0e20
+          fetch "$hf/hayai-ocr-tokenizer.json" hayai-ocr-tokenizer.json 1247253 f8a0a909c628a684fe463094614e236a8b1d3609e7770f77e7beafaf1056bf13
+          export GLOSSARION_TEST_ORT_LIB="$dir/onnxruntime-linux-x64-1.22.0/lib/libonnxruntime.so.1.22.0"
+          export GLOSSARION_TEST_MANGA_MODELS="$dir"
+          cargo test --manifest-path rust/engine/Cargo.toml -p glossarion-translator --lib \
+            hayai_reads_a_real_crop_like_pyside6 -- --ignored 2>&1 | tee "$dir/test.log"
+          grep -q "test result: ok. 1 passed" "$dir/test.log" || { echo "::error::the Hayai OCR test did not run"; exit 1; }
+          rm -rf "$dir"
+
       - name: npm ci
         working-directory: rust/desktop
         run: npm ci --no-audit --no-fund
