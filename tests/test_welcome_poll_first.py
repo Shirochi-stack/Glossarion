@@ -31,8 +31,9 @@ class Owner(types.SimpleNamespace):
         return True
 
 
-def _page(monkeypatch, polled=(), **owner_attrs):
+def _page(monkeypatch, polled=(), hide_unpolled=False, **owner_attrs):
     import multi_api_key_manager
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication, QComboBox
 
     from welcome_model_page import WelcomeModelPage
@@ -40,7 +41,7 @@ def _page(monkeypatch, polled=(), **owner_attrs):
     QApplication.instance() or QApplication([])
     state = {"polled": {m.casefold() for m in polled}}
     monkeypatch.setattr(multi_api_key_manager.MultiAPIKeyDialog, "_current_model_poll_state",
-                        staticmethod(lambda owner: (set(state["polled"]), None, False)))
+                        staticmethod(lambda owner: (set(state["polled"]), QIcon(), hide_unpolled)))
     combo = QComboBox()
     combo.setEditable(True)
     combo.addItems(MODELS)
@@ -153,5 +154,25 @@ def test_the_api_key_box_lists_only_the_provider_and_polls_once_a_key_is_typed(m
         state["polled"] = {"gpt-5.6-luna"}
         page._refresh_model_catalog_choices()
         assert page.key_model_combo.currentText() == "gpt-5.6-luna"
+    finally:
+        _close(page, combo)
+
+def test_hide_unpolled_never_leaves_a_provider_s_dropdown_empty(monkeypatch):
+    # owner 2026-12-16: "the dropdown here is broken" - "Hide unpolled models" on and no OpenAI model polled: the
+    # OpenAI box opened empty. A box with no polled model lists its unpolled ones; one with polled models hides the rest.
+    page, owner, combo, state = _page(monkeypatch, hide_unpolled=True)
+    try:
+        index = page.provider_combo.findData("openai")
+        if index < 0:
+            pytest.skip("no OpenAI models in this catalog")
+        page.provider_combo.setCurrentIndex(index)
+        box = page.key_model_combo
+        openai = page._provider_models["openai"]
+        assert box._model_completer_proxy.stringList() == sorted(openai, key=str.lower)
+        assert not any(box.view().isRowHidden(i) for i in range(box.count()))
+        state["polled"] = {"gpt-5.6-luna"}
+        page._refresh_model_catalog_choices()
+        assert box._model_completer_proxy.stringList() == ["gpt-5.6-luna"]
+        assert [box.itemText(i) for i in range(box.count()) if not box.view().isRowHidden(i)] == ["gpt-5.6-luna"]
     finally:
         _close(page, combo)
