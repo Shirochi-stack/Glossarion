@@ -505,17 +505,74 @@ const RAPID_MIN_SCORE: f32 = 0.5;
 /// `_RAPIDOCR_REREAD_SCORE`: with two readers, lines the first reads below this are read again.
 const RAPID_REREAD_SCORE: f32 = 0.9;
 
+/// How a RapidOCR engine detects lines and feeds its models.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RapidParams {
+    /// `det_limit_side_len` and whether it is a minimum (`limit_type` min) or a maximum.
+    limit_side: f64,
+    limit_min: bool,
+    mean: [f32; 3],
+    std: [f32; 3],
+    thresh: f32,
+    box_thresh: f32,
+    unclip_ratio: f32,
+    /// `use_dilation`: the binary map dilated with a 2 x 2 kernel.
+    dilation: bool,
+    /// Channels in B, G, R order (the PP-OCR models get PySide6's BGR image); else as R, G, B.
+    bgr: bool,
+    /// rapidocr's own page handling (max side 2000, min side 30, letterbox, top-to-bottom line order).
+    builtin: bool,
+}
+
+/// `_PPOCR_ENGINE_KWARGS`: the PP-OCRv6 manga detector, on the BGR image.
+const PPOCR_PARAMS: RapidParams = RapidParams {
+    limit_side: DET_LIMIT_SIDE,
+    limit_min: false,
+    mean: DET_MEAN,
+    std: DET_STD,
+    thresh: DET_THRESH,
+    box_thresh: DET_BOX_THRESH,
+    unclip_ratio: DET_UNCLIP_RATIO,
+    dilation: false,
+    bgr: true,
+    builtin: false,
+};
+
+/// `RapidOCR()` with rapidocr_onnxruntime 1.4's config.yaml. PySide6 hands it the RGB image
+/// (`cv2.cvtColor(image, cv2.COLOR_BGR2RGB)`), so the models see R, G, B in that order.
+const BUILTIN_PARAMS: RapidParams = RapidParams {
+    limit_side: 736.0,
+    limit_min: true,
+    mean: [0.5, 0.5, 0.5],
+    std: [0.5, 0.5, 0.5],
+    thresh: 0.3,
+    box_thresh: 0.5,
+    unclip_ratio: 1.6,
+    dilation: true,
+    bgr: false,
+    builtin: true,
+};
+/// config.yaml Global: `max_side_len`, `min_side_len`, `min_height`, `width_height_ratio`.
+const BUILTIN_MAX_SIDE: u32 = 2000;
+const BUILTIN_MIN_SIDE: u32 = 30;
+const BUILTIN_MIN_HEIGHT: u32 = 30;
+const BUILTIN_WIDTH_HEIGHT_RATIO: u32 = 8;
+/// Cls: `cls_image_shape` [3, 48, 192], `cls_thresh` 0.9, labels ['0', '180'].
+const CLS_HEIGHT: usize = 48;
+const CLS_WIDTH: usize = 192;
+const CLS_THRESH: f32 = 0.9;
+
 /// One connected component of the binary map: inclusive pixel bounds.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Component {
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
+pub(crate) struct Component {
+    pub(crate) x0: usize,
+    pub(crate) y0: usize,
+    pub(crate) x1: usize,
+    pub(crate) y1: usize,
 }
 
 /// 8-neighbour connected components of `binary` (`w * h`, row-major), in scan order.
-fn connected_components(binary: &[bool], w: usize, h: usize) -> Vec<Component> {
+pub(crate) fn connected_components(binary: &[bool], w: usize, h: usize) -> Vec<Component> {
     let mut seen = vec![false; w * h];
     let mut out = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -571,8 +628,31 @@ fn unclip_box(b: [f32; 4], ratio: f32) -> Option<[f32; 4]> {
 }
 
 /// DB post-processing of a probability map (`w * h`): boxes `[x0, y0, x1, y1]` in map pixels.
+#[cfg(test)]
 fn db_boxes(prob: &[f32], w: usize, h: usize, thresh: f32, box_thresh: f32, unclip_ratio: f32) -> Vec<[f32; 4]> {
+    db_boxes_with(prob, w, h, thresh, box_thresh, unclip_ratio, false)
+}
+
+/// `cv2.dilate` with a 2 x 2 kernel (anchor at its centre, (1, 1)): a pixel is set when it or its
+/// left, upper or upper-left neighbour is.
+fn dilate_2x2(binary: &[bool], w: usize, h: usize) -> Vec<bool> {
+    let mut out = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let at = |xx: usize, yy: usize| binary[yy * w + xx];
+            out[y * w + x] = at(x, y)
+                || (x > 0 && at(x - 1, y))
+                || (y > 0 && at(x, y - 1))
+                || (x > 0 && y > 0 && at(x - 1, y - 1));
+        }
+    }
+    out
+}
+
+/// [`db_boxes`] with rapidocr's optional dilation of the binary map.
+fn db_boxes_with(prob: &[f32], w: usize, h: usize, thresh: f32, box_thresh: f32, unclip_ratio: f32, dilation: bool) -> Vec<[f32; 4]> {
     let binary: Vec<bool> = prob.iter().map(|&p| p > thresh).collect();
+    let binary = if dilation { dilate_2x2(&binary, w, h) } else { binary };
     let mut out = Vec::new();
     for comp in connected_components(&binary, w, h).into_iter().take(DET_MAX_CANDIDATES) {
         let bw = (comp.x1 - comp.x0) as f32;
@@ -658,9 +738,21 @@ fn reading_order(boxes: &[[f32; 4]]) -> Vec<usize> {
 }
 
 /// rapidocr's detector resize (`limit_type` max, 960): sides multiples of 32, at least 32.
+#[cfg(test)]
 fn det_size(w: u32, h: u32) -> (u32, u32) {
-    let max_side = w.max(h) as f64;
-    let ratio = if max_side > DET_LIMIT_SIDE { DET_LIMIT_SIDE / max_side } else { 1.0 };
+    det_size_for(w, h, DET_LIMIT_SIDE, false)
+}
+
+/// `DetPreProcess.resize`: scaled so the longest side is at most `limit` (`limit_type` max) or the
+/// shortest at least `limit` (min), then each side rounded to a multiple of 32 (at least 32).
+fn det_size_for(w: u32, h: u32, limit: f64, limit_min: bool) -> (u32, u32) {
+    let ratio = if limit_min {
+        let min_side = w.min(h).max(1) as f64;
+        if min_side < limit { limit / min_side } else { 1.0 }
+    } else {
+        let max_side = w.max(h) as f64;
+        if max_side > limit { limit / max_side } else { 1.0 }
+    };
     let rh = (h as f64 * ratio).trunc();
     let rw = (w as f64 * ratio).trunc();
     let rh = (round_half_even(rh / 32.0) * 32.0).max(32.0) as u32;
@@ -804,7 +896,13 @@ fn load_characters(path: &Path) -> Result<Vec<String>> {
 
 /// rapidocr's recognizer input: BGR, height 48, width by aspect ratio (at least 320, padded with 0),
 /// `(x / 255 - 0.5) / 0.5`. Returns `(data [3 * 48 * W], W)`.
+#[cfg(test)]
 fn rec_input(img: &RgbImage) -> (Vec<f32>, usize) {
+    rec_input_order(img, true)
+}
+
+/// [`rec_input`] with the channel order chosen (`bgr` false: R, G, B as given).
+fn rec_input_order(img: &RgbImage, bgr: bool) -> (Vec<f32>, usize) {
     let (w, h) = img.dimensions();
     let ratio = w as f64 / h.max(1) as f64;
     let max_wh = (REC_MIN_WIDTH as f64 / REC_HEIGHT as f64).max(ratio);
@@ -817,11 +915,78 @@ fn rec_input(img: &RgbImage) -> (Vec<f32>, usize) {
     for (x, y, p) in resized.enumerate_pixels() {
         let i = y as usize * img_w + x as usize;
         // BGR: the PaddleOCR convention the models were trained with
-        data[i] = (p[2] as f32 / 255.0 - 0.5) / 0.5;
+        let (c0, c2) = if bgr { (p[2], p[0]) } else { (p[0], p[2]) };
+        data[i] = (c0 as f32 / 255.0 - 0.5) / 0.5;
         data[plane + i] = (p[1] as f32 / 255.0 - 0.5) / 0.5;
-        data[2 * plane + i] = (p[0] as f32 / 255.0 - 0.5) / 0.5;
+        data[2 * plane + i] = (c2 as f32 / 255.0 - 0.5) / 0.5;
     }
     (data, img_w)
+}
+
+/// The line classifier's input (`TextClassifier.resize_norm_img`, [3, 48, 192]): height 48, width
+/// `ceil(48 * w / h)` capped at 192, `(x / 255 - 0.5) / 0.5`, zero padded on the right. Channels
+/// as given (PySide6 hands the built-in engine an RGB image).
+fn cls_input(img: &RgbImage) -> Vec<f32> {
+    let (w, h) = img.dimensions();
+    let ratio = w as f64 / h.max(1) as f64;
+    let want = (CLS_HEIGHT as f64 * ratio).ceil() as usize;
+    let resized_w = want.clamp(1, CLS_WIDTH);
+    let resized = image::imageops::resize(img, resized_w as u32, CLS_HEIGHT as u32, FilterType::Triangle);
+    let plane = CLS_HEIGHT * CLS_WIDTH;
+    let mut data = vec![0f32; plane * 3];
+    for (x, y, p) in resized.enumerate_pixels() {
+        let i = y as usize * CLS_WIDTH + x as usize;
+        for c in 0..3 {
+            data[c * plane + i] = (p[c] as f32 / 255.0 - 0.5) / 0.5;
+        }
+    }
+    data
+}
+
+/// rapidocr's `sorted_boxes` on boxes `[x0, y0, x1, y1]`: by top, then left; a box less than 10
+/// pixels lower than the one before and to its left moves in front of it (one line, left to right).
+fn sorted_boxes(boxes: &[[u32; 4]]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..boxes.len()).collect();
+    idx.sort_by_key(|&i| (boxes[i][1], boxes[i][0]));
+    for i in 0..idx.len().saturating_sub(1) {
+        let mut j = i as isize;
+        while j >= 0 {
+            let (a, b) = (boxes[idx[j as usize]], boxes[idx[j as usize + 1]]);
+            if (b[1] as i64 - a[1] as i64).abs() < 10 && b[0] < a[0] {
+                idx.swap(j as usize, j as usize + 1);
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    idx
+}
+
+/// rapidocr's `reduce_max_side` / `increase_min_side`: the size scaled so the longest side is at
+/// most 2000 and the shortest at least 30, each side rounded to a multiple of 32.
+fn builtin_page_size(w: u32, h: u32) -> (u32, u32) {
+    let round32 = |v: f64| (round_half_even(v.trunc() / 32.0) * 32.0).max(32.0) as u32;
+    let (mut w2, mut h2) = (w, h);
+    if w2.max(h2) > BUILTIN_MAX_SIDE {
+        let ratio = BUILTIN_MAX_SIDE as f64 / w2.max(h2) as f64;
+        (w2, h2) = (round32(w2 as f64 * ratio), round32(h2 as f64 * ratio));
+    }
+    if w2.min(h2) < BUILTIN_MIN_SIDE {
+        let ratio = BUILTIN_MIN_SIDE as f64 / w2.min(h2).max(1) as f64;
+        (w2, h2) = (round32(w2 as f64 * ratio), round32(h2 as f64 * ratio));
+    }
+    (w2, h2)
+}
+
+/// `maybe_add_letterbox`: rows of black added above and below a line that is low (30 pixels or
+/// less) or more than 8 times as wide as high. Returns the rows added on each side.
+fn builtin_letterbox(w: u32, h: u32) -> u32 {
+    if h > BUILTIN_MIN_HEIGHT && w as f64 / h.max(1) as f64 <= BUILTIN_WIDTH_HEIGHT_RATIO as f64 {
+        return 0;
+    }
+    let new_h = (w / BUILTIN_WIDTH_HEIGHT_RATIO).max(BUILTIN_MIN_HEIGHT) * 2;
+    (new_h as i64 - h as i64).unsigned_abs() as u32 / 2
 }
 
 fn is_hangul(c: char) -> bool {
@@ -840,31 +1005,65 @@ struct Recognizer {
     input: String,
     /// blank + dict characters + space
     labels: Vec<String>,
+    bgr: bool,
+}
+
+fn first_input(session: &Session) -> String {
+    session
+        .inputs
+        .first()
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| "x".into())
+}
+
+/// blank + `characters` + space (`CTCLabelDecode.get_character`).
+fn ctc_labels(characters: Vec<String>, source: &str) -> Result<Vec<String>> {
+    let mut labels = vec![String::from("blank")];
+    labels.extend(characters);
+    labels.push(String::from(" "));
+    if labels.len() < 10 {
+        return Err(anyhow!("RapidOCR character list of {source} is too small"));
+    }
+    Ok(labels)
 }
 
 impl Recognizer {
     fn load(model: &Path, dict: &Path) -> Result<Self> {
         let session = build_session(model)?;
-        let input = session
-            .inputs
-            .first()
-            .map(|i| i.name.clone())
-            .unwrap_or_else(|| "x".into());
-        let mut labels = vec![String::from("blank")];
-        labels.extend(load_characters(dict)?);
-        labels.push(String::from(" "));
-        if labels.len() < 10 {
-            return Err(anyhow!("RapidOCR character dict {} is too small", dict.display()));
-        }
+        let input = first_input(&session);
+        let labels = ctc_labels(load_characters(dict)?, &dict.display().to_string())?;
         Ok(Self {
             session: Mutex::new(session),
             input,
             labels,
+            bgr: true,
+        })
+    }
+
+    /// A recognizer whose characters are in the model's metadata (`character`, one per line), as
+    /// rapidocr reads them for its own models (`OrtInferSession.get_character_list`).
+    fn load_with_metadata(model: &Path, bgr: bool) -> Result<Self> {
+        let session = build_session(model)?;
+        let input = first_input(&session);
+        let characters: Vec<String> = {
+            let meta = session.metadata().map_err(|e| anyhow!("RapidOCR recognizer metadata: {e}"))?;
+            let text = meta
+                .custom("character")
+                .map_err(|e| anyhow!("RapidOCR recognizer metadata: {e}"))?
+                .ok_or_else(|| anyhow!("{} has no character list in its metadata", model.display()))?;
+            text.lines().map(String::from).collect()
+        };
+        let labels = ctc_labels(characters, &model.display().to_string())?;
+        Ok(Self {
+            session: Mutex::new(session),
+            input,
+            labels,
+            bgr,
         })
     }
 
     fn read(&self, img: &RgbImage) -> Result<(String, f32)> {
-        let (data, w) = rec_input(img);
+        let (data, w) = rec_input_order(img, self.bgr);
         let t = Tensor::from_array((vec![1i64, 3, REC_HEIGHT as i64, w as i64], data))
             .map_err(|e| anyhow!("RapidOCR recognizer input: {e}"))?;
         let key = self.input.as_str();
@@ -886,13 +1085,66 @@ impl Recognizer {
     }
 }
 
+/// rapidocr's 180-degree line classifier (`TextClassifier`).
+struct Classifier {
+    session: Mutex<Session>,
+    input: String,
+}
+
+impl Classifier {
+    fn load(model: &Path) -> Result<Self> {
+        let session = build_session(model)?;
+        let input = first_input(&session);
+        Ok(Self { session: Mutex::new(session), input })
+    }
+
+    /// The line turned 180 degrees when the classifier says '180' with a score over 0.9.
+    fn upright(&self, img: RgbImage) -> Result<RgbImage> {
+        let t = Tensor::from_array((vec![1i64, 3, CLS_HEIGHT as i64, CLS_WIDTH as i64], cls_input(&img)))
+            .map_err(|e| anyhow!("RapidOCR classifier input: {e}"))?;
+        let key = self.input.as_str();
+        let probs: Vec<f32> = {
+            let mut session = self.session.lock().map_err(|_| anyhow!("RapidOCR classifier poisoned"))?;
+            let outputs = session
+                .run(ort::inputs![key => t])
+                .map_err(|e| anyhow!("RapidOCR classifier failed: {e}"))?;
+            let (_, d) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("RapidOCR classifier output: {e}"))?;
+            d.to_vec()
+        };
+        Ok(if cls_turns(&probs) { image::imageops::rotate180(&img) } else { img })
+    }
+}
+
+/// `ClsPostProcess` + the turn test: argmax over ['0', '180'], turned when '180' scores over 0.9.
+fn cls_turns(probs: &[f32]) -> bool {
+    probs.len() >= 2 && probs[1] > probs[0] && probs[1] > CLS_THRESH
+}
+
 pub struct RapidOcr {
     det: Mutex<Session>,
     det_input: String,
     recognizers: Vec<Recognizer>,
+    params: RapidParams,
+    classifier: Option<Classifier>,
 }
 
 impl RapidOcr {
+    /// rapidocr_language `builtin`: the package's own PP-OCRv4 detector, reader (characters in its
+    /// metadata) and 180-degree classifier, run as `RapidOCR()` runs them on PySide6's RGB image.
+    pub fn load_builtin(det: &Path, rec: &Path, cls: &Path) -> Result<Self> {
+        let det_session = build_session(det)?;
+        let det_input = first_input(&det_session);
+        Ok(Self {
+            det: Mutex::new(det_session),
+            det_input,
+            recognizers: vec![Recognizer::load_with_metadata(rec, BUILTIN_PARAMS.bgr)?],
+            params: BUILTIN_PARAMS,
+            classifier: Some(Classifier::load(cls)?),
+        })
+    }
+
     /// `recognizers`: one or two (rec model, dict file) pairs; a dict ending in .yml/.yaml is read as
     /// PaddleX yml. With two (manga + korean, PySide6's "auto" with ja/zh + ko hints) the first reads
     /// every line; when some lines score below 0.9 those are read again with the second, and a mostly
@@ -915,21 +1167,25 @@ impl RapidOcr {
             det: Mutex::new(det_session),
             det_input,
             recognizers: recs,
+            params: PPOCR_PARAMS,
+            classifier: None,
         })
     }
 
-    /// Text line boxes `[x0, y0, x1, y1]` (crop pixels) in reading order.
+    /// Text line boxes `[x0, y0, x1, y1]` (crop pixels) in reading order (rapidocr's top-to-bottom
+    /// order for the built-in engine).
     fn detect_lines(&self, crop: &RgbImage) -> Result<Vec<[u32; 4]>> {
+        let p = self.params;
         let (w, h) = crop.dimensions();
-        let (rw, rh) = det_size(w, h);
+        let (rw, rh) = det_size_for(w, h, p.limit_side, p.limit_min);
         let resized = image::imageops::resize(crop, rw, rh, FilterType::Triangle);
         let plane = (rw * rh) as usize;
         let mut data = vec![0f32; plane * 3];
-        for (i, p) in resized.pixels().enumerate() {
-            // BGR with the ImageNet mean / std in that order (rapidocr's DB preprocessing)
-            let bgr = [p[2], p[1], p[0]];
+        for (i, px) in resized.pixels().enumerate() {
+            // BGR with the mean / std in that order for the PP-OCR models (rapidocr's DB preprocessing)
+            let ch = if p.bgr { [px[2], px[1], px[0]] } else { [px[0], px[1], px[2]] };
             for c in 0..3 {
-                data[c * plane + i] = (bgr[c] as f32 / 255.0 - DET_MEAN[c]) / DET_STD[c];
+                data[c * plane + i] = (ch[c] as f32 / 255.0 - p.mean[c]) / p.std[c];
             }
         }
         let t = Tensor::from_array((vec![1i64, 3, rh as i64, rw as i64], data))
@@ -953,7 +1209,7 @@ impl RapidOcr {
         if mh == 0 || mw == 0 || prob.len() < mh * mw {
             return Err(anyhow!("unexpected RapidOCR detector output shape {dims:?}"));
         }
-        let boxes = db_boxes(&prob[..mh * mw], mw, mh, DET_THRESH, DET_BOX_THRESH, DET_UNCLIP_RATIO);
+        let boxes = db_boxes_with(&prob[..mh * mw], mw, mh, p.thresh, p.box_thresh, p.unclip_ratio, p.dilation);
         let scale = |v: f32, map: usize, dest: u32| -> u32 {
             round_half_even(v as f64 / map as f64 * dest as f64).clamp(0.0, dest as f64) as u32
         };
@@ -966,11 +1222,29 @@ impl RapidOcr {
             }
             scaled.push(s);
         }
+        if p.builtin {
+            return Ok(sorted_boxes(&scaled).into_iter().map(|i| scaled[i]).collect());
+        }
         let as_f: Vec<[f32; 4]> = scaled
             .iter()
             .map(|b| [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32])
             .collect();
         Ok(reading_order(&as_f).into_iter().map(|i| scaled[i]).collect())
+    }
+
+    /// The built-in engine's page: resized to rapidocr's side limits, then letterboxed with black
+    /// rows when it is a single low or very wide line (`RapidOCR.__call__`).
+    fn builtin_page(crop: &RgbImage) -> RgbImage {
+        let (w, h) = crop.dimensions();
+        let (pw, ph) = builtin_page_size(w, h);
+        let page = if (pw, ph) == (w, h) { crop.clone() } else { image::imageops::resize(crop, pw, ph, FilterType::Triangle) };
+        let pad = builtin_letterbox(pw, ph);
+        if pad == 0 {
+            return page;
+        }
+        let mut out = RgbImage::new(pw, ph + 2 * pad);
+        image::imageops::replace(&mut out, &page, 0, pad as i64);
+        out
     }
 
     /// The text of one region crop: its lines read, those under 0.5 dropped, joined with no separator
@@ -979,6 +1253,13 @@ impl RapidOcr {
         if crop.width() == 0 || crop.height() == 0 {
             return Ok(String::new());
         }
+        let page;
+        let crop = if self.params.builtin {
+            page = Self::builtin_page(crop);
+            &page
+        } else {
+            crop
+        };
         let mut images: Vec<RgbImage> = Vec::new();
         for b in self.detect_lines(crop)? {
             let line = image::imageops::crop_imm(crop, b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image();
@@ -987,6 +1268,10 @@ impl RapidOcr {
                 image::imageops::rotate270(&line)
             } else {
                 line
+            };
+            let line = match &self.classifier {
+                Some(cls) => cls.upright(line)?,
+                None => line,
             };
             images.push(line);
         }
@@ -1238,6 +1523,64 @@ mod tests {
         assert_eq!(det_size(1920, 960), (960, 480));
         // 48 / 32 = 1.5 rounds to even (2)
         assert_eq!(det_size(48, 80), (64, 64));
+    }
+
+    #[test]
+    fn builtin_detector_size_uses_the_736_minimum_side() {
+        assert_eq!(det_size_for(100, 50, 736.0, true), (1472, 736));
+        assert_eq!(det_size_for(1000, 800, 736.0, true), (992, 800));
+        assert_eq!(det_size_for(100, 80, DET_LIMIT_SIDE, false), det_size(100, 80));
+    }
+
+    #[test]
+    fn builtin_page_size_and_letterbox_follow_rapidocr() {
+        // reduce_max_side: 2000 x 500 -> 62.5 rounds to even (62), 15.6 to 16
+        assert_eq!(builtin_page_size(4000, 1000), (1984, 512));
+        // increase_min_side: 150 x 30 -> 160 x 32
+        assert_eq!(builtin_page_size(100, 20), (160, 32));
+        assert_eq!(builtin_page_size(300, 200), (300, 200));
+        assert_eq!(builtin_letterbox(160, 32), 0);
+        // wider than 8:1 -> max(400 / 8, 30) * 2 = 100 rows, (100 - 40) / 2 on each side
+        assert_eq!(builtin_letterbox(400, 40), 30);
+        // 30 rows or less -> max(12, 30) * 2 = 60, (60 - 30) / 2
+        assert_eq!(builtin_letterbox(100, 30), 15);
+    }
+
+    #[test]
+    fn sorted_boxes_reads_one_line_left_to_right() {
+        let boxes = [[50, 0, 90, 20], [0, 5, 40, 25], [0, 100, 40, 120]];
+        assert_eq!(sorted_boxes(&boxes), vec![1, 0, 2]);
+        assert!(sorted_boxes(&[]).is_empty());
+    }
+
+    #[test]
+    fn dilation_grows_right_and_down() {
+        let mut b = vec![false; 9];
+        b[4] = true;
+        let d = dilate_2x2(&b, 3, 3);
+        let set: Vec<usize> = (0..9).filter(|&i| d[i]).collect();
+        assert_eq!(set, vec![4, 5, 7, 8]);
+    }
+
+    #[test]
+    fn classifier_turns_only_sure_180_lines() {
+        assert!(cls_turns(&[0.05, 0.95]));
+        assert!(!cls_turns(&[0.15, 0.85]));
+        assert!(!cls_turns(&[0.9, 0.1]));
+        let img = RgbImage::from_pixel(96, 24, image::Rgb([255, 0, 0]));
+        let data = cls_input(&img);
+        assert_eq!(data.len(), 3 * 48 * 192);
+        // RGB as given: plane 0 is red (255 -> 1); 96 x 24 becomes 192 wide, no padding left
+        assert!((data[0] - 1.0).abs() < 1e-6);
+        assert!((data[48 * 192 + 191] + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rec_input_can_keep_rgb_order() {
+        let img = RgbImage::from_pixel(20, 10, image::Rgb([255, 0, 0]));
+        let (data, _) = rec_input_order(&img, false);
+        assert!((data[0] - 1.0).abs() < 1e-6);
+        assert!((data[2 * 48 * 320] + 1.0).abs() < 1e-6);
     }
 
     #[test]

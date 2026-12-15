@@ -6,26 +6,26 @@ What does not work, or works differently from Glossarion, in the Rust app (`rust
 
 - **Works:** importing EPUB, TXT/MD, SRT/VTT, PDF, HTML, ZIP/CBZ, SDLXLIFF and the other subtitle formats; translating them (HTML-tree chunking, batch concurrency, contextual history or rolling summary with their prompt settings, glossary injection, multipass refinement, header and metadata translation, script ban); glossary extraction and LLM refinement; the QA scan in all four modes (Quick, Deep, AI Hunter, Custom) plus AI truncation detection; EPUB, PDF, MD/TXT output; SDLXLIFF review with machine translation; image translation and vision OCR; the manga pipeline (ONNX bubble detector, OCR, LaMa cleaning, typesetting); RPG Maker; text-to-speech, Google Drive sync, sharing hosts, the relations diagram, the book review generator, the Glossary Name Check (ONNX NER model or the heuristic), AI image review in the QA scan, image/video/audio/refinement output modes, the unified and parallel-EPUB glossaries, request scheduling; key pools with rotation, fallback and truncation-retry keys; most providers (rows 19-25 below); updates.
 - **Still missing:** `autharena/` (answers with a "not available" message), Async Batch for Mistral and Groq, scanned-PDF OCR, `.mp4` and single-image input, the Vision mode's OCR source EPUB (`vision_ocr_source_prepass`), and the Python-only manga settings (see section 1).
-- **Settings:** after the two settings rounds (#375 and #388), 13 of the 919 settings in taxonomy.json are shown and read by nothing, so changing them does nothing (down from 486 before #375 and 80 after it). 11 of the 13 do nothing in PySide6 either. 38 more settings that nothing reads are in the hidden list, each with its reason. The read settings that still behave differently from PySide6 are listed in section 1.
+- **Settings:** after the two settings rounds (#375 and #388), 11 of the 919 settings in taxonomy.json are shown and read by nothing, so changing them does nothing (down from 486 before #375, 80 after it and 13 after #388). 9 of the 11 do nothing in PySide6 either. 40 more settings that nothing reads are in the hidden list, each with its reason. The read settings that still behave differently from PySide6 are listed in section 1.
 - **Prompts:** the built-in prompt texts that no setting can change are listed in section 3.
 
 ## 1. Settings that do nothing
 
 Glossarion Rust shows every setting in `rust/engine/crates/glossarion-core/src/taxonomy.json` (served as-is by `GET /api/taxonomy`, `glossarion-server/src/parity.rs`). The Settings screen draws them generically (`rust/desktop/src/features/settings/SettingsWorkspace.tsx`, `rust/desktop/src/lib/settings.ts`). It skips settings that have `managed_by` set (those are edited in their own panels), and it never shows the taxonomy's top-level `hidden` list.
 
-| | main before #375 | after #375 | after round 2 (#388) |
+| | main before #375 | after #375 | after round 2 (#388) and round 3 |
 |---|---|---|---|
 | Settings in taxonomy.json (categories plus `hidden`) | 919 | 919 (282 nested under `manga_settings`, `qa_scanner_settings` and `ai_hunter_config`) | **919** |
 | Read by the engine (script) | 446 | 785 | **844** |
 | Not read by the engine (script) | 473 | 134 | **75** |
-| Shown in the Settings screen and not read by the engine (script) | 447 | 98 | **35** |
+| Shown in the Settings screen and not read by the engine (script) | 447 | 98 | **33** |
 | Of those, read another way (see below) | | 20 | 22 |
-| **Shown or managed, and read by nothing** | | 80 (78 shown, 2 managed) | **13** (13 shown, 0 managed) |
-| Not read by the engine and hidden (taxonomy `hidden`) | | 34 | 40 (38 read by nothing, 2 kept by the desktop app as state) |
+| **Shown or managed, and read by nothing** | | 80 (78 shown, 2 managed) | **11** (11 shown, 0 managed) |
+| Not read by the engine and hidden (taxonomy `hidden`) | | 34 | 42 (40 read by nothing, 2 kept by the desktop app as state) |
 
 **How this was counted.** A script lists every key in taxonomy.json (categories and `hidden`) and searches the engine's Rust code (`rust/engine/**/*.rs` and `rust/desktop/src-tauri/src/*.rs`, excluding `config.rs`, `#[cfg(test)]` modules and `tests/`) for the quoted key. That finds every config getter (`get_str("k")`, `get_bool_any(&["k", ...])`, `get_u64_any`, `get_f64_any`, `cfg.get("k")`). Nested keys only count when the full dotted key appears, because the store keeps them flat; the QA scanner and AI Hunter read theirs by full name. A key only mentioned in `config.rs` doesn't count; a key counts when the engine reads its alias (`config.rs` `ALIAS_PAIRS`). `enabled` and `temperature` always count as not read, because the engine quotes them as request-body and key-pool fields. The script does not search the desktop frontend; the keys only the frontend reads were found by searching `rust/desktop/src/**/*.ts` and `*.tsx` (excluding `*.test.*` files) by hand.
 
-22 of the 35 shown keys the script lists do work another way and are not listed below:
+22 of the 33 shown keys the script lists do work another way and are not listed below:
 - Read by the desktop app (18): `auto_dpi_scale`, `gui_font_scale`, `gui_scale_factor`, `model_mousewheel_locked`, `profile_mousewheel_locked`, `multi_api_key_tree_font_size`, `epub_library_sort`, `epub_library_card_size`, `sdlxliff_one_column_layout`, `sdlxliff_one_row_layout`, `sdlxliff_two_column_layout`, `retranslation_show_model_info`, `profile_name_autofill`, `auto_update_check`, `qa_auto_search_output`, `show_cmd`, `glossary_editor_tree_font_size`, `experimental_translate_all` (Manga Studio's Brush, Eraser and Clear Strokes).
 - Read through a built name (2): `glossary_candidate_count` and `glossary_custom_stop_sequences`, recorded in the payload's anti-duplicate snapshot as PySide6 records them.
 - `fuzzy_auto_mapping`: PySide6 always locks it to the glossary mode (on only in "Off (Fuzzy Mapping)"). The Glossary Files panel writes it the same way, and the engine takes fuzzy matching from the glossary mode (`glossarion-translator/src/glossary_files.rs`).
@@ -40,19 +40,19 @@ Glossarion Rust shows every setting in `rust/engine/crates/glossarion-core/src/t
 - The gender tracker's decisions: extraction, injection and the Exclude Gender Column decision work, but the desktop has no editor for setting a decision yet (`gender_tracking::set_decisions` exists in core).
 - `epub_library_card_size`: maps to grid column counts, which only approximates PySide6's card sizes.
 
-**Hidden, with reasons.** The 40 hidden settings the engine does not read have their reason in the taxonomy's `hidden` list (`readonly` field); 2 of them (`last_update_check_time`, `multi_api_key_tree_heights`) are state the desktop app keeps. In short:
+**Hidden, with reasons.** The 42 hidden settings the engine does not read have their reason in the taxonomy's `hidden` list (`readonly` field); 2 of them (`last_update_check_time`, `multi_api_key_tree_heights`) are state the desktop app keeps. In short:
 - Rust has no PyTorch, Python worker processes or Qt event loop: `qwen2vl_model_size` (Qwen2-VL OCR), `enable_gui_yield`, `qa_scanner_settings.use_thread_executor` (Rust always scans with threads in one process).
 - pdf-extract reads a PDF in one pass in its own worker process: `pdf_extraction_workers`, `pdf_async_page_threshold`.
 - reqwest has no host-pool count: `http_pool_connections` (the pool size is wired).
-- PySide6 never reads them either: `glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling` (forced on; Rust always uses the rolling window), `glossary_translation_prompt` (only a disabled path reads it), the five `*_trim_count` fields, `use_thread_pool_extraction`, `context_window_size`, `lang_prompt_behavior`, `forced_source_lang`, `synthetic_merge_headers`, `process_webnovel_images`, `target_image_tokens`, `qa_scanner_settings.cache_auto_size`, `qa_scanner_settings.cache_translation_artifacts`, `manga_settings.advanced.force_deep_cleanup_each_image`, `manga_settings.inpainting.enable_cache`.
+- PySide6 never reads them either: `glossary_duplicate_key_mode`, `glossary_duplicate_custom_field`, `glossary_format_instructions`, `glossary_history_rolling` (forced on; Rust always uses the rolling window), `glossary_translation_prompt` (only a disabled path reads it), the five `*_trim_count` fields, `use_thread_pool_extraction`, `context_window_size`, `lang_prompt_behavior`, `forced_source_lang`, `synthetic_merge_headers`, `process_webnovel_images`, `target_image_tokens`, `qa_scanner_settings.cache_auto_size`, `qa_scanner_settings.cache_translation_artifacts`, `manga_settings.advanced.force_deep_cleanup_each_image`, `manga_settings.inpainting.enable_cache`, `rapidocr_detection_mode` and `rapidocr_use_recognition` (PySide6 passes both to RapidOCR, which ignores them; the second is only logged).
 - No Rust counterpart: `use_sorted_fallback` (Rust's header translation has no failing OPF match to fall back from), `skip_non_spine_special_files` (Rust compiles only spine chapters), `use_header_as_output` (turned off on desktop too).
 - PySide6 window state with no webview equivalent: `glossary_mode_dialog_shown` (PySide6's Welcome guide; Rust's first-run screen keeps its own flag), `last_epub_path`, `last_input_files`, `selected_files` (the Library is the file list and the app reopens the last book from its own state), and the three `qa_*_patterns_dialog_geometry` keys (the patterns are edited inline in Settings).
 - Kept elsewhere: `enabled` (a field of each key-pool entry, read per entry).
 
 The descriptions come from the setting's tooltip, or else Glossarion's tooltip in `src/settings_schema_data.py`. A `*` means neither app has a tooltip, so the description is the label and group. "Python use" names the `src/` module(s) that read the setting.
 
-What the 13 are, in short:
-- 11 that PySide6 saves but never reads either: `glossary_max_text_size` and ten manga keys.
+What the 11 are, in short:
+- 9 that PySide6 saves but never reads either: `glossary_max_text_size` and eight manga keys.
 - `vision_ocr_source_prepass`: the Vision mode's OCR source EPUB (`output/OCR/<stem>_OCR.epub`) is not built; Rust's Vision mode runs OCR per chapter.
 - `skip_image_title_translation`: it only affects PySide6's standalone image-file job, and Glossarion Rust cannot import a single image file.
 
@@ -70,7 +70,7 @@ What the 13 are, in short:
 |---|---|---|---|
 | Glossary Max Text Size | `glossary_max_text_size` | * Extraction Settings: Glossary Max Text Size; env `GLOSSARY_MAX_TEXT_SIZE` (read, never used) | `app.py`, `discord_bot.py` |
 
-#### Extraction & Parsing > Manga (10)
+#### Extraction & Parsing > Manga (8)
 
 PySide6 saves these and its translator never reads them.
 
@@ -84,8 +84,6 @@ PySide6 saves these and its translator never reads them.
 | Manga Custom Image Edit Model Path | `manga_custom_image_edit_model_path` | * Manga Custom Image Edit Model Path | `translator_gui.py` (saved only) |
 | Manga Inpaint Quality | `manga_inpaint_quality` | * Manga Inpaint Quality; env `MANGA_INPAINT_QUALITY` | `manga_env.py`, `manga_settings_defaults.py` (exported only) |
 | Noise Threshold | `manga_settings.preprocessing.noise_threshold` | * Preprocessing: Noise Threshold | saved only |
-| RapidOCR Detection Mode | `rapidocr_detection_mode` | * RapidOCR Detection Mode; env `MANGA_RAPIDOCR_DETECTION_MODE` | `manga_env.py`, `manga_settings_defaults.py` (exported only) |
-| RapidOCR Use Recognition | `rapidocr_use_recognition` | * RapidOCR Use Recognition; env `MANGA_RAPIDOCR_USE_RECOGNITION` | `manga_env.py`, `manga_settings_defaults.py` (exported only) |
 
 #### Metadata & TOC > Chapter Headers (1)
 
@@ -112,7 +110,7 @@ Status: **partial**: some of it works; **missing**: not in the Rust app at all; 
 | # | Where | Status | Effect for the user |
 |---|---|---|---|
 | 6 | `translator/src/manga_settings.rs` `PYTHON_ONLY_KEYS` | different | 7 `manga_settings.*` keys describe Glossarion's Python runtime (PyTorch precision, ONNX conversion and quantization of PyTorch models, the inpainter worker process, the YOLO detection cap). Rust ignores them and says so in the job log. Tiling, OCR preprocessing, the cloud OCR flow (confidence, Azure merge, fallback OCR, ROI locality, RT-DETR concurrency), Auto Iterations, the RAM cap, model unloading, panel preload / stagger, debug and log flags and intermediate images work as in PySide6 (`manga_imgproc.rs`, `manga_cloud_flow.rs`, `manga_ram.rs`, `manga_debug.rs`). |
-| 7 | `translator/src/manga_options.rs` (Manga Options panel) | partial | Ported without PyTorch: all three RT-DETR ONNX exports (full, INT8, V4 Small INT8) and a custom .onnx detector; OCR with Manga OCR, Hayai OCR and RapidOCR (PP-OCRv6 manga / PP-OCRv5 Korean ONNX), Google Cloud Vision, Azure Computer Vision, Azure Document Intelligence and custom-api (vision model); cleaning with the aot / anime / lama ONNX inpainters, an image edit model (custom endpoint, Image Gen / Edit key pool or main model), Replicate, hybrid, or none. Not available, because each needs PyTorch and has no usable ONNX export: YOLOv8 detectors (only ultralytics .pt pickles upstream: `ogkalu/comic-speech-bubble-detector-yolov8m`, `comic-text-segmenter-yolov8m`, `manga-text-detector-yolov8s` publish no TorchScript or ONNX file), Qwen2-VL OCR (transformers), EasyOCR (only unofficial ONNX uploads), MAT and Stable Diffusion inpainting; DocTR (OnnxTR exports exist, pipeline not ported). The optional PyTorch download (section 4) does not change this: it is the libtorch runtime alone, reached through its C ABI, and running any of these on it needs model code Glossarion Rust does not have (a TorchScript runner and YOLO pre/post-processing for YOLOv8, which also needs a TorchScript export made with `yolo export model=<file>.pt format=torchscript` and hosted somewhere pinned; the Python model code of transformers, EasyOCR, MAT and diffusers for the rest); `ollama` inpainting (Ollama has no image output API); RapidOCR `builtin` (the Python package's bundled models). The panel shows them disabled with these reasons. `font_size_mode` is not read. |
+| 7 | `translator/src/manga_options.rs` (Manga Options panel) | partial | Ported without PyTorch: all three RT-DETR ONNX exports (full, INT8, V4 Small INT8) and a custom .onnx detector; OCR with Manga OCR, Hayai OCR, RapidOCR (PP-OCRv6 manga / PP-OCRv5 Korean ONNX, and `builtin`: the PP-OCRv4 detector, reader and 180-degree classifier the rapidocr package ships, downloaded from RapidOCR's own repository), DocTR (`manga_ocr_doctr.rs`: doctr 1.0's FAST + CRNN pipeline on the OnnxTR exports; like PySide6 it keeps the first word of each region), Google Cloud Vision, Azure Computer Vision, Azure Document Intelligence and custom-api (vision model); cleaning with the aot / anime / lama ONNX inpainters, the .onnx model file picked for `mat`, `ollama` or `sd_local` (`manga_{method}_model_path`, run as PySide6 runs a loaded ONNX file: LaMa normalisation, 512 x 512 when the model's input is), an image edit model (custom endpoint, Image Gen / Edit key pool or main model), Replicate, hybrid, or none. Not available: YOLOv8 detectors (only ultralytics .pt pickles upstream: `ogkalu/comic-speech-bubble-detector-yolov8m`, `comic-text-segmenter-yolov8m`, `manga-text-detector-yolov8s` publish no TorchScript or ONNX file); Qwen2-VL OCR (transformers; its ONNX export `onnx-community/Qwen2-VL-2B-Instruct` needs a vision encoder, M-RoPE decoder and Qwen tokenizer pipeline that is not ported, so `qwen2vl_model_size` stays hidden); EasyOCR (the only ONNX exports, `itextresearch/itext-EasyOCR-*`, were checked against EasyOCR's weights: the CRAFT detector matches, the japanese_g2 / korean_g2 readers give different scores, and EasyOCR's box grouping and reader pipeline is not ported); MAT's own checkpoint (`Acly/MAT` safetensors, PyTorch model code) and .pt / .ckpt / .safetensors files for mat, ollama and sd_local. The optional PyTorch download (section 4) does not change this: it is the libtorch runtime alone, reached through its C ABI, and running any of these on it needs model code Glossarion Rust does not have (a TorchScript runner and YOLO pre/post-processing for YOLOv8, which also needs a TorchScript export made with `yolo export model=<file>.pt format=torchscript` and hosted somewhere pinned; the Python model code of transformers, EasyOCR and MAT for the rest). The panel shows them disabled with these reasons. `font_size_mode` is not read. |
 | 8 | `translator/src/manga_vision.rs`, `manga_ocr_local.rs`, `manga_cloud.rs`, `manga_pipeline.rs` | partial | Detection, local OCR and inpainting run through ONNX Runtime and follow `manga_translator.py`: on the CPU, or with GPU chosen on the Optional downloads screen on CUDA (Windows / Linux x64, the official CUDA 12 build) or CoreML (macOS); a session whose GPU provider fails is built again on the CPU and the log says why. The GPU path is checked by CI's build and unit tests only, not on a real GPU. ONNX Runtime and the models are not in the app: the Manga tab asks to download only what the chosen options use (see section 4). The Hayai OCR decoder's first step feeds an empty past-key-value tensor; that path is only checked by CI's build, not against a real page. Folder import takes the images in the folder itself (PySide6 also walks subfolders). PySide6's pinned PP-OCRv6 revision no longer exists upstream; Rust pins the current revision (`det/manga_det.onnx`, `rec/manga_rec.onnx`). |
 
 ### Settings, keys and config
@@ -120,7 +118,7 @@ Status: **partial**: some of it works; **missing**: not in the Rust app at all; 
 | # | Where | Status | Effect for the user |
 |---|---|---|---|
 | 9 | `glossarion-core/src/config.rs` `strip_encrypted_values`; Settings > Import Config and the first-start import | different | Encrypted `ENC:...` API keys in a Glossarion `config.json` can't be decrypted (the Fernet key lives next to the Glossarion install). Both imports leave them out and log the skipped places, so you have to enter those keys again. |
-| 10 | section 1 | missing | 13 settings appear in Settings but have no effect; 11 of them do nothing in PySide6 either. |
+| 10 | section 1 | missing | 11 settings appear in Settings but have no effect; 9 of them do nothing in PySide6 either. |
 
 ### Desktop shell
 

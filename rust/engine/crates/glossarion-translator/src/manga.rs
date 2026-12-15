@@ -244,6 +244,54 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
             },
         ],
     },
+    ModelSpec {
+        id: "ppocr_builtin",
+        name: "RapidOCR built-in models (PP-OCRv4 Chinese)",
+        role: "ocr",
+        variant: "rapidocr",
+        description: "The models the rapidocr_onnxruntime package ships (rapidocr_language 'builtin'): PP-OCRv4 detector and Chinese reader plus the 180-degree line classifier, from RapidOCR's own model repository.",
+        files: &[
+            ModelFile {
+                filename: "ch_PP-OCRv4_det_infer.onnx",
+                url: "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+                size: 4_745_517,
+                sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+            },
+            ModelFile {
+                filename: "ch_PP-OCRv4_rec_infer.onnx",
+                url: "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
+                size: 10_857_958,
+                sha256: "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b",
+            },
+            ModelFile {
+                filename: "ch_ppocr_mobile_v2.0_cls_infer.onnx",
+                url: "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv1/ch_ppocr_mobile_v2.0_cls_infer.onnx",
+                size: 585_532,
+                sha256: "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "doctr_onnx",
+        name: "DocTR (OnnxTR exports of fast_base + crnn_vgg16_bn)",
+        role: "ocr",
+        variant: "doctr",
+        description: "DocTR's default ocr_predictor models (FAST text detector, CRNN VGG16 reader) as published by the OnnxTR project.",
+        files: &[
+            ModelFile {
+                filename: "rep_fast_base-1b89ebf9.onnx",
+                url: "https://github.com/felixdittrich92/OnnxTR/releases/download/v0.0.1/rep_fast_base-1b89ebf9.onnx",
+                size: 42_342_927,
+                sha256: "1b89ebf9b6a5e01eb21b1775efc54aab6dbf8c726dcce938e40ddcb91404b43a",
+            },
+            ModelFile {
+                filename: "crnn_vgg16_bn-743599aa.onnx",
+                url: "https://github.com/felixdittrich92/OnnxTR/releases/download/v0.7.1/crnn_vgg16_bn-743599aa.onnx",
+                size: 63_213_845,
+                sha256: "743599aa33cb4d254e14f3fe013f1c2a49eaff1329a7ec451844a0caa4f84bc5",
+            },
+        ],
+    },
 ];
 
 /// Model ids of earlier Glossarion Rust builds, mapped to the current ones.
@@ -900,7 +948,14 @@ mod tests {
                 assert!(f.size > 0, "{}: {} has no size", spec.id, f.filename);
                 assert_eq!(f.sha256.len(), 64, "{}: {} has no sha256", spec.id, f.filename);
                 assert!(f.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-                assert!(f.url.starts_with("https://huggingface.co/"), "{}", f.url);
+                // Hugging Face at a pinned revision, or a GitHub release asset (OnnxTR publishes its
+                // exports only there; release assets are immutable once published)
+                assert!(
+                    f.url.starts_with("https://huggingface.co/")
+                        || (f.url.starts_with("https://github.com/") && f.url.contains("/releases/download/")),
+                    "{}",
+                    f.url
+                );
                 assert!(names.insert(f.filename), "two models share the file {}", f.filename);
             }
         }
@@ -923,6 +978,8 @@ mod tests {
             ("ppocr_manga_det", "rapidocr"),
             ("ppocr_manga_rec", "rapidocr"),
             ("ppocr_korean_rec", "rapidocr"),
+            ("ppocr_builtin", "rapidocr"),
+            ("doctr_onnx", "doctr"),
         ] {
             assert_eq!(model_spec(id).unwrap().variant, provider);
         }

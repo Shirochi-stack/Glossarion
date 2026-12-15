@@ -170,6 +170,9 @@ pub struct MangaSettings {
     pub inpaint_method: String,
     /// The local inpainting model (`manga_local_inpaint_model`: aot / aot_onnx / lama / lama_onnx / anime / anime_onnx / ...).
     pub local_inpaint_method: String,
+    /// The model file picked for the local inpainting model (`manga_{method}_model_path`, else the
+    /// older `{method}_model_path`); only mat / ollama / sd_local run it (`manga_options::user_inpaint_model`).
+    pub local_inpaint_model_path: String,
     pub rapidocr_language: String,
     pub use_custom_image_edit_endpoint: bool,
     pub custom_image_edit_endpoint: String,
@@ -265,6 +268,18 @@ pub struct MangaSettings {
     pub auto_cleanup_models: bool,
     pub unload_models_after_translation: bool,
     pub preload_local_inpainting_for_panels: bool,
+}
+
+/// The model file picked for a local inpainting model: `manga_{method}_model_path`, else the older
+/// `{method}_model_path` (`MangaTranslator` reads both, in that order).
+pub fn user_inpaint_path(cfg: &ConfigStore, method: &str) -> String {
+    let method = method.trim().to_ascii_lowercase();
+    [format!("manga_{method}_model_path"), format!("{method}_model_path")]
+        .iter()
+        .filter_map(|k| cfg.get_str(k))
+        .map(|p| p.trim().to_string())
+        .find(|p| !p.is_empty())
+        .unwrap_or_default()
 }
 
 fn str_or(cfg: &ConfigStore, key: &str, default: &str) -> String {
@@ -461,6 +476,7 @@ impl MangaSettings {
 
             skip_inpainting: b("manga_skip_inpainting", false),
             inpaint_method,
+            local_inpaint_model_path: user_inpaint_path(cfg, &local_model),
             local_inpaint_method: local_model,
             rapidocr_language: str_or(cfg, "rapidocr_language", "auto").trim().to_ascii_lowercase(),
             use_custom_image_edit_endpoint: b("use_custom_image_edit_endpoint", false),
