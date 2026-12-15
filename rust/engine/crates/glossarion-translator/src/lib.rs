@@ -49,8 +49,10 @@ pub mod runner;
 pub mod runtime_data;
 pub mod script_ban;
 pub mod torch_deps;
+pub mod torch_runner;
 pub mod tsettings;
 pub mod watermark;
+pub mod yolo;
 
 pub use chunker::split_html_chunks;
 pub use eta::EtaEstimator;

@@ -57,7 +57,7 @@ function makeApi(opts: { list?: string[]; installed?: boolean } = {}) {
     detector_types: [
       choice("rtdetr_onnx", "RT-DETR (ONNX)"),
       choice("rtdetr", "RT-DETR (PyTorch)", { available: false, reason: "Needs PyTorch; no ONNX export" }),
-      choice("yolo", "YOLO", { available: false, reason: "Needs PyTorch" }),
+      choice("yolo", "YOLOv8 (speech / text / manga)", { download_bytes: 0 }),
       choice("custom", "Custom model"),
     ],
     rtdetr_variants: [
@@ -65,6 +65,12 @@ function makeApi(opts: { list?: string[]; installed?: boolean } = {}) {
       choice("detector_int8.onnx", "INT8 (detector_int8.onnx, 43.8 MB)"),
       choice("detector-v4-s_int8.onnx", "V4 Small INT8 (detector-v4-s_int8.onnx, 11.1 MB)", { download_bytes: 11.1 * MB }),
     ],
+    yolo_models: [
+      choice("ogkalu/comic-speech-bubble-detector-yolov8m", "YOLOv8 Speech (99 MB)", { download_bytes: 99 * MB }),
+      choice("ogkalu/comic-text-segmenter-yolov8m", "YOLOv8 Text (104 MB)", { download_bytes: 104 * MB }),
+      choice("ogkalu/manga-text-detector-yolov8s", "YOLOv8 Manga (42.9 MB)", { download_bytes: 42.9 * MB }),
+    ],
+    yolo_model: String(values["manga_settings.ocr.bubble_model_path"] || "ogkalu/comic-speech-bubble-detector-yolov8m"),
     ocr_providers: [
       choice("custom-api", "Custom API (vision model)"),
       choice("google", "Google Cloud Vision"),
@@ -304,6 +310,29 @@ describe("Manga Studio", () => {
     await waitFor(() => expect(api.mangaPagesForFiles).toHaveBeenCalledWith(["/x/2.png", "/x/1.png"]));
     fireEvent.click(screen.getByRole("button", { name: /Translate All Pages/ }));
     await waitFor(() => expect(api.submitJob).toHaveBeenCalledWith("manga", ["/x/2.png", "/x/1.png"], {}));
+  });
+
+  it("picks a YOLOv8 model for the yolo detector (written to bubble_model_path)", async () => {
+    const { api } = makeApi();
+    mount(api);
+    fireEvent.click(await screen.findByRole("button", { name: "Manga Options" }));
+    const dialog = await screen.findByRole("dialog", { name: "Manga Options" });
+    // the RT-DETR exports show for rtdetr_onnx; the YOLOv8 list only for yolo
+    expect(within(dialog).queryByRole("radiogroup", { name: "YOLOv8 model" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("radio", { name: "YOLOv8 (speech / text / manga)" }));
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith({ "manga_settings.ocr.detector_type": "yolo" }));
+    const list = await within(dialog).findByRole("radiogroup", { name: "YOLOv8 model" });
+    expect(within(dialog).queryByRole("radiogroup", { name: "RT-DETR ONNX export" })).toBeNull();
+    // the model PySide6's dialog selects for yolo is checked; each export shows its download
+    expect((within(list).getByRole("radio", { name: "YOLOv8 Speech (99 MB)" }) as HTMLInputElement).checked).toBe(true);
+    expect(within(list).getByText("43 MB download")).toBeTruthy();
+    fireEvent.click(within(list).getByRole("radio", { name: "YOLOv8 Manga (42.9 MB)" }));
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledWith({ "manga_settings.ocr.bubble_model_path": "ogkalu/manga-text-detector-yolov8s" }),
+    );
+    await waitFor(() =>
+      expect((within(dialog).getByRole("radio", { name: "YOLOv8 Manga (42.9 MB)" }) as HTMLInputElement).checked).toBe(true),
+    );
   });
 
   it("renders the options: RT-DETR quants, unavailable choices with reasons, and writes values", async () => {

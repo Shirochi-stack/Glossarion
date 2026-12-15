@@ -161,6 +161,29 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
         models.notes.push("no data folder, local manga models are unavailable".into());
         return models;
     }
+    let path = |id: &str, i: usize| crate::manga::model_file_path(data_dir, id, i).unwrap_or_default();
+    let installed = |id: &str| crate::manga::model_installed(data_dir, id);
+
+    // YOLOv8 (PySide6's `yolo` detector type): its TorchScript export on the TorchScript runner
+    if crate::manga_options::uses_yolo(s) {
+        let id = crate::manga_options::yolo_model_for_path(&s.bubble_model_path);
+        if !crate::torch_runner::runner_installed(data_dir) {
+            models
+                .notes
+                .push("YOLOv8 needs the PyTorch download and its TorchScript runner (Manga > Download dependencies); using the whole page".into());
+        } else if !installed(id) {
+            models.notes.push(format!(
+                "bubble detector {} is not installed (Manga > Download dependencies); using the whole page",
+                crate::manga::model_spec(id).map(|m| m.files[0].filename).unwrap_or(id)
+            ));
+        } else {
+            let max_det = crate::yolo::max_detections(s.bubble_max_detections, s.bubble_max_detections_yolo);
+            match crate::yolo::YoloDetector::load(data_dir, &path(id, 0), s.quantize_models, max_det) {
+                Ok(d) => models.detector = Some(Arc::new(Detector::from_yolo(d))),
+                Err(e) => models.notes.push(format!("bubble detector not loaded: {e}")),
+            }
+        }
+    }
     if !crate::manga_options::needs_runtime(s) {
         return models;
     }
@@ -169,14 +192,12 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
         models.notes.push(format!("local manga models are unavailable: {e}"));
         return models;
     }
-    let path = |id: &str, i: usize| crate::manga::model_file_path(data_dir, id, i).unwrap_or_default();
-    let installed = |id: &str| crate::manga::model_installed(data_dir, id);
 
     // detector: the chosen RT-DETR export, or the user's own file
     let detector_path = if crate::manga_options::custom_detector(s) {
         Some(PathBuf::from(s.custom_detector_path()))
     } else {
-        crate::manga_options::detector_model(s).map(|id| path(id, 0))
+        crate::manga_options::detector_model(s).filter(|id| !crate::manga_options::is_torchscript_model(id)).map(|id| path(id, 0))
     };
     if let Some(p) = detector_path {
         if p.is_file() {
@@ -190,8 +211,6 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
                 p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             ));
         }
-    } else if s.bubble_detection_enabled && s.detector_type.eq_ignore_ascii_case("yolo") {
-        models.notes.push(format!("YOLOv8 detectors are not available here ({}); using the whole page", crate::manga_options::YOLO_REASON));
     }
 
     match s.ocr_provider.to_ascii_lowercase().as_str() {
@@ -258,13 +277,24 @@ fn model_cache_key(data_dir: &Path, s: &MangaSettings) -> String {
         .map(|id| format!("{id}={}", crate::manga::model_installed(data_dir, id)))
         .collect();
     format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}",
         data_dir.display(),
         crate::manga_options::custom_detector(s).then(|| s.custom_detector_path()).unwrap_or(""),
         s.detector_type,
         s.ocr_provider,
         s.local_inpaint_method,
-        installed.join(",")
+        installed.join(","),
+        // YOLOv8: the runner, FP16 (quantize_models) and the detection cap are fixed at load
+        if crate::manga_options::uses_yolo(s) {
+            format!(
+                "{}/{}/{}",
+                crate::torch_runner::runner_installed(data_dir),
+                s.quantize_models,
+                crate::yolo::max_detections(s.bubble_max_detections, s.bubble_max_detections_yolo)
+            )
+        } else {
+            String::new()
+        }
     )
 }
 
@@ -589,7 +619,15 @@ async fn detect(env: &PageEnv<'_>, img: &RgbImage) -> Result<Vec<Detection>> {
             y2: h as f32,
         }]);
     };
-    let conf = if s.rtdetr_confidence > 0.0 { s.rtdetr_confidence } else { s.bubble_confidence };
+    // PySide6: YOLO runs at bubble_confidence (0 -> 0.3), RT-DETR at rtdetr_confidence
+    let yolo = detector.is_yolo();
+    let conf = if yolo {
+        crate::yolo::confidence(s.bubble_confidence)
+    } else if s.rtdetr_confidence > 0.0 {
+        s.rtdetr_confidence
+    } else {
+        s.bubble_confidence
+    };
     let (chunk, overlap) = (s.chunk_height, s.chunk_overlap);
     // Webtoon Mode / Format Detection: chunked detection only for pages they pick
     let chunked = s.chunk_page(w, h);
@@ -606,12 +644,15 @@ async fn detect(env: &PageEnv<'_>, img: &RgbImage) -> Result<Vec<Detection>> {
     })
     .await
     .map_err(|e| anyhow!("detector task failed: {e}"))??;
-    env.debug("manga_detect", format!("RT-DETR found {} regions (confidence {conf:.2})", dets.len()));
-    dets.retain(|d| match d.class_id {
-        0 => s.detect_empty_bubbles,
-        1 => s.detect_text_bubbles,
-        _ => s.detect_free_text,
-    });
+    env.debug("manga_detect", format!("{} found {} regions (confidence {conf:.2})", if yolo { "YOLOv8" } else { "RT-DETR" }, dets.len()));
+    // PySide6's YOLO path returns every box as a text bubble without the RT-DETR class switches
+    if !yolo {
+        dets.retain(|d| match d.class_id {
+            0 => s.detect_empty_bubbles,
+            1 => s.detect_text_bubbles,
+            _ => s.detect_free_text,
+        });
+    }
     dets.retain(|d| d.width() >= s.min_region_size as f32 && d.height() >= s.min_region_size as f32);
     Ok(dets)
 }

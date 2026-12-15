@@ -74,14 +74,49 @@ pub fn rapidocr_models(s: &MangaSettings) -> Vec<&'static str> {
     out
 }
 
-/// The detector model the settings use: `None` with bubble detection off, a YOLO detector (no ONNX
-/// export) or a custom model file.
+/// PySide6's YOLOv8 detectors (`manga_settings_dialog.detector_models`): the `bubble_model_path` value
+/// (Hugging Face repo), the catalog id of its TorchScript export and the dialog's label.
+pub const YOLO_MODELS: &[(&str, &str, &str)] = &[
+    ("ogkalu/comic-speech-bubble-detector-yolov8m", "yolo_speech", "YOLOv8 Speech"),
+    ("ogkalu/comic-text-segmenter-yolov8m", "yolo_text", "YOLOv8 Text"),
+    ("ogkalu/manga-text-detector-yolov8s", "yolo_manga", "YOLOv8 Manga"),
+];
+
+/// The YOLOv8 export a `bubble_model_path` selects: the repo id, or the local file PySide6's Download
+/// button makes (`models/comic-speech-bubble-detector.pt` ...). Anything else reads as YOLOv8 Speech,
+/// the model PySide6's dialog shows for the `yolo` detector type.
+pub fn yolo_model_for_path(path: &str) -> &'static str {
+    let p = path.trim().to_ascii_lowercase().replace('\\', "/");
+    for (repo, id, _) in YOLO_MODELS {
+        let name = repo.rsplit('/').next().unwrap_or(repo);
+        // the repo name, or the .pt name (the repo name without its -yolov8m / -yolov8s suffix)
+        let stem = name.rsplit_once("-yolov8").map(|(s, _)| s).unwrap_or(name);
+        if p.contains(name) || p.rsplit('/').next().is_some_and(|f| f.starts_with(stem)) {
+            return id;
+        }
+    }
+    "yolo_speech"
+}
+
+/// True when the settings run a YOLOv8 detector (PySide6's `yolo` detector type).
+pub fn uses_yolo(s: &MangaSettings) -> bool {
+    s.bubble_detection_enabled && s.detector_type.trim().eq_ignore_ascii_case("yolo")
+}
+
+/// True when a catalog model runs on the TorchScript runner instead of ONNX Runtime.
+pub fn is_torchscript_model(id: &str) -> bool {
+    model_spec(id).is_some_and(|s| s.files.iter().any(|f| f.filename.ends_with(".torchscript")))
+}
+
+/// The detector model the settings use: `None` with bubble detection off or a custom model file; an
+/// RT-DETR ONNX export or a YOLOv8 TorchScript export.
 pub fn detector_model(s: &MangaSettings) -> Option<&'static str> {
     if !s.bubble_detection_enabled {
         return None;
     }
     match s.detector_type.trim().to_ascii_lowercase().as_str() {
         "rtdetr_onnx" | "rtdetr" | "" => Some(detector_model_for_variant(&s.rtdetr_onnx_variant)),
+        "yolo" => Some(yolo_model_for_path(&s.bubble_model_path)),
         _ => None,
     }
 }
@@ -137,9 +172,14 @@ pub fn required_models(s: &MangaSettings) -> Vec<&'static str> {
     out
 }
 
-/// True when the settings need ONNX Runtime (a local model or the user's own detector file).
+/// True when the settings need ONNX Runtime (a local ONNX model or the user's own detector file).
 pub fn needs_runtime(s: &MangaSettings) -> bool {
-    !required_models(s).is_empty() || custom_detector(s)
+    required_models(s).iter().any(|id| !is_torchscript_model(id)) || custom_detector(s)
+}
+
+/// True when the settings need the TorchScript runner (libtorch + its shim): a YOLOv8 detector.
+pub fn needs_torch(s: &MangaSettings) -> bool {
+    uses_yolo(s)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -194,10 +234,9 @@ fn mb(id: &str) -> String {
     }
 }
 
-/// Why the PyTorch-only options are not in Glossarion Rust (also in rust/KNOWN_GAPS.md). The optional
-/// PyTorch download (`torch_deps.rs`) is the libtorch runtime alone: Glossarion Rust talks to it
-/// through its C ABI and has no TorchScript or Python model code on top, so none of these run on it.
-pub const YOLO_REASON: &str = "Needs PyTorch: the model author publishes only ultralytics .pt pickles (no ONNX or TorchScript export), and the PyTorch download has no YOLO runner here yet.";
+/// Why an option is not available in Glossarion Rust (also in rust/KNOWN_GAPS.md). YOLOv8 runs on the
+/// TorchScript runner once the PyTorch download is installed; the others need Python model code.
+pub const YOLO_REASON: &str = "Needs the PyTorch (libtorch) download: get it under Optional downloads > PyTorch, then pick a YOLOv8 model here (its TorchScript export downloads with Download dependencies).";
 pub const QWEN2VL_REASON: &str = "Runs Qwen2-VL on PyTorch (transformers); no ONNX pipeline here. Use custom-api with a Qwen-VL model (for example through Ollama) instead.";
 pub const EASYOCR_REASON: &str = "Needs PyTorch (Python model code); only unofficial, unverified ONNX exports exist.";
 pub const DOCTR_REASON: &str = "Needs PyTorch or TensorFlow; the OnnxTR exports exist but their detection + recognition pipeline is not ported yet.";
@@ -279,6 +318,10 @@ pub fn option_values(cfg: &ConfigStore, s: &MangaSettings) -> Map<String, Value>
 pub struct OptionsView {
     pub detector_types: Vec<OptionChoice>,
     pub rtdetr_variants: Vec<OptionChoice>,
+    /// PySide6's YOLOv8 models (values: the `bubble_model_path` repo ids).
+    pub yolo_models: Vec<OptionChoice>,
+    /// The YOLOv8 model `bubble_model_path` selects (a `yolo_models` value).
+    pub yolo_model: String,
     pub ocr_providers: Vec<OptionChoice>,
     pub rapidocr_languages: Vec<OptionChoice>,
     pub inpaint_methods: Vec<OptionChoice>,
@@ -301,7 +344,7 @@ pub fn options_view(data_dir: &Path, cfg: &ConfigStore, s: &MangaSettings) -> Op
             &[variant_model],
             Some("PySide6 runs these weights on PyTorch; Glossarion Rust runs the same model's ONNX export."),
         ),
-        unavailable("yolo", "YOLOv8 (speech / text / manga)", YOLO_REASON),
+        yolo_choice(d),
         choice(d, "custom", "Custom model (.onnx)", &[], Some("Your own RT-DETR-compatible ONNX file (bubble model path).")),
     ];
     let rtdetr_variants = vec![
@@ -315,6 +358,13 @@ pub fn options_view(data_dir: &Path, cfg: &ConfigStore, s: &MangaSettings) -> Op
             Some("Smallest and fastest."),
         ),
     ];
+    let yolo_models: Vec<OptionChoice> = YOLO_MODELS
+        .iter()
+        .map(|(repo, id, label)| {
+            let description = model_spec(id).map(|m| m.description).unwrap_or_default();
+            choice(d, repo, &format!("{label} ({repo}, {})", mb(id)), &[*id], Some(description))
+        })
+        .collect();
     let rapid = rapidocr_models(s);
     let ocr_providers = vec![
         choice(d, "custom-api", "Your own key (vision model)", &[], Some("Reads each bubble with your main model or key pool.")),
@@ -369,6 +419,12 @@ pub fn options_view(data_dir: &Path, cfg: &ConfigStore, s: &MangaSettings) -> Op
     OptionsView {
         detector_types,
         rtdetr_variants,
+        yolo_models,
+        yolo_model: YOLO_MODELS
+            .iter()
+            .find(|(_, id, _)| *id == yolo_model_for_path(&s.bubble_model_path))
+            .map(|(repo, _, _)| repo.to_string())
+            .unwrap_or_default(),
         ocr_providers,
         rapidocr_languages,
         inpaint_methods,
@@ -378,6 +434,22 @@ pub fn options_view(data_dir: &Path, cfg: &ConfigStore, s: &MangaSettings) -> Op
         required_models: required,
         download_bytes,
     }
+}
+
+/// The YOLOv8 detector type: available once the TorchScript runner (libtorch + its shim) is
+/// installed; the YOLOv8 model list shows each export's download.
+fn yolo_choice(data_dir: &Path) -> OptionChoice {
+    let label = "YOLOv8 (speech / text / manga)";
+    if let Some(reason) = crate::torch_runner::unsupported_reason() {
+        return unavailable("yolo", label, &reason);
+    }
+    if crate::torch_deps::installed_asset(data_dir).is_none() {
+        return unavailable("yolo", label, YOLO_REASON);
+    }
+    let mut c = choice(data_dir, "yolo", label, &[], Some("PySide6's ultralytics detectors, run as TorchScript exports on the PyTorch download."));
+    // the shim of an older PyTorch download comes with Download dependencies
+    c.download_bytes = crate::torch_runner::runner_download_bytes(data_dir);
+    c
 }
 
 fn rapid_for(s: &MangaSettings, language: &str) -> Vec<&'static str> {
@@ -421,8 +493,71 @@ mod tests {
         assert_eq!(detector_model(&s), Some("rtdetr"));
         let s = settings(&[("manga_settings.ocr.bubble_detection_enabled", Value::Bool(false))]);
         assert_eq!(detector_model(&s), None);
-        let s = settings(&[("manga_settings.ocr.detector_type", Value::from("yolo"))]);
+        let s = settings(&[("manga_settings.ocr.detector_type", Value::from("custom"))]);
         assert_eq!(detector_model(&s), None);
+    }
+
+    #[test]
+    fn yolo_picks_the_export_of_the_bubble_model_path() {
+        for (path, id) in [
+            ("ogkalu/comic-speech-bubble-detector-yolov8m", "yolo_speech"),
+            ("ogkalu/comic-text-segmenter-yolov8m", "yolo_text"),
+            ("ogkalu/manga-text-detector-yolov8s", "yolo_manga"),
+            // PySide6's Download button copies the .pt to models/<name>.pt
+            ("models/comic-text-segmenter.pt", "yolo_text"),
+            ("C:\\Glossarion\\models\\manga-text-detector.pt", "yolo_manga"),
+            // empty, or left over from another detector: YOLOv8 Speech, as PySide6's dialog shows
+            ("", "yolo_speech"),
+            ("ogkalu/comic-text-and-bubble-detector", "yolo_speech"),
+        ] {
+            assert_eq!(yolo_model_for_path(path), id, "{path}");
+        }
+        let s = settings(&[
+            ("manga_settings.ocr.detector_type", Value::from("yolo")),
+            ("manga_settings.ocr.bubble_model_path", Value::from("ogkalu/manga-text-detector-yolov8s")),
+            ("manga_inpaint_method", Value::from("api")),
+        ]);
+        assert!(uses_yolo(&s) && needs_torch(&s));
+        assert_eq!(detector_model(&s), Some("yolo_manga"));
+        assert_eq!(required_models(&s), vec!["yolo_manga"]);
+        // a TorchScript export alone needs no ONNX Runtime
+        assert!(is_torchscript_model("yolo_manga") && !is_torchscript_model("rtdetr"));
+        assert!(!needs_runtime(&s));
+        let s = settings(&[("manga_settings.ocr.detector_type", Value::from("yolo"))]);
+        assert_eq!(required_models(&s), vec!["yolo_speech", "anime_onnx"]);
+        assert!(needs_runtime(&s));
+        let s = settings(&[
+            ("manga_settings.ocr.detector_type", Value::from("yolo")),
+            ("manga_settings.ocr.bubble_detection_enabled", Value::Bool(false)),
+        ]);
+        assert!(!uses_yolo(&s) && !needs_torch(&s) && detector_model(&s).is_none());
+    }
+
+    #[test]
+    fn yolo_waits_for_the_pytorch_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap();
+        let cfg = ConfigStore::new(db);
+        let mut m = Map::new();
+        m.insert("manga_settings.ocr.detector_type".into(), Value::from("yolo"));
+        m.insert("manga_settings.ocr.bubble_model_path".into(), Value::from("models/comic-text-segmenter.pt"));
+        cfg.patch(&m).unwrap();
+        let s = MangaSettings::load(&cfg);
+        let view = options_view(tmp.path(), &cfg, &s);
+        let yolo = view.detector_types.iter().find(|c| c.value == "yolo").unwrap();
+        // no libtorch in a new data folder: disabled, saying what to download
+        assert!(!yolo.available);
+        let reason = yolo.reason.clone().unwrap();
+        assert!(reason.contains("PyTorch"), "{reason}");
+        let values: Vec<&str> = view.yolo_models.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, YOLO_MODELS.iter().map(|m| m.0).collect::<Vec<_>>());
+        assert_eq!(view.yolo_model, "ogkalu/comic-text-segmenter-yolov8m");
+        for c in &view.yolo_models {
+            assert!(c.available && c.download_bytes > 40_000_000, "{}", c.value);
+            assert_eq!(c.models.len(), 1);
+            assert!(is_torchscript_model(&c.models[0]));
+        }
+        assert_eq!(view.required_models, vec!["yolo_text", "anime_onnx"]);
     }
 
     #[test]
@@ -507,6 +642,7 @@ mod tests {
             .detector_types
             .iter()
             .chain(&view.rtdetr_variants)
+            .chain(&view.yolo_models)
             .chain(&view.ocr_providers)
             .chain(&view.inpaint_methods)
             .chain(&view.local_inpaint_models)

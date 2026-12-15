@@ -181,6 +181,14 @@ jobs:
       - name: Engine tests
         run: cargo test --manifest-path rust/engine/Cargo.toml --workspace
 
+      # The YOLOv8 detectors end to end on the real downloads: the pinned libtorch CPU archive and the
+      # TorchScript runner shim (torch_deps / torch_runner install), the three pinned exports, then
+      # detection on assets/site/shots/manga-before.webp checked against ultralytics' predictions.
+      - name: YOLOv8 on libtorch (end to end)
+        env:
+          GLOSSARION_TORCH_E2E_DIR: ${{ runner.temp }}/torch-e2e
+        run: cargo test --manifest-path rust/engine/Cargo.toml -p glossarion-translator --lib yolo_end_to_end_on_libtorch -- --ignored --nocapture
+
       - name: npm ci
         working-directory: rust/desktop
         run: npm ci --no-audit --no-fund

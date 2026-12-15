@@ -96,6 +96,49 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
             sha256: "5fe9e4f576e49d4e7e8b0e029d6d3cdc252abd4694113e1cae120e62c931ea79",
         }],
     },
+    // PySide6's YOLOv8 detectors (detector_type 'yolo'; `bubble_model_path` is the Hugging Face repo).
+    // The authors publish only ultralytics .pt pickles: these are their TorchScript exports (yolo export
+    // format=torchscript imgsz=640, rust/torch_runner/export_yolo.py), run by the TorchScript runner on
+    // the PyTorch download (yolo.rs); `.torchscript` files never need ONNX Runtime.
+    ModelSpec {
+        id: "yolo_speech",
+        name: "YOLOv8 Speech (comic-speech-bubble-detector-yolov8m, TorchScript)",
+        role: "detector",
+        variant: "ogkalu/comic-speech-bubble-detector-yolov8m",
+        description: "YOLOv8m speech bubble detector (text bubbles and free text). Runs on the PyTorch download.",
+        files: &[ModelFile {
+            filename: "comic-speech-bubble-detector.torchscript",
+            url: "https://github.com/Shirochi-stack/Glossarion/releases/download/torch-runner-v1/comic-speech-bubble-detector.torchscript",
+            size: 103_904_774,
+            sha256: "51694ae5316478832806efe046bf671d9c308fd09054b1730a1b099f5aff1af1",
+        }],
+    },
+    ModelSpec {
+        id: "yolo_text",
+        name: "YOLOv8 Text (comic-text-segmenter-yolov8m, TorchScript)",
+        role: "detector",
+        variant: "ogkalu/comic-text-segmenter-yolov8m",
+        description: "YOLOv8m comic text segmenter (its boxes; PySide6 does not use its masks). Runs on the PyTorch download.",
+        files: &[ModelFile {
+            filename: "comic-text-segmenter.torchscript",
+            url: "https://github.com/Shirochi-stack/Glossarion/releases/download/torch-runner-v1/comic-text-segmenter.torchscript",
+            size: 109_488_300,
+            sha256: "c6ded14c8733ba1bdda6cf38f82252d118b6af0370722929324b2bde98cc195e",
+        }],
+    },
+    ModelSpec {
+        id: "yolo_manga",
+        name: "YOLOv8 Manga (manga-text-detector-yolov8s, TorchScript)",
+        role: "detector",
+        variant: "ogkalu/manga-text-detector-yolov8s",
+        description: "YOLOv8s manga text detector (balloons, boxes, text outside balloons). Runs on the PyTorch download.",
+        files: &[ModelFile {
+            filename: "manga-text-detector.torchscript",
+            url: "https://github.com/Shirochi-stack/Glossarion/releases/download/torch-runner-v1/manga-text-detector.torchscript",
+            size: 44_948_918,
+            sha256: "ea1094f4969910b6aaaf8bd5610d8eca557aef4bb87857a542661d893edeacf0",
+        }],
+    },
     ModelSpec {
         id: "anime_onnx",
         name: "Anime / Manga LaMa inpainter (anime_onnx)",
@@ -900,7 +943,14 @@ mod tests {
                 assert!(f.size > 0, "{}: {} has no size", spec.id, f.filename);
                 assert_eq!(f.sha256.len(), 64, "{}: {} has no sha256", spec.id, f.filename);
                 assert!(f.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-                assert!(f.url.starts_with("https://huggingface.co/"), "{}", f.url);
+                // Hugging Face, or this repo's TorchScript runner release (exports made by build-rust.yml)
+                let torchscript = f.filename.ends_with(".torchscript");
+                if torchscript {
+                    assert!(f.url == crate::torch_runner::release_url(f.filename), "{}", f.url);
+                } else {
+                    assert!(f.url.starts_with("https://huggingface.co/"), "{}", f.url);
+                }
+                assert_eq!(torchscript, spec.id.starts_with("yolo_"), "{}", spec.id);
                 assert!(names.insert(f.filename), "two models share the file {}", f.filename);
             }
         }
@@ -911,7 +961,18 @@ mod tests {
         // PySide6: manga_settings_dialog.rtdetr_onnx_variants / bubble_detector.RTDETR_ONNX_FILENAMES
         let detectors: Vec<&str> =
             MANGA_MODEL_CATALOG.iter().filter(|s| s.role == "detector").map(|s| s.variant).collect();
-        assert_eq!(detectors, vec!["detector.onnx", "detector_int8.onnx", "detector-v4-s_int8.onnx"]);
+        // ... and manga_settings_dialog.detector_models' YOLOv8 repos (the bubble_model_path values)
+        assert_eq!(
+            detectors,
+            vec![
+                "detector.onnx",
+                "detector_int8.onnx",
+                "detector-v4-s_int8.onnx",
+                "ogkalu/comic-speech-bubble-detector-yolov8m",
+                "ogkalu/comic-text-segmenter-yolov8m",
+                "ogkalu/manga-text-detector-yolov8s",
+            ]
+        );
         // PySide6: manga_models.REGISTRY inpainter selectors
         let inpainters: Vec<&str> =
             MANGA_MODEL_CATALOG.iter().filter(|s| s.role == "inpaint").map(|s| s.variant).collect();

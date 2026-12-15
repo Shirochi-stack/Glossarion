@@ -14,10 +14,12 @@
 //!   and checked through libtorch's C ABI (the `aoti_torch_*` functions torch_cpu exports as
 //!   `extern "C"`). Nothing in libtorch's C++ API is called: there is no Rust-side C++ binding.
 //!
-//! What uses it today: the CUDA build supplies CUDA 12.6 + cuDNN 9 to ONNX Runtime's CUDA provider
+//! What uses it: the TorchScript runner (`torch_runner.rs`: a pinned C ABI shim over libtorch's
+//! TorchScript API, downloaded with libtorch into the same folder) runs the YOLOv8 bubble detectors
+//! (`yolo.rs`). The CUDA build also supplies CUDA 12.6 + cuDNN 9 to ONNX Runtime's CUDA provider
 //! (`manga_deps::preload_cuda_from_torch`; on Windows it holds every library that provider loads).
-//! No manga option runs on libtorch itself yet: the PyTorch-only options (YOLOv8, Qwen2-VL, EasyOCR,
-//! DocTR, MAT, sd_local) stay disabled with their reasons (`manga_options.rs`, rust/KNOWN_GAPS.md).
+//! The other PyTorch-only options (Qwen2-VL, EasyOCR, MAT, sd_local) stay disabled with their
+//! reasons (`manga_options.rs`, rust/KNOWN_GAPS.md).
 
 use crate::compute::{self, Device};
 use crate::manga_deps::{download_client, download_verified, extract_members, installer_for, spawn_install, InstallProgress, Installer};
@@ -241,8 +243,9 @@ pub struct TorchCheck {
 
 static LAST_CHECK: Mutex<Option<TorchCheck>> = Mutex::new(None);
 
-/// Open one library of the runtime folder and keep it loaded for the life of the process.
-fn open_library(path: &Path) -> Result<libloading::Library> {
+/// Open one library of the runtime folder (or the TorchScript runner shim next to it); callers keep
+/// it loaded for the life of the process.
+pub(crate) fn open_library(path: &Path) -> Result<libloading::Library> {
     // SAFETY: loading libtorch runs its static initialisers, which only register operators; the
     // library is never unloaded (callers forget it), so no symbol outlives it.
     #[cfg(windows)]
@@ -301,6 +304,29 @@ pub fn check(data_dir: &Path) -> TorchCheck {
     result
 }
 
+static LOADED: Mutex<Option<(PathBuf, TorchCheck)>> = Mutex::new(None);
+
+/// Load the installed libtorch once per process (the TorchScript runner's first step): the check of
+/// the first successful load is kept, so later callers do not open the libraries again.
+pub fn ensure_loaded(data_dir: &Path) -> Result<TorchCheck> {
+    let dir = installed_asset(data_dir).map(|a| asset_dir(data_dir, a)).ok_or_else(|| anyhow!("PyTorch (libtorch) is not installed"))?;
+    if let Ok(g) = LOADED.lock() {
+        if let Some((d, c)) = g.as_ref() {
+            if *d == dir {
+                return Ok(c.clone());
+            }
+        }
+    }
+    let c = check(data_dir);
+    if let Some(e) = &c.error {
+        bail!("libtorch did not load: {e}");
+    }
+    if let Ok(mut g) = LOADED.lock() {
+        *g = Some((dir, c.clone()));
+    }
+    Ok(c)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------------------------
@@ -336,6 +362,8 @@ pub struct TorchStatus {
     pub nvidia_gpus: Option<u32>,
     /// The last load check of this process.
     pub check: Option<TorchCheck>,
+    /// The TorchScript runner shim that comes with the download (`torch_runner.rs`).
+    pub runner: crate::torch_runner::RunnerStatus,
     /// What the download is for, or why it is not offered here.
     pub note: String,
     pub progress: InstallProgress,
@@ -366,7 +394,8 @@ pub fn status(data_dir: &Path) -> TorchStatus {
             .to_string(),
         _ => format!(
             "libtorch {TORCH_VERSION}, PyTorch's C++ runtime, loaded at runtime from the data folder. The GPU build also gives \
-             ONNX Runtime its CUDA {TORCH_CUDA} and cuDNN libraries. No manga option runs on libtorch yet."
+             ONNX Runtime its CUDA {TORCH_CUDA} and cuDNN libraries. Glossarion's TorchScript runner comes with it and \
+             runs the YOLOv8 bubble detectors (Manga)."
         ),
     };
     TorchStatus {
@@ -379,6 +408,7 @@ pub fn status(data_dir: &Path) -> TorchStatus {
         device: compute::effective(data_dir),
         nvidia_gpus: if gpu_kind == Some("cuda") { compute::nvidia_gpus() } else { None },
         check: LAST_CHECK.lock().ok().and_then(|g| g.clone()),
+        runner: crate::torch_runner::runner_status(data_dir),
         note,
         progress: installer_for(data_dir, KIND).progress(),
     }
@@ -404,28 +434,51 @@ pub fn start_install(data_dir: &Path, device: Device) -> Result<bool> {
 }
 
 async fn install(data: PathBuf, asset: &'static TorchAsset, inst: &Installer, cancel: &CancellationToken) -> Result<()> {
-    if !is_installed(&data, asset) {
-        inst.update(|p| {
-            p.item = format!("PyTorch (libtorch {})", asset.build());
-            p.phase = "downloading".into();
-            p.total_bytes = asset.size;
-        });
-        let client = download_client();
-        let downloads = torch_root(&data).join(".downloads");
+    inst.update(|p| {
+        p.item = format!("PyTorch (libtorch {})", asset.build());
+        p.phase = "downloading".into();
+        p.total_bytes = crate::torch_runner::runner_download_bytes_for(&data, asset);
+    });
+    let client = download_client();
+    let mut on_bytes = |n: u64| inst.update(|p| p.done_bytes = n);
+    install_runtime(&client, &data, asset, cancel, &mut on_bytes, &|phase: &str| inst.update(|p| p.phase = phase.into())).await
+}
+
+/// Download, check and unpack `asset` when it is not installed, fetch the TorchScript runner shim
+/// into its folder when missing, then open it once to check it loads. `on_bytes` counts the archive's
+/// bytes, then the shim's after them.
+pub(crate) async fn install_runtime(
+    client: &reqwest::Client,
+    data: &Path,
+    asset: &'static TorchAsset,
+    cancel: &CancellationToken,
+    on_bytes: &mut (dyn FnMut(u64) + Send),
+    on_phase: &(dyn Fn(&str) + Sync),
+) -> Result<()> {
+    let mut base = 0u64;
+    if !is_installed(data, asset) {
+        on_phase("downloading");
+        let downloads = torch_root(data).join(".downloads");
         std::fs::create_dir_all(&downloads)?;
         let archive = downloads.join(asset.archive());
-        let mut on_bytes = |n: u64| inst.update(|p| p.done_bytes = n);
-        download_verified(&client, &asset.url(), &archive, Some(asset.size), Some(asset.sha256), cancel, &mut on_bytes).await?;
-        inst.update(|p| p.phase = "unpacking".into());
-        let (d, a) = (data.clone(), archive.clone());
+        download_verified(client, &asset.url(), &archive, Some(asset.size), Some(asset.sha256), cancel, on_bytes).await?;
+        on_phase("unpacking");
+        let (d, a) = (data.to_path_buf(), archive.clone());
         tokio::task::spawn_blocking(move || unpack(&d, asset, &a))
             .await
             .map_err(|e| anyhow!("unpacking libtorch stopped: {e}"))??;
         let _ = std::fs::remove_file(&archive);
         let _ = std::fs::remove_dir(&downloads);
+        base = asset.size;
     }
-    inst.update(|p| p.phase = "checking".into());
-    let result = tokio::task::spawn_blocking(move || check(&data)).await.map_err(|e| anyhow!("{e}"))?;
+    if !crate::torch_runner::shim_installed(data, asset) && crate::torch_runner::shim_for(asset.os, asset.arch).is_some() {
+        on_phase("downloading the TorchScript runner");
+        let mut shim_bytes = |n: u64| on_bytes(base + n);
+        crate::torch_runner::install_shim(client, data, asset, cancel, &mut shim_bytes).await?;
+    }
+    on_phase("checking");
+    let d = data.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || check(&d)).await.map_err(|e| anyhow!("{e}"))?;
     match result.error {
         None => Ok(()),
         Some(e) => Err(anyhow!("libtorch was installed but did not load: {e}")),
