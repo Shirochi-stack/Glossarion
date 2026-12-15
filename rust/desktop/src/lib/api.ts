@@ -786,6 +786,10 @@ export interface MangaOptionsView {
   detector_types: MangaOptionChoice[];
   /** manga_settings.ocr.rtdetr_onnx_variant */
   rtdetr_variants: MangaOptionChoice[];
+  /** PySide6's YOLOv8 models (values: the manga_settings.ocr.bubble_model_path repo ids). */
+  yolo_models: MangaOptionChoice[];
+  /** The yolo_models value bubble_model_path selects. */
+  yolo_model: string;
   /** manga_ocr_provider */
   ocr_providers: MangaOptionChoice[];
   /** rapidocr_language */

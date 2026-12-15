@@ -106,19 +106,40 @@ fn build_session(path: &Path) -> Result<Session> {
 // RT-DETR bubble / text detector
 // ---------------------------------------------------------------------------------------------
 
+/// The bubble detector of a run: the RT-DETR ONNX export (or a custom RT-DETR-compatible .onnx) on
+/// ONNX Runtime, or a YOLOv8 TorchScript export on the TorchScript runner (`yolo.rs`).
 pub struct Detector {
-    session: Mutex<Session>,
+    backend: Backend,
+}
+
+enum Backend {
+    Rtdetr(Mutex<Session>),
+    Yolo(crate::yolo::YoloDetector),
 }
 
 impl Detector {
     pub fn load(path: &Path) -> Result<Self> {
         Ok(Self {
-            session: Mutex::new(build_session(path)?),
+            backend: Backend::Rtdetr(Mutex::new(build_session(path)?)),
         })
     }
 
-    /// One detector pass over `img` (resized to 640 x 640, as the Python detector does).
+    pub fn from_yolo(yolo: crate::yolo::YoloDetector) -> Self {
+        Self { backend: Backend::Yolo(yolo) }
+    }
+
+    /// A YOLOv8 detector (PySide6's `yolo` detector type): every box is a text bubble.
+    pub fn is_yolo(&self) -> bool {
+        matches!(self.backend, Backend::Yolo(_))
+    }
+
+    /// One detector pass over `img`: RT-DETR resizes it to 640 x 640 as the Python detector does;
+    /// YOLOv8 letterboxes it as ultralytics does (`yolo.rs`).
     pub fn detect(&self, img: &RgbImage, confidence: f32) -> Result<Vec<Detection>> {
+        let session = match &self.backend {
+            Backend::Rtdetr(s) => s,
+            Backend::Yolo(y) => return y.detect(img, confidence),
+        };
         let (w, h) = img.dimensions();
         if w == 0 || h == 0 {
             return Ok(Vec::new());
@@ -129,10 +150,7 @@ impl Detector {
             .map_err(|e| anyhow!("detector input: {e}"))?;
         let sizes = Tensor::from_array((vec![1i64, 2], vec![w as i64, h as i64]))
             .map_err(|e| anyhow!("detector size input: {e}"))?;
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| anyhow!("detector session poisoned"))?;
+        let mut session = session.lock().map_err(|_| anyhow!("detector session poisoned"))?;
         let outputs = session
             .run(ort::inputs!["images" => images, "orig_target_sizes" => sizes])
             .map_err(|e| anyhow!("detector run failed: {e}"))?;

@@ -548,6 +548,26 @@ fn ort_variants(data_dir: &Path) -> Vec<OrtVariant> {
         .collect()
 }
 
+/// The TorchScript runner a YOLOv8 detector runs on: the PyTorch (libtorch) download of the CPU / GPU
+/// choice when none is installed, and its shim.
+fn torch_runner_item(data_dir: &Path) -> DepItem {
+    let download_bytes = crate::torch_runner::runner_download_bytes(data_dir);
+    let installed = crate::torch_runner::runner_installed(data_dir);
+    let name = match crate::torch_deps::installed_asset(data_dir) {
+        Some(a) => format!("TorchScript runner for {}", a.label()),
+        None => format!("PyTorch {} (libtorch) + TorchScript runner", crate::torch_deps::TORCH_VERSION),
+    };
+    DepItem {
+        id: "torch_runner".into(),
+        name,
+        description: crate::torch_runner::unsupported_reason().unwrap_or_else(|| {
+            "Runs the YOLOv8 detectors (TorchScript exports) on libtorch; the same download as Optional downloads > PyTorch.".into()
+        }),
+        installed,
+        download_bytes: if installed { 0 } else { download_bytes },
+    }
+}
+
 fn model_items(data_dir: &Path, settings: &MangaSettings) -> Vec<DepItem> {
     let models = crate::manga::list_manga_models(data_dir);
     crate::manga_options::required_models(settings)
@@ -572,10 +592,15 @@ pub fn status(data_dir: &Path, settings: &MangaSettings) -> DepsStatus {
     if needs_runtime {
         items.push(runtime_item(data_dir));
     }
+    let needs_torch = crate::manga_options::needs_torch(settings);
+    if needs_torch {
+        items.push(torch_runner_item(data_dir));
+    }
     items.extend(model_items(data_dir, settings));
     let supported = current_ort_asset().is_some();
+    let torch_ok = !needs_torch || crate::torch_runner::unsupported_reason().is_none();
     DepsStatus {
-        installed: (supported || !needs_runtime) && items.iter().all(|i| i.installed),
+        installed: (supported || !needs_runtime) && torch_ok && items.iter().all(|i| i.installed),
         supported,
         platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         ort_version: ORT_VERSION.into(),
@@ -690,6 +715,11 @@ async fn install_all(data_dir: &Path, settings: &MangaSettings, inst: &Installer
             st.platform
         ));
     }
+    if crate::manga_options::needs_torch(settings) {
+        if let Some(reason) = crate::torch_runner::unsupported_reason() {
+            return Err(anyhow!(reason));
+        }
+    }
     let total: u64 = st.download_bytes;
     let mut base: u64 = 0;
     inst.update(|p| {
@@ -706,6 +736,11 @@ async fn install_all(data_dir: &Path, settings: &MangaSettings, inst: &Installer
         let mut on_bytes = |done: u64| inst.update(|p| p.done_bytes = start + done);
         if item.id == "onnxruntime" {
             install_ort(&client, data_dir, cancel, &mut on_bytes, &|phase: &str| {
+                inst.update(|p| p.phase = phase.into());
+            })
+            .await?;
+        } else if item.id == "torch_runner" {
+            crate::torch_runner::install_runner(&client, data_dir, cancel, &mut on_bytes, &|phase: &str| {
                 inst.update(|p| p.phase = phase.into());
             })
             .await?;
@@ -1078,6 +1113,33 @@ mod tests {
             assert!(st.download_bytes > 200 * 1024 * 1024);
             assert!(ensure_ort(tmp.path()).unwrap_err().to_string().contains("Download dependencies"));
         }
+    }
+
+    #[test]
+    fn yolo_asks_for_the_torchscript_runner_and_its_export_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = settings_with(&[
+            ("manga_inpaint_method", serde_json::Value::from("api")),
+            ("manga_settings.ocr.detector_type", serde_json::Value::from("yolo")),
+            ("manga_settings.ocr.bubble_model_path", serde_json::Value::from("ogkalu/manga-text-detector-yolov8s")),
+        ]);
+        let st = status(tmp.path(), &s);
+        // no ONNX Runtime: the export runs on libtorch
+        let ids: Vec<&str> = st.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["torch_runner", "yolo_manga"]);
+        assert!(!st.installed);
+        let runner = &st.items[0];
+        assert_eq!(runner.download_bytes, crate::torch_runner::runner_download_bytes(tmp.path()));
+        assert_eq!(st.items[1].download_bytes, 44_948_918);
+        if crate::torch_runner::unsupported_reason().is_none() {
+            // libtorch (hundreds of MB) and the shim
+            assert!(runner.download_bytes > 100 * 1024 * 1024, "{}", runner.download_bytes);
+            assert!(runner.name.contains("libtorch"), "{}", runner.name);
+        }
+        // the default LaMa cleaning still needs ONNX Runtime next to it
+        let s = settings_with(&[("manga_settings.ocr.detector_type", serde_json::Value::from("yolo"))]);
+        let ids: Vec<String> = status(tmp.path(), &s).items.into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec!["onnxruntime", "torch_runner", "yolo_speech", "anime_onnx"]);
     }
 
     #[test]

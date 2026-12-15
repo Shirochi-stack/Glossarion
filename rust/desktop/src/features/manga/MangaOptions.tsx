@@ -231,6 +231,16 @@ export function MangaOptionsForm({ onChanged }: { onChanged?: () => void }) {
                 />
               </Row>
             )}
+            {detector === "yolo" && (
+              <Row label="YOLOv8 model" hint="TorchScript export of the model, run on the PyTorch download.">
+                <ChoiceList
+                  label="YOLOv8 model"
+                  choices={view.yolo_models}
+                  value={view.yolo_model}
+                  onChange={(v) => void set(K.bubbleModelPath, v)}
+                />
+              </Row>
+            )}
             {detector === "custom" && (
               <Row label="Custom model path">
                 <div className="flex items-center gap-2">
