@@ -402,6 +402,24 @@ pub struct Inpainter {
     mask_input_image: bool,
     /// AOT (`aot.onnx`): image in -1..1 with the masked area blanked, output in -1..1.
     aot: bool,
+    /// The output is already 0..255 (Carve's LaMa); else 0..1 outputs are scaled up.
+    output_0_255: bool,
+}
+
+/// True for an ONNX file: the `.onnx` extension, or a protobuf ModelProto that starts with its
+/// `ir_version` field (byte 0x08), the test `LocalInpainter.load_model` makes for files of any name.
+pub fn is_onnx_file(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if ext == "onnx" {
+        return true;
+    }
+    use std::io::Read;
+    let mut first = [0u8; 1];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut first)).is_ok() && first[0] == 0x08
+}
+
+fn fixed_512_name(name: &str) -> bool {
+    name.contains("lama_fp32") || name.contains("carve")
 }
 
 impl Inpainter {
@@ -411,7 +429,7 @@ impl Inpainter {
             .file_name()
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        let fixed_512 = name.contains("lama_fp32") || name.contains("carve");
+        let fixed_512 = fixed_512_name(&name);
         let aot = name.contains("aot");
         let mut names = session.inputs.iter().map(|i| i.name.clone());
         let image_input = names.next().unwrap_or_else(|| "image".into());
@@ -423,6 +441,47 @@ impl Inpainter {
             mask_input,
             mask_input_image: !fixed_512,
             aot,
+            output_0_255: fixed_512,
+        })
+    }
+
+    /// The model file picked for mat / ollama / sd_local (`manga_{method}_model_path`), run the way
+    /// PySide6's `LocalInpainter` runs a loaded ONNX model of a method with no ONNX recipe of its own:
+    /// LaMa normalisation (image 0..1, mask 0 / 1, the masked area not blanked), a fixed 512 x 512
+    /// input when the model's first input is 512 x 512 (or a Carve LaMa file name), else padded to a
+    /// multiple of 8; 0..1 outputs scaled to 0..255. Files that are not ONNX need PyTorch.
+    pub fn load_user_model(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Err(anyhow!("the model file {} does not exist", path.display()));
+        }
+        if !is_onnx_file(path) {
+            return Err(anyhow!(
+                "{} is not an ONNX model; PySide6 runs .pt / .ckpt / .safetensors files on PyTorch, which Glossarion Rust does not have",
+                path.display()
+            ));
+        }
+        let session = build_session(path)?;
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let shape_512 = session
+            .inputs
+            .first()
+            .and_then(|i| i.input_type.tensor_shape())
+            .is_some_and(|s| s.len() == 4 && s[2] == 512 && s[3] == 512);
+        let fixed_512 = shape_512 || fixed_512_name(&name);
+        let mut names = session.inputs.iter().map(|i| i.name.clone());
+        let image_input = names.next().unwrap_or_else(|| "image".into());
+        let mask_input = names.next().unwrap_or_else(|| "mask".into());
+        Ok(Self {
+            session: Mutex::new(session),
+            fixed_512,
+            image_input,
+            mask_input,
+            mask_input_image: false,
+            aot: false,
+            output_0_255: false,
         })
     }
 
@@ -480,7 +539,7 @@ impl Inpainter {
         let (oh, ow) = (dims[2] as u32, dims[3] as u32);
         let oplane = (oh * ow) as usize;
         let max_v = data.iter().cloned().fold(f32::MIN, f32::max);
-        let scale = if self.fixed_512 || max_v > 2.0 { 1.0 } else { 255.0 };
+        let scale = if self.output_0_255 || max_v > 2.0 { 1.0 } else { 255.0 };
         let mut raw = RgbImage::new(ow, oh);
         for y in 0..oh {
             for x in 0..ow {
@@ -550,6 +609,8 @@ pub struct MangaModels {
     pub hayai: Option<std::sync::Arc<crate::manga_ocr_local::HayaiOcr>>,
     /// RapidOCR with the PP-OCR manga / Korean models (`rapidocr` provider).
     pub rapid: Option<std::sync::Arc<crate::manga_ocr_local::RapidOcr>>,
+    /// DocTR through its OnnxTR exports (`doctr` provider).
+    pub doctr: Option<std::sync::Arc<crate::manga_ocr_doctr::DocTr>>,
     /// Why a model that was wanted could not be loaded (shown in the job log).
     pub notes: Vec<String>,
 }

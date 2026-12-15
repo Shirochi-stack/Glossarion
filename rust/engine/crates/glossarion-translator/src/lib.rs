@@ -27,6 +27,7 @@ pub mod manga_imgproc;
 pub mod manga_cloud;
 pub mod manga_cloud_flow;
 pub mod manga_debug;
+pub mod manga_ocr_doctr;
 pub mod manga_ocr_local;
 pub mod manga_options;
 pub mod manga_ram;

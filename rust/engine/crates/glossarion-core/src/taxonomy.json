@@ -14819,41 +14819,6 @@
               "visible_rule": null
             },
             {
-              "key": "rapidocr_detection_mode",
-              "label": "RapidOCR Detection Mode",
-              "tooltip": "",
-              "type": "choice",
-              "widget": "choice",
-              "managed_by": "",
-              "default": "document",
-              "choices": [
-                [
-                  "document",
-                  "Document"
-                ],
-                [
-                  "manga",
-                  "Manga"
-                ],
-                [
-                  "auto",
-                  "Auto"
-                ]
-              ],
-              "min": null,
-              "max": null,
-              "category": "extraction",
-              "subtab": "Manga",
-              "section": "manga.settings",
-              "group": "",
-              "sort_rank": 100,
-              "hidden": false,
-              "readonly": "",
-              "secret": false,
-              "lock_rule": null,
-              "visible_rule": null
-            },
-            {
               "key": "rapidocr_language",
               "label": "RapidOCR Reading Model",
               "tooltip": "Japanese / Chinese: PP-OCRv6 manga models (vertical and horizontal text, 23 MB download).\nKorean: PP-OCRv5 Korean reader (13 MB more). Auto uses the OCR language hints: both readers\nwhen they include Korean and Japanese/Chinese, the Korean one for the lines it reads better.\nBuilt-in: the Chinese models that come with RapidOCR (no download, weak on Japanese and Korean).",
@@ -14879,28 +14844,6 @@
                   "Built-in (RapidOCR's own Chinese models)"
                 ]
               ],
-              "min": null,
-              "max": null,
-              "category": "extraction",
-              "subtab": "Manga",
-              "section": "manga.settings",
-              "group": "",
-              "sort_rank": 100,
-              "hidden": false,
-              "readonly": "",
-              "secret": false,
-              "lock_rule": null,
-              "visible_rule": null
-            },
-            {
-              "key": "rapidocr_use_recognition",
-              "label": "RapidOCR Use Recognition",
-              "tooltip": "",
-              "type": "bool",
-              "widget": "bool",
-              "managed_by": "",
-              "default": true,
-              "choices": null,
               "min": null,
               "max": null,
               "category": "extraction",
@@ -22171,6 +22114,63 @@
       "sort_rank": 100,
       "hidden": true,
       "readonly": "PySide6 reads SYNTHETIC_MERGE_HEADERS into its config and nothing uses it; Request Merging writes no synthetic headers on desktop either",
+      "secret": false,
+      "lock_rule": null,
+      "visible_rule": null
+    },
+    {
+      "key": "rapidocr_detection_mode",
+      "label": "RapidOCR Detection Mode",
+      "tooltip": "",
+      "type": "choice",
+      "widget": "choice",
+      "managed_by": "",
+      "default": "document",
+      "choices": [
+        [
+          "document",
+          "Document"
+        ],
+        [
+          "manga",
+          "Manga"
+        ],
+        [
+          "auto",
+          "Auto"
+        ]
+      ],
+      "min": null,
+      "max": null,
+      "category": "extraction",
+      "subtab": "Manga",
+      "section": "manga.settings",
+      "group": "",
+      "sort_rank": 100,
+      "hidden": true,
+      "readonly": "PySide6 saves it but never reads it (RapidOCR ignores the detection_mode argument)",
+      "secret": false,
+      "lock_rule": null,
+      "visible_rule": null
+    },
+    {
+      "key": "rapidocr_use_recognition",
+      "label": "RapidOCR Use Recognition",
+      "tooltip": "",
+      "type": "bool",
+      "widget": "bool",
+      "managed_by": "",
+      "default": true,
+      "choices": null,
+      "min": null,
+      "max": null,
+      "category": "extraction",
+      "subtab": "Manga",
+      "section": "manga.settings",
+      "group": "",
+      "sort_rank": 100,
+      "hidden": true,
+      "readonly": "PySide6 saves it but never reads it (RapidOCR ignores the use_recognition argument; it is only logged)",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null

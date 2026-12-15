@@ -800,6 +800,9 @@ export interface MangaOptionsView {
   local_inpaint_models: MangaOptionChoice[];
   /** manga_settings.cloud_inpaint_model */
   cloud_inpaint_models: MangaOptionChoice[];
+  /** mat / ollama / sd_local: the config key of their model file (`manga_{method}_model_path`) and
+   *  why nothing runs without one. Absent for the other local models. */
+  local_model_file?: { key: string; note: string } | null;
   /** Current value of every option key, keyed by the dotted config key. */
   values: Record<string, unknown>;
   /** Model ids the current settings need. */

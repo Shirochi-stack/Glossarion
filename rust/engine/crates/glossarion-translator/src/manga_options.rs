@@ -43,13 +43,14 @@ pub fn inpaint_model_for(local_model: &str) -> Option<&'static str> {
 }
 
 /// The RapidOCR model sets a run loads (`manga_models.rapidocr_model_sets`): `manga` / `korean` as
-/// picked; for `auto` the OCR language hints decide (Korean only -> korean, ja/zh only -> manga,
-/// both -> manga with the Korean reader for the lines it reads better). `builtin` (the models the
-/// rapidocr Python package ships) is not downloadable here and reads as `auto`.
+/// picked; none for `builtin` (the models the rapidocr Python package ships, see
+/// [`rapidocr_models`]); for `auto` the OCR language hints decide (Korean only -> korean, ja/zh
+/// only -> manga, both -> manga with the Korean reader for the lines it reads better).
 pub fn rapidocr_sets(language: &str, hints: &[String]) -> Vec<&'static str> {
     match language.trim().to_ascii_lowercase().as_str() {
         "manga" => return vec!["manga"],
         "korean" => return vec!["korean"],
+        "builtin" => return Vec::new(),
         _ => {}
     }
     let hints: Vec<String> = hints.iter().map(|h| h.trim().to_ascii_lowercase().chars().take(2).collect()).collect();
@@ -65,10 +66,15 @@ pub fn rapidocr_sets(language: &str, hints: &[String]) -> Vec<&'static str> {
     out
 }
 
-/// Catalog ids of the RapidOCR models for the settings (detector first, then the readers).
+/// Catalog ids of the RapidOCR models for the settings (detector first, then the readers). With no
+/// model set (`builtin`) it is the package's own PP-OCRv4 models (detector, reader, classifier).
 pub fn rapidocr_models(s: &MangaSettings) -> Vec<&'static str> {
+    let sets = rapidocr_sets(&s.rapidocr_language, &s.language_hints);
+    if sets.is_empty() {
+        return vec!["ppocr_builtin"];
+    }
     let mut out = vec!["ppocr_manga_det"];
-    for set in rapidocr_sets(&s.rapidocr_language, &s.language_hints) {
+    for set in sets {
         out.push(if set == "korean" { "ppocr_korean_rec" } else { "ppocr_manga_rec" });
     }
     out
@@ -134,6 +140,7 @@ pub fn ocr_models(s: &MangaSettings) -> Vec<&'static str> {
         "manga-ocr" => vec!["manga_ocr_onnx"],
         "hayai-ocr" => vec!["hayai_ocr"],
         "rapidocr" => rapidocr_models(s),
+        "doctr" => vec!["doctr_onnx"],
         _ => Vec::new(),
     }
 }
@@ -141,6 +148,41 @@ pub fn ocr_models(s: &MangaSettings) -> Vec<&'static str> {
 /// True when the cleaning step runs a local inpainting model.
 pub fn uses_local_inpainting(s: &MangaSettings) -> bool {
     !s.skip_inpainting && matches!(s.inpaint_method.as_str(), "local" | "hybrid")
+}
+
+/// The local inpainting models with no built-in ONNX model here: PySide6 loads the file the user
+/// picked for them (`manga_{method}_model_path`, the Browse button of the Manga panel) and runs an
+/// `.onnx` file as a LaMa-style inpainter; its own MAT checkpoint and any `.pt` / `.ckpt` /
+/// `.safetensors` file need PyTorch.
+pub const USER_FILE_INPAINT_METHODS: &[&str] = &["mat", "ollama", "sd_local"];
+
+/// The config key of a user-file inpainting method's model file (`manga_{method}_model_path`).
+pub fn user_inpaint_path_key(method: &str) -> String {
+    format!("manga_{}_model_path", method.trim().to_ascii_lowercase())
+}
+
+/// The user's own model file the settings run for cleaning (`mat`, `ollama` or `sd_local` with a
+/// model file set), else `None`.
+pub fn user_inpaint_model(s: &MangaSettings) -> Option<&str> {
+    if !uses_local_inpainting(s) {
+        return None;
+    }
+    let method = s.local_inpaint_method.trim().to_ascii_lowercase();
+    if !USER_FILE_INPAINT_METHODS.contains(&method.as_str()) {
+        return None;
+    }
+    let path = s.local_inpaint_model_path.trim();
+    (!path.is_empty()).then_some(path)
+}
+
+/// Why a local inpainting method has no model to run here (for the job log).
+pub fn local_inpaint_reason(method: &str) -> &'static str {
+    match method.trim().to_ascii_lowercase().as_str() {
+        "mat" => MAT_REASON,
+        "ollama" => OLLAMA_REASON,
+        "sd_local" => SD_REASON,
+        _ => "it has no ONNX model in Glossarion Rust",
+    }
 }
 
 /// The local inpainting model the settings use (`None` when cleaning is skipped or runs through an
@@ -172,9 +214,12 @@ pub fn required_models(s: &MangaSettings) -> Vec<&'static str> {
     out
 }
 
-/// True when the settings need ONNX Runtime (a local ONNX model or the user's own detector file).
+/// True when the settings need ONNX Runtime (a local ONNX model or the user's own detector or
+/// inpainting model file).
 pub fn needs_runtime(s: &MangaSettings) -> bool {
-    required_models(s).iter().any(|id| !is_torchscript_model(id)) || custom_detector(s)
+    required_models(s).iter().any(|id| !is_torchscript_model(id))
+        || custom_detector(s)
+        || user_inpaint_model(s).is_some()
 }
 
 /// True when the settings need the TorchScript runner (libtorch + its shim): a YOLOv8 detector.
@@ -237,13 +282,12 @@ fn mb(id: &str) -> String {
 /// Why an option is not available in Glossarion Rust (also in rust/KNOWN_GAPS.md). YOLOv8 runs on the
 /// TorchScript runner once the PyTorch download is installed; the others need Python model code.
 pub const YOLO_REASON: &str = "Needs the PyTorch (libtorch) download: get it under Optional downloads > PyTorch, then pick a YOLOv8 model here (its TorchScript export downloads with Download dependencies).";
-pub const QWEN2VL_REASON: &str = "Runs Qwen2-VL on PyTorch (transformers); no ONNX pipeline here. Use custom-api with a Qwen-VL model (for example through Ollama) instead.";
-pub const EASYOCR_REASON: &str = "Needs PyTorch (Python model code); only unofficial, unverified ONNX exports exist.";
-pub const DOCTR_REASON: &str = "Needs PyTorch or TensorFlow; the OnnxTR exports exist but their detection + recognition pipeline is not ported yet.";
-pub const MAT_REASON: &str = "Needs PyTorch (manual MAT checkpoint, Python model code); no ONNX export.";
-pub const SD_REASON: &str = "Needs PyTorch (diffusers) and 4-8 GB of VRAM; no ONNX export. Use API (image edit model) instead.";
-pub const OLLAMA_REASON: &str = "Ollama has no image output (inpainting) API. Use API (image edit model) instead.";
-pub const RAPID_BUILTIN_REASON: &str = "The models bundled in the rapidocr Python package; choose manga or korean.";
+pub const QWEN2VL_REASON: &str = "PySide6 runs Qwen2-VL on PyTorch (transformers). Its ONNX export (onnx-community/Qwen2-VL-2B-Instruct, 1.9 GB quantized) needs a vision encoder, M-RoPE decoder and Qwen tokenizer pipeline that is not ported here. Use custom-api with a Qwen-VL model (for example through Ollama) instead.";
+pub const EASYOCR_REASON: &str = "PySide6 runs EasyOCR on PyTorch. The only ONNX exports (itext-EasyOCR on Hugging Face) were checked against EasyOCR's own weights: the CRAFT detector matches, but the japanese_g2 / korean_g2 readers give different scores (about 2% of the steps decode differently), and EasyOCR's box grouping and reader pipeline is not ported.";
+/// mat / ollama / sd_local with no model file: what PySide6 would run instead and why it cannot here.
+pub const MAT_REASON: &str = "MAT's own checkpoint (Acly/MAT safetensors) runs on PyTorch with Python model code and has no ONNX export; pick your own .onnx inpainting model file for mat.";
+pub const SD_REASON: &str = "PySide6 has no built-in model for sd_local: it loads the file you pick. Pick an .onnx inpainting model file (.ckpt / .safetensors files need PyTorch).";
+pub const OLLAMA_REASON: &str = "PySide6 has no built-in model for ollama (Ollama has no image output API): it loads the file you pick. Pick an .onnx inpainting model file (.pt / .safetensors files need PyTorch).";
 
 /// The config keys the options panel edits, reported back as `values`.
 pub const OPTION_KEYS: &[&str] = &[
@@ -261,6 +305,9 @@ pub const OPTION_KEYS: &[&str] = &[
     "manga_skip_inpainting",
     "manga_inpaint_method",
     "manga_local_inpaint_model",
+    "manga_mat_model_path",
+    "manga_ollama_model_path",
+    "manga_sd_local_model_path",
     "use_custom_image_edit_endpoint",
     "custom_image_edit_endpoint",
     "custom_image_edit_model",
@@ -308,6 +355,10 @@ pub fn option_values(cfg: &ConfigStore, s: &MangaSettings) -> Map<String, Value>
     for k in ["google_vision_credentials", "azure_vision_endpoint", "azure_document_intelligence_endpoint"] {
         put(k, Value::String(cfg.get_str(k).unwrap_or_default()));
     }
+    for method in USER_FILE_INPAINT_METHODS {
+        let key = user_inpaint_path_key(method);
+        put(&key, Value::String(crate::manga_settings::user_inpaint_path(cfg, method)));
+    }
     for k in SECRET_KEYS {
         put(k, Value::String(mask_secret(&cfg.get_str(k).unwrap_or_default())));
     }
@@ -327,9 +378,28 @@ pub struct OptionsView {
     pub inpaint_methods: Vec<OptionChoice>,
     pub local_inpaint_models: Vec<OptionChoice>,
     pub cloud_inpaint_models: Vec<OptionChoice>,
+    /// For mat / ollama / sd_local: the config key of their model file and what runs without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_model_file: Option<LocalModelFile>,
     pub values: Map<String, Value>,
     pub required_models: Vec<String>,
     pub download_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalModelFile {
+    /// `manga_{method}_model_path`.
+    pub key: String,
+    /// Shown while no `.onnx` file is set.
+    pub note: String,
+}
+
+fn local_model_file(s: &MangaSettings) -> Option<LocalModelFile> {
+    let method = s.local_inpaint_method.trim().to_ascii_lowercase();
+    USER_FILE_INPAINT_METHODS.contains(&method.as_str()).then(|| LocalModelFile {
+        key: user_inpaint_path_key(&method),
+        note: local_inpaint_reason(&method).to_string(),
+    })
 }
 
 pub fn options_view(data_dir: &Path, cfg: &ConfigStore, s: &MangaSettings) -> OptionsView {
@@ -376,13 +446,25 @@ pub fn options_view(data_dir: &Path, cfg: &ConfigStore, s: &MangaSettings) -> Op
         choice(d, "hayai-ocr", "Hayai OCR (CJK, local)", &["hayai_ocr"], Some("Japanese / Chinese / Korean / English bubble OCR on ONNX Runtime.")),
         unavailable("Qwen2-VL", "Qwen2-VL (Korean)", QWEN2VL_REASON),
         unavailable("easyocr", "EasyOCR (multi-language)", EASYOCR_REASON),
-        unavailable("doctr", "DocTR", DOCTR_REASON),
+        choice(
+            d,
+            "doctr",
+            "DocTR",
+            &["doctr_onnx"],
+            Some("DocTR's default models (FAST detector, CRNN reader) through their OnnxTR ONNX exports; Latin script."),
+        ),
     ];
     let rapidocr_languages = vec![
         choice(d, "auto", "Auto (from the OCR language hints)", &rapid_for(s, "auto"), None),
         choice(d, "manga", "Japanese / Chinese manga", &["ppocr_manga_det", "ppocr_manga_rec"], None),
         choice(d, "korean", "Korean", &["ppocr_manga_det", "ppocr_korean_rec"], None),
-        unavailable("builtin", "Built-in (rapidocr package)", RAPID_BUILTIN_REASON),
+        choice(
+            d,
+            "builtin",
+            "Built-in (rapidocr package)",
+            &["ppocr_builtin"],
+            Some("The PP-OCRv4 Chinese models the rapidocr Python package ships, with its line classifier."),
+        ),
     ];
     let local = inpaint_model_for(&s.local_inpaint_method).map(|m| vec![m]).unwrap_or_default();
     let inpaint_methods = vec![
@@ -404,9 +486,9 @@ pub fn options_view(data_dir: &Path, cfg: &ConfigStore, s: &MangaSettings) -> Op
         choice(d, "aot", "aot", &["aot_onnx"], Some("PySide6's PyTorch JIT AOT; runs the AOT ONNX export here.")),
         choice(d, "anime", "anime", &["anime_onnx"], Some("PySide6's PyTorch JIT anime LaMa; runs its ONNX export here.")),
         choice(d, "lama", "lama", &["lama_onnx"], Some("PySide6's PyTorch JIT LaMa; runs the LaMa ONNX export here.")),
-        unavailable("mat", "mat", MAT_REASON),
-        unavailable("ollama", "ollama", OLLAMA_REASON),
-        unavailable("sd_local", "sd_local", SD_REASON),
+        choice(d, "mat", "mat", &[], Some("Runs your own .onnx inpainting model file (Model file below), as PySide6 runs a picked file.")),
+        choice(d, "ollama", "ollama", &[], Some("Runs your own .onnx inpainting model file (Model file below), as PySide6 runs a picked file.")),
+        choice(d, "sd_local", "sd_local", &[], Some("Runs your own .onnx inpainting model file (Model file below), as PySide6 runs a picked file.")),
     ];
     let cloud_inpaint_models = vec![
         choice(d, "ideogram-v2", "Ideogram V2", &[], None),
@@ -430,6 +512,7 @@ pub fn options_view(data_dir: &Path, cfg: &ConfigStore, s: &MangaSettings) -> Op
         inpaint_methods,
         local_inpaint_models,
         cloud_inpaint_models,
+        local_model_file: local_model_file(s),
         values: option_values(cfg, s),
         required_models: required,
         download_bytes,
@@ -627,6 +710,44 @@ mod tests {
         assert_eq!(rapidocr_sets("auto", &h(&["ja", "ko"])), vec!["manga", "korean"]);
         assert_eq!(rapidocr_sets("auto", &h(&[])), vec!["manga"]);
         assert_eq!(rapidocr_sets("manga", &h(&["ko"])), vec!["manga"]);
+        assert!(rapidocr_sets("builtin", &h(&["ko"])).is_empty());
+    }
+
+    #[test]
+    fn builtin_rapidocr_and_doctr_use_their_own_models() {
+        let s = settings(&[("manga_ocr_provider", Value::from("rapidocr")), ("rapidocr_language", Value::from("builtin"))]);
+        assert_eq!(ocr_models(&s), vec!["ppocr_builtin"]);
+        let s = settings(&[("manga_ocr_provider", Value::from("doctr")), ("manga_inpaint_method", Value::from("api"))]);
+        assert_eq!(required_models(&s), vec!["rtdetr", "doctr_onnx"]);
+    }
+
+    #[test]
+    fn mat_ollama_and_sd_local_run_the_picked_model_file() {
+        for method in USER_FILE_INPAINT_METHODS {
+            let key = user_inpaint_path_key(method);
+            let s = settings(&[
+                ("manga_local_inpaint_model", Value::from(*method)),
+                ("manga_settings.ocr.bubble_detection_enabled", Value::Bool(false)),
+                ("manga_ocr_provider", Value::from("google")),
+            ]);
+            assert_eq!(user_inpaint_model(&s), None, "{method} has no file yet");
+            assert!(!needs_runtime(&s));
+            let s = settings(&[
+                ("manga_local_inpaint_model", Value::from(*method)),
+                (key.as_str(), Value::from("C:/models/inpaint.onnx")),
+                ("manga_settings.ocr.bubble_detection_enabled", Value::Bool(false)),
+                ("manga_ocr_provider", Value::from("google")),
+            ]);
+            assert_eq!(user_inpaint_model(&s), Some("C:/models/inpaint.onnx"));
+            assert!(needs_runtime(&s), "{method} needs ONNX Runtime for the file");
+            assert!(required_models(&s).is_empty(), "nothing to download for {method}");
+        }
+        // PySide6's older key without the manga_ prefix
+        let s = settings(&[("manga_local_inpaint_model", Value::from("sd_local")), ("sd_local_model_path", Value::from("/m/sd.onnx"))]);
+        assert_eq!(user_inpaint_model(&s), Some("/m/sd.onnx"));
+        // a built-in model ignores the path keys
+        let s = settings(&[("manga_local_inpaint_model", Value::from("aot")), ("manga_aot_model_path", Value::from("/m/x.onnx"))]);
+        assert_eq!(user_inpaint_model(&s), None);
     }
 
     #[test]
@@ -654,6 +775,13 @@ mod tests {
             assert_eq!(c.available, c.reason.is_none(), "{}", c.value);
         }
         assert!(view.ocr_providers.iter().any(|c| c.value == "hayai-ocr" && c.available));
+        assert!(view.ocr_providers.iter().any(|c| c.value == "doctr" && c.available));
+        assert!(view.rapidocr_languages.iter().any(|c| c.value == "builtin" && c.available));
+        for m in USER_FILE_INPAINT_METHODS {
+            assert!(view.local_inpaint_models.iter().any(|c| c.value == *m && c.available), "{m}");
+            assert_eq!(view.values[&user_inpaint_path_key(m)], Value::from(""));
+        }
+        assert!(view.local_model_file.is_none(), "the default anime model has no file row");
         assert!(view.download_bytes > 0);
         assert_eq!(view.values["manga_inpaint_method"], Value::from("local"));
     }

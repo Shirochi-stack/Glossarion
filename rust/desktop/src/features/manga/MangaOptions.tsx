@@ -332,6 +332,24 @@ export function MangaOptionsForm({ onChanged }: { onChanged?: () => void }) {
                 />
               </Row>
             )}
+            {(method === "local" || method === "hybrid") && view.local_model_file && (
+              <Row
+                label="Model file"
+                hint={str(view.local_model_file.key) ? "Runs as a LaMa-style ONNX inpainter (image 0-1, mask 0/1)." : view.local_model_file.note}
+              >
+                <div className="flex items-center gap-2">
+                  {text(view.local_model_file.key, "Inpainting model file")}
+                  <button
+                    type="button"
+                    aria-label="Browse for an inpainting model"
+                    onClick={() => view.local_model_file && void browse(view.local_model_file.key, "ONNX inpainting models", ["onnx"])}
+                    className="rounded-[7px] border border-hairline bg-card p-2 text-muted hover:bg-card-hover hover:text-fg"
+                  >
+                    <FolderOpen size={13} />
+                  </button>
+                </div>
+              </Row>
+            )}
             {method === "api" && (
               <>
                 <ToggleRow

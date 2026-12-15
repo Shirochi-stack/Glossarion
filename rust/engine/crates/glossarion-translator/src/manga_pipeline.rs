@@ -239,12 +239,27 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
             if ids.iter().all(|id| installed(*id)) {
                 let recognizers: Vec<(PathBuf, PathBuf)> =
                     ids.iter().skip(1).map(|id| (path(*id, 0), path(*id, 1))).collect();
-                match RapidOcr::load(&path(ids[0], 0), &recognizers) {
+                let loaded = if ids[..] == ["ppocr_builtin"] {
+                    RapidOcr::load_builtin(&path(ids[0], 0), &path(ids[0], 1), &path(ids[0], 2))
+                } else {
+                    RapidOcr::load(&path(ids[0], 0), &recognizers)
+                };
+                match loaded {
                     Ok(o) => models.rapid = Some(Arc::new(o)),
                     Err(err) => models.notes.push(format!("RapidOCR not loaded: {err}")),
                 }
             } else {
                 models.notes.push("RapidOCR models are not installed; reading text with the vision model instead".into());
+            }
+        }
+        "doctr" => {
+            if installed("doctr_onnx") {
+                match crate::manga_ocr_doctr::DocTr::load(&path("doctr_onnx", 0), &path("doctr_onnx", 1)) {
+                    Ok(o) => models.doctr = Some(Arc::new(o)),
+                    Err(err) => models.notes.push(format!("DocTR not loaded: {err}")),
+                }
+            } else {
+                models.notes.push("DocTR is not installed; reading text with the vision model instead".into());
             }
         }
         _ => {}
@@ -261,10 +276,19 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
                 .notes
                 .push(format!("inpainter {id} is not installed; the text area is filled with the surrounding color"));
         }
+    } else if let Some(file) = crate::manga_options::user_inpaint_model(s) {
+        match Inpainter::load_user_model(Path::new(file)) {
+            Ok(i) => models.inpainter = Some(Arc::new(i)),
+            Err(e) => models.notes.push(format!(
+                "inpainter '{}' not loaded: {e}; the text area is filled with the surrounding color",
+                s.local_inpaint_method
+            )),
+        }
     } else if crate::manga_options::uses_local_inpainting(s) {
         models.notes.push(format!(
-            "the local inpainting model '{}' needs PyTorch and is not available here; the text area is filled with the surrounding color",
-            s.local_inpaint_method
+            "the local inpainting model '{}' has no model file here ({}); the text area is filled with the surrounding color",
+            s.local_inpaint_method,
+            crate::manga_options::local_inpaint_reason(&s.local_inpaint_method)
         ));
     }
     models
@@ -277,12 +301,13 @@ fn model_cache_key(data_dir: &Path, s: &MangaSettings) -> String {
         .map(|id| format!("{id}={}", crate::manga::model_installed(data_dir, id)))
         .collect();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}",
         data_dir.display(),
         crate::manga_options::custom_detector(s).then(|| s.custom_detector_path()).unwrap_or(""),
         s.detector_type,
         s.ocr_provider,
         s.local_inpaint_method,
+        crate::manga_options::user_inpaint_model(s).unwrap_or(""),
         installed.join(","),
         // YOLOv8: the runner, FP16 (quantize_models) and the detection cap are fixed at load
         if crate::manga_options::uses_yolo(s) {
@@ -334,6 +359,9 @@ pub fn release_models(s: &MangaSettings) -> bool {
 /// One more instance of the local inpainter (panel workers each get their own, PySide6's
 /// `preload_local_inpainters_concurrent`). `None` when the settings use none or it fails to load.
 pub fn load_extra_inpainter(data_dir: &Path, s: &MangaSettings) -> Option<Arc<Inpainter>> {
+    if let Some(file) = crate::manga_options::user_inpaint_model(s) {
+        return Inpainter::load_user_model(Path::new(file)).ok().map(Arc::new);
+    }
     let id = crate::manga_options::inpaint_model(s)?;
     if !crate::manga::model_installed(data_dir, id) {
         return None;
@@ -681,6 +709,7 @@ enum LocalReader {
     MangaOcr(Arc<MangaOcr>),
     Hayai(Arc<HayaiOcr>),
     Rapid(Arc<RapidOcr>),
+    DocTr(Arc<crate::manga_ocr_doctr::DocTr>),
 }
 
 impl LocalReader {
@@ -689,12 +718,13 @@ impl LocalReader {
             Self::MangaOcr(o) => o.recognize(crop),
             Self::Hayai(o) => o.recognize(crop),
             Self::Rapid(o) => o.recognize(crop),
+            Self::DocTr(o) => o.recognize(crop),
         }
     }
 }
 
-/// Read the text of every region: a local model (Manga OCR, Hayai OCR, RapidOCR), a cloud OCR API
-/// (Google Cloud Vision, Azure) or the vision model.
+/// Read the text of every region: a local model (Manga OCR, Hayai OCR, RapidOCR, DocTR), a cloud OCR
+/// API (Google Cloud Vision, Azure) or the vision model.
 async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection], concurrency: Option<usize>, roi_enhance: bool) -> Vec<String> {
     let s = env.settings;
     let (w, h) = img.dimensions();
@@ -702,6 +732,8 @@ async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection], con
         Some(LocalReader::Hayai(o))
     } else if let Some(o) = env.models.rapid.clone() {
         Some(LocalReader::Rapid(o))
+    } else if let Some(o) = env.models.doctr.clone() {
+        Some(LocalReader::DocTr(o))
     } else {
         env.models.ocr.clone().map(LocalReader::MangaOcr)
     };

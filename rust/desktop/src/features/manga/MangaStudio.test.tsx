@@ -81,7 +81,7 @@ function makeApi(opts: { list?: string[]; installed?: boolean } = {}) {
       choice("hayai-ocr", "Hayai OCR"),
       choice("Qwen2-VL", "Qwen2-VL", { available: false, reason: "Needs PyTorch; no ONNX export" }),
       choice("easyocr", "EasyOCR", { available: false, reason: "Needs PyTorch" }),
-      choice("doctr", "docTR", { available: false, reason: "Needs PyTorch" }),
+      choice("doctr", "DocTR", { download_bytes: 101 * MB }),
     ],
     rapidocr_languages: [choice("auto", "Auto"), choice("manga", "Manga"), choice("korean", "Korean"), choice("builtin", "Built-in")],
     inpaint_methods: [
@@ -90,8 +90,15 @@ function makeApi(opts: { list?: string[]; installed?: boolean } = {}) {
       choice("cloud", "Replicate (cloud)"),
       choice("hybrid", "Hybrid"),
     ],
-    local_inpaint_models: [choice("aot_onnx", "AOT (ONNX)"), choice("lama_onnx", "LaMa (ONNX)", { download_bytes: 197 * MB })],
+    local_inpaint_models: [
+      choice("aot_onnx", "AOT (ONNX)"),
+      choice("lama_onnx", "LaMa (ONNX)", { download_bytes: 197 * MB }),
+      choice("mat", "mat"),
+    ],
     cloud_inpaint_models: [choice("ideogram-v2", "Ideogram V2"), choice("custom", "Custom")],
+    local_model_file: ["mat", "ollama", "sd_local"].includes(String(values.manga_local_inpaint_model))
+      ? { key: `manga_${String(values.manga_local_inpaint_model)}_model_path`, note: "MAT's own checkpoint needs PyTorch" }
+      : null,
     values: { ...values },
     required_models: [],
     download_bytes: installed ? 0 : 116 * MB,
@@ -383,6 +390,18 @@ describe("Manga Studio", () => {
     expect(await within(dialog).findByRole("radiogroup", { name: "RapidOCR language" })).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("radio", { name: "Korean" }));
     await waitFor(() => expect(api.patch).toHaveBeenCalledWith({ rapidocr_language: "korean" }));
+
+    // mat / ollama / sd_local run the picked .onnx file: a Model file row with Browse.
+    expect(within(dialog).queryByLabelText("Inpainting model file")).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Local inpainting model" }));
+    fireEvent.click(await screen.findByRole("option", { name: /^mat/ }));
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith({ manga_local_inpaint_model: "mat" }));
+    expect(await within(dialog).findByLabelText("Inpainting model file")).toBeTruthy();
+    expect(within(dialog).getByText("MAT's own checkpoint needs PyTorch")).toBeTruthy();
+    pickPaths.mockResolvedValue(["/m/inpaint.onnx"]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Browse for an inpainting model" }));
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith({ manga_mat_model_path: "/m/inpaint.onnx" }));
+    expect(pickPaths).toHaveBeenLastCalledWith({ filters: [{ name: "ONNX inpainting models", extensions: ["onnx"] }] });
 
     // API cleaning shows the image-edit fields.
     fireEvent.click(within(dialog).getByRole("radio", { name: "API (image edit model, recommended)" }));
