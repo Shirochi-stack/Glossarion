@@ -28,7 +28,9 @@ use tokio_util::sync::CancellationToken;
 pub const SHIM_ABI: i32 = 1;
 /// The release of this repo that holds the runner files (shims and TorchScript exports).
 pub const RELEASE_TAG: &str = "torch-runner-v1";
-const RELEASE_DOWNLOADS: &str = "https://github.com/Shirochi-stack/Glossarion/releases/download/";
+// A separate repository, so no Glossarion updater (old builds list every release of the app
+// repository, pre-releases included) ever offers these runtime files as an app version.
+const RELEASE_DOWNLOADS: &str = "https://github.com/Shirochi-stack/Glossarion-models/releases/download/";
 
 /// The release URL of a runner file.
 pub fn release_url(file: &str) -> String {
@@ -495,7 +497,7 @@ mod tests {
             assert!(s.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{}", s.asset);
             assert!(s.size > 10_000 && s.size < 50_000_000, "{}: {}", s.asset, s.size);
             assert!(s.asset.contains(torch_deps::TORCH_VERSION) && s.asset.contains(s.os) && s.asset.contains(s.arch));
-            assert!(s.url().starts_with("https://github.com/Shirochi-stack/Glossarion/releases/download/torch-runner-v1/"));
+            assert!(s.url().starts_with("https://github.com/Shirochi-stack/Glossarion-models/releases/download/torch-runner-v1/"));
             let ext = s.file.rsplit('.').next().unwrap();
             assert!(s.asset.ends_with(&format!(".{ext}")));
             assert_eq!(ext, match s.os { "windows" => "dll", "macos" => "dylib", _ => "so" });
