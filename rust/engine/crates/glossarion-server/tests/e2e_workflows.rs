@@ -1380,3 +1380,79 @@ async fn flow7_and_8_unbounded_logs_backups_dotted_keys_and_srt_roundtrip() {
     server_task.abort();
     mock_task.abort();
 }
+
+#[tokio::test]
+async fn config_import_decrypts_glossarion_enc_keys_with_its_key_file() {
+    // The Fernet specification's test secret, and "hello" encrypted with it as PySide6 stores
+    // it in config.json ("ENC:" + base64(token)).
+    const KEY: &str = "cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=";
+    const ENC_HELLO: &str = "ENC:Z0FBQUFBQWR3SjZ3QUFFQ0F3UUZCZ2NJQ1FvTERBME9EeTAyMWNwR1ZXS1pfZUV3Q0dNNEJMTEZfNUNWOWRPUG1yaHVWVVBnSm9id096N0pjYm1yUjY0alZtcFU0SXdxREE9PQ==";
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "e2e-enc".to_string();
+    let (addr, server_task) =
+        start_server(&tmp.path().join("data"), "127.0.0.1:0".parse().unwrap(), token.clone())
+            .await
+            .unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let glossarion = tmp.path().join("Glossarion");
+    std::fs::create_dir_all(&glossarion).unwrap();
+    let config_path = glossarion.join("config.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_string(&json!({
+            "model": "gpt-4o",
+            "api_key": ENC_HELLO,
+            "multi_api_keys": [{ "name": "k1", "api_key": ENC_HELLO }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let import = |body: Value| {
+        let client = client.clone();
+        let base = base.clone();
+        let token = token.clone();
+        async move {
+            client
+                .post(format!("{base}/api/config/import"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // The key file is somewhere else: both ENC: places are reported as skipped.
+    let key_elsewhere = tmp.path().join("keys").join(".glossarion_key");
+    std::fs::create_dir_all(key_elsewhere.parent().unwrap()).unwrap();
+    std::fs::write(&key_elsewhere, KEY).unwrap();
+    let res = import(json!({ "import_request": { "source_path": config_path.to_string_lossy() } })).await;
+    assert_eq!(res["skipped_encrypted"].as_array().unwrap().len(), 2, "{res}");
+
+    // The user picks the key file: both come back.
+    let res = import(json!({ "import_request": {
+        "source_path": config_path.to_string_lossy(),
+        "key_file": key_elsewhere.to_string_lossy()
+    } }))
+    .await;
+    assert_eq!(res["skipped_encrypted"].as_array().unwrap().len(), 0, "{res}");
+    assert_eq!(res["decrypted"].as_array().unwrap().len(), 2, "{res}");
+
+    // The key file next to config.json is found without picking it.
+    std::fs::write(glossarion.join(".glossarion_key"), KEY).unwrap();
+    let res = import(json!({ "import_request": { "source_path": config_path.to_string_lossy() } })).await;
+    assert_eq!(res["decrypted"].as_array().unwrap().len(), 2, "{res}");
+
+    let db = glossarion_core::db::Db::open(&tmp.path().join("data").join("glossarion.db")).unwrap();
+    let cfg = glossarion_core::config::ConfigStore::new(db);
+    assert_eq!(cfg.get_str("api_key").as_deref(), Some("hello"));
+    let all = cfg.get_all().unwrap();
+    assert_eq!(all["multi_api_keys"][0]["api_key"], "hello");
+
+    server_task.abort();
+}

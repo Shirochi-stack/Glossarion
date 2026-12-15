@@ -244,42 +244,81 @@ fn description_removed_update(existing: &Map<String, Value>, new_fields: &Value)
     flag
 }
 
-/// Takes the `ENC:` values out of a Glossarion `config.json` (or a bundle's `settings`).
-///
-/// Glossarion encrypts API keys with a Fernet key kept in its own `.glossarion_key` file
-/// (`src/api_key_encryption.py`), next to the Glossarion install, not in this app's data
-/// folder. This app has no access to that key, so an `ENC:` value cannot be used here. Saving it
-/// as it is would store the cipher text as if it were the key, and every request with it
-/// would fail authentication. A top-level `ENC:` setting is left out. An `ENC:` value inside
-/// another object is left out too. An `ENC:` `api_key` in a key pool entry is emptied, so the
-/// entry (name, model, endpoint) is kept and only the key has to be entered again.
+/// Takes the `ENC:` values out of a Glossarion `config.json` (or a bundle's `settings`) without
+/// trying any key: [`decrypt_encrypted_values`] with no keys.
 ///
 /// Returns the cleaned settings and the places that were skipped (`api_key`,
 /// `multi_api_keys[0].api_key`, ...).
 pub fn strip_encrypted_values(settings: Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
-    fn is_enc(v: &Value) -> bool {
-        matches!(v, Value::String(s) if s.starts_with("ENC:"))
-    }
+    let out = decrypt_encrypted_values(settings, &[]);
+    (out.settings, out.skipped)
+}
 
-    fn clean_object(obj: &mut Map<String, Value>, path: &str, in_array: bool, skipped: &mut Vec<String>) {
-        let keys: Vec<String> = obj.keys().cloned().collect();
-        for k in keys {
+/// What [`decrypt_encrypted_values`] did to a Glossarion config.
+#[derive(Debug, Default)]
+pub struct EncryptedValues {
+    /// The settings with every `ENC:` value decrypted or taken out.
+    pub settings: Map<String, Value>,
+    /// The places decrypted (`api_key`, `multi_api_keys[0].api_key`, ...).
+    pub decrypted: Vec<String>,
+    /// The key that decrypted them (a file path or `GLOSSARION_API_KEY_FERNET`), first one used.
+    pub key_source: Option<String>,
+    /// The places no key could decrypt; they were left out.
+    pub skipped: Vec<String>,
+}
+
+/// Decrypts the `ENC:` values of a Glossarion `config.json` (or a bundle's `settings`) with
+/// Glossarion's Fernet key, as PySide6's `decrypt_config` does when it loads the config
+/// (`src/api_key_encryption.py`; [`crate::fernet`] says where the key is looked for).
+///
+/// Every `ENC:` string is tried with each of `keys`, so keys of every place PySide6 encrypts
+/// (`api_key`, `replicate_api_key`, the SDLXLIFF machine-translation keys and the `api_key` of
+/// every key pool entry) come back. A value no key decrypts cannot be used: saving it as it is
+/// would store the cipher text as if it were the key, and every request with it would fail
+/// authentication. A top-level or nested-object value like that is left out; an `api_key` in a
+/// key pool entry is emptied, so the entry (name, model, endpoint) is kept and only the key has
+/// to be entered again.
+pub fn decrypt_encrypted_values(
+    settings: Map<String, Value>,
+    keys: &[crate::fernet::FernetKey],
+) -> EncryptedValues {
+    fn clean_object(
+        obj: &mut Map<String, Value>,
+        path: &str,
+        in_array: bool,
+        keys: &[crate::fernet::FernetKey],
+        out: &mut EncryptedValues,
+    ) {
+        let names: Vec<String> = obj.keys().cloned().collect();
+        for k in names {
             let here = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
-            if obj.get(&k).map(is_enc).unwrap_or(false) {
-                skipped.push(here);
-                if in_array {
-                    obj.insert(k, Value::String(String::new()));
+            let enc = match obj.get(&k) {
+                Some(Value::String(s)) if s.starts_with("ENC:") => Some(s.clone()),
+                _ => None,
+            };
+            if let Some(enc) = enc {
+                if let Some((plain, source)) = crate::fernet::decrypt_with_any(&enc, keys) {
+                    obj.insert(k, Value::String(plain));
+                    out.decrypted.push(here);
+                    if out.key_source.is_none() {
+                        out.key_source = Some(source.to_string());
+                    }
                 } else {
-                    obj.remove(&k);
+                    out.skipped.push(here);
+                    if in_array {
+                        obj.insert(k, Value::String(String::new()));
+                    } else {
+                        obj.remove(&k);
+                    }
                 }
                 continue;
             }
             match obj.get_mut(&k) {
-                Some(Value::Object(inner)) => clean_object(inner, &here, false, skipped),
+                Some(Value::Object(inner)) => clean_object(inner, &here, false, keys, out),
                 Some(Value::Array(arr)) => {
                     for (idx, item) in arr.iter_mut().enumerate() {
                         if let Value::Object(entry) = item {
-                            clean_object(entry, &format!("{here}[{idx}]"), true, skipped);
+                            clean_object(entry, &format!("{here}[{idx}]"), true, keys, out);
                         }
                     }
                 }
@@ -288,10 +327,24 @@ pub fn strip_encrypted_values(settings: Map<String, Value>) -> (Map<String, Valu
         }
     }
 
+    let mut out = EncryptedValues::default();
     let mut clean = settings;
-    let mut skipped = Vec::new();
-    clean_object(&mut clean, "", false, &mut skipped);
-    (clean, skipped)
+    clean_object(&mut clean, "", false, keys, &mut out);
+    out.settings = clean;
+    out
+}
+
+/// True when any string in `settings` (at any depth) is an `ENC:` value.
+pub fn has_encrypted_values(settings: &Map<String, Value>) -> bool {
+    fn any(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.starts_with("ENC:"),
+            Value::Array(a) => a.iter().any(any),
+            Value::Object(o) => o.values().any(any),
+            _ => false,
+        }
+    }
+    settings.values().any(any)
 }
 
 /// SQLite-backed key-value settings store with recursive secret masking,
@@ -702,7 +755,23 @@ impl ConfigStore {
         let text = std::fs::read_to_string(path)?;
         let parsed: Value = serde_json::from_str(&text)?;
         if let Value::Object(obj) = parsed {
-            let (mut clean, encrypted_warnings) = strip_encrypted_values(obj);
+            // Glossarion's own key file sits next to its config.json (or the env var / home
+            // fallbacks PySide6 uses), so `ENC:` keys come back when it is there.
+            let keys = if has_encrypted_values(&obj) {
+                crate::fernet::find_keys(path.parent(), Vec::new())
+            } else {
+                Vec::new()
+            };
+            let dec = decrypt_encrypted_values(obj, &keys);
+            if !dec.decrypted.is_empty() {
+                tracing::info!(
+                    "decrypted {} ENC: API key(s) from {} with {}",
+                    dec.decrypted.len(),
+                    path.display(),
+                    dec.key_source.as_deref().unwrap_or("?")
+                );
+            }
+            let (mut clean, encrypted_warnings) = (dec.settings, dec.skipped);
             // PySide6's one-time upgrades of old keys (legacy_structure, strict gender matching, XHTML PDF mode)
             crate::legacy_settings::upgrade_legacy_settings(&mut clean);
             let count = clean.len();
@@ -819,6 +888,46 @@ mod tests {
         assert!(skipped.contains(&"api_key".to_string()));
         assert!(skipped.contains(&"provider_keys.openai".to_string()));
         assert!(skipped.contains(&"multi_api_keys[0].api_key".to_string()));
+    }
+
+    // The Fernet specification's test secret, and "hello" encrypted with it as PySide6 stores
+    // it ("ENC:" + base64(token)).
+    const FERNET_KEY: &str = "cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4=";
+    const ENC_HELLO: &str = "ENC:Z0FBQUFBQWR3SjZ3QUFFQ0F3UUZCZ2NJQ1FvTERBME9EeTAyMWNwR1ZXS1pfZUV3Q0dNNEJMTEZfNUNWOWRPUG1yaHVWVVBnSm9id096N0pjYm1yUjY0alZtcFU0SXdxREE9PQ==";
+
+    #[test]
+    fn decrypt_encrypted_values_restores_keys_and_pool_entries() {
+        let key = crate::fernet::FernetKey::parse(FERNET_KEY.as_bytes(), "test-key").unwrap();
+        let input = json!({
+            "api_key": ENC_HELLO,
+            "sdlxliff_machine_translation_deepl_api_key": ENC_HELLO,
+            "multi_api_keys": [{ "name": "k1", "api_key": ENC_HELLO }],
+            "replicate_api_key": "ENC:Z0FBQUFB"
+        });
+        let out = decrypt_encrypted_values(input.as_object().unwrap().clone(), &[key]);
+        assert_eq!(out.settings["api_key"], "hello");
+        assert_eq!(out.settings["sdlxliff_machine_translation_deepl_api_key"], "hello");
+        assert_eq!(out.settings["multi_api_keys"][0]["api_key"], "hello");
+        assert!(out.settings.get("replicate_api_key").is_none());
+        assert_eq!(out.decrypted.len(), 3);
+        assert_eq!(out.skipped, vec!["replicate_api_key".to_string()]);
+        assert_eq!(out.key_source.as_deref(), Some("test-key"));
+    }
+
+    #[test]
+    fn legacy_import_uses_the_key_file_next_to_config_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".glossarion_key"), FERNET_KEY).unwrap();
+        let path = tmp.path().join("config.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&json!({ "api_key": ENC_HELLO, "model": "gpt-4o" })).unwrap(),
+        )
+        .unwrap();
+        let cfg = ConfigStore::new(Db::open_in_memory().unwrap());
+        let (_, skipped) = cfg.import_legacy_json_detailed(&path).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(cfg.get_str("api_key").as_deref(), Some("hello"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { BookCard } from "./api";
-import { libraryGridClass, normalizeSort, sortBooks } from "./librarySettings";
+import { libraryCardPreset, libraryCoverAspect, libraryGridStyle, normalizeSort, sortBooks } from "./librarySettings";
 
 const book = (title: string, mtime: number, size: number) => ({ title, mtime, size }) as BookCard;
 
@@ -23,7 +23,12 @@ describe("library settings", () => {
   it("falls back to date for an unknown sort and to the compact grid for an unknown size", () => {
     expect(normalizeSort("nope")).toBe("date");
     expect(normalizeSort("name")).toBe("name");
-    expect(libraryGridClass(undefined)).toBe(libraryGridClass("compact"));
-    expect(libraryGridClass("2xs")).not.toBe(libraryGridClass("6xl"));
+    expect(libraryGridStyle(undefined)).toEqual(libraryGridStyle("compact"));
+  });
+
+  it("lays the grid out with PySide6's card presets (library_core _SIZE_PRESETS)", () => {
+    expect(libraryCardPreset("compact")).toEqual({ cardW: 110, coverH: 162, titlePt: 8.5, spacing: 3 });
+    expect(libraryGridStyle("normal")).toEqual({ gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))", columnGap: "4px", rowGap: "6px" });
+    expect(libraryCoverAspect("6xl")).toBe("630 / 912");
   });
 });
