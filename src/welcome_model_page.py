@@ -93,8 +93,10 @@ SIGN_INS = (
     ("ocagy", "OCAGY", "ocagy/", "ocagy_login_btn", "_ocagy_login_clicked"),
     ("antigravity", "Antigravity", "antigravity/", "antigravity_login_btn", "_antigravity_login_clicked"),
 )
-#: routes that work without an account: (label, model route prefix, the SIGN_INS login they reuse when signed in)
-KEYLESS = (("ChatGPT web chat", "authchatgpt/", "authgpt"), ("Google AI Mode", "search/gemini", "google"))
+#: routes that work without an account: (label, model route prefix, the SIGN_INS login they reuse when signed in;
+#: None: the route has no login at all)
+KEYLESS = (("ChatGPT web chat", "authchatgpt/", "authgpt"), ("Google AI Mode", "search/gemini", "google"),
+           ("NVIDIA free models", "authnd/", None))
 #: sign-ins whose login button only adds accounts: Log out runs this main-window handler instead
 LOG_OUT_HANDLERS = {"ocagy": "_ocagy_logout_clicked", "antigravity": "_antigravity_logout_clicked"}
 #: Connect keys whose Signed-In Sessions provider has another name (the rest share theirs)
@@ -656,7 +658,9 @@ class WelcomeModelPage(QWidget):
         elif chosen is sign_in:
             (on_sign_in or self.sign_in)(key)
 
-    def _keyless_tip(self, route: str, login: str, signed: bool) -> str:
+    def _keyless_tip(self, route: str, login: Optional[str], signed: bool) -> str:
+        if login is None:
+            return f"Use a {route} model. No account or API key: NVIDIA Build's free models."
         reused = next(f"{lab} ({r})" for k, lab, r, _a, _h in SIGN_INS if k == login)
         if signed:
             return (f"Use a {route} model. Signed in: it uses your {reused} login. Right-click to log out.")
@@ -665,6 +669,8 @@ class WelcomeModelPage(QWidget):
 
     def _keyless_menu(self, route: str, login: str, pos) -> None:
         """Right-click on a keyless route: log out of / sign in to the login it reuses (the model stays)."""
+        if login is None:  # nothing to sign in to
+            return
         self._sign_in_menu(login, pos, self.keyless_buttons[route], on_sign_in=self._run_owner_login)
 
     def use_keyless(self, route: str) -> Optional[str]:
@@ -718,7 +724,7 @@ class WelcomeModelPage(QWidget):
                 _repolish(button)
         for label, route, login in KEYLESS:  # their routes reuse a sign-in: shown signed in when it is
             button = self.keyless_buttons[route]
-            signed = self.is_signed_in(login)
+            signed = login is not None and self.is_signed_in(login)
             button.setText(("✓ " if signed else "") + label)
             tip = wrap_tip(self._keyless_tip(route, login, signed))
             if button.toolTip() != tip:

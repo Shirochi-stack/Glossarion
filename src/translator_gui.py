@@ -15831,6 +15831,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             active_api_key=active_api_key,
             custom_routes=custom_routes,
             only_provider=only_provider,
+            automatic=bool(automatic),
         )
         self._provider_model_catalog_poll_active = True
         set_poll_border = (
@@ -15884,7 +15885,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
         return True
 
     def _start_selected_provider_then_full_catalog_refresh(self, show_feedback=False):
-        """Explicitly poll selected AuthND, then run the general provider sweep."""
+        """Explicitly poll the Model field's provider first, then run the general provider sweep
+        (owner 2026-12-15: Refresh Online Models should poll the typed prefix first, not
+        everything at once)."""
         try:
             active_model = self.model_combo.currentText().strip()
         except Exception:
@@ -15903,10 +15906,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
             custom_routes = []
 
         provider = catalog_provider_for_model(active_model, custom_routes)
-        if provider and provider.split(':', 1)[0] == 'authnd':
-            # AuthND is an on-demand route, not a generic ProviderCatalogSpec.
-            # Poll it as an explicit first stage and always follow with the
-            # full sweep, even if another catalog worker is currently active.
+        if provider:
+            # Its models show within seconds; the full sweep always follows,
+            # even if another catalog worker is currently active.
             self._provider_model_catalog_full_refresh_pending = True
             return self._start_provider_model_catalog_refresh(
                 show_feedback=show_feedback,
@@ -17805,7 +17807,7 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                     show_feedback=True,
                 )
             else:
-                self._start_provider_model_catalog_refresh(show_feedback=True)
+                self._start_selected_provider_then_full_catalog_refresh(show_feedback=True)
         elif action == manage_action:
             self._open_model_manager()
         elif action == cut_action and line_edit is not None:
@@ -18274,13 +18276,9 @@ class TranslatorGUI(TranslationPipelineMixin, TextJobsMixin, InputPreparationMix
                 return
 
             poll_btn.setText("⏳ Polling…")
-            if active_model.startswith('authnd'):
+            if active_model:
                 poll_status.setText(
-                    "Polling selected AuthND catalog, then remaining providers…"
-                )
-            elif active_model.startswith('authza'):
-                poll_status.setText(
-                    "Polling selected AuthZA GLM proxy catalog and remaining providers…"
+                    "Polling the Model field's provider first, then the remaining providers…"
                 )
             else:
                 poll_status.setText("Contacting provider catalogs in the background…")

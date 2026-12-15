@@ -105,3 +105,23 @@ def test_the_welcome_dialog_uses_the_work_area_and_refits_on_a_tab_switch():
     assert ".availableGeometry()" in body and "primaryScreen().geometry()" not in body
     assert "page4.size_changed.connect(_fit_model_tab)" in body and "stack = CurrentPageStack()" in body
     assert "_keep_in_work_area()" in body and "QTimer.singleShot(0, _keep_in_work_area)" in body
+
+
+def test_no_account_row_offers_authnd():
+    # owner 2026-12-15: 'authnd/ is missing from here entirely on pyside6' (Connect tab + welcome)
+    from welcome_model_page import WelcomeModelPage
+
+    _app()
+    owner = types.SimpleNamespace(config={}, model_var="authgpt/gpt-6-luna")
+    page = WelcomeModelPage(owner)
+    try:
+        button = page.keyless_buttons["authnd/"]
+        assert button.text() == "NVIDIA free models"
+        page._keyless_menu("authnd/", None, None)  # no login: right-click does nothing
+        page._mirror_sign_ins()
+        assert button.property("signed") != "true"
+        page.use_keyless("authnd/")
+        assert page._sign_in_route == "authnd/"
+    finally:
+        page._status_timer.stop()
+        page.deleteLater()
