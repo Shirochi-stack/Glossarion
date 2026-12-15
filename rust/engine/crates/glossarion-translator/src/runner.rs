@@ -1395,7 +1395,7 @@ impl JobEngine {
                 }
                 Some(path) => {
                     let setup = match tts::resolve_setup(&all, i) {
-                        Ok(s) => s,
+                        Ok(s) => tts::TtsSetup { data_dir: (*self.data_dir).clone(), ..s },
                         Err(e) => {
                             log("error", format!("❌ TTS failed for Chapter {number}: {e}"));
                             return;

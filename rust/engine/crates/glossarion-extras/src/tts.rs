@@ -1,22 +1,31 @@
 //! Text-to-speech (port of the HTTP routes in `src/unified_api_client.py` `text_to_speech` and of
 //! `src/tts_core.py`'s text splitting and MP3 joining).
 //!
-//! Routes, picked like `_dispatch_tts_request_inner`: Inworld (`inworld-*` model or provider
-//! `inworld`), Gemini native TTS (provider `gemini`/`google`, a `gemini-*` model, or an `AIza` key
-//! with no explicit OpenAI endpoint) and OpenAI-compatible `/audio/speech` (everything else).
-//! The local Halgakos voice, KoboldCpp voices and Google Cloud TTS (which needs service-account
-//! credentials) are not part of Glossarion Rust.
+//! Routes, picked like `_dispatch_tts_request_inner`: a `koboldpull/` model (a KoboldCpp voice the
+//! app downloads and runs), the local Halgakos voice (provider `halgakos_local`), Inworld
+//! (`inworld-*` model or provider `inworld`), Google Cloud Text-to-Speech (provider `google_cloud`
+//! or a `google-tts*` model; a service-account JSON file, not an API key), Gemini native TTS
+//! (provider `gemini`/`google`, a `gemini-*` model, or an `AIza` key with no explicit OpenAI
+//! endpoint) and OpenAI-compatible `/audio/speech` (everything else).
 
 use anyhow::{anyhow, bail, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use glossarion_providers::local_models;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub const INWORLD_CHUNK_UNITS: usize = 1800;
 pub const INWORLD_TTS_URL: &str = "https://api.inworld.ai/tts/v1/voice";
+pub const GOOGLE_CLOUD_TTS_URL: &str = "https://texttospeech.googleapis.com/v1/text:synthesize";
+/// Google Cloud's request limit is 5000 bytes of text.
+pub const GOOGLE_CLOUD_CHUNK_BYTES: usize = 4800;
+/// The local voices (KoboldCpp, Halgakos) get a long text in clips of about this many characters.
+pub const LOCAL_CHUNK_UNITS: usize = 600;
 pub const READER_SPEEDS: &[f64] = &[0.75, 1.0, 1.25, 1.5, 2.0];
-pub const PROVIDER_CHOICES: &[&str] = &["", "inworld", "openai", "gemini"];
+pub const PROVIDER_CHOICES: &[&str] = &["", "inworld", "openai", "gemini", "google_cloud", "halgakos_local"];
+pub const GOOGLE_CLOUD_PROVIDERS: &[&str] = &["google_cloud", "google-cloud", "cloud_tts", "google_cloud_tts"];
 
 /// Everything one synthesis needs, resolved from a key-pool entry or the global settings.
 #[derive(Debug, Clone, Default)]
@@ -31,6 +40,11 @@ pub struct TtsSetup {
     pub endpoint: String,
     pub audio_format: String,
     pub language_code: String,
+    /// Google Cloud: the service-account JSON file (`google_cloud_credentials`, else the Google
+    /// Vision credentials setting).
+    pub credentials: String,
+    /// Where the local voices keep KoboldCpp and their models ("" = the app data folder).
+    pub data_dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -224,7 +238,10 @@ fn looks_like_inworld_key(key: &str) -> bool {
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Route {
+    Kobold,
+    HalgakosLocal,
     Inworld,
+    GoogleCloud,
     Gemini,
     OpenAi,
 }
@@ -233,9 +250,21 @@ pub enum Route {
 pub fn pick_route(setup: &TtsSetup) -> Route {
     let provider = setup.provider.trim().to_ascii_lowercase();
     let model_l = setup.model.trim().to_ascii_lowercase();
+    if model_l.starts_with(local_models::KOBOLD_PREFIX) || provider == "koboldpull" {
+        return Route::Kobold;
+    }
+    if local_models::HALGAKOS_PROVIDERS.contains(&provider.as_str()) {
+        return Route::HalgakosLocal;
+    }
     let inworld = matches!(provider.as_str(), "inworld" | "inworld_tts" | "inworld-tts") || model_l.starts_with("inworld-");
     if inworld {
         return Route::Inworld;
+    }
+    if GOOGLE_CLOUD_PROVIDERS.contains(&provider.as_str())
+        || model_l.starts_with("google-tts")
+        || model_l.starts_with("google/cloud-tts")
+    {
+        return Route::GoogleCloud;
     }
     let openai_forced = matches!(
         provider.as_str(),
@@ -255,11 +284,19 @@ pub fn pick_route(setup: &TtsSetup) -> Route {
     }
 }
 
-/// The extension a setup writes (`preferred_tts_audio_extension`): Gemini always writes WAV.
+/// The extension a setup writes (`preferred_tts_audio_extension`): Gemini and the local voices
+/// always write WAV; Google Cloud writes MP3 or (any other format) WAV.
 pub fn preferred_extension(setup: &TtsSetup) -> &'static str {
     match pick_route(setup) {
-        Route::Gemini => "wav",
+        Route::Gemini | Route::Kobold | Route::HalgakosLocal => "wav",
         Route::Inworld => "mp3",
+        Route::GoogleCloud => {
+            if google_cloud_mp3(setup) {
+                "mp3"
+            } else {
+                "wav"
+            }
+        }
         Route::OpenAi => match setup.audio_format.trim().to_ascii_lowercase().as_str() {
             "wav" => "wav",
             "flac" => "flac",
@@ -322,6 +359,10 @@ pub fn resolve_setup(cfg: &serde_json::Map<String, Value>, pool_turn: usize) -> 
         language_code: setting_str(cfg, "tts_language_code"),
         provider: setting_str(cfg, "tts_provider"),
         model: setting_str(cfg, "tts_model"),
+        credentials: {
+            let c = setting_str(cfg, "google_cloud_credentials");
+            if c.is_empty() { setting_str(cfg, "google_vision_credentials") } else { c }
+        },
         ..Default::default()
     };
     if setting_bool(cfg, "use_tts_keys", false) {
@@ -373,7 +414,49 @@ pub fn resolve_setup(cfg: &serde_json::Map<String, Value>, pool_turn: usize) -> 
         s.api_key = key;
         return Ok(s);
     }
-    Err("No text-to-speech provider is set. Add a key to the Audio / TTS key pool (Inworld, an OpenAI-compatible or local server, or Gemini).".into())
+    // The local voices and Google Cloud need no API key.
+    if base.model.to_ascii_lowercase().starts_with(local_models::KOBOLD_PREFIX)
+        || local_models::HALGAKOS_PROVIDERS.contains(&base.provider.to_ascii_lowercase().as_str())
+        || GOOGLE_CLOUD_PROVIDERS.contains(&base.provider.to_ascii_lowercase().as_str())
+    {
+        let mut s = base;
+        s.source = "settings".into();
+        return Ok(s);
+    }
+    Err("No text-to-speech provider is set. Add a key to the Audio / TTS key pool (Inworld, an OpenAI-compatible or local server, Gemini or Google Cloud), or set up the local Halgakos voice.".into())
+}
+
+/// The Audio / TTS pool entry of the local Halgakos voice (`tts_voice_setup.local_voice_entry`): no
+/// API key, it runs on this computer.
+pub fn local_voice_entry(model_id: &str) -> Value {
+    let model = if model_id.trim().is_empty() { local_models::HALGAKOS_MODELS[0].id } else { model_id.trim() };
+    json!({
+        "api_key": "", "model": model, "enabled": true, "times_used": 0, "api_call_delay": 0.0,
+        "use_individual_endpoint": false,
+        "tts_provider": local_models::HALGAKOS_PROVIDERS[0], "tts_voice": local_models::HALGAKOS_VOICE,
+    })
+}
+
+/// The Audio / TTS pool with `entry` added (or the same voice already there enabled) first, so reading
+/// uses it (`tts_voice_setup.add_tts_pool_entry`). The caller saves it with `use_tts_keys` on.
+pub fn add_tts_pool_entry(cfg: &serde_json::Map<String, Value>, entry: Value) -> Vec<Value> {
+    let same = |a: &Value, b: &Value| {
+        ["api_key", "model", "tts_provider", "tts_voice"].iter().all(|k| {
+            a.get(*k).and_then(|v| v.as_str()).unwrap_or("").trim() == b.get(*k).and_then(|v| v.as_str()).unwrap_or("").trim()
+        })
+    };
+    let mut keys: Vec<Value> = cfg
+        .get("tts_keys")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter(|k| k.is_object()).cloned().collect())
+        .unwrap_or_default();
+    let mut new = match keys.iter().position(|k| same(k, &entry)) {
+        Some(i) => keys.remove(i),
+        None => entry,
+    };
+    new["enabled"] = json!(true);
+    keys.insert(0, new);
+    keys
 }
 
 fn mime_for_ext(ext: &str) -> &'static str {
@@ -428,9 +511,178 @@ pub async fn synthesize(
         .map(String::from)
         .unwrap_or_else(|| setup.voice.trim().to_string());
     match pick_route(setup) {
+        Route::Kobold => synth_local(http, setup, text, &voice, instructions, true).await,
+        Route::HalgakosLocal => synth_local(http, setup, text, &voice, None, false).await,
         Route::Inworld => synth_inworld(http, setup, text, &voice, max_retries).await,
+        Route::GoogleCloud => synth_google_cloud(http, setup, text, &voice).await,
         Route::Gemini => synth_gemini(http, setup, text, &voice).await,
         Route::OpenAi => synth_openai(http, setup, text, &voice, instructions, max_retries).await,
+    }
+}
+
+fn data_dir(setup: &TtsSetup) -> PathBuf {
+    if setup.data_dir.as_os_str().is_empty() {
+        glossarion_providers::paths::data_dir_or_temp()
+    } else {
+        setup.data_dir.clone()
+    }
+}
+
+/// The PCM data and format chunk of a WAV file: (fmt chunk body, data).
+fn wav_parts(wav: &[u8]) -> Option<(&[u8], &[u8])> {
+    if wav.len() < 12 || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12;
+    let mut fmt = None;
+    while pos + 8 <= wav.len() {
+        let id = &wav[pos..pos + 4];
+        let size = u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]) as usize;
+        let body_end = (pos + 8 + size).min(wav.len());
+        let body = &wav[pos + 8..body_end];
+        if id == b"fmt " {
+            fmt = Some(body);
+        } else if id == b"data" {
+            return fmt.map(|f| (f, body));
+        }
+        pos = pos + 8 + size + (size & 1);
+    }
+    None
+}
+
+/// One WAV from several of the same format (the clips of a long text).
+pub fn join_wav(parts: &[Vec<u8>]) -> Result<Vec<u8>> {
+    let parts: Vec<&Vec<u8>> = parts.iter().filter(|p| !p.is_empty()).collect();
+    if parts.len() == 1 {
+        return Ok(parts[0].clone());
+    }
+    let mut fmt_body: Option<&[u8]> = None;
+    let mut data: Vec<u8> = Vec::new();
+    for p in &parts {
+        let (fmt, body) = wav_parts(p).ok_or_else(|| anyhow!("The voice returned audio that is not a WAV file"))?;
+        match fmt_body {
+            None => fmt_body = Some(fmt),
+            Some(f) if f != fmt => bail!("The voice returned clips in different WAV formats"),
+            _ => {}
+        }
+        data.extend_from_slice(body);
+    }
+    let Some(fmt) = fmt_body else { return Ok(Vec::new()) };
+    let mut out = Vec::with_capacity(28 + fmt.len() + data.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((4 + 8 + fmt.len() + 8 + data.len()) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+    out.extend_from_slice(fmt);
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data);
+    Ok(out)
+}
+
+/// A `koboldpull/` KoboldCpp voice (`kobold`) or the local Halgakos voice: the app downloads
+/// KoboldCpp and the model (asked first) and runs them on this computer; a long text goes in
+/// clips of whole sentences.
+async fn synth_local(
+    http: &reqwest::Client,
+    setup: &TtsSetup,
+    text: &str,
+    voice: &str,
+    instructions: Option<&str>,
+    kobold: bool,
+) -> Result<Audio> {
+    let dir = data_dir(setup);
+    if !kobold {
+        let v = voice.trim().to_ascii_lowercase();
+        if !(v.is_empty() || v == local_models::HALGAKOS_VOICE) {
+            bail!("The local voice only speaks as '{}', not '{voice}'.", local_models::HALGAKOS_VOICE);
+        }
+    }
+    let model = setup.model.trim();
+    let mut clips: Vec<Vec<u8>> = Vec::new();
+    for piece in split_tts_text(text, LOCAL_CHUNK_UNITS, true) {
+        let wav = if kobold {
+            local_models::kobold_speech(http, &dir, model, &piece, voice, instructions.unwrap_or(""), None, &None).await?
+        } else {
+            let id = if model.eq_ignore_ascii_case("tts-1") { "" } else { model };
+            local_models::halgakos_speech(http, &dir, id, &piece, voice, None, &None).await?
+        };
+        clips.push(wav);
+    }
+    if clips.is_empty() {
+        bail!("TTS input text is empty");
+    }
+    Ok(Audio { bytes: join_wav(&clips)?, mime: "audio/wav", ext: "wav" })
+}
+
+fn google_cloud_mp3(setup: &TtsSetup) -> bool {
+    let f = setup.audio_format.trim().to_ascii_lowercase();
+    f.is_empty() || f == "mp3"
+}
+
+/// Pieces of at most `limit` UTF-8 bytes (Google Cloud counts bytes).
+fn split_bytes(text: &str, limit: usize) -> Vec<String> {
+    let mut units = limit;
+    loop {
+        let pieces = split_tts_text(text, units, false);
+        if units <= 50 || pieces.iter().all(|p| p.len() <= limit) {
+            return pieces;
+        }
+        units /= 2;
+    }
+}
+
+/// The Google Cloud Text-to-Speech request body (`_text_to_speech_google_cloud`).
+pub fn google_cloud_body(setup: &TtsSetup, text: &str, voice: &str) -> Value {
+    let language = if setup.language_code.trim().is_empty() { "en-US" } else { setup.language_code.trim() };
+    let name = if voice.trim().is_empty() { "en-US-Neural2-J" } else { voice.trim() };
+    json!({
+        "input": { "text": text },
+        "voice": { "languageCode": language, "name": name },
+        "audioConfig": { "audioEncoding": if google_cloud_mp3(setup) { "MP3" } else { "LINEAR16" } },
+    })
+}
+
+/// Google Cloud Text-to-Speech with a service-account JSON file (an API key is not accepted).
+async fn synth_google_cloud(http: &reqwest::Client, setup: &TtsSetup, text: &str, voice: &str) -> Result<Audio> {
+    let path = glossarion_providers::google_auth::credentials_path(&setup.credentials).ok_or_else(|| {
+        anyhow!(
+            "Google Cloud Text-to-Speech needs a Google Cloud service-account JSON file (Settings: Google Cloud \
+             credentials); an API key is not accepted."
+        )
+    })?;
+    let (token, _) = glossarion_providers::google_auth::access_token(&path, glossarion_providers::google_auth::CLOUD_PLATFORM_SCOPE)
+        .await
+        .map_err(|e| anyhow!("Google Cloud Text-to-Speech: {e}"))?;
+    let mp3 = google_cloud_mp3(setup);
+    let mut blobs: Vec<Vec<u8>> = Vec::new();
+    for piece in split_bytes(text, GOOGLE_CLOUD_CHUNK_BYTES) {
+        let resp = http
+            .post(GOOGLE_CLOUD_TTS_URL)
+            .bearer_auth(&token)
+            .json(&google_cloud_body(setup, &piece, voice))
+            .send()
+            .await
+            .map_err(|e| anyhow!("Google Cloud TTS request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        if status != 200 {
+            bail!("Google Cloud TTS API error ({status}): {}", error_message(&body, ""));
+        }
+        let content = body.get("audioContent").and_then(|v| v.as_str()).unwrap_or("");
+        if content.is_empty() {
+            bail!("Google Cloud TTS returned no audioContent");
+        }
+        blobs.push(
+            STANDARD
+                .decode(content)
+                .map_err(|e| anyhow!("Google Cloud TTS audioContent was not valid base64: {e}"))?,
+        );
+    }
+    if mp3 {
+        Ok(Audio { bytes: join_mp3(&blobs), mime: "audio/mpeg", ext: "mp3" })
+    } else {
+        Ok(Audio { bytes: join_wav(&blobs)?, mime: "audio/wav", ext: "wav" })
     }
 }
 
@@ -806,5 +1058,79 @@ mod tests {
         assert!(looks_like_inworld_key(&format!("Basic {good}")));
         assert!(!looks_like_inworld_key("sk-notbase64!!"));
         assert!(!looks_like_inworld_key(&STANDARD.encode("nocolon")));
+    }
+
+    #[test]
+    fn local_voices_and_google_cloud_have_their_routes() {
+        let mut s = TtsSetup::default();
+        s.model = "koboldpull/hf.co/koboldcpp/tts/Kokoro_no_espeak_Q4.gguf".into();
+        s.provider = "inworld".into();
+        assert_eq!(pick_route(&s), Route::Kobold, "a koboldpull/ model wins, as in Glossarion");
+        assert_eq!(preferred_extension(&s), "wav");
+        s = TtsSetup { provider: "halgakos_local".into(), model: "Qwen/Qwen3-TTS-12Hz-1.7B-Base".into(), ..Default::default() };
+        assert_eq!(pick_route(&s), Route::HalgakosLocal);
+        assert_eq!(preferred_extension(&s), "wav");
+        s = TtsSetup { provider: "google_cloud".into(), api_key: "AIzaX".into(), ..Default::default() };
+        assert_eq!(pick_route(&s), Route::GoogleCloud);
+        assert_eq!(preferred_extension(&s), "mp3");
+        s.audio_format = "wav".into();
+        assert_eq!(preferred_extension(&s), "wav");
+        s = TtsSetup { model: "google-tts-standard".into(), ..Default::default() };
+        assert_eq!(pick_route(&s), Route::GoogleCloud);
+        assert!(PROVIDER_CHOICES.contains(&"google_cloud") && PROVIDER_CHOICES.contains(&"halgakos_local"));
+    }
+
+    #[test]
+    fn google_cloud_body_uses_glossarions_defaults() {
+        let s = TtsSetup { provider: "google_cloud".into(), audio_format: "mp3".into(), ..Default::default() };
+        let b = google_cloud_body(&s, "Hi", "");
+        assert_eq!(b["voice"], json!({"languageCode": "en-US", "name": "en-US-Neural2-J"}));
+        assert_eq!(b["audioConfig"]["audioEncoding"], "MP3");
+        let s = TtsSetup { audio_format: "wav".into(), language_code: "ko-KR".into(), ..Default::default() };
+        let b = google_cloud_body(&s, "Hi", "ko-KR-Neural2-A");
+        assert_eq!(b["voice"]["name"], "ko-KR-Neural2-A");
+        assert_eq!(b["audioConfig"]["audioEncoding"], "LINEAR16");
+        let long = "가나다라. ".repeat(2000);
+        assert!(split_bytes(&long, GOOGLE_CLOUD_CHUNK_BYTES).iter().all(|p| p.len() <= GOOGLE_CLOUD_CHUNK_BYTES));
+    }
+
+    #[test]
+    fn settings_without_a_key_still_reach_the_local_voice() {
+        let cfg: serde_json::Map<String, Value> =
+            serde_json::from_value(json!({"tts_provider": "halgakos_local", "tts_model": ""})).unwrap();
+        let s = resolve_setup(&cfg, 0).unwrap();
+        assert_eq!(pick_route(&s), Route::HalgakosLocal);
+        let cfg: serde_json::Map<String, Value> = serde_json::from_value(json!({})).unwrap();
+        assert!(resolve_setup(&cfg, 0).unwrap_err().contains("Google Cloud"));
+        let cfg: serde_json::Map<String, Value> =
+            serde_json::from_value(json!({"tts_provider": "google_cloud", "google_vision_credentials": "/k.json"})).unwrap();
+        assert_eq!(resolve_setup(&cfg, 0).unwrap().credentials, "/k.json");
+    }
+
+    #[test]
+    fn the_local_voice_entry_goes_first_in_the_pool() {
+        let cfg: serde_json::Map<String, Value> = serde_json::from_value(json!({"tts_keys": [
+            {"api_key": "k", "model": "tts-1", "enabled": true},
+            {"api_key": "", "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base", "tts_provider": "halgakos_local", "tts_voice": "halgakos", "enabled": false},
+        ]}))
+        .unwrap();
+        let keys = add_tts_pool_entry(&cfg, local_voice_entry(""));
+        assert_eq!(keys.len(), 2, "the same voice is not added twice");
+        assert_eq!(keys[0]["tts_provider"], "halgakos_local");
+        assert_eq!(keys[0]["enabled"], true);
+        let keys = add_tts_pool_entry(&cfg, local_voice_entry("Qwen/Qwen3-TTS-12Hz-0.6B-Base"));
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0]["model"], "Qwen/Qwen3-TTS-12Hz-0.6B-Base");
+    }
+
+    #[test]
+    fn wav_clips_join_into_one_file() {
+        let a = wav_from_pcm(&[1, 2, 3, 4], 24000);
+        let b = wav_from_pcm(&[5, 6], 24000);
+        let joined = join_wav(&[a.clone(), b]).unwrap();
+        assert_eq!(joined, wav_from_pcm(&[1, 2, 3, 4, 5, 6], 24000));
+        assert_eq!(join_wav(&[a.clone()]).unwrap(), a);
+        assert!(join_wav(&[a, wav_from_pcm(&[1, 2], 16000)]).is_err());
+        assert!(join_wav(&[b"nope".to_vec(), b"no".to_vec()]).is_err());
     }
 }

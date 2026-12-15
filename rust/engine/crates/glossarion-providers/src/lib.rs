@@ -25,6 +25,8 @@ pub mod adapter_google_translate_free;
 pub mod adapter_search_opera;
 pub mod auth;
 pub mod catalog;
+pub mod download_confirm;
+pub mod gguf;
 pub mod google_auth;
 pub mod keys;
 pub mod local_models;

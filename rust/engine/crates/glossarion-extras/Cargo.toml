@@ -10,6 +10,7 @@ aes-gcm = "0.10"
 anyhow.workspace = true
 base64.workspace = true
 futures.workspace = true
+glossarion-providers = { path = "../glossarion-providers" }
 hkdf = "0.12"
 md-5 = "0.10"
 rand.workspace = true

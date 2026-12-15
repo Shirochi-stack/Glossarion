@@ -1617,6 +1617,23 @@ export class Api {
   /** The PDF page renderer (PDFium): scanned PDFs and the "Page Images" PDF render mode. */
   downloadPdfium = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/pdfium/download", { method: "POST", body: "{}" });
   cancelPdfium = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/pdfium/cancel", { method: "POST", body: "{}" });
+  /** The one-time download questions waiting for an answer (KoboldCpp, the local voice, Ollama). */
+  downloadQuestions = () => this.request<{ questions: DownloadQuestion[] }>("/api/download-confirm");
+  answerDownload = (id: number, accept: boolean) =>
+    this.request<{ ok: boolean }>("/api/download-confirm/answer", { method: "POST", body: JSON.stringify({ id, accept }) });
+  /** Put the local Halgakos voice first in the Audio / TTS pool (its model downloads when it first speaks). */
+  setupLocalVoice = (model = "") =>
+    this.request<TtsState>("/api/extras/tts/local-voice", { method: "POST", body: JSON.stringify({ model }) });
+}
+
+/** A one-time download the engine asks about before it starts (engine download_confirm.rs). */
+export interface DownloadQuestion {
+  id: number;
+  title: string;
+  text: string;
+  items: Array<{ label: string; size: number; source: string }>;
+  total: number;
+  folder: string;
 }
 
 /** One data file the engine downloads when first needed (tokenizer tables). */
@@ -1729,4 +1746,6 @@ export interface TtsState {
   speeds: number[];
   provider_choices: string[];
   pool_enabled: boolean;
+  /** The models of the local Halgakos voice (downloaded the first time it speaks). */
+  local_voice_models?: Array<{ id: string; label: string; size: number }>;
 }
