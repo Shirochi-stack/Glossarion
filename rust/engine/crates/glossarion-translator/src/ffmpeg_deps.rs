@@ -517,7 +517,6 @@ pub fn video_metadata(info: &VideoInfo) -> serde_json::Map<String, serde_json::V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     #[test]
     fn the_catalog_pins_every_desktop_platform() {
