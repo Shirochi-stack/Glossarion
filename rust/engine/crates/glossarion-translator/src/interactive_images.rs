@@ -2874,8 +2874,8 @@ pub fn book_images(output_dir: &Path, source_epub: Option<&Path>) -> Vec<PathBuf
         let mut zip = zip::ZipArchive::new(std::fs::File::open(source)?)?;
         let members: Vec<String> = zip
             .file_names()
+            .filter_map(|n| n.ok().map(|c| c.into_owned()))
             .filter(|n| has_image_extension(n) && !is_interactive_member(n))
-            .map(String::from)
             .collect();
         // zip order (Python's namelist order): file_names() is unordered, so sort by index
         let mut indexed: Vec<(usize, String)> =
