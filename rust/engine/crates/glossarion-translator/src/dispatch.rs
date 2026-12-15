@@ -1566,7 +1566,23 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 anti_duplicate: anti_dup_enabled,
                 source_text: &source_text,
             };
-            guard_scripts = crate::script_ban::request_ban(&input).0;
+            let (scripts, exempt) = crate::script_ban::request_ban(&input);
+            guard_scripts = scripts;
+            if crate::script_ban::is_ollamapull(&manifest.id) {
+                // ollamapull/ bans with the model's own vocabulary on the llama-server of Ollama.
+                glossarion_providers::local_models::set_token_ban_builder(crate::script_ban::gguf_ban_ids);
+                if !guard_scripts.is_empty() {
+                    req.provider_settings.insert("ollama_ban_scripts".into(), guard_scripts.join(","));
+                    req.provider_settings.insert("ollama_ban_exempt".into(), exempt.iter().collect::<String>());
+                    let kaomoji = ctx.config.get_bool_any(&["script_ban_allow_kaomoji"], false);
+                    req.provider_settings.insert("ollama_ban_allow_kaomoji".into(), if kaomoji { "1" } else { "0" }.into());
+                }
+                if let Ok(Some(v)) = ctx.config.get("ollama_settings") {
+                    if v.is_object() {
+                        req.provider_settings.insert("ollama_settings".into(), v.to_string());
+                    }
+                }
+            }
             if let Some(extra) = crate::script_ban::logit_bias_for(&input).await {
                 let n = extra.len();
                 let merged = req.logit_bias.get_or_insert_with(serde_json::Map::new);

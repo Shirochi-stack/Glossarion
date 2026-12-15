@@ -984,6 +984,13 @@ pub const POOL_DEFS: &[(&str, &str, &str, &str, &str)] = &[
         "inpainter_keys",
         "use_inpainter_keys",
     ),
+    (
+        "tts",
+        "Audio / TTS Pool",
+        "Keys for read-aloud and the Audio output mode: Inworld, an OpenAI-compatible or local /audio/speech server, Gemini, Google Cloud (a google-tts model with the Google Cloud credentials file), a koboldpull/ KoboldCpp voice model, or the local Halgakos voice.",
+        "tts_keys",
+        "use_tts_keys",
+    ),
 ];
 
 fn read_pool_array(all: &Map<String, Value>, cfg_key: &str) -> Vec<Value> {

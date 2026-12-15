@@ -590,7 +590,7 @@ export function ConfirmModal({ open, title, message, confirmLabel = "Confirm", d
   return (
     <Modal onClose={onCancel} label={title} maxWidth={400} scroll className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
       <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">{title}</h3>
-      <p className="mt-1.5 text-[13px] leading-relaxed text-muted">{message}</p>
+      <p className="mt-1.5 whitespace-pre-line text-[13px] leading-relaxed text-muted">{message}</p>
       <div className="mt-5 flex justify-end gap-2">
         <button
           type="button"

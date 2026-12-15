@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Pause, Play, Square, Volume2 } from "lucide-react";
 import type { Api, TtsState } from "../../lib/api";
 import { buildQueue, READ_SPEEDS, type ReadBlock, type ReadItem } from "../../lib/readAloud";
+import { formatSize } from "../deps/DependencyWelcome";
 
 const SPEED_KEY = "gl-read-aloud-speed";
 
@@ -28,6 +29,8 @@ export function ReadAloudBar({ api, blocks, chapterKey, onReading }: {
   const [paused, setPaused] = useState(false);
   const [speed, setSpeed] = useState<number>(loadSpeed);
   const [error, setError] = useState<string | null>(null);
+  const [voiceModel, setVoiceModel] = useState("");
+  const [installing, setInstalling] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const queueRef = useRef<ReadItem[]>([]);
   const posRef = useRef(0);
@@ -151,6 +154,28 @@ export function ReadAloudBar({ api, blocks, chapterKey, onReading }: {
         </select>
       </label>
       {!setup.ok && <span className="text-[11.5px] text-muted">{setup.error}</span>}
+      {!setup.ok && api && (setup.local_voice_models?.length ?? 0) > 0 && (
+        <>
+          <select aria-label="Local voice model" value={voiceModel} onChange={(e) => setVoiceModel(e.target.value)}
+            className="rounded-[6px] border border-hairline bg-field px-1.5 py-0.5 text-[12px] text-fg">
+            {setup.local_voice_models!.map((m) => (
+              <option key={m.id} value={m.id}>{m.label} ({formatSize(m.size)})</option>
+            ))}
+          </select>
+          <button type="button" className={btn} disabled={installing}
+            title="Runs on this computer with KoboldCpp; the model downloads (after a question) the first time it reads"
+            onClick={() => {
+              setInstalling(true);
+              setError(null);
+              api.setupLocalVoice(voiceModel || setup.local_voice_models![0].id)
+                .then(setSetup)
+                .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+                .finally(() => setInstalling(false));
+            }}>
+            Install the local Halgakos voice
+          </button>
+        </>
+      )}
       {error && <span className="text-[11.5px] text-danger">{error}</span>}
     </div>
   );

@@ -43,6 +43,7 @@ pub fn attach_extras_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/extras/drive/sync", post(drive_sync))
         .route("/api/extras/tts", get(tts_get))
         .route("/api/extras/tts/synthesize", post(tts_synthesize))
+        .route("/api/extras/tts/local-voice", post(tts_local_voice))
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,7 +1036,9 @@ async fn drive_sync(State(st): State<AppState>, headers: HeaderMap, Json(body): 
 fn resolve_tts_setup(st: &AppState, rotate: bool) -> Result<tts::TtsSetup, String> {
     let all = st.config.get_all().unwrap_or_default();
     let turn = if rotate { runtime(st).tts_next.fetch_add(1, Ordering::Relaxed) } else { 0 };
-    tts::resolve_setup(&all, turn)
+    let mut setup = tts::resolve_setup(&all, turn)?;
+    setup.data_dir = st.paths.data_dir.clone();
+    Ok(setup)
 }
 
 async fn tts_get(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -1062,8 +1065,35 @@ async fn tts_get(State(st): State<AppState>, headers: HeaderMap) -> Response {
         "speeds": tts::READER_SPEEDS,
         "provider_choices": tts::PROVIDER_CHOICES,
         "pool_enabled": cfg_b(&st, "use_tts_keys", false),
+        "local_voice_models": glossarion_providers::local_models::HALGAKOS_MODELS
+            .iter()
+            .map(|m| json!({"id": m.id, "label": m.label, "size": m.size}))
+            .collect::<Vec<_>>(),
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct LocalVoiceBody {
+    #[serde(default)]
+    model: String,
+}
+
+/// "Set up the local Halgakos voice": its pool entry goes first in the Audio / TTS pool and the pool
+/// is turned on (`tts_voice_setup.add_tts_pool_entry`). The model downloads, after a question, the
+/// first time it speaks.
+async fn tts_local_voice(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<LocalVoiceBody>) -> Response {
+    if let Some(r) = deny(&st, &headers) {
+        return r;
+    }
+    if let Err(e) = glossarion_providers::local_models::halgakos_model(&body.model) {
+        return bad(e.to_string());
+    }
+    let all = st.config.get_all().unwrap_or_default();
+    let keys = tts::add_tts_pool_entry(&all, tts::local_voice_entry(&body.model));
+    cfg_set(&st, vec![("tts_keys", Value::Array(keys)), ("use_tts_keys", Value::Bool(true))]);
+    runtime(&st).tts_next.store(0, Ordering::Relaxed);
+    tts_get(State(st), headers).await
 }
 
 #[derive(Deserialize)]

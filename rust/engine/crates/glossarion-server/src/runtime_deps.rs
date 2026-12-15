@@ -10,6 +10,8 @@
 //! - `POST /api/runtime-deps/torch/download` `{"device": "cpu"|"gpu"}`: save the choice, download that libtorch
 //! - `POST /api/runtime-deps/torch/cancel`   stop the libtorch download (it resumes later)
 //! - `POST /api/runtime-deps/torch/check`    open the installed libtorch once and report whether it loads
+//! - `GET  /api/download-confirm`        the one-time download questions waiting for an answer
+//! - `POST /api/download-confirm/answer` `{"id": n, "accept": bool}`
 //!
 //! The answer lives in `<data dir>/deps/welcome.json`, the CPU / GPU choice in `deps/compute.json`.
 
@@ -34,6 +36,33 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/runtime-deps/torch/download", post(torch_download_route))
         .route("/api/runtime-deps/torch/cancel", post(torch_cancel_route))
         .route("/api/runtime-deps/torch/check", post(torch_check_route))
+        .route("/api/download-confirm", get(confirm_pending_route))
+        .route("/api/download-confirm/answer", post(confirm_answer_route))
+}
+
+/// The one-time download questions waiting for the user (KoboldCpp models, the local voice, the
+/// Ollama install). Polling marks a window as there to ask: with none, downloads go ahead.
+async fn confirm_pending_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    glossarion_providers::download_confirm::mark_watched();
+    Json(json!({ "questions": glossarion_providers::download_confirm::pending() })).into_response()
+}
+
+/// `{"id": n, "accept": bool}`.
+async fn confirm_answer_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let Some(id) = body.get("id").and_then(Value::as_u64) else {
+        return err_resp(StatusCode::BAD_REQUEST, "id is required");
+    };
+    let accept = body.get("accept").and_then(Value::as_bool).unwrap_or(false);
+    if !glossarion_providers::download_confirm::answer(id, accept) {
+        return err_resp(StatusCode::NOT_FOUND, "That question was already answered");
+    }
+    Json(json!({ "ok": true })).into_response()
 }
 
 fn welcome_path(data_dir: &Path) -> PathBuf {

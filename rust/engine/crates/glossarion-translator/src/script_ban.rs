@@ -981,7 +981,9 @@ pub struct BanInput<'a> {
 /// The scripts to ban and the source characters still allowed for this request.
 pub fn request_ban(input: &BanInput<'_>) -> (Vec<&'static str>, HashSet<char>) {
     let cfg = input.config;
-    if !input.anti_duplicate || !cfg.get_bool_any(&["block_other_scripts"], false) {
+    // ollamapull/ has the switch in its own Ollama Settings and sends no anti-duplicate parameter.
+    let needs_anti_duplicate = !is_ollamapull(input.provider_id);
+    if (needs_anti_duplicate && !input.anti_duplicate) || !cfg.get_bool_any(&["block_other_scripts"], false) {
         return (Vec::new(), HashSet::new());
     }
     if subtitle_books().lock().unwrap().contains(input.book_id) {
@@ -1009,6 +1011,27 @@ pub fn request_ban(input: &BanInput<'_>) -> (Vec<&'static str>, HashSet<char>) {
     }
     let exempt = source_chars(input.source_text, &scripts, allow);
     (scripts, exempt)
+}
+
+pub fn is_ollamapull(provider: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("ollamapull")
+}
+
+/// The ids of a GGUF vocabulary (`tokenizer.ggml.tokens`) the ban forbids: the token ban of
+/// `ollamapull/`, sent to the llama-server that ships with Ollama (`ollamapull._token_ban_ids`).
+/// `exempt`: the source characters still allowed.
+pub fn gguf_ban_ids(tokens: &[String], scripts: &[String], allow_kaomoji: bool, exempt: &str) -> Vec<u64> {
+    let mask = script_mask(scripts);
+    let values: Vec<Value> = tokens.iter().map(|t| Value::String(t.clone())).collect();
+    let byte_level = is_byte_level(&values);
+    let exempt: HashSet<char> = exempt.chars().collect();
+    bias_from_pieces(
+        values.iter().enumerate().map(|(i, v)| (i as u64, piece_bytes(v, byte_level))),
+        mask,
+        usize::MAX,
+        allow_kaomoji,
+        &exempt,
+    )
 }
 
 fn official_openai(provider: &str, host: &str) -> bool {
@@ -1106,6 +1129,8 @@ pub async fn logit_bias_for(input: &BanInput<'_>) -> Option<Map<String, Value>> 
                 .unwrap_or_default();
                 ban = to_bias(ids);
             }
+        } else if is_ollamapull(input.provider_id) {
+            // ollamapull/ bans on llama-server with the model's own vocabulary (local_models).
         } else if !input.base_url.trim().is_empty() {
             let provider = input.provider_id.trim().to_lowercase();
             if provider == "openai" || provider == "local" || is_private_host(&host) {
@@ -1382,5 +1407,22 @@ mod tests {
         note_inputs([("b1", "C:/x/film.SRT"), ("b2", "C:/x/book.epub")]);
         assert!(subtitle_books().lock().unwrap().contains("b1"));
         assert!(!subtitle_books().lock().unwrap().contains("b2"));
+    }
+
+    #[test]
+    fn gguf_vocabularies_ban_their_foreign_tokens() {
+        let tokens: Vec<String> = ["the", "\u{2581}cat", "\u{6211}", "\u{4f60}\u{597d}", "<0xE6>", "ok"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let scripts = vec![CJK.to_string()];
+        let ids = gguf_ban_ids(&tokens, &scripts, false, "");
+        assert!(ids.contains(&2) && ids.contains(&3), "{ids:?}");
+        assert!(!ids.contains(&0) && !ids.contains(&1) && !ids.contains(&5));
+        // a source character stays allowed
+        let ids = gguf_ban_ids(&tokens, &scripts, false, "\u{6211}");
+        assert!(!ids.contains(&2), "{ids:?}");
+        assert!(gguf_ban_ids(&tokens, &[], false, "").is_empty());
+        assert!(is_ollamapull("ollamapull") && !is_ollamapull("ollama"));
     }
 }
