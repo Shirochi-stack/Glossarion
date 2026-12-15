@@ -347,7 +347,9 @@ mod tests {
     fn prompt_defaults_are_the_engine_texts() {
         let fields = prompt_fields();
         assert_eq!(fields.len(), 6);
-        assert!(fields.iter().all(|(k, _, d, _)| k.starts_with("interactive_images_") && !d.trim().is_empty()));
+        assert!(fields.iter().all(|(k, _, _, _)| k.starts_with("interactive_images_")));
+        // Every built-in text is there except the image system prompt, which is empty in PySide6 too.
+        assert!(fields.iter().all(|(k, _, d, _)| *k == "interactive_images_image_system_prompt" || !d.trim().is_empty()));
         let planner = &fields[0];
         assert_eq!(planner.2, ii::DEFAULT_PLANNER_PROMPT);
         assert!(planner.3.iter().all(|p| planner.2.contains(&format!("{{{p}}}"))));
