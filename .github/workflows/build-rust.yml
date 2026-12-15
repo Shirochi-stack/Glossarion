@@ -55,6 +55,10 @@ on:
         type: choice
         options: [all, windows, macos, linux]
         default: all
+      torch_assets:
+        description: Also build the TorchScript runner files (shim per platform + YOLOv8 exports) as run artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -299,6 +303,179 @@ jobs:
             echo '### Largest symbols (code and data)'
             echo '```'; cat ../../../data-symbols.txt; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ==========================================================================
+  # torch-export / torch-shim (dispatch with torch_assets only): the files of the TorchScript runner
+  # (engine torch_runner.rs, yolo.rs). They are made once, published as pinned release assets (size +
+  # SHA-256 pinned in the engine) and downloaded at runtime; nothing here goes into the app.
+  #   torch-export: TorchScript exports of PySide6's three YOLOv8 detectors (yolo export
+  #     format=torchscript imgsz=640) plus ultralytics' own predictions on a test page (manifest.json).
+  #   torch-shim: the C ABI shim over libtorch's TorchScript API, built per platform against the
+  #     pinned libtorch CPU archive, then loaded with ctypes next to that libtorch and run on each export.
+  # ==========================================================================
+  torch-export:
+    name: TorchScript exports (YOLOv8)
+    if: github.event_name == 'workflow_dispatch' && inputs.torch_assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Export
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.14.1 torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install ultralytics==8.4.239 huggingface_hub
+          python rust/torch_runner/export_yolo.py torch-exports assets/site/shots/manga-before.webp
+          ls -la torch-exports
+          sha256sum torch-exports/*.torchscript | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: torch-exports
+          path: torch-exports
+          if-no-files-found: error
+          retention-days: 7
+
+  torch-shim:
+    name: TorchScript runner shim (${{ matrix.os }} ${{ matrix.arch }})
+    needs: torch-export
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            os: windows
+            arch: x86_64
+            archive: cpu/libtorch-win-shared-with-deps-2.14.1%2Bcpu.zip
+            sha256: 28ffdde0a7ff3b431139709b4a91b8b6d59fde3be67b76fd88d0c913ef8973f7
+            shim: glossarion_torch_shim.dll
+          - runner: ubuntu-22.04
+            os: linux
+            arch: x86_64
+            archive: cpu/libtorch-shared-with-deps-2.14.1%2Bcpu.zip
+            sha256: 0f02329a5266153cffa9dc12926ff2221fa626207b894d40bd61905cc2079821
+            shim: libglossarion_torch_shim.so
+          - runner: macos-26
+            os: macos
+            arch: aarch64
+            archive: cpu/libtorch-macos-arm64-2.14.1.zip
+            sha256: 6ab4e92bed813981cb26434db0ea12aaae7ce7c548d031a5b25032a286de1b58
+            shim: libglossarion_torch_shim.dylib
+    env:
+      SHIM: ${{ matrix.shim }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: libtorch (pinned CPU archive, the one torch_deps.rs downloads)
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o libtorch.zip "https://download.pytorch.org/libtorch/$ARCHIVE"
+          got="$( (sha256sum libtorch.zip 2>/dev/null || shasum -a 256 libtorch.zip) | cut -d' ' -f1)"
+          test "$got" = "$SHA256" || { echo "::error::libtorch archive SHA-256 $got, expected $SHA256"; exit 1; }
+          if command -v 7z >/dev/null; then 7z x -y libtorch.zip >/dev/null; else unzip -q libtorch.zip; fi
+          rm libtorch.zip
+          cat libtorch/build-version
+          mkdir -p shim
+
+      - name: Build (Windows, MSVC)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $flags = '/nologo /O2 /MD /EHsc /w /utf-8 /bigobj /Zc:__cplusplus /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I libtorch\include /I libtorch\include\torch\csrc\api\include rust\torch_runner\glossarion_torch_shim.cpp /LD /Fo:shim\ /Fe:shim\glossarion_torch_shim.dll /link /LIBPATH:libtorch\lib torch_cpu.lib c10.lib'
+          @"
+          call "$vs\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl /std:c++17 $flags && exit /b 0
+          echo C++17 build failed, trying C++20
+          cl /std:c++20 $flags
+          "@ | Set-Content -Encoding ascii build_shim.bat
+          cmd /c build_shim.bat
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item shim\*.obj, shim\*.lib, shim\*.exp -ErrorAction SilentlyContinue
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          & $dumpbin /nologo /dependents shim\glossarion_torch_shim.dll
+          & $dumpbin /nologo /exports shim\glossarion_torch_shim.dll | Select-String gts_
+
+      - name: Build (Linux, g++)
+        if: matrix.os == 'linux'
+        run: |
+          set -euo pipefail
+          abi="$(grep -rhoE '_GLIBCXX_USE_CXX11_ABI=[01]' libtorch/share/cmake | head -1 | cut -d= -f2 || true)"
+          abi="${abi:-1}"
+          echo "_GLIBCXX_USE_CXX11_ABI=$abi"
+          build() {
+            g++ -std="$1" -O2 -fPIC -shared -w -D_GLIBCXX_USE_CXX11_ABI="$abi" \
+              -I libtorch/include -I libtorch/include/torch/csrc/api/include \
+              rust/torch_runner/glossarion_torch_shim.cpp -o "shim/$SHIM" \
+              -L libtorch/lib -Wl,-rpath,'$ORIGIN' -Wl,--no-as-needed -ltorch_cpu -lc10 -Wl,--as-needed
+          }
+          build c++17 || { echo "C++17 build failed, trying C++20"; build c++20; }
+          readelf -d "shim/$SHIM" | grep -E 'NEEDED|RUNPATH|RPATH'
+          nm -D --defined-only "shim/$SHIM" | grep ' gts_'
+
+      - name: Build (macOS, clang)
+        if: matrix.os == 'macos'
+        run: |
+          set -euo pipefail
+          build() {
+            clang++ -std="$1" -O2 -fPIC -dynamiclib -w -mmacosx-version-min=11.0 \
+              -I libtorch/include -I libtorch/include/torch/csrc/api/include \
+              rust/torch_runner/glossarion_torch_shim.cpp -o "shim/$SHIM" \
+              -L libtorch/lib -Wl,-rpath,@loader_path -ltorch_cpu -lc10 \
+              -install_name "@rpath/$SHIM"
+          }
+          build c++17 || { echo "C++17 build failed, trying C++20"; build c++20; }
+          otool -L "shim/$SHIM"
+          nm -gU "shim/$SHIM" | grep ' _gts_'
+
+      - name: Download the exports
+        uses: actions/download-artifact@v8
+        with:
+          name: torch-exports
+          path: torch-exports
+
+      - name: Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Smoke test (ctypes, no PyTorch in the process)
+        run: |
+          set -euo pipefail
+          python -m pip install numpy opencv-python-headless
+          for m in torch-exports/*.torchscript; do
+            echo "== $m"
+            python rust/torch_runner/smoke_shim.py libtorch/lib "shim/$SHIM" "$m" assets/site/shots/manga-before.webp
+          done
+          (sha256sum "shim/$SHIM" 2>/dev/null || shasum -a 256 "shim/$SHIM") | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l "shim/$SHIM"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: torch-shim-${{ matrix.os }}-${{ matrix.arch }}
+          path: shim/${{ matrix.shim }}
+          if-no-files-found: error
+          retention-days: 7
 
   # ==========================================================================
   # windows: tauri build (no installer), zip with one top folder holding the exe
