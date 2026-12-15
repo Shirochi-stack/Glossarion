@@ -271,6 +271,10 @@ class WelcomeModelPage(QWidget):
         self.sign_in_buttons: dict = {}
         self.keyless_buttons: dict = {}
         self._sign_in_route: Optional[str] = None
+        #: per field ("signin" / "key"), the provider whose models are polled before one is picked
+        self._pending: dict = {}
+        #: (field, route or provider) whose poll found no model: its unpolled first model is used, no new poll
+        self._poll_fell_back: set = set()
         self.tab_buttons: dict = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 4, 10, 0)
@@ -408,7 +412,9 @@ class WelcomeModelPage(QWidget):
 
     def _show_current_model(self, *_args) -> None:
         model = self._model()
-        self.current_label.setText(f"Model now: {model}" if model else "No model selected yet")
+        text = f"Model now: {model}" if model else "No model selected yet"
+        notes = [p["note"] for p in self._pending.values() if p.get("note")]
+        self.current_label.setText(" · ".join([text] + notes))
         if hasattr(self, "provider_combo"):
             self._sync_key_model()
         if hasattr(self, "sign_in_model_combo"):
@@ -495,18 +501,21 @@ class WelcomeModelPage(QWidget):
     def _routes(self) -> list:
         return [r for _k, _l, r, _a, _h in SIGN_INS] + [r for _l, r, _k in KEYLESS]
 
-    def select_route(self, route: Optional[str]) -> None:
-        """Show the route's models in the Model box and mark its button."""
+    def select_route(self, route: Optional[str], text: Optional[str] = None) -> None:
+        """Show the route's models (only those: the box and its search) in the Model box and mark its button;
+        ``text`` is the model the box shows (default: the Model field's when it is of the route, else the route's
+        first ✓ model, else none while its poll runs)."""
         self._sign_in_route = route
         models = self.route_models(route) if route else []
-        current = self._model()
-        self.sign_in_model_combo.clear()
-        self.sign_in_model_combo.addItems(models)
-        if route and current.lower().startswith(route):
-            self.sign_in_model_combo.setCurrentText(current)
-        elif models:
-            self.sign_in_model_combo.setCurrentIndex(0)
-        self._mark_polled(self.sign_in_model_combo)
+        if text is None:
+            current = self._model()
+            if route and current.lower().startswith(route):
+                text = current
+            else:
+                polled = self._polled(models)
+                waiting = self._pending.get("signin", {}).get("route") == route
+                text = polled[0] if polled else ("" if waiting or not models else models[0])
+        self._set_field_models(self.sign_in_model_combo, models, text)
         enabled = route is not None
         for widget in (self.sign_in_model_label, self.sign_in_model_combo, self.sign_in_use_button,
                        self.sign_in_poll_button):
@@ -580,16 +589,44 @@ class WelcomeModelPage(QWidget):
         """Use a model of the route and show its models; start the main window's own sign-in for it unless it is
         signed in already (that button would sign out; Signed-In Sessions does that)."""
         _k, label, route, _attr, handler = next(row for row in SIGN_INS if row[0] == key)
-        model = self.first_model(route)
-        if model:
-            self._set_model(model)
+        picked = self.choose_route_model(route, label, login=key)
+        if self.is_signed_in(key):
+            if picked:
+                self._auto_poll(self.sign_in_model_combo)
+            return True
+        return self._run_owner_login(key)
+
+    def choose_route_model(self, route: str, label: str, login: Optional[str] = None) -> Optional[str]:
+        """Put the route's model in the Model field: the Model field's own when a poll confirmed it (✓), else the
+        route's first ✓ model. None confirmed yet: poll the route first ("Polling…"; a sign-in route waits for its
+        login, ``login`` None needs none) and pick after it; only a poll that confirms none falls back to an
+        unpolled model (owner 2026-12-15). Returns the model picked now (None while the poll is pending)."""
+        self._pending.pop("signin", None)
+        models = self.route_models(route)
+        polled = self._polled(models)
+        current = self._model()
+        if current.lower().startswith(route) and (current in polled or ("signin", route) in self._poll_fell_back):
+            pick = current
+        elif polled:
+            pick = polled[0]
+        elif ("signin", route) in self._poll_fell_back:
+            pick = models[0] if models else None
+        else:
+            self._pending["signin"] = {"route": route, "label": label, "login": login, "model": route,
+                                       "started": False, "note": ""}
+            self.select_route(route, "")
+            self._advance_pending()
+            if "signin" in self._pending:  # polling, or waiting for the sign-in
+                return None
+            # no catalog to poll: picked at once (the fallback)
+            current = self._model()
+            return current if current.lower().startswith(route) else None
+        if pick:
+            self._set_model(pick)
         else:
             self._no_model_note(route)
         self.select_route(route)
-        if self.is_signed_in(key):
-            self._auto_poll(self.sign_in_model_combo)
-            return True
-        return self._run_owner_login(key)
+        return pick
 
     def _run_owner_login(self, key: str) -> bool:
         """The main window's own login button for ``key``: it signs in, or (signed in) logs out after asking."""
@@ -674,13 +711,10 @@ class WelcomeModelPage(QWidget):
         self._sign_in_menu(login, pos, self.keyless_buttons[route], on_sign_in=self._run_owner_login)
 
     def use_keyless(self, route: str) -> Optional[str]:
-        model = self.first_model(route)
+        label = next(lab for lab, r, _k in KEYLESS if r == route)
+        model = self.choose_route_model(route, label)  # no sign-in needed: polls at once when no model is ✓
         if model:
-            self._set_model(model)
-        else:
-            self._no_model_note(route)
-        self.select_route(route)
-        self._auto_poll(self.sign_in_model_combo)
+            self._auto_poll(self.sign_in_model_combo)
         return model
 
     def _refresh_sign_in_status(self) -> None:
@@ -732,6 +766,9 @@ class WelcomeModelPage(QWidget):
             if (button.property("signed") == "true") != signed:
                 button.setProperty("signed", "true" if signed else "false")
                 _repolish(button)
+        pending = self._pending.get("signin")
+        if pending and not pending["started"] and pending["login"] and self.is_signed_in(pending["login"]):
+            self._advance_pending()  # the sign-in it waited for finished: poll now
 
     # ---- API key -------------------------------------------------------------------------------
 
@@ -777,9 +814,16 @@ class WelcomeModelPage(QWidget):
         lay.addLayout(key_row)
         lay.addWidget(_label("Saved into the main window's Model and API Key fields.", "note", wrap=True))
         self._fill_providers()
-        self.provider_combo.currentIndexChanged.connect(lambda _i: self._fill_key_models())
+        self.provider_combo.currentIndexChanged.connect(lambda _i: self._fill_key_models(user=True))
         self.key_model_combo._catalog_key_entry = self.key_edit  # its auto-poll uses the key typed here
         self._attach_model_field(self.key_model_combo)
+        self._fill_key_models()  # again: the search now lists only the provider's models
+        # a provider waiting for its key polls once the key is typed
+        self._key_typed_timer = QTimer(self)
+        self._key_typed_timer.setSingleShot(True)
+        self._key_typed_timer.setInterval(800)
+        self._key_typed_timer.timeout.connect(self._advance_pending)
+        self.key_edit.textEdited.connect(self._key_typed)
         return page
 
     # ---- model fields: the main Model field's checks and polls ---------------------------------
@@ -810,10 +854,175 @@ class WelcomeModelPage(QWidget):
         MultiAPIKeyDialog._refresh_model_poll_markers(self)
 
     def _set_all_model_poll_borders_active(self, active: bool) -> None:
-        """Called by the main window when a catalog poll ends."""
+        """Called by the main window when a catalog poll ends (also one that failed)."""
         from multi_api_key_manager import MultiAPIKeyDialog
 
         MultiAPIKeyDialog._set_all_model_poll_borders_active(self, active)
+        if not active and self._pending:
+            # after the main window has passed on the new model list (same event)
+            QTimer.singleShot(0, self, lambda: self._resolve_pending(finished=True))
+
+    def _refresh_model_catalog_choices(self) -> None:
+        """Called by the main window after a catalog poll: the new models, each box keeping only its provider's
+        (the key manager's version would put the whole list in them)."""
+        if self._sign_in_route:
+            self._set_field_models(self.sign_in_model_combo, self.route_models(self._sign_in_route),
+                                   self.sign_in_model_combo.currentText())
+        self._provider_models = self.provider_models()
+        self._set_field_models(self.key_model_combo, self._provider_models.get(self.provider_combo.currentData(), []),
+                               self.key_model_combo.currentText())
+        try:
+            self._refresh_model_poll_markers()  # ✓ marks in the search popups too
+        except Exception:
+            pass
+        self._resolve_pending()
+
+    def _set_field_models(self, combo: QComboBox, models: list, text: str) -> None:
+        """``models`` in the box and in its search popup (only those), showing ``text``."""
+        blocked = combo.blockSignals(True)
+        try:
+            if [combo.itemText(i) for i in range(combo.count())] != list(models):
+                combo.clear()
+                combo.addItems(models)
+            index = combo.findText(text) if text else -1
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            else:
+                combo.setEditText(text or "")
+        finally:
+            combo.blockSignals(blocked)
+        proxy = getattr(combo, "_model_completer_proxy", None)
+        update = getattr(proxy, "set_model_values", None)
+        if callable(update):
+            update(list(models), "")
+        self._mark_polled(combo)
+
+    def _polled(self, models) -> list:
+        """The models a catalog poll confirmed (✓), in order."""
+        try:
+            from multi_api_key_manager import MultiAPIKeyDialog
+            from model_options import PolledModelKeys, model_has_polled_marker
+
+            keys = PolledModelKeys(MultiAPIKeyDialog._current_model_poll_state(self)[0])
+        except Exception:
+            return []
+        return [m for m in models if model_has_polled_marker(m, keys)]
+
+    def _field_combo(self, field: str) -> QComboBox:
+        return self.sign_in_model_combo if field == "signin" else self.key_model_combo
+
+    def _set_pending_note(self, field: str, note: str, placeholder: str) -> None:
+        pending = self._pending.get(field)
+        changed = pending is None or pending.get("note") != note
+        if pending is not None:
+            pending["note"] = note
+        editor = self._field_combo(field).lineEdit()
+        if editor is not None:
+            editor.setPlaceholderText(placeholder)
+        if changed and hasattr(self, "current_label"):  # only the note line: _show_current_model would sync the boxes again
+            model = self._model()
+            notes = [p["note"] for p in self._pending.values() if p.get("note")]
+            self.current_label.setText(" · ".join([f"Model now: {model}" if model else "No model selected yet"]
+                                                  + notes))
+
+    def _key_typed(self, _text: str = "") -> None:
+        pending = self._pending.get("key")
+        if pending is not None:
+            pending["user"] = True  # the key typed here is for this provider
+        self._key_typed_timer.start()
+
+    def _advance_pending(self) -> None:
+        """Start the poll each waiting field needs once it can run: a sign-in route after its login, an API-key
+        provider once a key is typed, ``authnd/`` and the other no-account routes at once."""
+        for field in ("signin", "key"):
+            pending = self._pending.get(field)
+            if not pending or pending["started"]:
+                continue
+            name = pending["label"]
+            if field == "signin":
+                if pending["login"] and not self.is_signed_in(pending["login"]):
+                    self._set_pending_note(field, f"⏳ Sign in to {name}: its models are polled before one is picked",
+                                           "Waiting for sign-in…")
+                    continue
+                api_key = ""
+            else:
+                api_key = self.key_edit.text().strip()
+                if not pending["user"]:  # shown on its own (page opened): the key there may be another provider's
+                    self._set_pending_note(field, "", f"Pick a {name} model, or type your key to poll its models")
+                    continue
+                if not api_key:
+                    self._set_pending_note(field, f"Enter your {name} API key to poll its models",
+                                           "Enter your API key to poll models")
+                    continue
+            try:
+                from model_options import catalog_provider_for_model
+
+                provider = catalog_provider_for_model(pending["model"])
+            except Exception:
+                provider = None
+            start = getattr(self.owner, "_start_provider_model_catalog_refresh", None)
+            if not provider or not callable(start):  # a route without an online catalog: nothing to wait for
+                self._finish_pending(field, None)
+                continue
+            combo = self._field_combo(field)
+            try:
+                from multi_api_key_manager import MultiAPIKeyDialog
+
+                started = start(only_provider=provider, automatic=True, active_model=pending["model"],
+                                active_api_key=api_key,
+                                poll_border=lambda on, c=combo: MultiAPIKeyDialog._set_combo_model_poll_border_active(c, on))
+            except Exception:
+                started = False
+            if started is False:
+                self._set_pending_note(field, f"⏳ {name}: waiting for the current model poll to finish", "Polling…")
+                QTimer.singleShot(1500, self, self._advance_pending)
+                continue
+            pending["started"] = True
+            self._set_pending_note(field, f"⏳ Polling {name}…", "Polling…")
+
+    def _resolve_pending(self, finished: bool = False) -> None:
+        """Pick each waiting field's model: its first ✓ model, or (its poll ended with none) the first model."""
+        for field, pending in list(self._pending.items()):
+            if field == "signin":
+                models = self.route_models(pending["route"])
+            else:
+                models = self._provider_models.get(pending["provider"], [])
+            polled = self._polled(models)
+            if polled:
+                self._finish_pending(field, polled[0])
+            elif finished and pending["started"]:
+                self._finish_pending(field, None)
+
+    def _finish_pending(self, field: str, pick: Optional[str]) -> None:
+        """``pick``: a ✓ model; None: fall back to the first (unpolled) model and say so."""
+        pending = self._pending.pop(field, None)
+        if pending is None:
+            return
+        target = pending["route"] if field == "signin" else pending["provider"]
+        fallback = pick is None
+        if field == "signin":
+            models = self.route_models(target)
+        else:
+            models = self._provider_models.get(target, [])
+        if fallback:
+            self._poll_fell_back.add((field, target))
+            pick = models[0] if models else None
+        editor = self._field_combo(field).lineEdit()
+        if editor is not None:
+            editor.setPlaceholderText("")
+        if field == "signin":
+            if pick:
+                self._set_model(pick)
+            self.select_route(target, pick or "")  # the route picked stays shown (also a Model field it misses)
+        elif self.provider_combo.currentData() == target:
+            self._set_field_models(self.key_model_combo, models, pick or "")
+        # the note line only: _show_current_model would point the API key panel back at the Model field's provider
+        self._set_pending_note(field, "", "")
+        if field == "signin" and not pick:
+            self._no_model_note(target)
+        elif fallback and pick:
+            self.current_label.setText(f"{self.current_label.text()} · {pending['label']}: no polled model, "
+                                       f"using {pick}")
 
     def _auto_poll(self, combo: QComboBox) -> None:
         """The main Model field's 24-hour per-provider auto-poll, for this field's provider."""
@@ -890,14 +1099,38 @@ class WelcomeModelPage(QWidget):
         self.provider_combo.blockSignals(blocked)
         self._fill_key_models()
 
-    def _fill_key_models(self) -> None:
+    def _fill_key_models(self, user: bool = False) -> None:
+        """The provider's models only (box and search). Shown: the Model field's model when it is the provider's,
+        else its first ✓ model; none confirmed yet: its models are polled first (once a key is typed) and one is
+        picked after (owner 2026-12-15). ``user``: the provider was picked by hand (polls with the key shown)."""
         provider = self.provider_combo.currentData()
         models = self._provider_models.get(provider, [])
         match_provider, match = self.key_model_match()
-        self.key_model_combo.clear()
-        self.key_model_combo.addItems(models)
-        self.key_model_combo.setCurrentText(match if match_provider == provider else (models[0] if models else ""))
-        self._mark_polled(self.key_model_combo)
+        pending = self._pending.get("key")
+        if pending and pending["provider"] != provider:
+            self._pending.pop("key")
+            pending = None
+        if match_provider == provider and match:
+            self._pending.pop("key", None)
+            text = match
+        else:
+            polled = self._polled(models)
+            if polled or ("key", provider) in self._poll_fell_back or not models:
+                self._pending.pop("key", None)
+                text = polled[0] if polled else (models[0] if models else "")
+            else:
+                text = ""
+                label = self.provider_combo.currentText() or str(provider)
+                if pending is None:
+                    pending = self._pending["key"] = {"provider": provider, "label": label, "model": models[0],
+                                                      "started": False, "note": "", "user": False}
+                pending["user"] = pending["user"] or user
+        self._set_field_models(self.key_model_combo, models, text)
+        editor = self.key_model_combo.lineEdit()
+        if editor is not None and "key" not in self._pending:
+            editor.setPlaceholderText("")
+        if self._pending.get("key"):
+            self._advance_pending()
 
     def save_api_key(self) -> bool:
         """Put the model and key into the main window's fields and save the config (the key is never logged)."""

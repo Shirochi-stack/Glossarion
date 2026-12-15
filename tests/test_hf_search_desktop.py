@@ -313,9 +313,15 @@ def test_sign_in_uses_a_route_model_then_the_main_window_sign_in(qapp):
     page = wmp.WelcomeModelPage(owner)
     assert page.stack.currentIndex() == 0
     assert page.sign_in("authcd")
-    assert owner.model_combo.currentText() == "authcd/claude-sonnet-5"
+    # owner 2026-12-15: the model is picked after the sign-in and its poll (this owner has no catalog poll)
+    assert owner.model_combo.currentText() == "gpt-5"
     assert owner.clicked == ["_authcd_login_clicked"]
+    owner.authcd_login_btn.setText("✅ Claude")
+    page._mirror_sign_ins()
+    assert owner.model_combo.currentText() == "authcd/claude-sonnet-5"
     page.sign_in("autharena")  # Arena's shared login controls: its button is clicked
+    owner.autharena_login_btn.setText("✅ Arena")
+    page._mirror_sign_ins()
     assert owner.clicked[-1] == "autharena_login_btn" and owner.model_var == "autharena/claude"
     owner.authgpt_login_btn.setText("✅ ChatGPT")
     page._mirror_sign_ins()
@@ -529,9 +535,13 @@ def test_sign_in_without_a_route_model_falls_back_to_the_catalog_or_says_so(qapp
     monkeypatch.setattr(model_options, "get_model_options", lambda: ["authnan/", "authds/flash", "search/gemini"])
     assert page.first_model("authds/") == "authds/flash"
     page.sign_in("authds")
+    owner.authds_login_btn.setText("✅ DeepSeek")  # picked once signed in (owner 2026-12-15)
+    page._mirror_sign_ins()
     assert owner.model_var == "authds/flash" and owner.clicked == ["_authds_login_clicked"]
     assert page.use_keyless("search/gemini") == "search/gemini"
     page.sign_in("authnan")  # only the bare prefix exists: the model stays, the page says why
+    owner.authnan_login_btn.setText("✅ NanoGPT")
+    page._mirror_sign_ins()
     assert owner.model_var == "search/gemini" and owner.clicked[-1] == "_authnan_login_clicked"
     assert "No authnan/ model found" in page.current_label.text()
     assert page.use_keyless("authchatgpt/") is None
