@@ -56,6 +56,52 @@ fn chat_template_unsupported() -> &'static Mutex<HashSet<String>> {
     CHAT_TEMPLATE_UNSUPPORTED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// Model ID (lower case) -> the catalog's endpoint name, which is the Build page slug and the
+/// prediction endpoint (glm-5-3-flash, kimi-k3_1-pro, minimax-m3.1-flash): no fixed spelling
+/// rule derives it from the model ID. Filled by `fetch_catalog_models`.
+type CatalogEndpoints = (Option<Instant>, HashMap<String, String>);
+static CATALOG_ENDPOINTS: OnceLock<Mutex<CatalogEndpoints>> = OnceLock::new();
+const CATALOG_ENDPOINT_REFRESH: Duration = Duration::from_secs(600);
+
+fn catalog_endpoints() -> &'static Mutex<CatalogEndpoints> {
+    CATALOG_ENDPOINTS.get_or_init(|| Mutex::new((None, HashMap::new())))
+}
+
+/// The catalog's endpoint name for `publisher/model` (None when the catalog does not list it).
+/// Polls the catalog once when this process has no recent copy; a failed poll leaves the
+/// page-slug guess (`build_page_model_slug`) in charge.
+async fn catalog_endpoint_name(client: &Client, auth: &AuthConfig, model_path: &str) -> Option<String> {
+    let key = model_path.trim_matches('/').to_ascii_lowercase();
+    {
+        let guard = catalog_endpoints().lock().unwrap();
+        let fresh = guard
+            .0
+            .map(|at| at.elapsed() < CATALOG_ENDPOINT_REFRESH)
+            .unwrap_or(false);
+        if let Some(name) = guard.1.get(&key) {
+            return Some(name.clone());
+        }
+        if fresh {
+            return None;
+        }
+    }
+    if let Err(error) = fetch_catalog_models(client, auth).await {
+        authnd_debug(format!(
+            "catalog lookup for {model_path} failed ({error}); using the page name built from the model ID"
+        ));
+        return None;
+    }
+    catalog_endpoints().lock().unwrap().1.get(&key).cloned()
+}
+
+fn catalog_endpoint_slug(entry: &Value) -> Option<String> {
+    let name = entry.get("name")?.as_str()?.trim_matches('/');
+    if name.is_empty() || name.contains('/') || name.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
 fn emit_status(on_delta: &Option<StreamCallback>, msg: impl Into<String>) {
     let text = msg.into();
     authnd_debug(&text);
@@ -735,8 +781,13 @@ impl AuthNdAdapter {
             .auth
             .as_ref()
             .ok_or_else(|| anyhow!("AuthND provider has no auth configuration"))?;
-        let (publisher, model_id, page_url) = normalize_model(auth, &req.model);
+        let (publisher, model_id, mut page_url) = normalize_model(auth, &req.model);
         let model_path = format!("{publisher}/{model_id}");
+        if let Some(slug) = catalog_endpoint_name(&self.client, auth, &model_path).await {
+            if let Some((prefix, _)) = page_url.rsplit_once('/') {
+                page_url = format!("{prefix}/{slug}");
+            }
+        }
         emit_status(
             &on_delta,
             format!("🌐 AuthND: resolving NVIDIA Build route for {page_url}"),
@@ -1334,13 +1385,20 @@ async fn fetch_catalog_models(client: &Client, auth: &AuthConfig) -> Result<Vec<
 
     let mut models = Vec::new();
     let mut seen = HashSet::new();
+    let mut endpoints = HashMap::new();
     for entry in resources.values() {
         if let Some(model) = catalog_model_id(entry) {
             let key = model.to_ascii_lowercase();
-            if seen.insert(key) {
+            if seen.insert(key.clone()) {
+                if let Some(slug) = catalog_endpoint_slug(entry) {
+                    endpoints.insert(key, slug);
+                }
                 models.push(model);
             }
         }
+    }
+    if !models.is_empty() {
+        *catalog_endpoints().lock().unwrap() = (Some(Instant::now()), endpoints);
     }
     Ok(models)
 }
@@ -1502,6 +1560,21 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn catalog_endpoint_slug_is_the_entry_name() {
+        // NVIDIA's real records (2026-12-15): the page and endpoint name has no fixed spelling
+        let glm = json!({"name": "glm-5-3-flash", "displayName": "glm-5-3-flash"});
+        let kimi = json!({"name": "kimi-k3_1-pro", "displayName": "kimi-k3.1-pro"});
+        let minimax = json!({"name": "minimax-m3.1-flash"});
+        assert_eq!(catalog_endpoint_slug(&glm).as_deref(), Some("glm-5-3-flash"));
+        assert_eq!(catalog_endpoint_slug(&kimi).as_deref(), Some("kimi-k3_1-pro"));
+        assert_eq!(catalog_endpoint_slug(&minimax).as_deref(), Some("minimax-m3.1-flash"));
+        assert_eq!(build_page_model_slug("glm-5.3-flash"), "glm-5_3-flash");
+        assert!(catalog_endpoint_slug(&json!({"name": "a/b"})).is_none());
+        assert!(catalog_endpoint_slug(&json!({"name": "Step 5"})).is_none());
+        assert!(catalog_endpoint_slug(&json!({})).is_none());
     }
 
     #[test]

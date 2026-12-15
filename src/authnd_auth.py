@@ -69,6 +69,13 @@ _cancel_lock = threading.Lock()
 _thread_local = threading.local()
 _metadata_cache: Dict[str, Dict[str, str]] = {}
 _metadata_lock = threading.Lock()
+# Model ID (casefolded) -> the catalog's endpoint name, which is the Build page slug and the
+# prediction endpoint (glm-5-3-flash, kimi-k3_1-pro, minimax-m3.1-flash): no fixed spelling rule
+# derives it from the model ID. Filled by fetch_available_models.
+_catalog_endpoint_names: Dict[str, str] = {}
+_catalog_endpoint_lock = threading.Lock()
+_catalog_endpoint_fetched_at = 0.0
+CATALOG_ENDPOINT_REFRESH_SECONDS = 600
 _endpoint_output_limits: Dict[str, int] = {}
 _chat_template_unsupported_models: set = set()
 _chat_template_unsupported_lock = threading.Lock()
@@ -951,15 +958,45 @@ def fetch_available_models(timeout: int = 15) -> List[str]:
 
     models: List[str] = []
     seen_models = set()
+    endpoint_names: Dict[str, str] = {}
     for entry in resources.values():
         model = _catalog_model_id(entry)
         key = str(model or "").casefold()
         if model and key not in seen_models:
             seen_models.add(key)
             models.append(model)
+            endpoint_name = str(entry.get("name") or "").strip("/")
+            if endpoint_name and "/" not in endpoint_name and not any(c.isspace() for c in endpoint_name):
+                endpoint_names[key] = endpoint_name
     if not models:
         raise ValueError("NVIDIA Build returned no compatible free chat model IDs")
+    global _catalog_endpoint_fetched_at
+    with _catalog_endpoint_lock:
+        _catalog_endpoint_names.clear()
+        _catalog_endpoint_names.update(endpoint_names)
+        _catalog_endpoint_fetched_at = time.time()
     return models
+
+
+def _catalog_endpoint_name(model_path: str, log_fn: Optional[Callable[[str], None]] = None) -> str:
+    """The catalog's endpoint name for ``publisher/model`` ("" when the catalog does not list it).
+
+    Polls the catalog once when this process has no recent copy; a failed poll leaves the page-slug
+    guess (``_build_page_model_slug``) in charge."""
+    key = str(model_path or "").strip("/").casefold()
+    with _catalog_endpoint_lock:
+        name = _catalog_endpoint_names.get(key, "")
+        fresh = time.time() - _catalog_endpoint_fetched_at < CATALOG_ENDPOINT_REFRESH_SECONDS
+    if name or fresh:
+        return name
+    try:
+        fetch_available_models(timeout=15)
+    except Exception as exc:
+        _log(log_fn, f"AuthND: catalog lookup for {model_path} failed ({_short_error(exc, 200)}); "
+             "using the page name built from the model ID", debug_only=True)
+        return ""
+    with _catalog_endpoint_lock:
+        return _catalog_endpoint_names.get(key, "")
 
 
 def _content_to_text(content: Any) -> str:
@@ -2885,6 +2922,9 @@ def send_chat_completion(
 
     publisher, model_id, page_url = _normalize_model(model)
     model_path = f"{publisher}/{model_id}"
+    catalog_endpoint = _catalog_endpoint_name(model_path, log_fn)
+    if catalog_endpoint:
+        page_url = f"{BUILD_BASE_URL}/{publisher}/{catalog_endpoint}"
     suppress_chat_template_kwargs = _model_requires_no_chat_template_kwargs(model_path)
     timeout_value = int(timeout or _env_int("AUTHND_TIMEOUT", DEFAULT_TIMEOUT))
     token_timeout = _env_int("AUTHND_TOKEN_TIMEOUT", min(max(timeout_value, 60), 180))
