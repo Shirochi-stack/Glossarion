@@ -1,7 +1,7 @@
 {
   "name": "glossarion-desktop",
   "private": true,
-  "version": "9.15.31",
+  "version": "9.15.32",
   "type": "module",
   "scripts": {
     "dev": "vite",
