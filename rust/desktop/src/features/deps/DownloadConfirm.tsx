@@ -1,8 +1,9 @@
 // The question before a one-time download the engine is about to start (engine download_confirm.rs):
 // a KoboldCpp voice or image model, the local Halgakos voice, the Ollama install. Glossarion asks the
-// same with a Yes / No box listing every file, its size and where it comes from. Polling tells the
-// engine a window is there to ask; while none is, it downloads without asking (a server with no
-// window). A "No" is remembered by the engine for this run.
+// same with a Yes / No box listing every file, its size and where it comes from. The desktop app's
+// engine always asks and waits for this box, even while the window is hidden in the tray; only a
+// headless server no window ever polled downloads without asking. A "No" is remembered by the
+// engine for this run.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ConfirmModal } from "../../components/controls";
 import type { DownloadQuestion } from "../../lib/api";

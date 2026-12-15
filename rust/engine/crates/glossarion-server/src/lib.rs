@@ -24,6 +24,12 @@ use futures::{SinkExt, StreamExt};
 pub use glossarion_core::pdf_book::run_pdf_worker_if_requested;
 /// "Show CMD": echo the run log to standard output while the console window is shown.
 pub use console_echo::set_console_echo;
+
+/// The engine runs inside the desktop app: a window is there to ask before every one-time
+/// download, from the very first request (Glossarion's GUI always registers its dialog).
+pub fn expect_desktop_client() {
+    glossarion_providers::download_confirm::expect_client();
+}
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db, LogQuery};
 use glossarion_core::epub::{

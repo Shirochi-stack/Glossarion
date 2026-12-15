@@ -55,13 +55,14 @@ pub struct PdfImportOptions {
     pub render_scale: f32,
 }
 
-/// `_pdf_has_meaningful_text` in `pdf_extractor.py`: under 100 characters of text on the first 12
-/// pages means a scanned (image-only) PDF.
+/// `_pdf_has_meaningful_text_sample` in `TransateKRtoEN.py`: under 100 characters of text on the
+/// first 12 pages means a scanned (image-only) PDF. Each page counts `len(text.strip())`, so the
+/// spaces and line breaks inside a page count too.
 pub fn has_meaningful_text(pages: &[String]) -> bool {
     pages
         .iter()
         .take(12)
-        .map(|p| p.chars().filter(|c| !c.is_whitespace()).count())
+        .map(|p| p.trim().chars().count())
         .sum::<usize>()
         >= 100
 }
@@ -883,6 +884,11 @@ mod tests {
         );
         assert!(!has_meaningful_text(&book.pages));
         assert!(has_meaningful_text(&["x".repeat(100)]));
+        // inner spaces and line breaks count, edge whitespace does not (len(text.strip()))
+        let light = format!("  {}\n\n", "ab ".repeat(36).trim_end());
+        assert_eq!(light.trim().chars().count(), 107);
+        assert!(has_meaningful_text(&[light]));
+        assert!(!has_meaningful_text(&[format!("{}{}", " ".repeat(200), "x".repeat(99))]));
     }
 
     #[test]

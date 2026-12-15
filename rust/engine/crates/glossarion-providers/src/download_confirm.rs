@@ -3,19 +3,17 @@
 //! remembered for this run.
 //!
 //! The desktop app asks: it polls `GET /api/download-confirm` (glossarion-server) and answers with
-//! `POST /api/download-confirm/answer`. While no window has polled in the last 30 seconds (a server
-//! with no window, the command line), downloads go ahead after their sizes are logged, as Glossarion
-//! does without a registered dialog.
+//! `POST /api/download-confirm/answer`. The question is decided by mode, not by how recently a window
+//! polled: the engine inside the desktop app (`expect_client`) and any server a window has polled
+//! once always ask and wait for the answer, even while the window is hidden or minimised to the
+//! tray. Only a headless server no window ever polled (the command line) goes ahead, after the job's
+//! log shows the sizes, as Glossarion does without a registered dialog.
 
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
-
-/// How long after its last poll a window still counts as there to ask.
-const WATCH_WINDOW: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Item {
@@ -34,10 +32,12 @@ pub struct Question {
     pub folder: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     /// download
     Go,
+    /// download without asking: no window can ask (a headless server); the text is for the job's log
+    GoUnasked(String),
     /// the user said No now
     Declined,
     /// the user said No to the same files earlier in this run
@@ -48,13 +48,14 @@ struct State {
     next: u64,
     pending: Vec<(Question, oneshot::Sender<bool>)>,
     declined: HashSet<String>,
-    watched: Option<Instant>,
+    /// a window is there to ask: the desktop app's engine, or a window polled once
+    client: bool,
 }
 
 fn state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
     S.get_or_init(|| {
-        Mutex::new(State { next: 1, pending: Vec::new(), declined: HashSet::new(), watched: None })
+        Mutex::new(State { next: 1, pending: Vec::new(), declined: HashSet::new(), client: false })
     })
 }
 
@@ -86,13 +87,19 @@ pub fn question_text(what: &str, items: &[Item], folder: &Path) -> String {
     )
 }
 
-/// A window polled for questions (the desktop app does every few seconds).
+/// A window polled for questions (the desktop app does every few seconds): from now on every
+/// download is asked first, however long the window then stays hidden.
 pub fn mark_watched() {
-    lock().watched = Some(Instant::now());
+    lock().client = true;
+}
+
+/// The engine runs inside the desktop app, whose window asks: ask from the first request on.
+pub fn expect_client() {
+    lock().client = true;
 }
 
 fn watched() -> bool {
-    lock().watched.map(|t| t.elapsed() < WATCH_WINDOW).unwrap_or(false)
+    lock().client
 }
 
 /// The questions waiting for an answer.
@@ -118,7 +125,8 @@ fn key_of(targets: &[String]) -> String {
 }
 
 /// Ask once for everything `what` needs (`targets`: where each file goes, the key a "No" is kept
-/// under). With no window to ask, the sizes go to the log and the download goes ahead.
+/// under). With no window to ask (a headless server), the download goes ahead and the returned
+/// `GoUnasked` text says so for the job's log.
 pub async fn ask(title: &str, what: &str, items: &[Item], targets: &[String], folder: &Path) -> Decision {
     let key = key_of(targets);
     if lock().declined.contains(&key) {
@@ -126,8 +134,10 @@ pub async fn ask(title: &str, what: &str, items: &[Item], targets: &[String], fo
     }
     let text = question_text(what, items, folder);
     if !watched() {
-        tracing::info!("⬇️ {title}: {}", text.replace("\n\n", "\n"));
-        return Decision::Go;
+        let body = text.trim_end_matches("Download now?").trim_end().replace("\n\n", "\n");
+        let line = format!("⬇️ {title} (no window to ask, downloading): {body}");
+        tracing::info!("{line}");
+        return Decision::GoUnasked(line);
     }
     let (tx, rx) = oneshot::channel();
     {
@@ -157,6 +167,7 @@ pub async fn ask(title: &str, what: &str, items: &[Item], targets: &[String], fo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn items() -> Vec<Item> {
         vec![
@@ -176,11 +187,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_watched_question_waits_for_its_answer_and_a_no_is_remembered() {
-        // with no window the download goes ahead
+        // with no window ever (a headless server) the download goes ahead, with a line for the log
         let targets = vec!["/x/a".to_string()];
-        lock().watched = None;
-        assert_eq!(ask("T", "W", &items(), &targets, Path::new("/x")).await, Decision::Go);
+        lock().client = false;
+        match ask("T", "W", &items(), &targets, Path::new("/x")).await {
+            Decision::GoUnasked(line) => {
+                assert!(line.starts_with("⬇️ T (no window to ask, downloading): W needs a one-time download of 3.1 GB:"));
+                assert!(!line.contains("Download now?"));
+            }
+            other => panic!("expected GoUnasked, got {other:?}"),
+        }
 
+        // once a window polled, the question waits for it however long it stays hidden
         mark_watched();
         let waiter = tokio::spawn({
             let targets = targets.clone();

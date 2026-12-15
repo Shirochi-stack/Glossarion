@@ -882,7 +882,7 @@ impl JobEngine {
 
         // Phase 0.5: Vision OCR source prepass (Vision OCR output mode): the chapters' images are read
         // once into the OCR source that glossary extraction, translation and QA use
-        if crate::vision_prepass::prepass_enabled(&self.config) && !cancel.is_cancelled() && !soft_stop.load(Ordering::SeqCst) {
+        if crate::vision_prepass::should_run_prepass(&self.config, Path::new(&book.source_path)) && !cancel.is_cancelled() && !soft_stop.load(Ordering::SeqCst) {
             let mut prepass_chapters = all_chapters.clone();
             if let Some(ref ranges) = chapter_range_filter {
                 let numbers = book_chapter_numbers(&self.config, &book, &all_chapters);
@@ -896,7 +896,7 @@ impl JobEngine {
             self.update_job_phase(job_id, "Vision OCR source prepass");
             self.run_vision_ocr_source_prepass(job_id, &book, &prepass_chapters, cancel).await;
             // "OCR only (skip translation)": the prepass is the whole run
-            if self.config.get_bool_any(&["vision_ocr_skip_translation"], false) {
+            if crate::vision_prepass::skip_translation(&self.config) {
                 self.bus.log_stage(
                     job_id,
                     book_id,

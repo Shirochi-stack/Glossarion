@@ -860,6 +860,7 @@ async fn ensure_ollama(
         };
         match download_confirm::ask("Ollama install", &format!("ollamapull/{model}"), &[item], &["ollama-install".to_string()], &folder).await {
             Decision::Go => {}
+            Decision::GoUnasked(line) => say(progress, line),
             Decision::Declined => bail!("Ollama: the install was declined."),
             Decision::DeclinedEarlier => bail!("Ollama: the install was declined (restart to be asked again)."),
         }
@@ -2132,6 +2133,7 @@ async fn kobold_serve(
         let targets: Vec<String> = downloads.iter().map(|d| d.target.to_string_lossy().to_string()).collect();
         match download_confirm::ask("KoboldCpp download", what, &items, &targets, root).await {
             Decision::Go => {}
+            Decision::GoUnasked(line) => say(progress, line),
             Decision::Declined => bail!("KoboldCpp: the download for {what} was declined."),
             Decision::DeclinedEarlier => bail!("KoboldCpp: the download for {what} was declined (restart to be asked again)."),
         }

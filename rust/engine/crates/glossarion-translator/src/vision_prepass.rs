@@ -53,6 +53,37 @@ pub fn prepass_enabled(cfg: &ConfigStore) -> bool {
     }
 }
 
+/// Whether this run reads the images into the OCR source before glossary extraction and translation.
+/// In the Vision OCR output mode PySide6 always does that for a PDF (`VISION OCR PDF SOURCE PHASE`)
+/// and whenever "OCR only (skip translation)" is on (`VISION OCR ONLY PHASE`), whatever
+/// `vision_ocr_source_prepass` says; otherwise it follows `prepass_enabled`.
+pub fn should_run_prepass(cfg: &ConfigStore, source: &Path) -> bool {
+    if prepass_enabled(cfg) {
+        return true;
+    }
+    let vision = cfg
+        .get_str("output_mode")
+        .map(|m| m.trim().eq_ignore_ascii_case("vision"))
+        .unwrap_or(false);
+    if !vision {
+        return false;
+    }
+    let is_pdf = source
+        .extension()
+        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false);
+    is_pdf || skip_translation(cfg)
+}
+
+/// "OCR only (skip translation)" in the Vision OCR output mode: the OCR source is the whole run.
+pub fn skip_translation(cfg: &ConfigStore) -> bool {
+    let vision = cfg
+        .get_str("output_mode")
+        .map(|m| m.trim().eq_ignore_ascii_case("vision"))
+        .unwrap_or(false);
+    vision && cfg.get_bool_any(&["vision_ocr_skip_translation"], false)
+}
+
 fn ocr_stem(source: &Path) -> String {
     let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "book".into());
     let lower = stem.to_ascii_lowercase();
@@ -217,6 +248,15 @@ pub fn read_book_image(source_path: &Path, output_dir: &Path, chapter_href: &str
     if clean.is_empty() || clean.starts_with("data:") || clean.contains("://") {
         return None;
     }
+    // Only a relative path inside the book's folders: no absolute path, drive or `..`
+    let rel = Path::new(&clean);
+    if rel.is_absolute()
+        || clean.starts_with('/')
+        || clean.starts_with('\\')
+        || !rel.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+    {
+        return None;
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(dir) = Path::new(chapter_href).parent() {
         if dir.is_absolute() {
@@ -267,6 +307,50 @@ mod tests {
             ]);
             assert_eq!(prepass_enabled(&cfg), want, "{value} {mode}");
         }
+    }
+
+    #[test]
+    fn vision_ocr_only_and_pdf_sources_run_the_source_pass_whatever_the_prepass_setting() {
+        let epub = Path::new("/b/Novel.epub");
+        let pdf = Path::new("/b/Scan.pdf");
+        // prepass off, skip translation on: still the OCR-only phase
+        let (_t, cfg) = store(&[
+            ("output_mode", json!("vision")),
+            ("vision_ocr_source_prepass", json!("off")),
+            ("vision_ocr_skip_translation", json!(true)),
+        ]);
+        assert!(should_run_prepass(&cfg, epub));
+        assert!(skip_translation(&cfg));
+        // prepass auto with no glossary extraction, skip off: a PDF still gets its source pass
+        let (_t, cfg) = store(&[
+            ("output_mode", json!("vision")),
+            ("vision_ocr_source_prepass", json!("auto")),
+            ("auto_glossary_mode", json!("no_glossary")),
+        ]);
+        assert!(should_run_prepass(&cfg, pdf));
+        assert!(!should_run_prepass(&cfg, epub));
+        assert!(!skip_translation(&cfg));
+        // outside the Vision OCR mode neither applies
+        let (_t, cfg) = store(&[("output_mode", json!("translation")), ("vision_ocr_skip_translation", json!(true))]);
+        assert!(!should_run_prepass(&cfg, pdf));
+        assert!(!skip_translation(&cfg));
+    }
+
+    #[test]
+    fn book_images_are_read_only_from_inside_the_book_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let book_dir = tmp.path().join("book");
+        let out = tmp.path().join("out");
+        std::fs::create_dir_all(out.join("images")).unwrap();
+        std::fs::create_dir_all(&book_dir).unwrap();
+        std::fs::write(out.join("images").join("p1.png"), b"img").unwrap();
+        std::fs::write(tmp.path().join("secret.png"), b"secret").unwrap();
+        let source = book_dir.join("Scan.pdf");
+        assert_eq!(read_book_image(&source, &out, "ch1.xhtml", "images/p1.png"), Some(b"img".to_vec()));
+        assert_eq!(read_book_image(&source, &out, "ch1.xhtml", "../secret.png"), None);
+        let abs = tmp.path().join("secret.png").to_string_lossy().into_owned();
+        assert_eq!(read_book_image(&source, &out, "ch1.xhtml", &abs), None);
+        assert_eq!(read_book_image(&source, &out, "ch1.xhtml", "/etc/passwd"), None);
     }
 
     #[test]
