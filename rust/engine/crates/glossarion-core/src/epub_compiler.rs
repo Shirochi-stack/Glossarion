@@ -389,6 +389,42 @@ pub fn embed_interactive_pictures(html: &str, picture_dir: &Path, up: &str) -> (
     (out.into_owned(), names)
 }
 
+/// The media type of an Interactive Images narration file (PySide6 `AUDIO_MEDIA_TYPES`).
+pub fn audio_media_type(lc_name: &str) -> Option<&'static str> {
+    let ext = lc_name.rsplit_once('.').map(|(_, e)| e)?;
+    Some(match ext {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        _ => return None,
+    })
+}
+
+/// The narration files a chapter plays (`src="Interactive_Images/audio/NAME"`, files in
+/// `audio_dir`): the chapter with those sources pointed at `{up}Interactive_Images/audio/NAME` (where
+/// the book keeps them, as PySide6's compile does), and the names. A missing file stays as it is.
+pub fn embed_interactive_audio(html: &str, audio_dir: &Path, up: &str) -> (String, Vec<String>) {
+    let Ok(re) = regex::Regex::new(r#"(?i)(\bsrc\s*=\s*["'])Interactive_Images/audio/([^"'/\\]+)(["'])"#) else {
+        return (html.to_string(), Vec::new());
+    };
+    let mut names: Vec<String> = Vec::new();
+    let out = re.replace_all(html, |c: &regex::Captures| {
+        let name = c[2].to_string();
+        if audio_media_type(&name.to_ascii_lowercase()).is_none() || !audio_dir.join(&name).is_file() {
+            return c[0].to_string();
+        }
+        if !names.contains(&name) {
+            names.push(name.clone());
+        }
+        format!("{}{up}Interactive_Images/audio/{name}{}", &c[1], &c[3])
+    });
+    (out.into_owned(), names)
+}
+
 /// `_compress_single_image` of `epub_converter.py`: a raster image becomes WebP at the compression
 /// quality (transparency kept). `None` keeps the image as it is: compression off for it (the cover
 /// or a GIF when those are excluded), an SVG, or an image that cannot be decoded. A GIF that is not
@@ -747,15 +783,35 @@ pub fn compile_epub(req: &CompileEpubRequest) -> Result<PathBuf> {
         // Interactive Images pictures of the output folder go into the book (the files are
         // written below, in chapter order)
         let mut pictures = Vec::new();
+        let mut narrations = Vec::new();
         if let Some(dir) = &picture_dir {
             let (rewritten, names) = embed_interactive_pictures(&html, dir, up);
             html = rewritten;
             pictures = names;
+            let (rewritten, names) = embed_interactive_audio(&html, &dir.join("audio"), up);
+            html = rewritten;
+            narrations = names;
         }
-        (rename_asset_refs(&wrap_xhtml(&ch.title, &html, &wrap_opts), &renamed_assets), pictures)
+        (rename_asset_refs(&wrap_xhtml(&ch.title, &html, &wrap_opts), &renamed_assets), pictures, narrations)
     });
-    for (idx, (ch, (xhtml, pictures))) in req.chapters.iter().zip(pages).enumerate() {
+    for (idx, (ch, (xhtml, pictures, narrations))) in req.chapters.iter().zip(pages).enumerate() {
         if let Some(dir) = &picture_dir {
+            // the chapter's narration (Interactive Images "Enable TTS")
+            for name in narrations {
+                if !seen_assets.insert(format!("audio/{}", name.to_ascii_lowercase())) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(dir.join("audio").join(&name)) else { continue };
+                let mt = audio_media_type(&name.to_ascii_lowercase()).unwrap_or("audio/mpeg");
+                let rel_href = format!("Interactive_Images/audio/{name}");
+                zip.start_file(format!("OEBPS/{rel_href}"), stored)?;
+                zip.write_all(&bytes)?;
+                picture_idx += 1;
+                asset_manifest.push_str(&format!(
+                    "    <item id=\"glx_audio_{picture_idx}\" href=\"{}\" media-type=\"{mt}\"/>\n",
+                    xml_escape(&rel_href)
+                ));
+            }
             for name in pictures {
                 if !seen_assets.insert(name.to_ascii_lowercase()) {
                     continue;
@@ -1096,6 +1152,28 @@ mod tests {
         );
         assert_eq!(html, "<img src='../assets/Glossarion_ch001_1.png'/>");
         assert_eq!(names, vec!["Glossarion_ch001_1.png"]);
+    }
+
+    #[test]
+    fn interactive_images_narration_is_packaged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("Interactive_Images").join("audio");
+        std::fs::create_dir_all(&audio).unwrap();
+        std::fs::write(audio.join("Glossarion_ch001.mp3"), b"ID3audio").unwrap();
+        let out = tmp.path().join("book.epub");
+        let mut req = sample_request(out.clone(), EpubBuildOptions::default());
+        req.chapters[0].html = "<audio class=\"glx-audio\" data-glx=\"audio\" controls=\"controls\" preload=\"none\" src=\"Interactive_Images/audio/Glossarion_ch001.mp3\"></audio><p>One</p>".into();
+        compile_epub(&req).unwrap();
+        let ch = read_entry(&out, "OEBPS/chapter_0001.xhtml").unwrap();
+        assert!(ch.contains("src=\"Interactive_Images/audio/Glossarion_ch001.mp3\""), "{ch}");
+        let bytes = crate::epub::read_epub_entry_bytes(&out, "OEBPS/Interactive_Images/audio/Glossarion_ch001.mp3").unwrap();
+        assert_eq!(bytes, b"ID3audio");
+        let opf = read_entry(&out, "OEBPS/content.opf").unwrap();
+        assert!(opf.contains("href=\"Interactive_Images/audio/Glossarion_ch001.mp3\" media-type=\"audio/mpeg\""), "{opf}");
+        let (html, names) = embed_interactive_audio("<audio src='Interactive_Images/audio/Glossarion_ch001.mp3'></audio><audio src=\"Interactive_Images/audio/gone.mp3\"></audio>", &audio, "../");
+        assert_eq!(html, "<audio src='../Interactive_Images/audio/Glossarion_ch001.mp3'></audio><audio src=\"Interactive_Images/audio/gone.mp3\"></audio>");
+        assert_eq!(names, vec!["Glossarion_ch001.mp3"]);
+        assert_eq!(audio_media_type("x.opus"), Some("audio/ogg"));
     }
 
     #[test]

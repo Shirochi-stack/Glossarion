@@ -830,6 +830,208 @@ pub fn resolved_gender_updates(tracker: &Value, rows: &[(i64, String, String)]) 
     out
 }
 
+// ---------------------------------------------------------------------------------------------
+// The "Resolve Tracked Gender" editor (PySide6 `editor_gender_status`, `glossary_document`)
+// ---------------------------------------------------------------------------------------------
+
+/// The resolution dialog's decisions: `(stored value, label)`.
+pub const DECISION_CHOICES: [(&str, &str); 4] =
+    [("auto", "Auto"), ("male", "Male"), ("female", "Female"), (EXCLUDE_DECISION, "Exclude Gender Column")];
+
+/// Python's `str.title()`.
+fn title(text: &str) -> String {
+    let mut out = String::new();
+    let mut prev_letter = false;
+    for c in text.chars() {
+        if c.is_alphabetic() {
+            if prev_letter {
+                out.extend(c.to_lowercase());
+            } else {
+                out.extend(c.to_uppercase());
+            }
+            prev_letter = true;
+        } else {
+            out.push(c);
+            prev_letter = false;
+        }
+    }
+    out
+}
+
+/// `rarity_stats`: `[(gender, count, total, ratio)]` in first-seen order.
+pub fn rarity_stats(entry: Option<&Value>) -> Vec<(String, usize, usize, f64)> {
+    let counts = gender_counts(entry);
+    let total: usize = counts.iter().map(|(_, n)| n).sum();
+    if total == 0 {
+        return Vec::new();
+    }
+    counts.into_iter().map(|(g, n)| (g, n, total, n as f64 / total as f64)).collect()
+}
+
+/// `viable_binary_genders` (`threshold` as a 0..1 fraction), in BINARY_GENDERS order.
+pub fn viable_binary_genders(entry: Option<&Value>, threshold: f64, bias: &str) -> Vec<String> {
+    let counts = gender_counts(entry);
+    let observed: Vec<String> =
+        BINARY_GENDERS.iter().filter(|g| count_of(&counts, g) > 0).map(|g| g.to_string()).collect();
+    if observed.is_empty() {
+        return observed;
+    }
+    let bias = normalize_bias(bias);
+    if threshold >= 1.0 && bias == "none" {
+        return observed;
+    }
+    let rare = rare_genders(entry, threshold, &bias);
+    let viable: Vec<String> = observed.iter().filter(|g| !rare.contains(g)).cloned().collect();
+    if viable.is_empty() {
+        observed
+    } else {
+        viable
+    }
+}
+
+/// `editor_gender_status`: the decision, conflict and the label the glossary editor shows.
+pub fn editor_gender_status(entry: Option<&Value>, stored: &str, threshold: f64, bias: &str) -> Value {
+    let decision = normalized_decision(entry);
+    let conflict = has_binary_conflict(entry);
+    let storage = resolved_storage_gender(entry, stored);
+    let viable = viable_binary_genders(entry, threshold, bias);
+    let unresolved = conflict && decision == "auto";
+    let label = if is_binary(&decision) {
+        title(&decision)
+    } else if decision == EXCLUDE_DECISION {
+        String::new()
+    } else if unresolved && viable.len() > 1 {
+        "Male / Female".into()
+    } else if unresolved && viable.len() == 1 {
+        format!("{}*", title(&viable[0]))
+    } else {
+        title(if storage.is_empty() { &normalize_gender(stored) } else { &storage }.as_str())
+    };
+    let mut stats = serde_json::Map::new();
+    for (g, count, total, ratio) in rarity_stats(entry) {
+        stats.insert(g, json!({"count": count, "total": total, "ratio": ratio}));
+    }
+    json!({
+        "decision": decision,
+        "conflict": conflict,
+        "unresolved": unresolved,
+        "excluded": decision == EXCLUDE_DECISION,
+        "storage_gender": storage,
+        "viable_genders": viable,
+        "label": label,
+        "stats": stats,
+    })
+}
+
+/// `can_resolve_gender`: a tracked conflict, or an excluded name (so the decision can change back).
+pub fn can_resolve_gender(status: &Value) -> bool {
+    status.get("conflict").and_then(Value::as_bool).unwrap_or(false)
+        || status.get("excluded").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// `occurrence_bounds`: the first and last observation of `gender`.
+pub fn occurrence_bounds<'a>(entry: Option<&'a Value>, gender: &str) -> (Option<&'a Value>, Option<&'a Value>) {
+    let wanted = normalize_gender(gender);
+    let matches: Vec<&Value> =
+        normalized_occurrences(entry).into_iter().filter(|(_, g)| *g == wanted).map(|(o, _)| o).collect();
+    (matches.first().copied(), matches.last().copied())
+}
+
+/// `format_tracker_location`: "chapter N · file", or "—".
+pub fn format_tracker_location(occurrence: Option<&Value>) -> String {
+    let Some(o) = occurrence.filter(|o| o.is_object()) else { return "—".into() };
+    let mut parts = Vec::new();
+    match o.get("chapter_num") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s.is_empty() => {}
+        Some(v) => parts.push(format!("chapter {}", str_of(Some(v)))),
+    }
+    let file = str_of(o.get("chapter_file")).trim().to_string();
+    if !file.is_empty() {
+        parts.push(file);
+    }
+    if parts.is_empty() {
+        "—".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// `current_gender_decision`: auto / male / female / exclude.
+pub fn current_gender_decision(entry: Option<&Value>) -> String {
+    let d = normalize_gender(&entry.and_then(|e| e.get("decision")).map(|v| str_of(Some(v))).unwrap_or_else(|| "auto".into()));
+    if valid_decision(&d) {
+        d
+    } else {
+        "auto".into()
+    }
+}
+
+/// `gender_resolution_summary` plus the dialog's text lines (`gender_settings_labels`,
+/// `gender_history_line`, `gender_flip_line`): everything the "Resolve Tracked Gender" dialog shows.
+/// `threshold_percent` is `glossary_gender_noise_threshold`.
+pub fn gender_resolution_summary(entry: Option<&Value>, stored: &str, threshold_percent: f64, bias: &str) -> Value {
+    let threshold = normalize_threshold(threshold_percent);
+    let bias = normalize_bias(bias);
+    let mut automatic = entry.cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    automatic["decision"] = json!("auto");
+    let status = editor_gender_status(Some(&automatic), stored, threshold, &bias);
+    let stats = rarity_stats(Some(&automatic));
+    let total: usize = stats.iter().map(|(_, n, _, _)| n).sum();
+    let mut history = Vec::new();
+    for g in BINARY_GENDERS {
+        let (count, ratio) = stats.iter().find(|(k, ..)| k == g).map(|(_, n, _, r)| (*n, *r)).unwrap_or((0, 0.0));
+        let (first, last) = occurrence_bounds(Some(&automatic), g);
+        history.push(format!(
+            "{}: {count}/{total} ({:.1}%)  ·  first {}  ·  last {}",
+            title(g),
+            ratio * 100.0,
+            format_tracker_location(first),
+            format_tracker_location(last)
+        ));
+    }
+    let changes: Vec<&Value> = automatic
+        .get("changes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter(|c| c.is_object()).collect())
+        .unwrap_or_default();
+    let latest: Vec<&Value> = changes.iter().rev().take(5).copied().collect();
+    let flip_lines: Vec<String> = latest
+        .iter()
+        .map(|c| {
+            let side = |k: &str| {
+                let t = title(&normalize_gender(&str_of(c.get(k))));
+                if t.is_empty() {
+                    "?".to_string()
+                } else {
+                    t
+                }
+            };
+            format!("• {} → {} · {}", side("from"), side("to"), format_tracker_location(Some(c)))
+        })
+        .collect();
+    let bias_label = match title(&bias.replace('_', " ")).as_str() {
+        "None" => "No Bias".to_string(),
+        other => other.to_string(),
+    };
+    let calculated = resolved_storage_gender(Some(&automatic), stored);
+    json!({
+        "status": status,
+        "current_decision": current_gender_decision(entry),
+        "can_resolve": can_resolve_gender(&editor_gender_status(entry, stored, threshold, &bias)),
+        "calculated_auto_gender": calculated,
+        "calculated_auto_label": title(&calculated),
+        "editor_label": status["label"],
+        "threshold_percent": format!("{:.0}", threshold * 100.0),
+        "bias_label": bias_label,
+        "total": total,
+        "history_lines": history,
+        "flip_count": changes.len(),
+        "flip_lines": flip_lines,
+        "decisions": DECISION_CHOICES.iter().map(|(v, l)| json!({"value": v, "label": l})).collect::<Vec<_>>(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,6 +1175,43 @@ mod tests {
         assert!(!ctx.variant_allowed("린", "female", &both));
         let rows = vec![(1, "린".to_string(), "Male".to_string()), (2, "수".to_string(), "".to_string())];
         assert_eq!(resolved_gender_updates(&t, &rows), vec![(1, String::new())]);
+    }
+
+    #[test]
+    fn resolution_summary_matches_the_pyside6_dialog() {
+        let mut t = tracker_with(&["male", "male", "female"]);
+        let entry = t["entries"]["린"].clone();
+        let s = gender_resolution_summary(Some(&entry), "", 10.0, "none");
+        assert_eq!(s["calculated_auto_gender"], "male");
+        assert_eq!(s["editor_label"], "Male / Female");
+        assert_eq!(s["threshold_percent"], "10");
+        assert_eq!(s["bias_label"], "No Bias");
+        assert_eq!(s["total"], 3);
+        assert_eq!(s["current_decision"], "auto");
+        assert_eq!(s["can_resolve"], true);
+        assert_eq!(
+            s["history_lines"][0],
+            "Male: 2/3 (66.7%)  ·  first chapter 1 · ch001.xhtml  ·  last chapter 2 · ch002.xhtml"
+        );
+        assert_eq!(s["history_lines"][1], "Female: 1/3 (33.3%)  ·  first chapter 3 · ch003.xhtml  ·  last chapter 3 · ch003.xhtml");
+        assert_eq!(s["flip_count"], entry["changes"].as_array().map(|a| a.len()).unwrap_or(0));
+        // a high noise threshold leaves one viable gender: "Male*"
+        assert_eq!(gender_resolution_summary(Some(&entry), "", 40.0, "none")["editor_label"], "Male*");
+        assert_eq!(gender_resolution_summary(Some(&entry), "", 10.0, "female")["bias_label"], "Female");
+        // a decision is shown as the current choice; the summary itself is the Auto view
+        t["entries"]["린"]["decision"] = json!("exclude");
+        let excluded = gender_resolution_summary(Some(&t["entries"]["린"]), "", 10.0, "none");
+        assert_eq!(excluded["current_decision"], "exclude");
+        assert_eq!(excluded["can_resolve"], true);
+        assert_eq!(excluded["editor_label"], "Male / Female");
+        let single = tracker_with(&["female"]);
+        assert_eq!(gender_resolution_summary(Some(&single["entries"]["린"]), "", 10.0, "none")["can_resolve"], false);
+        assert_eq!(format_tracker_location(None), "—");
+        assert_eq!(format_tracker_location(Some(&json!({"chapter_num": 2.5}))), "chapter 2.5");
+        assert_eq!(
+            gender_resolution_summary(None, "female", 10.0, "none")["history_lines"][0],
+            "Male: 0/0 (0.0%)  ·  first —  ·  last —"
+        );
     }
 
     #[test]

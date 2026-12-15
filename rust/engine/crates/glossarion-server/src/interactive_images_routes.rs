@@ -1,0 +1,378 @@
+//! The Interactive Images editors (PySide6 `interactive_images_dialogs.py`): the character
+//! references (profiles, the user's own pictures, the art-style pictures, the book's own picture
+//! for the art style), the prompt texts and the interactive styles (CSS presets).
+//!
+//! Everything here reads and writes the same files and settings the run uses
+//! (`Interactive_Images/references.json`, `interactive_images_*_prompt`,
+//! `interactive_css_user_presets`), so an edit takes effect on the next run.
+
+use crate::{err_resp, AppState};
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use glossarion_translator::interactive_css as css;
+use glossarion_translator::interactive_images as ii;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
+    router
+        .route("/api/interactive-images/references", post(references_route))
+        .route("/api/interactive-images/references/edit", post(references_edit_route))
+        .route("/api/interactive-images/picture", get(picture_route))
+        .route("/api/interactive-images/prompts", get(prompts_route))
+        .route("/api/interactive-images/styles", get(styles_route))
+        .route("/api/interactive-images/styles/save", post(styles_save_route))
+        .route("/api/interactive-images/styles/delete", post(styles_delete_route))
+}
+
+/// The prompt texts the editor offers: `(setting key, label, built-in text, placeholders)`.
+/// The texts are PySide6's (`prompt_defaults.py`), verbatim; the run reads the same keys.
+pub(crate) fn prompt_fields() -> Vec<(&'static str, &'static str, String, &'static [&'static str])> {
+    vec![
+        (
+            "interactive_images_planner_prompt",
+            "Planner prompt",
+            ii::DEFAULT_PLANNER_PROMPT.to_string(),
+            &["images_per_chapter", "character_names", "image_subjects", "css_classes", "chapter_title", "paragraphs"],
+        ),
+        (
+            "interactive_images_image_system_prompt",
+            "Image system prompt",
+            ii::DEFAULT_IMAGE_SYSTEM_PROMPT.to_string(),
+            &[],
+        ),
+        (
+            "interactive_images_image_prompt",
+            "Image prompt",
+            ii::DEFAULT_IMAGE_PROMPT.to_string(),
+            &["scene_prompt", "characters", "art_style", "glossary_entries", "character_profiles", "reference_list"],
+        ),
+        (
+            "interactive_images_profile_prompt",
+            "Character profile prompt",
+            ii::DEFAULT_PROFILE_PROMPT.to_string(),
+            &["character_name", "glossary_entry", "gender", "passages"],
+        ),
+        (
+            "interactive_images_reference_prompt",
+            "Reference picture prompt",
+            ii::DEFAULT_REFERENCE_PROMPT.to_string(),
+            &["art_style", "character_name", "glossary_entry", "character_profile", "reference_list"],
+        ),
+        (
+            "interactive_images_css_prompt",
+            "Style (CSS) prompt",
+            css::default_css_prompt().to_string(),
+            &["user_request", "css_classes"],
+        ),
+    ]
+}
+
+fn book_output(st: &AppState, folder: &str) -> Result<(PathBuf, PathBuf), String> {
+    let book = st.db.get_book(folder).ok().flatten().ok_or_else(|| "Book not found".to_string())?;
+    if book.output_folder.trim().is_empty() {
+        return Err("This book has no output folder yet".into());
+    }
+    Ok((PathBuf::from(book.output_folder), PathBuf::from(book.source_path)))
+}
+
+/// A path inside `Interactive_Images/` (no `..`, not absolute).
+fn safe_rel(rel: &str) -> Option<PathBuf> {
+    let p = Path::new(rel);
+    if rel.trim().is_empty() || p.is_absolute() || p.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(p.to_path_buf())
+}
+
+fn references_json(out: &Path, source: &Path, refs: &ii::References, cfg: &Map<String, Value>) -> Value {
+    let characters: Vec<Value> = refs
+        .characters
+        .iter()
+        .map(|(name, _)| (name.clone(), true))
+        .chain(
+            refs.profiles
+                .iter()
+                .filter(|(n, _)| !refs.characters.iter().any(|(c, _)| c.to_lowercase() == n.to_lowercase()))
+                .map(|(n, _)| (n.clone(), false)),
+        )
+        .map(|(name, _)| {
+            let (user, drawn) = refs.character_images(&name);
+            let profile = refs.profile(&name);
+            json!({
+                "name": name,
+                "profile": profile.map(|p| p.text.clone()).unwrap_or_default(),
+                "profile_source": profile.map(|p| p.source.clone()).unwrap_or_default(),
+                "profile_updated": profile.map(|p| p.updated.clone()).unwrap_or_default(),
+                "user_images": user,
+                "drawn_images": drawn,
+            })
+        })
+        .collect();
+    let books: Vec<String> = ii::book_images(out, Some(source))
+        .iter()
+        .map(|p| p.strip_prefix(out).unwrap_or(p.as_path()).to_string_lossy().replace('\\', "/"))
+        .collect();
+    let style_book = ii::book_style_image(out, refs, Some(source))
+        .map(|p| p.strip_prefix(out).unwrap_or(p.as_path()).to_string_lossy().replace('\\', "/"));
+    let s = ii::Settings::from_map(cfg);
+    json!({
+        "characters": characters,
+        "style": refs.style,
+        "book_images": books,
+        "style_book": style_book,
+        "style_reference": s.style_reference,
+        "style_reference_label": ii::style_reference_label(&s.style_reference),
+        "style_reference_options": ii::STYLE_REFERENCE_OPTIONS.iter().map(|(v, l)| json!({"value": v, "label": l})).collect::<Vec<_>>(),
+        "style_reference_hint": ii::STYLE_REFERENCE_HINT,
+    })
+}
+
+async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let folder = body.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let (out, source) = book_output(&st2, &folder)?;
+        let refs = ii::References::load(&out);
+        let cfg = st2.config.get_all().unwrap_or_default();
+        Ok(references_json(&out, &source, &refs, &cfg))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "References failed"),
+    }
+}
+
+/// One edit of `references.json` (`action`: set_profile, add_image, remove_image, add_character,
+/// remove_character, set_style_book). Answers with the references after the edit.
+async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let (out, source) = book_output(&st2, &text("folder"))?;
+        let mut refs = ii::References::load(&out);
+        let name = text("name");
+        let character = (!name.trim().is_empty()).then(|| name.trim().to_string());
+        match text("action").as_str() {
+            "set_profile" => {
+                let who = character.ok_or("A character name is needed")?;
+                refs.set_profile_from(&who, &text("text"), "edited");
+            }
+            "add_image" => {
+                let path = PathBuf::from(text("path"));
+                refs.add_reference_image(&out, &path, character.as_deref()).map_err(|e| e.to_string())?;
+            }
+            "remove_image" => {
+                let rel = text("rel");
+                safe_rel(&rel).ok_or("Invalid picture")?;
+                refs.remove_reference_image(&out, &rel);
+            }
+            "add_character" => {
+                let who = character.ok_or("A character name is needed")?;
+                if !refs.add_character(&who) {
+                    return Err(format!("{who} is already listed"));
+                }
+            }
+            "remove_character" => {
+                let who = character.ok_or("A character name is needed")?;
+                refs.remove_character(&out, &who);
+            }
+            "set_style_book" => {
+                let rel = text("rel");
+                let rel_path = safe_rel(&rel).ok_or("Invalid picture")?;
+                let full = out.join(rel_path);
+                if !ii::book_images(&out, Some(&source)).iter().any(|p| *p == full) {
+                    return Err("That picture is not one of the book's own pictures".into());
+                }
+                ii::set_book_style_image(&out, &mut refs, &full);
+            }
+            other => return Err(format!("Unknown action '{other}'")),
+        }
+        refs.save(&out).map_err(|e| e.to_string())?;
+        let cfg = st2.config.get_all().unwrap_or_default();
+        Ok(references_json(&out, &source, &refs, &cfg))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "References edit failed"),
+    }
+}
+
+/// A picture for the editors' thumbnails: `rel` inside `Interactive_Images/` (`references/...`),
+/// or (`book=1`) relative to the output folder (the book's own pictures), or (`builtin=VALUE`) a
+/// built-in art-style picture.
+async fn picture_route(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !st.authorized(&headers, q.get("token").map(|s| s.as_str())) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let mime = |name: &str| {
+        let lc = name.to_ascii_lowercase();
+        if lc.ends_with(".png") {
+            "image/png"
+        } else if lc.ends_with(".webp") {
+            "image/webp"
+        } else {
+            "image/jpeg"
+        }
+    };
+    if let Some(value) = q.get("builtin") {
+        return match ii::builtin_style_reference(value) {
+            Some((file, bytes)) => ([(header::CONTENT_TYPE, mime(file))], bytes.to_vec()).into_response(),
+            None => err_resp(StatusCode::NOT_FOUND, "No such picture"),
+        };
+    }
+    let rel = q.get("rel").cloned().unwrap_or_default();
+    let Some(rel_path) = safe_rel(&rel) else {
+        return err_resp(StatusCode::BAD_REQUEST, "Invalid picture");
+    };
+    let (out, _) = match book_output(&st, q.get("folder").map(String::as_str).unwrap_or("")) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::NOT_FOUND, e),
+    };
+    let full = if q.get("book").map(|v| v == "1").unwrap_or(false) {
+        out.join(rel_path)
+    } else {
+        ii::interactive_dir(&out).join(rel_path)
+    };
+    if !ii::is_reference_image(&full) {
+        return err_resp(StatusCode::NOT_FOUND, "No such picture");
+    }
+    match tokio::fs::read(&full).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, mime(&rel))], bytes).into_response(),
+        Err(_) => err_resp(StatusCode::NOT_FOUND, "No such picture"),
+    }
+}
+
+async fn prompts_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let prompts: Vec<Value> = prompt_fields()
+        .into_iter()
+        .map(|(key, label, default, placeholders)| {
+            let value = cfg.get(key).and_then(Value::as_str).map(String::from).unwrap_or_else(|| default.clone());
+            json!({"key": key, "label": label, "default": default, "value": value, "placeholders": placeholders})
+        })
+        .collect();
+    Json(json!({"prompts": prompts})).into_response()
+}
+
+fn styles_json(cfg: &Map<String, Value>) -> Value {
+    let presets: Vec<Value> = css::preset_names(cfg)
+        .into_iter()
+        .map(|name| {
+            let text = css::preset_css(cfg, &name).unwrap_or_default();
+            json!({
+                "name": name,
+                "builtin": css::is_builtin(&name),
+                "css": text,
+                "classes": css::assignable_classes(&text),
+            })
+        })
+        .collect();
+    json!({
+        "enabled": css::styles_on(cfg),
+        "active": css::active_preset_name(cfg),
+        "default": css::default_preset(),
+        "class_vocabulary": css::class_vocabulary(),
+        "presets": presets,
+    })
+}
+
+async fn styles_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    Json(styles_json(&st.config.get_all().unwrap_or_default())).into_response()
+}
+
+/// Save a user style (scoped first; built-in names are refused) and make it the active one.
+async fn styles_save_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let text = body.get("css").and_then(Value::as_str).unwrap_or("");
+    let (presets, warnings) = match css::save_user_preset(&cfg, &name, text) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+    };
+    let mut updates = Map::new();
+    updates.insert(css::USER_PRESETS_KEY.into(), presets);
+    updates.insert(css::PRESET_KEY.into(), json!(name));
+    if let Err(e) = st.config.patch(&updates) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
+    let mut out = styles_json(&st.config.get_all().unwrap_or_default());
+    out["warnings"] = json!(warnings);
+    Json(out).into_response()
+}
+
+async fn styles_delete_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let cfg = st.config.get_all().unwrap_or_default();
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+    let Some(updates) = css::delete_user_preset(&cfg, name) else {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, format!("'{name}' is not one of your own styles"));
+    };
+    if let Err(e) = st.config.patch(&updates) {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string());
+    }
+    Json(styles_json(&st.config.get_all().unwrap_or_default())).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_defaults_are_the_engine_texts() {
+        let fields = prompt_fields();
+        assert_eq!(fields.len(), 6);
+        assert!(fields.iter().all(|(k, _, d, _)| k.starts_with("interactive_images_") && !d.trim().is_empty()));
+        let planner = &fields[0];
+        assert_eq!(planner.2, ii::DEFAULT_PLANNER_PROMPT);
+        assert!(planner.3.iter().all(|p| planner.2.contains(&format!("{{{p}}}"))));
+        let css_prompt = fields.iter().find(|f| f.0 == "interactive_images_css_prompt").unwrap();
+        assert!(css_prompt.2.contains("{user_request}") && css_prompt.2.contains("{css_classes}"));
+    }
+
+    #[test]
+    fn relative_pictures_stay_inside_the_folder() {
+        assert!(safe_rel("references/mira_1.png").is_some());
+        assert!(safe_rel("../secret.png").is_none());
+        assert!(safe_rel("").is_none());
+        assert!(safe_rel("/etc/passwd").is_none());
+    }
+
+    #[test]
+    fn styles_list_builtins_then_user_presets() {
+        let mut cfg = Map::new();
+        cfg.insert(css::USER_PRESETS_KEY.into(), json!({"Mine": ".glx-book { color: red; }\n"}));
+        let v = styles_json(&cfg);
+        assert_eq!(v["active"], "Classic Book");
+        assert_eq!(v["enabled"], false);
+        let presets = v["presets"].as_array().unwrap();
+        assert_eq!(presets.last().unwrap()["name"], "Mine");
+        assert_eq!(presets.last().unwrap()["builtin"], false);
+        assert_eq!(presets[0]["builtin"], true);
+    }
+}

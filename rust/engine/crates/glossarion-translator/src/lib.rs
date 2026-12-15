@@ -19,6 +19,7 @@ pub mod headers;
 pub mod image_prep;
 pub mod image_review;
 pub mod image_translate;
+pub mod interactive_css;
 pub mod interactive_images;
 pub mod manga;
 pub mod manga_deps;

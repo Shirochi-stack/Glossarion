@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Network, X } from "lucide-react";
 import { SelectDropdown, Toggle } from "../../components/controls";
 import type { Api, RelationsGraph, RelationsHistory, RelationsNode } from "../../lib/api";
+import { GenderDecisionPanel } from "./GenderDecisionPanel";
 
 const MODES = [
   { value: "previous", label: "Previous relation" },
@@ -198,6 +199,19 @@ export function RelationsDiagramModal({
                     {t.span}: {t.gender}
                   </div>
                 ))}
+                {graph?.has_gender_tracker !== false && (
+                  <details className="rounded-[8px] border border-hairline p-2">
+                    <summary className="cursor-pointer font-medium text-fg">Resolve gender…</summary>
+                    <div className="mt-2">
+                      <GenderDecisionPanel
+                        api={api}
+                        bookRef={bookRef}
+                        rawName={selected.raw_name}
+                        onApplied={() => void load()}
+                      />
+                    </div>
+                  </details>
+                )}
                 {history?.relations.map((r) => (
                   <div key={r.target} className="rounded-[8px] border border-hairline p-2">
                     <div className="font-medium text-fg">{r.target_translated || r.target_raw || r.target}</div>
