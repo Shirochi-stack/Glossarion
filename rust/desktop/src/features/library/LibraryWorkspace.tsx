@@ -9,7 +9,7 @@ import { ConfirmModal } from "../../components/controls";
 import { BookDetailsModal } from "./BookDetailsModal";
 import { HalgakosTrace } from "../../components/HalgakosTrace";
 import type { BookCard } from "../../lib/api";
-import { libraryGridClass, normalizeSort, sortBooks, type LibrarySort } from "../../lib/librarySettings";
+import { libraryCardPreset, libraryCoverAspect, libraryGridStyle, normalizeSort, sortBooks, type LibrarySort } from "../../lib/librarySettings";
 import { revealPath, toggleFloatingPill } from "../../lib/platform";
 import { useWorkspace } from "../../state/workspace";
 
@@ -323,7 +323,7 @@ export function LibraryWorkspace() {
               </div>
             </div>
           ) : (
-            <div className={`grid gap-4 ${libraryGridClass(cardSize)}`}>
+            <div className="grid" style={libraryGridStyle(cardSize)} data-testid="library-grid">
               {visible.map((book) => {
                 const img = coverUrl(book);
                 const prog = liveProgress(book);
@@ -357,8 +357,9 @@ export function LibraryWorkspace() {
                     <div
                       style={{
                         background: `radial-gradient(circle at 50% 40%, ${book.accent}38 0%, ${book.accent}14 68%, transparent 100%)`,
+                        aspectRatio: libraryCoverAspect(cardSize),
                       }}
-                      className="relative aspect-[3/4] w-full overflow-hidden border-b border-hairline"
+                      className="relative w-full overflow-hidden border-b border-hairline"
                     >
                       {img ? (
                         <img
@@ -389,7 +390,7 @@ export function LibraryWorkspace() {
 
                     {/* Card Metadata */}
                     <div className="flex flex-1 flex-col p-3.5">
-                      <div className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-fg" title={book.title}>
+                      <div className="truncate font-semibold tracking-[-0.015em] text-fg" style={{ fontSize: `${libraryCardPreset(cardSize).titlePt}pt` }} title={book.title}>
                         {book.title}
                       </div>
                       <div className="mt-0.5 truncate text-[11.5px] text-muted">

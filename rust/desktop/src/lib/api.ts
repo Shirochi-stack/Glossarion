@@ -24,6 +24,44 @@ export interface SubTab {
   title: string;
   settings: SettingMeta[];
 }
+
+/** Settings > Import Config: what to import and which Glossarion key to decrypt `ENC:` keys with. */
+export interface ConfigImportRequest {
+  /** The parsed file (browser tab), or leave out and give `source_path`. */
+  config?: Record<string, unknown>;
+  /** The picked config.json; the engine reads it and looks for Glossarion's key file beside it. */
+  source_path?: string;
+  /** Glossarion's key file (.glossarion_key / glossarion_key.txt) the user chose. */
+  key_file?: string;
+  /** The key file's text, when only its contents are available (browser tab). */
+  fernet_key?: string;
+}
+
+/** One editable glossary prompt placeholder (Glossary > Edit placeholder text…). */
+export interface PlaceholderEditorItem {
+  name: string;
+  default: string;
+  text: string;
+  stored: boolean;
+  note: string;
+  conditions: string[];
+  saved_conditions: string[];
+  default_conditions: string[];
+  locked: string[];
+  options: Array<{ label: string; value: string }>;
+  status: Array<{ label: string; active: boolean; unmet: string[] }>;
+  refinement_only: boolean;
+}
+
+export interface ConfigImportResult {
+  imported: number;
+  backup: string;
+  /** `ENC:` places no Glossarion key decrypted; they were left out. */
+  skipped_encrypted?: string[];
+  /** `ENC:` places decrypted with Glossarion's key. */
+  decrypted?: string[];
+  key_source?: string | null;
+}
 export interface Category {
   id: string;
   title: string;
@@ -981,10 +1019,21 @@ export class Api {
       count: number;
       settings: Record<string, unknown>;
     }>(`/api/config/export${redact ? "?redact=1" : ""}`);
-  importConfig = (bundle: Record<string, unknown>) =>
-    this.request<{ imported: number; backup: string; skipped_encrypted?: string[] }>("/api/config/import", {
+  /**
+   * Import a config bundle or Glossarion config.json. `bundle` may also be an
+   * `{ import_request: ConfigImportRequest }` wrapper, which names the picked file so the
+   * engine finds Glossarion's encryption key next to it, or passes the key file the user chose.
+   */
+  importConfig = (bundle: Record<string, unknown> | { import_request: ConfigImportRequest }) =>
+    this.request<ConfigImportResult>("/api/config/import", {
       method: "POST",
       body: JSON.stringify(bundle),
+    });
+  /** The Placeholder Text editor's data; `conditions` are the dialog's unsaved conditions ({name: [...]}). */
+  glossaryPlaceholders = (conditions: Record<string, string[]> = {}) =>
+    this.request<{ items: PlaceholderEditorItem[] }>("/api/glossary/placeholders", {
+      method: "POST",
+      body: JSON.stringify({ conditions }),
     });
   health = () => this.request<{ ok: boolean; version: string; engine?: string }>("/api/health");
 

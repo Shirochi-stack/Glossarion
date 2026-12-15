@@ -16,6 +16,7 @@ import { customColumnNames, extraDirty, extraDraft, extraToSave } from "./custom
 import { GlossaryHistoryModal } from "./GlossaryHistoryModal";
 import { GlossaryFilesModal } from "./GlossaryFilesModal";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
+import { PlaceholderTextModal } from "./PlaceholderTextModal";
 
 const CATEGORY_PALETTE = [
   "bg-emerald-500/15 text-emerald-500",
@@ -84,6 +85,7 @@ export function GlossaryWorkspace() {
   const [refineOpen, setRefineOpen] = useState(false);
   const [forceRefine, setForceRefine] = useState(false);
   const [profilesOpen, setProfilesOpen] = useState(false);
+  const [placeholdersOpen, setPlaceholdersOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const activeBook = books.find((b) => b.path === activeBookPath || b.id === activeBookPath);
@@ -1335,6 +1337,16 @@ export function GlossaryWorkspace() {
                   placeholder="Instructions for extracting proper nouns, characters, factions, and terms..."
                   className="w-full resize-y rounded-[8px] border border-hairline bg-field px-3.5 py-2.5 font-mono text-[12px] leading-relaxed text-fg outline-none focus:border-accent"
                 />
+                {/* PySide6: right-click an "Available placeholders" line > "Edit placeholder text…" */}
+                <button
+                  type="button"
+                  disabled={!api}
+                  onClick={() => setPlaceholdersOpen(true)}
+                  title="Edit the texts of the prompt's placeholders ({description_mandatory}, {gender_instruction}, {relations_instruction}, …) and when each is sent"
+                  className="mt-1.5 text-[11.5px] font-medium text-accent hover:underline disabled:opacity-40"
+                >
+                  Edit placeholder text…
+                </button>
               </div>
 
               {/* Core Extraction Parameters */}
@@ -1409,6 +1421,9 @@ export function GlossaryWorkspace() {
           </div>
         </div>
       )}
+
+      {/* Above the profiles dialog it is opened from */}
+      {placeholdersOpen && api && <PlaceholderTextModal api={api} onClose={() => setPlaceholdersOpen(false)} />}
 
       {/* Glossary Refinement Modal */}
       {refineOpen && (

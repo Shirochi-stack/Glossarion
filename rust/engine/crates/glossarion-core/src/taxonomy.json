@@ -7120,28 +7120,6 @@
               "visible_rule": "glossary:targeted_extraction"
             },
             {
-              "key": "glossary_max_text_size",
-              "label": "Glossary Max Text Size",
-              "tooltip": "",
-              "type": "int",
-              "widget": "int",
-              "managed_by": "",
-              "default": 0,
-              "choices": null,
-              "min": null,
-              "max": null,
-              "category": "extraction",
-              "subtab": "Glossary",
-              "section": "glossary.minimal",
-              "group": "Extraction Settings",
-              "sort_rank": 100,
-              "hidden": false,
-              "readonly": "",
-              "secret": false,
-              "lock_rule": null,
-              "visible_rule": "glossary:targeted_extraction"
-            },
-            {
               "key": "glossary_max_titles",
               "label": "Glossary Max Titles",
               "tooltip": "",
@@ -21248,7 +21226,7 @@
       "group": "",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "The prompt builders read it (placeholder texts and their conditions); it is edited in PySide6's placeholder text dialog, which Glossarion Rust has not got",
+      "readonly": "The prompt builders read it (placeholder texts and their conditions); it is edited in its own dialog, Glossary > Profiles & Prompts > Edit placeholder text… (PySide6's Placeholder Text dialog)",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
@@ -22315,6 +22293,28 @@
       "secret": false,
       "lock_rule": null,
       "visible_rule": null
+    },
+    {
+      "key": "glossary_max_text_size",
+      "label": "Glossary Max Text Size",
+      "tooltip": "",
+      "type": "int",
+      "widget": "int",
+      "managed_by": "",
+      "default": 0,
+      "choices": null,
+      "min": null,
+      "max": null,
+      "category": "extraction",
+      "subtab": "Glossary",
+      "section": "glossary.minimal",
+      "group": "Extraction Settings",
+      "sort_rank": 100,
+      "hidden": true,
+      "readonly": "PySide6 saves it but never reads it: GlossaryManager reads GLOSSARY_MAX_TEXT_SIZE into a variable that nothing uses",
+      "secret": false,
+      "lock_rule": null,
+      "visible_rule": "glossary:targeted_extraction"
     }
   ],
   "total": 898

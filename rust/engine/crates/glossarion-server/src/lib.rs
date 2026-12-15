@@ -183,7 +183,7 @@ impl AppState {
                                 "warn",
                                 "legacy_enc_keys",
                                 format!(
-                                    "⚠️ Imported {imported} legacy settings from {}, but skipped {} Fernet-encrypted (ENC:) API key field(s): {}. Please re-enter them in Settings → Keys.",
+                                    "⚠️ Imported {imported} legacy settings from {}, but no Glossarion encryption key decrypts {} Fernet-encrypted (ENC:) API key field(s): {}. Import the config again with Settings → Import Config → Choose Key File (Glossarion's .glossarion_key), or re-enter them in Settings → Keys.",
                                     cand.display(),
                                     enc_warnings.len(),
                                     enc_warnings.join(", ")

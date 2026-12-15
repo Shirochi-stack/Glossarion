@@ -1,23 +1,52 @@
 // Library grid settings: "Card Size" (epub_library_card_size) and "Sort by" (epub_library_sort).
 import type { BookCard } from "./api";
 
-/** Tailwind classes need to be literal strings, so each size spells out its columns. */
-const GRID_BY_SIZE: Record<string, string> = {
-  "2xs": "grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10",
-  xs: "grid-cols-3 sm:grid-cols-5 md:grid-cols-7 lg:grid-cols-8",
-  compact: "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5",
-  normal: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4",
-  large: "grid-cols-2 md:grid-cols-3",
-  xl: "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3",
-  "2xl": "grid-cols-1 sm:grid-cols-2",
-  "3xl": "grid-cols-1 sm:grid-cols-2 max-w-4xl",
-  "4xl": "grid-cols-1 max-w-3xl",
-  "5xl": "grid-cols-1 max-w-2xl",
-  "6xl": "grid-cols-1 max-w-xl",
+/** PySide6's card presets (library_core `_SIZE_PRESETS`): card width and cover height in px, the
+ *  title's point size and the grid spacing. */
+export interface CardPreset {
+  cardW: number;
+  coverH: number;
+  titlePt: number;
+  spacing: number;
+}
+
+const SIZE_PRESETS: Record<string, CardPreset> = {
+  "2xs": { cardW: 78, coverH: 115, titlePt: 7.5, spacing: 2 },
+  xs: { cardW: 92, coverH: 136, titlePt: 8, spacing: 2 },
+  compact: { cardW: 110, coverH: 162, titlePt: 8.5, spacing: 3 },
+  normal: { cardW: 140, coverH: 203, titlePt: 9, spacing: 4 },
+  large: { cardW: 180, coverH: 260, titlePt: 9.5, spacing: 5 },
+  xl: { cardW: 230, coverH: 335, titlePt: 10, spacing: 6 },
+  "2xl": { cardW: 290, coverH: 422, titlePt: 10.5, spacing: 8 },
+  "3xl": { cardW: 360, coverH: 520, titlePt: 11, spacing: 10 },
+  "4xl": { cardW: 440, coverH: 635, titlePt: 11.5, spacing: 12 },
+  "5xl": { cardW: 530, coverH: 762, titlePt: 12, spacing: 14 },
+  "6xl": { cardW: 630, coverH: 912, titlePt: 12.5, spacing: 16 },
 };
 
-export function libraryGridClass(size: unknown): string {
-  return GRID_BY_SIZE[typeof size === "string" ? size : ""] ?? GRID_BY_SIZE.compact;
+export function libraryCardPreset(size: unknown): CardPreset {
+  return SIZE_PRESETS[typeof size === "string" ? size : ""] ?? SIZE_PRESETS.compact;
+}
+
+/**
+ * The Library grid as PySide6 lays it out (epub_library `_render_grid`): as many columns as fit
+ * `(width + spacing) // (card_w + spacing)`, never narrower than the preset, with the leftover width
+ * shared by the cards; horizontal spacing `spacing`, vertical `spacing + 2`. CSS `auto-fill` with
+ * `minmax(card_w, 1fr)` and the same gaps computes exactly that.
+ */
+export function libraryGridStyle(size: unknown): { gridTemplateColumns: string; columnGap: string; rowGap: string } {
+  const p = libraryCardPreset(size);
+  return {
+    gridTemplateColumns: `repeat(auto-fill, minmax(${p.cardW}px, 1fr))`,
+    columnGap: `${p.spacing}px`,
+    rowGap: `${p.spacing + 2}px`,
+  };
+}
+
+/** The cover's shape: the preset's card width to cover height (it grows with the card). */
+export function libraryCoverAspect(size: unknown): string {
+  const p = libraryCardPreset(size);
+  return `${p.cardW} / ${p.coverH}`;
 }
 
 export type LibrarySort = "date" | "name" | "size";
