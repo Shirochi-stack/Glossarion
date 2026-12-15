@@ -6247,7 +6247,7 @@ impl JobEngine {
                 ),
             ),
             Err(e) => log("warn", "vision_ocr_prepass_failed", format!("\u{26A0}\u{FE0F} Writing the Vision OCR source failed: {e}")),
-        }
+        };
     }
 
     /// Everything a manga run shares between pages: settings, the model, key rotators, the glossary book

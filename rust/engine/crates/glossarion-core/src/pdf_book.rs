@@ -888,9 +888,10 @@ mod tests {
     #[test]
     fn a_scanned_pdf_imports_its_page_images_and_says_what_needs_the_renderer() {
         use crate::pdf_images::tests::{gray_image, pdf_with_images};
+        use lopdf::dictionary;
         let tmp = tempfile::tempdir().unwrap();
         let jbig2 = lopdf::Stream::new(
-            lopdf::dictionary! {
+            dictionary! {
                 "Type" => "XObject", "Subtype" => "Image", "Width" => 8, "Height" => 8,
                 "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1, "Filter" => "JBIG2Decode",
             },
