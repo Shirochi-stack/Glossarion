@@ -35,6 +35,7 @@ pub mod manga_settings;
 pub mod manga_vision;
 pub mod output_cleanup;
 pub mod parallel_epub;
+pub mod pdfium_deps;
 pub mod metadata;
 pub mod name_check;
 pub mod postprocess;
@@ -50,6 +51,7 @@ pub mod runtime_data;
 pub mod script_ban;
 pub mod torch_deps;
 pub mod tsettings;
+pub mod vision_prepass;
 pub mod watermark;
 
 pub use chunker::split_html_chunks;

@@ -250,9 +250,38 @@ pub fn referenced_remote_pngs<'a>(out_dir: &Path, htmls: impl IntoIterator<Item 
         .collect()
 }
 
+/// The files of the output's `images/` folder the chapters refer to as `images/<name>` (a PDF's page
+/// images, saved there by the import), for the compiled EPUB to carry.
+pub fn referenced_output_images<'a>(out_dir: &Path, htmls: impl IntoIterator<Item = &'a str>) -> Vec<PathBuf> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"(?i)["'/]images/([A-Za-z0-9_.\-]+\.(?:png|jpe?g|gif|webp|bmp))"#).unwrap());
+    let mut names: Vec<String> = Vec::new();
+    for html in htmls {
+        for c in re.captures_iter(html) {
+            if !names.contains(&c[1].to_string()) {
+                names.push(c[1].to_string());
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|n| out_dir.join("images").join(n))
+        .filter(|p| p.is_file())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_page_images_go_into_the_compiled_book() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("images")).unwrap();
+        std::fs::write(tmp.path().join("images").join("page_2_img_1.jpg"), b"x").unwrap();
+        let html = r#"<figure class="pdf-image"><img src="images/page_2_img_1.jpg" alt="PDF graphic"/></figure><img src="images/gone.png"/>"#;
+        assert_eq!(referenced_output_images(tmp.path(), [html]), vec![tmp.path().join("images").join("page_2_img_1.jpg")]);
+    }
 
     #[test]
     fn collects_and_rewrites_remote_references() {

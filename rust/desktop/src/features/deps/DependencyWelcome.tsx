@@ -1,8 +1,8 @@
 // Dependency welcome screen: every optional download the app can fetch at runtime, with its size and a
 // toggle. Shown once on first run (the answer is kept in the engine's data folder, deps/welcome.json)
 // and from Settings > Optional downloads later. Continue downloads what is on, in the background; Skip
-// downloads nothing. Engine: runtime_deps.rs (data files, PyTorch, the CPU / GPU choice) and the Manga
-// tab's own /api/manga/deps.
+// downloads nothing. Engine: runtime_deps.rs (data files, PyTorch, the PDF page renderer, the CPU / GPU
+// choice) and the Manga tab's own /api/manga/deps.
 //
 // The PyTorch row (off by default) carries the CPU / GPU choice. The same choice picks the ONNX Runtime
 // build the Manga row downloads (CPU, CUDA on Windows / Linux x64, CoreML on macOS), so it is saved
@@ -25,8 +25,8 @@ export function formatSize(bytes: number): string {
   return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
 }
 
-type Choice = { tokenizer: boolean; manga: boolean; torch: boolean };
-const DEFAULTS: Choice = { tokenizer: true, manga: false, torch: false };
+type Choice = { tokenizer: boolean; manga: boolean; torch: boolean; pdfium: boolean };
+const DEFAULTS: Choice = { tokenizer: true, manga: false, torch: false, pdfium: false };
 
 function Row({ title, size, note, checked, onChange, disabled, status, pct, children }: {
   title: string; size: string; note: string; checked: boolean; onChange: (v: boolean) => void;
@@ -132,7 +132,14 @@ export function DependencyWelcome() {
   const tp = torch?.progress;
   const torchRunning = !!tp?.running;
 
-  const running = tokRunning || mangaRunning || torchRunning;
+  // The PDF page renderer (PDFium): scanned PDFs and the "Page Images" PDF render mode.
+  const pdfium = data?.pdfium;
+  const pdfiumSupported = !!pdfium?.supported;
+  const pdfiumInstalled = !!pdfium?.installed;
+  const pp = pdfium?.progress;
+  const pdfiumRunning = !!pp?.running;
+
+  const running = tokRunning || mangaRunning || torchRunning || pdfiumRunning;
   useEffect(() => {
     if (!open || !started || !running) return;
     const t = setInterval(() => { void load().catch(() => undefined); }, 700);
@@ -153,7 +160,7 @@ export function DependencyWelcome() {
   };
 
   const skip = async () => {
-    await persist({ tokenizer: false, manga: false, torch: false, skipped: true });
+    await persist({ tokenizer: false, manga: false, torch: false, pdfium: false, skipped: true });
     close();
   };
 
@@ -173,6 +180,10 @@ export function DependencyWelcome() {
         setData(await api.downloadTorch(device));
         any = true;
       }
+      if (choice.pdfium && pdfiumSupported && !pdfiumInstalled) {
+        setData(await api.downloadPdfium());
+        any = true;
+      }
       if (choice.manga && !mangaInstalled && mangaSupported) {
         setManga(await api.downloadMangaDeps());
         any = true;
@@ -189,6 +200,7 @@ export function DependencyWelcome() {
     ? Math.min(100, Math.round((tokDone / tokBytes) * 100)) : null;
   const mangaPct = progressPct(mp, started, mangaInstalled);
   const torchPct = progressPct(tp, started, torchInstalled);
+  const pdfiumPct = progressPct(pp, started, pdfiumInstalled);
 
   const tokStatus = tokInstalled ? "Installed" : started && tokError ? `Failed: ${tokError}` : undefined;
   const mangaStatus = !mangaSupported
@@ -204,6 +216,13 @@ export function DependencyWelcome() {
       : started && tp && !tp.running && tp.error ? `Failed: ${tp.error}`
       : started && tp?.running && tp.phase && tp.phase !== "downloading" ? `${tp.phase[0].toUpperCase()}${tp.phase.slice(1)}...`
       : undefined;
+
+  const pdfiumStatus = pdfium && !pdfium.supported
+    ? pdfium.note
+    : pdfiumInstalled ? "Installed"
+    : started && pp && !pp.running && pp.error ? `Failed: ${pp.error}`
+    : started && pp?.running && pp.phase && pp.phase !== "downloading" ? `${pp.phase[0].toUpperCase()}${pp.phase.slice(1)}...`
+    : undefined;
 
   const deviceOptions: Array<{ value: ComputeDevice; label: string }> = [{ value: "cpu", label: "CPU" }];
   if (gpuKind === "cuda") deviceOptions.push({ value: "gpu", label: "GPU (CUDA)" });
@@ -276,6 +295,16 @@ export function DependencyWelcome() {
             {sizeLine && <p className="mt-1 text-[11px] text-muted">{sizeLine}</p>}
             {noNvidia && <p className="mt-1 text-[11px] text-fg/80">No NVIDIA driver found: GPU builds will fall back to the CPU here.</p>}
           </Row>
+          <Row
+            title="PDF page renderer"
+            size={pdfiumInstalled || !pdfium?.supported ? "" : formatSize(pdfium.size)}
+            note={pdfium?.note ?? "Draws PDF pages as images (PDFium): scanned PDFs and the Page Images PDF render mode."}
+            checked={pdfiumInstalled || choice.pdfium}
+            disabled={pdfiumInstalled || !pdfiumSupported || started}
+            onChange={(v) => setChoice((c) => ({ ...c, pdfium: v }))}
+            status={pdfiumStatus}
+            pct={pdfiumPct}
+          />
         </ul>
 
         {data && <p className="mt-1 break-all text-[11px] text-muted">Saved in {data.deps_dir}</p>}
@@ -292,6 +321,7 @@ export function DependencyWelcome() {
                     void api.cancelRuntimeDeps();
                     if (mangaRunning) void api.cancelMangaDeps();
                     if (torchRunning) void api.cancelTorch();
+                    if (pdfiumRunning) void api.cancelPdfium();
                   }}
                   className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
                 >

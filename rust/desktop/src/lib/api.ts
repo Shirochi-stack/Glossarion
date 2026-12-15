@@ -846,6 +846,19 @@ export interface TorchStatus {
   progress: MangaDepsProgress;
 }
 
+/** The PDF page renderer (PDFium), an optional runtime download (engine pdfium_deps.rs). */
+export interface PdfiumStatus {
+  build: string;
+  supported: boolean;
+  platform: string;
+  archive: string;
+  url: string;
+  size: number;
+  installed: boolean;
+  note: string;
+  progress: MangaDepsProgress;
+}
+
 export interface GlossaryBackupRow {
   path: string;
   name: string;
@@ -1526,6 +1539,9 @@ export class Api {
     this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/download", { method: "POST", body: JSON.stringify({ device }) });
   cancelTorch = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/cancel", { method: "POST", body: "{}" });
   checkTorch = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/check", { method: "POST", body: "{}" });
+  /** The PDF page renderer (PDFium): scanned PDFs and the "Page Images" PDF render mode. */
+  downloadPdfium = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/pdfium/download", { method: "POST", body: "{}" });
+  cancelPdfium = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/pdfium/cancel", { method: "POST", body: "{}" });
 }
 
 /** One data file the engine downloads when first needed (tokenizer tables). */
@@ -1552,6 +1568,7 @@ export interface RuntimeDepsStatus {
   /** The CPU / GPU choice (engine compute.rs). */
   compute?: { device: ComputeDevice; gpu_kind: string | null };
   torch?: TorchStatus;
+  pdfium?: PdfiumStatus;
 }
 
 export interface ShareProvider {

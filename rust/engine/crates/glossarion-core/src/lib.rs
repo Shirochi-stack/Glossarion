@@ -17,6 +17,8 @@ pub mod image_archive;
 pub mod legacy_settings;
 pub mod output_mode;
 pub mod pdf_book;
+pub mod pdf_images;
+pub mod pdf_render;
 pub mod pdf_writer;
 pub mod profiles;
 pub mod progress;

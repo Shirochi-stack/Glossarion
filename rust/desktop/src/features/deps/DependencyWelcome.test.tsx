@@ -29,6 +29,10 @@ function runtime(done: boolean): RuntimeDepsStatus {
     deps_dir: "/data/deps",
     compute: { device: "cpu", gpu_kind: "cuda" },
     torch: torchStatus(),
+    pdfium: {
+      build: "chromium/8206", supported: true, platform: "windows x86_64", archive: "pdfium-win-x64.tgz", url: "",
+      size: 4_136_978, installed: false, note: "Draws PDF pages as images", progress: idle,
+    },
   };
 }
 
@@ -52,6 +56,8 @@ function fakeApi(done: boolean) {
     downloadTorch: vi.fn(async (device: string) => { calls.push(`torch:${device}`); return runtime(true); }),
     cancelTorch: vi.fn(async () => runtime(true)),
     checkTorch: vi.fn(async () => runtime(true)),
+    downloadPdfium: vi.fn(async () => { calls.push("pdfium"); return runtime(true); }),
+    cancelPdfium: vi.fn(async () => runtime(true)),
   };
   useWorkspace.setState({ api: api as unknown as Api });
   return { api, calls };
@@ -113,7 +119,7 @@ describe("DependencyWelcome", () => {
     expect(api.downloadMangaDeps).not.toHaveBeenCalled();
     expect(api.downloadTorch).not.toHaveBeenCalled();
     expect(api.setComputeDevice).not.toHaveBeenCalled();
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, manga: false, torch: false, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, manga: false, torch: false, pdfium: false, device: "cpu" });
   });
 
   it("Continue follows the toggles", async () => {
@@ -125,7 +131,7 @@ describe("DependencyWelcome", () => {
     fireEvent.click(screen.getByText("Continue"));
     await waitFor(() => expect(api.downloadMangaDeps).toHaveBeenCalledTimes(1));
     expect(api.downloadRuntimeDeps).not.toHaveBeenCalled();
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, manga: true, torch: false, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, manga: true, torch: false, pdfium: false, device: "cpu" });
   });
 
   it("PyTorch on downloads the CPU build by default", async () => {
@@ -150,7 +156,7 @@ describe("DependencyWelcome", () => {
     expect(api.downloadTorch).toHaveBeenCalledWith("gpu");
     expect(api.setComputeDevice).toHaveBeenCalledWith("gpu");
     expect(calls.indexOf("compute:gpu")).toBeLessThan(calls.indexOf("manga"));
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, manga: true, torch: true, device: "gpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, manga: true, torch: true, pdfium: false, device: "gpu" });
   });
 
   it("Skip downloads nothing and remembers the answer", async () => {
@@ -162,6 +168,21 @@ describe("DependencyWelcome", () => {
     expect(api.downloadRuntimeDeps).not.toHaveBeenCalled();
     expect(api.downloadMangaDeps).not.toHaveBeenCalled();
     expect(api.downloadTorch).not.toHaveBeenCalled();
+    expect(api.downloadPdfium).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("offers the PDF page renderer off by default and downloads it when turned on", async () => {
+    const { api } = fakeApi(false);
+    render(<DependencyWelcome />);
+    const pdfSwitch = await screen.findByRole("switch", { name: "PDF page renderer" });
+    expect(pdfSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText("3.9 MB")).toBeTruthy();
+    fireEvent.click(pdfSwitch);
+    await waitFor(() => expect((screen.getByText("Continue") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByText("Continue"));
+    await waitFor(() => expect(api.downloadPdfium).toHaveBeenCalledTimes(1));
+    expect(api.downloadTorch).not.toHaveBeenCalled();
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, manga: false, torch: false, pdfium: true, device: "cpu" });
   });
 });
