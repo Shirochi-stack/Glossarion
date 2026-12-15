@@ -41,6 +41,10 @@ function runtime(done: boolean): RuntimeDepsStatus {
     compute: { device: "cpu", gpu_kind: "cuda" },
     torch: torchStatus(),
     ffmpeg: ffmpegStatus(),
+    pdfium: {
+      build: "chromium/8206", supported: true, platform: "windows x86_64", archive: "pdfium-win-x64.tgz", url: "",
+      size: 4_136_978, installed: false, note: "Draws PDF pages as images", progress: idle,
+    },
   };
 }
 
@@ -66,6 +70,8 @@ function fakeApi(done: boolean) {
     checkTorch: vi.fn(async () => runtime(true)),
     downloadFfmpeg: vi.fn(async () => { calls.push("ffmpeg"); return runtime(true); }),
     cancelFfmpeg: vi.fn(async () => runtime(true)),
+    downloadPdfium: vi.fn(async () => { calls.push("pdfium"); return runtime(true); }),
+    cancelPdfium: vi.fn(async () => runtime(true)),
   };
   useWorkspace.setState({ api: api as unknown as Api });
   return { api, calls };
@@ -127,7 +133,7 @@ describe("DependencyWelcome", () => {
     expect(api.downloadMangaDeps).not.toHaveBeenCalled();
     expect(api.downloadTorch).not.toHaveBeenCalled();
     expect(api.setComputeDevice).not.toHaveBeenCalled();
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: false, torch: false, ffmpeg: false, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: false, torch: false, ffmpeg: false, pdfium: false, device: "cpu" });
   });
 
   it("Continue follows the toggles", async () => {
@@ -139,7 +145,7 @@ describe("DependencyWelcome", () => {
     fireEvent.click(screen.getByText("Continue"));
     await waitFor(() => expect(api.downloadMangaDeps).toHaveBeenCalledTimes(1));
     expect(api.downloadRuntimeDeps).not.toHaveBeenCalled();
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: false, manga: true, torch: false, ffmpeg: false, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: false, manga: true, torch: false, ffmpeg: false, pdfium: false, device: "cpu" });
   });
 
   it("the QA sentence embeddings row is off by default and downloads only when turned on", async () => {
@@ -154,7 +160,7 @@ describe("DependencyWelcome", () => {
     fireEvent.click(screen.getByText("Continue"));
     await waitFor(() => expect(api.downloadRuntimeDeps).toHaveBeenCalledWith(["minilm_onnx", "minilm_vocab"]));
     expect(api.downloadRuntimeDeps).toHaveBeenCalledTimes(1);
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: true, manga: false, torch: false, ffmpeg: false, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: true, manga: false, torch: false, ffmpeg: false, pdfium: false, device: "cpu" });
   });
 
   it("PyTorch on downloads the CPU build by default", async () => {
@@ -179,7 +185,7 @@ describe("DependencyWelcome", () => {
     expect(api.downloadTorch).toHaveBeenCalledWith("gpu");
     expect(api.setComputeDevice).toHaveBeenCalledWith("gpu");
     expect(calls.indexOf("compute:gpu")).toBeLessThan(calls.indexOf("manga"));
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: true, torch: true, ffmpeg: false, device: "gpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: true, torch: true, ffmpeg: false, pdfium: false, device: "gpu" });
   });
 
   it("Skip downloads nothing and remembers the answer", async () => {
@@ -192,8 +198,9 @@ describe("DependencyWelcome", () => {
     expect(api.downloadMangaDeps).not.toHaveBeenCalled();
     expect(api.downloadTorch).not.toHaveBeenCalled();
     expect(api.downloadFfmpeg).not.toHaveBeenCalled();
+    expect(api.downloadPdfium).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, manga: false, torch: false, ffmpeg: false, skipped: true });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: false, manga: false, torch: false, ffmpeg: false, pdfium: false, skipped: true });
   });
 
   it("ffmpeg is off by default, shows its size and downloads only when turned on", async () => {
@@ -206,7 +213,7 @@ describe("DependencyWelcome", () => {
     await waitFor(() => expect((screen.getByText("Continue") as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByText("Continue"));
     await waitFor(() => expect(api.downloadFfmpeg).toHaveBeenCalledTimes(1));
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, manga: false, torch: false, ffmpeg: true, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: false, torch: false, ffmpeg: true, pdfium: false, device: "cpu" });
   });
 
   it("ffmpeg without a build for this system is shown disabled with the reason", async () => {
@@ -217,5 +224,19 @@ describe("DependencyWelcome", () => {
     const sw = await screen.findByRole("switch", { name: "ffmpeg" });
     await waitFor(() => expect(sw.hasAttribute("disabled") || sw.getAttribute("aria-disabled") === "true").toBe(true));
     expect(screen.getByText("No ffmpeg build is offered for windows aarch64.")).toBeTruthy();
+  });
+
+  it("offers the PDF page renderer off by default and downloads it when turned on", async () => {
+    const { api } = fakeApi(false);
+    render(<DependencyWelcome />);
+    const pdfSwitch = await screen.findByRole("switch", { name: "PDF page renderer" });
+    expect(pdfSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText("3.9 MB")).toBeTruthy();
+    fireEvent.click(pdfSwitch);
+    await waitFor(() => expect((screen.getByText("Continue") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByText("Continue"));
+    await waitFor(() => expect(api.downloadPdfium).toHaveBeenCalledTimes(1));
+    expect(api.downloadTorch).not.toHaveBeenCalled();
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: false, torch: false, ffmpeg: false, pdfium: true, device: "cpu" });
   });
 });

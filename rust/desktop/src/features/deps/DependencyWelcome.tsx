@@ -1,8 +1,8 @@
 // Dependency welcome screen: every optional download the app can fetch at runtime, with its size and a
 // toggle. Shown once on first run (the answer is kept in the engine's data folder, deps/welcome.json)
 // and from Settings > Optional downloads later. Continue downloads what is on, in the background; Skip
-// downloads nothing. Engine: runtime_deps.rs (data files, PyTorch, the CPU / GPU choice) and the Manga
-// tab's own /api/manga/deps.
+// downloads nothing. Engine: runtime_deps.rs (data files, PyTorch, the PDF page renderer, the CPU / GPU
+// choice) and the Manga tab's own /api/manga/deps.
 //
 // The QA sentence embeddings row (off by default) is the silent truncation check's all-MiniLM-L6-v2
 // model (runtime_data.rs group "qa_embedding"); it is only ever downloaded from here.
@@ -31,8 +31,8 @@ export function formatSize(bytes: number): string {
   return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
 }
 
-type Choice = { tokenizer: boolean; embedding: boolean; manga: boolean; torch: boolean; ffmpeg: boolean };
-const DEFAULTS: Choice = { tokenizer: true, embedding: false, manga: false, torch: false, ffmpeg: false };
+type Choice = { tokenizer: boolean; embedding: boolean; manga: boolean; torch: boolean; ffmpeg: boolean; pdfium: boolean };
+const DEFAULTS: Choice = { tokenizer: true, embedding: false, manga: false, torch: false, ffmpeg: false, pdfium: false };
 
 function Row({ title, size, note, checked, onChange, disabled, status, pct, children }: {
   title: string; size: string; note: string; checked: boolean; onChange: (v: boolean) => void;
@@ -160,7 +160,15 @@ export function DependencyWelcome() {
   const fp = ffmpeg?.progress;
   const ffmpegRunning = !!fp?.running;
 
-  const running = tokRunning || emb.running || mangaRunning || torchRunning || ffmpegRunning;
+  // The PDF page renderer (PDFium): scanned PDFs and the "Page Images" PDF render mode.
+  const pdfium = data?.pdfium;
+  const pdfiumSupported = !!pdfium?.supported;
+  const pdfiumInstalled = !!pdfium?.installed;
+  const pp = pdfium?.progress;
+  const pdfiumRunning = !!pp?.running;
+
+
+  const running = tokRunning || emb.running || mangaRunning || torchRunning || ffmpegRunning || pdfiumRunning;
   useEffect(() => {
     if (!open || !started || !running) return;
     const t = setInterval(() => { void load().catch(() => undefined); }, 700);
@@ -181,7 +189,7 @@ export function DependencyWelcome() {
   };
 
   const skip = async () => {
-    await persist({ tokenizer: false, embedding: false, manga: false, torch: false, ffmpeg: false, skipped: true });
+    await persist({ tokenizer: false, embedding: false, manga: false, torch: false, ffmpeg: false, pdfium: false, skipped: true });
     close();
   };
 
@@ -209,6 +217,10 @@ export function DependencyWelcome() {
         setData(await api.downloadFfmpeg());
         any = true;
       }
+      if (choice.pdfium && pdfiumSupported && !pdfiumInstalled) {
+        setData(await api.downloadPdfium());
+        any = true;
+      }
       if (choice.manga && !mangaInstalled && mangaSupported) {
         setManga(await api.downloadMangaDeps());
         any = true;
@@ -231,6 +243,7 @@ export function DependencyWelcome() {
     : started && fp && !fp.running && fp.error ? `Failed: ${fp.error}`
     : started && fp?.running && fp.phase && fp.phase !== "downloading" ? `${fp.phase[0].toUpperCase()}${fp.phase.slice(1)}...`
     : undefined;
+  const pdfiumPct = progressPct(pp, started, pdfiumInstalled);
 
   const tokStatus = tok.status;
   const mangaStatus = !mangaSupported
@@ -246,6 +259,13 @@ export function DependencyWelcome() {
       : started && tp && !tp.running && tp.error ? `Failed: ${tp.error}`
       : started && tp?.running && tp.phase && tp.phase !== "downloading" ? `${tp.phase[0].toUpperCase()}${tp.phase.slice(1)}...`
       : undefined;
+
+  const pdfiumStatus = pdfium && !pdfium.supported
+    ? pdfium.note
+    : pdfiumInstalled ? "Installed"
+    : started && pp && !pp.running && pp.error ? `Failed: ${pp.error}`
+    : started && pp?.running && pp.phase && pp.phase !== "downloading" ? `${pp.phase[0].toUpperCase()}${pp.phase.slice(1)}...`
+    : undefined;
 
   const deviceOptions: Array<{ value: ComputeDevice; label: string }> = [{ value: "cpu", label: "CPU" }];
   if (gpuKind === "cuda") deviceOptions.push({ value: "gpu", label: "GPU (CUDA)" });
@@ -340,6 +360,16 @@ export function DependencyWelcome() {
             status={ffmpegStatus}
             pct={ffmpegPct}
           />
+          <Row
+            title="PDF page renderer"
+            size={pdfiumInstalled || !pdfium?.supported ? "" : formatSize(pdfium.size)}
+            note={pdfium?.note ?? "Draws PDF pages as images (PDFium): scanned PDFs and the Page Images PDF render mode."}
+            checked={pdfiumInstalled || choice.pdfium}
+            disabled={pdfiumInstalled || !pdfiumSupported || started}
+            onChange={(v) => setChoice((c) => ({ ...c, pdfium: v }))}
+            status={pdfiumStatus}
+            pct={pdfiumPct}
+          />
         </ul>
 
         {data && <p className="mt-1 break-all text-[11px] text-muted">Saved in {data.deps_dir}</p>}
@@ -357,6 +387,7 @@ export function DependencyWelcome() {
                     if (mangaRunning) void api.cancelMangaDeps();
                     if (torchRunning) void api.cancelTorch();
                     if (ffmpegRunning) void api.cancelFfmpeg();
+                    if (pdfiumRunning) void api.cancelPdfium();
                   }}
                   className="rounded-[7px] border border-hairline bg-card px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover"
                 >

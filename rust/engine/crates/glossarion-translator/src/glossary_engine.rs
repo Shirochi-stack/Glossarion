@@ -25,6 +25,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+/// The source text glossary extraction reads for a chapter: in the Vision OCR output mode the
+/// chapter's OCR source (`_load_glossary_chapters_from_ocr_source`), else the chapter itself.
+fn glossary_source_html(config: &ConfigStore, book: &BookRecord, source_epub: &Path, ch: &ChapterProgress) -> String {
+    crate::vision_prepass::read_ocr_chapter(config, Path::new(&book.output_folder), ch.spine_index)
+        .unwrap_or_else(|| read_source_html(source_epub, &ch.source_href).unwrap_or_default())
+}
+
 fn read_source_html(source_path: &Path, source_href: &str) -> Result<String> {
     let direct = Path::new(source_href);
     if direct.is_file() {
@@ -1064,7 +1071,7 @@ where
     let merged_groups: Vec<(usize, Vec<&ChapterProgress>, Option<String>)> = if use_smart_filter {
         let mut kept: Vec<&ChapterProgress> = Vec::new();
         for ch in &pending_chapters {
-            let html = read_source_html(source_epub, &ch.source_href).unwrap_or_default();
+            let html = glossary_source_html(config, book, source_epub, ch);
             let plain = strip_html_to_text(&html);
             if plain.trim().is_empty()
                 || (skip_title_header_only && crate::glossary_settings::is_title_header_only(&html))
@@ -1270,7 +1277,7 @@ where
                 let mut combined_html = String::new();
                 let mut chapter_texts: Vec<(&ChapterProgress, String)> = Vec::new();
                 for ch in &batch {
-                    let html = read_source_html(source_epub, &ch.source_href).unwrap_or_default();
+                    let html = glossary_source_html(config, book, source_epub, ch);
                     let plain = strip_html_to_text(&html);
                     // "Skip title/header-only chapters": no request for a chapter whose only text is
                     // its <title> / headings

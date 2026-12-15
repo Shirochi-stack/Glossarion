@@ -14,7 +14,7 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db};
-use glossarion_core::epub::{compute_content_hash, read_epub_chapter_html, read_epub_entry_bytes};
+use glossarion_core::epub::{compute_content_hash, read_epub_chapter_html};
 use glossarion_core::glossary::GlossaryStore;
 use glossarion_core::progress::{compute_budget_fingerprint, wrap_chunk_html, ProgressStore};
 use glossarion_providers::{
@@ -146,6 +146,17 @@ fn extract_live_heading(html: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// MD / TXT sidecars of one saved chapter ("Output MD" / "Output TXT": `output_md`, `output_txt`).
+fn write_chapter_sidecars(cfg: &ConfigStore, output_folder: &str, output_file: &str, html: &str) {
+    let do_md = cfg.get_bool_any(&["output_md"], false);
+    let do_txt = cfg.get_bool_any(&["output_txt"], false);
+    if do_md || do_txt {
+        if let Err(e) = glossarion_core::sidecar::write_sidecars(Path::new(output_folder), output_file, html, do_md, do_txt) {
+            tracing::warn!("MD/TXT sidecars of {output_file} failed: {e}");
+        }
+    }
 }
 
 fn read_chapter_source(source_path: &Path, source_href: &str) -> Result<String> {
@@ -868,6 +879,36 @@ impl JobEngine {
         let (_, all_chapters) = self.progress.list_chapters(book_id)?;
         let chapter_range_raw = self.config.get_str("chapter_range").unwrap_or_default();
         let chapter_range_filter = parse_chapter_range(&chapter_range_raw);
+
+        // Phase 0.5: Vision OCR source prepass (Vision OCR output mode): the chapters' images are read
+        // once into the OCR source that glossary extraction, translation and QA use
+        if crate::vision_prepass::prepass_enabled(&self.config) && !cancel.is_cancelled() && !soft_stop.load(Ordering::SeqCst) {
+            let mut prepass_chapters = all_chapters.clone();
+            if let Some(ref ranges) = chapter_range_filter {
+                let numbers = book_chapter_numbers(&self.config, &book, &all_chapters);
+                prepass_chapters.retain(|c| numbers.in_ranges(c, ranges));
+            }
+            if let Some(ref keys) = options.chapter_keys {
+                if !keys.is_empty() {
+                    prepass_chapters.retain(|c| keys.iter().any(|k| k == &c.key));
+                }
+            }
+            self.update_job_phase(job_id, "Vision OCR source prepass");
+            self.run_vision_ocr_source_prepass(job_id, &book, &prepass_chapters, cancel).await;
+            // "OCR only (skip translation)": the prepass is the whole run
+            if self.config.get_bool_any(&["vision_ocr_skip_translation"], false) {
+                self.bus.log_stage(
+                    job_id,
+                    book_id,
+                    "translate",
+                    "info",
+                    "vision_ocr_only",
+                    "\u{1F4D6} Vision OCR only: the OCR source is ready; translation is skipped.".to_string(),
+                    None,
+                );
+                return Ok(());
+            }
+        }
 
         // Phase 1: Pre-Translation Auto-Glossary Extraction (minimal / balanced / full)
         let should_pre_extract = !translate_only
@@ -2082,7 +2123,7 @@ impl JobEngine {
                 if let Some(non_text_kind) = non_text {
                     let passthrough_html = if non_text_kind == "image_only" {
                         engine
-                            .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &raw_html, &cancel)
+                            .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &raw_html, Some(ch.spine_index.max(0) as usize + 1), &cancel)
                             .await
                             .0
                     } else {
@@ -2145,7 +2186,9 @@ impl JobEngine {
                         }
                     }
                     let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
-                    let _ = atomic_write(&out_path, &passthrough_html);
+                    if atomic_write(&out_path, &passthrough_html).is_ok() {
+                        write_chapter_sidecars(&engine.config, &book_clone.output_folder, &ch.output_file, &passthrough_html);
+                    }
                     let _ = engine.progress.mark_status(&book_id, &ch.key, "completed", "COPIED");
                     engine.bus.emit_chapter_updated(&job_id, &book_id, &ch.key, "completed", "", false, "COPIED", 1);
                     let kind_label = if non_text_kind == "image_only" {
@@ -2897,7 +2940,7 @@ impl JobEngine {
 
                     // Images inside the chapter (enable_image_translation)
                     let combined = engine
-                        .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &combined, &cancel)
+                        .translate_html_images(&job_id, &book_clone, &ch.source_href, &ch.title, &combined, Some(ch.spine_index.max(0) as usize + 1), &cancel)
                         .await
                         .0;
                     let out_path = Path::new(&book_clone.output_folder).join(&ch.output_file);
@@ -2922,6 +2965,11 @@ impl JobEngine {
                                     &page,
                                     &combined,
                                 );
+                            }
+                            // MD / TXT sidecars of every saved chapter, not of a truncated one
+                            // (`_write_html_md_txt_sidecars` after each successful save)
+                            if truncated_reason.is_none() {
+                                write_chapter_sidecars(&engine.config, &book_clone.output_folder, &ch.output_file, &combined);
                             }
                         }
                     }
@@ -4301,7 +4349,9 @@ impl JobEngine {
                     continue;
                 }
                 let translated_html = std::fs::read_to_string(&out_path).unwrap_or_default();
-                let source_html = read_chapter_source(source_epub, &ch.source_href).unwrap_or_default();
+                // Vision OCR output mode: the OCR source of the chapter (`_qa_vision_ocr_source_path`)
+                let source_html = crate::vision_prepass::read_ocr_chapter(&eng.config, out_dir, ch.spine_index)
+                    .unwrap_or_else(|| read_chapter_source(source_epub, &ch.source_href).unwrap_or_default());
                 scan_inputs.push(glossarion_qa::ChapterScanInput {
                     id: ch.key.clone(),
                     title: ch.title.clone(),
@@ -4910,10 +4960,24 @@ impl JobEngine {
                     cover_path: None,
                     source_epub: source_epub_opt,
                     custom_css_path: custom_css,
-                    extra_assets: crate::remote_images::referenced_remote_pngs(
-                        out_dir,
-                        compile_chapters.iter().map(|c| c.html.as_str()),
-                    ),
+                    extra_assets: {
+                        let mut assets = crate::remote_images::referenced_remote_pngs(
+                            out_dir,
+                            compile_chapters.iter().map(|c| c.html.as_str()),
+                        );
+                        // a PDF's page images (saved to <output>/images by the import)
+                        if ext == "pdf" {
+                            for p in crate::remote_images::referenced_output_images(
+                                out_dir,
+                                compile_chapters.iter().map(|c| c.html.as_str()),
+                            ) {
+                                if !assets.contains(&p) {
+                                    assets.push(p);
+                                }
+                            }
+                        }
+                        assets
+                    },
                     chapters: compile_chapters.clone(),
                     output_path: epub_out,
                     options: glossarion_core::epub_compiler::EpubBuildOptions::from_config(
@@ -6133,6 +6197,7 @@ impl JobEngine {
         chapter_href: &str,
         title: &str,
         html: &str,
+        chapter_num: Option<usize>,
         cancel: &CancellationToken,
     ) -> (String, usize) {
         let mut img_settings = crate::image_translate::ImageSettings::load(&self.config);
@@ -6161,12 +6226,14 @@ impl JobEngine {
             ram_gate: None,
         };
         let source = PathBuf::from(&book.source_path);
+        let out_dir = PathBuf::from(&book.output_folder);
         let href = chapter_href.to_string();
-        let read = move |src: &str| -> Option<Vec<u8>> {
-            let entry = crate::image_translate::resolve_epub_ref(&href, src)?;
-            read_epub_entry_bytes(&source, &entry).ok()
-        };
-        match crate::image_translate::translate_chapter_images(&env, &img_settings, html, title, read).await {
+        // EPUB images from the EPUB; a PDF's page images from the output folder's images/
+        let read = move |src: &str| -> Option<Vec<u8>> { crate::vision_prepass::read_book_image(&source, &out_dir, &href, src) };
+        if img_settings.vision_mode {
+            crate::image_translate::ensure_ocr_cache(Path::new(&book.output_folder), &img_settings);
+        }
+        match crate::image_translate::translate_chapter_images(&env, &img_settings, html, title, chapter_num, read).await {
             Ok((out, n)) => {
                 if n > 0 {
                     self.bus.log_stage(
@@ -6186,6 +6253,165 @@ impl JobEngine {
                 (html.to_string(), 0)
             }
         }
+    }
+
+    /// Vision OCR source prepass (`_run_vision_ocr_source_prepass`): OCR (no translation) of the images
+    /// of `chapters`, `chapter batch size` chapters at a time when Batch Translation is on. Writes each
+    /// chapter's text to `<output>/OCR/chapters/` and the OCR book (`<output>/OCR/<stem>_OCR.epub` or
+    /// `_OCR.pdf`); an OCR book newer than the source with every chapter's text is reused.
+    async fn run_vision_ocr_source_prepass(
+        &self,
+        job_id: &str,
+        book: &BookRecord,
+        chapters: &[glossarion_core::progress::ChapterProgress],
+        cancel: &CancellationToken,
+    ) {
+        use futures::StreamExt;
+        let out_dir = PathBuf::from(&book.output_folder);
+        let source = PathBuf::from(&book.source_path);
+        let ocr_book = crate::vision_prepass::ocr_source_path(&source, &out_dir);
+        let rule = crate::chapter_rules::SpecialFileRule::load(&self.config);
+        let selected: Vec<&glossarion_core::progress::ChapterProgress> = chapters
+            .iter()
+            .filter(|c| {
+                let href = c.source_href.split('#').next().unwrap_or("");
+                let base = href.rsplit(['/', '\\']).next().unwrap_or(href).to_ascii_lowercase();
+                !base.contains("cover") && !rule.skip_for_translation(href)
+            })
+            .collect();
+        let log = |level: &str, code: &str, msg: String| self.bus.log_stage(job_id, &book.id, "translate", level, code, msg, None);
+        log("info", "vision_ocr_prepass", format!("\u{1F4D6} Vision OCR Source Prepass: {} chapter(s)", selected.len()));
+        let all_saved = selected
+            .iter()
+            .all(|c| crate::vision_prepass::chapter_text_path(&out_dir, c.spine_index).is_file());
+        if let Some(p) = &ocr_book {
+            if all_saved && crate::vision_prepass::is_fresh(p, &source) {
+                log("info", "vision_ocr_prepass_reused", format!("\u{2705} Vision OCR source ready (reused): {}", p.display()));
+                return;
+            }
+        }
+
+        let mut img_settings = crate::image_translate::ImageSettings::load(&self.config);
+        img_settings.output_dir = Some(out_dir.clone());
+        crate::image_translate::ensure_ocr_cache(&out_dir, &img_settings);
+        let settings = crate::manga_settings::MangaSettings::load(&self.config);
+        let model_spec = self.config.get_str("model").unwrap_or_else(|| glossarion_core::taxonomy::DEFAULT_MODEL.into());
+        let rotators = build_context_rotators(&self.config, &self.providers, KeyContext::Translation, &model_spec);
+        let models = crate::manga_vision::MangaModels::default();
+        let env = crate::manga_pipeline::PageEnv {
+            config: &self.config,
+            providers: &self.providers,
+            rotators: &rotators,
+            bus: &self.bus,
+            cancel,
+            glossary: &self.glossary,
+            job_id,
+            book_id: &book.id,
+            model_spec: &model_spec,
+            data_dir: self.data_dir.as_path(),
+            models: &models,
+            settings: &settings,
+            ram_gate: None,
+        };
+        let workers = if self.config.get_bool_any(&["batch_translation", "enable_batch_translation"], true) {
+            self.config.get_u64_any(&["batch_size"], 5).clamp(1, 64) as usize
+        } else {
+            1
+        };
+        let total = selected.len();
+        let done = AtomicUsize::new(0);
+        let image_count = AtomicUsize::new(0);
+        let text_only = AtomicUsize::new(0);
+        let env_ref = &env;
+        let settings_ref = &img_settings;
+        let (source_ref, out_ref) = (&source, &out_dir);
+        let (done_ref, images_ref, text_only_ref) = (&done, &image_count, &text_only);
+        // owned chapters: a closure over borrowed ones is not Send for every lifetime inside tokio::spawn
+        let owned: Vec<glossarion_core::progress::ChapterProgress> = selected.iter().map(|c| (*c).clone()).collect();
+        let results: Vec<(i64, String, String, String)> = futures::stream::iter(owned)
+            .map(|ch| async move {
+            let html = read_chapter_source(source_ref, &ch.source_href).unwrap_or_default();
+            let own_text = glossarion_core::sidecar::html_to_markdown(&html);
+            let mut texts = Vec::new();
+            let sources = crate::image_translate::chapter_image_sources(&html, settings_ref.max_images);
+            for (idx, src) in &sources {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let Some(bytes) = crate::vision_prepass::read_book_image(source_ref, out_ref, &ch.source_href, src) else {
+                    continue;
+                };
+                let id = crate::image_translate::ocr_cache_id(ch.spine_index.max(0) as usize + 1, *idx, src);
+                match crate::image_translate::ocr_image_bytes(env_ref, settings_ref, &bytes, &format!("{}:{src}", ch.title), Some(&id)).await {
+                    Ok(Some(ocr)) => texts.push(ocr.text),
+                    Ok(None) => {}
+                    Err(e) => {
+                        if !cancel.is_cancelled() {
+                            self.bus.log_stage(job_id, &book.id, "translate", "warn", "vision_ocr_prepass_image", format!("\u{26A0}\u{FE0F} {}: OCR of {src} failed: {e}", ch.title), None);
+                        }
+                    }
+                }
+            }
+            if sources.is_empty() {
+                text_only_ref.fetch_add(1, Ordering::SeqCst);
+            }
+            images_ref.fetch_add(sources.len(), Ordering::SeqCst);
+            let n = done_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            self.update_job_progress(
+                job_id,
+                JobProgress {
+                    completed: n,
+                    total,
+                    failed: 0,
+                    percent: if total > 0 { ((n as f64 / total as f64) * 1000.0).round() / 10.0 } else { 0.0 },
+                    eta_seconds: None,
+                },
+            );
+            let combined = crate::vision_prepass::combined_chapter_text(&own_text, &texts);
+            (ch.spine_index, ch.source_href.clone(), ch.title.clone(), combined)
+        })
+        .buffered(workers)
+        .collect()
+        .await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        for (spine, _, title, text) in &results {
+            let path = crate::vision_prepass::chapter_text_path(&out_dir, *spine);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = atomic_write(&path, crate::vision_prepass::ocr_chapter_html(title, text));
+        }
+        let images = image_count.load(Ordering::SeqCst);
+        let text_chapters = text_only.load(Ordering::SeqCst);
+        let written = match &ocr_book {
+            Some(p) if p.extension().map(|e| e.eq_ignore_ascii_case("epub")).unwrap_or(false) => {
+                let texts: std::collections::HashMap<String, String> = results
+                    .iter()
+                    .map(|(_, href, _, text)| (href.split('#').next().unwrap_or("").to_string(), text.clone()))
+                    .collect();
+                crate::vision_prepass::write_ocr_epub(&source, p, &texts).map(|_| p.clone())
+            }
+            Some(p) => {
+                let pages: Vec<(String, String)> = results.iter().map(|(_, _, title, text)| (title.clone(), text.clone())).collect();
+                let opts = glossarion_core::pdf_writer::PdfOptions::from_config(&self.config, &book.author);
+                crate::vision_prepass::write_ocr_pdf(p, &book.title, &pages, &opts).map(|_| p.clone())
+            }
+            None => Ok(crate::vision_prepass::chapter_text_path(&out_dir, 0).parent().map(Path::to_path_buf).unwrap_or_default()),
+        };
+        match written {
+            Ok(p) => log(
+                "info",
+                "vision_ocr_prepass_done",
+                format!(
+                    "\u{2705} Vision OCR source ready: {} ({} chapter(s), {images} image(s), {text_chapters} text-only chapter(s))",
+                    p.display(),
+                    results.len()
+                ),
+            ),
+            Err(e) => log("warn", "vision_ocr_prepass_failed", format!("\u{26A0}\u{FE0F} Writing the Vision OCR source failed: {e}")),
+        };
     }
 
     /// Everything a manga run shares between pages: settings, the model, key rotators, the glossary book

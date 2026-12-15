@@ -18194,6 +18194,75 @@
               "secret": false,
               "lock_rule": null,
               "visible_rule": null
+            },
+            {
+              "key": "pdf_render_mode",
+              "label": "PDF Render Mode",
+              "tooltip": "Fast Semantic reads the text of the pages (their images follow each page's text). Page Images draws every page as an image with the PDF page renderer (PDFium, Settings > Optional downloads), for the Vision OCR output mode. Glossarion Rust has no layout renderer: Fast Layout, Legacy Layout, Fixed Layout and Legacy Semantic read the text like Fast Semantic.",
+              "type": "choice",
+              "widget": "choice",
+              "managed_by": "",
+              "default": "fast_semantic",
+              "choices": [
+                [
+                  "fast_semantic",
+                  "Fast Semantic"
+                ],
+                [
+                  "fast_layout",
+                  "Fast Layout"
+                ],
+                [
+                  "legacy_layout",
+                  "Legacy Layout"
+                ],
+                [
+                  "image",
+                  "Page Images"
+                ],
+                [
+                  "absolute",
+                  "Fixed Layout"
+                ],
+                [
+                  "semantic",
+                  "Legacy Semantic"
+                ]
+              ],
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "PDF Export",
+              "section": "other.processing.extraction",
+              "group": "Chapter Extraction Settings",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
+            },
+            {
+              "key": "pdf_extraction_workers",
+              "label": "Extraction Workers",
+              "tooltip": "Number of parallel PDF workers: the Rapid Workspace Compiler lays out this many shards of the book at once. Enter 1 through 12, or use Auto (half of the CPU cores).",
+              "type": "str",
+              "widget": "str",
+              "managed_by": "",
+              "default": "auto",
+              "choices": null,
+              "min": null,
+              "max": null,
+              "category": "output",
+              "subtab": "PDF Export",
+              "section": "other.processing.extraction",
+              "group": "Chapter Extraction Settings",
+              "sort_rank": 100,
+              "hidden": false,
+              "readonly": "",
+              "secret": false,
+              "lock_rule": null,
+              "visible_rule": null
             }
           ]
         },
@@ -21984,75 +22053,6 @@
       "visible_rule": null
     },
     {
-      "key": "pdf_render_mode",
-      "label": "PDF Render Mode",
-      "tooltip": "",
-      "type": "choice",
-      "widget": "choice",
-      "managed_by": "",
-      "default": "fast_semantic",
-      "choices": [
-        [
-          "fast_semantic",
-          "Fast Semantic"
-        ],
-        [
-          "fast_layout",
-          "Fast Layout"
-        ],
-        [
-          "legacy_layout",
-          "Legacy Layout"
-        ],
-        [
-          "image",
-          "Page Images"
-        ],
-        [
-          "absolute",
-          "Fixed Layout"
-        ],
-        [
-          "semantic",
-          "Legacy Semantic"
-        ]
-      ],
-      "min": null,
-      "max": null,
-      "category": "output",
-      "subtab": "PDF Export",
-      "section": "other.processing.extraction",
-      "group": "Chapter Extraction Settings",
-      "sort_rank": 100,
-      "hidden": true,
-      "readonly": "PySide6's layout, image and absolute modes redraw the source PDF pages with PyMuPDF; Glossarion Rust has no PDF page renderer, its PDF writer always builds the semantic (fast_semantic) PDF",
-      "secret": false,
-      "lock_rule": null,
-      "visible_rule": null
-    },
-    {
-      "key": "pdf_extraction_workers",
-      "label": "Extraction Workers",
-      "tooltip": "Number of parallel PDF page-range workers. Enter 1 through 12, or use Auto.",
-      "type": "str",
-      "widget": "str",
-      "managed_by": "",
-      "default": "auto",
-      "choices": null,
-      "min": null,
-      "max": null,
-      "category": "output",
-      "subtab": "PDF Export",
-      "section": "other.processing.extraction",
-      "group": "Chapter Extraction Settings",
-      "sort_rank": 100,
-      "hidden": true,
-      "readonly": "PySide6 splits page ranges across PyMuPDF worker processes; Glossarion Rust reads a PDF with pdf-extract, which decodes the whole document in one pass (in its own worker process), so there are no page ranges to spread",
-      "secret": false,
-      "lock_rule": null,
-      "visible_rule": null
-    },
-    {
       "key": "pdf_async_page_threshold",
       "label": "Async Page Threshold",
       "tooltip": "",
@@ -22069,7 +22069,7 @@
       "group": "Chapter Extraction Settings",
       "sort_rank": 100,
       "hidden": true,
-      "readonly": "The page count at which PySide6 moves PyMuPDF extraction to a process pool; Glossarion Rust always reads PDFs in a separate worker process, whatever the size",
+      "readonly": "The page count at which PySide6 moves PyMuPDF extraction to a process pool; Glossarion Rust always reads PDFs (text, images and drawn pages) in a separate worker process, whatever the size",
       "secret": false,
       "lock_rule": null,
       "visible_rule": null

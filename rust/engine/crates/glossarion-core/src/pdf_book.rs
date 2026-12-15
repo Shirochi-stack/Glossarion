@@ -29,6 +29,56 @@ pub struct PdfBook {
     /// Text of every page (index 0 = page 1).
     pub pages: Vec<String>,
     pub outline: Vec<OutlineEntry>,
+    /// The image files (inside the images folder) of every page: its embedded images
+    /// (`page_<p>_img_<i>.<ext>`), or the whole page drawn as one image (`page_<p>.png`). Empty
+    /// when the import saved no images.
+    pub images: Vec<Vec<String>>,
+    /// What the import could not do (pages without a readable image, a missing page renderer...).
+    pub notes: Vec<String>,
+}
+
+/// How a PDF is read (Glossarion's PDF extraction settings).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PdfImportOptions {
+    /// Save the images of the pages here (`<output folder>/images`), as `pdf_extractor.py` does.
+    #[serde(default)]
+    pub images_dir: Option<PathBuf>,
+    /// `pdf_render_mode`: `image` draws every page as one image ("Page Images"); the other modes read
+    /// the text (with the images placed after each page's text).
+    #[serde(default)]
+    pub render_mode: String,
+    /// The PDFium library (optional download) that draws pages as images.
+    #[serde(default)]
+    pub renderer: Option<PathBuf>,
+    /// Pixels per PDF point of a drawn page.
+    #[serde(default)]
+    pub render_scale: f32,
+}
+
+/// `_pdf_has_meaningful_text` in `pdf_extractor.py`: under 100 characters of text on the first 12
+/// pages means a scanned (image-only) PDF.
+pub fn has_meaningful_text(pages: &[String]) -> bool {
+    pages
+        .iter()
+        .take(12)
+        .map(|p| p.chars().filter(|c| !c.is_whitespace()).count())
+        .sum::<usize>()
+        >= 100
+}
+
+/// A page drawn as one image (`page_<n>.png`), not an image embedded in the page.
+fn is_page_render(file: &str) -> bool {
+    file.starts_with("page_") && !file.contains("_img_")
+}
+
+/// The markup of one page image, as `pdf_extractor.py` writes it: a whole page drawn as an image
+/// ("Page Images" mode, scanned pages) or a graphic placed after the page's text.
+fn page_image_html(page: usize, file: &str) -> String {
+    if is_page_render(file) {
+        format!("<div class=\"pdf-page image\" id=\"page-{page}\"><img src=\"images/{file}\" alt=\"Page {page}\"/></div>\n")
+    } else {
+        format!("<figure class=\"pdf-image\"><img src=\"images/{file}\" alt=\"PDF graphic\" loading=\"lazy\"/></figure>\n")
+    }
 }
 
 /// One chapter of the imported book.
@@ -162,7 +212,9 @@ pub fn build_section_plan(entries: &[OutlineEntry], total_pages: usize) -> Vec<P
 }
 
 /// Chapters of the book: bookmark sections when `use_toc_sections` and the PDF has an outline,
-/// otherwise one chapter per page. Pages without text are left out.
+/// otherwise one chapter per page. Each page's images follow its text; a chapter of images only (a
+/// scanned page) has no heading, so translation treats it as an image page. Pages without text or
+/// images are left out.
 pub fn book_to_chapters(book: &PdfBook, use_toc_sections: bool) -> Vec<PdfChapterHtml> {
     let total = book.pages.len();
     let mut plan = if use_toc_sections {
@@ -182,22 +234,29 @@ pub fn book_to_chapters(book: &PdfBook, use_toc_sections: bool) -> Vec<PdfChapte
     }
     let mut out = Vec::new();
     for s in plan {
-        let mut html = format!("<h1>{}</h1>\n", html_escape(&s.title));
-        let mut any = false;
+        let mut body = String::new();
+        let mut any_text = false;
+        let mut any_image = false;
         for n in s.start_page..=s.end_page.min(total) {
             for p in page_paragraphs(&book.pages[n - 1]) {
-                any = true;
-                html.push_str("<p>");
-                html.push_str(&html_escape(&p));
-                html.push_str("</p>\n");
+                any_text = true;
+                body.push_str("<p>");
+                body.push_str(&html_escape(&p));
+                body.push_str("</p>\n");
+            }
+            for file in book.images.get(n - 1).map(|v| v.as_slice()).unwrap_or(&[]) {
+                any_image = true;
+                body.push_str(&page_image_html(n, file));
             }
         }
-        if any {
-            out.push(PdfChapterHtml {
-                title: s.title,
-                html,
-            });
-        }
+        let html = if any_text {
+            format!("<h1>{}</h1>\n{body}", html_escape(&s.title))
+        } else if any_image {
+            body
+        } else {
+            continue;
+        };
+        out.push(PdfChapterHtml { title: s.title, html });
     }
     out
 }
@@ -413,20 +472,96 @@ fn extract_pages(bytes: &[u8], doc: Option<&Document>) -> Result<Vec<String>> {
     })
 }
 
-fn read_pdf_bytes(bytes: &[u8]) -> Result<PdfBook> {
+/// The message for pages that need the page renderer when it is not installed.
+pub const RENDERER_MISSING: &str =
+    "install the PDF page renderer (PDFium) under Settings \u{2192} Optional downloads to read them";
+
+fn read_pdf_bytes(bytes: &[u8], opts: &PdfImportOptions) -> Result<PdfBook> {
     let doc = guarded("Reading the PDF structure", || Document::load_mem(bytes)).ok().and_then(|r| r.ok());
     if let Some(d) = &doc {
         if d.is_encrypted() {
             bail!("The PDF is encrypted");
         }
     }
-    let pages = extract_pages(bytes, doc.as_ref())?;
+    let mut pages = match extract_pages(bytes, doc.as_ref()) {
+        Ok(p) => p,
+        // a scanned PDF the text extractors reject can still be read page by page as images
+        Err(e) if opts.images_dir.is_some() => match &doc {
+            Some(d) => {
+                tracing::warn!("PDF text extraction failed ({e}); reading the pages as images");
+                vec![String::new(); d.get_pages().len()]
+            }
+            None => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
     // Bookmarks are optional: a broken outline only loses the chapter grouping.
     let outline = doc
         .as_ref()
         .map(|d| guarded("Reading the PDF bookmarks", || read_outline(d)).unwrap_or_default())
         .unwrap_or_default();
-    Ok(PdfBook { pages, outline })
+    let mut images: Vec<Vec<String>> = Vec::new();
+    let mut notes = Vec::new();
+    if let Some(dir) = &opts.images_dir {
+        let render_all = opts.render_mode.trim().eq_ignore_ascii_case("image");
+        let renderer = opts.renderer.as_ref().filter(|p| p.is_file());
+        let mut undecodable: Vec<usize> = Vec::new();
+        if !(render_all && renderer.is_some()) {
+            if let Some(d) = &doc {
+                match guarded("Reading the PDF images", || crate::pdf_images::extract_images(d, dir)) {
+                    Ok(Ok(found)) => {
+                        images = found.files;
+                        undecodable = found.undecodable;
+                    }
+                    Ok(Err(e)) => notes.push(format!("The images of the PDF could not be saved: {e}")),
+                    Err(e) => notes.push(e.to_string()),
+                }
+            }
+        }
+        images.resize(pages.len(), Vec::new());
+        // `prepare_pdf_images_for_vision_ocr`: a PDF without meaningful text whose pages are not all
+        // readable images is drawn page by page; "Page Images" draws every page
+        let scanned = !has_meaningful_text(&pages);
+        let unreadable: Vec<usize> = (1..=pages.len())
+            .filter(|n| images[n - 1].is_empty() || undecodable.contains(n))
+            .collect();
+        let need_render = render_all || (scanned && !unreadable.is_empty());
+        if need_render {
+            match renderer {
+                Some(lib) => {
+                    let scale = if opts.render_scale > 0.0 { opts.render_scale } else { crate::pdf_render::DEFAULT_RENDER_SCALE };
+                    match crate::pdf_render::render_pages(lib, bytes, scale, dir) {
+                        Ok(rendered) => {
+                            for (i, name) in rendered.into_iter().enumerate() {
+                                if !name.is_empty() && i < images.len() {
+                                    images[i] = vec![name];
+                                    // the page image holds the page's text too
+                                    pages[i].clear();
+                                }
+                            }
+                        }
+                        Err(e) => notes.push(format!("The PDF pages could not be drawn as images: {e}")),
+                    }
+                }
+                None if render_all => notes.push(format!(
+                    "\"Page Images\" mode draws the PDF pages as images; {RENDERER_MISSING}. The text was imported instead."
+                )),
+                None => {
+                    let shown: Vec<String> = unreadable.iter().take(12).map(|n| n.to_string()).collect();
+                    let more = if unreadable.len() > 12 { ", ..." } else { "" };
+                    notes.push(format!(
+                        "This PDF is scanned and {} page(s) have no image this import can read (page {}{more}); {RENDERER_MISSING}.",
+                        unreadable.len(),
+                        shown.join(", ")
+                    ));
+                }
+            }
+        }
+        if images.iter().all(|v| v.is_empty()) {
+            images.clear();
+        }
+    }
+    Ok(PdfBook { pages, outline, images, notes })
 }
 
 /// Stack of the thread that parses a PDF: pdf-extract and lopdf recurse into nested objects, and a
@@ -434,11 +569,11 @@ fn read_pdf_bytes(bytes: &[u8]) -> Result<PdfBook> {
 const PDF_THREAD_STACK: usize = 64 * 1024 * 1024;
 
 /// Parse PDF bytes on a thread with a large stack; panics become errors where they unwind.
-fn read_on_thread(bytes: Vec<u8>) -> Result<PdfBook> {
+fn read_on_thread(bytes: Vec<u8>, opts: PdfImportOptions) -> Result<PdfBook> {
     let worker = std::thread::Builder::new()
         .name("pdf-import".into())
         .stack_size(PDF_THREAD_STACK)
-        .spawn(move || read_pdf_bytes(&bytes))?;
+        .spawn(move || read_pdf_bytes(&bytes, &opts))?;
     worker
         .join()
         .map_err(|_| anyhow!("the PDF reader stopped unexpectedly"))
@@ -446,7 +581,7 @@ fn read_on_thread(bytes: Vec<u8>) -> Result<PdfBook> {
 }
 
 /// The argument that makes the app's own executable a one-shot PDF reader:
-/// `<exe> --glossarion-pdf-worker <file>` prints the book as JSON on stdout and exits.
+/// `<exe> --glossarion-pdf-worker <file> [<options JSON>]` prints the book as JSON on stdout and exits.
 pub const PDF_WORKER_ARG: &str = "--glossarion-pdf-worker";
 
 /// Set by [`run_pdf_worker_if_requested`]: PDF imports go through a worker process.
@@ -462,9 +597,13 @@ static USE_WORKER: AtomicBool = AtomicBool::new(false);
 /// a message while the app keeps running.
 pub fn run_pdf_worker_if_requested() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if args.len() == 3 && args[1] == PDF_WORKER_ARG {
+    if (args.len() == 3 || args.len() == 4) && args[1] == PDF_WORKER_ARG {
         let path = PathBuf::from(&args[2]);
-        let result = std::fs::read(&path).map_err(anyhow::Error::from).and_then(read_on_thread);
+        let opts: PdfImportOptions = args
+            .get(3)
+            .and_then(|a| serde_json::from_str(&a.to_string_lossy()).ok())
+            .unwrap_or_default();
+        let result = std::fs::read(&path).map_err(anyhow::Error::from).and_then(|b| read_on_thread(b, opts));
         let out = worker_output(result);
         let mut stdout = std::io::stdout().lock();
         let _ = stdout.write_all(out.as_bytes());
@@ -481,14 +620,24 @@ struct WorkerReply {
     #[serde(default)]
     outline: Vec<OutlineEntry>,
     #[serde(default)]
+    images: Vec<Vec<String>>,
+    #[serde(default)]
+    notes: Vec<String>,
+    #[serde(default)]
     error: Option<String>,
 }
 
 /// What a worker prints for a result.
 fn worker_output(result: Result<PdfBook>) -> String {
     let reply = match result {
-        Ok(book) => WorkerReply { pages: book.pages, outline: book.outline, error: None },
-        Err(e) => WorkerReply { pages: Vec::new(), outline: Vec::new(), error: Some(e.to_string()) },
+        Ok(book) => WorkerReply { pages: book.pages, outline: book.outline, images: book.images, notes: book.notes, error: None },
+        Err(e) => WorkerReply {
+            pages: Vec::new(),
+            outline: Vec::new(),
+            images: Vec::new(),
+            notes: Vec::new(),
+            error: Some(e.to_string()),
+        },
     };
     serde_json::to_string(&reply).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
 }
@@ -503,15 +652,17 @@ fn parse_worker_reply(success: bool, status: &str, stdout: &[u8]) -> Result<PdfB
     if let Some(e) = reply.error {
         bail!("{e}");
     }
-    Ok(PdfBook { pages: reply.pages, outline: reply.outline })
+    Ok(PdfBook { pages: reply.pages, outline: reply.outline, images: reply.images, notes: reply.notes })
 }
 
-fn read_in_worker(path: &Path) -> Result<PdfBook> {
+fn read_in_worker(path: &Path, opts: &PdfImportOptions) -> Result<PdfBook> {
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg(PDF_WORKER_ARG)
-        .arg(path)
-        .stdin(std::process::Stdio::null())
+    cmd.arg(PDF_WORKER_ARG).arg(path);
+    if *opts != PdfImportOptions::default() {
+        cmd.arg(serde_json::to_string(opts)?);
+    }
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
@@ -533,11 +684,18 @@ fn read_in_worker(path: &Path) -> Result<PdfBook> {
 /// the app down: in the desktop app the parsers run in a worker process (see
 /// [`run_pdf_worker_if_requested`]); elsewhere on their own thread, where their panics become errors.
 pub fn read_pdf(path: &Path) -> Result<PdfBook> {
+    read_pdf_with(path, &PdfImportOptions::default())
+}
+
+/// [`read_pdf`] that also saves the page images (and draws pages with the page renderer) as
+/// `opts` asks.
+pub fn read_pdf_with(path: &Path, opts: &PdfImportOptions) -> Result<PdfBook> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let result = if USE_WORKER.load(Ordering::SeqCst) {
-        read_in_worker(path)
+        read_in_worker(path, opts)
     } else {
-        std::fs::read(path).map_err(anyhow::Error::from).and_then(read_on_thread)
+        let o = opts.clone();
+        std::fs::read(path).map_err(anyhow::Error::from).and_then(|b| read_on_thread(b, o))
     };
     result.map_err(|e| anyhow!("Could not import {name}: {e}. The file may be damaged or not a text PDF."))
 }
@@ -652,11 +810,21 @@ mod tests {
 
     #[test]
     fn a_worker_reply_round_trips_and_a_dead_worker_is_an_error() {
-        let book = PdfBook { pages: vec!["Hello".into(), "".into()], outline: vec![e(1, "Part", 2)] };
+        let book = PdfBook {
+            pages: vec!["Hello".into(), "".into()],
+            outline: vec![e(1, "Part", 2)],
+            images: vec![vec![], vec!["page_2_img_1.jpg".into()]],
+            notes: vec!["note".into()],
+        };
         let out = worker_output(Ok(book));
         let back = parse_worker_reply(true, "exit code: 0", out.as_bytes()).unwrap();
         assert_eq!(back.pages, vec!["Hello".to_string(), String::new()]);
         assert_eq!(back.outline, vec![e(1, "Part", 2)]);
+        assert_eq!(back.images[1], vec!["page_2_img_1.jpg".to_string()]);
+        assert_eq!(back.notes, vec!["note".to_string()]);
+        // a reply of an older worker (no images) still reads
+        let old = parse_worker_reply(true, "exit code: 0", br#"{"pages":["x"],"outline":[]}"#).unwrap();
+        assert!(old.images.is_empty());
 
         let out = worker_output(Err(anyhow!("The PDF is encrypted")));
         assert_eq!(parse_worker_reply(true, "exit code: 0", out.as_bytes()).err().unwrap().to_string(), "The PDF is encrypted");
@@ -685,10 +853,68 @@ mod tests {
         let book = PdfBook {
             pages: vec!["Hello there.".into(), "   ".into(), "Third page.".into()],
             outline: vec![],
+            images: vec![],
+            notes: vec![],
         };
         let ch = book_to_chapters(&book, true);
         assert_eq!(ch.len(), 2);
         assert_eq!(ch[0].title, "Page 1");
         assert!(ch[1].html.contains("<p>Third page.</p>"));
+    }
+
+    #[test]
+    fn images_follow_the_page_text_and_scanned_pages_are_image_chapters() {
+        let book = PdfBook {
+            pages: vec!["Some text.".into(), String::new(), String::new()],
+            outline: vec![],
+            images: vec![vec!["page_1_img_1.jpg".into()], vec!["page_2.png".into()], vec![]],
+            notes: vec![],
+        };
+        let ch = book_to_chapters(&book, true);
+        assert_eq!(ch.len(), 2);
+        assert!(ch[0].html.starts_with("<h1>Page 1</h1>"));
+        let text_at = ch[0].html.find("<p>Some text.</p>").unwrap();
+        let fig_at = ch[0].html.find("<img src=\"images/page_1_img_1.jpg\" alt=\"PDF graphic\"").unwrap();
+        assert!(text_at < fig_at);
+        // no heading: the chapter is an image page
+        assert_eq!(
+            ch[1].html,
+            "<div class=\"pdf-page image\" id=\"page-2\"><img src=\"images/page_2.png\" alt=\"Page 2\"/></div>\n"
+        );
+        assert!(!has_meaningful_text(&book.pages));
+        assert!(has_meaningful_text(&["x".repeat(100)]));
+    }
+
+    #[test]
+    fn a_scanned_pdf_imports_its_page_images_and_says_what_needs_the_renderer() {
+        use crate::pdf_images::tests::{gray_image, pdf_with_images};
+        use lopdf::dictionary;
+        let tmp = tempfile::tempdir().unwrap();
+        let jbig2 = lopdf::Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 8, "Height" => 8,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1, "Filter" => "JBIG2Decode",
+            },
+            vec![0u8; 16],
+        );
+        let mut doc = pdf_with_images(vec![vec![gray_image(2, 1, vec![0, 255])], vec![jbig2]]);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let pdf = tmp.path().join("scan.pdf");
+        std::fs::write(&pdf, &bytes).unwrap();
+        let images_dir = tmp.path().join("out").join("images");
+        let opts = PdfImportOptions { images_dir: Some(images_dir.clone()), ..Default::default() };
+        let book = read_pdf_with(&pdf, &opts).unwrap();
+        assert_eq!(book.images.len(), 2);
+        assert_eq!(book.images[0], vec!["page_1_img_1.png".to_string()]);
+        assert!(images_dir.join("page_1_img_1.png").is_file());
+        assert!(book.notes.iter().any(|n| n.contains("PDFium") && n.contains("page 2")), "{:?}", book.notes);
+        let ch = book_to_chapters(&book, true);
+        assert_eq!(ch.len(), 1);
+        assert!(ch[0].html.contains("images/page_1_img_1.png"));
+        assert!(!ch[0].html.contains("<h1>"));
+        // without an images folder nothing is saved and nothing is said
+        let plain = read_pdf(&pdf).unwrap();
+        assert!(plain.images.is_empty() && plain.notes.is_empty());
     }
 }

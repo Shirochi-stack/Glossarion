@@ -1998,14 +1998,33 @@ async fn import_library(
             }
             let use_sections = st.config.get_bool_any(&["pdf_use_toc_sections"], true);
             let pdf_path = p.to_path_buf();
+            let out_folder = extras::output_folder_for(&st, p);
+            // the page images go to <output>/images (pdf_extractor.py); scanned pages and "Page
+            // Images" mode are drawn with PDFium when it is installed (Optional downloads)
+            let import_opts = glossarion_core::pdf_book::PdfImportOptions {
+                images_dir: Some(out_folder.join("images")),
+                render_mode: st.config.get_str("pdf_render_mode").unwrap_or_default(),
+                renderer: glossarion_translator::pdfium_deps::library_path(&st.paths.data_dir),
+                render_scale: glossarion_core::pdf_render::DEFAULT_RENDER_SCALE,
+            };
             let extracted = tokio::task::spawn_blocking(move || {
-                glossarion_core::book_formats::pdf_chapters(&pdf_path, use_sections)
+                glossarion_core::book_formats::pdf_chapters_with(&pdf_path, use_sections, &import_opts)
             })
             .await;
             match extracted {
-                Ok(Ok(chs)) => {
+                Ok(Ok((chs, notes))) => {
                     let book_id = Uuid::new_v4().to_string();
-                    let out_folder = extras::output_folder_for(&st, p);
+                    for note in &notes {
+                        st.bus.log_stage(
+                            "system",
+                            &book_id,
+                            "import",
+                            "warn",
+                            "pdf_import_note",
+                            format!("\u{26A0}\u{FE0F} {}: {note}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                            None,
+                        );
+                    }
                     let src_cache_dir = out_folder.join(".source_chapters");
                     let _ = std::fs::create_dir_all(&src_cache_dir);
                     let title = p
