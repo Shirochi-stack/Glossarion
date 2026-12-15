@@ -348,6 +348,21 @@ pub fn ensure_ort(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Tests that run real models: load the ONNX Runtime library at `lib` (CPU only), as [`ensure_ort`]
+/// does for the downloaded one.
+#[cfg(test)]
+pub(crate) fn load_ort_library_for_tests(lib: &Path) -> Result<()> {
+    let mut loaded = ORT_LOADED.lock().map_err(|_| anyhow!("ONNX Runtime loader poisoned"))?;
+    if loaded.is_some() {
+        return Ok(());
+    }
+    ort::init_from(lib.to_string_lossy().into_owned())
+        .commit()
+        .map_err(|e| anyhow!("ONNX Runtime at {} could not start: {e}", lib.display()))?;
+    *loaded = Some(LoadedOrt { library: lib.to_path_buf(), provider: None });
+    Ok(())
+}
+
 /// A session for a local model file, on the GPU provider when the loaded build and the choice ask
 /// for it. When the GPU provider fails (no NVIDIA driver, CUDA / cuDNN missing, an operator CoreML
 /// refuses) the session is built again on the CPU and the log says why.

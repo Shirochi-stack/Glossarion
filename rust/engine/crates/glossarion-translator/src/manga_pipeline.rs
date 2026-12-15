@@ -348,8 +348,26 @@ pub fn encode_image(img: &RgbImage, format: &str, s: &MangaSettings) -> Result<(
     }
 }
 
+/// An image sent to a model, encoded as PySide6 encodes its request images
+/// (`_get_image_request_quality_config` and the OCR crop / page encoders): JPEG at quality 1-95,
+/// optimized and progressive; lossy WEBP at `webp_quality`; PNG otherwise.
+pub fn encode_request_image(img: &RgbImage, format: &str, s: &MangaSettings) -> Result<(Vec<u8>, &'static str)> {
+    use glossarion_core::image_codec as codec;
+    match format.to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => {
+            let dynamic = image::DynamicImage::ImageRgb8(img.clone());
+            Ok((codec::encode_jpeg(&dynamic, s.jpeg_quality.clamp(1, 95), true)?, "image/jpeg"))
+        }
+        "webp" => {
+            let dynamic = image::DynamicImage::ImageRgb8(img.clone());
+            Ok((codec::encode_webp(&dynamic, Some(s.webp_quality.clamp(1, 100) as f32), false)?, "image/webp"))
+        }
+        _ => encode_image(img, "png", s),
+    }
+}
+
 pub fn attachment(img: &RgbImage, format: &str, s: &MangaSettings) -> Result<ImageAttachment> {
-    let (bytes, mime) = encode_image(img, format, s)?;
+    let (bytes, mime) = encode_request_image(img, format, s)?;
     Ok(ImageAttachment {
         mime: mime.to_string(),
         data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -1652,6 +1670,30 @@ mod tests {
         assert_eq!(encode_image(&img, "png", &s).unwrap().1, "image/png");
         assert_eq!(encode_image(&img, "jpeg", &s).unwrap().1, "image/jpeg");
         assert_eq!(encode_image(&img, "webp", &s).unwrap().1, "image/webp");
+    }
+
+    #[test]
+    fn request_images_use_pyside6_quality_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap();
+        let mut s = MangaSettings::load(&ConfigStore::new(db));
+        let img = RgbImage::from_fn(32, 24, |x, y| Rgb([(x * 7) as u8, (y * 9) as u8, ((x + y) * 3) as u8]));
+        let dynamic = image::DynamicImage::ImageRgb8(img.clone());
+        // JPEG quality is capped at 95 and the file is progressive (`max(1, min(95, q))`)
+        s.jpeg_quality = 100;
+        let (jpeg, mime) = encode_request_image(&img, "jpg", &s).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(jpeg, glossarion_core::image_codec::encode_jpeg(&dynamic, 95, true).unwrap());
+        // WEBP is lossy at webp_quality (Pillow's `save(format='WEBP', quality=q)`), not lossless
+        s.webp_quality = 60;
+        let (webp, mime) = encode_request_image(&img, "webp", &s).unwrap();
+        assert_eq!(mime, "image/webp");
+        assert_eq!(&webp[12..16], b"VP8 ");
+        assert_eq!(encode_request_image(&img, "png", &s).unwrap().1, "image/png");
+        // the attachment sent to the model carries those bytes
+        let att = attachment(&img, "jpeg", &s).unwrap();
+        assert_eq!(att.mime, "image/jpeg");
+        assert_eq!(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, att.data_b64).unwrap(), jpeg);
     }
 
     #[test]

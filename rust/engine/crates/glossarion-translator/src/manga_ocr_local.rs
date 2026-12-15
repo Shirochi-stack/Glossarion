@@ -1033,6 +1033,32 @@ impl RapidOcr {
 mod tests {
     use super::*;
 
+    /// The real Hayai OCR v2.5 files on a real crop (`tests/fixtures/hayai_crop.png`, 768x128, so
+    /// NaFlex keeps its size and no resize filter is involved), with the decoder's first step fed the
+    /// empty `[24, 1, 2, 0, 64]` past-key-value tensor. PySide6's `hayai_ocr.HayaiOCR.generate_scored`
+    /// on the same image and files gives the ids `[6158, 10088, 261, 2673]` ("こんにちは世界") with
+    /// confidence 0.98768. CI's "Hayai OCR on a real crop" step downloads ONNX Runtime and the
+    /// pinned model files (size + SHA-256 checked) for this test only; nothing is packaged.
+    #[test]
+    #[ignore = "needs GLOSSARION_TEST_ORT_LIB and GLOSSARION_TEST_MANGA_MODELS (CI downloads them)"]
+    fn hayai_reads_a_real_crop_like_pyside6() {
+        let lib = std::env::var("GLOSSARION_TEST_ORT_LIB").expect("GLOSSARION_TEST_ORT_LIB");
+        let models = PathBuf::from(std::env::var("GLOSSARION_TEST_MANGA_MODELS").expect("GLOSSARION_TEST_MANGA_MODELS"));
+        crate::manga_deps::load_ort_library_for_tests(Path::new(&lib)).unwrap();
+        let spec = crate::manga::model_spec("hayai_ocr").unwrap();
+        let file = |i: usize| models.join(spec.files[i].filename);
+        let ocr = HayaiOcr::load(&file(0), &file(1), &file(2)).unwrap();
+        let crop = image::load_from_memory(include_bytes!("../tests/fixtures/hayai_crop.png"))
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(naflex_size(crop.height() as usize, crop.width() as usize, DEFAULT_MAX_PATCHES), (128, 768));
+        let (ids, confidence) = ocr.generate_scored(&crop).unwrap();
+        assert_eq!(ids, vec![6158, 10088, 261, 2673]);
+        assert!((confidence - 0.98768).abs() < 0.005, "confidence {confidence}");
+        assert_eq!(ocr.tokenizer.decode(&ids).trim(), "こんにちは世界");
+        assert_eq!(ocr.recognize(&crop).unwrap(), "こんにちは世界");
+    }
+
     #[test]
     fn naflex_size_matches_python() {
         // expected values from src/hayai_ocr.py's naflex_size (max_patches 384)
