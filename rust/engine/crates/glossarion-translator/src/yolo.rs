@@ -473,7 +473,7 @@ mod tests {
     }
 
     /// The pinned exports' ultralytics predictions on assets/site/shots/manga-before.webp (conf 0.3,
-    /// iou 0.45, max_det 100; yolov8-torchscript-manifest.json of the torch-runner-v1 release).
+    /// iou 0.45, max_det 100; yolov8-torchscript-manifest.json of the torch-runner-v1 release in Shirochi-stack/Glossarion-models).
     const REFERENCE: &[(&str, &[[f32; 5]])] = &[
         (
             "yolo_speech",

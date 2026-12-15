@@ -108,7 +108,7 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
         description: "YOLOv8m speech bubble detector (text bubbles and free text). Runs on the PyTorch download.",
         files: &[ModelFile {
             filename: "comic-speech-bubble-detector.torchscript",
-            url: "https://github.com/Shirochi-stack/Glossarion/releases/download/torch-runner-v1/comic-speech-bubble-detector.torchscript",
+            url: "https://github.com/Shirochi-stack/Glossarion-models/releases/download/torch-runner-v1/comic-speech-bubble-detector.torchscript",
             size: 103_904_774,
             sha256: "51694ae5316478832806efe046bf671d9c308fd09054b1730a1b099f5aff1af1",
         }],
@@ -121,7 +121,7 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
         description: "YOLOv8m comic text segmenter (its boxes; PySide6 does not use its masks). Runs on the PyTorch download.",
         files: &[ModelFile {
             filename: "comic-text-segmenter.torchscript",
-            url: "https://github.com/Shirochi-stack/Glossarion/releases/download/torch-runner-v1/comic-text-segmenter.torchscript",
+            url: "https://github.com/Shirochi-stack/Glossarion-models/releases/download/torch-runner-v1/comic-text-segmenter.torchscript",
             size: 109_488_300,
             sha256: "c6ded14c8733ba1bdda6cf38f82252d118b6af0370722929324b2bde98cc195e",
         }],
@@ -134,7 +134,7 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
         description: "YOLOv8s manga text detector (balloons, boxes, text outside balloons). Runs on the PyTorch download.",
         files: &[ModelFile {
             filename: "manga-text-detector.torchscript",
-            url: "https://github.com/Shirochi-stack/Glossarion/releases/download/torch-runner-v1/manga-text-detector.torchscript",
+            url: "https://github.com/Shirochi-stack/Glossarion-models/releases/download/torch-runner-v1/manga-text-detector.torchscript",
             size: 44_948_918,
             sha256: "ea1094f4969910b6aaaf8bd5610d8eca557aef4bb87857a542661d893edeacf0",
         }],
