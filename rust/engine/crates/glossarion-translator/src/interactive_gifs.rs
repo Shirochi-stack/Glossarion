@@ -405,7 +405,9 @@ pub fn chapter_videos_on_disk(output_dir: &Path, position: usize) -> Vec<String>
                 && k.bytes().all(|b| b.is_ascii_digit())
                 && !ext.is_empty()
                 && ext.bytes().all(|b| b.is_ascii_alphanumeric());
-            (ok && num.parse::<usize>().ok()? == position).then(|| (k.parse().unwrap_or(0), name))
+            let k: u64 = k.parse().unwrap_or(0);
+            let hit = ok && num.parse::<usize>().ok()? == position;
+            hit.then_some((k, name.clone()))
         })
         .collect();
     found.sort();

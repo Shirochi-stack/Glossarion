@@ -414,7 +414,7 @@ pub fn probe(bin: &Path, video: &Path, cancel: Option<&CancellationToken>) -> Re
 }
 
 /// `_read_frames`' picking: every frame whose index `n` is the first at or after a multiple of
-x
+/// `step` (a small tolerance keeps float steps like 2.5 from skipping a frame).
 pub fn select_filter(step: f64) -> String {
     let step = if step.is_finite() && step >= 1.0 { step } else { 1.0 };
     format!("select=lt(mod(n+0.000001\\,{step})\\,1)")
