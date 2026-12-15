@@ -449,7 +449,9 @@ mod tests {
     #[test]
     fn language_codes_follow_google_translate_language_code() {
         assert_eq!(google_translate_language_code("Chinese (Simplified)", "en"), "zh-CN");
-        assert_eq!(google_translate_language_code("Chinese（Traditional）", "en"), "zh-TW");
+        // No space before the parenthesis, so no table name matches (Python answers "en" too).
+        assert_eq!(google_translate_language_code("Chinese（Traditional）", "en"), "en");
+        assert_eq!(google_translate_language_code("Chinese (Traditional)", "en"), "zh-TW");
         assert_eq!(google_translate_language_code("zh_hant", "en"), "zh-TW");
         assert_eq!(google_translate_language_code("Vietnamese", "en"), "vi");
         assert_eq!(google_translate_language_code("pt_br", "en"), "pt-BR");
