@@ -3,6 +3,7 @@ pub mod adapter_apis;
 pub mod adapter_authchatgpt;
 pub mod adapter_authds;
 pub mod adapter_antigravity;
+pub mod antigravity_patches;
 pub mod adapter_authcd;
 pub mod adapter_autharena;
 pub mod adapter_authgem_vertex;

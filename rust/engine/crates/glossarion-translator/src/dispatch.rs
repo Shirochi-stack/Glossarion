@@ -271,6 +271,10 @@ pub fn provider_settings_from_config(
         "google_vision_credentials",
         "vertex_ai_location",
         "replicate_api_key",
+        // Google Translate (Free and Cloud) translate into PySide6's OUTPUT_LANGUAGE, then
+        // GLOSSARY_TARGET_LANGUAGE.
+        "output_language",
+        "glossary_target_language",
     ] {
         if let Some(v) = cfg.get_str(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             out.insert(key.to_string(), v);

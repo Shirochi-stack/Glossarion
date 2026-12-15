@@ -39,30 +39,227 @@ pub(crate) fn target_language(system_prompt: &str) -> &str {
     }
 }
 
-pub fn google_language_code(language: &str) -> String {
-    let normalized = language.trim().to_ascii_lowercase().replace('_', "-");
-    match normalized.as_str() {
-        "english" => "en".into(),
-        "spanish" => "es".into(),
-        "french" => "fr".into(),
-        "german" => "de".into(),
-        "italian" => "it".into(),
-        "portuguese" => "pt".into(),
-        "russian" => "ru".into(),
-        "arabic" => "ar".into(),
-        "hindi" => "hi".into(),
-        "japanese" => "ja".into(),
-        "korean" => "ko".into(),
-        "chinese" | "chinese simplified" | "simplified chinese" => "zh-CN".into(),
-        "chinese traditional" | "traditional chinese" => "zh-TW".into(),
-        code if (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphabetic()) => {
-            code.to_string()
-        }
-        code if code.len() == 5 && code.as_bytes()[2] == b'-' => {
-            format!("{}-{}", &code[..2], code[3..].to_ascii_uppercase())
-        }
-        _ => "en".into(),
+/// `google_free_translate.GOOGLE_TRANSLATE_LANGUAGE_CODES`.
+const GOOGLE_TRANSLATE_LANGUAGE_CODES: &[(&str, &str)] = &[
+    ("english", "en"),
+    ("spanish", "es"),
+    ("french", "fr"),
+    ("german", "de"),
+    ("italian", "it"),
+    ("portuguese", "pt"),
+    ("russian", "ru"),
+    ("arabic", "ar"),
+    ("hindi", "hi"),
+    ("chinese", "zh-CN"),
+    ("chinese simplified", "zh-CN"),
+    ("chinese (simplified)", "zh-CN"),
+    ("simplified chinese", "zh-CN"),
+    ("chinese traditional", "zh-TW"),
+    ("chinese (traditional)", "zh-TW"),
+    ("traditional chinese", "zh-TW"),
+    ("japanese", "ja"),
+    ("korean", "ko"),
+    ("turkish", "tr"),
+    ("vietnamese", "vi"),
+    ("auto", "auto"),
+];
+
+/// `google_free_translate.GOOGLE_TRANSLATE_CODE_ALIASES`.
+const GOOGLE_TRANSLATE_CODE_ALIASES: &[(&str, &str)] = &[
+    ("zh", "zh-CN"),
+    ("zh-cn", "zh-CN"),
+    ("zh-hans", "zh-CN"),
+    ("zh-tw", "zh-TW"),
+    ("zh-hant", "zh-TW"),
+];
+
+/// Port of `google_free_translate.google_translate_language_code(language, default)`: GUI
+/// display names ("Chinese (Simplified)") or language codes ("zh_tw") to a Google code.
+pub fn google_translate_language_code(language: &str, default: &str) -> String {
+    let value = language.trim();
+    if value.is_empty() {
+        return default.to_string();
     }
+    let normalized = value
+        .to_lowercase()
+        .replace('_', "-")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let normalized_name = normalized
+        .replace('（', "(")
+        .replace('）', ")")
+        .replace('-', " ");
+    if let Some((_, code)) = GOOGLE_TRANSLATE_LANGUAGE_CODES
+        .iter()
+        .find(|(name, _)| *name == normalized_name)
+    {
+        return (*code).to_string();
+    }
+    let normalized_code = normalized.replace(' ', "-");
+    if let Some((_, code)) = GOOGLE_TRANSLATE_CODE_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == normalized_code)
+    {
+        return (*code).to_string();
+    }
+    let chars: Vec<char> = normalized_code.chars().collect();
+    if (2..=3).contains(&chars.len()) && chars.iter().all(|c| c.is_alphabetic()) {
+        return normalized_code;
+    }
+    if chars.len() == 5 && chars[2] == '-' {
+        let lang: String = chars[..2].iter().collect();
+        let region: String = chars[3..].iter().collect();
+        if lang.chars().all(char::is_alphabetic) && region.chars().all(char::is_alphabetic) {
+            return format!("{lang}-{}", region.to_uppercase());
+        }
+    }
+    default.to_string()
+}
+
+/// Google code for a language name or code, English when it is not recognised.
+pub fn google_language_code(language: &str) -> String {
+    google_translate_language_code(language, "en")
+}
+
+/// The language Google Translate Free translates into: PySide6 reads the GUI's output language
+/// (`OUTPUT_LANGUAGE`), then the glossary target language (`GLOSSARY_TARGET_LANGUAGE`), then
+/// English (`unified_api_client._send_google_translate_free`).
+pub fn free_output_language(req: &CompletionRequest) -> String {
+    let output = req.setting("output_language", "OUTPUT_LANGUAGE", "");
+    if !output.is_empty() {
+        return output;
+    }
+    req.setting("glossary_target_language", "GLOSSARY_TARGET_LANGUAGE", "English")
+}
+
+/// The paid Google Cloud Translate target: `_send_google_translate` looks the lower-cased
+/// `OUTPUT_LANGUAGE` up in its own `google_lang_map`, English when it is not there.
+pub fn cloud_translate_target(req: &CompletionRequest) -> &'static str {
+    let name = req.setting("output_language", "OUTPUT_LANGUAGE", "English").to_lowercase();
+    match name.as_str() {
+        "english" => "en",
+        "spanish" => "es",
+        "french" => "fr",
+        "german" => "de",
+        "italian" => "it",
+        "portuguese" => "pt",
+        "russian" => "ru",
+        "arabic" => "ar",
+        "hindi" => "hi",
+        "chinese (simplified)" | "chinese" => "zh-CN",
+        "chinese (traditional)" => "zh-TW",
+        "japanese" => "ja",
+        "korean" => "ko",
+        "turkish" => "tr",
+        "vietnamese" => "vi",
+        _ => "en",
+    }
+}
+
+/// `_send_google_translate`'s inline `fix_google_translate_html` (Glossarion has no
+/// `translate_output_fix` module, so this fallback is what always runs): when Google put the
+/// whole chapter into one header tag, split "Number. Title Name was ..." into the header and
+/// `<p>` paragraphs.
+pub fn fix_google_translate_html(html_content: &str) -> String {
+    if html_content.is_empty() {
+        return html_content.to_string();
+    }
+    let stripped = html_content.trim();
+    // `^<(h[1-6])>(.*?)</\1>$` over the stripped text.
+    let bytes = stripped.as_bytes();
+    let single_header = bytes.len() >= 9
+        && bytes[0] == b'<'
+        && bytes[1] == b'h'
+        && (b'1'..=b'6').contains(&bytes[2])
+        && bytes[3] == b'>'
+        && stripped.ends_with(&format!("</h{}>", bytes[2] as char));
+    if single_header {
+        let tag = &stripped[1..3];
+        let content = stripped[4..stripped.len() - 5].trim();
+        static CHAPTER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let chapter = CHAPTER.get_or_init(|| {
+            regex::Regex::new(
+                r"(?s)^(\d+\.\s+[^A-Z]*[A-Z][^A-Z]*?)\s+([A-Z][a-z]+\s+(?:was|were|had|did|is|are)\s+.*)$",
+            )
+            .unwrap()
+        });
+        if let Some(caps) = chapter.captures(content) {
+            let title = caps[1].trim();
+            let body = caps[2].trim();
+            static PARAGRAPHS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let split = PARAGRAPHS.get_or_init(|| regex::Regex::new(r"\n\s*\n").unwrap());
+            let formatted: Vec<String> = split
+                .split(body)
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| format!("<p>{}</p>", p.trim()))
+                .collect();
+            return format!("<{tag}>{title}</{tag}>\n\n{}", formatted.join("\n\n"));
+        }
+    }
+    html_content.to_string()
+}
+
+/// `re.split(r'(?<=[.!?])\s+(?=[A-Z])', text)`: split at whitespace between a sentence end and
+/// a capital letter.
+fn split_sentences(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() && i > 0 && matches!(chars[i - 1], '.' | '!' | '?') {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && chars[j].is_ascii_uppercase() {
+                out.push(std::mem::take(&mut current));
+                i = j;
+                continue;
+            }
+        }
+        current.push(chars[i]);
+        i += 1;
+    }
+    out.push(current);
+    out
+}
+
+/// `_send_google_translate`'s Markdown repair for `format_='text'` results: Google drops the
+/// line breaks of a Markdown chapter, so "#6. Title Name was ..." becomes the header line, a
+/// blank line and one paragraph per sentence.
+pub fn fix_google_translate_markdown(translated: &str) -> String {
+    static MARKDOWN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static TITLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let markdown =
+        MARKDOWN.get_or_init(|| regex::Regex::new(r"(?s)^(#{1,6}[^\n]*?)([A-Z][^#]+)$").unwrap());
+    let title = TITLE.get_or_init(|| {
+        regex::Regex::new(r"(?s)^(.*?)([A-Z][a-z]+\s+(?:was|were|had|did|is|are)\s+.*)$").unwrap()
+    });
+    let Some(caps) = markdown.captures(translated.trim()) else {
+        return translated.to_string();
+    };
+    let header_part = caps[1].trim();
+    let content_part = caps[2].trim();
+    if let Some(tc) = title.captures(content_part) {
+        let title_end = tc[1].trim();
+        let content_start = tc[2].trim();
+        let formatted = split_sentences(content_start).join("\n\n");
+        return format!("{header_part} {title_end}\n\n{formatted}");
+    }
+    let words: Vec<&str> = content_part.split_whitespace().collect();
+    if words.len() > 3 {
+        for i in 2..std::cmp::min(6, words.len() - 2) {
+            if words[i].chars().next().is_some_and(char::is_uppercase) {
+                let title_words = words[..i].join(" ");
+                let content_words = words[i..].join(" ");
+                let formatted = split_sentences(&content_words).join("\n\n");
+                return format!("{header_part} {title_words}\n\n{formatted}");
+            }
+        }
+    }
+    translated.to_string()
 }
 
 pub(crate) fn first_user_message(messages: &[ChatMessage]) -> Option<&str> {
@@ -131,7 +328,12 @@ impl GoogleTranslateFreeAdapter {
             });
         }
 
-        let target = google_language_code(target_language(&req.system_prompt));
+        // PySide6 takes the target from the output language setting, never from the prompt, and
+        // names the source when the first 100 characters are Korean, Japanese or Chinese.
+        let target = google_language_code(&free_output_language(&req));
+        let source = crate::adapter_apis::detect_source_script(text)
+            .map(|code| google_translate_language_code(code, code))
+            .unwrap_or_else(|| "auto".to_string());
         let endpoint = req
             .base_url_override
             .as_deref()
@@ -146,7 +348,7 @@ impl GoogleTranslateFreeAdapter {
             ))
             .query(&[
                 ("client", "gtx"),
-                ("sl", "auto"),
+                ("sl", source.as_str()),
                 ("tl", target.as_str()),
                 ("dt", "t"),
                 ("q", text),
@@ -234,6 +436,64 @@ mod tests {
         );
         assert_eq!(google_language_code("zh-tw"), "zh-TW");
         assert_eq!(google_language_code("unknown language"), "en");
+    }
+
+    fn req_with(settings: &[(&str, &str)]) -> CompletionRequest {
+        let mut req = CompletionRequest::default();
+        for (k, v) in settings {
+            req.provider_settings.insert(k.to_string(), v.to_string());
+        }
+        req
+    }
+
+    #[test]
+    fn language_codes_follow_google_translate_language_code() {
+        assert_eq!(google_translate_language_code("Chinese (Simplified)", "en"), "zh-CN");
+        assert_eq!(google_translate_language_code("Chinese（Traditional）", "en"), "zh-TW");
+        assert_eq!(google_translate_language_code("zh_hant", "en"), "zh-TW");
+        assert_eq!(google_translate_language_code("Vietnamese", "en"), "vi");
+        assert_eq!(google_translate_language_code("pt_br", "en"), "pt-BR");
+        assert_eq!(google_translate_language_code("  ", "en"), "en");
+        assert_eq!(google_translate_language_code("Klingon", "xx"), "xx");
+        assert_eq!(google_translate_language_code("zh", "zh"), "zh-CN");
+    }
+
+    #[test]
+    fn free_target_comes_from_the_output_language_setting() {
+        let req = req_with(&[("output_language", "Korean")]);
+        assert_eq!(google_language_code(&free_output_language(&req)), "ko");
+        let req = req_with(&[("glossary_target_language", "French")]);
+        assert_eq!(google_language_code(&free_output_language(&req)), "fr");
+        let mut req = req_with(&[("output_language", "Spanish")]);
+        req.system_prompt = "Translate into Japanese.".into();
+        assert_eq!(google_language_code(&free_output_language(&req)), "es");
+        assert_eq!(cloud_translate_target(&req_with(&[("output_language", "Chinese (Traditional)")])), "zh-TW");
+        assert_eq!(cloud_translate_target(&req_with(&[("output_language", "Danish")])), "en");
+    }
+
+    #[test]
+    fn fixes_a_chapter_wrapped_in_one_header() {
+        let html = "<h1>6. The duel Kim was tired.\n\nHe slept.</h1>";
+        assert_eq!(
+            fix_google_translate_html(html),
+            "<h1>6. The duel</h1>\n\n<p>Kim was tired.</p>\n\n<p>He slept.</p>"
+        );
+        // Python's pattern allows one capital in the title: two leave the text as it is.
+        let two_capitals = "<h1>6. The Duel Kim was tired.\n\nHe slept.</h1>";
+        assert_eq!(fix_google_translate_html(two_capitals), two_capitals);
+        let untouched = "<h1>Title</h1><p>Body</p>";
+        assert_eq!(fix_google_translate_html(untouched), untouched);
+        assert_eq!(fix_google_translate_html("<h2>No match here</h2>"), "<h2>No match here</h2>");
+    }
+
+    #[test]
+    fn fixes_markdown_that_lost_its_line_breaks() {
+        assert_eq!(
+            fix_google_translate_markdown("#6. The duel Kim was tired. He slept."),
+            "#6. The duel\n\nKim was tired.\n\nHe slept."
+        );
+        assert_eq!(fix_google_translate_markdown("plain text"), "plain text");
+        assert_eq!(split_sentences("A. B! c d? E"), vec!["A.", "B! c d?", "E"]);
     }
 
     #[test]

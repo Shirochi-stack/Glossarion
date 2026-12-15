@@ -1,18 +1,19 @@
 //! `autharena/`: arena.ai through the LMArenaBridge runtime.
 //!
-//! The Python route (`autharena_proxy.py`) downloads LMArenaBridge, runs it on localhost and
-//! relays its browser requests through an embedded Qt web view that carries the arena.ai login
-//! and reCAPTCHA tokens. The Rust app has no embedded web view, and the bridge's browser relay
-//! has not been ported, so this adapter registers the route (so `autharena/<model>` resolves,
-//! shows in the provider list and its model list is the Python default list) but answers
-//! requests with an explicit message instead of failing obscurely.
-
+//! The Python route (`autharena_proxy.py`) downloads LMArenaBridge (a ~5,000-line FastAPI server)
+//! into a uv-managed Python venv, loads it inside Glossarion's own Python worker with its browser
+//! factory swapped for `autharena_browser.py`, and relays that browser to a Qt WebEngine window
+//! which holds the arena.ai login and mints the reCAPTCHA tokens every request needs. The Rust app
+//! ships no Python worker files and no Qt WebEngine, and a headless Chrome is refused by Arena's
+//! reCAPTCHA scoring, so this route cannot work here. The adapter registers it (so
+//! `autharena/<model>` resolves and its default model list shows) and answers requests with that
+//! reason; the desktop keeps its sign-in buttons disabled with the same text.
 use crate::adapter::{CompletionRequest, CompletionResponse, ModelEntry, ModelProvider};
 use crate::manifest::ProviderManifest;
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 
-pub const UNSUPPORTED_MESSAGE: &str = "AuthArena (arena.ai) is not available in the Rust app yet: it needs LMArenaBridge plus an in-app browser relay for the arena.ai login. Use the Python app for this route, or the other signed-in routes (authgem, authgpt, authclaude, search/gemini).";
+pub const UNSUPPORTED_MESSAGE: &str = "AuthArena (arena.ai) is not available in the Rust app: it runs LMArenaBridge (a Python server) inside Glossarion's Python worker, with a Qt WebEngine browser that holds the arena.ai login and mints its reCAPTCHA tokens. The Rust app ships neither. Use the Python app for this route.";
 
 pub struct AuthArenaAdapter {
     pub manifest: ProviderManifest,
@@ -48,6 +49,6 @@ mod tests {
 
     #[test]
     fn requests_report_the_gap() {
-        assert!(UNSUPPORTED_MESSAGE.contains("not available in the Rust app yet"));
+        assert!(UNSUPPORTED_MESSAGE.contains("not available in the Rust app"));
     }
 }

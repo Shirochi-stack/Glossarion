@@ -7,7 +7,10 @@ use crate::adapter::{
     format_http_error, ChatMessage, CompletionRequest, CompletionResponse, ModelEntry,
     ModelProvider, OpenAiCompatibleAdapter, StreamCallback, StreamDelta,
 };
-use crate::adapter_google_translate_free::{first_user_message, google_language_code, target_language};
+use crate::adapter_google_translate_free::{
+    cloud_translate_target, first_user_message, fix_google_translate_html,
+    fix_google_translate_markdown, target_language,
+};
 use crate::manifest::{AdapterKind, ProviderManifest};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -737,8 +740,11 @@ impl ApiAdapter {
             .filter(|t| !t.is_empty())
             .ok_or_else(|| anyhow!("No text to translate found in messages"))?
             .to_string();
-        let target = google_language_code(target_language(&req.system_prompt));
-        let html = text.contains('<');
+        // `_send_google_translate`: the target comes from the output language setting; Markdown
+        // (text starting with '#') goes as plain text, other text with tags as HTML.
+        let target = cloud_translate_target(&req);
+        let is_markdown = text.trim().starts_with('#');
+        let html = !is_markdown && text.contains('<');
         let mut body = json!({
             "q": text,
             "target": target,
@@ -771,6 +777,22 @@ impl ApiAdapter {
             .to_string();
         if html {
             translated = unescape_html_entities(&translated);
+        }
+        // Literal escapes become real line breaks and tabs, then the structure repairs.
+        if translated.contains("\\n") {
+            translated = translated.replace("\\n", "\n");
+        }
+        if translated.contains("\\r") {
+            translated = translated.replace("\\r", "\r");
+        }
+        if translated.contains("\\t") {
+            translated = translated.replace("\\t", "\t");
+        }
+        if is_markdown {
+            translated = fix_google_translate_markdown(&translated);
+        }
+        if html {
+            translated = fix_google_translate_html(&translated);
         }
         let mut out = self.response(&req, translated, raw, t0);
         out.finish_reason = Some("complete".into());
