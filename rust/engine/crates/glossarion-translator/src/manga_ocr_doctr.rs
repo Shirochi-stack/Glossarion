@@ -546,11 +546,11 @@ mod tests {
     fn merge_strings_matches_the_doctr_examples() {
         let c = |s: &str| s.chars().collect::<Vec<_>>();
         let s = |v: Vec<char>| v.into_iter().collect::<String>();
-        // doctr 1.0 itself returns this (its docstring's "abcdefgh" predates the cropping of both ends)
+        // what doctr 1.0 returns (its docstring examples "abcdefgh" and "abcdefghijkl" are stale)
         assert_eq!(s(merge_strings(&c("abcd"), &c("cdefgh"), 0.5)), "abcefgh");
         assert_eq!(s(merge_strings(&c("abcdi"), &c("cdefgh"), 0.5)), "abcdefgh");
         let parts: Vec<String> = ["abc", "bcdef", "difghi", "aijkl"].iter().map(|p| p.to_string()).collect();
-        assert_eq!(merge_multi_strings(&parts, 0.5, 0.1), "abcdefghijkl");
+        assert_eq!(merge_multi_strings(&parts, 0.5, 0.1), "abcdefghiaijkl");
     }
 
     #[test]
