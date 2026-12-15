@@ -51,10 +51,10 @@ pub struct QaCheckSettings {
     pub truncation_cheap_threshold: f64,
     pub truncation_borderline_score: f64,
     pub truncation_length_threshold: f64,
-    /// `truncation_embed_threshold`: in PySide6 the sentence-embedding similarity under which a
-    /// borderline tail is flagged. It only applies when the sentence-transformers model (PyTorch) can
-    /// load; without it PySide6 takes the `cheap_only_fallback` branch (flagged under 0.5), which is
-    /// what [`silent_truncation_verdict`] always does: this build has no sentence-embedding model.
+    /// `truncation_embed_threshold`: the sentence-embedding similarity under which a borderline
+    /// tail is flagged (all-MiniLM-L6-v2, [`silent_truncation_verdict`]). Without the embedding
+    /// model PySide6 takes the `cheap_only_fallback` branch (flagged under 0.5), and so does Rust
+    /// until the model is downloaded.
     pub truncation_embed_threshold: f64,
     pub min_file_length: usize,
     pub min_text_length_for_spacing: usize,
@@ -1619,14 +1619,29 @@ pub fn silent_truncation_tails(source_html: &str, translated_html: &str, min_tai
     Some((build_tail(&raw, min_tail_chars), build_tail(&trans, min_tail_chars)))
 }
 
+/// The sentence-embedding comparison of a borderline silent truncation case.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TailEmbedding {
+    /// Cosine similarity of the two tails' sentence embeddings.
+    Similarity(f64),
+    /// No embedding model (PySide6's `ImportError` branch): the cheap score alone decides.
+    Unavailable,
+    /// The model is there but the comparison failed (PySide6's other exceptions): not flagged.
+    Failed(String),
+}
+
 /// The verdict of the silent truncation check for a back-translated source tail: `(flagged,
 /// score, details)`. A cheap score (text similarity, keyword overlap, length ratio) decides
-/// clear cases; borderline ones are judged as the Python scanner does without the
-/// sentence-transformer model (`cheap_only_fallback`: flagged under 0.5). PySide6 compares the
-/// tails' sentence embeddings with `truncation_embed_threshold` only when that PyTorch model loads;
-/// the Rust build has no embedding model, so the setting has no effect here (as in a PySide6 build
-/// without sentence-transformers).
-pub fn silent_truncation_verdict(raw_tail_translated: &str, trans_tail: &str, s: &QaCheckSettings) -> (bool, f64, String) {
+/// clear cases; a borderline one asks `embed` for the cosine similarity of the two tails' sentence
+/// embeddings (tags removed, as PySide6 encodes them) and is flagged under
+/// `truncation_embed_threshold`. Without the model it is judged by the cheap score alone
+/// (`cheap_only_fallback`: flagged under 0.5).
+pub fn silent_truncation_verdict(
+    raw_tail_translated: &str,
+    trans_tail: &str,
+    s: &QaCheckSettings,
+    embed: &mut dyn FnMut(&str, &str) -> TailEmbedding,
+) -> (bool, f64, String) {
     static TAG: OnceLock<Regex> = OnceLock::new();
     static KW: OnceLock<Regex> = OnceLock::new();
     let tag = TAG.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
@@ -1648,7 +1663,29 @@ pub fn silent_truncation_verdict(raw_tail_translated: &str, trans_tail: &str, s:
     if cheap < s.truncation_cheap_threshold && len_ratio < s.truncation_length_threshold {
         return (true, cheap, format!("cheap_fail (score={cheap:.2}, len_ratio={len_ratio:.2})"));
     }
-    (cheap < 0.5, cheap, format!("cheap_only_fallback (score={cheap:.2})"))
+    match embed(&raw, &tr) {
+        TailEmbedding::Similarity(sim) if sim < s.truncation_embed_threshold => {
+            (true, sim, format!("embed_fail (embed={sim:.2}, cheap={cheap:.2})"))
+        }
+        TailEmbedding::Similarity(sim) => (false, sim, format!("embed_pass (embed={sim:.2}, cheap={cheap:.2})")),
+        TailEmbedding::Unavailable => (cheap < 0.5, cheap, format!("cheap_only_fallback (score={cheap:.2})")),
+        TailEmbedding::Failed(e) => (false, cheap, format!("embed_error: {e}")),
+    }
+}
+
+/// `sklearn.metrics.pairwise.cosine_similarity` of two vectors (0 when either is all zeros).
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+    let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
+    for (x, y) in a.iter().zip(b) {
+        let (x, y) = (*x as f64, *y as f64);
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
 }
 
 // ---------------------------------------------------------------------------
@@ -2165,14 +2202,54 @@ mod tests {
         let s = settings();
         let (raw, tr) = silent_truncation_tails("<p>A</p><p>The end of the story.</p>", "<p>A</p><p>The end of the story.</p>", 10).unwrap();
         assert_eq!(raw, tr);
-        assert!(!silent_truncation_verdict(&raw, &tr, &s).0);
+        let mut none = |_: &str, _: &str| TailEmbedding::Unavailable;
+        assert!(!silent_truncation_verdict(&raw, &tr, &s, &mut none).0);
         let full = "The hero finally defeated the dragon and returned home to his family, where a feast awaited everyone.";
-        let (flag, _, details) = silent_truncation_verdict(full, "Hi", &s);
+        let (flag, _, details) = silent_truncation_verdict(full, "Hi", &s, &mut none);
         assert!(flag && details.starts_with("cheap_fail"), "{details}");
         let mut lax = settings();
         lax.truncation_cheap_threshold = 0.0;
         lax.truncation_borderline_score = 0.0;
-        assert!(!silent_truncation_verdict(full, "Hi", &lax).0);
+        assert!(!silent_truncation_verdict(full, "Hi", &lax, &mut none).0);
+    }
+
+    #[test]
+    fn borderline_tails_are_judged_by_the_embedding_threshold() {
+        let mut s = settings();
+        // every case borderline: never a cheap pass, never a cheap fail
+        s.truncation_borderline_score = 2.0;
+        s.truncation_cheap_threshold = 0.0;
+        s.truncation_embed_threshold = 0.30;
+        let raw = "<p>The hero finally went home.</p>";
+        let tr = "The hero went home at last, tired.";
+        let mut seen = Vec::new();
+        let mut sim = |a: &str, b: &str| {
+            seen.push((a.to_string(), b.to_string()));
+            TailEmbedding::Similarity(0.25)
+        };
+        let (flag, score, details) = silent_truncation_verdict(raw, tr, &s, &mut sim);
+        assert!(flag && details.starts_with("embed_fail (embed=0.25"), "{details}");
+        assert!((score - 0.25).abs() < 1e-9);
+        // the tails are compared without their tags
+        assert_eq!(seen, vec![("The hero finally went home.".to_string(), tr.to_string())]);
+        s.truncation_embed_threshold = 0.20;
+        let (flag, _, details) = silent_truncation_verdict(raw, tr, &s, &mut |_: &str, _: &str| TailEmbedding::Similarity(0.25));
+        assert!(!flag && details.starts_with("embed_pass"), "{details}");
+        // no model: the cheap score alone (flagged under 0.5)
+        let (_, cheap, details) = silent_truncation_verdict(raw, tr, &s, &mut |_: &str, _: &str| TailEmbedding::Unavailable);
+        assert!(details.starts_with("cheap_only_fallback"), "{details}");
+        // a failing model: not flagged
+        let (flag, score, details) =
+            silent_truncation_verdict(raw, tr, &s, &mut |_: &str, _: &str| TailEmbedding::Failed("boom".into()));
+        assert!(!flag && details == "embed_error: boom" && (score - cheap).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cosine_similarity_matches_sklearn() {
+        assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-9);
+        assert!(cosine_similarity(&[1.0, 0.0], &[0.0, 2.0]).abs() < 1e-9);
+        assert!((cosine_similarity(&[1.0, 2.0, 3.0], &[2.0, 4.0, 6.5]) - 0.999_282_6).abs() < 1e-6);
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
     }
 
     #[test]

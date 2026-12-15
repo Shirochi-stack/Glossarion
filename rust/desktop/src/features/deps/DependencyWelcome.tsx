@@ -4,6 +4,9 @@
 // downloads nothing. Engine: runtime_deps.rs (data files, PyTorch, the CPU / GPU choice) and the Manga
 // tab's own /api/manga/deps.
 //
+// The QA sentence embeddings row (off by default) is the silent truncation check's all-MiniLM-L6-v2
+// model (runtime_data.rs group "qa_embedding"); it is only ever downloaded from here.
+//
 // The PyTorch row (off by default) carries the CPU / GPU choice. The same choice picks the ONNX Runtime
 // build the Manga row downloads (CPU, CUDA on Windows / Linux x64, CoreML on macOS), so it is saved
 // (engine deps/compute.json) before the Manga download starts.
@@ -25,8 +28,8 @@ export function formatSize(bytes: number): string {
   return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
 }
 
-type Choice = { tokenizer: boolean; manga: boolean; torch: boolean };
-const DEFAULTS: Choice = { tokenizer: true, manga: false, torch: false };
+type Choice = { tokenizer: boolean; embedding: boolean; manga: boolean; torch: boolean };
+const DEFAULTS: Choice = { tokenizer: true, embedding: false, manga: false, torch: false };
 
 function Row({ title, size, note, checked, onChange, disabled, status, pct, children }: {
   title: string; size: string; note: string; checked: boolean; onChange: (v: boolean) => void;
@@ -51,6 +54,23 @@ function Row({ title, size, note, checked, onChange, disabled, status, pct, chil
       <Toggle checked={checked} onChange={onChange} disabled={disabled} label={title} />
     </li>
   );
+}
+
+type DataItem = RuntimeDepsStatus["items"][number];
+
+/// One welcome row made of the runtime data files of `group`.
+export function dataGroup(items: DataItem[], group: string, started: boolean) {
+  const list = items.filter((i) => i.group === group);
+  const missing = list.filter((i) => !i.installed);
+  const installed = list.length > 0 && missing.length === 0;
+  const bytes = list.reduce((n, i) => n + i.size, 0);
+  const missingBytes = missing.reduce((n, i) => n + i.size, 0);
+  const running = list.some((i) => i.progress.running);
+  const done = list.reduce((n, i) => n + (i.installed ? i.size : i.progress.done_bytes), 0);
+  const error = list.find((i) => !i.installed && !i.progress.running && i.progress.error)?.progress.error;
+  const pct = started && (running || done > 0) && !installed && bytes > 0 ? Math.min(100, Math.round((done / bytes) * 100)) : null;
+  const status = installed ? "Installed" : started && error ? `Failed: ${error}` : undefined;
+  return { list, missing, installed, missingBytes, running, pct, status };
 }
 
 function progressPct(p: { running: boolean; done_bytes: number; total_bytes: number } | undefined, started: boolean, installed: boolean) {
@@ -100,13 +120,11 @@ export function DependencyWelcome() {
       .catch((e) => setError(e instanceof Error ? e.message : String(e)));
   }, [open, load]);
 
-  const tokenizers = useMemo(() => (data?.items ?? []).filter((i) => i.group === "tokenizer"), [data]);
-  const tokMissing = tokenizers.filter((i) => !i.installed);
-  const tokInstalled = tokenizers.length > 0 && tokMissing.length === 0;
-  const tokBytes = tokenizers.reduce((n, i) => n + i.size, 0);
-  const tokRunning = tokenizers.some((i) => i.progress.running);
-  const tokDone = tokenizers.reduce((n, i) => n + (i.installed ? i.size : i.progress.done_bytes), 0);
-  const tokError = tokenizers.find((i) => !i.installed && !i.progress.running && i.progress.error)?.progress.error;
+  const tok = useMemo(() => dataGroup(data?.items ?? [], "tokenizer", started), [data, started]);
+  const emb = useMemo(() => dataGroup(data?.items ?? [], "qa_embedding", started), [data, started]);
+  const tokMissing = tok.missing;
+  const tokInstalled = tok.installed;
+  const tokRunning = tok.running;
 
   // Manga: the models the settings use plus the ONNX Runtime build of the chosen device.
   const mangaSupported = manga ? manga.supported : true;
@@ -132,7 +150,7 @@ export function DependencyWelcome() {
   const tp = torch?.progress;
   const torchRunning = !!tp?.running;
 
-  const running = tokRunning || mangaRunning || torchRunning;
+  const running = tokRunning || emb.running || mangaRunning || torchRunning;
   useEffect(() => {
     if (!open || !started || !running) return;
     const t = setInterval(() => { void load().catch(() => undefined); }, 700);
@@ -153,7 +171,7 @@ export function DependencyWelcome() {
   };
 
   const skip = async () => {
-    await persist({ tokenizer: false, manga: false, torch: false, skipped: true });
+    await persist({ tokenizer: false, embedding: false, manga: false, torch: false, skipped: true });
     close();
   };
 
@@ -167,6 +185,10 @@ export function DependencyWelcome() {
       if (device !== (data?.compute?.device ?? "cpu")) setData(await api.setComputeDevice(device));
       if (choice.tokenizer && tokMissing.length > 0) {
         setData(await api.downloadRuntimeDeps(tokMissing.map((i) => i.id)));
+        any = true;
+      }
+      if (choice.embedding && emb.missing.length > 0) {
+        setData(await api.downloadRuntimeDeps(emb.missing.map((i) => i.id)));
         any = true;
       }
       if (choice.torch && torchSupported && !torchInstalled) {
@@ -185,12 +207,11 @@ export function DependencyWelcome() {
     else close();
   };
 
-  const tokPct = started && (tokRunning || tokDone > 0) && !tokInstalled && tokBytes > 0
-    ? Math.min(100, Math.round((tokDone / tokBytes) * 100)) : null;
+  const tokPct = tok.pct;
   const mangaPct = progressPct(mp, started, mangaInstalled);
   const torchPct = progressPct(tp, started, torchInstalled);
 
-  const tokStatus = tokInstalled ? "Installed" : started && tokError ? `Failed: ${tokError}` : undefined;
+  const tokStatus = tok.status;
   const mangaStatus = !mangaSupported
     ? `No ONNX Runtime build for ${manga?.platform ?? "this system"}.`
     : mangaInstalled ? "Installed"
@@ -247,6 +268,18 @@ export function DependencyWelcome() {
             status={tokStatus}
             pct={tokPct}
           />
+          {emb.list.length > 0 && (
+            <Row
+              title="QA sentence embeddings"
+              size={emb.installed ? "" : formatSize(emb.missingBytes)}
+              note="The QA Scanner's silent truncation check compares borderline chapter endings with this model (all-MiniLM-L6-v2), as Glossarion does with sentence-transformers. Without it they are judged by the quick score alone. Uses ONNX Runtime (the Manga row's), fetched the first time the check needs it if it is not there yet."
+              checked={emb.installed || choice.embedding}
+              disabled={emb.installed || started}
+              onChange={(v) => setChoice((c) => ({ ...c, embedding: v }))}
+              status={emb.status}
+              pct={emb.pct}
+            />
+          )}
           <Row
             title="Manga (ONNX Runtime + models)"
             size={mangaInstalled || !manga ? "" : formatSize(mangaBytes)}

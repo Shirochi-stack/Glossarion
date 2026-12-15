@@ -206,8 +206,9 @@ fn build_qa_options(
         checks: Some(qa_check_settings(cfg)),
         cache: glossarion_qa::cache::CacheConfig::from_lookup(&lookup),
         file_checks: glossarion_qa::file_checks::QaCheckSettings::from_lookup(&lookup),
-        thinking_preamble: cfg
-            .get_bool_any(&["qa_scanner_settings.check_ai_thinking_preamble"], false)
+        // detect_ai_artifacts runs the thinking-preamble check only inside the AI artifacts check
+        thinking_preamble: (cfg.get_bool_any(&["qa_scanner_settings.check_ai_artifacts"], false)
+            && cfg.get_bool_any(&["qa_scanner_settings.check_ai_thinking_preamble"], false))
             .then(|| glossarion_qa::ThinkingPreambleCheck {
                 // A list, or one phrase per line, as the QA Scanner accepts.
                 patterns: match cfg
@@ -2441,6 +2442,10 @@ impl JobEngine {
                         if dup_attempt > 0 {
                             if let Some(dc) = duplicate_check.as_deref() {
                                 attempt_req.temperature = dc.retry_temperature(base_req.temperature, dup_attempt);
+                                // PySide6 replaces the chunk's user message on each duplicate retry
+                                if let Some(last) = attempt_req.messages.last_mut() {
+                                    last.content = dc.retry_user_prompt(dup_attempt, &chapter_number.to_string(), &chunk);
+                                }
                             }
                             if dup_attempt >= 3 && !prior_turns.is_empty() {
                                 attempt_req.messages = attempt_req.messages.split_off(prior_turns.len());
@@ -2847,7 +2852,17 @@ impl JobEngine {
                         _ => combined,
                     };
                     if trunc_output != crate::duplicate_retry::FailureOutput::Nothing {
-                        let _ = atomic_write(&out_path, &combined);
+                        if atomic_write(&out_path, &combined).is_ok() {
+                            // `record_translated_page`: the page's image references bound to the
+                            // source images (only when the folder has an image reference map)
+                            if let Some(page) = out_path.file_name().map(|f| f.to_string_lossy().into_owned()) {
+                                glossarion_qa::image_repair::record_translated_page(
+                                    Path::new(&book_clone.output_folder),
+                                    &page,
+                                    &combined,
+                                );
+                            }
+                        }
                     }
                     // Glossary Name Check After Translation: the saved chapter (not a failed one)
                     if truncated_reason.is_none() {
@@ -3160,14 +3175,37 @@ impl JobEngine {
     }
 
     /// "Auto Link / Image Tag Repair" (`qa_scanner_settings.auto_repair_image_links`) before a QA
-    /// scan: the pages with a missing, extra or changed image reference (or, with the link target
-    /// check on, a lost or changed link target) get the source page's image references back and
-    /// their pictures back inside the source's links.
+    /// scan (`_auto_repair_flagged_pages`): the output folder's image reference map is brought up
+    /// to the source EPUB's images; then the pages with a missing, extra or changed image reference
+    /// (or, with the link target check on, a lost or changed link target) get their references
+    /// repaired by image identity (`repair_image_references`) and their pictures back inside the
+    /// source's links (`repair_picture_links`).
     fn auto_repair_image_links(&self, job_id: &str, book: &BookRecord, inputs: &mut [glossarion_qa::ChapterScanInput]) {
-        use glossarion_qa::image_repair;
+        use glossarion_qa::image_repair::{self, ReferenceMap};
         let log = |line: String| {
             let level = if line.starts_with('⚠') { "warn" } else { "info" };
             self.bus.log_stage(job_id, &book.id, "qa", level, "qa_image_repair", line, None);
+        };
+        let page_name =
+            |i: &glossarion_qa::ChapterScanInput| Path::new(&i.output_file).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let out_dir = Path::new(&book.output_folder);
+        let _guard = image_repair::map_lock();
+        let prepared = (|| -> Result<(ReferenceMap, std::collections::HashMap<String, String>)> {
+            let images = image_repair::epub_images(Path::new(&book.source_path))?;
+            let mut map = ReferenceMap::load(out_dir)?;
+            map.recover(out_dir)?;
+            let renames = image_repair::renames(out_dir);
+            let pages: Vec<(String, String)> = inputs.iter().map(|i| (page_name(i), i.translated_html.clone())).collect();
+            map.sync(&images, &pages, &renames);
+            map.save(out_dir)?;
+            Ok((map, renames))
+        })();
+        let (mut map, renames) = match prepared {
+            Ok(v) => v,
+            Err(e) => {
+                log(format!("⚠️ Auto Link / Image Tag Repair skipped: {e}"));
+                return;
+            }
         };
         let links = self.config.get_bool_any(&["qa_scanner_settings.check_link_targets"], false);
         let flagged: Vec<usize> = inputs
@@ -3180,28 +3218,59 @@ impl JobEngine {
             return;
         }
         log(format!("🛠️ Auto Link / Image Tag Repair: {} file(s) with image or link issues", flagged.len()));
-        let (mut repaired, mut relinked) = (0, 0);
-        for n in flagged {
-            let input = &mut inputs[n];
-            let name = Path::new(&input.output_file).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            let (html, changes) = image_repair::repair_image_references(&input.translated_html, &input.source_html);
-            for (old, new) in &changes {
-                log(format!("Repaired image reference in {name}: {old} → {new}"));
+        // image references first: journalled, written together, then their bindings saved
+        let mut pending = Vec::new();
+        for &n in &flagged {
+            let input = &inputs[n];
+            let name = page_name(input);
+            let r = map.repair_page(&name, &input.translated_html, &renames);
+            for unresolved in &r.unresolved {
+                log(format!("Unresolved image reference in {name}: {unresolved}"));
             }
-            let (html, pictures) = image_repair::relink_source_pictures(&html, &input.source_html);
-            if pictures > 0 {
-                log(format!("Put {pictures} picture(s) back inside their links in {name}"));
+            if r.modified {
+                map.begin_repair(&name, input.translated_html.as_bytes(), &r);
+                pending.push((n, name, r));
             }
-            if changes.is_empty() && pictures == 0 {
-                continue;
-            }
-            if let Err(e) = atomic_write(Path::new(&input.output_file), &html) {
+        }
+        let mut repaired = 0;
+        if !pending.is_empty() {
+            if let Err(e) = map.save(out_dir) {
                 log(format!("⚠️ Auto Link / Image Tag Repair skipped: {e}"));
                 return;
             }
+            for (n, name, r) in pending {
+                let input = &mut inputs[n];
+                if let Err(e) = atomic_write(Path::new(&input.output_file), &r.html) {
+                    map.abandon_repair(&name);
+                    log(format!("⚠️ Auto Link / Image Tag Repair skipped {name}: {e}"));
+                    continue;
+                }
+                for (old, new) in &r.changes {
+                    log(format!("Repaired image reference in {name}: {old} → {new}"));
+                }
+                map.finish_repair(&name, &r);
+                input.translated_html = r.html;
+                repaired += 1;
+            }
+            if let Err(e) = map.save(out_dir) {
+                log(format!("⚠️ Image reference map not saved: {e}"));
+            }
+        }
+        let mut relinked = 0;
+        for &n in &flagged {
+            let input = &mut inputs[n];
+            let (html, pictures) = image_repair::relink_source_pictures(&input.translated_html, &input.source_html);
+            if pictures == 0 {
+                continue;
+            }
+            let name = page_name(input);
+            if let Err(e) = atomic_write(Path::new(&input.output_file), &html) {
+                log(format!("Picture link repair skipped: {e}"));
+                continue;
+            }
+            log(format!("Put {pictures} picture(s) back inside their links in {name}"));
             input.translated_html = html;
-            repaired += usize::from(!changes.is_empty());
-            relinked += usize::from(pictures > 0);
+            relinked += 1;
         }
         log(format!("🛠️ Repaired image links in {repaired} file(s), pictures back in their links in {relinked} file(s)"));
     }
@@ -4066,12 +4135,40 @@ impl JobEngine {
         .buffer_unordered(workers)
         .collect()
         .await;
+        // Borderline endings are compared by sentence embeddings (all-MiniLM-L6-v2) when the model
+        // was downloaded; otherwise by the cheap score alone, as PySide6 without sentence-transformers.
+        let embed_log = |line: String| self.bus.log_stage(job_id, &book.id, "qa", "info", "qa_silent_truncation", line, None);
+        let embedder = crate::embed::prepare(&self.data_dir, &embed_log, &CancellationToken::new()).await;
+        let mut unavailable_noted = false;
         for (i, tr, back) in results {
             let ch = &inputs[i];
             match back {
                 Ok(back) => {
+                    let mut embed = |a: &str, b: &str| -> glossarion_qa::file_checks::TailEmbedding {
+                        use glossarion_qa::file_checks::TailEmbedding;
+                        match &embedder {
+                            crate::embed::Embedder::Ready(e) => match e.similarity(a, b) {
+                                Ok(sim) => TailEmbedding::Similarity(sim),
+                                Err(err) => {
+                                    embed_log(format!("      ⚠️ Embedding comparison failed: {err}"));
+                                    TailEmbedding::Failed(err.to_string())
+                                }
+                            },
+                            crate::embed::Embedder::Unavailable(why) => {
+                                if !unavailable_noted {
+                                    unavailable_noted = true;
+                                    embed_log(format!("      ⚠️ Embedding libraries not available: {why}"));
+                                }
+                                TailEmbedding::Unavailable
+                            }
+                            crate::embed::Embedder::Failed(err) => {
+                                embed_log(format!("      ⚠️ Embedding comparison failed: {err}"));
+                                TailEmbedding::Failed(err.clone())
+                            }
+                        }
+                    };
                     let (flagged, score, details) =
-                        glossarion_qa::file_checks::silent_truncation_verdict(&back, &tr, checks);
+                        glossarion_qa::file_checks::silent_truncation_verdict(&back, &tr, checks, &mut embed);
                     if flagged {
                         glossarion_qa::add_chapter_issue(
                             report,
@@ -6857,6 +6954,21 @@ fn parse_metadata_json_response(raw: &str) -> Option<Value> {
 mod tests {
     use super::{chapter_in_ranges, parse_chapter_range, parse_metadata_json_response};
     use crate::dispatch::{is_retryable_error, parse_retry_after_secs};
+
+    #[test]
+    fn the_thinking_preamble_check_runs_inside_the_ai_artifacts_check() {
+        use glossarion_core::config::ConfigStore;
+        use glossarion_core::db::Db;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(Db::open(&tmp.path().join("c.db")).unwrap());
+        let set = |pairs: serde_json::Value| cfg.patch(pairs.as_object().unwrap()).unwrap();
+        set(serde_json::json!({"qa_scanner_settings.check_ai_thinking_preamble": true}));
+        assert!(super::build_qa_options(&cfg, glossarion_qa::QaScanMode::Quick).thinking_preamble.is_none());
+        set(serde_json::json!({"qa_scanner_settings.check_ai_artifacts": true}));
+        let check = super::build_qa_options(&cfg, glossarion_qa::QaScanMode::Quick).thinking_preamble.unwrap();
+        assert_eq!(check.sample_size, 500);
+        assert_eq!(check.patterns.len(), glossarion_qa::DEFAULT_THINKING_PREAMBLE_PATTERNS.len());
+    }
 
     #[test]
     fn empty_responses_are_retryable() {

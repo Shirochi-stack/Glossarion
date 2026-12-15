@@ -44,6 +44,8 @@ tiktoken-rs.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+# embed.rs: the uncased BERT normalizer (NFD accent stripping) of the sentence embedding model
+unicode-normalization = "0.1"
 uuid.workspace = true
 zip.workspace = true
 
