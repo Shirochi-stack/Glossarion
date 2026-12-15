@@ -120,18 +120,91 @@ pub struct ReviewSettings {
     pub batch_size: usize,
 }
 
+// ---------------------------------------------------------------------------------------------
+// Review prompt profiles (review_generator.py: review_prompt_profiles / active_review_prompt_profile)
+// ---------------------------------------------------------------------------------------------
+
+/// `REVIEW_PROMPT_DEFAULT_PROFILE`.
+pub const REVIEW_PROMPT_DEFAULT_PROFILE: &str = "Default";
+/// `REVIEW_PROMPT_ON_DEVICE_PROFILE`: the built-in profile for small on-device models.
+pub const REVIEW_PROMPT_ON_DEVICE_PROFILE: &str = "On-device";
+/// `review_prompt_profiles`: {name: {"system": str, "final": str}}.
+pub const REVIEW_PROMPT_PROFILES_KEY: &str = "review_prompt_profiles";
+/// `active_review_prompt_profile`: the selected profile's name.
+pub const ACTIVE_REVIEW_PROMPT_PROFILE_KEY: &str = "active_review_prompt_profile";
+
+/// PySide6's `ON_DEVICE_REVIEW_PROMPT` and `ON_DEVICE_FINAL_REVIEW_PROMPT`, copied verbatim.
+pub const ON_DEVICE_REVIEW_PROMPT: &str = "Write a short review of this story in {target_lang}.\nSay what happens, who the main characters are, and if the story is good.\nWrite 3 short paragraphs. Write only in {target_lang}.";
+pub const ON_DEVICE_FINAL_REVIEW_PROMPT: &str = "These are reviews of parts of one story.\nWrite one short review of the whole story in {target_lang}.\nSay what happens, who the main characters are, and if the story is good.\nWrite 3 short paragraphs. Write only in {target_lang}.";
+
+/// `BUILTIN_REVIEW_PROMPT_PROFILES` in their order: (name, review prompt, final prompt).
+pub const BUILTIN_REVIEW_PROMPT_PROFILES: [(&str, &str, &str); 2] = [
+    (REVIEW_PROMPT_DEFAULT_PROFILE, DEFAULT_REVIEW_PROMPT, DEFAULT_FINAL_REVIEW_PROMPT),
+    (REVIEW_PROMPT_ON_DEVICE_PROFILE, ON_DEVICE_REVIEW_PROMPT, ON_DEVICE_FINAL_REVIEW_PROMPT),
+];
+
+/// `active_review_prompts`: the (review prompt, final prompt) a run sends, from the active profile
+/// (`review_prompt_profiles` / `active_review_prompt_profile`); an empty text falls back to the
+/// shipped default. A config without profiles (never opened in a profile-aware build) runs with the
+/// prompt mirrors `review_system_prompt` / `review_final_prompt`, which PySide6's one-time migration
+/// turns into the selected profile with the same texts.
+pub fn active_review_prompts(get: impl Fn(&str) -> Option<serde_json::Value>) -> (String, String) {
+    use serde_json::Value;
+    let text = |v: Option<&Value>| match v {
+        Some(Value::String(t)) => t.trim().to_string(),
+        _ => String::new(),
+    };
+    let (system, final_prompt) = match get(REVIEW_PROMPT_PROFILES_KEY) {
+        Some(Value::Object(stored)) => {
+            let active = match get(ACTIVE_REVIEW_PROMPT_PROFILE_KEY) {
+                Some(Value::String(name)) => name,
+                _ => String::new(),
+            };
+            // ensure_review_prompt_profiles: the built-ins always exist (their stored texts, else the
+            // shipped ones); a user profile only when stored as an object; "Default" in any casing
+            // is the built-in.
+            let builtin = BUILTIN_REVIEW_PROMPT_PROFILES.iter().find(|(n, _, _)| *n == active);
+            let user = if builtin.is_none() && !active.trim().eq_ignore_ascii_case(REVIEW_PROMPT_DEFAULT_PROFILE) {
+                stored.get(&active).and_then(Value::as_object)
+            } else {
+                None
+            };
+            let (name, shipped_system, shipped_final) = match (builtin, user) {
+                (Some(b), _) => *b,
+                (None, Some(_)) => (active.as_str(), DEFAULT_REVIEW_PROMPT, DEFAULT_FINAL_REVIEW_PROMPT),
+                (None, None) => BUILTIN_REVIEW_PROMPT_PROFILES[0],
+            };
+            // _review_texts: a missing field takes the fallback, a stored one (even empty) is kept
+            match stored.get(name).and_then(Value::as_object) {
+                Some(texts) => (
+                    match texts.get("system") {
+                        Some(v) => text(Some(v)),
+                        None => shipped_system.trim().to_string(),
+                    },
+                    match texts.get("final") {
+                        Some(v) => text(Some(v)),
+                        None => shipped_final.trim().to_string(),
+                    },
+                ),
+                None => (shipped_system.trim().to_string(), shipped_final.trim().to_string()),
+            }
+        }
+        _ => (
+            text(get("review_system_prompt").as_ref()),
+            text(get("review_final_prompt").as_ref()),
+        ),
+    };
+    (
+        if system.is_empty() { DEFAULT_REVIEW_PROMPT.to_string() } else { system },
+        if final_prompt.is_empty() { DEFAULT_FINAL_REVIEW_PROMPT.to_string() } else { final_prompt },
+    )
+}
+
 impl ReviewSettings {
     pub fn from_config(cfg: &ConfigStore) -> Self {
         let s = Settings::new(cfg);
-        // active_review_prompts: an empty prompt falls back to the shipped default
-        let system = match s.value("review_system_prompt") {
-            Some(serde_json::Value::String(t)) if !t.trim().is_empty() => t.trim().to_string(),
-            _ => DEFAULT_REVIEW_PROMPT.to_string(),
-        };
-        let final_prompt = match s.value("review_final_prompt") {
-            Some(serde_json::Value::String(t)) if !t.trim().is_empty() => t.trim().to_string(),
-            _ => DEFAULT_FINAL_REVIEW_PROMPT.to_string(),
-        };
+        // active_review_prompts: the active profile's texts; an empty prompt falls back to the shipped default
+        let (system, final_prompt) = active_review_prompts(|key| s.value(key));
         let target_lang = s.string("output_language", "English");
         let target_lang = if target_lang.trim().is_empty() { "English".to_string() } else { target_lang };
         // `int(token_limit_entry.text())`, the entry showing `config.get('token_limit') or 200000`
@@ -1125,6 +1198,38 @@ mod tests {
         assert!(DEFAULT_REVIEW_PROMPT.ends_with("Be specific with examples from the text when possible."));
         assert!(DEFAULT_FINAL_REVIEW_PROMPT.starts_with("You are an expert literary critic and book reviewer."));
         assert!(DEFAULT_FINAL_REVIEW_PROMPT.contains("| **Overall** | ?/10 | ... |"));
+    }
+
+    #[test]
+    fn runs_use_the_active_review_prompt_profile() {
+        // No profiles stored: the prompt mirrors (PySide6 migrates them into the selected profile).
+        let (_d, cfg) = store(&[("review_system_prompt", json!("Mirror {target_lang}"))]);
+        assert_eq!(ReviewSettings::from_config(&cfg).system_prompt, "Mirror English");
+        // The built-in On-device profile, never edited: its shipped texts.
+        let (_d, cfg) = store(&[
+            (REVIEW_PROMPT_PROFILES_KEY, json!({ "Default": { "system": "", "final": "" } })),
+            (ACTIVE_REVIEW_PROMPT_PROFILE_KEY, json!("On-device")),
+            ("review_system_prompt", json!("stale mirror")),
+        ]);
+        let s = ReviewSettings::from_config(&cfg);
+        assert_eq!(s.system_prompt, ON_DEVICE_REVIEW_PROMPT.replace("{target_lang}", "English"));
+        assert_eq!(s.final_prompt, ON_DEVICE_FINAL_REVIEW_PROMPT.replace("{target_lang}", "English"));
+        // A user profile; an empty text falls back to the shipped default.
+        let (_d, cfg) = store(&[
+            (REVIEW_PROMPT_PROFILES_KEY, json!({ "Mine": { "system": "  Short review.  ", "final": "" } })),
+            (ACTIVE_REVIEW_PROMPT_PROFILE_KEY, json!("Mine")),
+        ]);
+        let s = ReviewSettings::from_config(&cfg);
+        assert_eq!(s.system_prompt, "Short review.");
+        assert_eq!(s.final_prompt, DEFAULT_FINAL_REVIEW_PROMPT.replace("{target_lang}", "English"));
+        // An unknown active name is Default.
+        let (_d, cfg) = store(&[
+            (REVIEW_PROMPT_PROFILES_KEY, json!({ "Default": { "system": "Edited default" } })),
+            (ACTIVE_REVIEW_PROMPT_PROFILE_KEY, json!("Gone")),
+        ]);
+        let s = ReviewSettings::from_config(&cfg);
+        assert_eq!(s.system_prompt, "Edited default");
+        assert_eq!(s.final_prompt, DEFAULT_FINAL_REVIEW_PROMPT.replace("{target_lang}", "English"));
     }
 
     #[test]

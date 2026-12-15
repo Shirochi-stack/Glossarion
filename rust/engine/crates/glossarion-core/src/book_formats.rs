@@ -139,12 +139,27 @@ pub fn packaged_epub_path(src: &Path, out_folder: &Path) -> PathBuf {
 
 /// The chapters (title, HTML) of a PDF: bookmark sections when `use_toc_sections`, else one per page.
 pub fn pdf_chapters(path: &Path, use_toc_sections: bool) -> Result<Vec<(String, String)>> {
-    let book = crate::pdf_book::read_pdf(path)?;
+    Ok(pdf_chapters_with(path, use_toc_sections, &crate::pdf_book::PdfImportOptions::default())?.0)
+}
+
+/// [`pdf_chapters`] with the page images saved (and pages drawn by the page renderer) as `opts`
+/// asks; also returns the import's notes (what it could not read). A scanned PDF becomes chapters of
+/// page images, which the Vision OCR output mode or image translation reads.
+pub fn pdf_chapters_with(
+    path: &Path,
+    use_toc_sections: bool,
+    opts: &crate::pdf_book::PdfImportOptions,
+) -> Result<(Vec<(String, String)>, Vec<String>)> {
+    let book = crate::pdf_book::read_pdf_with(path, opts)?;
     let chapters = crate::pdf_book::book_to_chapters(&book, use_toc_sections);
     if chapters.is_empty() {
-        bail!("The PDF has no extractable text (scanned PDFs need OCR, which is not available here)");
+        match book.notes.first() {
+            Some(note) => bail!("The PDF has no extractable text or readable page images. {note}"),
+            None if opts.images_dir.is_some() => bail!("The PDF has no extractable text or images"),
+            None => bail!("The PDF has no extractable text"),
+        }
     }
-    Ok(chapters.into_iter().map(|c| (c.title, c.html)).collect())
+    Ok((chapters.into_iter().map(|c| (c.title, c.html)).collect(), book.notes))
 }
 
 #[cfg(test)]

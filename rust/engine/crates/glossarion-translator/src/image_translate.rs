@@ -18,7 +18,7 @@ use glossarion_core::config::ConfigStore;
 use glossarion_providers::ImageAttachment;
 use image::DynamicImage;
 use regex::Regex;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_VISION_OCR_PROMPT: &str = "Extract all readable text that is physically present in the image, in natural reading order. Return Markdown only, not HTML. \
 Output plain text by default. Use Markdown only to preserve visible source structure or styling when it is actually present in the image: paragraph breaks, meaningful line breaks, bullet lists, numbered lists, blockquotes, tables, bold, italic, strikethrough/deleted text, inline code/code blocks, or visibly printed Markdown characters. \
@@ -321,9 +321,133 @@ pub fn prepare_image(env: Option<&PageEnv<'_>>, s: &ImageSettings, bytes: &[u8],
     }
 }
 
-/// Read and translate one image's bytes; `None` when the image has no story text.
-pub async fn translate_image_bytes(env: &PageEnv<'_>, s: &ImageSettings, bytes: &[u8], tag: &str) -> Result<Option<ImageText>> {
-    let original_format = glossarion_core::image_codec::sniff_format(bytes);
+// ---------------------------------------------------------------------------------------------
+// Vision OCR text cache (`_load_saved_ocr_text` / `_save_ocr_text` in image_translator.py)
+// ---------------------------------------------------------------------------------------------
+
+/// Which image a cached OCR text belongs to: the chapter number, the image's place in the chapter
+/// (both from 1) and its file name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrCacheId {
+    pub chapter_num: usize,
+    pub image_idx: usize,
+    pub basename: String,
+}
+
+/// `_safe_ocr_stem`: the file name without its extension, with characters Windows forbids replaced.
+pub fn safe_ocr_stem(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let stem = match base.rfind('.') {
+        Some(dot) if dot > 0 => &base[..dot],
+        _ => base,
+    };
+    let cleaned: String = stem
+        .chars()
+        .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim_matches(|c| c == ' ' || c == '.' || c == '_').to_string();
+    if cleaned.is_empty() { "image".into() } else { cleaned }
+}
+
+impl OcrCacheId {
+    /// `ch{NNN}_img{NN}_{stem}`.
+    pub fn stem(&self) -> String {
+        format!("ch{:03}_img{:02}_{}", self.chapter_num, self.image_idx, safe_ocr_stem(&self.basename))
+    }
+}
+
+/// The settings that change what OCR reads from an image (`_ocr_cache_settings_signature`): another
+/// value empties the cache.
+pub fn ocr_cache_signature(s: &ImageSettings) -> serde_json::Value {
+    serde_json::json!({
+        "cache_version": 1,
+        "webnovel_min_height": s.webnovel_min_height,
+        "max_images_per_chapter": s.max_images,
+        "image_chunk_height": s.chunk_height,
+        "image_chunk_overlap_percent": s.overlap_percent,
+        "image_chunk_min_overlap_pixels": s.min_overlap_px,
+        "image_smart_chunking": s.smart_chunking,
+        "vision_ocr_fuzzy_chunk_dedupe": s.fuzzy_chunk_dedupe,
+    })
+}
+
+const OCR_CACHE_KINDS: [&str; 3] = ["single", "chunks", "combined"];
+
+/// Check the cache's settings signature (`<output>/OCR/.cache`); a different one empties the cache.
+pub fn ensure_ocr_cache(output_dir: &Path, s: &ImageSettings) {
+    let ocr = output_dir.join("OCR");
+    let marker = ocr.join(".cache");
+    let signature = ocr_cache_signature(s);
+    let current = std::fs::read(&marker)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("settings").cloned());
+    if current.as_ref() == Some(&signature) {
+        return;
+    }
+    if current.is_some() {
+        for kind in OCR_CACHE_KINDS {
+            let _ = std::fs::remove_dir_all(ocr.join(kind));
+        }
+    }
+    let _ = std::fs::create_dir_all(&ocr);
+    let body = serde_json::json!({ "settings": signature, "updated_at": chrono::Utc::now().to_rfc3339() });
+    let _ = std::fs::write(&marker, serde_json::to_vec_pretty(&body).unwrap_or_default());
+}
+
+/// The saved OCR text of an image and whether it came from several chunks; `""` is an image OCR
+/// found no text in.
+pub fn load_cached_ocr(output_dir: &Path, id: &OcrCacheId) -> Option<(String, bool)> {
+    let stem = id.stem();
+    for (kind, multi) in [("single", false), ("combined", true)] {
+        if let Ok(text) = std::fs::read_to_string(output_dir.join("OCR").join(kind).join(format!("{stem}.txt"))) {
+            return Some((text, multi));
+        }
+    }
+    None
+}
+
+/// Save the OCR text of an image (`single/` for one chunk, `combined/` for several).
+pub fn save_cached_ocr(output_dir: &Path, id: &OcrCacheId, multi: bool, text: &str) {
+    let dir = output_dir.join("OCR").join(if multi { "combined" } else { "single" });
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join(format!("{}.txt", id.stem())), text);
+    }
+}
+
+/// The OCR of one image: its text (chunks merged), how many chunks were read and whether it is a long
+/// web-novel text image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrText {
+    pub text: String,
+    pub chunks: usize,
+    pub long_text: bool,
+}
+
+/// Read the text of one image with the vision model (no translation), or take it from the OCR cache
+/// when `cache` names the image. `None` when the image has no text.
+pub async fn ocr_image_bytes(
+    env: &PageEnv<'_>,
+    s: &ImageSettings,
+    bytes: &[u8],
+    tag: &str,
+    cache: Option<&OcrCacheId>,
+) -> Result<Option<OcrText>> {
+    let out_dir = s.output_dir.clone();
+    if let (Some(dir), Some(id)) = (out_dir.as_deref(), cache) {
+        if let Some((text, multi)) = load_cached_ocr(dir, id) {
+            let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok())
+                .unwrap_or((0, 0));
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            let chunks = if multi { chunk_ranges(h, s).len().max(2) } else { 1 };
+            return Ok(Some(OcrText { text, chunks, long_text: is_long_text(w, h, s.webnovel_min_height) }));
+        }
+    }
     let img = prepare_image(Some(env), s, bytes, tag)?;
     let (w, h) = (img.width(), img.height());
     let long_text = is_long_text(w, h, s.webnovel_min_height);
@@ -333,6 +457,67 @@ pub async fn translate_image_bytes(env: &PageEnv<'_>, s: &ImageSettings, bytes: 
         image_prep::plan_chunks(Some(&img), h, s.chunk_height, s.overlap_percent, s.min_overlap_px, s.smart_chunking)
     };
     let total = ranges.len();
+    let max_tokens = Some(env.settings.output_token_limit(env.config).unwrap_or(8192));
+    // read every chunk (several at once with Batch Vision API Requests), then merge
+    let mut atts = Vec::with_capacity(total);
+    for (y0, y1) in &ranges {
+        let (b, f) = image_prep::chunk_bytes(&img.crop_imm(0, *y0, w, y1 - y0), &s.compression, None)?;
+        atts.push(to_attachment(b, &f));
+    }
+    let user = fill(&s.ocr_user_prompt, &[("context", String::new())]);
+    let system_ocr = s.ocr_prompt.clone();
+    let results: Vec<Result<String>> = futures::stream::iter(atts.into_iter().enumerate().map(|(i, att)| {
+        let user = user.clone();
+        let system_ocr = system_ocr.clone();
+        let chunk_tag = format!("{tag}#{}", i + 1);
+        async move {
+            if env.cancel.is_cancelled() {
+                return Err(anyhow!("stopped"));
+            }
+            env.call("image_translate", &chunk_tag, &system_ocr, &user, vec![att], max_tokens).await
+        }
+    }))
+    .buffered(s.ocr_parallel.max(1))
+    .collect()
+    .await;
+    let mut pieces = Vec::new();
+    for r in results {
+        let ocr = glossarion_providers::adapter::strip_thinking_tags(&r?).trim().to_string();
+        if !is_ocr_no(&ocr) {
+            pieces.push(ocr);
+        }
+    }
+    let joined = if pieces.is_empty() {
+        String::new()
+    } else if total > 1 {
+        image_prep::combine_ocr_chunks(&pieces, s.fuzzy_chunk_dedupe)
+    } else {
+        pieces.join("\n\n")
+    };
+    if let (Some(dir), Some(id)) = (out_dir.as_deref(), cache) {
+        save_cached_ocr(dir, id, total > 1, &joined);
+    }
+    if joined.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(OcrText { text: joined, chunks: total, long_text }))
+}
+
+/// Read and translate one image's bytes; `None` when the image has no story text.
+pub async fn translate_image_bytes(env: &PageEnv<'_>, s: &ImageSettings, bytes: &[u8], tag: &str) -> Result<Option<ImageText>> {
+    translate_image_bytes_cached(env, s, bytes, tag, None).await
+}
+
+/// [`translate_image_bytes`]; in the Vision OCR output mode the OCR text of the image named by
+/// `cache` comes from (and goes to) the OCR cache, so the source prepass and the translation read
+/// each image once.
+pub async fn translate_image_bytes_cached(
+    env: &PageEnv<'_>,
+    s: &ImageSettings,
+    bytes: &[u8],
+    tag: &str,
+    cache: Option<&OcrCacheId>,
+) -> Result<Option<ImageText>> {
     let max_tokens = Some(env.settings.output_token_limit(env.config).unwrap_or(8192));
     let language = env.settings.target_language.clone();
     let main_prompt = crate::manga_pipeline::apply_language(
@@ -348,68 +533,47 @@ pub async fn translate_image_bytes(env: &PageEnv<'_>, s: &ImageSettings, bytes: 
         .map(|g| g.prompt_block)
         .unwrap_or_default();
     let system = format!("{main_prompt}{glossary}");
-    let crop = |y0: u32, y1: u32| img.crop_imm(0, y0, w, y1 - y0);
-    let wrap = |text: String| Some(ImageText { text, long_text });
 
     if s.vision_mode {
-        // OCR-first: read every chunk (several at once with Batch Vision API Requests), merge, translate
-        let mut atts = Vec::with_capacity(total);
-        for (y0, y1) in &ranges {
-            let (b, f) = image_prep::chunk_bytes(&crop(*y0, *y1), &s.compression, None)?;
-            atts.push(to_attachment(b, &f));
-        }
-        let user = fill(&s.ocr_user_prompt, &[("context", String::new())]);
-        let system_ocr = s.ocr_prompt.clone();
-        let results: Vec<Result<String>> = futures::stream::iter(atts.into_iter().enumerate().map(|(i, att)| {
-            let user = user.clone();
-            let system_ocr = system_ocr.clone();
-            let chunk_tag = format!("{tag}#{}", i + 1);
-            async move {
-                if env.cancel.is_cancelled() {
-                    return Err(anyhow!("stopped"));
-                }
-                env.call("image_translate", &chunk_tag, &system_ocr, &user, vec![att], max_tokens).await
-            }
-        }))
-        .buffered(s.ocr_parallel.max(1))
-        .collect()
-        .await;
-        let mut pieces = Vec::new();
-        for r in results {
-            let ocr = glossarion_providers::adapter::strip_thinking_tags(&r?).trim().to_string();
-            if !is_ocr_no(&ocr) {
-                pieces.push(ocr);
-            }
-        }
-        if pieces.is_empty() {
+        // OCR-first: read the image (or take its text from the OCR cache), then translate the text
+        let Some(ocr) = ocr_image_bytes(env, s, bytes, tag, cache).await? else {
             return Ok(None);
-        }
-        let joined = if total > 1 {
-            image_prep::combine_ocr_chunks(&pieces, s.fuzzy_chunk_dedupe)
-        } else {
-            pieces.join("\n\n")
         };
+        let long_text = ocr.long_text;
         if s.skip_translation {
-            return Ok(wrap(joined));
+            return Ok(Some(ImageText { text: ocr.text, long_text }));
         }
-        let context = if total > 1 {
+        let context = if ocr.chunks > 1 {
             fill(
                 &s.combined_context_prompt,
                 &[
-                    ("chunk_count", total.to_string()),
+                    ("chunk_count", ocr.chunks.to_string()),
                     ("ocr_overlap_instruction", DEFAULT_VISION_OCR_OVERLAP_INSTRUCTION.to_string()),
                 ],
             )
         } else {
             String::new()
         };
-        let user = fill(&s.translation_user_prompt, &[("context", context), ("ocr_text", joined)]);
+        let user = fill(&s.translation_user_prompt, &[("context", context), ("ocr_text", ocr.text)]);
         let raw = env
             .call("image_translate", &format!("{tag}#translate"), &system, &user, Vec::new(), max_tokens)
             .await?;
         let text = glossarion_providers::adapter::strip_thinking_tags(&raw).trim().to_string();
-        return Ok(if text.is_empty() { None } else { wrap(text) });
+        return Ok(if text.is_empty() { None } else { Some(ImageText { text, long_text }) });
     }
+
+    let original_format = glossarion_core::image_codec::sniff_format(bytes);
+    let img = prepare_image(Some(env), s, bytes, tag)?;
+    let (w, h) = (img.width(), img.height());
+    let long_text = is_long_text(w, h, s.webnovel_min_height);
+    let ranges = if s.chunk_height == 0 || h <= s.chunk_height {
+        vec![(0, h)]
+    } else {
+        image_prep::plan_chunks(Some(&img), h, s.chunk_height, s.overlap_percent, s.min_overlap_px, s.smart_chunking)
+    };
+    let total = ranges.len();
+    let crop = |y0: u32, y1: u32| img.crop_imm(0, y0, w, y1 - y0);
+    let wrap = |text: String| Some(ImageText { text, long_text });
 
     if total > 1 && s.single_api_chunks {
         // every chunk in one request; the user message is the images only (Python's single API mode)
@@ -510,13 +674,44 @@ pub fn resolve_epub_ref(chapter_href: &str, src: &str) -> Option<String> {
     }
 }
 
+/// The `src` of every `<img>` of a chapter the image translation reads, with its place in the
+/// chapter (from 1): all of them, or the first `max_images` when that is not negative.
+pub fn chapter_image_sources(html: &str, max_images: i64) -> Vec<(usize, String)> {
+    static IMG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static SRC: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let img_re = IMG.get_or_init(|| Regex::new(r#"(?is)<img\b[^>]*>"#).unwrap());
+    let src_re = SRC.get_or_init(|| Regex::new(r#"(?is)\bsrc\s*=\s*["']([^"']+)["']"#).unwrap());
+    let mut out = Vec::new();
+    for (i, m) in img_re.find_iter(html).enumerate() {
+        if max_images >= 0 && (i + 1) as i64 > max_images {
+            break;
+        }
+        if let Some(src) = src_re.captures(m.as_str()).and_then(|c| c.get(1)) {
+            out.push((i + 1, src.as_str().to_string()));
+        }
+    }
+    out
+}
+
+/// The OCR cache entry of the `index`-th image (`src`) of chapter `chapter_num`.
+pub fn ocr_cache_id(chapter_num: usize, index: usize, src: &str) -> OcrCacheId {
+    let clean = src.split(['#', '?']).next().unwrap_or(src);
+    OcrCacheId {
+        chapter_num,
+        image_idx: index,
+        basename: clean.rsplit(['/', '\\']).next().unwrap_or(clean).to_string(),
+    }
+}
+
 /// Translate every `<img>` of a chapter. `read_image` turns the `src` into the image's bytes.
+/// `chapter_num` (from 1) names the chapter's images in the Vision OCR cache.
 /// Returns the new HTML and how many images got a translation.
 pub async fn translate_chapter_images<F>(
     env: &PageEnv<'_>,
     s: &ImageSettings,
     html: &str,
     chapter: &str,
+    chapter_num: Option<usize>,
     read_image: F,
 ) -> Result<(String, usize)>
 where
@@ -560,7 +755,8 @@ where
             out.push_str(tag);
             continue;
         };
-        match translate_image_bytes(env, s, &bytes, &format!("{chapter}:{src}")).await {
+        let cache_id = chapter_num.map(|n| ocr_cache_id(n, seen, &src));
+        match translate_image_bytes_cached(env, s, &bytes, &format!("{chapter}:{src}"), cache_id.as_ref()).await {
             Ok(Some(res)) => {
                 out.push_str(&image_output_html(tag, &res.text, keep_image, hide_label, res.long_text));
                 done += 1;
@@ -724,5 +920,33 @@ mod tests {
     #[test]
     fn fills_placeholders() {
         assert_eq!(fill("a {x} b {y}", &[("x", "1".into()), ("y", "2".into())]), "a 1 b 2");
+    }
+
+    #[test]
+    fn the_ocr_cache_names_images_and_empties_on_new_settings() {
+        assert_eq!(safe_ocr_stem("../Images/p:1?.png"), "p_1");
+        assert_eq!(safe_ocr_stem(".png"), "png");
+        assert_eq!(safe_ocr_stem("???"), "image");
+        let id = ocr_cache_id(3, 2, "images/page_3.png?x=1");
+        assert_eq!(id.stem(), "ch003_img02_page_3");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = settings();
+        ensure_ocr_cache(tmp.path(), &s);
+        assert!(load_cached_ocr(tmp.path(), &id).is_none());
+        save_cached_ocr(tmp.path(), &id, true, "text of the page");
+        assert_eq!(load_cached_ocr(tmp.path(), &id), Some(("text of the page".to_string(), true)));
+        // same settings: kept; another chunk height: emptied
+        ensure_ocr_cache(tmp.path(), &s);
+        assert!(load_cached_ocr(tmp.path(), &id).is_some());
+        s.chunk_height += 100;
+        ensure_ocr_cache(tmp.path(), &s);
+        assert!(load_cached_ocr(tmp.path(), &id).is_none());
+    }
+
+    #[test]
+    fn chapter_images_are_counted_like_the_translation() {
+        let html = r#"<img src="a.png"/><p>x</p><img alt="no source"/><img src='b.jpg'>"#;
+        assert_eq!(chapter_image_sources(html, -1), vec![(1, "a.png".to_string()), (3, "b.jpg".to_string())]);
+        assert_eq!(chapter_image_sources(html, 1), vec![(1, "a.png".to_string())]);
     }
 }

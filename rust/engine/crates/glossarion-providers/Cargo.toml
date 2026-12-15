@@ -18,7 +18,7 @@ p256.workspace = true
 rand.workspace = true
 regex.workspace = true
 ring = "0.17"
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -224,6 +224,8 @@ pub struct AiModeRequest {
     pub expects_html: bool,
     pub expects_markdown: bool,
     pub prompt_url_chars: usize,
+    /// The second message of an HTML request whose first answer came without a file.
+    pub file_follow_up: String,
 }
 
 /// What one chat request puts on the AI Mode page: the prompt box text and the attachments.
@@ -309,6 +311,7 @@ pub fn build_request(req: &CompletionRequest) -> Result<AiModeRequest> {
         model: model_choice(&req.model)?,
         expects_html,
         expects_markdown,
+        file_follow_up: if expects_html { file_follow_up_prompt() } else { String::new() },
     })
 }
 
@@ -401,8 +404,15 @@ const SNAPSHOT_SCRIPT: &str = r##"
     answerMarkdown: root ? tidy(render(root, true)) : "",
     codeBlocks: root ? Array.from(root.querySelectorAll("pre")).filter((block) => !hidden(block))
       .map((block) => String(block.textContent || "")) : [],
+    files: root ? Array.from(root.querySelectorAll("a[href]")).map((link) => {
+      let host = "";
+      try { host = new URL(link.href).hostname; } catch (error) { host = ""; }
+      return {url: String(link.href || ""), host: host,
+              label: String(link.innerText || link.textContent || "").replace(/\s+/g, " ").trim()};
+    }).filter((file) => /(^|\.)usercontent\.google\.com$/i.test(file.host)).slice(0, 8) : [],
     complete: announcements.some((text) => /AI Mode response is ready/i.test(text)),
-    pending: root ? root.querySelectorAll('[data-complete="false"]').length : 0
+    pending: root ? root.querySelectorAll('[data-complete="false"]').length : 0,
+    htmlLength: doc.documentElement ? doc.documentElement.outerHTML.length : 0
   });
 })()
 "##;
@@ -720,6 +730,18 @@ pub fn extract_content(
     prefer_markdown: bool,
     prompt_url_chars: usize,
 ) -> Result<String> {
+    extract_content_with_file(page, prefer_html, prefer_markdown, prompt_url_chars, "")
+}
+
+/// `_extract_rendered_content` with the text of the answer's generated file (`file_text`, ""
+/// when there is none): after the checks for a page that is not an answer, the file wins.
+pub fn extract_content_with_file(
+    page: &Value,
+    prefer_html: bool,
+    prefer_markdown: bool,
+    prompt_url_chars: usize,
+    file_text: &str,
+) -> Result<String> {
     if let Some((kind, message)) = page_problem(page) {
         return Err(ai_error(kind, message));
     }
@@ -754,6 +776,9 @@ pub fn extract_content(
             ));
         }
         return Err(ai_error(KIND_NO_ANSWER, "Google AI Mode answered with web results only instead of an AI answer."));
+    }
+    if !file_text.is_empty() {
+        return Ok(file_text.to_string());
     }
     if prefer_html {
         let blocks: Vec<String> = page
@@ -791,6 +816,245 @@ pub fn extract_content(
         bail!("Google AI Mode returned an empty answer. title={title:?}");
     }
     Ok(content)
+}
+
+// ---------------------------------------------------------------------------
+// Files AI Mode generates for an answer ("Here is your file:")
+// ---------------------------------------------------------------------------
+
+/// `gemini_free.FILE_FOLLOW_UP_PROMPT` (owner, 2026-11-13): the second message of an HTML
+/// request whose first answer came without a file.
+pub const FILE_FOLLOW_UP_PROMPT: &str = "Output the same response as an HTML file.";
+
+/// `_file_follow_up_prompt`: `GEMINI_FREE_FILE_FOLLOW_UP` replaces the text; "0" / "off" / ""
+/// sends none.
+pub fn file_follow_up_prompt() -> String {
+    file_follow_up_from(std::env::var("GEMINI_FREE_FILE_FOLLOW_UP").ok())
+}
+
+fn file_follow_up_from(value: Option<String>) -> String {
+    match value {
+        None => FILE_FOLLOW_UP_PROMPT.to_string(),
+        Some(value) => {
+            let value = value.trim();
+            if matches!(value.to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no") {
+                String::new()
+            } else {
+                value.to_string()
+            }
+        }
+    }
+}
+
+/// A file AI Mode generated for its answer is a link to this host.
+pub const ANSWER_FILE_HOST_SUFFIX: &str = "usercontent.google.com";
+/// Largest generated file that is read (bytes).
+pub const MAX_ANSWER_FILE_BYTES: usize = 20 * 1024 * 1024;
+const ANSWER_FILE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+
+/// `_is_answer_file_url`: an https link to Google's generated-file host. The page is not
+/// trusted: nothing else it links to is ever fetched.
+pub fn is_answer_file_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    parsed.scheme() == "https"
+        && (host == ANSWER_FILE_HOST_SUFFIX || host.ends_with(&format!(".{ANSWER_FILE_HOST_SUFFIX}")))
+}
+
+/// `_answer_file_meta`: `(mime type, file name)` of a generated-file link, read from its `agsi`
+/// parameter (a base64 record that ends with both); empty strings when it holds neither.
+pub fn answer_file_meta(url: &str) -> (String, String) {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    let Ok(parsed) = url::Url::parse(url) else {
+        return (String::new(), String::new());
+    };
+    let token = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "agsi")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
+    // Python's urlsafe_b64decode drops characters outside the alphabet and pads the rest.
+    let cleaned: String = token
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let engine = GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let Ok(bytes) = engine.decode(cleaned.as_bytes()) else {
+        return (String::new(), String::new());
+    };
+    let raw = String::from_utf8_lossy(&bytes).to_string();
+    static MIME: OnceLock<Regex> = OnceLock::new();
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    let mime_re = MIME.get_or_init(|| {
+        Regex::new(r"(?i)\b((?:text|application|image|audio|video)/[a-z0-9.+-]+)").unwrap()
+    });
+    let name_re = NAME.get_or_init(|| Regex::new(r"(?i)([\w .()\[\]-]+\.[a-z0-9]{1,8})\s*$").unwrap());
+    let mime = mime_re
+        .captures_iter(&raw)
+        .last()
+        .map(|c| c[1].to_lowercase())
+        .unwrap_or_default();
+    let name = name_re
+        .captures(&raw)
+        .map(|c| c[1].trim().to_string())
+        .unwrap_or_default();
+    (mime, name)
+}
+
+/// The generated-file links of a snapshot, in the order `_answer_file_text` reads them: the HTML
+/// file first for an HTML request (otherwise the others first); images, audio and video are
+/// skipped. `(url, name)`.
+pub fn answer_file_candidates(page: &Value, prefer_html: bool) -> Vec<(String, String)> {
+    let mut candidates: Vec<(u8, usize, String, String)> = Vec::new();
+    for item in page.get("files").and_then(Value::as_array).into_iter().flatten() {
+        let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+        if !is_answer_file_url(url) {
+            continue;
+        }
+        let (mime, name) = answer_file_meta(url);
+        if mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/") {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        let is_html = mime == "text/html"
+            || lower.ends_with(".html")
+            || lower.ends_with(".htm")
+            || lower.ends_with(".xhtml");
+        let rank = if is_html == prefer_html { 0 } else { 1 };
+        let order = candidates.len();
+        candidates.push((rank, order, url.to_string(), name));
+    }
+    candidates.sort();
+    candidates.into_iter().map(|(_, _, url, name)| (url, name)).collect()
+}
+
+/// `_download_answer_file`: the bytes of a file AI Mode generated (the link needs no sign-in).
+pub async fn download_answer_file(url: &str) -> Result<Vec<u8>> {
+    if !is_answer_file_url(url) {
+        bail!("not a generated-file link");
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let mut response = client
+        .get(url)
+        .header("User-Agent", ANSWER_FILE_USER_AGENT)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut data: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        data.extend_from_slice(&chunk);
+        if data.len() > MAX_ANSWER_FILE_BYTES {
+            bail!("the generated file is larger than 20 MB");
+        }
+    }
+    Ok(data)
+}
+
+/// The text of one downloaded file: UTF-8 (a leading BOM dropped, bad bytes replaced), trimmed.
+pub fn answer_file_bytes_to_text(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).trim().to_string()
+}
+
+/// `_answer_file_text`: the text of the file AI Mode generated for this answer, "" when there is
+/// none. A file that cannot be read is reported in `notes` and the page text is used.
+pub async fn answer_file_text(page: &Value, prefer_html: bool, notes: &mut Vec<String>) -> String {
+    for (url, name) in answer_file_candidates(page, prefer_html) {
+        let label = if name.is_empty() { "answer".to_string() } else { name.clone() };
+        match download_answer_file(&url).await {
+            Ok(bytes) => {
+                let text = answer_file_bytes_to_text(&bytes);
+                if !text.is_empty() {
+                    notes.push(format!(
+                        "Gemini Free: read AI Mode's file {label} ({} characters)",
+                        text.chars().count()
+                    ));
+                    return text;
+                }
+            }
+            Err(error) => notes.push(format!("Gemini Free: could not read AI Mode's file {label}: {error}")),
+        }
+    }
+    String::new()
+}
+
+fn has_answer_file(page: &Value) -> bool {
+    page.get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|item| is_answer_file_url(item.get("url").and_then(Value::as_str).unwrap_or("")))
+}
+
+/// `_html_code_and_outside`: the text of the answer's code block(s) and the answer text that is
+/// not inside one.
+fn html_code_and_outside(page: &Value) -> (String, String) {
+    let code = page
+        .get("codeBlocks")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(code_block_payload)
+                .filter(|b| !b.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let fenced = Regex::new(r"(?s)```.*?(```|\z)").unwrap();
+    let outside = clean_answer_text(
+        &fenced
+            .replace_all(&clean_answer_text(str_of(page, "answerText")), "")
+            .to_string(),
+    );
+    (code, outside)
+}
+
+/// `_needs_file_follow_up`: an HTML request got a real answer without its structure (no
+/// generated file, and no HTML at all or a code block that ended early).
+pub fn needs_file_follow_up(page: &Value) -> bool {
+    if !page.is_object()
+        || page_problem(page).is_some()
+        || page.get("notAiMode").and_then(Value::as_bool).unwrap_or(false)
+    {
+        return false;
+    }
+    let answer = str_of(page, "answerText").trim();
+    if answer.is_empty()
+        || answer.to_ascii_lowercase().contains(NO_RESPONSE_MARKER)
+        || web_results_only(answer)
+        || answer.lines().any(contains_generation_failure)
+    {
+        return false;
+    }
+    if has_answer_file(page) {
+        return false;
+    }
+    let (code, outside) = html_code_and_outside(page);
+    if !code.is_empty() {
+        return outside.chars().count() > MAX_TEXT_OUTSIDE_CODE_BLOCK;
+    }
+    static CLOSING: OnceLock<Regex> = OnceLock::new();
+    let closing = CLOSING.get_or_init(|| Regex::new(r"(?i)</(?:p|div|h[1-6]|li|tr|blockquote)>").unwrap());
+    closing.find_iter(answer).count() < 2
+}
+
+fn stable_ms() -> u128 {
+    std::env::var("GEMINI_FREE_STABLE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u128>().ok())
+        .unwrap_or(8000)
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,6 +1353,80 @@ impl AiModePage {
             deadline.saturating_duration_since(started).as_secs().max(1)
         )
     }
+
+    /// `_ask_for_answer_file`: type `follow_up` into the same conversation and wait for the file
+    /// of the new answer. Returns `(state, files)`; never fails for the page's sake (without a
+    /// file the first answer is used as it is).
+    async fn ask_for_answer_file(
+        &mut self,
+        follow_up: &str,
+        first: &Value,
+        deadline: Instant,
+    ) -> (String, Vec<Value>) {
+        let before = first.get("answerCount").and_then(Value::as_i64).unwrap_or(0);
+        let set = self.run_json(&set_prompt_script(follow_up), 15000).await;
+        if !set.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return ("no prompt box for the follow-up".into(), Vec::new());
+        }
+        let click_deadline = Instant::now() + Duration::from_secs(10);
+        let mut clicked = false;
+        while Instant::now() < click_deadline && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if self
+                .run_json(CLICK_SEND_SCRIPT, 10000)
+                .await
+                .get("ok")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                clicked = true;
+                break;
+            }
+        }
+        if !clicked {
+            return ("the follow-up could not be sent".into(), Vec::new());
+        }
+        let stable = stable_ms();
+        let first_text = str_of(first, "answerText").to_string();
+        let mut last_answer = String::new();
+        let mut last_change = Instant::now();
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let snapshot = self.snapshot().await;
+            if snapshot.is_null() {
+                continue;
+            }
+            if page_problem(&snapshot).is_some() {
+                return ("the page needed the user during the follow-up".into(), Vec::new());
+            }
+            let answer = str_of(&snapshot, "answerText").to_string();
+            let count = snapshot.get("answerCount").and_then(Value::as_i64).unwrap_or(0);
+            let new_answer = count > before || (!answer.is_empty() && answer != first_text);
+            if !new_answer || answer.is_empty() {
+                continue;
+            }
+            let files: Vec<Value> = snapshot
+                .get("files")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|item| is_answer_file_url(item.get("url").and_then(Value::as_str).unwrap_or("")))
+                .cloned()
+                .collect();
+            if !files.is_empty() {
+                return ("file".into(), files);
+            }
+            if answer != last_answer {
+                last_answer = answer;
+                last_change = Instant::now();
+            } else if last_change.elapsed().as_millis() >= stable
+                && snapshot.get("pending").and_then(Value::as_i64).unwrap_or(0) == 0
+            {
+                return ("the follow-up answer had no file".into(), Vec::new());
+            }
+        }
+        ("the follow-up did not finish in time".into(), Vec::new())
+    }
 }
 
 pub struct SearchGeminiAdapter {
@@ -1145,7 +1483,20 @@ async fn submit(
         bail!("AI Mode send button not ready");
     }
     status("search/gemini: waiting for the answer...");
-    page.wait_for_answer(deadline).await
+    let mut result = page.wait_for_answer(deadline).await?;
+    if !request.file_follow_up.is_empty() && needs_file_follow_up(&result) {
+        status("search/gemini: asking AI Mode for the answer as an HTML file...");
+        let (state, files) = page
+            .ask_for_answer_file(&request.file_follow_up, &result, deadline)
+            .await;
+        status(&format!("search/gemini: file follow-up: {state}"));
+        result["file_follow_up"] = json!(state);
+        if !files.is_empty() {
+            // The first answer stays the page text; the file of the second one is the result.
+            result["files"] = Value::Array(files);
+        }
+    }
+    Ok(result)
 }
 
 #[async_trait]
@@ -1168,11 +1519,20 @@ impl ModelProvider for SearchGeminiAdapter {
         let _guard = browser_lock().lock().await;
         let mut page = AiModePage::open(&self.manifest).await?;
         let snapshot = submit(&mut page, &request, &on_delta, deadline).await?;
-        let content = extract_content(
+        // A file AI Mode generated is the answer itself.
+        let mut notes = Vec::new();
+        let file_text = answer_file_text(&snapshot, request.expects_html, &mut notes).await;
+        if let Some(cb) = &on_delta {
+            for note in &notes {
+                cb(StreamDelta::Status(note.clone()));
+            }
+        }
+        let content = extract_content_with_file(
             &snapshot,
             request.expects_html,
             request.expects_markdown,
             request.prompt_url_chars,
+            &file_text,
         )?;
         if let Some(cb) = &on_delta {
             cb(StreamDelta::Content(content.clone()));
@@ -1284,6 +1644,81 @@ mod tests {
         assert!(extract_content(&web, false, false, 50000).unwrap_err().to_string().contains(KIND_TOO_LONG));
         let html = json!({"url": "https://www.google.com/search", "answerText": "x", "codeBlocks": ["<p>a</p>\n```\ntrailing"]});
         assert_eq!(extract_content(&html, true, false, 0).unwrap(), "<p>a</p>");
+    }
+
+    const HTML_FILE: &str = "https://contribution.usercontent.google.com/download?c=x&agsi=CAESCXRleHQvSHRtbBoMY2hhcHRlci5odG1s";
+    const IMAGE_FILE: &str = "https://contribution.usercontent.google.com/download?c=y&agsi=EgppbWFnZS9wbmcaB3BpYy5wbmc";
+    const TEXT_FILE: &str = "https://contribution.usercontent.google.com/download?c=z&agsi=AQJ0ZXh0L3BsYWluA25vdGVzLnR4dA";
+
+    #[test]
+    fn generated_file_links_are_recognised_and_read_from_agsi() {
+        assert!(is_answer_file_url(HTML_FILE));
+        assert!(is_answer_file_url("https://usercontent.google.com/x"));
+        assert!(!is_answer_file_url("http://contribution.usercontent.google.com/x"));
+        assert!(!is_answer_file_url("https://evilusercontent.google.com.example/x"));
+        assert!(!is_answer_file_url("https://www.google.com/search"));
+        assert_eq!(answer_file_meta(HTML_FILE), ("text/html".into(), "chapter.html".into()));
+        assert_eq!(answer_file_meta(IMAGE_FILE), ("image/png".into(), "pic.png".into()));
+        assert_eq!(answer_file_meta(TEXT_FILE), ("text/plain".into(), "notes.txt".into()));
+        assert_eq!(answer_file_meta("https://x.usercontent.google.com/d"), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn html_requests_read_the_html_file_first_and_skip_images() {
+        let page = json!({"files": [
+            {"url": TEXT_FILE}, {"url": IMAGE_FILE}, {"url": HTML_FILE},
+            {"url": "https://example.com/chapter.html"}
+        ]});
+        let html_first: Vec<String> = answer_file_candidates(&page, true).into_iter().map(|c| c.0).collect();
+        assert_eq!(html_first, vec![HTML_FILE.to_string(), TEXT_FILE.to_string()]);
+        let text_first: Vec<String> = answer_file_candidates(&page, false).into_iter().map(|c| c.0).collect();
+        assert_eq!(text_first, vec![TEXT_FILE.to_string(), HTML_FILE.to_string()]);
+        assert_eq!(answer_file_bytes_to_text(b"\xEF\xBB\xBF <p>Hi</p>\n"), "<p>Hi</p>");
+    }
+
+    #[test]
+    fn a_generated_file_is_the_answer() {
+        let page = json!({"url": "https://www.google.com/search", "answerText": "Here is your file:", "codeBlocks": []});
+        assert_eq!(
+            extract_content_with_file(&page, true, false, 0, "<p>Whole chapter</p>").unwrap(),
+            "<p>Whole chapter</p>"
+        );
+        // A page that is not an answer still fails first.
+        let blocked = json!({"url": "https://www.google.com/sorry/index", "text": ""});
+        assert!(extract_content_with_file(&blocked, true, false, 0, "<p>x</p>").is_err());
+    }
+
+    #[test]
+    fn html_answers_without_structure_get_the_file_follow_up() {
+        assert_eq!(file_follow_up_from(None), FILE_FOLLOW_UP_PROMPT);
+        assert_eq!(file_follow_up_from(Some(" off ".into())), "");
+        assert_eq!(file_follow_up_from(Some("Give me that as an .html file".into())), "Give me that as an .html file");
+        if std::env::var("GEMINI_FREE_FILE_FOLLOW_UP").is_err() {
+            assert_eq!(
+                build_request(&req("Translate.", "<p>Hello</p>")).unwrap().file_follow_up,
+                FILE_FOLLOW_UP_PROMPT
+            );
+        }
+        assert!(build_request(&req("Translate.", "Hello")).unwrap().file_follow_up.is_empty());
+
+        let base = |answer: &str| json!({"url": "https://www.google.com/search", "answerText": answer});
+        // Plain text: no tags at all.
+        assert!(needs_file_follow_up(&base("Chapter one\nHe walked.")));
+        // The answer shows its tags: structure enough.
+        assert!(!needs_file_follow_up(&base("<p>a</p>\n<p>b</p>")));
+        // A whole code block is structure enough; one that ended early is not.
+        let mut whole = base("```html\n<p>a</p>\n```");
+        whole["codeBlocks"] = json!(["<p>a</p>"]);
+        assert!(!needs_file_follow_up(&whole));
+        let mut early = base(&format!("```html\n<p>a</p>\n```\n{}", "rest of the chapter. ".repeat(30)));
+        early["codeBlocks"] = json!(["<p>a</p>"]);
+        assert!(needs_file_follow_up(&early));
+        // Already a file, or no real answer: no follow-up.
+        let mut with_file = base("Here is your file:");
+        with_file["files"] = json!([{"url": HTML_FILE}]);
+        assert!(!needs_file_follow_up(&with_file));
+        assert!(!needs_file_follow_up(&base("12 sites")));
+        assert!(!needs_file_follow_up(&base("")));
     }
 
     #[test]

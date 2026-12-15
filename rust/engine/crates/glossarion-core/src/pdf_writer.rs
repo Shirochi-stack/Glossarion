@@ -43,11 +43,64 @@ pub struct PdfOptions {
     pub compress_images: bool,
     /// "Image Compression Quality" (`image_compression_quality`): the JPEG quality of Fast Rendering.
     pub jpeg_quality: u8,
-    /// "Use Rapid Workspace Compiler" (`pdf_use_rapid_workspace_compiler`): chapters are parsed in
-    /// parallel batches; off (and with a generated table of contents) one after another.
+    /// "Use Rapid Workspace Compiler" (`pdf_use_rapid_workspace_compiler`, `pdf_workspace_compiler.py`):
+    /// the chapters are split into contiguous shards of about the same HTML size, laid out on parallel
+    /// threads and merged in order; off, one batch after another.
     pub rapid_compiler: bool,
-    /// "Render Batch Size" (`pdf_render_batch_size`): chapters parsed in one parallel batch.
+    /// "Render Batch Size" (`pdf_render_batch_size`): chapters laid out per batch by the standard
+    /// (sequential) compiler.
     pub render_batch_size: usize,
+    /// "Extraction Workers" (`pdf_extraction_workers`): shards the rapid compiler lays out at once.
+    pub workers: usize,
+}
+
+/// `resolve_pdf_extraction_workers`: `auto` is half of the logical CPUs; a number is kept to the
+/// CPUs there are.
+pub fn resolve_pdf_workers(raw: &str, cpus: usize) -> usize {
+    let cpus = cpus.max(1);
+    let automatic = (cpus / 2).max(1);
+    let requested = match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "automatic" | "default" | "0" => automatic,
+        s => s.parse::<usize>().unwrap_or(automatic),
+    };
+    requested.clamp(1, cpus)
+}
+
+fn cpu_count() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+/// `build_balanced_bookmark_render_jobs`: contiguous ranges of chapters, one per worker (at most one
+/// per chapter), each ending where the running HTML size is nearest its share of the total.
+pub fn balanced_jobs(lengths: &[usize], workers: usize) -> Vec<std::ops::Range<usize>> {
+    let n = lengths.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let jobs = workers.max(1).min(n);
+    if jobs == 1 {
+        return vec![0..n];
+    }
+    let mut prefix = vec![0usize; n + 1];
+    for i in 0..n {
+        prefix[i + 1] = prefix[i] + lengths[i].max(1);
+    }
+    let total = prefix[n];
+    let mut out = Vec::with_capacity(jobs);
+    let mut start = 0usize;
+    for k in 0..jobs {
+        let left = jobs - k;
+        let end = if left == 1 {
+            n
+        } else {
+            let target = total * (k + 1) / jobs;
+            let (lo, hi) = (start + 1, n - (left - 1));
+            (lo..=hi).min_by_key(|&e| prefix[e].abs_diff(target)).unwrap_or(lo)
+        };
+        out.push(start..end);
+        start = end;
+    }
+    out
 }
 
 impl Default for PdfOptions {
@@ -68,6 +121,7 @@ impl Default for PdfOptions {
             jpeg_quality: 80,
             rapid_compiler: true,
             render_batch_size: 50,
+            workers: resolve_pdf_workers("auto", cpu_count()),
         }
     }
 }
@@ -118,6 +172,14 @@ impl PdfOptions {
             render_batch_size: cfg
                 .get_u64_any(&["pdf_render_batch_size"], d.render_batch_size as u64)
                 .clamp(1, 1000) as usize,
+            workers: resolve_pdf_workers(
+                &cfg.get("pdf_extraction_workers")
+                    .ok()
+                    .flatten()
+                    .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
+                    .unwrap_or_default(),
+                cpu_count(),
+            ),
         }
     }
 }
@@ -147,31 +209,6 @@ fn convert_image(bytes: &[u8], jpeg_quality: Option<u8>) -> Option<PdfImage> {
     }
 }
 
-/// The blocks of every chapter. With the rapid compiler the chapters are parsed on parallel threads,
-/// `render_batch_size` at a time; the result is the same either way.
-fn parse_chapters(chapters: &[PdfChapter], opts: &PdfOptions) -> Vec<Vec<Block>> {
-    if !opts.rapid_compiler || opts.generate_toc || chapters.len() < 2 {
-        return chapters.iter().map(|c| html_to_blocks(&c.html)).collect();
-    }
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).max(1);
-    let mut out = Vec::with_capacity(chapters.len());
-    for batch in chapters.chunks(opts.render_batch_size.max(1)) {
-        let per = batch.len().div_ceil(threads).max(1);
-        let parsed: Vec<Vec<Vec<Block>>> = std::thread::scope(|s| {
-            let handles: Vec<_> = batch
-                .chunks(per)
-                .map(|part| s.spawn(move || part.iter().map(|c| html_to_blocks(&c.html)).collect::<Vec<_>>()))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
-        out.extend(parsed.into_iter().flatten());
-    }
-    out
-}
-
 #[derive(Debug, Clone)]
 pub struct PdfChapter {
     pub title: String,
@@ -198,7 +235,33 @@ pub enum Block {
     Image {
         src: String,
     },
+    /// A table: its rows of cells (text, header cell).
+    Table {
+        rows: Vec<Vec<(String, bool)>>,
+    },
     Rule,
+}
+
+fn cell_text(cur: &str) -> String {
+    cur.split('\n')
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// End the open table cell (if any): its text goes to the last row.
+fn close_cell(cur: &mut String, cell: &mut Option<bool>, rows: &mut Vec<Vec<(String, bool)>>) {
+    if let Some(header) = cell.take() {
+        if rows.is_empty() {
+            rows.push(Vec::new());
+        }
+        let text = cell_text(cur);
+        if let Some(row) = rows.last_mut() {
+            row.push((text, header));
+        }
+    }
+    cur.clear();
 }
 
 fn decode_entities(s: &str) -> String {
@@ -272,7 +335,7 @@ fn attr_value(attrs: &str, names: &[&str]) -> Option<String> {
     None
 }
 
-/// Split XHTML into headings, paragraphs and images.
+/// Split XHTML into headings, paragraphs, tables and images.
 pub fn html_to_blocks(html: &str) -> Vec<Block> {
     static TOKEN: OnceLock<Regex> = OnceLock::new();
     let token = TOKEN.get_or_init(|| {
@@ -284,6 +347,11 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
     let mut align: Option<Align> = None;
     let mut skip_until: Option<String> = None;
     let mut pre = false;
+    // the table being read: its nesting depth, rows, the open cell (header or not) and its images
+    let mut table_depth = 0usize;
+    let mut rows: Vec<Vec<(String, bool)>> = Vec::new();
+    let mut cell: Option<bool> = None;
+    let mut table_images: Vec<String> = Vec::new();
     let flush = |cur: &mut String,
                  heading: &mut Option<u8>,
                  align: &mut Option<Align>,
@@ -334,7 +402,61 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
             }
             continue;
         }
+        if table_depth > 0 {
+            match name.as_str() {
+                "head" | "style" | "script" | "title" if !closing => {
+                    if !attrs.trim_end().ends_with('/') {
+                        skip_until = Some(name.clone());
+                    }
+                }
+                "table" if !closing => table_depth += 1,
+                "table" => {
+                    table_depth -= 1;
+                    if table_depth == 0 {
+                        close_cell(&mut cur, &mut cell, &mut rows);
+                        let finished: Vec<Vec<(String, bool)>> =
+                            rows.drain(..).filter(|r| r.iter().any(|(t, _)| !t.is_empty())).collect();
+                        if !finished.is_empty() {
+                            blocks.push(Block::Table { rows: finished });
+                        }
+                        for src in table_images.drain(..) {
+                            blocks.push(Block::Image { src });
+                        }
+                    }
+                }
+                "tr" if table_depth == 1 => {
+                    close_cell(&mut cur, &mut cell, &mut rows);
+                    if !closing {
+                        rows.push(Vec::new());
+                    }
+                }
+                "td" | "th" if table_depth == 1 => {
+                    close_cell(&mut cur, &mut cell, &mut rows);
+                    if !closing {
+                        cell = Some(name == "th");
+                    }
+                }
+                "img" | "image" => {
+                    if let Some(src) = attr_value(attrs, &["src", "xlink:href", "href"]) {
+                        table_images.push(src);
+                    }
+                }
+                "br" | "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr" | "td" | "th" => {
+                    if cell.is_some() {
+                        cur.push('\n');
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         match name.as_str() {
+            "table" if !closing => {
+                flush(&mut cur, &mut heading, &mut align, &mut blocks);
+                table_depth = 1;
+                rows.clear();
+                cell = None;
+            }
             "head" | "style" | "script" | "title" if !closing => {
                 if !attrs.trim_end().ends_with('/') {
                     skip_until = Some(name.clone());
@@ -374,6 +496,17 @@ pub fn html_to_blocks(html: &str) -> Vec<Block> {
                 }
             }
             _ => {}
+        }
+    }
+    if table_depth > 0 {
+        // a table left open at the end of the document
+        close_cell(&mut cur, &mut cell, &mut rows);
+        let finished: Vec<Vec<(String, bool)>> = rows.drain(..).filter(|r| !r.is_empty()).collect();
+        if !finished.is_empty() {
+            blocks.push(Block::Table { rows: finished });
+        }
+        for src in table_images.drain(..) {
+            blocks.push(Block::Image { src });
         }
     }
     if skip_until.is_none() {
@@ -972,10 +1105,86 @@ impl<'a> Layout<'a> {
         let x = MARGIN_X + (max_w - w) / 2.0;
         let y = self.y;
         let page = self.pages.last_mut().unwrap();
+        // named by its place on the page, so pages laid out on other threads merge unchanged
         page.images.push(idx);
-        page.content.extend_from_slice(
-            format!("q {w:.2} 0 0 {h:.2} {x:.2} {y:.2} cm /Im{} Do Q\n", idx + 1).as_bytes(),
-        );
+        let name = page.images.len();
+        page.content.extend_from_slice(format!("q {w:.2} 0 0 {h:.2} {x:.2} {y:.2} cm /Im{name} Do Q\n").as_bytes());
+        self.y -= 8.0;
+    }
+
+    /// Greedy line wrapping of one line of text to `width` points.
+    fn wrap_lines(&self, text: &str, size: f32, bold: bool, width: f32) -> Vec<String> {
+        let space_w = self.mode.width(' ', bold) * size / 1000.0;
+        let mut out = Vec::new();
+        let mut line = String::new();
+        let mut w = 0f32;
+        for t in Self::tokens(text) {
+            let tw = self.text_width(&t.text, bold, size);
+            let add = if line.is_empty() || !t.space_before { 0.0 } else { space_w };
+            if !line.is_empty() && w + add + tw > width {
+                out.push(std::mem::take(&mut line));
+                w = 0.0;
+            }
+            if !line.is_empty() && t.space_before {
+                line.push(' ');
+                w += space_w;
+            }
+            line.push_str(&t.text);
+            w += tw;
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+        out
+    }
+
+    /// A table as a grid: equal columns, each cell's text wrapped in it, header cells bold; a row that
+    /// does not fit goes to the next page.
+    fn table(&mut self, rows: &[Vec<(String, bool)>], size: f32) {
+        let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        if cols == 0 {
+            return;
+        }
+        let width = PAGE_W - 2.0 * MARGIN_X;
+        let col_w = width / cols as f32;
+        let pad = 3.0f32;
+        let leading = size * 1.3;
+        let max_h = PAGE_H - MARGIN_TOP - MARGIN_BOTTOM;
+        self.y -= 4.0;
+        for row in rows {
+            let cells: Vec<(Vec<String>, bool)> = (0..cols)
+                .map(|c| match row.get(c) {
+                    Some((text, header)) => (
+                        text.split('\n').flat_map(|l| self.wrap_lines(l, size, *header, col_w - 2.0 * pad)).collect(),
+                        *header,
+                    ),
+                    None => (Vec::new(), false),
+                })
+                .collect();
+            let lines = cells.iter().map(|(l, _)| l.len()).max().unwrap_or(0).max(1);
+            let row_h = (lines as f32 * leading + 2.0 * pad).min(max_h);
+            if self.y - row_h < MARGIN_BOTTOM {
+                self.new_page();
+            }
+            let top = self.y;
+            let mut grid = String::from("q 0.5 w 0.55 G\n");
+            for c in 0..cols {
+                let x = MARGIN_X + c as f32 * col_w;
+                grid.push_str(&format!("{x:.2} {:.2} {col_w:.2} {row_h:.2} re S\n", top - row_h));
+            }
+            grid.push_str("Q\n");
+            self.pages.last_mut().unwrap().content.extend_from_slice(grid.as_bytes());
+            for (c, (lines, bold)) in cells.iter().enumerate() {
+                for (li, line) in lines.iter().enumerate() {
+                    let y = top - pad - (li as f32 + 1.0) * leading + size * 0.3;
+                    if y < top - row_h {
+                        break;
+                    }
+                    self.show(line, MARGIN_X + c as f32 * col_w + pad, y, size, *bold, 0.0);
+                }
+            }
+            self.y = top - row_h;
+        }
         self.y -= 8.0;
     }
 }
@@ -1064,6 +1273,13 @@ fn collect_chars(chapters: &[PdfChapter], title: &str, author: &str) -> BTreeSet
         for b in html_to_blocks(&ch.html) {
             match b {
                 Block::Heading { text, .. } | Block::Para { text, .. } => add(&text),
+                Block::Table { rows } => {
+                    for row in &rows {
+                        for (text, _) in row {
+                            add(text);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1073,77 +1289,59 @@ fn collect_chars(chapters: &[PdfChapter], title: &str, author: &str) -> BTreeSet
     set
 }
 
-/// Render the chapters to a PDF file. `load_image(base_dir, src)` returns the bytes of an image the
-/// chapter refers to. Returns the page count.
-pub fn render_pdf(
-    out_path: &Path,
-    title: &str,
-    chapters: &[PdfChapter],
-    opts: &PdfOptions,
-    load_image: &dyn Fn(&str, &str) -> Option<Vec<u8>>,
-) -> Result<usize> {
-    if chapters.is_empty() {
-        bail!("No chapters to render");
-    }
-    let chars = collect_chars(chapters, title, &opts.author);
-    let needs_unicode = chars
-        .iter()
-        .any(|&c| winansi_byte(c).is_none() && transliterate(c).is_none());
-    let mode = if needs_unicode {
-        match CidFont::best_for(&chars) {
-            Some(f) => FontMode::Cid(Box::new(f)),
-            None => FontMode::Std,
-        }
-    } else {
-        FontMode::Std
-    };
-
-    let base_size = opts.font_size.clamp(7.0, 20.0);
-    let resolve_align = |block_align: Option<Align>, is_heading: bool, level: u8| -> Align {
-        let default = if opts.rtl { Align::Right } else { Align::Left };
-        if is_heading {
-            let setting = match opts.header_alignment.as_str() {
-                "left" => Some(Align::Left),
-                "center" => Some(Align::Center),
-                "right" => Some(Align::Right),
-                _ => None,
-            };
-            return setting.or(block_align).unwrap_or(if level == 1 && !opts.rtl {
-                Align::Center
-            } else {
-                default
-            });
-        }
-        let base = match opts.paragraph_alignment.as_str() {
+/// The alignment of a block: the heading / paragraph settings first, then the block's own.
+fn resolve_align(opts: &PdfOptions, block_align: Option<Align>, is_heading: bool, level: u8) -> Align {
+    let default = if opts.rtl { Align::Right } else { Align::Left };
+    if is_heading {
+        let setting = match opts.header_alignment.as_str() {
             "left" => Some(Align::Left),
             "center" => Some(Align::Center),
             "right" => Some(Align::Right),
             _ => None,
         };
-        let resolved = base.or(block_align).unwrap_or(default);
-        match opts.paragraph_justification.as_str() {
-            "justify" if resolved == Align::Left => Align::Justify,
-            "none" if resolved == Align::Justify => Align::Left,
-            _ => resolved,
-        }
+        return setting.or(block_align).unwrap_or(if level == 1 && !opts.rtl { Align::Center } else { default });
+    }
+    let base = match opts.paragraph_alignment.as_str() {
+        "left" => Some(Align::Left),
+        "center" => Some(Align::Center),
+        "right" => Some(Align::Right),
+        _ => None,
     };
+    let resolved = base.or(block_align).unwrap_or(default);
+    match opts.paragraph_justification.as_str() {
+        "justify" if resolved == Align::Left => Align::Justify,
+        "none" if resolved == Align::Justify => Align::Left,
+        _ => resolved,
+    }
+}
 
-    // body pages (chapters) first, so the table of contents knows the page numbers
-    let mut layout = Layout::new(&mode, opts);
-    let mut chapter_starts: Vec<usize> = Vec::new();
-    let mut parsed = parse_chapters(chapters, opts).into_iter();
+/// The pages of a run of chapters, laid out on their own (every chapter starts a page, so runs laid
+/// out apart merge into the same pages as one layout).
+struct Shard {
+    pages: Vec<Page>,
+    images: Vec<PdfImage>,
+    /// The page (in `pages`) each chapter starts on.
+    starts: Vec<usize>,
+}
+
+type ImageLoader<'a> = &'a (dyn Fn(&str, &str) -> Option<Vec<u8>> + Sync);
+
+fn layout_chapters(chapters: &[PdfChapter], mode: &FontMode, opts: &PdfOptions, load_image: ImageLoader<'_>) -> Shard {
+    let base_size = opts.font_size.clamp(7.0, 20.0);
+    let mut layout = Layout::new(mode, opts);
+    let mut starts: Vec<usize> = Vec::new();
     for (ci, ch) in chapters.iter().enumerate() {
         if ci > 0 || layout.pages.last().map(|p| !p.content.is_empty()).unwrap_or(false) {
             layout.new_page();
         }
-        chapter_starts.push(layout.pages.len() - 1);
-        let blocks = parsed.next().unwrap_or_else(|| html_to_blocks(&ch.html));
+        starts.push(layout.pages.len() - 1);
+        let blocks = html_to_blocks(&ch.html);
         let has_heading = blocks
             .iter()
             .any(|b| matches!(b, Block::Heading { level: 1..=2, .. }));
         if !has_heading && !ch.title.trim().is_empty() {
             layout.y -= 6.0;
-            let a = resolve_align(None, true, 1);
+            let a = resolve_align(opts, None, true, 1);
             layout.paragraph(ch.title.trim(), base_size * 1.8, true, a);
             layout.y -= 10.0;
         }
@@ -1158,14 +1356,18 @@ pub fn render_pdf(
                     };
                     layout.ensure(size * 3.0);
                     layout.y -= size * 0.5;
-                    let a = resolve_align(align, true, level);
+                    let a = resolve_align(opts, align, true, level);
                     layout.paragraph(&text, size, true, a);
                     layout.y -= size * 0.4;
                 }
                 Block::Para { text, align } => {
-                    let a = resolve_align(align, false, 0);
+                    let a = resolve_align(opts, align, false, 0);
                     layout.paragraph(&text, base_size, false, a);
                     layout.y -= base_size * 0.55;
+                }
+                Block::Table { rows } => {
+                    layout.ensure(base_size * 3.0);
+                    layout.table(&rows, base_size * 0.9);
                 }
                 Block::Rule => {
                     layout.y -= 6.0;
@@ -1195,9 +1397,77 @@ pub fn render_pdf(
             }
         }
     }
-    let body_pages = std::mem::take(&mut layout.pages);
-    let images = std::mem::take(&mut layout.images);
-    drop(layout);
+    Shard { pages: std::mem::take(&mut layout.pages), images: std::mem::take(&mut layout.images), starts }
+}
+
+/// Render the chapters to a PDF file. `load_image(base_dir, src)` returns the bytes of an image the
+/// chapter refers to. Returns the page count.
+///
+/// The rapid compiler (`pdf_use_rapid_workspace_compiler`, `pdf_workspace_compiler.py`) lays out
+/// balanced shards of chapters on `workers` threads and merges them in order; the standard compiler
+/// lays out `render_batch_size` chapters at a time. Both give the same pages.
+pub fn render_pdf(
+    out_path: &Path,
+    title: &str,
+    chapters: &[PdfChapter],
+    opts: &PdfOptions,
+    load_image: ImageLoader<'_>,
+) -> Result<usize> {
+    if chapters.is_empty() {
+        bail!("No chapters to render");
+    }
+    let chars = collect_chars(chapters, title, &opts.author);
+    let needs_unicode = chars
+        .iter()
+        .any(|&c| winansi_byte(c).is_none() && transliterate(c).is_none());
+    let mode = if needs_unicode {
+        match CidFont::best_for(&chars) {
+            Some(f) => FontMode::Cid(Box::new(f)),
+            None => FontMode::Std,
+        }
+    } else {
+        FontMode::Std
+    };
+    let base_size = opts.font_size.clamp(7.0, 20.0);
+
+    // body pages (chapters) first, so the table of contents knows the page numbers
+    let shards: Vec<Shard> = if opts.rapid_compiler && chapters.len() > 1 && opts.workers > 1 {
+        let lengths: Vec<usize> = chapters.iter().map(|c| c.html.len()).collect();
+        let jobs = balanced_jobs(&lengths, opts.workers);
+        let mode_ref = &mode;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = jobs
+                .iter()
+                .map(|r| {
+                    let part = &chapters[r.clone()];
+                    s.spawn(move || layout_chapters(part, mode_ref, opts, load_image))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
+        })
+    } else {
+        chapters
+            .chunks(opts.render_batch_size.max(1))
+            .map(|part| layout_chapters(part, &mode, opts, load_image))
+            .collect()
+    };
+    let mut body_pages: Vec<Page> = Vec::new();
+    let mut images: Vec<PdfImage> = Vec::new();
+    let mut chapter_starts: Vec<usize> = Vec::with_capacity(chapters.len());
+    for shard in shards {
+        let (page_offset, image_offset) = (body_pages.len(), images.len());
+        chapter_starts.extend(shard.starts.iter().map(|s| s + page_offset));
+        for mut page in shard.pages {
+            for ix in page.images.iter_mut() {
+                *ix += image_offset;
+            }
+            body_pages.push(page);
+        }
+        images.extend(shard.images);
+    }
 
     // front matter: title page, then the optional table of contents
     let toc_entries_per_page = 38usize;
@@ -1340,8 +1610,8 @@ pub fn render_pdf(
         }
         let c = o.stream("/Filter /FlateDecode", &deflate(&content));
         let mut xobjects = String::new();
-        for &ix in &page.images {
-            xobjects.push_str(&format!("/Im{} {} 0 R ", ix + 1, image_objs[ix]));
+        for (k, &ix) in page.images.iter().enumerate() {
+            xobjects.push_str(&format!("/Im{} {} 0 R ", k + 1, image_objs[ix]));
         }
         let res = format!(
             "<< /Font << /F1 {f_regular} 0 R /F2 {f_bold} 0 R >> /XObject << {xobjects}>> >>"
@@ -1573,19 +1843,70 @@ mod tests {
     }
 
     #[test]
-    fn rapid_compiler_parses_chapters_like_the_plain_loop() {
-        let chapters: Vec<PdfChapter> = (0..7)
+    fn rapid_compiler_lays_out_the_same_pdf_as_the_standard_one() {
+        let png = {
+            let mut c = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(4, 4, image::Rgb([9, 9, 9])).write_to(&mut c, image::ImageFormat::Png).unwrap();
+            c.into_inner()
+        };
+        let chapters: Vec<PdfChapter> = (0..9)
             .map(|i| PdfChapter {
                 title: format!("C{i}"),
-                html: format!("<body><h1>C{i}</h1><p>text {i}</p></body>"),
+                html: format!("<body><h1>C{i}</h1><p>{}</p><img src=\"a.png\"/></body>", "text ".repeat(40 * (i + 1))),
                 base_dir: String::new(),
             })
             .collect();
-        let plain: Vec<Vec<Block>> = chapters.iter().map(|c| html_to_blocks(&c.html)).collect();
-        let rapid = PdfOptions { render_batch_size: 3, ..Default::default() };
-        assert_eq!(parse_chapters(&chapters, &rapid), plain);
-        let off = PdfOptions { rapid_compiler: false, ..Default::default() };
-        assert_eq!(parse_chapters(&chapters, &off), plain);
+        let tmp = tempfile::tempdir().unwrap();
+        let loader = |_: &str, _: &str| Some(png.clone());
+        let mut pdfs = Vec::new();
+        for (rapid, workers, batch) in [(false, 1, 50), (false, 1, 2), (true, 4, 50), (true, 3, 50)] {
+            let opts = PdfOptions { rapid_compiler: rapid, workers, render_batch_size: batch, generate_toc: true, ..Default::default() };
+            let out = tmp.path().join(format!("{rapid}{workers}{batch}.pdf"));
+            render_pdf(&out, "Book", &chapters, &opts, &loader).unwrap();
+            pdfs.push(std::fs::read(&out).unwrap());
+        }
+        assert!(pdfs.iter().all(|p| *p == pdfs[0]));
+    }
+
+    #[test]
+    fn balanced_jobs_split_by_size_and_keep_order() {
+        assert_eq!(balanced_jobs(&[10, 10, 10, 10], 2), vec![0..2, 2..4]);
+        assert_eq!(balanced_jobs(&[100, 1, 1, 1], 2), vec![0..1, 1..4]);
+        assert_eq!(balanced_jobs(&[5, 5], 8), vec![0..1, 1..2]);
+        assert_eq!(balanced_jobs(&[5, 5, 5], 1), vec![0..3]);
+        assert!(balanced_jobs(&[], 4).is_empty());
+        assert_eq!(resolve_pdf_workers("auto", 8), 4);
+        assert_eq!(resolve_pdf_workers("3", 8), 3);
+        assert_eq!(resolve_pdf_workers("64", 8), 8);
+        assert_eq!(resolve_pdf_workers("x", 1), 1);
+    }
+
+    #[test]
+    fn tables_are_read_as_rows_of_cells_and_drawn_as_a_grid() {
+        let html = "<p>before</p><table><tr><th>Name</th><th>Role</th></tr><tr><td>Ari</td><td>Knight<br/>of the <b>east</b></td></tr><tr><td><img src=\"x.png\"/></td></tr></table><p>after</p>";
+        let blocks = html_to_blocks(html);
+        assert_eq!(blocks[0], Block::Para { text: "before".into(), align: None });
+        assert_eq!(
+            blocks[1],
+            Block::Table {
+                rows: vec![
+                    vec![("Name".into(), true), ("Role".into(), true)],
+                    vec![("Ari".into(), false), ("Knight\nof the east".into(), false)],
+                ]
+            }
+        );
+        assert_eq!(blocks[2], Block::Image { src: "x.png".into() });
+        assert_eq!(blocks[3], Block::Para { text: "after".into(), align: None });
+        let Block::Table { rows } = &blocks[1] else { unreachable!() };
+        let (mode, opts) = (FontMode::Std, PdfOptions::default());
+        let mut layout = Layout::new(&mode, &opts);
+        layout.table(rows, 10.0);
+        let content = String::from_utf8_lossy(&layout.pages[0].content).into_owned();
+        assert_eq!(content.matches(" re S").count(), 4, "{content}");
+        assert!(content.contains("(Name) Tj") && content.contains("(of the east) Tj"), "{content}");
+        let tmp = tempfile::tempdir().unwrap();
+        let chapters = vec![PdfChapter { title: "T".into(), html: html.into(), base_dir: String::new() }];
+        assert!(render_pdf(&tmp.path().join("t.pdf"), "T", &chapters, &opts, &|_, _| None).unwrap() >= 2);
     }
 
     #[test]

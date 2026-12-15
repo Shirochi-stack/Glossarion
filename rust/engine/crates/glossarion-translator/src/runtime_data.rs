@@ -69,7 +69,38 @@ pub const CL100K_BASE: DataAsset = DataAsset {
     sha256: "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",
 };
 
-pub const ASSETS: &[DataAsset] = &[O200K_BASE, CL100K_BASE];
+/// The sentence-transformers model PySide6's silent truncation check loads
+/// (`SentenceTransformer("all-MiniLM-L6-v2")`), as the ONNX export its own repository ships, pinned
+/// to one revision. Never downloaded on its own: only from the Optional downloads screen
+/// (`embed.rs`). Group `qa_embedding`: one row with its vocabulary.
+pub const MINILM_ONNX: DataAsset = DataAsset {
+    id: "minilm_onnx",
+    group: "qa_embedding",
+    name: "Sentence embedding model all-MiniLM-L6-v2",
+    description: "Sentence embeddings for the QA Scanner's silent truncation check (borderline chapter endings).",
+    fallback: "the silent truncation check judges borderline endings by the cheap score alone (flagged under 0.5), as PySide6 does without sentence-transformers",
+    version: "6fd5d72fe458",
+    file: "model.onnx",
+    url: "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/onnx/model.onnx",
+    size: 90_405_214,
+    sha256: "6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452",
+};
+
+/// The WordPiece vocabulary of [`MINILM_ONNX`] (same revision).
+pub const MINILM_VOCAB: DataAsset = DataAsset {
+    id: "minilm_vocab",
+    group: "qa_embedding",
+    name: "Sentence embedding vocabulary (all-MiniLM-L6-v2)",
+    description: "The tokenizer vocabulary of the sentence embedding model.",
+    fallback: "the silent truncation check judges borderline endings by the cheap score alone (flagged under 0.5), as PySide6 does without sentence-transformers",
+    version: "07eced375cec",
+    file: "vocab.txt",
+    url: "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/vocab.txt",
+    size: 231_508,
+    sha256: "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+};
+
+pub const ASSETS: &[DataAsset] = &[O200K_BASE, CL100K_BASE, MINILM_ONNX, MINILM_VOCAB];
 
 /// tiktoken's cl100k_base split pattern (tiktoken_ext/openai_public.py).
 const CL100K_PAT_STR: &str = "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}++|\\p{N}{1,3}+| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*+|\\s++$|\\s*[\\r\\n]|\\s+(?!\\S)|\\s";
@@ -364,7 +395,8 @@ pub async fn install(data_dir: &Path, a: &'static DataAsset, cancel: &Cancellati
         return Ok(p);
     }
     let dest = asset_dir(data_dir, a).join(a.file);
-    log("info", format!("Downloading {} ({}) from openaipublic…", a.name, mb(a.size)));
+    let host = a.url.split('/').nth(2).unwrap_or(a.url);
+    log("info", format!("Downloading {} ({}) from {host}…", a.name, mb(a.size)));
     let client = download_client();
     let mut next_mark: u64 = 25;
     let mut on_bytes = |done: u64| {
@@ -440,10 +472,20 @@ mod tests {
         for a in ASSETS {
             assert_eq!(a.sha256.len(), 64);
             assert!(a.sha256.starts_with(a.version));
-            assert!(a.url.starts_with("https://openaipublic.blob.core.windows.net/encodings/"));
             assert!(a.url.ends_with(a.file));
-            assert!(a.size > 1_000_000);
+            if a.group == "tokenizer" {
+                assert!(a.url.starts_with("https://openaipublic.blob.core.windows.net/encodings/"));
+                assert!(a.size > 1_000_000);
+            } else {
+                // one pinned revision of the official sentence-transformers repository
+                assert_eq!(a.group, "qa_embedding");
+                assert!(a.url.starts_with(
+                    "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/"
+                ));
+            }
         }
+        let ids: std::collections::HashSet<_> = ASSETS.iter().map(|a| asset_dir(Path::new("/d"), a)).collect();
+        assert_eq!(ids.len(), ASSETS.len());
         let p = asset_dir(Path::new("/data"), &O200K_BASE);
         assert!(p.ends_with("deps/o200k_base/446a9538cb6c"));
     }

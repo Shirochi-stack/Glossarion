@@ -10,6 +10,12 @@
 //! - `POST /api/runtime-deps/torch/download` `{"device": "cpu"|"gpu"}`: save the choice, download that libtorch
 //! - `POST /api/runtime-deps/torch/cancel`   stop the libtorch download (it resumes later)
 //! - `POST /api/runtime-deps/torch/check`    open the installed libtorch once and report whether it loads
+//! - `POST /api/runtime-deps/ffmpeg/download` download the pinned ffmpeg (`ffmpeg_deps`, never bundled)
+//! - `POST /api/runtime-deps/ffmpeg/cancel`   stop the ffmpeg download (it resumes later)
+//! - `POST /api/runtime-deps/pdfium/download` download the PDF page renderer (PDFium)
+//! - `POST /api/runtime-deps/pdfium/cancel`   stop the PDFium download (it resumes later)
+//! - `GET  /api/download-confirm`        the one-time download questions waiting for an answer
+//! - `POST /api/download-confirm/answer` `{"id": n, "accept": bool}`
 //!
 //! The answer lives in `<data dir>/deps/welcome.json`, the CPU / GPU choice in `deps/compute.json`.
 
@@ -20,7 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use glossarion_translator::compute::{self, Device};
-use glossarion_translator::{runtime_data, torch_deps};
+use glossarion_translator::{ffmpeg_deps, pdfium_deps, runtime_data, torch_deps};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -34,6 +40,37 @@ pub(crate) fn attach(router: Router<AppState>) -> Router<AppState> {
         .route("/api/runtime-deps/torch/download", post(torch_download_route))
         .route("/api/runtime-deps/torch/cancel", post(torch_cancel_route))
         .route("/api/runtime-deps/torch/check", post(torch_check_route))
+        .route("/api/runtime-deps/ffmpeg/download", post(ffmpeg_download_route))
+        .route("/api/runtime-deps/ffmpeg/cancel", post(ffmpeg_cancel_route))
+        .route("/api/runtime-deps/pdfium/download", post(pdfium_download_route))
+        .route("/api/runtime-deps/pdfium/cancel", post(pdfium_cancel_route))
+        .route("/api/download-confirm", get(confirm_pending_route))
+        .route("/api/download-confirm/answer", post(confirm_answer_route))
+}
+
+/// The one-time download questions waiting for the user (KoboldCpp models, the local voice, the
+/// Ollama install). Polling marks a window as there to ask: with none, downloads go ahead.
+async fn confirm_pending_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    glossarion_providers::download_confirm::mark_watched();
+    Json(json!({ "questions": glossarion_providers::download_confirm::pending() })).into_response()
+}
+
+/// `{"id": n, "accept": bool}`.
+async fn confirm_answer_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let Some(id) = body.get("id").and_then(Value::as_u64) else {
+        return err_resp(StatusCode::BAD_REQUEST, "id is required");
+    };
+    let accept = body.get("accept").and_then(Value::as_bool).unwrap_or(false);
+    if !glossarion_providers::download_confirm::answer(id, accept) {
+        return err_resp(StatusCode::NOT_FOUND, "That question was already answered");
+    }
+    Json(json!({ "ok": true })).into_response()
 }
 
 fn welcome_path(data_dir: &Path) -> PathBuf {
@@ -62,7 +99,27 @@ fn status_json(data_dir: &Path) -> Value {
             "gpu_kind": compute::gpu_kind(),
         },
         "torch": torch_deps::status(data_dir),
+        "ffmpeg": ffmpeg_deps::status(data_dir),
+        "pdfium": pdfium_deps::status(data_dir),
     })
+}
+
+async fn pdfium_download_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    if let Err(e) = pdfium_deps::start_install(&st.paths.data_dir) {
+        return err_resp(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    Json(status_json(&st.paths.data_dir)).into_response()
+}
+
+async fn pdfium_cancel_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    pdfium_deps::cancel_install(&st.paths.data_dir);
+    Json(status_json(&st.paths.data_dir)).into_response()
 }
 
 fn body_device(body: &Value) -> Result<Device, Response> {
@@ -119,6 +176,24 @@ async fn torch_check_route(State(st): State<AppState>, headers: HeaderMap) -> Re
     }
     let data_dir = st.paths.data_dir.clone();
     let _ = tokio::task::spawn_blocking(move || torch_deps::check(&data_dir)).await;
+    Json(status_json(&st.paths.data_dir)).into_response()
+}
+
+async fn ffmpeg_download_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    if let Err(e) = ffmpeg_deps::start_install(&st.paths.data_dir) {
+        return err_resp(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    Json(status_json(&st.paths.data_dir)).into_response()
+}
+
+async fn ffmpeg_cancel_route(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    ffmpeg_deps::cancel_install(&st.paths.data_dir);
     Json(status_json(&st.paths.data_dir)).into_response()
 }
 
@@ -215,5 +290,29 @@ mod tests {
         compute::save(tmp.path(), Device::Gpu).unwrap();
         let s = status_json(tmp.path());
         assert_eq!(s["compute"]["device"], json!(if compute::gpu_kind().is_some() { "gpu" } else { "cpu" }));
+    }
+
+    #[test]
+    fn the_status_offers_ffmpeg_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = status_json(tmp.path());
+        assert_eq!(s["ffmpeg"]["installed"], json!(false));
+        assert_eq!(s["ffmpeg"]["version"], json!(ffmpeg_deps::FFMPEG_VERSION));
+        assert_eq!(s["ffmpeg"]["supported"], json!(ffmpeg_deps::current_asset().is_some()));
+        if ffmpeg_deps::current_asset().is_some() {
+            assert!(s["ffmpeg"]["size"].as_u64().unwrap() > 10_000_000);
+        }
+        assert_eq!(s["ffmpeg"]["progress"]["running"], json!(false));
+    }
+
+    #[test]
+    fn the_status_offers_the_pdf_page_renderer_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = status_json(tmp.path());
+        assert_eq!(s["pdfium"]["installed"], json!(false));
+        assert_eq!(s["pdfium"]["build"], json!("chromium/8206"));
+        if s["pdfium"]["supported"] == json!(true) {
+            assert!(s["pdfium"]["size"].as_u64().unwrap() > 1_000_000);
+        }
     }
 }

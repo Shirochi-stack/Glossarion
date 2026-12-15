@@ -1,5 +1,5 @@
-//! Native Provider Async Batch API (OpenAI `/v1/batches`, Anthropic `/v1/messages/batches`,
-//! and Gemini `:batchGenerateContent`).
+//! Native Provider Async Batch API: OpenAI `/v1/batches`, Groq (the same API under
+//! `api.groq.com/openai/v1`), Mistral `/v1/batch/jobs` and Anthropic `/v1/messages/batches`.
 
 use anyhow::{anyhow, Result};
 use glossarion_providers::{
@@ -58,6 +58,100 @@ pub fn build_openai_jsonl(
         out.push('\n');
     }
     out
+}
+
+/// Which batch API a provider speaks (`async_batch_core.get_provider_from_model`'s providers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchApi {
+    Anthropic,
+    /// OpenAI `/v1/files` + `/v1/batches`.
+    OpenAi,
+    /// Groq: the OpenAI batch API under `https://api.groq.com/openai/v1`.
+    Groq,
+    /// Mistral: `/v1/files` + `/v1/batch/jobs`.
+    Mistral,
+    Unsupported,
+}
+
+pub fn batch_api(manifest: &ProviderManifest) -> BatchApi {
+    let id = manifest.id.to_ascii_lowercase();
+    let base = manifest.base_url.to_ascii_lowercase();
+    match manifest.adapter {
+        AdapterKind::Anthropic => BatchApi::Anthropic,
+        AdapterKind::OpenaiCompatible if id == "mistral" || base.contains("api.mistral.ai") => {
+            BatchApi::Mistral
+        }
+        AdapterKind::OpenaiCompatible if id == "groq" || base.contains("api.groq.com") => {
+            BatchApi::Groq
+        }
+        AdapterKind::OpenaiCompatible => BatchApi::OpenAi,
+        _ => BatchApi::Unsupported,
+    }
+}
+
+/// Mistral batch input JSONL. Each line carries what `_prepare_mistral_batch` puts in a request
+/// (`custom_id`, the messages, `temperature`, `max_tokens`) in the shape Mistral's batch files
+/// take: `{"custom_id", "body": {...}}`; the model goes on the job.
+pub fn build_mistral_jsonl(
+    items: &[BatchItem],
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+) -> String {
+    let mut out = String::new();
+    for item in items {
+        let mut body = json!({
+            "messages": [
+                { "role": "system", "content": item.system_prompt },
+                { "role": "user", "content": item.user_content }
+            ],
+            "temperature": temperature.unwrap_or(0.3),
+            "max_tokens": max_tokens.unwrap_or(65536),
+        });
+        if item.system_prompt.trim().is_empty() {
+            body["messages"] = json!([{ "role": "user", "content": item.user_content }]);
+        }
+        out.push_str(&json!({ "custom_id": item.custom_id, "body": body }).to_string());
+        out.push('\n');
+    }
+    out
+}
+
+/// `POST https://api.mistral.ai/v1/batch/jobs` body for an uploaded input file.
+pub fn mistral_job_body(file_id: &str, model: &str) -> Value {
+    json!({
+        "input_files": [file_id],
+        "model": model,
+        "endpoint": "/v1/chat/completions",
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum MistralState {
+    Running(String),
+    Succeeded(String),
+    Ended(String),
+}
+
+/// Mistral job status: QUEUED / RUNNING / CANCELLATION_REQUESTED run on; SUCCESS hands over
+/// `output_file`; FAILED / TIMEOUT_EXCEEDED / CANCELLED end the job.
+fn mistral_job_state(job: &Value) -> MistralState {
+    let status = job
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("QUEUED")
+        .to_string();
+    match status.as_str() {
+        "SUCCESS" => match job.get("output_file").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Some(file) => MistralState::Succeeded(file.to_string()),
+            None => MistralState::Ended(format!(
+                "SUCCESS without an output file ({} of {} requests failed)",
+                job.get("failed_requests").and_then(Value::as_u64).unwrap_or(0),
+                job.get("total_requests").and_then(Value::as_u64).unwrap_or(0)
+            )),
+        },
+        "FAILED" | "TIMEOUT_EXCEEDED" | "CANCELLED" => MistralState::Ended(status),
+        _ => MistralState::Running(status),
+    }
 }
 
 /// Parse OpenAI or Anthropic JSONL batch output into `custom_id -> translated_text`.
@@ -168,6 +262,62 @@ impl Remote<'_> {
         )
     }
 
+    fn kind(&self) -> BatchApi {
+        batch_api(self.manifest)
+    }
+
+    /// `POST {base}/files` with `purpose=batch` (OpenAI, Groq and Mistral take the same upload).
+    async fn upload_jsonl(&self, jsonl: String) -> Result<String> {
+        let base = &self.base;
+        let boundary = format!("----glossarionbatch{}", uuid::Uuid::new_v4().simple());
+        let mut mp = Vec::new();
+        mp.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"batch.jsonl\"\r\n\
+                 Content-Type: application/jsonl\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        mp.extend_from_slice(jsonl.as_bytes());
+        mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let up = self
+            .openai(self.client.post(format!("{base}/files")))
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(mp)
+            .send()
+            .await?;
+        let up_status = up.status();
+        let up_raw = up.text().await?;
+        let up_val: Value = serde_json::from_str(&up_raw).unwrap_or(Value::Null);
+        if !up_status.is_success() {
+            return Err(anyhow!("File upload failed: HTTP {up_status}: {up_raw}"));
+        }
+        Ok(up_val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing file id from /files upload"))?
+            .to_string())
+    }
+
+    async fn download_file(&self, file_id: &str) -> Result<String> {
+        let base = &self.base;
+        let resp = self
+            .openai(self.client.get(format!("{base}/files/{file_id}/content")))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(anyhow!("Failed to download results: {status} - {text}"));
+        }
+        Ok(text)
+    }
+
     async fn submit<F: FnMut(String)>(
         &self,
         model_id: &str,
@@ -217,45 +367,40 @@ impl Remote<'_> {
                 on_log(format!("📦 Anthropic batch created: {batch_id}"));
                 Ok(batch_id)
             }
-            AdapterKind::OpenaiCompatible => {
+            AdapterKind::OpenaiCompatible if self.kind() == BatchApi::Mistral => {
                 on_log(format!(
-                    "📦 Uploading OpenAI Batch JSONL ({} requests, model={model_id})…",
+                    "📦 Uploading Mistral batch JSONL ({} requests, model={model_id})…",
+                    items.len()
+                ));
+                let jsonl = build_mistral_jsonl(items, temperature, max_tokens);
+                let file_id = self.upload_jsonl(jsonl).await?;
+                let cr = self
+                    .openai(self.client.post(format!("{base}/batch/jobs")))
+                    .json(&mistral_job_body(&file_id, model_id))
+                    .send()
+                    .await?;
+                let cr_status = cr.status();
+                let cr_raw = cr.text().await?;
+                let cr_val: Value = serde_json::from_str(&cr_raw).unwrap_or(Value::Null);
+                if !cr_status.is_success() {
+                    return Err(anyhow!("Batch creation failed: HTTP {cr_status}: {cr_raw}"));
+                }
+                let batch_id = cr_val
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing job id in Mistral batch response"))?
+                    .to_string();
+                on_log(format!("📦 Mistral batch job created: {batch_id}"));
+                Ok(batch_id)
+            }
+            AdapterKind::OpenaiCompatible => {
+                let label = if self.kind() == BatchApi::Groq { "Groq" } else { "OpenAI" };
+                on_log(format!(
+                    "📦 Uploading {label} Batch JSONL ({} requests, model={model_id})…",
                     items.len()
                 ));
                 let jsonl = build_openai_jsonl(items, model_id, temperature, max_tokens);
-                let boundary = format!("----glossarionbatch{}", uuid::Uuid::new_v4().simple());
-                let mut mp = Vec::new();
-                mp.extend_from_slice(
-                    format!(
-                        "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n\
-                         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"batch.jsonl\"\r\n\
-                         Content-Type: application/jsonl\r\n\r\n"
-                    )
-                    .as_bytes(),
-                );
-                mp.extend_from_slice(jsonl.as_bytes());
-                mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-
-                let up = self
-                    .openai(self.client.post(format!("{base}/files")))
-                    .header(
-                        "Content-Type",
-                        format!("multipart/form-data; boundary={boundary}"),
-                    )
-                    .body(mp)
-                    .send()
-                    .await?;
-                let up_status = up.status();
-                let up_raw = up.text().await?;
-                let up_val: Value = serde_json::from_str(&up_raw).unwrap_or(Value::Null);
-                if !up_status.is_success() {
-                    return Err(anyhow!("Batch file upload HTTP {up_status}: {up_raw}"));
-                }
-                let file_id = up_val
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow!("Missing file id from /files upload"))?
-                    .to_string();
+                let file_id = self.upload_jsonl(jsonl).await?;
 
                 let cr = self
                     .openai(self.client.post(format!("{base}/batches")))
@@ -281,7 +426,7 @@ impl Remote<'_> {
                 Ok(batch_id)
             }
             other => Err(anyhow!(
-                "Provider adapter {:?} does not support Async Batch API (supported: OpenAI-compatible, Anthropic)",
+                "Provider adapter {:?} does not support Async Batch API (supported: OpenAI-compatible, Groq, Mistral, Anthropic)",
                 other
             )),
         }
@@ -318,6 +463,23 @@ impl Remote<'_> {
                     .await?;
                 Ok(PollState::Completed(parse_batch_jsonl(&text)))
             }
+            _ if self.kind() == BatchApi::Mistral => {
+                let pval: Value = self
+                    .openai(self.client.get(format!("{base}/batch/jobs/{batch_id}")))
+                    .send()
+                    .await?
+                    .json()
+                    .await
+                    .unwrap_or(Value::Null);
+                match mistral_job_state(&pval) {
+                    MistralState::Succeeded(out_id) => {
+                        let content = self.download_file(&out_id).await?;
+                        Ok(PollState::Completed(parse_batch_jsonl(&content)))
+                    }
+                    MistralState::Ended(status) => Ok(PollState::Failed(status)),
+                    MistralState::Running(status) => Ok(PollState::Running(status)),
+                }
+            }
             _ => {
                 let pval: Value = self
                     .openai(self.client.get(format!("{base}/batches/{batch_id}")))
@@ -337,12 +499,7 @@ impl Remote<'_> {
                             .get("output_file_id")
                             .and_then(|v| v.as_str())
                             .ok_or_else(|| anyhow!("Batch completed without output_file_id"))?;
-                        let content = self
-                            .openai(self.client.get(format!("{base}/files/{out_id}/content")))
-                            .send()
-                            .await?
-                            .text()
-                            .await?;
+                        let content = self.download_file(out_id).await?;
                         Ok(PollState::Completed(parse_batch_jsonl(&content)))
                     }
                     "failed" | "expired" | "cancelled" => Ok(PollState::Failed(status)),
@@ -358,6 +515,11 @@ impl Remote<'_> {
             AdapterKind::Anthropic => self.anthropic(
                 self.client
                     .post(format!("{base}/messages/batches/{batch_id}/cancel")),
+            ),
+            // `_cancel_mistral_job`: https://api.mistral.ai/v1/batch/jobs/{id}/cancel
+            _ if self.kind() == BatchApi::Mistral => self.openai(
+                self.client
+                    .post(format!("{base}/batch/jobs/{batch_id}/cancel")),
             ),
             _ => self.openai(self.client.post(format!("{base}/batches/{batch_id}/cancel"))),
         };
@@ -395,7 +557,7 @@ where
         AdapterKind::Anthropic | AdapterKind::OpenaiCompatible
     ) {
         return Err(anyhow!(
-            "Provider adapter {:?} does not support Async Batch API (supported: OpenAI-compatible, Anthropic)",
+            "Provider adapter {:?} does not support Async Batch API (supported: OpenAI-compatible, Groq, Mistral, Anthropic)",
             manifest.adapter
         ));
     }
@@ -540,6 +702,66 @@ mod tests {
         assert_eq!(load_pending_batch(tmp.path()), Some(p));
         clear_pending_batch(tmp.path());
         assert!(load_pending_batch(tmp.path()).is_none());
+    }
+
+    fn manifest(id: &str) -> ProviderManifest {
+        glossarion_providers::manifest::builtin_manifests()
+            .into_iter()
+            .find(|m| m.id == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn mistral_and_groq_get_their_own_batch_apis() {
+        assert_eq!(batch_api(&manifest("mistral")), BatchApi::Mistral);
+        assert_eq!(batch_api(&manifest("groq")), BatchApi::Groq);
+        assert_eq!(batch_api(&manifest("openai")), BatchApi::OpenAi);
+        assert_eq!(batch_api(&manifest("anthropic")), BatchApi::Anthropic);
+    }
+
+    #[test]
+    fn mistral_batch_lines_and_job_follow_the_batch_jobs_api() {
+        let items = vec![BatchItem {
+            custom_id: "ch_001".into(),
+            system_prompt: "Translate.".into(),
+            user_content: "<p>你好</p>".into(),
+        }];
+        let jsonl = build_mistral_jsonl(&items, None, None);
+        let line: Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+        assert_eq!(line["custom_id"], "ch_001");
+        assert_eq!(line["body"]["messages"][0]["role"], "system");
+        assert_eq!(line["body"]["messages"][1]["content"], "<p>你好</p>");
+        // `_prepare_mistral_batch` defaults: temperature 0.3, max_tokens 65536.
+        assert!((line["body"]["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+        assert_eq!(line["body"]["max_tokens"], 65536);
+        assert!(line["body"].get("model").is_none());
+        let job = mistral_job_body("file-1", "mistral-large-latest");
+        assert_eq!(job["input_files"][0], "file-1");
+        assert_eq!(job["model"], "mistral-large-latest");
+        assert_eq!(job["endpoint"], "/v1/chat/completions");
+    }
+
+    #[test]
+    fn mistral_job_states_map_to_poll_states() {
+        assert_eq!(
+            mistral_job_state(&json!({"status": "RUNNING"})),
+            MistralState::Running("RUNNING".into())
+        );
+        assert_eq!(
+            mistral_job_state(&json!({"status": "SUCCESS", "output_file": "f-9"})),
+            MistralState::Succeeded("f-9".into())
+        );
+        assert!(matches!(
+            mistral_job_state(&json!({"status": "SUCCESS", "output_file": null, "failed_requests": 2, "total_requests": 2})),
+            MistralState::Ended(_)
+        ));
+        assert_eq!(
+            mistral_job_state(&json!({"status": "TIMEOUT_EXCEEDED"})),
+            MistralState::Ended("TIMEOUT_EXCEEDED".into())
+        );
+        // Mistral's output lines carry an OpenAI chat completion under response.body.
+        let output = r#"{"id":"b1","custom_id":"ch_001","response":{"status_code":200,"body":{"choices":[{"message":{"content":"<p>Hello</p>"}}]}},"error":null}"#;
+        assert_eq!(parse_batch_jsonl(output).get("ch_001").map(String::as_str), Some("<p>Hello</p>"));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use glossarion_translator::review::{
     count_review_tokens, latest_review_backup, move_review_to_backups, restore_review_backup, review_paths_for,
-    ReviewSettings, SpecialFileRules, DEFAULT_FINAL_REVIEW_PROMPT, DEFAULT_REVIEW_PROMPT,
+    ReviewSettings, SpecialFileRules, BUILTIN_REVIEW_PROMPT_PROFILES, DEFAULT_FINAL_REVIEW_PROMPT, DEFAULT_REVIEW_PROMPT,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -81,6 +81,11 @@ fn state_json(sel: &Selection, tokens: Option<usize>) -> Value {
         "tokens": tokens,
         "default_system_prompt": DEFAULT_REVIEW_PROMPT,
         "default_final_prompt": DEFAULT_FINAL_REVIEW_PROMPT,
+        // The built-in review prompt profiles (Default, On-device) with their shipped texts.
+        "builtin_profiles": BUILTIN_REVIEW_PROMPT_PROFILES
+            .iter()
+            .map(|(name, system, final_prompt)| json!({ "name": name, "system": system, "final": final_prompt }))
+            .collect::<Vec<_>>(),
     })
 }
 

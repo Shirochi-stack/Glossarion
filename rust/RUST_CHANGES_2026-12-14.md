@@ -5,6 +5,7 @@ This lists what changed between the Orion zip provided by Discord user laotzi (`
 2. **The 10-agent gap-closing swarm,** integrated as [PR 353](https://github.com/Shirochi-stack/Glossarion/pull/353).
 3. **AuthGem parity** ([PR 352](https://github.com/Shirochi-stack/Glossarion/pull/352), merged through 353).
 4. **The fixes after you tested it:** [PR 355](https://github.com/Shirochi-stack/Glossarion/pull/355), [PR 356](https://github.com/Shirochi-stack/Glossarion/pull/356), [PR 357](https://github.com/Shirochi-stack/Glossarion/pull/357), [PR 358](https://github.com/Shirochi-stack/Glossarion/pull/358).
+5. **Round 3, closing the remaining gaps** (the round-3 integration PR, merging PRs 390-399). Section 5.
 
 ---
 
@@ -123,18 +124,13 @@ These change how translations come out, so they matter most.
 
 ## 3. Still missing in Rust
 
-The full list is in `rust/KNOWN_GAPS.md`. The main ones:
+The full list is in `rust/KNOWN_GAPS.md`. The main ones after round 3:
 
-- **Not possible without PyTorch:**
-  - YOLOv8, Qwen2-VL OCR, EasyOCR, DocTR, MAT and SD inpainting;
-  - Ollama inpainting (Ollama can't output images).
-- **Not built yet:**
-  - request merging;
-  - async batch for Gemini, Mistral and Groq;
-  - autharena (registered, but answers "not available yet").
-- **Inputs:** scanned-PDF OCR, single images and `.mp4` aren't supported.
-- **Keys:** `ENC:` encrypted keys can't be imported. The key file lives beside the PySide6 install, so Rust can't decrypt them, and you re-enter them instead.
-- **Settings:** after the two settings rounds (#375 and #388), 13 of 919 settings still do nothing in Rust (down from 80 after #375, 486 before it, and 805 before that): 11 that PySide6 saves but never reads either (`glossary_max_text_size` and ten manga keys), the Vision mode's OCR source EPUB (`vision_ocr_source_prepass`) and `skip_image_title_translation` (Rust has no single-image input). 38 more are hidden and read by nothing, each with its reason (no PyTorch, worker processes or Qt in Rust, PySide6 window state, or PySide6 never reads them). A few read settings still behave differently: the Python-only manga settings, the embedding threshold of the truncation check (no embedding model), image-link repair against the source page, the duplicate-retry loop without PySide6's "[RETRY]" prompt text, and the legacy CSV column order. The list is in `rust/KNOWN_GAPS.md` section 1.
+- **Cannot work in the Rust app:** `autharena/`. Glossarion runs LMArenaBridge inside its own Python worker with a Qt WebEngine browser that mints the reCAPTCHA tokens; Rust has neither, and Arena refuses headless Chrome. Its sign-in buttons are disabled with that reason.
+- **Manga, not available:** EasyOCR (the only ONNX exports read differently from EasyOCR's own weights), Qwen2-VL OCR (its ONNX export needs a vision encoder, M-RoPE decoder and tokenizer pipeline that are not ported), MAT's own checkpoint and .pt / .ckpt / .safetensors inpainting files (only a picked .onnx file runs). The YOLOv8 FP16 path was never run on a real NVIDIA GPU.
+- **PDF:** no CSS layout in PDF output, and PySide6's layout render modes read the text as Fast Semantic does.
+- **Smaller leftovers:** the image job's contextual history, CBZ of generated pictures and manual glossary file; Interactive Images prompt-profile switching, "New style from a prompt", .css import, single-character generation from the editor and non-NanoGPT video models; the encrypted Antigravity account file; the Ollama Settings dialog.
+- **Settings:** none of the 926 settings is shown and read by nothing any more (13 after #388, 80 after #375, 486 before it). 48 settings that nothing reads are hidden with their reason (mostly settings PySide6 saves but never reads, Python-only runtime switches and PySide6 window state), plus 2 the desktop app keeps as state. A few read settings still behave differently: the 5 Python-only manga keys, `pdf_render_mode`'s layout modes and the legacy CSV column order. The list is in `rust/KNOWN_GAPS.md` section 1.
 
 ---
 
@@ -157,3 +153,31 @@ The full list is in `rust/KNOWN_GAPS.md`. The main ones:
   - This fix costs about 0.1 MB.
 
 Rust built from main (e23986a4) is attached to the published v9.15.30 release. The Windows exe is 16.8 MB.
+
+---
+
+## 5. Round 3: closing the remaining gaps
+
+Ten groups worked in parallel (PRs 390-399), merged by one integration PR. Every heavy dependency downloads at runtime behind a question, pinned by size and SHA-256 and resumable; none is packaged, and CI fails a bundle that holds ONNX Runtime, a model, a torch library or ffmpeg.
+
+- **YOLOv8 on PyTorch:** a small C ABI shim lets the app run TorchScript models on the libtorch download. CI builds it for Windows, Linux and Apple Silicon and exports the three YOLOv8 bubble detectors; on a real page they find the same boxes as ultralytics.
+- **More local OCR and cleaning:** RapidOCR's builtin models, DocTR (OnnxTR exports), and your own .onnx file for MAT, Stable Diffusion and Ollama cleaning.
+- **Manga fixes:** folder import walks subfolders, RapidOCR uses PySide6's exact PP-OCRv6 files, request images are compressed like PySide6's, and Hayai OCR now runs in CI on a real crop with PySide6's exact output.
+- **New inputs:** single pictures and videos (`.mp4`, `.mov`, `.avi`, `.mkv`, `.webm`) import as books; ffmpeg is a new optional download.
+- **PDF:** images come out of PDFs, scanned PDFs become page images (PDFium is a new optional download for pages Rust cannot decode), the Vision OCR source prepass works, the rapid parallel PDF compiler and table grids are ported, and sidecars are written after each chapter.
+- **QA and AI Hunter:** image-link repair by image identity, the sentence-embedding truncation check (all-MiniLM-L6-v2, a new optional download) and PySide6's "[RETRY]" duplicate-retry texts as editable settings.
+- **Providers:** Async Batch for Groq and Mistral, Google Translate Free's target language, `fix_google_translate_html`, search/gemini's HTML-file follow-up and answer files, and the Antigravity proxy patches. Baidu and iFlytek were checked: PySide6 sends them as plain OpenAI requests too.
+- **Voices and local models:** the local Halgakos voice, KoboldCpp voices and images, Google Cloud TTS, installing and updating Ollama, split-GGUF pulls, Ollama's token ban, and a download question before each of these.
+- **Interactive Images:** the art-style picture, CSS style classes, narration, GIFs, and the editors for profiles, pictures, styles and prompts; the gender decision editor for the Relations & Gender Tracker.
+- **Keys, review and misc:** importing Glossarion's encrypted `ENC:` keys with its Fernet key, the Placeholder Text dialog, the book review's prompt profiles, File Order dialog and Font Settings, and PySide6's library card sizes.
+
+| Settings (taxonomy.json) | After #388 | After round 3 |
+|---|---|---|
+| Total | 919 | 926 |
+| Read by the engine | 844 | 854 |
+| Not read by the engine | 75 | 72 |
+| Shown and not read by the engine | 35 | 22 (all read by the desktop app or another way) |
+| Shown and read by nothing | 13 | 0 |
+| Hidden and not read | 40 | 50 (48 read by nothing, 2 desktop state) |
+
+Every round-3 feature compiled and passed CI (unit tests, the real-download tests for YOLOv8, Hayai OCR and ffmpeg, and the three platform builds). None was tried in a running app against live services.

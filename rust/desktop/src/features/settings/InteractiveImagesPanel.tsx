@@ -1,0 +1,286 @@
+import { useCallback, useEffect, useState } from "react";
+import { ImagePlus, RotateCcw, Trash2, X } from "lucide-react";
+import { SelectDropdown, Toggle } from "../../components/controls";
+import type { Api, InteractivePrompt, InteractiveReferences, InteractiveStyles } from "../../lib/api";
+import { isTauri, pickPaths } from "../../lib/platform";
+import { useSettings } from "../../state/settings";
+import { useWorkspace } from "../../state/workspace";
+
+const BTN =
+  "flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-card-hover disabled:opacity-40";
+const FIELD = "w-full rounded-[7px] border border-hairline bg-field px-2.5 py-1.5 text-[12.5px] text-fg";
+const IMAGE_FILTERS = [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }];
+
+/** A prompt is customised when its saved text differs from the built-in one. */
+export function promptIsCustom(p: InteractivePrompt, saved: unknown): boolean {
+  const text = typeof saved === "string" ? saved : p.value;
+  return text !== p.default;
+}
+
+/** The book to edit: the active book of the library (same reference the glossary views use). */
+function useBookRef(): string {
+  return useWorkspace((s) => s.activeBookPath);
+}
+
+function Section({ title, children, hint }: { title: string; hint?: string; children: React.ReactNode }) {
+  return (
+    <section className="surface-card mb-5 rounded-[12px] p-5">
+      <div className="text-[13.5px] font-medium tracking-[-0.01em] text-fg">{title}</div>
+      {hint && <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted">{hint}</div>}
+      <div className="mt-3 space-y-3">{children}</div>
+    </section>
+  );
+}
+
+function Thumb({ src, label, onRemove, active, onClick }: {
+  src: string; label: string; onRemove?: () => void; active?: boolean; onClick?: () => void;
+}) {
+  return (
+    <div className={`relative h-24 w-20 overflow-hidden rounded-[7px] border ${active ? "border-accent" : "border-hairline"}`}>
+      <img src={src} alt={label} title={label} className={`h-full w-full object-cover ${onClick ? "cursor-pointer" : ""}`} onClick={onClick} />
+      {onRemove && (
+        <button type="button" aria-label={`Remove ${label}`} onClick={onRemove}
+          className="absolute top-1 right-1 rounded-full bg-black/60 p-0.5 text-white hover:text-danger">
+          <X size={12} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Editable prompt texts (verbatim built-ins; "Reset" puts the built-in text back). */
+export function InteractivePromptsEditor({ api }: { api: Api }) {
+  const { config, setValue } = useSettings();
+  const [prompts, setPrompts] = useState<InteractivePrompt[]>([]);
+  useEffect(() => {
+    api.interactivePrompts().then((r) => setPrompts(r.prompts)).catch(() => setPrompts([]));
+  }, [api]);
+  return (
+    <Section title="Prompts" hint="The texts sent to the planner, the image model and the profile writer. The {placeholders} are filled in for each request.">
+      {prompts.map((p) => {
+        const saved = config[p.key];
+        const text = typeof saved === "string" ? saved : p.value;
+        return (
+          <div key={p.key}>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <label htmlFor={`prompt-${p.key}`} className="text-[12.5px] font-medium text-fg">{p.label}</label>
+              <button type="button" className={BTN} disabled={!promptIsCustom(p, saved)} onClick={() => setValue(p.key, p.default)}>
+                <RotateCcw size={12} /> Reset
+              </button>
+            </div>
+            <textarea id={`prompt-${p.key}`} className={`${FIELD} min-h-[110px] font-mono`} value={text}
+              onChange={(e) => setValue(p.key, e.target.value)} />
+            {p.placeholders.length > 0 && (
+              <div className="mt-0.5 text-[11.5px] text-muted">Placeholders: {p.placeholders.map((x) => `{${x}}`).join(" ")}</div>
+            )}
+          </div>
+        );
+      })}
+    </Section>
+  );
+}
+
+/** The interactive styles (CSS presets): pick, view, save as your own, delete your own. */
+export function InteractiveStylesEditor({ api }: { api: Api }) {
+  const { setValue } = useSettings();
+  const [styles, setStyles] = useState<InteractiveStyles | null>(null);
+  const [draft, setDraft] = useState("");
+  const [name, setName] = useState("");
+  const [msg, setMsg] = useState("");
+  const show = useCallback((s: InteractiveStyles) => {
+    setStyles(s);
+    const active = s.presets.find((p) => p.name === s.active);
+    setDraft(active?.css ?? "");
+    setName(active && !active.builtin ? active.name : "");
+  }, []);
+  useEffect(() => {
+    api.interactiveStyles().then(show).catch((e) => setMsg(String(e)));
+  }, [api, show]);
+  if (!styles) return null;
+  const active = styles.presets.find((p) => p.name === styles.active);
+  const pick = (v: string) => {
+    setValue("interactive_css_preset", v);
+    show({ ...styles, active: v });
+  };
+  const save = async () => {
+    try {
+      const s = await api.saveInteractiveStyle(name.trim(), draft);
+      setValue("interactive_css_preset", name.trim());
+      show(s);
+      setMsg(s.warnings?.length ? s.warnings.join("\n") : `Saved "${name.trim()}".`);
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const remove = async () => {
+    if (!active || active.builtin) return;
+    try {
+      show(await api.deleteInteractiveStyle(active.name));
+      setMsg(`Deleted "${active.name}".`);
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e));
+    }
+  };
+  return (
+    <Section title="Interactive styles" hint="CSS only: every rule is scoped under a .glx- class. The planner may give paragraphs the classes the chosen style defines.">
+      <div className="flex flex-wrap items-center gap-2">
+        <SelectDropdown label="Style preset" value={styles.active} onChange={pick} className="w-60"
+          options={styles.presets.map((p) => ({ value: p.name, label: p.builtin ? p.name : `${p.name} (yours)` }))} />
+        <button type="button" className={BTN} disabled={!active || active.builtin} onClick={() => void remove()}>
+          <Trash2 size={12} /> Delete
+        </button>
+      </div>
+      {active && active.classes.length > 0 && (
+        <div className="text-[11.5px] text-muted">Classes: {active.classes.join(", ")}</div>
+      )}
+      <textarea aria-label="Style CSS" className={`${FIELD} min-h-[160px] font-mono`} value={draft} onChange={(e) => setDraft(e.target.value)} />
+      <div className="flex flex-wrap items-center gap-2">
+        <input aria-label="Style name" className={`${FIELD} w-60`} placeholder="Name for your style" value={name} onChange={(e) => setName(e.target.value)} />
+        <button type="button" className={BTN} disabled={!name.trim() || !draft.trim()} onClick={() => void save()}>Save as my style</button>
+      </div>
+      {msg && <div className="whitespace-pre-line text-[12px] text-muted">{msg}</div>}
+    </Section>
+  );
+}
+
+/** Character references of the active book: profiles, the user's own pictures, drawn sheets, the book's art-style picture. */
+export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRef: string }) {
+  const { config, setValue } = useSettings();
+  const [refs, setRefs] = useState<InteractiveReferences | null>(null);
+  const [error, setError] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [newName, setNewName] = useState("");
+  const [pathInput, setPathInput] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!bookRef) return;
+    setError("");
+    api.interactiveReferences(bookRef).then(setRefs).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  }, [api, bookRef]);
+
+  const edit = async (body: Parameters<Api["editInteractiveReferences"]>[0]) => {
+    try {
+      setRefs(await api.editInteractiveReferences(body));
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const addPicture = async (name: string) => {
+    let path = (pathInput[name] ?? "").trim();
+    if (!path && isTauri()) path = (await pickPaths({ title: "Add a reference picture", filters: IMAGE_FILTERS }))[0] ?? "";
+    if (!path) return;
+    setPathInput((m) => ({ ...m, [name]: "" }));
+    await edit({ folder: bookRef, action: "add_image", name: name || undefined, path });
+  };
+
+  if (!bookRef) return <Section title="Character references"><p className="text-[12.5px] text-muted">Open a book in the library first.</p></Section>;
+  if (error && !refs) return <Section title="Character references"><p className="text-[12.5px] text-danger">{error}</p></Section>;
+  if (!refs) return null;
+  const choice = typeof config.interactive_images_style_reference === "string" ? config.interactive_images_style_reference : refs.style_reference;
+  const pic = (rel: string) => api.interactivePictureUrl(bookRef, rel);
+  const pictureRow = (key: string) => (
+    <div className="flex items-center gap-2">
+      <input aria-label={`Picture path ${key || "art style"}`} className={`${FIELD} flex-1`} placeholder={isTauri() ? "Browse… or paste a file path" : "Paste a file path"}
+        value={pathInput[key] ?? ""} onChange={(e) => setPathInput((m) => ({ ...m, [key]: e.target.value }))} />
+      <button type="button" className={BTN} onClick={() => void addPicture(key)}><ImagePlus size={12} /> Add picture</button>
+    </div>
+  );
+  return (
+    <>
+      <Section title="Art style" hint={refs.style_reference_hint}>
+        <div className="flex flex-wrap items-center gap-3">
+          <SelectDropdown label="Art style reference" value={choice} className="w-64"
+            options={refs.style_reference_options} onChange={(v) => setValue("interactive_images_style_reference", v)} />
+          {!["none", "book", "custom"].includes(choice) && <Thumb src={api.builtinStylePictureUrl(choice)} label={choice} />}
+        </div>
+        {choice === "custom" && (
+          <input aria-label="Art style picture path" className={FIELD} placeholder="Path to your art-style picture"
+            value={typeof config.interactive_images_style_reference_path === "string" ? config.interactive_images_style_reference_path : ""}
+            onChange={(e) => setValue("interactive_images_style_reference_path", e.target.value)} />
+        )}
+        {choice === "book" && (
+          refs.book_images.length === 0
+            ? <p className="text-[12.5px] text-muted">This book has no pictures of its own.</p>
+            : <div className="flex flex-wrap gap-2">
+                {refs.book_images.map((rel) => (
+                  <Thumb key={rel} src={api.interactivePictureUrl(bookRef, rel, true)} label={rel} active={refs.style_book === rel}
+                    onClick={() => void edit({ folder: bookRef, action: "set_style_book", rel })} />
+                ))}
+              </div>
+        )}
+        <div>
+          <div className="mb-1 text-[12.5px] font-medium text-fg">Your art-style pictures</div>
+          <div className="mb-2 flex flex-wrap gap-2">
+            {refs.style.map((rel) => (
+              <Thumb key={rel} src={pic(rel)} label={rel} onRemove={() => void edit({ folder: bookRef, action: "remove_image", rel })} />
+            ))}
+          </div>
+          {pictureRow("")}
+        </div>
+      </Section>
+      <Section title="Character references" hint="Profiles and pictures the image model gets for each character. Drawn reference sheets are kept here too.">
+        {error && <p className="text-[12.5px] text-danger">{error}</p>}
+        {refs.characters.map((c) => (
+          <div key={c.name} className="rounded-[8px] border border-hairline p-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[13px] font-semibold text-fg">{c.name}</span>
+              <button type="button" className={BTN} onClick={() => void edit({ folder: bookRef, action: "remove_character", name: c.name })}>
+                <Trash2 size={12} /> Remove
+              </button>
+            </div>
+            <textarea aria-label={`Profile of ${c.name}`} className={`${FIELD} min-h-[80px]`} value={drafts[c.name] ?? c.profile}
+              onChange={(e) => setDrafts((d) => ({ ...d, [c.name]: e.target.value }))} />
+            <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-muted">
+              <span>{c.profile_source ? `Profile: ${c.profile_source}${c.profile_updated ? ` · ${c.profile_updated}` : ""}` : "No profile yet"}</span>
+              <button type="button" className={BTN} disabled={drafts[c.name] === undefined || drafts[c.name] === c.profile}
+                onClick={() => {
+                  const text = drafts[c.name] ?? "";
+                  setDrafts((d) => { const n = { ...d }; delete n[c.name]; return n; });
+                  void edit({ folder: bookRef, action: "set_profile", name: c.name, text });
+                }}>Save profile</button>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {c.user_images.map((rel) => (
+                <Thumb key={rel} src={pic(rel)} label={rel} onRemove={() => void edit({ folder: bookRef, action: "remove_image", rel })} />
+              ))}
+              {c.drawn_images.map((rel) => (
+                <Thumb key={rel} src={pic(rel)} label={`${rel} (drawn)`} onRemove={() => void edit({ folder: bookRef, action: "remove_image", rel })} />
+              ))}
+            </div>
+            <div className="mt-2">{pictureRow(c.name)}</div>
+          </div>
+        ))}
+        <div className="flex items-center gap-2">
+          <input aria-label="New character" className={`${FIELD} w-60`} placeholder="Character name" value={newName} onChange={(e) => setNewName(e.target.value)} />
+          <button type="button" className={BTN} disabled={!newName.trim()}
+            onClick={() => { const n = newName.trim(); setNewName(""); void edit({ folder: bookRef, action: "add_character", name: n }); }}>
+            Add character
+          </button>
+        </div>
+      </Section>
+    </>
+  );
+}
+
+/** The Interactive Images editors (PySide6 interactive_images_dialogs.py) for the settings sub-section. */
+export function InteractiveImagesPanel() {
+  const api = useSettings((s) => s.api);
+  const { config, setValue } = useSettings();
+  const bookRef = useBookRef();
+  if (!api) return null;
+  return (
+    <div data-testid="interactive-images-panel">
+      <Section title="Narration" hint="Reads each finished chapter aloud with the Text-to-Speech settings and adds a player to the chapter (and to the compiled EPUB).">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-[12.5px] text-fg">Narrate chapters (TTS)</span>
+          <Toggle label="Narrate chapters (TTS)" checked={config.interactive_images_tts === true}
+            onChange={(v) => setValue("interactive_images_tts", v)} />
+        </div>
+      </Section>
+      <InteractiveReferencesEditor api={api} bookRef={bookRef} />
+      <InteractiveStylesEditor api={api} />
+      <InteractivePromptsEditor api={api} />
+    </div>
+  );
+}

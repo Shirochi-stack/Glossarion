@@ -926,9 +926,264 @@ pub fn apply_surname_tracking_placeholder(prompt: &str, s: &GlossaryPromptSettin
     expand_line_placeholder(&prompt, PH, &text)
 }
 
+// ── The Placeholder Text editor (GlossaryManager_GUI._open_placeholder_text_dialog) ─────────────────
+// The editor's own UI texts, word for word from `extract_glossary_from_epub.py` (`_LINE_NOTE`,
+// `_INLINE_NOTE`, `_EDITABLE_PLACEHOLDERS`, `_CONDITION_PHRASES`, `CONDITION_LABELS`). They are shown
+// in the dialog and never sent to a model.
+
+const LINE_NOTE: (&str, &str) = ("; its line is removed otherwise.", " An empty text removes the line. No tokens.");
+const INLINE_NOTE: (&str, &str) = (
+    "; empty otherwise (the sentence stays).",
+    " No tokens. Inline: keep the leading space.",
+);
+
+/// `_EDITABLE_PLACEHOLDERS`: (name, note parts) in the order of the placeholder line.
+pub const EDITABLE_PLACEHOLDERS: [(&str, (&str, &str)); 12] = [
+    ("description_mandatory", LINE_NOTE),
+    ("description_detailed", LINE_NOTE),
+    ("description_in_language", INLINE_NOTE),
+    ("description_excluded_note", INLINE_NOTE),
+    ("description_example", LINE_NOTE),
+    ("example", LINE_NOTE),
+    ("description_name_split_example", LINE_NOTE),
+    ("name_split_example", LINE_NOTE),
+    (
+        "gender_instruction",
+        (
+            "; empty otherwise.",
+            " Token: {gender_types} (the entry types with gender, comma-separated).",
+        ),
+    ),
+    ("subject_tracking_instruction", LINE_NOTE),
+    (
+        "relations_instruction",
+        (
+            "; its line is removed otherwise.",
+            " Tokens (all optional): {field} (the relations column name), {language} (target language), {gender_types} (the entry types with gender, comma-separated; \"character\" when none has gender), {column_rule} (the sentence that says which column the relations go in), {example_row_1} and {example_row_2} (two example rows in the prompt's column layout). Minimal: when the prompt's own column list does not include the relations column, \"Add a `{field}` column as one extra LAST column of every row. \" is put in front.",
+        ),
+    ),
+    ("surname_tracking_instruction", LINE_NOTE),
+];
+
+/// `REFINEMENT_ONLY_PLACEHOLDERS`: placeholders of the Glossary Refinement prompts only.
+pub const REFINEMENT_ONLY_PLACEHOLDERS: [&str; 1] = ["surname_tracking_instruction"];
+
+/// The flag conditions in the order of `CONDITION_LABELS`: (condition, sentence part, picker label).
+const CONDITION_TEXTS: [(&str, &str, &str); 8] = [
+    ("description", "the description column is on (Balanced/Full: 'description' in Custom Fields; Minimal: Include Description Column)", "Description column is on"),
+    ("!description", "the description column is off (Balanced/Full: no 'description' in Custom Fields; Minimal: Include Description Column off)", "Description column is off"),
+    ("gender_types", "at least one enabled entry type has gender", "An enabled entry type has gender"),
+    ("!gender_types", "no enabled entry type has gender", "No enabled entry type has gender"),
+    ("gender_context", "Include Gender Context is on", "Include Gender Context is on"),
+    ("!gender_context", "Include Gender Context is off", "Include Gender Context is off"),
+    ("relations", "the Relations Tracker is on (Minimal: and its Include Relations Column)", "Relations Tracker is on"),
+    ("!relations", "the Relations Tracker is off (Minimal: or its Include Relations Column)", "Relations Tracker is off"),
+];
+
+/// `_entry_type_label`.
+fn entry_type_label(type_name: &str) -> String {
+    let label = type_name.replace('_', " ");
+    let label = label.trim();
+    let mut chars = label.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// `describe_placeholder_condition`: a condition in words, or (`label`) the picker's short label.
+pub fn describe_condition(condition: &str, label: bool) -> String {
+    if let Some((_, phrase, short)) = CONDITION_TEXTS.iter().find(|(c, _, _)| *c == condition) {
+        let text: &str = if label { *short } else { *phrase };
+        return text.to_string();
+    }
+    let negated = condition.starts_with('!');
+    let body = condition.trim_start_matches('!');
+    let type_name = entry_type_label(body.strip_prefix("entry_type:").unwrap_or(body));
+    if label {
+        format!("{type_name} entry type is {}enabled", if negated { "not " } else { "" })
+    } else {
+        format!("{} enabled {type_name} entry type exists", if negated { "no" } else { "an" })
+    }
+}
+
+/// `describe_placeholder_conditions`.
+pub fn describe_conditions(conditions: &[String]) -> String {
+    if conditions.is_empty() {
+        return "Always active".into();
+    }
+    let parts: Vec<String> = conditions.iter().map(|c| describe_condition(c, false)).collect();
+    format!("Active when {}", parts.join(" and "))
+}
+
+/// `placeholder_note`: when the placeholder is active (`conditions`) and what it takes.
+pub fn placeholder_note(name: &str, conditions: &[String]) -> String {
+    let parts = EDITABLE_PLACEHOLDERS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, p)| *p)
+        .unwrap_or(LINE_NOTE);
+    let when = describe_conditions(conditions);
+    let note = if conditions.is_empty() {
+        format!("{when}.{}", parts.1)
+    } else {
+        format!("{when}{}{}", parts.0, parts.1)
+    };
+    if REFINEMENT_ONLY_PLACEHOLDERS.contains(&name) {
+        let mut chars = note.chars();
+        let first = chars.next().map(|c| c.to_lowercase().collect::<String>()).unwrap_or_default();
+        return format!("Glossary Refinement prompts: {first}{}", chars.as_str());
+    }
+    note
+}
+
+/// The dialog's condition pickers (`condition_options`): (label, condition) for the flags, then each
+/// entry type (and any type a condition names) as "enabled" / "not enabled", then any other stored
+/// condition.
+pub fn condition_options(conditions: &[String], entry_types: &[PromptEntryType]) -> Vec<(String, String)> {
+    let mut options: Vec<String> = CONDITION_TEXTS.iter().map(|(c, _, _)| c.to_string()).collect();
+    let mut type_names: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let named = conditions
+        .iter()
+        .filter_map(|c| c.trim_start_matches('!').strip_prefix("entry_type:").map(str::to_string));
+    for type_name in entry_types.iter().map(|t| t.name.clone()).chain(named) {
+        let key = type_key(&type_name);
+        if !keys.contains(&key) {
+            keys.push(key);
+            type_names.push(type_name);
+        }
+    }
+    for type_name in type_names {
+        options.push(format!("entry_type:{type_name}"));
+        options.push(format!("!entry_type:{type_name}"));
+    }
+    for c in conditions {
+        if !options.contains(c) {
+            options.push(c.clone());
+        }
+    }
+    options
+        .into_iter()
+        .map(|c| (describe_condition(&c, true), c))
+        .collect()
+}
+
+/// `placeholder_condition_status`: whether `conditions` hold in `mode` with these settings, and the ones
+/// that do not.
+pub fn condition_status(s: &GlossaryPromptSettings, mode: PromptMode, conditions: &[String]) -> (bool, Vec<String>) {
+    let facts = Facts::new(s, mode);
+    let unmet: Vec<String> = conditions.iter().filter(|c| !facts.holds(c)).cloned().collect();
+    (unmet.is_empty(), unmet)
+}
+
+/// What the Placeholder Text editor shows for each editable placeholder, in the placeholder line's
+/// order (`editable_placeholders` plus the dialog's "Right now" line). `draft_conditions` are the
+/// dialog's unsaved conditions ({name: [...]}); they replace the saved ones for the note, the
+/// pickers and the status (a locked condition stays, as in PySide6).
+pub fn placeholder_editor_items(s: &GlossaryPromptSettings, draft_conditions: &Map<String, Value>) -> Vec<Value> {
+    let defaults = GlossaryPromptSettings::default();
+    let entry_types = s.effective_entry_types();
+    EDITABLE_PLACEHOLDERS
+        .iter()
+        .map(|(name, _)| {
+            let name = *name;
+            let saved = s.placeholder_conditions(name);
+            let conditions: Vec<String> = match draft_conditions.get(name).and_then(Value::as_array) {
+                Some(list) => {
+                    let mut out: Vec<String> = Vec::new();
+                    for c in list.iter().filter_map(normalize_condition) {
+                        if !out.contains(&c) {
+                            out.push(c);
+                        }
+                    }
+                    if let Some(locked) = spec().locked_conditions.get(name) {
+                        for c in locked.iter().rev() {
+                            if !out.contains(c) {
+                                out.insert(0, c.clone());
+                            }
+                        }
+                    }
+                    out
+                }
+                None => saved.clone(),
+            };
+            let modes: Vec<(&str, PromptMode)> = if REFINEMENT_ONLY_PLACEHOLDERS.contains(&name) {
+                vec![("Glossary Refinement", PromptMode::Balanced)]
+            } else {
+                vec![("Balanced/Full", PromptMode::Balanced), ("Minimal", PromptMode::Minimal)]
+            };
+            let status: Vec<Value> = modes
+                .iter()
+                .map(|(label, mode)| {
+                    let (active, unmet) = condition_status(s, *mode, &conditions);
+                    let unmet: Vec<String> = unmet.iter().map(|c| describe_condition(c, true)).collect();
+                    serde_json::json!({ "label": label, "active": active, "unmet": unmet })
+                })
+                .collect();
+            let options: Vec<Value> = condition_options(&conditions, &entry_types)
+                .into_iter()
+                .map(|(label, value)| serde_json::json!({ "label": label, "value": value }))
+                .collect();
+            serde_json::json!({
+                "name": name,
+                "default": spec().texts.get(name).cloned().unwrap_or_default(),
+                "text": s.placeholder_text(name),
+                "stored": s.text_override(name).is_some(),
+                "note": placeholder_note(name, &conditions),
+                "conditions": conditions,
+                "saved_conditions": saved,
+                "default_conditions": defaults.placeholder_conditions(name),
+                "locked": spec().locked_conditions.get(name).cloned().unwrap_or_default(),
+                "options": options,
+                "status": status,
+                "refinement_only": REFINEMENT_ONLY_PLACEHOLDERS.contains(&name),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholder_editor_matches_pyside6_notes_and_conditions() {
+        let s = GlossaryPromptSettings::default();
+        let items = placeholder_editor_items(&s, &Map::new());
+        let names: Vec<&str> = items.iter().map(|i| i["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), 12);
+        assert_eq!(names[0], "description_mandatory");
+        assert_eq!(names[11], "surname_tracking_instruction");
+        // placeholder_note('description_mandatory') in PySide6
+        assert_eq!(
+            items[0]["note"],
+            "Active when the description column is on (Balanced/Full: 'description' in Custom Fields; Minimal: Include Description Column); its line is removed otherwise. An empty text removes the line. No tokens."
+        );
+        assert_eq!(
+            items[11]["note"],
+            "Glossary Refinement prompts: active when an enabled Surnames entry type exists; its line is removed otherwise. An empty text removes the line. No tokens."
+        );
+        assert_eq!(placeholder_note("example", &[]), "Always active. An empty text removes the line. No tokens.");
+        // The relations condition is locked: a draft without it keeps it.
+        let mut drafts = Map::new();
+        drafts.insert("relations_instruction".into(), serde_json::json!(["gender_context"]));
+        let items = placeholder_editor_items(&s, &drafts);
+        let rel = items.iter().find(|i| i["name"] == "relations_instruction").unwrap();
+        assert_eq!(rel["conditions"], serde_json::json!(["relations", "gender_context"]));
+        assert_eq!(rel["status"][0]["active"], false);
+        assert_eq!(rel["status"][0]["unmet"][0], "Relations Tracker is on");
+        assert_eq!(describe_condition("!entry_type:surnames", true), "Surnames entry type is not enabled");
+    }
+
+    #[test]
+    fn condition_options_list_flags_then_entry_types() {
+        let types = vec![PromptEntryType { name: "character".into(), enabled: true, has_gender: true }];
+        let opts = condition_options(&["entry_type:surname".into()], &types);
+        let values: Vec<&str> = opts.iter().map(|(_, v)| v.as_str()).collect();
+        assert_eq!(&values[..8], &["description", "!description", "gender_types", "!gender_types", "gender_context", "!gender_context", "relations", "!relations"]);
+        assert_eq!(&values[8..], &["entry_type:character", "!entry_type:character", "entry_type:surname", "!entry_type:surname"]);
+    }
 
     /// The vectors list their entry types in PySide6's order, which the default-first rebuild of
     /// `entry_types_from_value` gives back from the sorted JSON object.

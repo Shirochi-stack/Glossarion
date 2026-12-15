@@ -136,15 +136,18 @@ async fn ensure_model(data_dir: &Path, log: &(dyn Fn(String) + Sync), cancel: &C
     Ok(dir.join(NER_FILES[0].1))
 }
 
-/// Load ONNX Runtime, downloading it first when it is not installed.
-async fn ensure_runtime(data_dir: &Path, log: &(dyn Fn(String) + Sync), cancel: &CancellationToken) -> Result<()> {
+/// Load ONNX Runtime, downloading it first when it is not installed (`purpose`: what needs it,
+/// for the log line).
+pub(crate) async fn ensure_runtime(
+    data_dir: &Path,
+    purpose: &str,
+    log: &(dyn Fn(String) + Sync),
+    cancel: &CancellationToken,
+) -> Result<()> {
     if crate::manga_deps::ensure_ort(data_dir).is_ok() {
         return Ok(());
     }
-    log(format!(
-        "📥 Downloading ONNX Runtime {} for the glossary name check...",
-        crate::manga_deps::ORT_VERSION
-    ));
+    log(format!("📥 Downloading ONNX Runtime {} for {purpose}...", crate::manga_deps::ORT_VERSION));
     let client = crate::manga_deps::download_client();
     crate::manga_deps::install_ort(&client, data_dir, cancel, &mut |_| {}, &|_| {}).await?;
     crate::manga_deps::ensure_ort(data_dir)
@@ -246,6 +249,11 @@ impl WordPiece {
             .collect();
         let id = |t: &str| vocab.get(t).copied().ok_or_else(|| anyhow!("vocab.txt has no {t}"));
         Ok(Self { unk: id("[UNK]")?, cls: id("[CLS]")?, sep: id("[SEP]")?, vocab })
+    }
+
+    /// The `[CLS]` and `[SEP]` ids a sequence starts and ends with.
+    pub fn cls_sep(&self) -> (i64, i64) {
+        (self.cls, self.sep)
     }
 
     pub fn pieces(&self, word: &str) -> Vec<i64> {
@@ -591,7 +599,7 @@ pub async fn resolve_ner(
     }
     let first = state.taggers.is_empty();
     let loaded: Result<Arc<NerTagger>> = async {
-        ensure_runtime(data_dir, log, cancel).await?;
+        ensure_runtime(data_dir, "the glossary name check", log, cancel).await?;
         let model = ensure_model(data_dir, log, cancel).await?;
         let tagger = tokio::task::spawn_blocking(move || NerTagger::load(&model, threads, workers))
             .await

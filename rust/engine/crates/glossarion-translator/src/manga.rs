@@ -96,6 +96,49 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
             sha256: "5fe9e4f576e49d4e7e8b0e029d6d3cdc252abd4694113e1cae120e62c931ea79",
         }],
     },
+    // PySide6's YOLOv8 detectors (detector_type 'yolo'; `bubble_model_path` is the Hugging Face repo).
+    // The authors publish only ultralytics .pt pickles: these are their TorchScript exports (yolo export
+    // format=torchscript imgsz=640, rust/torch_runner/export_yolo.py), run by the TorchScript runner on
+    // the PyTorch download (yolo.rs); `.torchscript` files never need ONNX Runtime.
+    ModelSpec {
+        id: "yolo_speech",
+        name: "YOLOv8 Speech (comic-speech-bubble-detector-yolov8m, TorchScript)",
+        role: "detector",
+        variant: "ogkalu/comic-speech-bubble-detector-yolov8m",
+        description: "YOLOv8m speech bubble detector (text bubbles and free text). Runs on the PyTorch download.",
+        files: &[ModelFile {
+            filename: "comic-speech-bubble-detector.torchscript",
+            url: "https://github.com/Shirochi-stack/Glossarion/releases/download/torch-runner-v1/comic-speech-bubble-detector.torchscript",
+            size: 103_904_774,
+            sha256: "51694ae5316478832806efe046bf671d9c308fd09054b1730a1b099f5aff1af1",
+        }],
+    },
+    ModelSpec {
+        id: "yolo_text",
+        name: "YOLOv8 Text (comic-text-segmenter-yolov8m, TorchScript)",
+        role: "detector",
+        variant: "ogkalu/comic-text-segmenter-yolov8m",
+        description: "YOLOv8m comic text segmenter (its boxes; PySide6 does not use its masks). Runs on the PyTorch download.",
+        files: &[ModelFile {
+            filename: "comic-text-segmenter.torchscript",
+            url: "https://github.com/Shirochi-stack/Glossarion/releases/download/torch-runner-v1/comic-text-segmenter.torchscript",
+            size: 109_488_300,
+            sha256: "c6ded14c8733ba1bdda6cf38f82252d118b6af0370722929324b2bde98cc195e",
+        }],
+    },
+    ModelSpec {
+        id: "yolo_manga",
+        name: "YOLOv8 Manga (manga-text-detector-yolov8s, TorchScript)",
+        role: "detector",
+        variant: "ogkalu/manga-text-detector-yolov8s",
+        description: "YOLOv8s manga text detector (balloons, boxes, text outside balloons). Runs on the PyTorch download.",
+        files: &[ModelFile {
+            filename: "manga-text-detector.torchscript",
+            url: "https://github.com/Shirochi-stack/Glossarion/releases/download/torch-runner-v1/manga-text-detector.torchscript",
+            size: 44_948_918,
+            sha256: "ea1094f4969910b6aaaf8bd5610d8eca557aef4bb87857a542661d893edeacf0",
+        }],
+    },
     ModelSpec {
         id: "anime_onnx",
         name: "Anime / Manga LaMa inpainter (anime_onnx)",
@@ -189,6 +232,9 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
             },
         ],
     },
+    // PP-OCRv6 manga: the very files PySide6 pins (`manga_models._PPOCR_MANGA_REVISION`, v0.2: same
+    // names, sizes and SHA-256). PySide6's commit id is gone upstream, but its files are still in the
+    // repo's history at de0e793 (the last commit before the v0.3 rename).
     ModelSpec {
         id: "ppocr_manga_det",
         name: "RapidOCR manga text detector (PP-OCRv6)",
@@ -196,10 +242,10 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
         variant: "rapidocr",
         description: "Finds the text lines for RapidOCR's Japanese / Chinese and Korean readers.",
         files: &[ModelFile {
-            filename: "ppocr_manga_det.onnx",
-            url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/det/manga_det.onnx",
-            size: 1_816_958,
-            sha256: "97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172",
+            filename: "ppocr_manga_det_v0.2.onnx",
+            url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/de0e793da4e213f4b13c738204fe2a832f16d57c/det/manga_det_v0.2.onnx",
+            size: 1_816_954,
+            sha256: "d132078c46e292b226fb5a2ca52a7612ad319262dfdf493e7d8e3be435295978",
         }],
     },
     ModelSpec {
@@ -210,16 +256,16 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
         description: "RapidOCR text recognition tuned on manga: Japanese (vertical and horizontal) and Chinese.",
         files: &[
             ModelFile {
-                filename: "ppocr_manga_rec.onnx",
-                url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/rec/manga_rec.onnx",
-                size: 21_334_702,
-                sha256: "5288bd221a9a047c6b7d1ff56bb98de8c875fb613df98ebe8754946448bda540",
+                filename: "ppocr_manga_rec_v0.2.onnx",
+                url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/de0e793da4e213f4b13c738204fe2a832f16d57c/rec/manga_rec_v0.2.onnx",
+                size: 21_167_540,
+                sha256: "de12c84c63e62c80339e882e675983d886670dcb6f0147e1ed041afd6fa81888",
             },
             ModelFile {
-                filename: "ppocr_manga_dict.txt",
-                url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/ppocrv6_dict.txt",
-                size: 76_327,
-                sha256: "4f0f8971ecb95e3a4d278985d6eaac154413e81fda0b4c941db17389580e9e9b",
+                filename: "ppocr_manga_dict_v0.2.txt",
+                url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/de0e793da4e213f4b13c738204fe2a832f16d57c/ppocrv6_dict.txt",
+                size: 74_947,
+                sha256: "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
             },
         ],
     },
@@ -241,6 +287,54 @@ pub const MANGA_MODEL_CATALOG: &[ModelSpec] = &[
                 url: "https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/5c6f574b8e2230adf4287b33e736d71b9fabd28e/inference.yml",
                 size: 96_039,
                 sha256: "f757fa1c40e99edcf27e9cce879b93eb2a51fa46f5ef39095689b8c37dd75998",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "ppocr_builtin",
+        name: "RapidOCR built-in models (PP-OCRv4 Chinese)",
+        role: "ocr",
+        variant: "rapidocr",
+        description: "The models the rapidocr_onnxruntime package ships (rapidocr_language 'builtin'): PP-OCRv4 detector and Chinese reader plus the 180-degree line classifier, from RapidOCR's own model repository.",
+        files: &[
+            ModelFile {
+                filename: "ch_PP-OCRv4_det_infer.onnx",
+                url: "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+                size: 4_745_517,
+                sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+            },
+            ModelFile {
+                filename: "ch_PP-OCRv4_rec_infer.onnx",
+                url: "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
+                size: 10_857_958,
+                sha256: "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b",
+            },
+            ModelFile {
+                filename: "ch_ppocr_mobile_v2.0_cls_infer.onnx",
+                url: "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv1/ch_ppocr_mobile_v2.0_cls_infer.onnx",
+                size: 585_532,
+                sha256: "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "doctr_onnx",
+        name: "DocTR (OnnxTR exports of fast_base + crnn_vgg16_bn)",
+        role: "ocr",
+        variant: "doctr",
+        description: "DocTR's default ocr_predictor models (FAST text detector, CRNN VGG16 reader) as published by the OnnxTR project.",
+        files: &[
+            ModelFile {
+                filename: "rep_fast_base-1b89ebf9.onnx",
+                url: "https://github.com/felixdittrich92/OnnxTR/releases/download/v0.0.1/rep_fast_base-1b89ebf9.onnx",
+                size: 42_342_927,
+                sha256: "1b89ebf9b6a5e01eb21b1775efc54aab6dbf8c726dcce938e40ddcb91404b43a",
+            },
+            ModelFile {
+                filename: "crnn_vgg16_bn-743599aa.onnx",
+                url: "https://github.com/felixdittrich92/OnnxTR/releases/download/v0.7.1/crnn_vgg16_bn-743599aa.onnx",
+                size: 63_213_845,
+                sha256: "743599aa33cb4d254e14f3fe013f1c2a49eaff1329a7ec451844a0caa4f84bc5",
             },
         ],
     },
@@ -515,33 +609,64 @@ pub fn discover_manga_pages(folder: &Path) -> Result<Vec<PathBuf>> {
         }
         return Ok(pages);
     }
-    if let Ok(rd) = std::fs::read_dir(folder) {
-        let mut archives = Vec::new();
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_file() {
-                if is_supported_image_ext(&p) {
-                    pages.push(p);
-                } else if is_archive_ext(&p) {
-                    archives.push(p);
+    walk_manga_folder(folder, &mut pages);
+    Ok(pages)
+}
+
+/// Subfolders a folder import never enters: PySide6's `_add_folder` / drop list (`*_translated`,
+/// `glossary`, `ocr text`, `mangaglossary_backup`, `__macosx`) plus Glossarion Rust's own output
+/// folder (`translated/`, where the translated pages and the debug images go).
+fn skipped_manga_subfolder(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with("_translated")
+        || matches!(lower.as_str(), "translated" | "glossary" | "ocr text" | "mangaglossary_backup" | "__macosx")
+}
+
+/// PySide6's `_add_folder`: `os.walk` the folder top-down (links to folders are not followed), the
+/// files of each folder in natural order before its subfolders (also in natural order). Images are
+/// pages; every `.cbz` / `.zip` archive is unpacked where it appears and its pages added (an archive
+/// that cannot be read is skipped, as PySide6 logs and skips it). The `<stem>_pages` folder an archive
+/// is unpacked into is not walked again.
+fn walk_manga_folder(dir: &Path, pages: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => dirs.push(p),
+            _ if p.is_file() => files.push(p),
+            _ => {}
+        }
+    }
+    let by_name = |a: &PathBuf, b: &PathBuf| {
+        natural_sort_key(&a.file_name().unwrap_or_default().to_string_lossy())
+            .cmp(&natural_sort_key(&b.file_name().unwrap_or_default().to_string_lossy()))
+    };
+    files.sort_by(by_name);
+    dirs.sort_by(by_name);
+    let mut unpack_dirs: Vec<String> = Vec::new();
+    for f in files {
+        if is_supported_image_ext(&f) {
+            pages.push(f);
+        } else if is_archive_ext(&f) {
+            if let Some(stem) = f.file_stem() {
+                unpack_dirs.push(format!("{}_pages", stem.to_string_lossy()).to_lowercase());
+            }
+            if let Ok(unpacked) = extract_manga_archive(&f) {
+                if let Ok(found) = discover_manga_pages(&unpacked) {
+                    pages.extend(found);
                 }
             }
         }
-        if pages.is_empty() && !archives.is_empty() {
-            archives.sort_by(|a, b| {
-                natural_sort_key(&a.file_name().unwrap_or_default().to_string_lossy())
-                    .cmp(&natural_sort_key(&b.file_name().unwrap_or_default().to_string_lossy()))
-            });
-            let unpacked = extract_manga_archive(&archives[0])?;
-            return discover_manga_pages(&unpacked);
-        }
     }
-    pages.sort_by(|a, b| {
-        let an = a.file_name().unwrap_or_default().to_string_lossy();
-        let bn = b.file_name().unwrap_or_default().to_string_lossy();
-        natural_sort_key(&an).cmp(&natural_sort_key(&bn))
-    });
-    Ok(pages)
+    for d in dirs {
+        let name = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if skipped_manga_subfolder(&name) || unpack_dirs.contains(&name.to_lowercase()) {
+            continue;
+        }
+        walk_manga_folder(&d, pages);
+    }
 }
 
 /// The pages of several inputs, in the given order (the Manga Studio's image list): image files are
@@ -900,7 +1025,21 @@ mod tests {
                 assert!(f.size > 0, "{}: {} has no size", spec.id, f.filename);
                 assert_eq!(f.sha256.len(), 64, "{}: {} has no sha256", spec.id, f.filename);
                 assert!(f.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-                assert!(f.url.starts_with("https://huggingface.co/"), "{}", f.url);
+                // Hugging Face at a pinned revision, a GitHub release asset (OnnxTR publishes its
+                // exports only there; release assets are immutable once published), or this repo's
+                // TorchScript runner release (exports made by build-rust.yml)
+                let torchscript = f.filename.ends_with(".torchscript");
+                if torchscript {
+                    assert!(f.url == crate::torch_runner::release_url(f.filename), "{}", f.url);
+                } else {
+                    assert!(
+                        f.url.starts_with("https://huggingface.co/")
+                            || (f.url.starts_with("https://github.com/") && f.url.contains("/releases/download/")),
+                        "{}",
+                        f.url
+                    );
+                }
+                assert_eq!(torchscript, spec.id.starts_with("yolo_"), "{}", spec.id);
                 assert!(names.insert(f.filename), "two models share the file {}", f.filename);
             }
         }
@@ -911,7 +1050,18 @@ mod tests {
         // PySide6: manga_settings_dialog.rtdetr_onnx_variants / bubble_detector.RTDETR_ONNX_FILENAMES
         let detectors: Vec<&str> =
             MANGA_MODEL_CATALOG.iter().filter(|s| s.role == "detector").map(|s| s.variant).collect();
-        assert_eq!(detectors, vec!["detector.onnx", "detector_int8.onnx", "detector-v4-s_int8.onnx"]);
+        // ... and manga_settings_dialog.detector_models' YOLOv8 repos (the bubble_model_path values)
+        assert_eq!(
+            detectors,
+            vec![
+                "detector.onnx",
+                "detector_int8.onnx",
+                "detector-v4-s_int8.onnx",
+                "ogkalu/comic-speech-bubble-detector-yolov8m",
+                "ogkalu/comic-text-segmenter-yolov8m",
+                "ogkalu/manga-text-detector-yolov8s",
+            ]
+        );
         // PySide6: manga_models.REGISTRY inpainter selectors
         let inpainters: Vec<&str> =
             MANGA_MODEL_CATALOG.iter().filter(|s| s.role == "inpaint").map(|s| s.variant).collect();
@@ -923,6 +1073,8 @@ mod tests {
             ("ppocr_manga_det", "rapidocr"),
             ("ppocr_manga_rec", "rapidocr"),
             ("ppocr_korean_rec", "rapidocr"),
+            ("ppocr_builtin", "rapidocr"),
+            ("doctr_onnx", "doctr"),
         ] {
             assert_eq!(model_spec(id).unwrap().variant, provider);
         }
@@ -931,6 +1083,19 @@ mod tests {
             assert!(model_spec(id).is_some(), "{id} missing");
         }
         assert_eq!(model_spec("hayai_ocr").unwrap().files.len(), 3);
+        // PP-OCRv6 manga: PySide6's pinned v0.2 files (manga_models.py sizes and SHA-256)
+        let pins: Vec<(u64, &str)> = ["ppocr_manga_det", "ppocr_manga_rec"]
+            .iter()
+            .flat_map(|id| model_spec(id).unwrap().files.iter().map(|f| (f.size, f.sha256)))
+            .collect();
+        assert_eq!(
+            pins,
+            vec![
+                (1_816_954, "d132078c46e292b226fb5a2ca52a7612ad319262dfdf493e7d8e3be435295978"),
+                (21_167_540, "de12c84c63e62c80339e882e675983d886670dcb6f0147e1ed041afd6fa81888"),
+                (74_947, "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d"),
+            ]
+        );
     }
 
     #[test]
@@ -953,5 +1118,61 @@ mod tests {
         .unwrap();
         let names: Vec<String> = pages.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["b.png", "a.bmp", "p2.jpg", "p10.jpg"]);
+    }
+
+    #[test]
+    fn folder_import_walks_subfolders_like_pyside6() {
+        // PySide6 `_add_folder`: os.walk, files before subfolders, both in natural order, output and
+        // glossary folders skipped, every CBZ unpacked where it appears.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("book");
+        let write = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        };
+        write("p2.png");
+        write("p10.png");
+        write("notes.txt");
+        write("ch10/a.jpg");
+        write("ch2/b.webp");
+        write("ch2/deeper/c.png");
+        write("translated/p2.png");
+        write("translated/debug/p2_mask.png");
+        write("ch2_translated/x.png");
+        write("Glossary/g.png");
+        write("OCR Text/o.png");
+        write("__MACOSX/m.png");
+        {
+            std::fs::create_dir_all(root.join("ch3")).unwrap();
+            let file = std::fs::File::create(root.join("ch3").join("vol.cbz")).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            for name in ["q10.png", "q2.png"] {
+                zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zw.write_all(b"png").unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let rel = |pages: &[PathBuf]| -> Vec<String> {
+            pages
+                .iter()
+                .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
+                .collect()
+        };
+        let want = vec![
+            "p2.png",
+            "p10.png",
+            "ch2/b.webp",
+            "ch2/deeper/c.png",
+            "ch3/vol_pages/q2.png",
+            "ch3/vol_pages/q10.png",
+            "ch10/a.jpg",
+        ];
+        assert_eq!(rel(&discover_manga_pages(&root).unwrap()), want);
+        // a second import does not walk the unpacked archive folder again
+        assert_eq!(rel(&discover_manga_pages(&root).unwrap()), want);
+        // the Manga Studio list expands folders the same way
+        let listed = discover_manga_inputs(&[root.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(rel(&listed), want);
     }
 }

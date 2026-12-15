@@ -5,14 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Fernet (fernet.rs): decrypting Glossarion's ENC: API keys on import.
+aes = "0.8"
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
+cbc = "0.1"
 csv.workspace = true
 flate2.workspace = true
+hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 # Pillow's encoders for image compression (image_codec.rs): progressive JPEG, lossy WebP (libwebp).
 jpeg-encoder = "0.7"
+# PDFium (an optional runtime download) draws PDF pages as images: opened at runtime, never linked (pdf_render.rs)
+libloading = "0.8"
 lopdf.workspace = true
 pdf-extract.workspace = true
 quick-xml.workspace = true

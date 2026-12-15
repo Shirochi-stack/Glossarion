@@ -2,6 +2,7 @@ mod book_review;
 mod console_echo;
 mod extras;
 mod glossary_files_routes;
+mod interactive_images_routes;
 mod parity;
 mod payload_images;
 mod relations_view;
@@ -23,6 +24,12 @@ use futures::{SinkExt, StreamExt};
 pub use glossarion_core::pdf_book::run_pdf_worker_if_requested;
 /// "Show CMD": echo the run log to standard output while the console window is shown.
 pub use console_echo::set_console_echo;
+
+/// The engine runs inside the desktop app: a window is there to ask before every one-time
+/// download, from the very first request (Glossarion's GUI always registers its dialog).
+pub fn expect_desktop_client() {
+    glossarion_providers::download_confirm::expect_client();
+}
 use glossarion_core::config::ConfigStore;
 use glossarion_core::db::{BookRecord, Db, LogQuery};
 use glossarion_core::epub::{
@@ -183,7 +190,7 @@ impl AppState {
                                 "warn",
                                 "legacy_enc_keys",
                                 format!(
-                                    "⚠️ Imported {imported} legacy settings from {}, but skipped {} Fernet-encrypted (ENC:) API key field(s): {}. Please re-enter them in Settings → Keys.",
+                                    "⚠️ Imported {imported} legacy settings from {}, but no Glossarion encryption key decrypts {} Fernet-encrypted (ENC:) API key field(s): {}. Import the config again with Settings → Import Config → Choose Key File (Glossarion's .glossarion_key), or re-enter them in Settings → Keys.",
                                     cand.display(),
                                     enc_warnings.len(),
                                     enc_warnings.join(", ")
@@ -326,6 +333,8 @@ pub fn build_router(state: AppState) -> Router {
     let router = glossary_files_routes::attach(router);
     // The dependency welcome screen's routes (runtime data downloads + its remembered answer)
     let router = runtime_deps::attach(router);
+    // The Interactive Images editors (references, prompts, styles)
+    let router = interactive_images_routes::attach(router);
     extras::attach_extras_routes(relations_view::attach(sdlxliff_review::attach(book_review::attach(router))))
         .layer(cors)
         .with_state(state)
@@ -1790,6 +1799,53 @@ async fn import_library(
         }
     }
 
+    // Picture and video files (single image / .mp4 input, PySide6's image job): one file is a book of
+    // its own; several picked together are one book named after their folder, as PySide6 runs them
+    // into one combined output folder (with an `images/` subfolder for covers and skipped pictures).
+    let (media_paths, all_paths): (Vec<String>, Vec<String>) = all_paths.into_iter().partition(|p| {
+        let p = Path::new(p);
+        p.is_file() && glossarion_translator::image_job::is_media_path(p)
+    });
+    let media_files: Vec<std::path::PathBuf> = media_paths.iter().map(std::path::PathBuf::from).collect();
+    if let Some(plan) = glossarion_translator::image_job::plan_import(&media_files) {
+        let source = plan.source.to_string_lossy().into_owned();
+        if let Ok(Some(existing)) = st.db.get_book(&source) {
+            selected_path = Some(existing.source_path);
+            skipped.extend(media_paths.iter().cloned());
+        } else {
+            let book_id = Uuid::new_v4().to_string();
+            let out_folder = extras::output_folder_for(&st, &plan.folder_basis);
+            let record = BookRecord {
+                id: book_id.clone(),
+                title: plan.title.clone(),
+                translated_title: None,
+                author: String::new(),
+                source_path: source.clone(),
+                output_folder: out_folder.to_string_lossy().to_string(),
+                cover_href: None,
+                accent: "#10b981".into(),
+                total_chapters: plan.files.len() as i64,
+                completed_chapters: 0,
+                status: "ready".into(),
+                created_at: now,
+                updated_at: now,
+            };
+            match st.db.upsert_book(&record) {
+                Ok(_) => {
+                    let _ = std::fs::create_dir_all(&out_folder);
+                    if plan.files.len() > 1 {
+                        let _ = std::fs::create_dir_all(out_folder.join("images"));
+                    }
+                    for row in glossarion_translator::image_job::chapter_rows(&book_id, &plan.files) {
+                        let _ = st.progress.upsert_chapter(&row);
+                    }
+                    selected_path = Some(source);
+                    imported.extend(media_paths.iter().cloned());
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+    }
     for raw_path in all_paths {
         let mut raw_path = raw_path;
         // HTML files, HTML / image ZIP archives and CBZ are wrapped into an EPUB first (as Glossarion
@@ -1951,14 +2007,33 @@ async fn import_library(
             }
             let use_sections = st.config.get_bool_any(&["pdf_use_toc_sections"], true);
             let pdf_path = p.to_path_buf();
+            let out_folder = extras::output_folder_for(&st, p);
+            // the page images go to <output>/images (pdf_extractor.py); scanned pages and "Page
+            // Images" mode are drawn with PDFium when it is installed (Optional downloads)
+            let import_opts = glossarion_core::pdf_book::PdfImportOptions {
+                images_dir: Some(out_folder.join("images")),
+                render_mode: st.config.get_str("pdf_render_mode").unwrap_or_default(),
+                renderer: glossarion_translator::pdfium_deps::library_path(&st.paths.data_dir),
+                render_scale: glossarion_core::pdf_render::DEFAULT_RENDER_SCALE,
+            };
             let extracted = tokio::task::spawn_blocking(move || {
-                glossarion_core::book_formats::pdf_chapters(&pdf_path, use_sections)
+                glossarion_core::book_formats::pdf_chapters_with(&pdf_path, use_sections, &import_opts)
             })
             .await;
             match extracted {
-                Ok(Ok(chs)) => {
+                Ok(Ok((chs, notes))) => {
                     let book_id = Uuid::new_v4().to_string();
-                    let out_folder = extras::output_folder_for(&st, p);
+                    for note in &notes {
+                        st.bus.log_stage(
+                            "system",
+                            &book_id,
+                            "import",
+                            "warn",
+                            "pdf_import_note",
+                            format!("\u{26A0}\u{FE0F} {}: {note}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                            None,
+                        );
+                    }
                     let src_cache_dir = out_folder.join(".source_chapters");
                     let _ = std::fs::create_dir_all(&src_cache_dir);
                     let title = p
@@ -4137,7 +4212,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(pools["pools"].as_array().unwrap().len(), 11);
+        assert_eq!(pools["pools"].as_array().unwrap().len(), 12);
 
         let qa: serde_json::Value = client
             .get(format!("{base}/api/qa/chapters"))

@@ -271,6 +271,10 @@ pub fn provider_settings_from_config(
         "google_vision_credentials",
         "vertex_ai_location",
         "replicate_api_key",
+        // Google Translate (Free and Cloud) translate into PySide6's OUTPUT_LANGUAGE, then
+        // GLOSSARY_TARGET_LANGUAGE.
+        "output_language",
+        "glossary_target_language",
     ] {
         if let Some(v) = cfg.get_str(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             out.insert(key.to_string(), v);
@@ -1566,7 +1570,23 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
                 anti_duplicate: anti_dup_enabled,
                 source_text: &source_text,
             };
-            guard_scripts = crate::script_ban::request_ban(&input).0;
+            let (scripts, exempt) = crate::script_ban::request_ban(&input);
+            guard_scripts = scripts;
+            if crate::script_ban::is_ollamapull(&manifest.id) {
+                // ollamapull/ bans with the model's own vocabulary on the llama-server of Ollama.
+                glossarion_providers::local_models::set_token_ban_builder(crate::script_ban::gguf_ban_ids);
+                if !guard_scripts.is_empty() {
+                    req.provider_settings.insert("ollama_ban_scripts".into(), guard_scripts.join(","));
+                    req.provider_settings.insert("ollama_ban_exempt".into(), exempt.iter().collect::<String>());
+                    let kaomoji = ctx.config.get_bool_any(&["script_ban_allow_kaomoji"], false);
+                    req.provider_settings.insert("ollama_ban_allow_kaomoji".into(), if kaomoji { "1" } else { "0" }.into());
+                }
+                if let Ok(Some(v)) = ctx.config.get("ollama_settings") {
+                    if v.is_object() {
+                        req.provider_settings.insert("ollama_settings".into(), v.to_string());
+                    }
+                }
+            }
             if let Some(extra) = crate::script_ban::logit_bias_for(&input).await {
                 let n = extra.len();
                 let merged = req.logit_bias.get_or_insert_with(serde_json::Map::new);

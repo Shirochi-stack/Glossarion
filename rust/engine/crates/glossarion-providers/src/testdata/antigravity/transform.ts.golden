@@ -1,0 +1,84 @@
+export function toOpenAIChunk(data: any, googleData: any, requestId: string, model: string) {
+  const requestIdActual = requestId || "chatcmpl-" + Math.random().toString(36).substring(7);
+  const promptFeedback = data.promptFeedback || data.prompt_feedback ||
+                         googleData.promptFeedback || googleData.prompt_feedback;
+  const promptBlockReason = promptFeedback?.blockReason ?? promptFeedback?.block_reason;
+  const promptBlockReasonText = promptBlockReason === undefined || promptBlockReason === null
+    ? ""
+    : String(promptBlockReason).trim();
+  const promptBlockReasonUpper = promptBlockReasonText.toUpperCase();
+  const promptBlockReasonCode = Number(promptBlockReason);
+  const hasPromptBlock = Boolean(promptBlockReasonText) &&
+                         promptBlockReasonCode !== 0 &&
+                         !promptBlockReasonUpper.includes("UNSPECIFIED");
+  const promptBlockMessage = promptFeedback?.blockReasonMessage ?? promptFeedback?.block_reason_message;
+  if (!data.candidates || data.candidates.length === 0) {
+    if (hasPromptBlock) {
+      return {
+        id: requestIdActual,
+        object: "chat.completion.chunk",
+        created: Math.floor(Date.now() / 1000),
+        model: model,
+        choices: [{
+          index: 0,
+          delta: {},
+          finish_reason: "content_filter"
+        }],
+        usage: usage,
+        provider_finish_reason: null,
+        provider_block_reason: promptBlockReasonText,
+        provider_block_message: promptBlockMessage
+      };
+    }
+    return null;
+  }
+  const candidate = data.candidates[0];
+  const finishReason = candidate.finishReason ?? candidate.finish_reason ?? candidate.finishReasonEnum ?? candidate.finish_reason_enum;
+  const candidateSafetyRatings = candidate.safetyRatings || candidate.safety_ratings || [];
+  const hasBlockedCandidateSafetyRating = Array.isArray(candidateSafetyRatings) &&
+    candidateSafetyRatings.some((rating: any) =>
+      rating?.blocked === true || String(rating?.blocked).toLowerCase() === "true"
+    );
+  if (parts.length === 0 && !finishReason && !usage && !hasPromptBlock && !hasBlockedCandidateSafetyRating) return null;
+  let openaiFinishReason: string | null = null;
+  if (hasPromptBlock || hasBlockedCandidateSafetyRating) {
+    openaiFinishReason = "content_filter";
+  } else if (finishReason !== undefined && finishReason !== null) {
+    const finishReasonText = String(finishReason);
+    const finishReasonUpper = finishReasonText.toUpperCase();
+    const finishReasonCode = Number(finishReason);
+    if (toolCalls.length > 0 || hasPriorToolCalls) {
+      openaiFinishReason = "tool_calls";
+    } else if (finishReasonCode === 2 || (finishReasonUpper.includes("MAX") && finishReasonUpper.includes("TOKEN"))) {
+      openaiFinishReason = "length";
+    } else if (finishReasonCode === 1 || finishReasonUpper === "STOP" || finishReasonUpper.endsWith("_STOP")) {
+      openaiFinishReason = "stop";
+    } else if (
+      finishReasonCode === 3 ||
+      finishReasonCode === 4 ||
+      finishReasonCode === 6 ||
+      finishReasonCode === 7 ||
+      finishReasonCode === 8 ||
+      finishReasonUpper.includes("SAFETY") ||
+      finishReasonUpper.includes("RECITATION") ||
+      finishReasonUpper.includes("BLOCK") ||
+      finishReasonUpper.includes("PROHIBITED") ||
+      finishReasonUpper.includes("SPII")
+    ) {
+      openaiFinishReason = "content_filter";
+    } else if (finishReasonCode === 9 || finishReasonUpper.includes("MALFORMED_FUNCTION_CALL")) {
+      openaiFinishReason = "tool_calls";
+    } else {
+      openaiFinishReason = finishReasonText.toLowerCase();
+    }
+  }
+  return {
+    usage: usage,
+    provider_finish_reason: finishReason ?? null,
+    provider_block_reason: hasPromptBlock
+      ? promptBlockReasonText
+      : (hasBlockedCandidateSafetyRating ? "SAFETY_RATING_BLOCKED" : null),
+    provider_block_message: promptBlockMessage,
+    _signature: extractedSignature,
+  };
+}

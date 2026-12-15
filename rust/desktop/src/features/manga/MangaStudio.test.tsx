@@ -57,7 +57,7 @@ function makeApi(opts: { list?: string[]; installed?: boolean } = {}) {
     detector_types: [
       choice("rtdetr_onnx", "RT-DETR (ONNX)"),
       choice("rtdetr", "RT-DETR (PyTorch)", { available: false, reason: "Needs PyTorch; no ONNX export" }),
-      choice("yolo", "YOLO", { available: false, reason: "Needs PyTorch" }),
+      choice("yolo", "YOLOv8 (speech / text / manga)", { download_bytes: 0 }),
       choice("custom", "Custom model"),
     ],
     rtdetr_variants: [
@@ -65,6 +65,12 @@ function makeApi(opts: { list?: string[]; installed?: boolean } = {}) {
       choice("detector_int8.onnx", "INT8 (detector_int8.onnx, 43.8 MB)"),
       choice("detector-v4-s_int8.onnx", "V4 Small INT8 (detector-v4-s_int8.onnx, 11.1 MB)", { download_bytes: 11.1 * MB }),
     ],
+    yolo_models: [
+      choice("ogkalu/comic-speech-bubble-detector-yolov8m", "YOLOv8 Speech (99 MB)", { download_bytes: 99 * MB }),
+      choice("ogkalu/comic-text-segmenter-yolov8m", "YOLOv8 Text (104 MB)", { download_bytes: 104 * MB }),
+      choice("ogkalu/manga-text-detector-yolov8s", "YOLOv8 Manga (42.9 MB)", { download_bytes: 42.9 * MB }),
+    ],
+    yolo_model: String(values["manga_settings.ocr.bubble_model_path"] || "ogkalu/comic-speech-bubble-detector-yolov8m"),
     ocr_providers: [
       choice("custom-api", "Custom API (vision model)"),
       choice("google", "Google Cloud Vision"),
@@ -75,7 +81,7 @@ function makeApi(opts: { list?: string[]; installed?: boolean } = {}) {
       choice("hayai-ocr", "Hayai OCR"),
       choice("Qwen2-VL", "Qwen2-VL", { available: false, reason: "Needs PyTorch; no ONNX export" }),
       choice("easyocr", "EasyOCR", { available: false, reason: "Needs PyTorch" }),
-      choice("doctr", "docTR", { available: false, reason: "Needs PyTorch" }),
+      choice("doctr", "DocTR", { download_bytes: 101 * MB }),
     ],
     rapidocr_languages: [choice("auto", "Auto"), choice("manga", "Manga"), choice("korean", "Korean"), choice("builtin", "Built-in")],
     inpaint_methods: [
@@ -84,8 +90,15 @@ function makeApi(opts: { list?: string[]; installed?: boolean } = {}) {
       choice("cloud", "Replicate (cloud)"),
       choice("hybrid", "Hybrid"),
     ],
-    local_inpaint_models: [choice("aot_onnx", "AOT (ONNX)"), choice("lama_onnx", "LaMa (ONNX)", { download_bytes: 197 * MB })],
+    local_inpaint_models: [
+      choice("aot_onnx", "AOT (ONNX)"),
+      choice("lama_onnx", "LaMa (ONNX)", { download_bytes: 197 * MB }),
+      choice("mat", "mat"),
+    ],
     cloud_inpaint_models: [choice("ideogram-v2", "Ideogram V2"), choice("custom", "Custom")],
+    local_model_file: ["mat", "ollama", "sd_local"].includes(String(values.manga_local_inpaint_model))
+      ? { key: `manga_${String(values.manga_local_inpaint_model)}_model_path`, note: "MAT's own checkpoint needs PyTorch" }
+      : null,
     values: { ...values },
     required_models: [],
     download_bytes: installed ? 0 : 116 * MB,
@@ -306,6 +319,29 @@ describe("Manga Studio", () => {
     await waitFor(() => expect(api.submitJob).toHaveBeenCalledWith("manga", ["/x/2.png", "/x/1.png"], {}));
   });
 
+  it("picks a YOLOv8 model for the yolo detector (written to bubble_model_path)", async () => {
+    const { api } = makeApi();
+    mount(api);
+    fireEvent.click(await screen.findByRole("button", { name: "Manga Options" }));
+    const dialog = await screen.findByRole("dialog", { name: "Manga Options" });
+    // the RT-DETR exports show for rtdetr_onnx; the YOLOv8 list only for yolo
+    expect(within(dialog).queryByRole("radiogroup", { name: "YOLOv8 model" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("radio", { name: "YOLOv8 (speech / text / manga)" }));
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith({ "manga_settings.ocr.detector_type": "yolo" }));
+    const list = await within(dialog).findByRole("radiogroup", { name: "YOLOv8 model" });
+    expect(within(dialog).queryByRole("radiogroup", { name: "RT-DETR ONNX export" })).toBeNull();
+    // the model PySide6's dialog selects for yolo is checked; each export shows its download
+    expect((within(list).getByRole("radio", { name: "YOLOv8 Speech (99 MB)" }) as HTMLInputElement).checked).toBe(true);
+    expect(within(list).getByText("43 MB download")).toBeTruthy();
+    fireEvent.click(within(list).getByRole("radio", { name: "YOLOv8 Manga (42.9 MB)" }));
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledWith({ "manga_settings.ocr.bubble_model_path": "ogkalu/manga-text-detector-yolov8s" }),
+    );
+    await waitFor(() =>
+      expect((within(dialog).getByRole("radio", { name: "YOLOv8 Manga (42.9 MB)" }) as HTMLInputElement).checked).toBe(true),
+    );
+  });
+
   it("renders the options: RT-DETR quants, unavailable choices with reasons, and writes values", async () => {
     const { api } = makeApi();
     mount(api);
@@ -354,6 +390,18 @@ describe("Manga Studio", () => {
     expect(await within(dialog).findByRole("radiogroup", { name: "RapidOCR language" })).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("radio", { name: "Korean" }));
     await waitFor(() => expect(api.patch).toHaveBeenCalledWith({ rapidocr_language: "korean" }));
+
+    // mat / ollama / sd_local run the picked .onnx file: a Model file row with Browse.
+    expect(within(dialog).queryByLabelText("Inpainting model file")).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Local inpainting model" }));
+    fireEvent.click(await screen.findByRole("option", { name: /^mat/ }));
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith({ manga_local_inpaint_model: "mat" }));
+    expect(await within(dialog).findByLabelText("Inpainting model file")).toBeTruthy();
+    expect(within(dialog).getByText("MAT's own checkpoint needs PyTorch")).toBeTruthy();
+    pickPaths.mockResolvedValue(["/m/inpaint.onnx"]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Browse for an inpainting model" }));
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith({ manga_mat_model_path: "/m/inpaint.onnx" }));
+    expect(pickPaths).toHaveBeenLastCalledWith({ filters: [{ name: "ONNX inpainting models", extensions: ["onnx"] }] });
 
     // API cleaning shows the image-edit fields.
     fireEvent.click(within(dialog).getByRole("radio", { name: "API (image edit model, recommended)" }));

@@ -161,6 +161,29 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
         models.notes.push("no data folder, local manga models are unavailable".into());
         return models;
     }
+    let path = |id: &str, i: usize| crate::manga::model_file_path(data_dir, id, i).unwrap_or_default();
+    let installed = |id: &str| crate::manga::model_installed(data_dir, id);
+
+    // YOLOv8 (PySide6's `yolo` detector type): its TorchScript export on the TorchScript runner
+    if crate::manga_options::uses_yolo(s) {
+        let id = crate::manga_options::yolo_model_for_path(&s.bubble_model_path);
+        if !crate::torch_runner::runner_installed(data_dir) {
+            models
+                .notes
+                .push("YOLOv8 needs the PyTorch download and its TorchScript runner (Manga > Download dependencies); using the whole page".into());
+        } else if !installed(id) {
+            models.notes.push(format!(
+                "bubble detector {} is not installed (Manga > Download dependencies); using the whole page",
+                crate::manga::model_spec(id).map(|m| m.files[0].filename).unwrap_or(id)
+            ));
+        } else {
+            let max_det = crate::yolo::max_detections(s.bubble_max_detections, s.bubble_max_detections_yolo);
+            match crate::yolo::YoloDetector::load(data_dir, &path(id, 0), s.quantize_models, max_det) {
+                Ok(d) => models.detector = Some(Arc::new(Detector::from_yolo(d))),
+                Err(e) => models.notes.push(format!("bubble detector not loaded: {e}")),
+            }
+        }
+    }
     if !crate::manga_options::needs_runtime(s) {
         return models;
     }
@@ -169,14 +192,12 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
         models.notes.push(format!("local manga models are unavailable: {e}"));
         return models;
     }
-    let path = |id: &str, i: usize| crate::manga::model_file_path(data_dir, id, i).unwrap_or_default();
-    let installed = |id: &str| crate::manga::model_installed(data_dir, id);
 
     // detector: the chosen RT-DETR export, or the user's own file
     let detector_path = if crate::manga_options::custom_detector(s) {
         Some(PathBuf::from(s.custom_detector_path()))
     } else {
-        crate::manga_options::detector_model(s).map(|id| path(id, 0))
+        crate::manga_options::detector_model(s).filter(|id| !crate::manga_options::is_torchscript_model(id)).map(|id| path(id, 0))
     };
     if let Some(p) = detector_path {
         if p.is_file() {
@@ -190,8 +211,6 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
                 p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             ));
         }
-    } else if s.bubble_detection_enabled && s.detector_type.eq_ignore_ascii_case("yolo") {
-        models.notes.push(format!("YOLOv8 detectors are not available here ({}); using the whole page", crate::manga_options::YOLO_REASON));
     }
 
     match s.ocr_provider.to_ascii_lowercase().as_str() {
@@ -220,12 +239,27 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
             if ids.iter().all(|id| installed(*id)) {
                 let recognizers: Vec<(PathBuf, PathBuf)> =
                     ids.iter().skip(1).map(|id| (path(*id, 0), path(*id, 1))).collect();
-                match RapidOcr::load(&path(ids[0], 0), &recognizers) {
+                let loaded = if ids[..] == ["ppocr_builtin"] {
+                    RapidOcr::load_builtin(&path(ids[0], 0), &path(ids[0], 1), &path(ids[0], 2))
+                } else {
+                    RapidOcr::load(&path(ids[0], 0), &recognizers)
+                };
+                match loaded {
                     Ok(o) => models.rapid = Some(Arc::new(o)),
                     Err(err) => models.notes.push(format!("RapidOCR not loaded: {err}")),
                 }
             } else {
                 models.notes.push("RapidOCR models are not installed; reading text with the vision model instead".into());
+            }
+        }
+        "doctr" => {
+            if installed("doctr_onnx") {
+                match crate::manga_ocr_doctr::DocTr::load(&path("doctr_onnx", 0), &path("doctr_onnx", 1)) {
+                    Ok(o) => models.doctr = Some(Arc::new(o)),
+                    Err(err) => models.notes.push(format!("DocTR not loaded: {err}")),
+                }
+            } else {
+                models.notes.push("DocTR is not installed; reading text with the vision model instead".into());
             }
         }
         _ => {}
@@ -242,10 +276,19 @@ pub fn load_models(data_dir: &Path, s: &MangaSettings) -> MangaModels {
                 .notes
                 .push(format!("inpainter {id} is not installed; the text area is filled with the surrounding color"));
         }
+    } else if let Some(file) = crate::manga_options::user_inpaint_model(s) {
+        match Inpainter::load_user_model(Path::new(file)) {
+            Ok(i) => models.inpainter = Some(Arc::new(i)),
+            Err(e) => models.notes.push(format!(
+                "inpainter '{}' not loaded: {e}; the text area is filled with the surrounding color",
+                s.local_inpaint_method
+            )),
+        }
     } else if crate::manga_options::uses_local_inpainting(s) {
         models.notes.push(format!(
-            "the local inpainting model '{}' needs PyTorch and is not available here; the text area is filled with the surrounding color",
-            s.local_inpaint_method
+            "the local inpainting model '{}' has no model file here ({}); the text area is filled with the surrounding color",
+            s.local_inpaint_method,
+            crate::manga_options::local_inpaint_reason(&s.local_inpaint_method)
         ));
     }
     models
@@ -258,13 +301,25 @@ fn model_cache_key(data_dir: &Path, s: &MangaSettings) -> String {
         .map(|id| format!("{id}={}", crate::manga::model_installed(data_dir, id)))
         .collect();
     format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}",
         data_dir.display(),
         crate::manga_options::custom_detector(s).then(|| s.custom_detector_path()).unwrap_or(""),
         s.detector_type,
         s.ocr_provider,
         s.local_inpaint_method,
-        installed.join(",")
+        crate::manga_options::user_inpaint_model(s).unwrap_or(""),
+        installed.join(","),
+        // YOLOv8: the runner, FP16 (quantize_models) and the detection cap are fixed at load
+        if crate::manga_options::uses_yolo(s) {
+            format!(
+                "{}/{}/{}",
+                crate::torch_runner::runner_installed(data_dir),
+                s.quantize_models,
+                crate::yolo::max_detections(s.bubble_max_detections, s.bubble_max_detections_yolo)
+            )
+        } else {
+            String::new()
+        }
     )
 }
 
@@ -304,6 +359,9 @@ pub fn release_models(s: &MangaSettings) -> bool {
 /// One more instance of the local inpainter (panel workers each get their own, PySide6's
 /// `preload_local_inpainters_concurrent`). `None` when the settings use none or it fails to load.
 pub fn load_extra_inpainter(data_dir: &Path, s: &MangaSettings) -> Option<Arc<Inpainter>> {
+    if let Some(file) = crate::manga_options::user_inpaint_model(s) {
+        return Inpainter::load_user_model(Path::new(file)).ok().map(Arc::new);
+    }
     let id = crate::manga_options::inpaint_model(s)?;
     if !crate::manga::model_installed(data_dir, id) {
         return None;
@@ -348,8 +406,26 @@ pub fn encode_image(img: &RgbImage, format: &str, s: &MangaSettings) -> Result<(
     }
 }
 
+/// An image sent to a model, encoded as PySide6 encodes its request images
+/// (`_get_image_request_quality_config` and the OCR crop / page encoders): JPEG at quality 1-95,
+/// optimized and progressive; lossy WEBP at `webp_quality`; PNG otherwise.
+pub fn encode_request_image(img: &RgbImage, format: &str, s: &MangaSettings) -> Result<(Vec<u8>, &'static str)> {
+    use glossarion_core::image_codec as codec;
+    match format.to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => {
+            let dynamic = image::DynamicImage::ImageRgb8(img.clone());
+            Ok((codec::encode_jpeg(&dynamic, s.jpeg_quality.clamp(1, 95), true)?, "image/jpeg"))
+        }
+        "webp" => {
+            let dynamic = image::DynamicImage::ImageRgb8(img.clone());
+            Ok((codec::encode_webp(&dynamic, Some(s.webp_quality.clamp(1, 100) as f32), false)?, "image/webp"))
+        }
+        _ => encode_image(img, "png", s),
+    }
+}
+
 pub fn attachment(img: &RgbImage, format: &str, s: &MangaSettings) -> Result<ImageAttachment> {
-    let (bytes, mime) = encode_image(img, format, s)?;
+    let (bytes, mime) = encode_request_image(img, format, s)?;
     Ok(ImageAttachment {
         mime: mime.to_string(),
         data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -589,7 +665,15 @@ async fn detect(env: &PageEnv<'_>, img: &RgbImage) -> Result<Vec<Detection>> {
             y2: h as f32,
         }]);
     };
-    let conf = if s.rtdetr_confidence > 0.0 { s.rtdetr_confidence } else { s.bubble_confidence };
+    // PySide6: YOLO runs at bubble_confidence (0 -> 0.3), RT-DETR at rtdetr_confidence
+    let yolo = detector.is_yolo();
+    let conf = if yolo {
+        crate::yolo::confidence(s.bubble_confidence)
+    } else if s.rtdetr_confidence > 0.0 {
+        s.rtdetr_confidence
+    } else {
+        s.bubble_confidence
+    };
     let (chunk, overlap) = (s.chunk_height, s.chunk_overlap);
     // Webtoon Mode / Format Detection: chunked detection only for pages they pick
     let chunked = s.chunk_page(w, h);
@@ -606,12 +690,15 @@ async fn detect(env: &PageEnv<'_>, img: &RgbImage) -> Result<Vec<Detection>> {
     })
     .await
     .map_err(|e| anyhow!("detector task failed: {e}"))??;
-    env.debug("manga_detect", format!("RT-DETR found {} regions (confidence {conf:.2})", dets.len()));
-    dets.retain(|d| match d.class_id {
-        0 => s.detect_empty_bubbles,
-        1 => s.detect_text_bubbles,
-        _ => s.detect_free_text,
-    });
+    env.debug("manga_detect", format!("{} found {} regions (confidence {conf:.2})", if yolo { "YOLOv8" } else { "RT-DETR" }, dets.len()));
+    // PySide6's YOLO path returns every box as a text bubble without the RT-DETR class switches
+    if !yolo {
+        dets.retain(|d| match d.class_id {
+            0 => s.detect_empty_bubbles,
+            1 => s.detect_text_bubbles,
+            _ => s.detect_free_text,
+        });
+    }
     dets.retain(|d| d.width() >= s.min_region_size as f32 && d.height() >= s.min_region_size as f32);
     Ok(dets)
 }
@@ -622,6 +709,7 @@ enum LocalReader {
     MangaOcr(Arc<MangaOcr>),
     Hayai(Arc<HayaiOcr>),
     Rapid(Arc<RapidOcr>),
+    DocTr(Arc<crate::manga_ocr_doctr::DocTr>),
 }
 
 impl LocalReader {
@@ -630,12 +718,13 @@ impl LocalReader {
             Self::MangaOcr(o) => o.recognize(crop),
             Self::Hayai(o) => o.recognize(crop),
             Self::Rapid(o) => o.recognize(crop),
+            Self::DocTr(o) => o.recognize(crop),
         }
     }
 }
 
-/// Read the text of every region: a local model (Manga OCR, Hayai OCR, RapidOCR), a cloud OCR API
-/// (Google Cloud Vision, Azure) or the vision model.
+/// Read the text of every region: a local model (Manga OCR, Hayai OCR, RapidOCR, DocTR), a cloud OCR
+/// API (Google Cloud Vision, Azure) or the vision model.
 async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection], concurrency: Option<usize>, roi_enhance: bool) -> Vec<String> {
     let s = env.settings;
     let (w, h) = img.dimensions();
@@ -643,6 +732,8 @@ async fn read_regions(env: &PageEnv<'_>, img: &RgbImage, dets: &[Detection], con
         Some(LocalReader::Hayai(o))
     } else if let Some(o) = env.models.rapid.clone() {
         Some(LocalReader::Rapid(o))
+    } else if let Some(o) = env.models.doctr.clone() {
+        Some(LocalReader::DocTr(o))
     } else {
         env.models.ocr.clone().map(LocalReader::MangaOcr)
     };
@@ -1652,6 +1743,30 @@ mod tests {
         assert_eq!(encode_image(&img, "png", &s).unwrap().1, "image/png");
         assert_eq!(encode_image(&img, "jpeg", &s).unwrap().1, "image/jpeg");
         assert_eq!(encode_image(&img, "webp", &s).unwrap().1, "image/webp");
+    }
+
+    #[test]
+    fn request_images_use_pyside6_quality_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap();
+        let mut s = MangaSettings::load(&ConfigStore::new(db));
+        let img = RgbImage::from_fn(32, 24, |x, y| Rgb([(x * 7) as u8, (y * 9) as u8, ((x + y) * 3) as u8]));
+        let dynamic = image::DynamicImage::ImageRgb8(img.clone());
+        // JPEG quality is capped at 95 and the file is progressive (`max(1, min(95, q))`)
+        s.jpeg_quality = 100;
+        let (jpeg, mime) = encode_request_image(&img, "jpg", &s).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(jpeg, glossarion_core::image_codec::encode_jpeg(&dynamic, 95, true).unwrap());
+        // WEBP is lossy at webp_quality (Pillow's `save(format='WEBP', quality=q)`), not lossless
+        s.webp_quality = 60;
+        let (webp, mime) = encode_request_image(&img, "webp", &s).unwrap();
+        assert_eq!(mime, "image/webp");
+        assert_eq!(&webp[12..16], b"VP8 ");
+        assert_eq!(encode_request_image(&img, "png", &s).unwrap().1, "image/png");
+        // the attachment sent to the model carries those bytes
+        let att = attachment(&img, "jpeg", &s).unwrap();
+        assert_eq!(att.mime, "image/jpeg");
+        assert_eq!(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, att.data_b64).unwrap(), jpeg);
     }
 
     #[test]

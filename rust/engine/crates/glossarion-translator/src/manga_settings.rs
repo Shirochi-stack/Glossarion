@@ -77,18 +77,16 @@ pub fn normalize_inpaint_method(method: &str, local_model: &str) -> String {
 /// The OCR answer that means "no text here" (the last rule of the OCR prompt).
 pub const OCR_UNAVAILABLE_MARKER: &str = "[AI RESPONSE UNAVAILABLE]";
 
-/// `manga_settings.*` keys that only configure Glossarion's Python runtime: PyTorch models and their
-/// conversion / quantization, the Python inpainter worker process and the ultralytics YOLO detector.
-/// They stay hidden in the Settings screen (taxonomy `hidden`, with the reason); the job log names any
-/// that a user set.
+/// `manga_settings.*` keys that only configure Glossarion's Python runtime: its PyTorch inpainters
+/// (precision, conversion to ONNX), Python-side ONNX quantization and the Python inpainter worker
+/// process. They stay hidden in the Settings screen (taxonomy `hidden`, with the reason); the job log
+/// names any that a user set.
 pub const PYTHON_ONLY_KEYS: &[&str] = &[
     "manga_settings.advanced.torch_precision",
     "manga_settings.advanced.auto_convert_to_onnx",
     "manga_settings.advanced.auto_convert_to_onnx_background",
-    "manga_settings.advanced.quantize_models",
     "manga_settings.advanced.onnx_quantize",
     "manga_settings.inpainting.disable_worker_process",
-    "manga_settings.ocr.bubble_max_detections_yolo",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -128,6 +126,13 @@ pub struct MangaSettings {
     pub bubble_model_path: String,
     pub rtdetr_confidence: f32,
     pub bubble_confidence: f32,
+    /// `ocr.bubble_max_detections` (no UI; 100) and `ocr.bubble_max_detections_yolo` (its own default):
+    /// PySide6's YOLO detector keeps at most the smaller of the two.
+    pub bubble_max_detections: u32,
+    pub bubble_max_detections_yolo: u32,
+    /// `advanced.quantize_models` or `ocr.quantize_bubble_detector`: PySide6 halves the YOLO model on a
+    /// CUDA GPU (its PyTorch inpainters, which Rust does not have, read it too).
+    pub quantize_models: bool,
     pub detect_empty_bubbles: bool,
     pub detect_text_bubbles: bool,
     pub detect_free_text: bool,
@@ -170,6 +175,9 @@ pub struct MangaSettings {
     pub inpaint_method: String,
     /// The local inpainting model (`manga_local_inpaint_model`: aot / aot_onnx / lama / lama_onnx / anime / anime_onnx / ...).
     pub local_inpaint_method: String,
+    /// The model file picked for the local inpainting model (`manga_{method}_model_path`, else the
+    /// older `{method}_model_path`); only mat / ollama / sd_local run it (`manga_options::user_inpaint_model`).
+    pub local_inpaint_model_path: String,
     pub rapidocr_language: String,
     pub use_custom_image_edit_endpoint: bool,
     pub custom_image_edit_endpoint: String,
@@ -265,6 +273,18 @@ pub struct MangaSettings {
     pub auto_cleanup_models: bool,
     pub unload_models_after_translation: bool,
     pub preload_local_inpainting_for_panels: bool,
+}
+
+/// The model file picked for a local inpainting model: `manga_{method}_model_path`, else the older
+/// `{method}_model_path` (`MangaTranslator` reads both, in that order).
+pub fn user_inpaint_path(cfg: &ConfigStore, method: &str) -> String {
+    let method = method.trim().to_ascii_lowercase();
+    [format!("manga_{method}_model_path"), format!("{method}_model_path")]
+        .iter()
+        .filter_map(|k| cfg.get_str(k))
+        .map(|p| p.trim().to_string())
+        .find(|p| !p.is_empty())
+        .unwrap_or_default()
 }
 
 fn str_or(cfg: &ConfigStore, key: &str, default: &str) -> String {
@@ -423,6 +443,14 @@ impl MangaSettings {
             bubble_model_path: str_or(cfg, "manga_settings.ocr.bubble_model_path", ""),
             rtdetr_confidence: f("manga_settings.ocr.rtdetr_confidence", 0.3),
             bubble_confidence: f("manga_settings.ocr.bubble_confidence", 0.3),
+            bubble_max_detections: u("manga_settings.ocr.bubble_max_detections", 100).max(1) as u32,
+            bubble_max_detections_yolo: cfg.get_u64_any(
+                &["manga_settings.ocr.bubble_max_detections_yolo", "manga_settings.ocr.bubble_max_detections"],
+                100,
+            )
+            .max(1) as u32,
+            quantize_models: b("manga_settings.advanced.quantize_models", false)
+                || b("manga_settings.ocr.quantize_bubble_detector", false),
             detect_empty_bubbles: b("manga_settings.ocr.detect_empty_bubbles", true),
             detect_text_bubbles: b("manga_settings.ocr.detect_text_bubbles", true),
             detect_free_text: b("manga_settings.ocr.detect_free_text", true),
@@ -461,6 +489,7 @@ impl MangaSettings {
 
             skip_inpainting: b("manga_skip_inpainting", false),
             inpaint_method,
+            local_inpaint_model_path: user_inpaint_path(cfg, &local_model),
             local_inpaint_method: local_model,
             rapidocr_language: str_or(cfg, "rapidocr_language", "auto").trim().to_ascii_lowercase(),
             use_custom_image_edit_endpoint: b("use_custom_image_edit_endpoint", false),
@@ -681,6 +710,30 @@ mod tests {
     #[test]
     fn python_only_keys_are_manga_settings() {
         assert!(PYTHON_ONLY_KEYS.iter().all(|k| k.starts_with("manga_settings.")));
+        // the YOLO detector reads these in Glossarion Rust too
+        assert!(!PYTHON_ONLY_KEYS.contains(&"manga_settings.advanced.quantize_models"));
+        assert!(!PYTHON_ONLY_KEYS.contains(&"manga_settings.ocr.bubble_max_detections_yolo"));
+    }
+
+    #[test]
+    fn yolo_settings_read_like_pyside6() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(glossarion_core::db::Db::open(&tmp.path().join("c.db")).unwrap());
+        let s = MangaSettings::load(&cfg);
+        assert_eq!((s.bubble_max_detections, s.bubble_max_detections_yolo), (100, 100));
+        assert!(!s.quantize_models);
+        let mut m = serde_json::Map::new();
+        // max_det_yolo falls back to bubble_max_detections; quantize_bubble_detector also halves YOLO
+        m.insert("manga_settings.ocr.bubble_max_detections".into(), serde_json::Value::from(40));
+        m.insert("manga_settings.ocr.quantize_bubble_detector".into(), serde_json::Value::Bool(true));
+        cfg.patch(&m).unwrap();
+        let s = MangaSettings::load(&cfg);
+        assert_eq!((s.bubble_max_detections, s.bubble_max_detections_yolo), (40, 40));
+        assert!(s.quantize_models);
+        m.clear();
+        m.insert("manga_settings.ocr.bubble_max_detections_yolo".into(), serde_json::Value::from(500));
+        cfg.patch(&m).unwrap();
+        assert_eq!(MangaSettings::load(&cfg).bubble_max_detections_yolo, 500);
     }
 
     #[test]

@@ -24,6 +24,44 @@ export interface SubTab {
   title: string;
   settings: SettingMeta[];
 }
+
+/** Settings > Import Config: what to import and which Glossarion key to decrypt `ENC:` keys with. */
+export interface ConfigImportRequest {
+  /** The parsed file (browser tab), or leave out and give `source_path`. */
+  config?: Record<string, unknown>;
+  /** The picked config.json; the engine reads it and looks for Glossarion's key file beside it. */
+  source_path?: string;
+  /** Glossarion's key file (.glossarion_key / glossarion_key.txt) the user chose. */
+  key_file?: string;
+  /** The key file's text, when only its contents are available (browser tab). */
+  fernet_key?: string;
+}
+
+/** One editable glossary prompt placeholder (Glossary > Edit placeholder text…). */
+export interface PlaceholderEditorItem {
+  name: string;
+  default: string;
+  text: string;
+  stored: boolean;
+  note: string;
+  conditions: string[];
+  saved_conditions: string[];
+  default_conditions: string[];
+  locked: string[];
+  options: Array<{ label: string; value: string }>;
+  status: Array<{ label: string; active: boolean; unmet: string[] }>;
+  refinement_only: boolean;
+}
+
+export interface ConfigImportResult {
+  imported: number;
+  backup: string;
+  /** `ENC:` places no Glossarion key decrypted; they were left out. */
+  skipped_encrypted?: string[];
+  /** `ENC:` places decrypted with Glossarion's key. */
+  decrypted?: string[];
+  key_source?: string | null;
+}
 export interface Category {
   id: string;
   title: string;
@@ -423,6 +461,71 @@ export interface RelationsGraph {
   has_gender_tracker?: boolean;
 }
 
+/** The "Resolve Tracked Gender" dialog's content (`/api/relations/gender`). */
+export interface GenderResolution {
+  found: boolean;
+  message?: string;
+  raw_name?: string;
+  translated_name?: string;
+  current_decision?: string;
+  can_resolve?: boolean;
+  calculated_auto_gender?: string;
+  calculated_auto_label?: string;
+  editor_label?: string;
+  threshold_percent?: string;
+  bias_label?: string;
+  total?: number;
+  history_lines?: string[];
+  flip_count?: number;
+  flip_lines?: string[];
+  note?: string;
+  decisions?: Array<{ value: string; label: string }>;
+}
+
+export interface GenderStatus {
+  label: string;
+  decision: string;
+  conflict: boolean;
+  can_resolve: boolean;
+}
+
+export interface InteractiveCharacter {
+  name: string;
+  profile: string;
+  profile_source: string;
+  profile_updated: string;
+  user_images: string[];
+  drawn_images: string[];
+}
+
+export interface InteractiveReferences {
+  characters: InteractiveCharacter[];
+  style: string[];
+  book_images: string[];
+  style_book: string | null;
+  style_reference: string;
+  style_reference_label: string;
+  style_reference_options: Array<{ value: string; label: string }>;
+  style_reference_hint: string;
+}
+
+export interface InteractivePrompt {
+  key: string;
+  label: string;
+  default: string;
+  value: string;
+  placeholders: string[];
+}
+
+export interface InteractiveStyles {
+  enabled: boolean;
+  active: string;
+  default: string;
+  class_vocabulary: string[];
+  presets: Array<{ name: string; builtin: boolean; css: string; classes: string[] }>;
+  warnings?: string[];
+}
+
 export interface RelationsHistory {
   found: boolean;
   raw_name?: string;
@@ -449,6 +552,8 @@ export interface ReviewState {
   tokens: number | null;
   default_system_prompt: string;
   default_final_prompt: string;
+  /** The built-in review prompt profiles (Default, On-device) with their shipped texts. */
+  builtin_profiles?: { name: string; system: string; final: string }[];
   backup?: string | null;
 }
 
@@ -746,6 +851,10 @@ export interface MangaOptionsView {
   detector_types: MangaOptionChoice[];
   /** manga_settings.ocr.rtdetr_onnx_variant */
   rtdetr_variants: MangaOptionChoice[];
+  /** PySide6's YOLOv8 models (values: the manga_settings.ocr.bubble_model_path repo ids). */
+  yolo_models: MangaOptionChoice[];
+  /** The yolo_models value bubble_model_path selects. */
+  yolo_model: string;
   /** manga_ocr_provider */
   ocr_providers: MangaOptionChoice[];
   /** rapidocr_language */
@@ -756,6 +865,9 @@ export interface MangaOptionsView {
   local_inpaint_models: MangaOptionChoice[];
   /** manga_settings.cloud_inpaint_model */
   cloud_inpaint_models: MangaOptionChoice[];
+  /** mat / ollama / sd_local: the config key of their model file (`manga_{method}_model_path`) and
+   *  why nothing runs without one. Absent for the other local models. */
+  local_model_file?: { key: string; note: string } | null;
   /** Current value of every option key, keyed by the dotted config key. */
   values: Record<string, unknown>;
   /** Model ids the current settings need. */
@@ -842,6 +954,34 @@ export interface TorchStatus {
   installed: ComputeDevice | null;
   nvidia_gpus: number | null;
   check: { ok: boolean; build: string; cuda_loaded: boolean; error: string | null } | null;
+  note: string;
+  progress: MangaDepsProgress;
+}
+
+/** ffmpeg, an optional runtime download (engine ffmpeg_deps.rs): a pinned static build, never bundled. */
+export interface FfmpegStatus {
+  version: string;
+  supported: boolean;
+  platform: string;
+  installed: boolean;
+  path: string | null;
+  archive: string;
+  url: string;
+  size: number;
+  unpacked_bytes: number;
+  note: string;
+  progress: MangaDepsProgress;
+}
+
+/** The PDF page renderer (PDFium), an optional runtime download (engine pdfium_deps.rs). */
+export interface PdfiumStatus {
+  build: string;
+  supported: boolean;
+  platform: string;
+  archive: string;
+  url: string;
+  size: number;
+  installed: boolean;
   note: string;
   progress: MangaDepsProgress;
 }
@@ -981,10 +1121,21 @@ export class Api {
       count: number;
       settings: Record<string, unknown>;
     }>(`/api/config/export${redact ? "?redact=1" : ""}`);
-  importConfig = (bundle: Record<string, unknown>) =>
-    this.request<{ imported: number; backup: string; skipped_encrypted?: string[] }>("/api/config/import", {
+  /**
+   * Import a config bundle or Glossarion config.json. `bundle` may also be an
+   * `{ import_request: ConfigImportRequest }` wrapper, which names the picked file so the
+   * engine finds Glossarion's encryption key next to it, or passes the key file the user chose.
+   */
+  importConfig = (bundle: Record<string, unknown> | { import_request: ConfigImportRequest }) =>
+    this.request<ConfigImportResult>("/api/config/import", {
       method: "POST",
       body: JSON.stringify(bundle),
+    });
+  /** The Placeholder Text editor's data; `conditions` are the dialog's unsaved conditions ({name: [...]}). */
+  glossaryPlaceholders = (conditions: Record<string, string[]> = {}) =>
+    this.request<{ items: PlaceholderEditorItem[] }>("/api/glossary/placeholders", {
+      method: "POST",
+      body: JSON.stringify({ conditions }),
     });
   health = () => this.request<{ ok: boolean; version: string; engine?: string }>("/api/health");
 
@@ -1188,6 +1339,57 @@ export class Api {
     this.request<RelationsHistory>("/api/relations/history", {
       method: "POST",
       body: JSON.stringify(body),
+    });
+  genderStatuses = (folder: string) =>
+    this.request<{ found: boolean; statuses: Record<string, GenderStatus> }>("/api/relations/gender/statuses", {
+      method: "POST",
+      body: JSON.stringify({ folder }),
+    });
+  genderResolution = (folder: string, raw_name: string) =>
+    this.request<GenderResolution>("/api/relations/gender", {
+      method: "POST",
+      body: JSON.stringify({ folder, raw_name }),
+    });
+  setGenderDecision = (folder: string, raw_name: string, decision: string) =>
+    this.request<{ ok: boolean; decision: string; updated_rows: number }>("/api/relations/gender/decision", {
+      method: "POST",
+      body: JSON.stringify({ folder, raw_name, decision }),
+    });
+  interactiveReferences = (folder: string) =>
+    this.request<InteractiveReferences>("/api/interactive-images/references", {
+      method: "POST",
+      body: JSON.stringify({ folder }),
+    });
+  editInteractiveReferences = (body: {
+    folder: string;
+    action: "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book";
+    name?: string;
+    text?: string;
+    path?: string;
+    rel?: string;
+  }) =>
+    this.request<InteractiveReferences>("/api/interactive-images/references/edit", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  /** A thumbnail URL: `rel` inside Interactive_Images/, or (`book`) relative to the output folder. */
+  interactivePictureUrl = (folder: string, rel: string, book = false): string =>
+    this.assetUrl(
+      `/api/interactive-images/picture?folder=${encodeURIComponent(folder)}&rel=${encodeURIComponent(rel)}${book ? "&book=1" : ""}`,
+    ) ?? "";
+  builtinStylePictureUrl = (value: string): string =>
+    this.assetUrl(`/api/interactive-images/picture?builtin=${encodeURIComponent(value)}`) ?? "";
+  interactivePrompts = () => this.request<{ prompts: InteractivePrompt[] }>("/api/interactive-images/prompts");
+  interactiveStyles = () => this.request<InteractiveStyles>("/api/interactive-images/styles");
+  saveInteractiveStyle = (name: string, css: string) =>
+    this.request<InteractiveStyles>("/api/interactive-images/styles/save", {
+      method: "POST",
+      body: JSON.stringify({ name, css }),
+    });
+  deleteInteractiveStyle = (name: string) =>
+    this.request<InteractiveStyles>("/api/interactive-images/styles/delete", {
+      method: "POST",
+      body: JSON.stringify({ name }),
     });
   glossarySummary = (book?: string) =>
     this.request<GlossarySummary>(`/api/glossary/summary${book ? `?book=${encodeURIComponent(book)}` : ""}`);
@@ -1526,6 +1728,28 @@ export class Api {
     this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/download", { method: "POST", body: JSON.stringify({ device }) });
   cancelTorch = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/cancel", { method: "POST", body: "{}" });
   checkTorch = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/torch/check", { method: "POST", body: "{}" });
+  downloadFfmpeg = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/ffmpeg/download", { method: "POST", body: "{}" });
+  cancelFfmpeg = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/ffmpeg/cancel", { method: "POST", body: "{}" });
+  /** The PDF page renderer (PDFium): scanned PDFs and the "Page Images" PDF render mode. */
+  downloadPdfium = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/pdfium/download", { method: "POST", body: "{}" });
+  cancelPdfium = () => this.request<RuntimeDepsStatus>("/api/runtime-deps/pdfium/cancel", { method: "POST", body: "{}" });
+  /** The one-time download questions waiting for an answer (KoboldCpp, the local voice, Ollama). */
+  downloadQuestions = () => this.request<{ questions: DownloadQuestion[] }>("/api/download-confirm");
+  answerDownload = (id: number, accept: boolean) =>
+    this.request<{ ok: boolean }>("/api/download-confirm/answer", { method: "POST", body: JSON.stringify({ id, accept }) });
+  /** Put the local Halgakos voice first in the Audio / TTS pool (its model downloads when it first speaks). */
+  setupLocalVoice = (model = "") =>
+    this.request<TtsState>("/api/extras/tts/local-voice", { method: "POST", body: JSON.stringify({ model }) });
+}
+
+/** A one-time download the engine asks about before it starts (engine download_confirm.rs). */
+export interface DownloadQuestion {
+  id: number;
+  title: string;
+  text: string;
+  items: Array<{ label: string; size: number; source: string }>;
+  total: number;
+  folder: string;
 }
 
 /** One data file the engine downloads when first needed (tokenizer tables). */
@@ -1552,6 +1776,8 @@ export interface RuntimeDepsStatus {
   /** The CPU / GPU choice (engine compute.rs). */
   compute?: { device: ComputeDevice; gpu_kind: string | null };
   torch?: TorchStatus;
+  ffmpeg?: FfmpegStatus;
+  pdfium?: PdfiumStatus;
 }
 
 export interface ShareProvider {
@@ -1636,4 +1862,6 @@ export interface TtsState {
   speeds: number[];
   provider_choices: string[];
   pool_enabled: boolean;
+  /** The models of the local Halgakos voice (downloaded the first time it speaks). */
+  local_voice_models?: Array<{ id: string; label: string; size: number }>;
 }

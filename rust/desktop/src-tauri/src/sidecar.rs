@@ -58,6 +58,8 @@ impl SidecarState {
             .unwrap_or(app_data_dir);
         eprintln!("[glossarion-engine] data folder: {}", data_dir.display());
         let token = session_token();
+        // the window asks before every one-time download (never downloads unasked)
+        glossarion_server::expect_desktop_client();
         let bind_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
         let (addr, server_task) = match rt.block_on(glossarion_server::start_server(
             &data_dir,

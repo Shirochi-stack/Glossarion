@@ -5,7 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 import { Archive, Check, ChevronDown, History, MoreHorizontal, Network, Plus, RefreshCw, Replace, RotateCcw, Save, Search, Settings2, Sparkles, Trash2, Upload, Wand2, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, Toggle } from "../../components/controls";
 import { Modal } from "../../components/Modal";
-import type { GlossaryData, GlossaryRow } from "../../lib/api";
+import type { GenderStatus, GlossaryData, GlossaryRow } from "../../lib/api";
 import { isTauri, pickGlossaryFile } from "../../lib/platform";
 import { DEFAULT_GLOSSARY_TEMPERATURE } from "../../lib/defaults";
 import { useSettings } from "../../state/settings";
@@ -16,6 +16,8 @@ import { customColumnNames, extraDirty, extraDraft, extraToSave } from "./custom
 import { GlossaryHistoryModal } from "./GlossaryHistoryModal";
 import { GlossaryFilesModal } from "./GlossaryFilesModal";
 import { RelationsDiagramModal } from "./RelationsDiagramModal";
+import { PlaceholderTextModal } from "./PlaceholderTextModal";
+import { GenderDecisionPanel } from "./GenderDecisionPanel";
 
 const CATEGORY_PALETTE = [
   "bg-emerald-500/15 text-emerald-500",
@@ -84,11 +86,30 @@ export function GlossaryWorkspace() {
   const [refineOpen, setRefineOpen] = useState(false);
   const [forceRefine, setForceRefine] = useState(false);
   const [profilesOpen, setProfilesOpen] = useState(false);
+  const [placeholdersOpen, setPlaceholdersOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const activeBook = books.find((b) => b.path === activeBookPath || b.id === activeBookPath);
   const activeBookSource = activeBook?.source_path || activeBook?.path || undefined;
   const [relationsOpen, setRelationsOpen] = useState(false);
+  // Relations & Gender Tracker status per tracked name (lowercased raw name): "Resolve Gender…" where can_resolve.
+  const [genderStatuses, setGenderStatuses] = useState<Record<string, GenderStatus>>({});
+  const [resolveFor, setResolveFor] = useState<string | null>(null);
+  const genderBookRef = activeBookPath;
+  useEffect(() => {
+    if (!api || !genderBookRef || typeof api.genderStatuses !== "function") {
+      setGenderStatuses({});
+      return;
+    }
+    let live = true;
+    api
+      .genderStatuses(genderBookRef)
+      .then((r) => live && setGenderStatuses(r.statuses ?? {}))
+      .catch(() => live && setGenderStatuses({}));
+    return () => {
+      live = false;
+    };
+  }, [api, genderBookRef, relationsOpen, resolveFor]);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const toolsBtnRef = useRef<HTMLButtonElement>(null);
   const toolsMenuRef = useRef<HTMLDivElement>(null);
@@ -921,6 +942,26 @@ export function GlossaryWorkspace() {
                   )}
                 </div>
                 {selected.gender && <div className="text-[11.5px] text-muted">Gender: {selected.gender}</div>}
+                {genderStatuses[selected.source.trim().toLowerCase()]?.can_resolve && resolveFor !== selected.source && (
+                  <button
+                    type="button"
+                    onClick={() => setResolveFor(selected.source)}
+                    className="mt-1 inline-flex items-center gap-1.5 rounded-[7px] border border-hairline bg-card px-2.5 py-1 text-[12px] font-medium text-fg hover:bg-card-hover"
+                  >
+                    Resolve Gender…
+                  </button>
+                )}
+                {api && resolveFor === selected.source && (
+                  <div className="mt-2">
+                    <GenderDecisionPanel
+                      api={api}
+                      bookRef={genderBookRef}
+                      rawName={selected.source}
+                      onApplied={() => void useWorkspace.getState().syncGlossaryForActiveBook()}
+                      onCancel={() => setResolveFor(null)}
+                    />
+                  </div>
+                )}
               </div>
               <button
                 type="button"
@@ -1335,6 +1376,16 @@ export function GlossaryWorkspace() {
                   placeholder="Instructions for extracting proper nouns, characters, factions, and terms..."
                   className="w-full resize-y rounded-[8px] border border-hairline bg-field px-3.5 py-2.5 font-mono text-[12px] leading-relaxed text-fg outline-none focus:border-accent"
                 />
+                {/* PySide6: right-click an "Available placeholders" line > "Edit placeholder text…" */}
+                <button
+                  type="button"
+                  disabled={!api}
+                  onClick={() => setPlaceholdersOpen(true)}
+                  title="Edit the texts of the prompt's placeholders ({description_mandatory}, {gender_instruction}, {relations_instruction}, …) and when each is sent"
+                  className="mt-1.5 text-[11.5px] font-medium text-accent hover:underline disabled:opacity-40"
+                >
+                  Edit placeholder text…
+                </button>
               </div>
 
               {/* Core Extraction Parameters */}
@@ -1409,6 +1460,9 @@ export function GlossaryWorkspace() {
           </div>
         </div>
       )}
+
+      {/* Above the profiles dialog it is opened from */}
+      {placeholdersOpen && api && <PlaceholderTextModal api={api} onClose={() => setPlaceholdersOpen(false)} />}
 
       {/* Glossary Refinement Modal */}
       {refineOpen && (

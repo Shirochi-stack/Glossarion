@@ -21,6 +21,8 @@
 # bundle carries an onnxruntime library, an .onnx model, a libtorch / c10 library, a statically linked ONNX
 # Runtime or libtorch, a .tiktoken file or a BPE table compiled into the binary, and if the binary imports
 # (links, or delay-loads) a torch, c10, ONNX Runtime or CUDA library: the app must start without any of them.
+# ffmpeg (Settings > Optional downloads, ffmpeg_deps.rs) is downloaded at runtime too: a bundle with an ffmpeg or
+# ffprobe file fails the same way.
 # The size job reports what takes the space in the binary (cargo bloat per crate, code and data per crate, largest symbols).
 #
 # A dispatch with rebuild N (1-99) names the files R_Glossarion_Rust_v<ver>_hotfixN_<platform> (the owner's
@@ -55,6 +57,10 @@ on:
         type: choice
         options: [all, windows, macos, linux]
         default: all
+      torch_assets:
+        description: Also build the TorchScript runner files (shim per platform + YOLOv8 exports) as run artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -175,7 +181,46 @@ jobs:
           cache-dependency-path: rust/desktop/package-lock.json
 
       - name: Engine tests
+        # GLOSSARION_FFMPEG_E2E: the ffmpeg tests download the pinned ffmpeg (Optional downloads) and turn a
+        # clip into a GIF with it (ffmpeg_deps.rs, interactive_gifs.rs)
+        env:
+          GLOSSARION_FFMPEG_E2E: "1"
         run: cargo test --manifest-path rust/engine/Cargo.toml --workspace
+
+      # The Hayai OCR decoder (empty past-key-value first step, KV cache, tokenizer) on a real crop, checked
+      # against PySide6's hayai_ocr.py output for the same image. ONNX Runtime and the model files download
+      # here for this test only, with the app's pinned size + SHA-256; nothing goes into a build.
+      - name: Hayai OCR on a real crop (downloaded ONNX Runtime and model)
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/hayai-test"
+          mkdir -p "$dir"
+          fetch() { # url file size sha256
+            curl -fsSL --retry 5 --retry-delay 10 -o "$dir/$2" "$1"
+            [ "$(stat -c %s "$dir/$2")" = "$3" ] || { echo "::error::$2 is not $3 bytes"; exit 1; }
+            echo "$4  $dir/$2" | sha256sum -c -
+          }
+          fetch https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz \
+            onnxruntime-linux-x64-1.22.0.tgz 7798730 8344d55f93d5bc5021ce342db50f62079daf39aaafb5d311a451846228be49b3
+          tar -xzf "$dir/onnxruntime-linux-x64-1.22.0.tgz" -C "$dir"
+          hf=https://huggingface.co/bixii/hayai-ocr-v2.5-nova-onnx/resolve/23653e3c09c6e07b9172668cf7fa238f6411ab14
+          fetch "$hf/hayai-ocr-vision.onnx" hayai-ocr-vision.onnx 343538300 379ec20e7d5b134e6bd0e7c5cf0a4e705318129bfb710e25e69c6ca027b84021
+          fetch "$hf/hayai-ocr-decoder.onnx" hayai-ocr-decoder.onnx 255717567 23342ad16efee65486347b7ac15c98d5f78412eb4c4bee3236d03d8478cb0e20
+          fetch "$hf/hayai-ocr-tokenizer.json" hayai-ocr-tokenizer.json 1247253 f8a0a909c628a684fe463094614e236a8b1d3609e7770f77e7beafaf1056bf13
+          export GLOSSARION_TEST_ORT_LIB="$dir/onnxruntime-linux-x64-1.22.0/lib/libonnxruntime.so.1.22.0"
+          export GLOSSARION_TEST_MANGA_MODELS="$dir"
+          cargo test --manifest-path rust/engine/Cargo.toml -p glossarion-translator --lib \
+            hayai_reads_a_real_crop_like_pyside6 -- --ignored 2>&1 | tee "$dir/test.log"
+          grep -q "test result: ok. 1 passed" "$dir/test.log" || { echo "::error::the Hayai OCR test did not run"; exit 1; }
+          rm -rf "$dir"
+
+      # The YOLOv8 detectors end to end on the real downloads: the pinned libtorch CPU archive and the
+      # TorchScript runner shim (torch_deps / torch_runner install), the three pinned exports, then
+      # detection on assets/site/shots/manga-before.webp checked against ultralytics' predictions.
+      - name: YOLOv8 on libtorch (end to end)
+        env:
+          GLOSSARION_TORCH_E2E_DIR: ${{ runner.temp }}/torch-e2e
+        run: cargo test --manifest-path rust/engine/Cargo.toml -p glossarion-translator --lib yolo_end_to_end_on_libtorch -- --ignored --nocapture
 
       - name: npm ci
         working-directory: rust/desktop
@@ -301,6 +346,179 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ==========================================================================
+  # torch-export / torch-shim (dispatch with torch_assets only): the files of the TorchScript runner
+  # (engine torch_runner.rs, yolo.rs). They are made once, published as pinned release assets (size +
+  # SHA-256 pinned in the engine) and downloaded at runtime; nothing here goes into the app.
+  #   torch-export: TorchScript exports of PySide6's three YOLOv8 detectors (yolo export
+  #     format=torchscript imgsz=640) plus ultralytics' own predictions on a test page (manifest.json).
+  #   torch-shim: the C ABI shim over libtorch's TorchScript API, built per platform against the
+  #     pinned libtorch CPU archive, then loaded with ctypes next to that libtorch and run on each export.
+  # ==========================================================================
+  torch-export:
+    name: TorchScript exports (YOLOv8)
+    if: github.event_name == 'workflow_dispatch' && inputs.torch_assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Export
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.14.1 torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install ultralytics==8.4.239 huggingface_hub
+          python rust/torch_runner/export_yolo.py torch-exports assets/site/shots/manga-before.webp
+          ls -la torch-exports
+          sha256sum torch-exports/*.torchscript | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: torch-exports
+          path: torch-exports
+          if-no-files-found: error
+          retention-days: 7
+
+  torch-shim:
+    name: TorchScript runner shim (${{ matrix.os }} ${{ matrix.arch }})
+    needs: torch-export
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            os: windows
+            arch: x86_64
+            archive: cpu/libtorch-win-shared-with-deps-2.14.1%2Bcpu.zip
+            sha256: 28ffdde0a7ff3b431139709b4a91b8b6d59fde3be67b76fd88d0c913ef8973f7
+            shim: glossarion_torch_shim.dll
+          - runner: ubuntu-22.04
+            os: linux
+            arch: x86_64
+            archive: cpu/libtorch-shared-with-deps-2.14.1%2Bcpu.zip
+            sha256: 0f02329a5266153cffa9dc12926ff2221fa626207b894d40bd61905cc2079821
+            shim: libglossarion_torch_shim.so
+          - runner: macos-26
+            os: macos
+            arch: aarch64
+            archive: cpu/libtorch-macos-arm64-2.14.1.zip
+            sha256: 6ab4e92bed813981cb26434db0ea12aaae7ce7c548d031a5b25032a286de1b58
+            shim: libglossarion_torch_shim.dylib
+    env:
+      SHIM: ${{ matrix.shim }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: libtorch (pinned CPU archive, the one torch_deps.rs downloads)
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o libtorch.zip "https://download.pytorch.org/libtorch/$ARCHIVE"
+          got="$( (sha256sum libtorch.zip 2>/dev/null || shasum -a 256 libtorch.zip) | cut -d' ' -f1)"
+          test "$got" = "$SHA256" || { echo "::error::libtorch archive SHA-256 $got, expected $SHA256"; exit 1; }
+          if command -v 7z >/dev/null; then 7z x -y libtorch.zip >/dev/null; else unzip -q libtorch.zip; fi
+          rm libtorch.zip
+          cat libtorch/build-version
+          mkdir -p shim
+
+      - name: Build (Windows, MSVC)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $flags = '/nologo /O2 /MD /EHsc /w /utf-8 /bigobj /Zc:__cplusplus /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I libtorch\include /I libtorch\include\torch\csrc\api\include rust\torch_runner\glossarion_torch_shim.cpp /LD /Fo:shim\ /Fe:shim\glossarion_torch_shim.dll /link /LIBPATH:libtorch\lib torch_cpu.lib c10.lib'
+          @"
+          call "$vs\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl /std:c++17 $flags && exit /b 0
+          echo C++17 build failed, trying C++20
+          cl /std:c++20 $flags
+          "@ | Set-Content -Encoding ascii build_shim.bat
+          cmd /c build_shim.bat
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item shim\*.obj, shim\*.lib, shim\*.exp -ErrorAction SilentlyContinue
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          & $dumpbin /nologo /dependents shim\glossarion_torch_shim.dll
+          & $dumpbin /nologo /exports shim\glossarion_torch_shim.dll | Select-String gts_
+
+      - name: Build (Linux, g++)
+        if: matrix.os == 'linux'
+        run: |
+          set -euo pipefail
+          abi="$(grep -rhoE '_GLIBCXX_USE_CXX11_ABI=[01]' libtorch/share/cmake | head -1 | cut -d= -f2 || true)"
+          abi="${abi:-1}"
+          echo "_GLIBCXX_USE_CXX11_ABI=$abi"
+          build() {
+            g++ -std="$1" -O2 -fPIC -shared -w -D_GLIBCXX_USE_CXX11_ABI="$abi" \
+              -I libtorch/include -I libtorch/include/torch/csrc/api/include \
+              rust/torch_runner/glossarion_torch_shim.cpp -o "shim/$SHIM" \
+              -L libtorch/lib -Wl,-rpath,'$ORIGIN' -Wl,--no-as-needed -ltorch_cpu -lc10 -Wl,--as-needed
+          }
+          build c++17 || { echo "C++17 build failed, trying C++20"; build c++20; }
+          readelf -d "shim/$SHIM" | grep -E 'NEEDED|RUNPATH|RPATH'
+          nm -D --defined-only "shim/$SHIM" | grep ' gts_'
+
+      - name: Build (macOS, clang)
+        if: matrix.os == 'macos'
+        run: |
+          set -euo pipefail
+          build() {
+            clang++ -std="$1" -O2 -fPIC -dynamiclib -w -mmacosx-version-min=11.0 \
+              -I libtorch/include -I libtorch/include/torch/csrc/api/include \
+              rust/torch_runner/glossarion_torch_shim.cpp -o "shim/$SHIM" \
+              -L libtorch/lib -Wl,-rpath,@loader_path -ltorch_cpu -lc10 \
+              -install_name "@rpath/$SHIM"
+          }
+          build c++17 || { echo "C++17 build failed, trying C++20"; build c++20; }
+          otool -L "shim/$SHIM"
+          nm -gU "shim/$SHIM" | grep ' _gts_'
+
+      - name: Download the exports
+        uses: actions/download-artifact@v8
+        with:
+          name: torch-exports
+          path: torch-exports
+
+      - name: Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Smoke test (ctypes, no PyTorch in the process)
+        run: |
+          set -euo pipefail
+          python -m pip install numpy opencv-python-headless
+          for m in torch-exports/*.torchscript; do
+            echo "== $m"
+            python rust/torch_runner/smoke_shim.py libtorch/lib "shim/$SHIM" "$m" assets/site/shots/manga-before.webp
+          done
+          (sha256sum "shim/$SHIM" 2>/dev/null || shasum -a 256 "shim/$SHIM") | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l "shim/$SHIM"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: torch-shim-${{ matrix.os }}-${{ matrix.arch }}
+          path: shim/${{ matrix.shim }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==========================================================================
   # windows: tauri build (no installer), zip with one top folder holding the exe
   # ==========================================================================
   windows:
@@ -355,6 +573,8 @@ jobs:
           7z l "dist-rust/$ASSET"
           # no ONNX Runtime, models or libtorch in the release file (they download at runtime)
           if 7z l "dist-rust/$ASSET" | grep -Ei 'onnxruntime|\.onnx|\.tiktoken|torch|c10'; then echo "::error::the zip carries ONNX Runtime, a model, libtorch or a tokenizer table"; exit 1; fi
+          # no ffmpeg either (Optional downloads, ffmpeg_deps.rs)
+          if 7z l "dist-rust/$ASSET" | grep -Ei 'ffmpeg|ffprobe'; then echo "::error::the zip carries an ffmpeg binary"; exit 1; fi
           if grep -aq 'inference_session\.cc' "$exe"; then echo "::error::ONNX Runtime is linked into the exe"; exit 1; fi
           if grep -aq 'torch/csrc/' "$exe"; then echo "::error::libtorch is linked into the exe"; exit 1; fi
           # The exe's imports, delay-loaded ones included: no torch / c10 / ONNX Runtime / CUDA DLL, so the app
@@ -446,7 +666,7 @@ jobs:
           mnt="$(mktemp -d)"
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist-rust/$ASSET" >/dev/null
           { find "$mnt" -print 2>/dev/null || true; } | sed "s|^$mnt|dmg:|"
-          bad="$(find "$mnt" \( -iname '*onnxruntime*' -o -iname '*.onnx' -o -iname '*.tiktoken' -o -iname '*torch*' -o -iname 'libc10*' \) -print 2>/dev/null || true)"
+          bad="$(find "$mnt" \( -iname '*onnxruntime*' -o -iname '*.onnx' -o -iname '*.tiktoken' -o -iname '*torch*' -o -iname 'libc10*' -o -iname 'ffmpeg*' -o -iname 'ffprobe*' \) -print 2>/dev/null || true)"
           app_bin="$( (find "$mnt" -path '*/Contents/MacOS/*' -type f 2>/dev/null || true) | sed -n 1p)"
           linked=0
           if [ -n "$app_bin" ] && grep -aq 'inference_session\.cc' "$app_bin"; then linked=1; fi
@@ -541,8 +761,8 @@ jobs:
           # no ONNX Runtime and no models inside the AppImage (they download at runtime)
           (cd dist-rust && ./stage/Glossarion_Rust-x86_64.AppImage --appimage-extract >/dev/null)
           find dist-rust/squashfs-root -type f | sed 's|^dist-rust/squashfs-root|AppImage:|' | sort
-          bad="$(find dist-rust/squashfs-root \( -iname '*onnxruntime*' -o -iname '*.onnx' -o -iname '*.tiktoken' -o -iname '*torch*' -o -iname 'libc10*' \) -print)"
-          if [ -n "$bad" ]; then echo "::error::the AppImage carries ONNX Runtime, libtorch or a model: $bad"; exit 1; fi
+          bad="$(find dist-rust/squashfs-root \( -iname '*onnxruntime*' -o -iname '*.onnx' -o -iname '*.tiktoken' -o -iname '*torch*' -o -iname 'libc10*' -o -iname 'ffmpeg*' -o -iname 'ffprobe*' \) -print)"
+          if [ -n "$bad" ]; then echo "::error::the AppImage carries ONNX Runtime, libtorch, ffmpeg or a model: $bad"; exit 1; fi
           if grep -aq 'inference_session\.cc' dist-rust/squashfs-root/usr/bin/*; then echo "::error::ONNX Runtime is linked into the binary"; exit 1; fi
           if grep -aq 'torch/csrc/' dist-rust/squashfs-root/usr/bin/*; then echo "::error::libtorch is linked into the binary"; exit 1; fi
           # the binary's NEEDED libraries: no libtorch / c10 / ONNX Runtime / CUDA (opened at runtime instead)

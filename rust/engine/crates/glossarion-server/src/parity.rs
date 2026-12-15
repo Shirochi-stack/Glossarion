@@ -39,6 +39,8 @@ pub fn attach_parity_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/glossary/profiles/switch",
             post(switch_glossary_profile),
         )
+        // Placeholder Text editor (PySide6's "Edit placeholder text…" dialog)
+        .route("/api/glossary/placeholders", post(glossary_placeholders))
         .route("/api/glossary/summary", get(glossary_summary))
         .route("/api/glossary/sync-book", post(glossary_sync_book))
         .route("/api/glossary/attach", post(glossary_attach))
@@ -238,6 +240,60 @@ async fn import_config(
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
+    // `{ import_request: { config? | source_path?, key_file?, fernet_key? } }`: the desktop's
+    // Import Config. It names the picked file (so Glossarion's key file next to it is found) and,
+    // when the user picked one, Glossarion's key file or key text.
+    let mut source_dir: Option<std::path::PathBuf> = None;
+    let mut explicit_keys: Vec<glossarion_core::fernet::FernetKey> = Vec::new();
+    let import_request: Option<Map<String, Value>> =
+        body.get("import_request").and_then(|v| v.as_object()).cloned();
+    let body: Value = match import_request {
+        None => body,
+        Some(req) => {
+            if let Some(kf) = req.get("key_file").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                match glossarion_core::fernet::read_key_file(std::path::Path::new(kf.trim())) {
+                    Some(k) => explicit_keys.push(k),
+                    None => {
+                        return err_resp(
+                            StatusCode::BAD_REQUEST,
+                            format!("{kf} is not a Glossarion encryption key file (.glossarion_key / glossarion_key.txt)"),
+                        )
+                    }
+                }
+            }
+            if let Some(text) = req.get("fernet_key").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                match glossarion_core::fernet::FernetKey::parse(text.as_bytes(), "the chosen key file") {
+                    Some(k) => explicit_keys.push(k),
+                    None => {
+                        return err_resp(
+                            StatusCode::BAD_REQUEST,
+                            "The chosen file is not a Glossarion encryption key file (.glossarion_key / glossarion_key.txt)",
+                        )
+                    }
+                }
+            }
+            let source = req.get("source_path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            if let Some(p) = source {
+                source_dir = std::path::Path::new(p.trim()).parent().map(|d| d.to_path_buf());
+            }
+            match (req.get("config"), source) {
+                (Some(cfg), _) => cfg.clone(),
+                (None, Some(p)) => {
+                    let text = match std::fs::read_to_string(p.trim()) {
+                        Ok(t) => t,
+                        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Can't read {p}: {e}")),
+                    };
+                    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("{p} is not JSON: {e}")),
+                    }
+                }
+                (None, None) => {
+                    return err_resp(StatusCode::BAD_REQUEST, "import_request needs config or source_path")
+                }
+            }
+        }
+    };
     // Accept either a Glossarion Rust v2 bundle (`{ settings: { ... } }`) or a flat legacy config.json object
     let incoming = body
         .get("settings")
@@ -279,19 +335,62 @@ async fn import_config(
         }
         filtered.insert(k.clone(), v.clone());
     }
-    // Glossarion's `ENC:` keys are encrypted with a key this app does not have: skip them, like
-    // the first-start import does, and tell the user which keys have to be entered again.
-    let (filtered, skipped_encrypted) = glossarion_core::config::strip_encrypted_values(filtered);
+    // Glossarion's `ENC:` keys: decrypt them with Glossarion's Fernet key (the one the user chose,
+    // GLOSSARION_API_KEY_FERNET, the key file next to the picked config.json or PySide6's home
+    // fallbacks). The ones no key decrypts are skipped, like the first-start import does, and
+    // the answer names them so the user can choose the key file or enter them again.
+    let keys = if glossarion_core::config::has_encrypted_values(&filtered) {
+        glossarion_core::fernet::find_keys(source_dir.as_deref(), explicit_keys)
+    } else {
+        Vec::new()
+    };
+    let dec = glossarion_core::config::decrypt_encrypted_values(filtered, &keys);
+    if !dec.skipped.is_empty() {
+        tracing::warn!(
+            "config import: no Glossarion key decrypts {} ENC: value(s): {}",
+            dec.skipped.len(),
+            dec.skipped.join(", ")
+        );
+    }
+    let filtered = dec.settings;
 
     match st.config.patch(&filtered) {
         Ok(_) => Json(json!({
             "imported": filtered.len(),
             "backup": backup_name,
-            "skipped_encrypted": skipped_encrypted,
+            "skipped_encrypted": dec.skipped,
+            "decrypted": dec.decrypted,
+            "key_source": dec.key_source,
         }))
         .into_response(),
         Err(e) => err_resp(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
     }
+}
+
+/// The Placeholder Text editor's data: every editable placeholder with its built-in and saved text,
+/// its conditions (the body's unsaved `conditions` {name: [...]} in place of the saved ones), the
+/// note, the condition pickers and whether it is active right now with the saved settings
+/// (`GlossaryManager_GUI._open_placeholder_text_dialog`). The texts are saved like any setting
+/// (`glossary_placeholder_texts`: {name: text, "@conditions": {name: [...]}}).
+async fn glossary_placeholders(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    use glossarion_core::glossary_prompt as gp;
+    let mut settings = gp::GlossaryPromptSettings::from_lookup(|key| st.config.get(key).ok().flatten());
+    // The live custom columns, as the Glossary Manager shows them (description seeded while empty).
+    settings.custom_fields = glossarion_core::glossary_output::configured_custom_fields(&st.config);
+    let drafts = body
+        .as_ref()
+        .and_then(|Json(b)| b.get("conditions"))
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    Json(json!({ "items": gp::placeholder_editor_items(&settings, &drafts) })).into_response()
 }
 
 // ---------------------------------------------------------------------------

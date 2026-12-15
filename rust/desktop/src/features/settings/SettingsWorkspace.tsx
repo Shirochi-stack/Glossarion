@@ -2,8 +2,9 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Download, FileText, FolderOpen, HardDrive, Info, Lock, Moon, RefreshCw, Search, Sun, Upload, X } from "lucide-react";
 import { ConfirmModal, SelectDropdown, SettingControl, Segmented } from "../../components/controls";
 import { CategoryIcon } from "../../components/icons";
-import type { SettingMeta } from "../../lib/api";
-import { isMacTauri, openFile, revealPath } from "../../lib/platform";
+import type { ConfigImportRequest, SettingMeta } from "../../lib/api";
+import { isMacTauri, isTauri, openFile, pickPaths, revealPath } from "../../lib/platform";
+import { describeImportResult, importRequestFor, withKeyFile } from "./configImport";
 import { filterSettings, groupSettings, relativeTime, type FlatSetting } from "../../lib/settings";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
@@ -13,6 +14,7 @@ import { ModelPickerPanel } from "../tools/ModelPickerPanel";
 import { ProvidersRemotePanel } from "../tools/ProvidersRemotePanel";
 import { AboutPanel, useUpdates } from "../updates/UpdatePanel";
 import { useDepsWelcome } from "../deps/DependencyWelcome";
+import { InteractiveImagesPanel } from "./InteractiveImagesPanel";
 
 const WIDE_TYPES = new Set(["list", "dict", "json"]);
 
@@ -146,6 +148,9 @@ function Footer() {
   const [confirmKind, setConfirmKind] = useState<"restore" | "reset" | null>(null);
   const [transferMsg, setTransferMsg] = useState<string>("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const keyInputRef = useRef<HTMLInputElement>(null);
+  // The last import that left ENC: keys out, to run again with Glossarion's key file.
+  const [keyRetry, setKeyRetry] = useState<ConfigImportRequest | null>(null);
 
   useEffect(() => {
     const tick = () => { if (!document.hidden) setNow(Date.now()); };
@@ -177,24 +182,58 @@ function Footer() {
     }
   };
 
+  const runImport = async (req: ConfigImportRequest) => {
+    if (!api) return;
+    try {
+      const res = await api.importConfig({ import_request: req });
+      await init(api);
+      const { text, needsKey } = describeImportResult(res);
+      setTransferMsg(text);
+      setKeyRetry(needsKey ? req : null);
+      setTimeout(() => setTransferMsg(""), needsKey ? 30000 : 6000);
+    } catch (err) {
+      setTransferMsg(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || !api) return;
     try {
       const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
-      const res = await api.importConfig(parsed);
-      await init(api);
-      const skipped = res.skipped_encrypted ?? [];
-      setTransferMsg(
-        skipped.length > 0
-          ? `Imported ${res.imported} settings (safety backup: ${res.backup}). Skipped ${skipped.length} encrypted (ENC:) API key${skipped.length === 1 ? "" : "s"} (${skipped.slice(0, 3).join(", ")}${skipped.length > 3 ? ", …" : ""}): Glossarion's encryption key is not available here, so enter these keys again in Keys & Endpoints.`
-          : `Imported ${res.imported} settings (safety backup: ${res.backup})`,
-      );
-      setTimeout(() => setTransferMsg(""), skipped.length > 0 ? 20000 : 6000);
+      await runImport(importRequestFor({ config: parsed }));
     } catch (err) {
       setTransferMsg(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
     }
+  };
+
+  // The desktop app picks the file by path, so the engine finds Glossarion's key file beside it.
+  const handleImportClick = async () => {
+    if (!isTauri()) {
+      fileInputRef.current?.click();
+      return;
+    }
+    const [path] = await pickPaths({ title: "Import Config", filters: [{ name: "Config", extensions: ["json"] }] });
+    if (path) await runImport(importRequestFor({ path }));
+  };
+
+  // Glossarion's key file has no extension (.glossarion_key), so the picker has no filter.
+  const handleChooseKey = async () => {
+    if (!keyRetry) return;
+    if (!isTauri()) {
+      keyInputRef.current?.click();
+      return;
+    }
+    const [path] = await pickPaths({ title: "Choose Glossarion's encryption key file (.glossarion_key / glossarion_key.txt)" });
+    if (path) await runImport(withKeyFile(keyRetry, { path }));
+  };
+
+  const handleKeyFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !keyRetry) return;
+    await runImport(withKeyFile(keyRetry, { text: await file.text() }));
   };
 
   const text =
@@ -216,12 +255,23 @@ function Footer() {
             onChange={(e) => void handleImportFile(e)}
             className="hidden"
           />
+          <input
+            ref={keyInputRef}
+            type="file"
+            onChange={(e) => void handleKeyFile(e)}
+            className="hidden"
+          />
           <button type="button" className={btn} disabled={!api} onClick={() => void handleExport()} title="Export all settings, prompt profiles & key pools to JSON">
             <Download size={13} /> Export Config
           </button>
-          <button type="button" className={btn} disabled={!api} onClick={() => fileInputRef.current?.click()} title="Import a Glossarion Rust config bundle or legacy config.json (auto-saves a safety backup first)">
+          <button type="button" className={btn} disabled={!api} onClick={() => void handleImportClick()} title="Import a Glossarion Rust config bundle or legacy config.json (auto-saves a safety backup first). Encrypted (ENC:) API keys are decrypted with Glossarion's key file when it is next to the config.json.">
             <Upload size={13} /> Import Config
           </button>
+          {keyRetry && (
+            <button type="button" className={btn} disabled={!api} onClick={() => void handleChooseKey()} title="Import the same config again, decrypting its ENC: API keys with Glossarion's key file (.glossarion_key, or glossarion_key.txt on macOS)">
+              Choose Key File…
+            </button>
+          )}
           <button className={btn} disabled={!backup} onClick={() => setConfirmKind("restore")}>
             Restore Backup
           </button>
@@ -378,6 +428,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
   const showCloudPanel = !results && cat.id === "general" && sub?.title === "Library & Tools";
   const showPayloadsPanel = !results && ((cat.id === "network" && sub?.title === "Payloads & Debug") || (cat.id === "output" && sub?.title === "EPUB & Diagnostics"));
   const showContextModePanel = !results && cat.id === "context" && sub?.title === "Rolling Summary";
+  const showInteractivePanel = !results && cat.id === "output" && sub?.title === "Interactive Images";
   const currentContextMode =
     typeof config.context_mode === "string" && config.context_mode
       ? config.context_mode
@@ -505,6 +556,7 @@ export function SettingsWorkspace({ onBack, theme, onToggleTheme }: {
               </section>
             )}
             {showPayloadsPanel && <PayloadsActionsPanel />}
+            {showInteractivePanel && <InteractiveImagesPanel />}
             {showContextModePanel && (
               <section className="surface-card mb-5 rounded-[12px] px-5 py-4">
                 <div className="flex flex-wrap items-center justify-between gap-4 sm:flex-nowrap">

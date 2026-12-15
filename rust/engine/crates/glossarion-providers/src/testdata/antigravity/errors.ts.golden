@@ -1,0 +1,32 @@
+      const combinedErrorText = `${err.status || ""} ${err.message || ""} ${body || ""}`.toLowerCase();
+      if (
+        err.status === "RESOURCE_EXHAUSTED" ||
+        combinedErrorText.includes("quota") ||
+        combinedErrorText.includes("rate limit") ||
+        combinedErrorText.includes("rate_limit") ||
+        combinedErrorText.includes("resource exhausted") ||
+        combinedErrorText.includes("too many requests") ||
+        combinedErrorText.includes("retry after") ||
+        combinedErrorText.includes("reset after") ||
+        combinedErrorText.includes("cooldown")
+      ) {
+        isQuotaExhausted = true;
+        reason = "quota_exhausted";
+        status = 429;
+      }
+          const detailText = `${detail.reason || ""} ${detail.errorInfo?.reason || ""} ${JSON.stringify(detail.metadata || {})}`.toLowerCase();
+          if (
+            detail.reason === "RATE_LIMIT_EXCEEDED" ||
+            detail.errorInfo?.reason === "RATE_LIMIT_EXCEEDED" ||
+            detailText.includes("rate_limit") ||
+            detailText.includes("quota") ||
+            detailText.includes("resource exhausted") ||
+            detailText.includes("retry after") ||
+            detailText.includes("reset after") ||
+            detailText.includes("cooldown")
+          ) {
+            isQuotaExhausted = true;
+            reason = "quota_exhausted";
+            status = 429;
+          }
+  return { reason, validationUrl, isQuotaExhausted, isChallengeRequired, isModelUnsupported, status, message };

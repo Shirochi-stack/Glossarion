@@ -1,0 +1,111 @@
+import { getAccounts, getAccountByEmail, removeAccount } from "./auth/manager";
+      const requestedRotation = req.headers.get("x-antigravity-rotation")?.trim().toLowerCase();
+      const forceRoundRobin = requestedRotation === "round-robin";
+      const clientId = forceRoundRobin
+        ? undefined
+        : req.headers.get("x-client-id") || url.searchParams.get("client_id") || "unknown";
+      const forcedAccountEmail = (req.headers.get("x-antigravity-account") || url.searchParams.get("antigravity_account") || "").trim().toLowerCase();
+      const userIdent = openaiBody.user || clientId || "automatic-rotation";
+       const triedEmails: string[] = [];
+       const authRetriedEmails: string[] = [];
+       const attemptLogs: Array<{ email: string, status: number, reason: string, message?: string, body?: string }> = [];
+         while (attempts < (forcedAccountEmail ? 1 : MAX_ATTEMPTS)) {
+            let account = forcedAccountEmail
+                ? await getAccountByEmail(forcedAccountEmail)
+                : await getBestAccount(useCliPool ? "cli" : "sandbox", openaiBody.model, clientId, triedEmails, true, forceRoundRobin);
+            if (forcedAccountEmail && account) {
+                console.log(`[Account] Forced account ${account.email} via X-Antigravity-Account`);
+            }
+            const rescue = await getBestAccount(useCliPool ? "cli" : "sandbox", openaiBody.model, clientId, triedEmails, true, forceRoundRobin);
+            if (!account && !forcedAccountEmail && !isSandboxOnlyModel && !isCliOnlyModel) {
+            }
+            if (!account && !forcedAccountEmail) {
+                account = await getBestAccount(useCliPool ? "cli" : "sandbox", openaiBody.model, clientId, triedEmails, false, forceRoundRobin);
+            }
+            // Glossarion: no proxy-side request timeout (models.timeouts is ignored). Glossarion's
+            // own timeout settings end a slow request by closing the connection, which aborts it here.
+            const controller = new AbortController();
+            req.signal?.addEventListener("abort", () => controller.abort(), { once: true });
+            if (req.signal?.aborted) controller.abort();
+            const timeoutId: ReturnType<typeof setTimeout> | undefined = undefined;
+            try {
+            } catch (e) {
+              if (req.signal?.aborted) {
+                  console.log(`[Cancel] Client closed the request for ${account.email}; not retrying.`);
+                  return new Response(null, { status: 499 });
+              }
+              if (e.name === 'AbortError') {
+                  console.error(`[Abort] Upstream request aborted for ${account.email}`);
+              }
+            }
+               aggressive = false;
+
+               if (status === 401 && !authRetriedEmails.includes(account.email)) {
+                  // Glossarion: Google rejected the access token before its expiry; refresh it once.
+                  console.log(`[Auth] Google rejected the access token of ${account.email}, refreshing it...`);
+                  authRetriedEmails.push(account.email);
+                  account.accessToken = undefined;
+                  account.expiresAt = 0;
+                  attempts--;
+                  continue;
+               }
+               attemptLogs.push({ email: account.email, status, reason: parsedError.reason, message: parsedError.message, body: errText.slice(0, 2000) });
+            acc.modelScores = {};
+            acc.capabilities = {};
+            acc.history = [];
+                headers: {
+                    "X-Antigravity-Attempts": attempts.toString(),
+                    "X-Antigravity-Account": account.email
+                }
+                   headers: {
+                       "X-Antigravity-Attempts": attempts.toString(),
+                       "X-Antigravity-Account": account.email
+                   }
+                   const hasQuotaAttempt = parsedError.isQuotaExhausted || attemptLogs.some(attempt => attempt.status === 429 || attempt.reason === "quota_exhausted");
+                   const accessDeniedStatus = hasQuotaAttempt ? 429 : status;
+                   await updateAccountUsage(account.email, false, openaiBody.model, useCliPool ? "cli" : "sandbox", clientId, accessDeniedStatus);
+                   if (hasQuotaAttempt) {
+                       markCooldown(account.email, useCliPool ? "cli" : "sandbox", getFamilyName(openaiBody.model));
+                   }
+                   const quotaAttempt = attemptLogs.find(attempt => attempt.status === 429 || attempt.reason === "quota_exhausted");
+                   const quotaMessage = quotaAttempt?.message || quotaAttempt?.body?.slice(0, 1000) || "";
+                   const upstreamMessage = hasQuotaAttempt ? quotaMessage : (parsedError.message || errText.slice(0, 1000));
+                   const accessDeniedMessage = hasQuotaAttempt
+                       ? `Quota exhausted: ${upstreamMessage || "Upstream quota/rate limit reached."}`
+                       : `Access denied: ${parsedError.reason}${upstreamMessage ? ` - ${upstreamMessage}` : ""}`;
+                   const responseAttempts = hasQuotaAttempt ? attemptLogs.filter(attempt => attempt.status === 429 || attempt.reason === "quota_exhausted") : attemptLogs;
+                   return new Response(JSON.stringify({ 
+                       error: {
+                           message: accessDeniedMessage,
+                           type: hasQuotaAttempt ? "rate_limit" : "access_denied",
+                           code: hasQuotaAttempt ? "insufficient_quota" : status.toString(),
+                           google_status: hasQuotaAttempt ? 429 : status,
+                           google_reason: hasQuotaAttempt ? "quota_exhausted" : parsedError.reason,
+                           google_message: upstreamMessage,
+                           attempts: responseAttempts,
+                           google_body: hasQuotaAttempt ? (quotaAttempt?.body || errText).slice(0, 4000) : errText.slice(0, 4000)
+                       } 
+                   }), { 
+                       status: accessDeniedStatus, 
+                       headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "X-Antigravity-Attempts": attempts.toString() } 
+                   });
+      // Glossarion: no signed-in account could serve this request because Google ended its sign-in.
+      const routedAccounts = getAccounts().filter(a => !forcedAccountEmail || a.email.toLowerCase() === forcedAccountEmail);
+      const expiredAccounts = routedAccounts.filter(a => (a as any).authError);
+      if (expiredAccounts.length > 0 && expiredAccounts.length === routedAccounts.length) {
+          const expiredEmails = expiredAccounts.map(a => a.email);
+          return new Response(JSON.stringify({
+            error: {
+                message: `Google sign-in expired or was revoked for ${expiredEmails.join(", ")}. Sign in again.`,
+                type: "auth_expired",
+                code: "auth_expired",
+                accounts: expiredEmails,
+                google_message: (expiredAccounts[0] as any).authError?.message || "",
+                attempts: attemptLogs
+            }
+          }), {
+            status: 401,
+            headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "X-Antigravity-Attempts": attempts.toString() }
+          });
+      }
+      const resetTime = getEarliestReset(useCliPool ? "cli" : "sandbox");
