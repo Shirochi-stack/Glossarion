@@ -4137,7 +4137,9 @@ impl JobEngine {
         .await;
         // Borderline endings are compared by sentence embeddings (all-MiniLM-L6-v2) when the model
         // was downloaded; otherwise by the cheap score alone, as PySide6 without sentence-transformers.
-        let embed_log = |line: String| self.bus.log_stage(job_id, &book.id, "qa", "info", "qa_silent_truncation", line, None);
+        let embed_log = |line: String| {
+            self.bus.log_stage(job_id, &book.id, "qa", "info", "qa_silent_truncation", line, None);
+        };
         let embedder = crate::embed::prepare(&self.data_dir, &embed_log, &CancellationToken::new()).await;
         let mut unavailable_noted = false;
         for (i, tr, back) in results {
