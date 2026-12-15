@@ -6165,7 +6165,10 @@ impl JobEngine {
         let settings_ref = &img_settings;
         let (source_ref, out_ref) = (&source, &out_dir);
         let (done_ref, images_ref, text_only_ref) = (&done, &image_count, &text_only);
-        let results: Vec<(i64, String, String, String)> = futures::stream::iter(selected.iter().map(|ch| async move {
+        // owned chapters: a closure over borrowed ones is not Send for every lifetime inside tokio::spawn
+        let owned: Vec<glossarion_core::progress::ChapterProgress> = selected.iter().map(|c| (*c).clone()).collect();
+        let results: Vec<(i64, String, String, String)> = futures::stream::iter(owned)
+            .map(|ch| async move {
             let html = read_chapter_source(source_ref, &ch.source_href).unwrap_or_default();
             let own_text = glossarion_core::sidecar::html_to_markdown(&html);
             let mut texts = Vec::new();
@@ -6205,7 +6208,7 @@ impl JobEngine {
             );
             let combined = crate::vision_prepass::combined_chapter_text(&own_text, &texts);
             (ch.spine_index, ch.source_href.clone(), ch.title.clone(), combined)
-        }))
+        })
         .buffered(workers)
         .collect()
         .await;
