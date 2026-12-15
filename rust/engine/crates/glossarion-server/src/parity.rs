@@ -995,7 +995,8 @@ async fn test_api_key(
             content: "ping".into(),
         }],
         temperature: Some(0.0),
-        max_tokens: Some(16),
+        // room for a reasoning model's thinking before its reply (16 left authnd/ replies empty)
+        max_tokens: Some(1024),
         stream: false,
         read_timeout_secs: Some(25),
         ..Default::default()
