@@ -69,6 +69,12 @@ pub(crate) fn prompt_fields() -> Vec<(&'static str, &'static str, String, &'stat
             css::default_css_prompt().to_string(),
             &["user_request", "css_classes"],
         ),
+        (
+            "interactive_images_gif_prompt",
+            "GIF prompt (video model)",
+            ii::DEFAULT_GIF_PROMPT.to_string(),
+            &["duration", "art_style", "scene_prompt", "characters", "reference_list"],
+        ),
     ]
 }
 
@@ -346,7 +352,10 @@ mod tests {
     #[test]
     fn prompt_defaults_are_the_engine_texts() {
         let fields = prompt_fields();
-        assert_eq!(fields.len(), 6);
+        assert_eq!(fields.len(), 7);
+        let gif = fields.iter().find(|f| f.0 == "interactive_images_gif_prompt").unwrap();
+        assert_eq!(gif.2, ii::DEFAULT_GIF_PROMPT);
+        assert!(gif.3.iter().all(|p| gif.2.contains(&format!("{{{p}}}"))));
         assert!(fields.iter().all(|(k, _, _, _)| k.starts_with("interactive_images_")));
         // Every built-in text is there except the image system prompt, which is empty in PySide6 too.
         assert!(fields.iter().all(|(k, _, d, _)| *k == "interactive_images_image_system_prompt" || !d.trim().is_empty()));
