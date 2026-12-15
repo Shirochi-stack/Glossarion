@@ -6,6 +6,7 @@ pub mod chapter_rules;
 pub mod chunker;
 pub mod compute;
 pub mod dispatch;
+pub mod embed;
 pub mod duplicate_retry;
 pub mod eta;
 pub mod events;

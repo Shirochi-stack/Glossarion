@@ -18,13 +18,16 @@ function torchStatus(): TorchStatus {
 }
 
 function runtime(done: boolean): RuntimeDepsStatus {
-  const item = (id: string, size: number) => ({
-    id, group: "tokenizer", name: `Tokenizer table ${id}`, description: "", fallback: "", version: "v",
-    file: `${id}.tiktoken`, url: "", size, sha256: "", installed: false, path: "",
+  const item = (id: string, size: number, group = "tokenizer") => ({
+    id, group, name: `Data file ${id}`, description: "", fallback: "", version: "v",
+    file: `${id}.bin`, url: "", size, sha256: "", installed: false, path: "",
     progress: { running: false, done_bytes: 0, error: null },
   });
   return {
-    items: [item("o200k_base", 3_613_922), item("cl100k_base", 1_681_126)],
+    items: [
+      item("o200k_base", 3_613_922), item("cl100k_base", 1_681_126),
+      item("minilm_onnx", 90_405_214, "qa_embedding"), item("minilm_vocab", 231_508, "qa_embedding"),
+    ],
     welcome: { done, choice: done ? { tokenizer: true, manga: false } : null },
     deps_dir: "/data/deps",
     compute: { device: "cpu", gpu_kind: "cuda" },
@@ -113,7 +116,7 @@ describe("DependencyWelcome", () => {
     expect(api.downloadMangaDeps).not.toHaveBeenCalled();
     expect(api.downloadTorch).not.toHaveBeenCalled();
     expect(api.setComputeDevice).not.toHaveBeenCalled();
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, manga: false, torch: false, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: false, torch: false, device: "cpu" });
   });
 
   it("Continue follows the toggles", async () => {
@@ -125,7 +128,22 @@ describe("DependencyWelcome", () => {
     fireEvent.click(screen.getByText("Continue"));
     await waitFor(() => expect(api.downloadMangaDeps).toHaveBeenCalledTimes(1));
     expect(api.downloadRuntimeDeps).not.toHaveBeenCalled();
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, manga: true, torch: false, device: "cpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: false, manga: true, torch: false, device: "cpu" });
+  });
+
+  it("the QA sentence embeddings row is off by default and downloads only when turned on", async () => {
+    const { api } = fakeApi(false);
+    render(<DependencyWelcome />);
+    const embSwitch = await screen.findByRole("switch", { name: "QA sentence embeddings" });
+    expect(embSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText("86 MB")).toBeTruthy();
+    fireEvent.click(embSwitch);
+    fireEvent.click(screen.getByRole("switch", { name: "Tokenizer tables" }));
+    await waitFor(() => expect((screen.getByText("Continue") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByText("Continue"));
+    await waitFor(() => expect(api.downloadRuntimeDeps).toHaveBeenCalledWith(["minilm_onnx", "minilm_vocab"]));
+    expect(api.downloadRuntimeDeps).toHaveBeenCalledTimes(1);
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: false, embedding: true, manga: false, torch: false, device: "cpu" });
   });
 
   it("PyTorch on downloads the CPU build by default", async () => {
@@ -150,7 +168,7 @@ describe("DependencyWelcome", () => {
     expect(api.downloadTorch).toHaveBeenCalledWith("gpu");
     expect(api.setComputeDevice).toHaveBeenCalledWith("gpu");
     expect(calls.indexOf("compute:gpu")).toBeLessThan(calls.indexOf("manga"));
-    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, manga: true, torch: true, device: "gpu" });
+    expect(api.saveDepsWelcome).toHaveBeenCalledWith({ tokenizer: true, embedding: false, manga: true, torch: true, device: "gpu" });
   });
 
   it("Skip downloads nothing and remembers the answer", async () => {

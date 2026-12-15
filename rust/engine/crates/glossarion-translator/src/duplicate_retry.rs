@@ -17,6 +17,23 @@ pub struct DuplicateCheck {
     pub max_retries: usize,
     pub disable_temperature_change: bool,
     pub hunter: AiHunterConfig,
+    /// The user messages of the retries (PySide6's texts, editable): 1st retry, 2nd-3rd, later.
+    pub retry_prompts: [String; 3],
+}
+
+/// The settings of the duplicate retry user messages, in retry order.
+pub const RETRY_PROMPT_KEYS: [&str; 3] = [
+    "ai_hunter_config.duplicate_retry_prompt_first",
+    "ai_hunter_config.duplicate_retry_prompt_attempt",
+    "ai_hunter_config.duplicate_retry_prompt_later",
+];
+
+/// A saved prompt text, or the taxonomy default (PySide6's text) when it is empty.
+fn prompt_setting(cfg: &ConfigStore, key: &str) -> String {
+    cfg.get_str(key)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| glossarion_qa::ai_checks::taxonomy_default(key).and_then(|v| v.as_str().map(String::from)))
+        .unwrap_or_default()
 }
 
 impl DuplicateCheck {
@@ -42,6 +59,7 @@ impl DuplicateCheck {
             max_retries: hunter.retry_attempts.clamp(1, 10),
             disable_temperature_change: hunter.disable_temperature_change,
             hunter,
+            retry_prompts: RETRY_PROMPT_KEYS.map(|k| prompt_setting(cfg, k)),
         })
     }
 
@@ -91,6 +109,21 @@ impl DuplicateCheck {
         }
         let steps = if attempt >= 3 { attempt - 3 } else { attempt - 1 };
         Some((t + 0.1 * steps as f32).min(1.0))
+    }
+}
+
+impl DuplicateCheck {
+    /// The user message of duplicate retry `attempt` (1-based), which replaces the chunk's user
+    /// message as PySide6's translate_with_retry does: "[RETRY] ..." on the first retry,
+    /// "[ATTEMPT n] ..." on the second and third, "Chapter n:" after. `{num}` is the chapter
+    /// number, `{attempt}` the retry number, `{chunk}` the chunk.
+    pub fn retry_user_prompt(&self, attempt: usize, num: &str, chunk: &str) -> String {
+        let template = match attempt {
+            0 | 1 => &self.retry_prompts[0],
+            2 | 3 => &self.retry_prompts[1],
+            _ => &self.retry_prompts[2],
+        };
+        template.replace("{num}", num).replace("{attempt}", &attempt.to_string()).replace("{chunk}", chunk)
     }
 }
 
@@ -251,6 +284,28 @@ mod tests {
         assert!(!dc.disable_temperature_change);
         // steps start from the configured temperature, capped at 1.0
         assert!((dc.retry_temperature(Some(0.95), 2).unwrap() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn retry_user_prompts_are_pyside6_texts_and_editable() {
+        let (_t, cfg) = cfg_with(&[("retry_duplicate_bodies", json!(true))]);
+        let dc = DuplicateCheck::load(&cfg).unwrap();
+        // TransateKRtoEN.translate_with_retry's three texts
+        assert_eq!(dc.retry_user_prompt(1, "7", "<p>x</p>"), "[RETRY] Chapter 7: Ensure unique translation.\n<p>x</p>");
+        assert_eq!(dc.retry_user_prompt(2, "7", "<p>x</p>"), "[ATTEMPT 2] Translate uniquely:\n<p>x</p>");
+        assert_eq!(dc.retry_user_prompt(3, "7", "<p>x</p>"), "[ATTEMPT 3] Translate uniquely:\n<p>x</p>");
+        assert_eq!(dc.retry_user_prompt(4, "7", "<p>x</p>"), "Chapter 7:\n<p>x</p>");
+        // a chunk that quotes a placeholder is left as it is
+        assert_eq!(dc.retry_user_prompt(4, "7", "{num}"), "Chapter 7:\n{num}");
+        let (_t, cfg) = cfg_with(&[
+            ("retry_duplicate_bodies", json!(true)),
+            ("ai_hunter_config.duplicate_retry_prompt_first", json!("Again {num}/{attempt}: {chunk}")),
+            ("ai_hunter_config.duplicate_retry_prompt_later", json!("  ")),
+        ]);
+        let dc = DuplicateCheck::load(&cfg).unwrap();
+        assert_eq!(dc.retry_user_prompt(1, "3", "c"), "Again 3/1: c");
+        // empty: the default text
+        assert_eq!(dc.retry_user_prompt(5, "3", "c"), "Chapter 3:\nc");
     }
 
     #[test]
