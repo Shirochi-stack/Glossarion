@@ -89,7 +89,7 @@ If you translate with an `authgpt/` model (ChatGPT sign-in), that same model can
 
 1. Make sure your translation model is the `authgpt/` model and you are signed in (translate one chapter if you are unsure).
 2. **Turn the 🔑 Image Gen/Edit pool off**, or leave it empty. When it is on, its model draws instead.
-3. **⚙️ Other Setting → 🖼 Interactive Images…** → profile **Default**, leave **Text model** and **Image model** empty. The Art style is already `Anime illustration, clean line art, cel shading`.
+3. **⚙️ Other Setting → 🖼 Interactive Images…** → profile **Default**, leave **Text model** and **Image model** empty. The Art style is already `Anime illustration`.
 4. Optional: add reference pictures for the main characters, and tick **Interactive styles** in Other Settings (with a style picked) for styled frames and status windows.
 5. **💾 Save**.
 6. **Progress Manager → 🖼 Interactive Images tab** → select a few rows → right-click → **Build / Rebuild**. When those look right, click **▶ Build pending** for the rest.
@@ -106,7 +106,7 @@ The log shows `the text model` as the image source. To have it run by itself aft
 | **Images per chapter** | How many pictures the planner may pick per chapter. **0** = styles only, no image model needed | 1 |
 | **Include gender with character names** | Sends a character's gender with their name when it is certain (section 7) | On |
 | **Image subjects** | **characters** (people), **backgrounds** (scenery only, no people) or **both** | characters |
-| **Art style** | The look of every picture, sent through `{art_style}` in the image prompt (the default image prompt starts with an `Art style:` line). Stored per profile. Empty removes that line and the image model picks its own style | `Anime illustration, clean line art, cel shading` |
+| **Art style** | The look of every picture, sent through `{art_style}` in the image prompt (the default image prompt starts with an `Art style:` line). Stored per profile. Empty removes that line and the image model picks its own style | `Anime illustration` |
 | **Text model** | Model for the planner (and for writing styles from a prompt). Empty = main translation model | empty |
 | **Image model** | Model that draws the pictures. Empty = the first Image Gen/Edit pool model (when the pool is on), else the **text model**, if it is not known to answer in text only. A model that cannot be told apart (a custom prefix) is tried with one real image request first; if no picture comes back the run stops with a message instead of planning every chapter. A text-only model (for example DeepSeek) is never used: set an image model, or set Images per chapter to 0 | empty |
 | **🔑 Image Keys** | Opens the Image Gen/Edit key pool (section 13) | — |

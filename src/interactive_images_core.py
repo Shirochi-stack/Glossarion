@@ -1644,7 +1644,7 @@ DEFAULTS = {
     'interactive_images_gif_skip_range': '',
     'interactive_images_gif_skip_range_max': '',
     'interactive_images_video_model': '',
-    'interactive_images_art_style': 'Anime illustration, clean line art, cel shading',
+    'interactive_images_art_style': 'Anime illustration',
     'interactive_images_include_gender': True,
     'interactive_images_subjects': 'characters',
     'interactive_images_aspect_choices': ['1:1', '3:4', '4:3', '16:9'],   # in ASPECT_CHOICES order
@@ -2140,7 +2140,14 @@ def upgrade_old_reference_prompt(text):
     import prompt_defaults as pd
 
     current = pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT
-    return current if str(text) == PRIOR_DEFAULT_REFERENCE_PROMPT else text
+    return current if str(text) in (PRIOR_DEFAULT_REFERENCE_PROMPT, POSE_DEFAULT_REFERENCE_PROMPT) else text
+
+
+#: the reference-art default before the face-visible and skirt line (a gas mask hid the face; women got trousers)
+POSE_DEFAULT_REFERENCE_PROMPT = (
+    "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, "
+    "plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers "
+    "each.\n{glossary_entry}\nAppearance: {character_profile}\n{reference_list}")
 
 
 #: the character profile default that asked the model to invent looks the passages do not give (the source of the
@@ -2159,6 +2166,19 @@ PROSE_DEFAULT_PROFILE_PROMPT = (
     "Passages from the novel that mention {character_name}:\n{passages}\n"
     "Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything "
     "else that identifies them at a glance. Keep to what the passages and the glossary say.")
+
+
+#: the JSON profile default with the outfits and the {narrator} line, before full-face masks went to other_outfits
+OUTFITS_DEFAULT_PROFILE_PROMPT = (
+    "Describe how {character_name} looks, for an illustrator.\n{glossary_entry}\n{gender}\n{narrator}\n"
+    "Passages from the novel that mention {character_name}:\n{passages}\n"
+    "Reply with only this JSON object, filled in:\n"
+    '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "usual_outfit": "", '
+    '"other_outfits": "", "accessories": "", "other": ""}, "comment": ""}\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. '
+    '"usual_outfit" is what they wear most often; "other_outfits" lists the others and when they wear them. '
+    '"other" is any other visible feature that identifies them at a glance; "comment" is anything else about the '
+    'character.')
 
 
 #: the first JSON profile default: one "clothing" detail for every outfit, no {narrator} line
@@ -2180,7 +2200,18 @@ def upgrade_old_profile_prompt(text):
     import prompt_defaults as pd
 
     return pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT if str(text) in (
-        PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT) else text
+        PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT,
+        OUTFITS_DEFAULT_PROFILE_PROMPT) else text
+
+
+#: the art style default before 9.15.33: "clean line art, cel shading" contradicted an attached art-style picture
+#: (the drawing kept less of the picture's own style)
+OLD_DEFAULT_ART_STYLE = 'Anime illustration, clean line art, cel shading'
+
+
+def upgrade_old_art_style(text):
+    """A stored art style that is exactly the earlier default becomes the current one; an edited style stays."""
+    return DEFAULTS['interactive_images_art_style'] if str(text) == OLD_DEFAULT_ART_STYLE else text
 
 
 #: the reference-art default before the ``{reference_list}`` line
@@ -2243,7 +2274,7 @@ def settings_from_config(config):
         css_preset=str(_cfg(config, 'interactive_css_preset') or 'Classic Book'),
         include_gender=_bool(_cfg(config, 'interactive_images_include_gender')),
         subjects=coerce_setting('interactive_images_subjects', _cfg(config, 'interactive_images_subjects')),
-        art_style=str(_cfg(config, 'interactive_images_art_style')).strip(),
+        art_style=upgrade_old_art_style(str(_cfg(config, 'interactive_images_art_style')).strip()),
         aspect_choices=tuple(coerce_aspect_choices(_cfg(config, 'interactive_images_aspect_choices'))),
         placeholder_texts=stored_placeholder_texts(config),
         # a blank character prompt is never meant (a client that does not know these fields saves them empty)
@@ -2333,7 +2364,8 @@ def placeholder_text_defs():
          'note': "{image_subjects} in the planner prompt when Image subjects is Backgrounds."},
         {'name': 'image_subjects_both', 'default': _SUBJECT_TEXTS['both'],
          'note': "{image_subjects} in the planner prompt when Image subjects is Both."},
-        {'name': 'style_reference', 'default': "art style reference: retain this picture's art style exactly",
+        {'name': 'style_reference', 'default': ("art style reference: draw in exactly this picture's art style, with the same line "
+                                                 "weight, eye style, shading and colours"),
          'note': "{name} in a reference line for an art-style image (a character image uses the character's name)."},
         {'name': 'reference_line', 'default': _REFERENCE_LINE_TEXT,
          'note': ("One line of {reference_list} in the image prompt per attached reference image. "
@@ -3356,6 +3388,7 @@ class InteractiveImagesProfiles(_profiles_base()):
         cleaned['image'] = upgrade_old_image_prompt(cleaned.get('image', ''))
         cleaned['reference'] = upgrade_old_reference_prompt(cleaned.get('reference', ''))
         cleaned['profile'] = upgrade_old_profile_prompt(cleaned.get('profile', ''))
+        cleaned['art_style'] = upgrade_old_art_style(cleaned.get('art_style', ''))
         return cleaned
 
     def _write_runtime(self, texts):

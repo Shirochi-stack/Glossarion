@@ -649,8 +649,9 @@ def build_planner_prompts(settings, blocks, title, names, css_classes, *, budget
 # ---------------------------------------------------------------------------------------------
 
 PROFILE_CONTEXT = 'interactive_images_profile'
-#: The reference sheet of a character is a portrait (an API parameter, not text).
-REFERENCE_ASPECT = '3:4'
+#: The reference sheet of a character is landscape: front, side and back views and a face close-up side by side
+#: (an API parameter, not text).
+REFERENCE_ASPECT = '3:2'
 
 
 @dataclass

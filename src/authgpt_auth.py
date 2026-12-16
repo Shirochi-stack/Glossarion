@@ -1237,8 +1237,11 @@ def _build_responses_body(
 
     ``image_output`` (size/quality/output_format) asks for an image reply: the
     request carries the Responses image_generation tool and requires it, so the
-    model generates (or, given an input image, edits) an image instead of
-    answering that it cannot. Such a request has no "reasoning": the Codex
+    model generates an image instead of answering that it cannot. A request
+    that attaches a picture sets the tool's ``action`` to ``edit``: the image
+    model then draws from the attached pictures (their art style, line work and
+    colouring) instead of from a text description of them, which kept only a
+    loose idea of an art-style reference. Such a request has no "reasoning": the Codex
     backend passes the effort on to the image model, which fails every value
     ("Complexity 'low' is not supported for this image model.").
     """
@@ -1345,6 +1348,8 @@ def _build_responses_body(
             value = str(image_output.get(key) or "").strip().lower()
             if value:
                 tool[key] = value
+        if any(part.get("type") == "input_image" for item in input_items for part in item.get("content") or ()):
+            tool["action"] = "edit"
         body["tools"] = [tool]
         body["tool_choice"] = {"type": "image_generation"}
 
@@ -2187,7 +2192,9 @@ def send_chat_completion(
         _log(
             f"🎨 AuthGPT: Image output requested; sending the image_generation tool "
             f"(size={tool.get('size', 'auto')}, quality={tool.get('quality', 'auto')}, "
-            f"format={tool.get('output_format', 'png')}; the Codex backend may choose size and quality itself)"
+            f"format={tool.get('output_format', 'png')}"
+            + ("; action=edit: it draws from the attached pictures" if tool.get("action") == "edit" else "")
+            + "; the Codex backend may choose size and quality itself)"
         )
         if reasoning:
             _log(
