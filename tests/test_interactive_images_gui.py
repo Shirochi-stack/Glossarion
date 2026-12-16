@@ -551,3 +551,41 @@ def test_references_list_the_translation_glossary_automatically_with_no_load_but
     editor._poll_glossary()
     assert 'No glossary in use' in editor.glossary_label.text()
     editor.deleteLater()
+
+
+def test_reset_to_default_and_reset_all_ask_first_then_save_the_built_in_prompts(tmp_path):
+    import interactive_images_core as core
+    import interactive_images_gui as ixg
+
+    _app()
+    owner = _owner()
+    dialog = ixg.InteractiveImagesDialog(owner, None, output_dir=str(tmp_path))
+    defaults = core.builtin_profile_texts(1)
+    asked = []
+    answer = [False]
+    dialog._confirm = lambda parent, title, text: asked.append((title, text)) or answer[0]
+    dialog.prompt_tabs.setCurrentIndex(list(dialog.editors).index('profile'))
+    dialog.editors['profile'].setPlainText('my profile prompt')
+    dialog.editors['planner'].setPlainText('my planner')
+    dialog.art_style.setText('watercolour')
+    # No: nothing changes
+    assert dialog.reset_prompt() is False and dialog.editors['profile'].toPlainText() == 'my profile prompt'
+    assert asked[-1][0] == 'Reset to Default' and 'Character profile prompt' in asked[-1][1]
+    # Yes: only the open tab is reset, and the profile is saved with it
+    answer[0] = True
+    assert dialog.reset_prompt() is True
+    assert dialog.editors['profile'].toPlainText() == defaults['profile']
+    assert dialog.editors['planner'].toPlainText() == 'my planner'
+    assert owner.config['interactive_images_profile_prompt'] == defaults['profile']
+    assert owner.config['interactive_images_planner_prompt'] == 'my planner'
+    # Reset All: every prompt tab and the art style, after its own question
+    answer[0] = False
+    assert dialog.reset_all_prompts() is False and dialog.editors['planner'].toPlainText() == 'my planner'
+    assert asked[-1][0] == 'Reset All to Defaults'
+    answer[0] = True
+    assert dialog.reset_all_prompts() is True
+    assert all(editor.toPlainText() == defaults[name] for name, editor in dialog.editors.items())
+    assert dialog.art_style.text() == defaults['art_style']
+    assert owner.config['interactive_images_planner_prompt'] == defaults['planner']
+    assert dialog.reset_prompt_btn.text() == 'Reset to Default'
+    assert dialog.reset_all_prompts_btn.text() == 'Reset All to Defaults'

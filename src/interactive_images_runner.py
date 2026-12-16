@@ -733,7 +733,8 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
 
     passages = {}
     if any(need_profile for _n, need_profile, _a in plan):
-        spellings = {name: core.character_spellings(entries, name) for name, need_profile, _a in plan if need_profile}
+        spellings = {name: core.character_pattern(entries, name) or core.character_spellings(entries, name)
+                     for name, need_profile, _a in plan if need_profile}
         rules = skip_rules if skip_rules is not None else ipc.glossary_skip_rules(config)
         budget = _planner_budget(config, settings)
         passages = core.find_passages(_translated_chapter_texts(output_dir, rules), spellings,

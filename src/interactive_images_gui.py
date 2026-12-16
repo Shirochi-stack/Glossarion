@@ -1496,7 +1496,22 @@ class InteractiveImagesDialog(QDialog):
         self.editors['image_system'].setPlaceholderText("Optional system prompt for the image request")
         self.editors['gif'].setToolTip("The request the video model gets for each GIF (GIFs and Mixed media). "
                                        "{duration} is the clip length in seconds.")
+        self.prompt_tabs = tabs
+        self._tab_labels = {'planner': "Planner", 'image': "Image", 'image_system': "Image system", 'gif': "GIF",
+                            'profile': "Character profile", 'reference': "Character art", 'css': "CSS"}
         layout.addWidget(tabs, 2)
+        reset_row = QHBoxLayout()
+        reset_row.addStretch(1)
+        self.reset_prompt_btn = _button("Reset to Default", 'default',
+                                        "Put the open tab's prompt back to the built-in one and save the profile")
+        self.reset_all_prompts_btn = _button("Reset All to Defaults", 'danger',
+                                             "Put every prompt tab and the art style back to the built-in ones and "
+                                             "save the profile")
+        self.reset_prompt_btn.clicked.connect(self.reset_prompt)
+        self.reset_all_prompts_btn.clicked.connect(self.reset_all_prompts)
+        reset_row.addWidget(self.reset_prompt_btn)
+        reset_row.addWidget(self.reset_all_prompts_btn)
+        layout.addLayout(reset_row)
 
         # ---- models -------------------------------------------------------------------------
         models = QGroupBox("Models")
@@ -1839,6 +1854,31 @@ class InteractiveImagesDialog(QDialog):
             return False
         self._show_selected()
         return True
+
+    def reset_prompt(self):
+        """Reset to Default: the open prompt tab gets the built-in text, after a warning; the profile is saved."""
+        field_name = list(self.editors)[self.prompt_tabs.currentIndex()]
+        label = self._tab_labels.get(field_name, field_name)
+        if not self._confirm(self, "Reset to Default",
+                             f"Replace the {label} prompt of the '{self.profiles.selected_name()}' profile with the "
+                             f"built-in one and save the profile?\n\nYour current {label} text is lost."):
+            return False
+        self.editors[field_name].setPlainText(core.builtin_profile_texts(1)[field_name])
+        return self._save_profile()
+
+    def reset_all_prompts(self):
+        """Reset All to Defaults: every prompt tab and the art style get the built-in texts, after a warning; the
+        profile is saved (images per chapter and the Auto limit stay)."""
+        if not self._confirm(self, "Reset All to Defaults",
+                             f"Replace every prompt (Planner, Image, Image system, GIF, Character profile, Character "
+                             f"art, CSS) and the art style of the '{self.profiles.selected_name()}' profile with the "
+                             f"built-in ones and save the profile?\n\nYour current texts are lost."):
+            return False
+        defaults = core.builtin_profile_texts(1)
+        for field_name, editor in self.editors.items():
+            editor.setPlainText(defaults[field_name])
+        self.art_style.setText(defaults['art_style'])
+        return self._save_profile()
 
     def _delete_profile(self):
         name = self.profiles.selected_name()

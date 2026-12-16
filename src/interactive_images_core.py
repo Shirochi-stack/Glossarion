@@ -2856,19 +2856,31 @@ def selected_reference_characters(entries, source, refs=None):
     return names[:cap] if cap > 0 else names
 
 
-def name_pattern(spellings):
+def name_pattern(spellings, exact=()):
     """A case-insensitive regex that finds any of ``spellings`` in text, or None: a spelling with Latin letters
-    must be a whole word (not "Mira" in "Mirage"); one in another script matches anywhere (no spaces to bound it)."""
+    must be a whole word (not "Mira" in "Mirage"); one in another script matches anywhere (no spaces to bound it).
+    A spelling also in ``exact`` (a name part, :func:`character_spellings`) must match with its own capitals, so
+    "Kang" is not found in "kang" and "Section" not in "cesarean section"."""
+    exact = {s for s in exact or () if s}
     latin, other = [], []
     for spelling in sorted({s for s in spellings if s}, key=len, reverse=True):
         has_latin = any(ch.isalpha() and ord(ch) < 0x250 for ch in spelling)
-        (latin if has_latin else other).append(re.escape(spelling))
+        escaped = re.escape(spelling)
+        if spelling in exact:
+            escaped = '(?-i:' + escaped + ')'
+        (latin if has_latin else other).append(escaped)
     parts = []
     if latin:
         parts.append(r'(?<!\w)(?:' + '|'.join(latin) + r')(?!\w)')
     if other:
         parts.append('(?:' + '|'.join(other) + ')')
     return re.compile('|'.join(parts), re.I) if parts else None
+
+
+def character_pattern(entries, name):
+    """The regex that finds ``name`` in the translated text (:func:`character_spellings`, its name parts matched
+    with their capitals), or None."""
+    return name_pattern(character_spellings(entries, name), character_name_parts(entries, name))
 
 
 class MentionMatcher:
@@ -2879,7 +2891,7 @@ class MentionMatcher:
         self.names = list(names)
         self._patterns = {}
         for name in self.names:
-            pattern = name_pattern(character_spellings(entries, name))
+            pattern = character_pattern(entries, name)
             if pattern is not None:
                 self._patterns[name] = pattern
 
@@ -2932,9 +2944,40 @@ def character_entry_text(entries, name, settings):
     return glossary_entry_line(name, entry.get('description'), settings)
 
 
+#: words of a name that are titles, ranks or descriptions, never a name part on their own ("Section Chief Kang"
+#: is not mentioned by "Section"; "Fake Dr. Geum" not by "Fake")
+TITLE_WORDS = frozenset((
+    "mr mrs ms miss mister madam madame sir dame lady lord dr doctor prof professor section chief head department "
+    "dept division director manager team leader captain commander general colonel major lieutenant sergeant officer "
+    "agent researcher scientist senior junior assistant deputy vice president secretary minister king queen prince "
+    "princess duke duchess count countess baron emperor empress saint st elder master young old little big fake real "
+    "true false the of and grand great high grandma grandpa uncle aunt brother sister father mother").split())
+
+
+def _name_parts(full):
+    words = re.split(r'[\s\-]+', _norm_space(full))
+    if len(words) < 2:
+        return []
+    # a lower-case Latin piece ("yun" of "Do-yun") is not a name on its own
+    return [p for p in words if entry_letters(p) >= 3 and p.strip('.').casefold() not in TITLE_WORDS
+            and not (p[:1].islower() and ord(p[0]) < 0x250)]
+
+
+def character_name_parts(entries, name):
+    """The name parts :func:`character_spellings` adds for ``name`` (matched with their own capitals)."""
+    return _character_spellings(entries, name)[1]
+
+
 def character_spellings(entries, name):
     """How the translated text mentions ``name``: its full name, the glossary's aliases for it, and each name
-    part of at least three letters that no other glossary entry shares ("Mira" for "Mira Valen")."""
+    part of at least three letters that no other glossary entry shares and that is not a title ("Mira" for "Mira
+    Valen"; never "Section" or "Chief" for "Section Chief Kang")."""
+    names, parts = _character_spellings(entries, name)
+    return names + parts
+
+
+def _character_spellings(entries, name):
+    """``(full name and aliases, name parts)``: see :func:`character_spellings`."""
     found = character_entries(entries, name)
     spellings = [_norm_space(name)]
     for entry in found:
@@ -2952,54 +2995,78 @@ def character_spellings(entries, name):
             continue
         for text in (entry.get('translated_name'), *(entry.get('aliases') or ())):
             taken |= parts(text)
-    full = _norm_space(name)
-    for part in re.split(r'[\s\-]+', full):
-        if entry_letters(part) >= 3 and len(re.split(r'[\s\-]+', full)) > 1 and part.casefold() not in taken \
-                and part not in spellings:
-            spellings.append(part)
-    return [s for s in spellings if s]
+    parts = []
+    for part in _name_parts(name):
+        if part.casefold() not in taken and part not in spellings and part not in parts:
+            parts.append(part)
+    return [s for s in spellings if s], parts
+
+
+#: English words that describe how someone looks: a paragraph with more of them is a better profile passage
+APPEARANCE_WORDS = re.compile(
+    r"\b(?:hair|haired|eyes?|eyed|eyebrows?|brows?|lashes|face|faced|features|skin|complexion|cheeks?|lips|nose|jaw|"
+    r"chin|forehead|freckles|scars?|tattoos?|beard|mustache|moustache|stubble|bald|ponytail|braids?|bangs|curls?|curly|"
+    r"tall|slender|slim|thin|petite|plump|stout|muscular|build|height|figure|shoulders|"
+    r"wore|wearing|wears|dressed|clothes|clothing|outfit|coat|jacket|hoodie|shirt|blouse|skirt|shorts|pants|trousers|"
+    r"jeans|dress|gown|robes?|cloak|suit|uniform|armor|armour|boots|shoes|gloves|hat|hood|mask|glasses|spectacles|"
+    r"earrings?|necklace|choker|collar|scarf|necktie|apron|blond|blonde|brunette|black-haired|white-haired|"
+    r"silver-haired|red-haired|graying|greying|pale|tanned|youthful|elderly|wrinkles?|wrinkled|"
+    r"handsome|beautiful|appearance|looked like|looks like|resembled)\b", re.I)
+
+
+def appearance_score(text):
+    """How many different appearance words a paragraph has (:data:`APPEARANCE_WORDS`)."""
+    return len({m.group(0).casefold() for m in APPEARANCE_WORDS.finditer(str(text or ''))})
 
 
 def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_tokens=None, budget=0):
-    """``{name: [paragraph text]}``: for each character the first ``max_passages`` paragraphs, in reading order,
-    that mention one of its spellings as a whole word (case-insensitive). ``chapter_texts`` yields chapter HTML
-    (read lazily: reading stops once every character has its paragraphs); with ``count_tokens`` and a ``budget``
-    a character takes no more paragraphs once their tokens reach the budget (it keeps at least one)."""
+    """``{name: [passage text]}``: for each character up to ``max_passages`` paragraphs that mention it (one of its
+    spellings, or the regex given in their place: :func:`character_pattern`), in reading order. Every mention in
+    the book is weighed: the first one, then the ones with the most appearance words (:func:`appearance_score`),
+    then the earliest others. A mention whose next paragraph describes looks without naming anyone of the list
+    ("Her black hair was tied up neatly.") carries that paragraph along. With ``count_tokens`` and a ``budget`` a
+    character takes no passage that would pass the budget (it keeps at least one)."""
     patterns = {}
     for name, spellings in spellings_by_name.items():
-        pattern = name_pattern(spellings)
+        pattern = spellings if isinstance(spellings, re.Pattern) else name_pattern(spellings)
         if pattern is not None:
             patterns[name] = pattern
     found = {name: [] for name in spellings_by_name}
-    used = {name: 0 for name in spellings_by_name}
-    full = set()
+    if not patterns:
+        return found
     limit = max(1, int(max_passages or 1))
-
-    def add(name, text):
-        cost = count_tokens(text) if (count_tokens and budget) else 0
-        if found[name] and budget and used[name] + cost > budget:
-            full.add(name)
-            return
-        found[name].append(text)
-        used[name] += cost
-        if len(found[name]) >= limit:
-            full.add(name)
-
+    paragraphs = []
     for html in chapter_texts:
-        if len(full) >= len(patterns):
-            break
         try:
-            blocks = number_blocks(strip_injections(html))
+            paragraphs.extend(block.text for block in number_blocks(strip_injections(html)))
         except Exception:
             continue
-        for block in blocks:
-            for name, pattern in patterns.items():
-                if name not in full and pattern.search(block.text):
-                    add(name, block.text)
-            if len(full) >= len(patterns):
+    named = [{name for name, pattern in patterns.items() if pattern.search(text)} for text in paragraphs]
+    for name in patterns:
+        mentions = []   # (score, index, passage)
+        for index, text in enumerate(paragraphs):
+            if name not in named[index]:
+                continue
+            passage, score = text, appearance_score(text)
+            if index + 1 < len(paragraphs) and not named[index + 1]:
+                extra = appearance_score(paragraphs[index + 1])
+                if extra:
+                    passage, score = text + ' ' + paragraphs[index + 1], appearance_score(
+                        text + ' ' + paragraphs[index + 1])
+            mentions.append((score, index, passage))
+        if not mentions:
+            continue
+        order = [mentions[0]] + sorted(mentions[1:], key=lambda m: (-m[0], m[1]))
+        picked, used = [], 0
+        for score, index, passage in order:
+            if len(picked) >= limit:
                 break
-        if len(full) >= len(patterns):
-            break   # (before the next chapter is read)
+            cost = count_tokens(passage) if (count_tokens and budget) else 0
+            if picked and budget and used + cost > budget:
+                continue
+            picked.append((index, passage))
+            used += cost
+        found[name] = [passage for _index, passage in sorted(picked)]
     return found
 
 
