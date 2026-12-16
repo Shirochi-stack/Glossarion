@@ -650,7 +650,8 @@ REWIRE_SPANS = (
     # from the GUI-free cores shared with mobile)
     # (2026-12-13: the placeholder dialog's tooltip shows the Refinement placeholder {surname_tracking_instruction};
     # each placeholder's conditions are editable there, with whether it is active right now)
-    (758, 757, 737), (782, 794, 1),
+    # (2026-12-17: the refinement placeholder values get the live settings, for {relations_linking_instruction})
+    (758, 757, 739), (782, 794, 1),
     (991, 996, 1), (1031, 1045, 2), (1047, 1089, 8), (1121, 1185, 13), (1187, 1367, 7), (1369, 1555, 5),
     (1800, 1799, 404),  # Relations Tracker
     (1800, 1810, 3),
@@ -702,7 +703,8 @@ REWIRE_SPANS = (
     # placeholder links: Single Pass Header Prompt and its hint, glossary refinement line and prompts
     (7200, 7199, 1), (7249, 7248, 1),
     # owner 2026-12-13 (surnames off for new users): {surname_tracking_instruction} on the refinement line + tooltip
-    (7470, 7470, 1), (7483, 7482, 2),
+    # (2026-12-17: + {relations_linking_instruction}, while the Relations Tracker is on)
+    (7470, 7470, 1), (7483, 7482, 4),
     # (2026-12-14: the refinement line gets the "Edit placeholder text…" menu, like the other prompt lines)
     (7485, 7484, 3), (7495, 7494, 1), (7503, 7502, 1),
     (7601, 7632, 9),
