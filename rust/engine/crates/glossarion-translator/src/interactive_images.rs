@@ -185,7 +185,7 @@ pub const DEFAULT_PROFILE_PROMPT: &str = concat!(
 
 pub const DEFAULT_REFERENCE_PROMPT: &str = concat!(
     "Art style: {art_style}\n",
-    "Character reference sheet of {character_name}: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\n",
+    "Character reference sheet of {character_name}: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view shows the same character with the same details: the close-up adds nothing the other views do not show.\n",
     "Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n",
     "Face visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.\n",
     "{glossary_entry}\n",
@@ -5140,8 +5140,8 @@ mod tests {
 
     #[test]
     fn the_reference_sheet_is_a_turnaround_with_the_face_and_skirt_line() {
-        // PySide6 prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT: 608 characters
-        assert_eq!(DEFAULT_REFERENCE_PROMPT.chars().count(), 608);
+        // PySide6 prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT: 722 characters
+        assert_eq!(DEFAULT_REFERENCE_PROMPT.chars().count(), 722);
         assert!(DEFAULT_REFERENCE_PROMPT.ends_with("Appearance: {character_profile}\n{reference_list}"));
         assert_eq!(REFERENCE_ASPECT, "3:2");
         let s = Settings::default();
@@ -5150,13 +5150,13 @@ mod tests {
         assert_eq!(
             reference_request_text(&s, "Mira", "Mira: a young mage", "Tall, silver hair.", &[]),
             format!(
-                "Art style: Anime illustration\nCharacter reference sheet of Mira: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\n{FACE_SKIRT_LINE}\nMira: a young mage\nAppearance: Tall, silver hair."
+                "Art style: Anime illustration\nCharacter reference sheet of Mira: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view shows the same character with the same details: the close-up adds nothing the other views do not show.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\n{FACE_SKIRT_LINE}\nMira: a young mage\nAppearance: Tall, silver hair."
             )
         );
         assert_eq!(
             reference_request_text(&s, "Mira", "", "", &[]),
             format!(
-                "Art style: Anime illustration\nCharacter reference sheet of Mira: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\n{FACE_SKIRT_LINE}"
+                "Art style: Anime illustration\nCharacter reference sheet of Mira: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view shows the same character with the same details: the close-up adds nothing the other views do not show.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\n{FACE_SKIRT_LINE}"
             )
         );
         let picked = vec![(None, "references/style_1.png".to_string()), (Some("Hana".to_string()), "references/hana_1.png".to_string())];
