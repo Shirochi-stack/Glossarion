@@ -59,10 +59,14 @@ pub const ASPECT_CHOICES: [&str; 8] = ["1:1", "3:4", "4:3", "2:3", "3:2", "9:16"
 pub const DEFAULT_ASPECT_CHOICES: [&str; 4] = ["1:1", "3:4", "4:3", "16:9"];
 pub const SUBJECTS: [&str; 3] = ["characters", "backgrounds", "both"];
 pub const REFERENCE_MODES: [&str; 3] = ["characters", "all", "custom"];
-pub const DEFAULT_ART_STYLE: &str = "Anime illustration, clean line art, cel shading";
+pub const DEFAULT_ART_STYLE: &str = "Anime illustration";
+/// The art style default before 9.15.33: "clean line art, cel shading" contradicted an attached
+/// art-style picture (PySide6 `OLD_DEFAULT_ART_STYLE`).
+pub const OLD_DEFAULT_ART_STYLE: &str = "Anime illustration, clean line art, cel shading";
 pub const DEFAULT_REFERENCE_LINE: &str = "Image {n}: {name}";
-/// The reference sheet of a character is a portrait (an API parameter, not text).
-pub const REFERENCE_ASPECT: &str = "3:4";
+/// The reference sheet of a character is landscape: front, side and back views and a face
+/// close-up side by side (an API parameter, not text).
+pub const REFERENCE_ASPECT: &str = "3:2";
 pub const NO_GLOSSARY_SKIP_REASON: &str = "no glossary character in this chapter";
 pub const NO_AUTO_IMAGE_SKIP_REASON: &str = "Auto found no character to draw in this chapter";
 pub const NO_REFERENCE_WARNING: &str =
@@ -181,8 +185,9 @@ pub const DEFAULT_PROFILE_PROMPT: &str = concat!(
 
 pub const DEFAULT_REFERENCE_PROMPT: &str = concat!(
     "Art style: {art_style}\n",
-    "Character reference sheet of {character_name}: full body, front view, neutral pose, plain light background, no text.\n",
+    "Character reference sheet of {character_name}: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\n",
     "Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n",
+    "Face visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.\n",
     "{glossary_entry}\n",
     "Appearance: {character_profile}\n",
     "{reference_list}"
@@ -204,6 +209,23 @@ const PRIOR_DEFAULT_REFERENCE_PROMPT: &str = concat!(
     "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, plain ",
     "light background, no text.\n{glossary_entry}\nAppearance: {character_profile}"
 );
+/// The reference-art default before the turnaround sheet and the face-visible / skirt line (a
+/// gas mask hid the face; women got trousers) (PySide6 `POSE_DEFAULT_REFERENCE_PROMPT`).
+const POSE_DEFAULT_REFERENCE_PROMPT: &str = concat!(
+    "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, ",
+    "plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers ",
+    "each.\n{glossary_entry}\nAppearance: {character_profile}\n{reference_list}"
+);
+
+/// A stored art style that is exactly the earlier default becomes the current one; an edited
+/// style stays (PySide6 `upgrade_old_art_style`).
+pub fn upgrade_old_art_style(text: String) -> String {
+    if text == OLD_DEFAULT_ART_STYLE {
+        DEFAULT_ART_STYLE.to_string()
+    } else {
+        text
+    }
+}
 
 /// The editable placeholder texts and their defaults (PySide6 `placeholder_text_defs`).
 const PLACEHOLDER_DEFAULTS: [(&str, &str); 11] = [
@@ -219,7 +241,10 @@ const PLACEHOLDER_DEFAULTS: [(&str, &str); 11] = [
         "image_subjects_both",
         "You may also pick scenery or establishing moments with no characters in them: leave the characters list empty for those.",
     ),
-    ("style_reference", "art style"),
+    (
+        "style_reference",
+        "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours",
+    ),
     ("reference_line", DEFAULT_REFERENCE_LINE),
     ("glossary_entry_line", "{name}: {description}"),
     ("gender_line", "Gender: {gender}"),
@@ -425,7 +450,9 @@ fn upgrade_prompt(key: &str, text: String) -> String {
         {
             DEFAULT_IMAGE_PROMPT.to_string()
         }
-        "interactive_images_reference_prompt" if text == PRIOR_DEFAULT_REFERENCE_PROMPT => {
+        "interactive_images_reference_prompt"
+            if text == PRIOR_DEFAULT_REFERENCE_PROMPT || text == POSE_DEFAULT_REFERENCE_PROMPT =>
+        {
             DEFAULT_REFERENCE_PROMPT.to_string()
         }
         "interactive_images_profile_prompt" if text == PRIOR_DEFAULT_PROFILE_PROMPT => {
@@ -514,11 +541,13 @@ impl Settings {
                 }
             }
         }
-        let art_style = get("interactive_images_art_style")
-            .map(py_str)
-            .unwrap_or_else(|| DEFAULT_ART_STYLE.to_string())
-            .trim()
-            .to_string();
+        let art_style = upgrade_old_art_style(
+            get("interactive_images_art_style")
+                .map(py_str)
+                .unwrap_or_else(|| DEFAULT_ART_STYLE.to_string())
+                .trim()
+                .to_string(),
+        );
 
         Self {
             text_model: text_or("interactive_images_text_model", "", "").trim().to_string(),
@@ -5105,6 +5134,64 @@ mod tests {
         assert_eq!(s.image_model, "gemini-3-pro-image-preview");
         assert_eq!(settings(json!({"interactive_images_image_workers": "auto"})).image_workers, None);
         assert_eq!(settings(json!({"interactive_images_image_workers": 3})).image_workers, Some(3));
+    }
+
+    const FACE_SKIRT_LINE: &str = "Face visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.";
+
+    #[test]
+    fn the_reference_sheet_is_a_turnaround_with_the_face_and_skirt_line() {
+        // PySide6 prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT: 608 characters
+        assert_eq!(DEFAULT_REFERENCE_PROMPT.chars().count(), 608);
+        assert!(DEFAULT_REFERENCE_PROMPT.ends_with("Appearance: {character_profile}\n{reference_list}"));
+        assert_eq!(REFERENCE_ASPECT, "3:2");
+        let s = Settings::default();
+        assert_eq!(s.art_style, "Anime illustration");
+        assert_eq!(DEFAULT_ART_STYLE.len(), 18);
+        assert_eq!(
+            reference_request_text(&s, "Mira", "Mira: a young mage", "Tall, silver hair.", &[]),
+            format!(
+                "Art style: Anime illustration\nCharacter reference sheet of Mira: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\n{FACE_SKIRT_LINE}\nMira: a young mage\nAppearance: Tall, silver hair."
+            )
+        );
+        assert_eq!(
+            reference_request_text(&s, "Mira", "", "", &[]),
+            format!(
+                "Art style: Anime illustration\nCharacter reference sheet of Mira: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\n{FACE_SKIRT_LINE}"
+            )
+        );
+        let picked = vec![(None, "references/style_1.png".to_string()), (Some("Hana".to_string()), "references/hana_1.png".to_string())];
+        assert!(reference_request_text(&s, "Mira", "Mira: a young mage", "Tall.", &picked).ends_with(
+            "Appearance: Tall.\nImage 1: art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours\nImage 2: Hana"
+        ));
+        assert_eq!(
+            s.placeholder_text("style_reference"),
+            "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours"
+        );
+    }
+
+    #[test]
+    fn earlier_reference_defaults_become_the_new_one_but_an_edited_one_stays() {
+        // the draft before {reference_list} and the simple-pose line (188 characters)
+        let previous = POSE_DEFAULT_REFERENCE_PROMPT
+            .replace("\n{reference_list}", "")
+            .replace("Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n", "");
+        assert_eq!(previous, PRIOR_DEFAULT_REFERENCE_PROMPT);
+        assert_eq!(previous.chars().count(), 188);
+        for old in [PRIOR_DEFAULT_REFERENCE_PROMPT, POSE_DEFAULT_REFERENCE_PROMPT] {
+            assert_eq!(settings(json!({"interactive_images_reference_prompt": old})).reference_prompt, DEFAULT_REFERENCE_PROMPT);
+        }
+        let edited = format!("{POSE_DEFAULT_REFERENCE_PROMPT}\nNo text.");
+        assert_eq!(settings(json!({"interactive_images_reference_prompt": edited})).reference_prompt, edited);
+    }
+
+    #[test]
+    fn the_old_default_art_style_becomes_the_new_one_but_an_edited_one_stays() {
+        // "clean line art, cel shading" contradicted an attached art-style picture
+        assert_eq!(settings(json!({"interactive_images_art_style": OLD_DEFAULT_ART_STYLE})).art_style, "Anime illustration");
+        let edited = format!("{OLD_DEFAULT_ART_STYLE}, soft");
+        assert_eq!(settings(json!({"interactive_images_art_style": edited})).art_style, edited);
+        assert_eq!(upgrade_old_art_style("Watercolor".into()), "Watercolor");
+        assert_eq!(settings(json!({"interactive_images_art_style": ""})).art_style, "");
     }
 
     #[test]
