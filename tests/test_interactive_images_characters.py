@@ -42,7 +42,7 @@ def test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths():
     # the JSON reply with the usual and other outfits and the {narrator} line (was 564: one clothing detail; 345: one paragraph)
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 782   # + full-face masks go to other_outfits (79)
     assert core.placeholder_default('narrator_line') == '{name} tells the story: "I" and "my" in the passages are {name}.'
-    assert core.placeholder_default('style_reference') == "art style reference: retain this picture's art style exactly"
+    assert core.placeholder_default('style_reference') == "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours"
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 608   # turnaround sheet + the face-visible / skirt line
     assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT.endswith('Appearance: {character_profile}\n{reference_list}')
     assert 'reference_list' in core.REFERENCE_PLACEHOLDERS
@@ -279,7 +279,7 @@ def test_the_reference_list_expands_like_a_chapter_request_and_is_removed_when_e
     text = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.', picked)
     assert text == ("Art style: Anime illustration\nCharacter reference sheet of Mira: the same "
                     "character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nFace visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.\nMira: a young mage\n"
-                    "Appearance: Tall.\nImage 1: art style reference: retain this picture's art style exactly\nImage 2: Hana")
+                    "Appearance: Tall.\nImage 1: art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours\nImage 2: Hana")
     assert core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.') == core.reference_request_text(
         settings, 'Mira', 'Mira: a young mage', 'Tall.', []) and not text.endswith('\n')
 
@@ -566,7 +566,7 @@ def test_the_reference_art_request_attaches_the_users_style_and_other_characters
     expected = core.reference_request_text(core.settings_from_config(CONFIG), 'Hana', 'Hana', '', [
         (None, 'x'), ('Mira', 'x'), ('Tomas', 'x')])
     assert hana[0]['text'] == expected
-    assert expected.endswith('Image 1: art style reference: retain this picture\'s art style exactly\nImage 2: Mira\nImage 3: Tomas')
+    assert expected.endswith('Image 1: art style reference: draw in exactly this picture\'s art style, with the same line weight, eye style, shading and colours\nImage 2: Mira\nImage 3: Tomas')
     assert all(p['image_url']['url'].startswith('data:image/png;base64,') for p in hana[1:])
     import base64
     sent = [base64.b64decode(p['image_url']['url'].split(',', 1)[1]) for p in hana[1:]]
@@ -582,7 +582,7 @@ def test_the_reference_art_images_stop_at_the_reference_limit_and_none_means_the
     fleet = Fleet()
     _build(book, fleet, config=dict(CONFIG, interactive_images_max_references=2), names=['Hana'], steps=('art',))
     (content,) = _art_content(fleet)
-    assert len(content) == 3 and content[0]['text'].endswith('Image 1: art style reference: retain this picture\'s art style exactly\nImage 2: art style reference: retain this picture\'s art style exactly')
+    assert len(content) == 3 and content[0]['text'].endswith('Image 1: art style reference: draw in exactly this picture\'s art style, with the same line weight, eye style, shading and colours\nImage 2: art style reference: draw in exactly this picture\'s art style, with the same line weight, eye style, shading and colours')
     # no user images at all: one text part, no reference lines (the request the old default sent)
     plain_book = book.parent / 'plain'
     plain_book.mkdir()

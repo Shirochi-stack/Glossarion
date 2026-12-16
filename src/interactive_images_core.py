@@ -2364,7 +2364,8 @@ def placeholder_text_defs():
          'note': "{image_subjects} in the planner prompt when Image subjects is Backgrounds."},
         {'name': 'image_subjects_both', 'default': _SUBJECT_TEXTS['both'],
          'note': "{image_subjects} in the planner prompt when Image subjects is Both."},
-        {'name': 'style_reference', 'default': "art style reference: retain this picture's art style exactly",
+        {'name': 'style_reference', 'default': ("art style reference: draw in exactly this picture's art style, with the same line "
+                                                 "weight, eye style, shading and colours"),
          'note': "{name} in a reference line for an art-style image (a character image uses the character's name)."},
         {'name': 'reference_line', 'default': _REFERENCE_LINE_TEXT,
          'note': ("One line of {reference_list} in the image prompt per attached reference image. "

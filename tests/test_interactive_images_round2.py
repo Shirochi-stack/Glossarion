@@ -386,7 +386,7 @@ def test_no_request_text_literals_remain_in_the_runner_and_core():
     core_source = (SRC / 'interactive_images_core.py').read_text(encoding='utf-8')
     assert "or 'art style'" not in source and "or 'art style'" not in core_source
     # the only place the default wording lives is the placeholder default
-    assert core.placeholder_default('style_reference') == "art style reference: retain this picture's art style exactly"
+    assert core.placeholder_default('style_reference') == "art style reference: draw in exactly this picture's art style, with the same line weight, eye style, shading and colours"
 
 
 # ---------------------------------------------------------------------------------------------
