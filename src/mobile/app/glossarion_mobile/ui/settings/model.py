@@ -245,6 +245,7 @@ CURATED_SECTIONS: tuple = (
                                 "interactive_images_reference_max_characters",
                                 "interactive_images_profile_max_passages",
                                 "interactive_images_reference_auto",
+                                "interactive_images_skip_unspecified_art",
                                 "interactive_images_skip_without_glossary",
                                 "interactive_images_image_workers",
                                 # its max: the range field's other end (FOLDED_KEYS)

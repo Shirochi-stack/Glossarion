@@ -2111,11 +2111,8 @@ class CharacterCard(QFrame):
         self.profile.blockSignals(False)
         if draft is not None:
             self.state.setText("profile: unsaved changes")
-        elif profile:
-            self.state.setText("profile: edited by you" if profile['source'] == 'edited'
-                               else "profile: written from the chapters")
         else:
-            self.state.setText("no profile")
+            self.state.setText(core.profile_state_text(profile))
         self.profile_btn.setText("Regenerate profile" if profile else "Generate profile")
         self.art_btn.setText("Regenerate art" if drawn else "Generate art")
         self.art_btn.setToolTip("Draw a new reference picture; the pictures Glossarion drew before are replaced, "
@@ -2282,6 +2279,13 @@ class ReferencesEditor(QWidget):
         # the same key as the Settings page's checkbox: ticking either writes + saves + refreshes both
         self.skip_cb.toggled.connect(lambda checked: set_skip_without_glossary(owner, checked))
         skip_row.addWidget(self.skip_cb)
+        skip_row.addSpacing(12)
+        self.skip_unspecified_cb = _create_styled_checkbox(owner, "No pictures of characters with no appearance")
+        self.skip_unspecified_cb.setChecked(bool(config.get('interactive_images_skip_unspecified_art', True)))
+        self.skip_unspecified_cb.setToolTip(
+            "Generate all missing and a run draw no reference picture of a character whose profile gives no "
+            "appearance (every detail but the age is \"unspecified\"). The card's own art button still draws one.")
+        skip_row.addWidget(self.skip_unspecified_cb)
         skip_row.addStretch(1)
         filter_layout.addLayout(skip_row)
         layout.addWidget(filter_box)
@@ -2423,6 +2427,7 @@ class ReferencesEditor(QWidget):
             'interactive_images_reference_max_characters': int(self.max_chars_spin.value()),
             'interactive_images_profile_max_passages': int(self.passages_spin.value()),
             'interactive_images_reference_auto': bool(self.auto_cb.isChecked()),
+            'interactive_images_skip_unspecified_art': bool(self.skip_unspecified_cb.isChecked()),
             'interactive_images_style_reference': self.style_reference_value(),
             'interactive_images_style_reference_path': self.style_ref_path,
         }
@@ -2641,9 +2646,7 @@ class ReferencesEditor(QWidget):
             if name in self._drafts:
                 card.state.setText("profile: unsaved changes")
             else:
-                profile = core.get_profile(self.refs, name)
-                card.state.setText(("profile: edited by you" if profile['source'] == 'edited'
-                                    else "profile: written from the chapters") if profile else "no profile")
+                card.state.setText(core.profile_state_text(core.get_profile(self.refs, name)))
 
     def save_profile(self, name, text, card=None):
         """Keep ``text`` as the profile of ``name``, marked as yours (an empty text removes the profile)."""

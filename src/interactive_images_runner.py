@@ -703,6 +703,9 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
     ``regenerate``. A failure is that character's: logged, counted, the next character goes on. ``_Stop`` ends the
     whole step."""
     refs = core.load_references(output_dir)
+    # Generate all missing and a run (no names given) draw no picture of a character whose profile gives no
+    # appearance; a card's own button names its character and draws it anyway
+    skip_unspecified = names is None and settings.skip_unspecified_art
     if names is None:
         names = core.selected_reference_characters(entries, settings, refs)   # glossary ones, then hand-added
     else:
@@ -714,6 +717,10 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         user_images, drawn = core.character_images(refs, name)
         need_profile = 'profile' in steps and (regenerate or not core.profile_text(refs, name))
         need_art = 'art' in steps and (regenerate or not (user_images or drawn))
+        if need_art and not need_profile and skip_unspecified and core.appearance_unspecified(
+                core.profile_text(refs, name)):
+            need_art = False
+            log(f"👤 Interactive Images: no reference image of {name}: the profile gives no appearance")
         if need_profile or need_art:
             plan.append((name, need_profile, need_art))
         else:
@@ -775,7 +782,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                         reply = ask(prompt)
                 else:
                     reply = ask(prompt)
-                text = str(reply or '').strip()
+                text = core.normalize_profile_reply(reply)
                 if not text:
                     raise RuntimeError("the text model returned no profile")
                 with lock:
@@ -793,6 +800,16 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
                     result.errors.append(f"{name}: profile: {exc}")
                 log(f"⚠️ Interactive Images: profile of {name} failed: {exc}")
                 _notify(on_progress, name, 'failed', None)
+        if need_art and skip_unspecified:
+            with lock:
+                unspecified = core.appearance_unspecified(core.profile_text(refs, name))
+                if unspecified:
+                    result.skipped += 1
+            if unspecified:
+                need_art = False
+                log(f"👤 Interactive Images: no reference image of {name}: the profile gives no appearance")
+                if not done:
+                    _notify(on_progress, name, 'skip', None)
         if need_art:
             _check_stop(stop_event)
             try:

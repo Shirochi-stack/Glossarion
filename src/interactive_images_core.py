@@ -1190,6 +1190,85 @@ def profile_text(refs, name):
     return str(profile['text']).strip() if profile else ''
 
 
+#: the word the default profile prompt asks for where the passages give no appearance detail
+UNSPECIFIED = 'unspecified'
+#: other answers small models give for the same thing
+_UNSPECIFIED_WORDS = {UNSPECIFIED, 'not specified', 'unknown', 'not mentioned', 'not given', 'not described',
+                      'undescribed', 'n/a', 'na', ''}
+#: appearance details that alone do not tell an illustrator how someone looks
+_NOT_LOOKS = {'age'}
+
+
+def parse_profile_json(text):
+    """The ``{"appearance": {...}, "comment": ...}`` object of a JSON profile (a code fence and words around the
+    object are allowed), or None for a prose profile or broken JSON."""
+    text = str(text or '').strip()
+    if '{' not in text:
+        return None
+    start, end = text.find('{'), text.rfind('}')
+    if end <= start:
+        return None
+    try:
+        value = json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get('appearance'), dict):
+        return None
+    return value
+
+
+def _detail_text(value):
+    if isinstance(value, (list, tuple)):
+        return ', '.join(t for t in (_detail_text(v) for v in value) if t)
+    if isinstance(value, dict):
+        return '; '.join(f"{k}: {t}" for k, t in ((k, _detail_text(v)) for k, v in value.items()) if t)
+    text = _norm_space('' if value is None else str(value))
+    return '' if text.strip(' .').casefold() in _UNSPECIFIED_WORDS else text
+
+
+def normalize_profile_reply(reply):
+    """The profile to store from the text model's reply: a JSON reply indented (one detail per line on the card),
+    anything else as it came."""
+    value = parse_profile_json(reply)
+    if value is None:
+        return str(reply or '').strip()
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def appearance_unspecified(text):
+    """True for a JSON profile whose every appearance detail but the age is unspecified (the passages describe no
+    looks); a prose profile is never counted as one."""
+    value = parse_profile_json(text)
+    if value is None:
+        return False
+    return not any(_detail_text(v) for k, v in value['appearance'].items()
+                   if str(k).strip().casefold() not in _NOT_LOOKS)
+
+
+def profile_prompt_text(text):
+    """A profile as the image prompts get it: a JSON profile as "Hair: ...; Eyes: ..." without the unspecified
+    details (its comment is for you, not the image model; '' when no detail is given); a prose profile as it is."""
+    value = parse_profile_json(text)
+    if value is None:
+        return str(text or '').strip()
+    parts = []
+    for key, detail in value['appearance'].items():
+        detail = _detail_text(detail)
+        if detail:
+            parts.append(f"{str(key).replace('_', ' ').strip().capitalize()}: {detail}")
+    return '; '.join(parts)
+
+
+def profile_state_text(profile):
+    """The card's profile line: who wrote it, and whether it describes no appearance."""
+    if not profile:
+        return "no profile"
+    text = "profile: edited by you" if profile.get('source') == 'edited' else "profile: written from the chapters"
+    if appearance_unspecified(profile.get('text')):
+        text += " · no appearance given"
+    return text
+
+
 def set_profile(refs, name, text, source='auto', now=None):
     """Store a character's profile in ``refs`` (mutated). An empty ``text`` removes it. Returns the entry."""
     profiles = refs.setdefault('profiles', {})
@@ -1550,6 +1629,9 @@ DEFAULTS = {
     'interactive_images_reference_auto': True,
     # paragraphs that mention a character, handed to its profile prompt as {passages}
     'interactive_images_profile_max_passages': 12,
+    # Generate all missing and a run draw no reference picture of a character whose profile describes no
+    # appearance (every appearance detail but the age is "unspecified"); a card's own art button still draws one
+    'interactive_images_skip_unspecified_art': True,
     # Art style reference: the picture attached as the art style to character reference-sheet requests (None, a
     # built-in picture, or 'custom' = the file under ..._path); a book's own art-style images take its place
     'interactive_images_style_reference': 'halgakos_human',
@@ -1604,6 +1686,7 @@ def settings_values(config):
         'interactive_images_reference_min_chars': s.reference_min_chars,
         'interactive_images_reference_max_characters': s.reference_max_characters,
         'interactive_images_reference_auto': s.reference_auto,
+        'interactive_images_skip_unspecified_art': s.skip_unspecified_art,
         'interactive_images_profile_max_passages': s.profile_max_passages,
         'interactive_images_skip_without_glossary': s.skip_without_glossary,
         'interactive_images_image_workers': normalize_image_workers(s.image_workers),
@@ -1660,7 +1743,8 @@ def coerce_setting(key, value):
             return DEFAULTS[key]
     if key in ('interactive_images_auto_after_translation', 'interactive_images_recompile_after',
                'interactive_images_include_gender', 'interactive_css_enabled', 'interactive_images_reference_auto',
-               'interactive_images_skip_without_glossary', 'interactive_images_tts'):
+               'interactive_images_skip_without_glossary', 'interactive_images_tts',
+               'interactive_images_skip_unspecified_art'):
         return _bool(value)
     if key == 'interactive_images_per_chapter':
         return normalize_per_chapter(value)
@@ -1964,6 +2048,7 @@ class InteractiveImagesSettings:
     reference_min_chars: int = DEFAULTS['interactive_images_reference_min_chars']
     reference_max_characters: int = DEFAULTS['interactive_images_reference_max_characters']
     reference_auto: bool = DEFAULTS['interactive_images_reference_auto']
+    skip_unspecified_art: bool = DEFAULTS['interactive_images_skip_unspecified_art']
     profile_max_passages: int = DEFAULTS['interactive_images_profile_max_passages']
     per_chapter_auto: bool = False   # Auto: ``per_chapter`` then holds the limit (the most a chapter can get)
     auto_limit: int = 3
@@ -2037,12 +2122,21 @@ PRIOR_DEFAULT_PROFILE_PROMPT = (
     "choose details that fit the character.")
 
 
+#: the one-paragraph profile default before the JSON one (a prose profile cannot say "no appearance given")
+PROSE_DEFAULT_PROFILE_PROMPT = (
+    "Describe how {character_name} looks, for an illustrator.\n{glossary_entry}\n{gender}\n"
+    "Passages from the novel that mention {character_name}:\n{passages}\n"
+    "Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything "
+    "else that identifies them at a glance. Keep to what the passages and the glossary say.")
+
+
 def upgrade_old_profile_prompt(text):
-    """A stored character profile prompt that is exactly the earlier default becomes the current one, so an unedited
-    profile stops inventing hair and eye colours; any text the user edited stays as it is."""
+    """A stored character profile prompt that is exactly an earlier default (the one that invented hair and eye
+    colours, or the one-paragraph one) becomes the current JSON default; any text the user edited stays as it is."""
     import prompt_defaults as pd
 
-    return pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT if str(text) == PRIOR_DEFAULT_PROFILE_PROMPT else text
+    return pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT if str(text) in (
+        PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT) else text
 
 
 #: the reference-art default before the ``{reference_list}`` line
@@ -2120,6 +2214,7 @@ def settings_from_config(config):
         reference_max_characters=coerce_setting('interactive_images_reference_max_characters',
                                                 _cfg(config, 'interactive_images_reference_max_characters')),
         reference_auto=_bool(_cfg(config, 'interactive_images_reference_auto')),
+        skip_unspecified_art=_bool(_cfg(config, 'interactive_images_skip_unspecified_art')),
         profile_max_passages=coerce_setting('interactive_images_profile_max_passages',
                                             _cfg(config, 'interactive_images_profile_max_passages')),
         media=normalize_media(_cfg(config, 'interactive_images_media')),
@@ -2934,7 +3029,7 @@ def reference_request_text(settings, name, entry_text, profile, picked=()):
     written like the chapter image request's list); a line whose placeholder is empty is removed."""
     return fill_placeholders(settings.reference_prompt, {
         'art_style': settings.art_style, 'character_name': name, 'glossary_entry': entry_text,
-        'character_profile': str(profile or '').strip(),
+        'character_profile': profile_prompt_text(profile),
         'reference_list': reference_list_text(picked, settings.reference_line,
                                               placeholder_text(settings, 'style_reference')),
     }, LINE_DROP_PLACEHOLDERS + ('reference_list',))
@@ -2949,7 +3044,7 @@ def character_profiles_text(refs, scene, settings):
     lines, seen = [], set()
     for name in scene or ():
         key = _norm_space(name).casefold()
-        text = profile_text(refs, name)
+        text = profile_prompt_text(profile_text(refs, name))
         if not key or key in seen or not text:
             continue
         seen.add(key)
