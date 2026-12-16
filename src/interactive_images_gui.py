@@ -2081,6 +2081,12 @@ class CharacterCard(QFrame):
         self.note.setStyleSheet("color: #f6ad55; font-size: 9pt; background: transparent;")
         head.addWidget(self.note)
         head.addStretch(1)
+        self.narrator_cb = _create_styled_checkbox(editor.owner, 'Narrator ("I")')
+        self.narrator_cb.setToolTip(
+            "Tick when this character tells the story in the first person: its profile also reads the paragraphs "
+            "where \"I\" describes their own looks or clothes (\"I threw on my lab coat\"). One narrator per book.")
+        head.addWidget(self.narrator_cb)
+        head.addSpacing(10)
         self.state = QLabel("")
         self.state.setStyleSheet("color: #9aa0a6; font-size: 9pt; background: transparent;")
         head.addWidget(self.state)
@@ -2123,6 +2129,7 @@ class CharacterCard(QFrame):
         column.addLayout(buttons)
 
         self.profile.textChanged.connect(lambda: editor.draft_changed(self.name, self.profile.toPlainText()))
+        self.narrator_cb.toggled.connect(lambda checked: editor.set_narrator(self.name, checked))
         self.save_btn.clicked.connect(lambda: editor.save_profile(self.name, self.profile.toPlainText(), self))
         self.profile_btn.clicked.connect(lambda: editor.generate(self.name, 'profile'))
         self.art_btn.clicked.connect(lambda: editor.generate(self.name, 'art'))
@@ -2132,7 +2139,7 @@ class CharacterCard(QFrame):
 
     def set_busy(self, busy):
         for button in (self.profile_btn, self.art_btn, self.replace_btn, self.add_btn, self.remove_btn,
-                       self.save_btn):
+                       self.save_btn, self.narrator_cb):
             button.setEnabled(not busy)
 
     def set_status(self, text):
@@ -2144,6 +2151,9 @@ class CharacterCard(QFrame):
         user_images, drawn = core.character_images(refs, self.name)
         profile = core.get_profile(refs, self.name)
         self.note.setText(note)
+        self.narrator_cb.blockSignals(True)
+        self.narrator_cb.setChecked(core.is_narrator(refs, self.name))
+        self.narrator_cb.blockSignals(False)
         self.entry.setText(entry_text)
         self.entry.setVisible(bool(entry_text) and entry_text != self.name)   # a bare name adds nothing
         self.profile.blockSignals(True)
@@ -2810,6 +2820,17 @@ class ReferencesEditor(QWidget):
     def save(self):
         if self.output_dir:
             core.save_references(self.output_dir, self.refs)
+
+    def set_narrator(self, name, checked):
+        """A card's Narrator box: ``name`` becomes the book's narrator (the others' boxes clear), or none."""
+        if self._running or not self._need_book():
+            self._render()
+            return
+        if not checked and not core.is_narrator(self.refs, name):
+            return
+        core.set_narrator(self.refs, name if checked else None)
+        self.save()
+        self._render()
 
     # ---- the model work (a worker thread; Stop ends it after the current request) --------------------
     def generate(self, name, step):

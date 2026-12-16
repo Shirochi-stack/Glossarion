@@ -1629,6 +1629,11 @@ class InteractiveImagesScreen(Screen):
             ft.Row([ft.Text(name, weight=ft.FontWeight.W_600, expand=True),
                     ft.Text(note or status, theme_style=ft.TextThemeStyle.LABEL_SMALL,
                             color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-note-{name}")]),
+            ft.Checkbox(label='Narrator ("I")', value=core.is_narrator(self.refs, name),
+                        key=f"ix-ref-narrator-{name}", disabled=busy,
+                        tooltip=("This character tells the story in the first person: its profile also reads the "
+                                 "paragraphs where \"I\" describes their own looks. One narrator per book."),
+                        on_change=lambda e, n=name: self.ctx.spawn(self.set_narrator(n, bool(e.control.value)))),
             ft.Row(pictures, scroll=ft.ScrollMode.AUTO, spacing=6, key=f"ix-ref-pictures-{name}")
             if pictures else ft.Text("Add your art first, or Generate", theme_style=ft.TextThemeStyle.BODY_SMALL,
                                      color=ft.Colors.ON_SURFACE_VARIANT, key=f"ix-ref-none-{name}"),
@@ -1696,6 +1701,15 @@ class InteractiveImagesScreen(Screen):
             text = _core().profile_text(self.refs, name)
         _core().set_profile(self.refs, name, text, "edited")
         self.drafts.pop(name, None)
+        await self._save_refs()
+
+    async def set_narrator(self, name: str, checked: bool) -> None:
+        """A card's Narrator box: ``name`` becomes the book's narrator (the other boxes clear), or none."""
+        if not self._need_book():
+            return
+        if not checked and not _core().is_narrator(self.refs, name):
+            return
+        _core().set_narrator(self.refs, name if checked else None)
         await self._save_refs()
 
     async def remove_image(self, rel: str) -> None:

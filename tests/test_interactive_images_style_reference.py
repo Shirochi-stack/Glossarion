@@ -194,7 +194,7 @@ def test_the_picture_fills_in_when_the_book_has_no_style_images_and_counts_again
     # it is listed by the editable reference line with the editable style_reference text (no fixed word)
     settings = core.settings_from_config({})
     assert core.reference_list_text([(None, preset)], settings.reference_line,
-                                    core.placeholder_text(settings, 'style_reference')) == 'Image 1: art style'
+                                    core.placeholder_text(settings, 'style_reference')) == 'Image 1: art style reference: retain this picture\'s art style exactly'
 
 
 # ---- the reference-sheet request (mocked clients: no paid request) -----------------------------------------
@@ -207,7 +207,7 @@ def test_by_default_the_reference_sheet_request_attaches_halgakos_human(book):
     assert [p['type'] for p in content] == ['text', 'image_url']
     builtin = _url(core.builtin_style_reference_path('halgakos_human'))
     assert _sent_images(content) == [builtin]
-    assert content[0]['text'].endswith('Image 1: art style')
+    assert content[0]['text'].endswith('Image 1: art style reference: retain this picture\'s art style exactly')
     assert content[1]['image_url']['url'] == _url(core.builtin_style_reference_path('halgakos_human'))
     assert any('art style reference Halgakos (human)' in line for line in logs)
     # the text is the owner's filled template: the same as with any other art-style image
@@ -264,7 +264,7 @@ def test_the_picture_counts_against_the_models_reference_limit(book):
     (content,) = _art_parts(fleet)
     builtin = _url(core.builtin_style_reference_path('halgakos_human'))
     assert _sent_images(content) == [builtin, _png_url(_png((2, 2, 2)))]
-    assert content[0]['text'].endswith('Image 1: art style\nImage 2: Mira')
+    assert content[0]['text'].endswith('Image 1: art style reference: retain this picture\'s art style exactly\nImage 2: Mira')
     zero = Fleet()
     _build(book, zero, interactive_images_max_references=0)
     assert [p['type'] for p in _art_parts(zero)[0]] == ['text']
