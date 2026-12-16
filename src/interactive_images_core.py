@@ -1069,7 +1069,42 @@ def load_references(output_dir):
         refs[STYLE_BOOK_KEY] = data[STYLE_BOOK_KEY]   # the "Book's own image" picture (absent = the book's first)
     if isinstance(data.get(NARRATOR_KEY), str) and data[NARRATOR_KEY].strip():
         refs[NARRATOR_KEY] = data[NARRATOR_KEY].strip()   # the character who tells the story ("I")
+    if isinstance(data.get(PICKED_KEY), list):
+        # the glossary characters picked by hand (absent = none picked: the filter and the cap choose)
+        refs[PICKED_KEY] = clean_picked_names(data[PICKED_KEY])
     return refs
+
+
+#: ``references.json`` key of the glossary characters picked by hand for a profile and reference art (a list of
+#: display names; absent = nothing picked, so the filter's first ``interactive_images_reference_max_characters``)
+PICKED_KEY = 'picked'
+
+
+def clean_picked_names(names):
+    """``names`` as stored: strings with single spaces, each once (case-insensitive), in the given order."""
+    out, seen = [], set()
+    for name in names or ():
+        name = _norm_space(name) if isinstance(name, str) else ''
+        if name and name.casefold() not in seen:
+            seen.add(name.casefold())
+            out.append(name)
+    return out
+
+
+def picked_characters(refs):
+    """The glossary characters picked by hand for this book (a list, maybe empty), or None when nothing was ever
+    picked (the filter and the cap choose)."""
+    value = (refs or {}).get(PICKED_KEY)
+    return clean_picked_names(value) if isinstance(value, list) else None
+
+
+def set_picked_characters(refs, names):
+    """Keep ``names`` as the book's picked characters (``refs`` mutated); None forgets the pick, so the filter and
+    the cap choose again. An empty list is a pick too: no glossary character."""
+    if names is None:
+        refs.pop(PICKED_KEY, None)
+    else:
+        refs[PICKED_KEY] = clean_picked_names(names)
 
 
 #: ``references.json`` key of the character who tells the story in the first person (absent = none)
@@ -2894,15 +2929,84 @@ def selected_characters(entries, source, refs=None):
     return names
 
 
-def selected_reference_characters(entries, source, refs=None):
+def selected_reference_characters(entries, source, refs=None, *, hand_added=True):
     """Display names (translated names) of the characters that get a profile and reference art: the glossary
     entries the filter selects (:func:`filtered_glossary_characters`) in glossary order, each once, then -- with
-    ``refs`` -- the characters added by hand (they bypass the filter), at most
-    ``interactive_images_reference_max_characters`` of them together (0 = no cap)."""
+    ``refs`` and ``hand_added`` -- the characters added by hand (they bypass the filter), at most
+    ``interactive_images_reference_max_characters`` of them together (0 = no cap).
+
+    When the book has characters picked by hand (``refs``, :func:`picked_characters`) only the picked ones of the
+    filter's glossary characters are taken, with no cap (you chose them), then the hand-added ones."""
     settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
-    names = selected_characters(entries, settings, refs)
+    picked = picked_characters(refs)
+    if picked is None:
+        names = selected_characters(entries, settings, refs if hand_added else None)
+        cap = settings.reference_max_characters
+        return names[:cap] if cap > 0 else names
+    names = picked_among(entries, filtered_glossary_characters(entries, settings), picked)
+    if hand_added:
+        folded = {name.casefold() for name in names}
+        names += [name for name in hand_added_names(refs, entries) if name.casefold() not in folded]
+    return names
+
+
+def picked_among(entries, names, picked):
+    """The ones of ``names`` (glossary display names) that ``picked`` names: by the display name, or by the raw name
+    or an alias of its glossary entry (a pick survives a translated name that changed), in the order of ``names``."""
+    wanted = {_norm_space(name).casefold() for name in picked or ()} - {''}
+    out = []
+    for name in names:
+        spellings = {name.casefold()}
+        for entry in character_entries(entries, name):
+            spellings.update(_norm_space(s).casefold() for s in (entry.get('translated_name'), entry.get('raw_name'),
+                                                                 *(entry.get('aliases') or ())) if _norm_space(s))
+        if spellings & wanted:
+            out.append(name)
+    return out
+
+
+def reference_card_rows(entries, source, refs, selected):
+    """``[(name, note)]`` of the Characters cards (desktop and mobile): the ``selected`` glossary characters
+    (:func:`selected_reference_characters` without the hand-added ones), then the names the book keeps images or a
+    profile for that are not selected, noted "(not picked)", "(outside the filter)" or "(not in glossary)"."""
+    settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
+    refs = refs or {}
+    known = set(glossary_name_map(entries).values())
+    pool = ({name.casefold() for name in filtered_glossary_characters(entries, settings)}
+            if picked_characters(refs) is not None else set())
+    rows = [(name, '') for name in selected]
+    chosen = {name.casefold() for name in selected}
+    extra = {name for name in list(refs.get('characters') or {}) + list(refs.get('profiles') or {})
+             if name.casefold() not in chosen}
+    for name in sorted(extra, key=str.casefold):
+        note = ("(not picked)" if name.casefold() in pool else
+                "(outside the filter)" if name in known else "(not in glossary)")
+        rows.append((name, note))
+    return rows
+
+
+def updated_pick(entries, source, refs, ticked):
+    """The pick to store after the Pick characters list was saved with ``ticked``: those names, plus the earlier
+    picks the list did not show (outside the entry types / minimum letters now), so narrowing the filter for a
+    while does not lose them."""
+    settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
+    pool = filtered_glossary_characters(entries, settings)
+    kept = [name for name in picked_characters(refs) or () if not picked_among(entries, pool, [name])]
+    return clean_picked_names([*ticked, *kept])
+
+
+def pick_state_text(entries, source, refs):
+    """The line beside Pick characters: how many of the filter's glossary characters get a profile and art, and
+    whether you picked them or the cap did."""
+    settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
+    pool = filtered_glossary_characters(entries, settings)
+    picked = picked_characters(refs)
+    if picked is not None:
+        return f"Picked by you: {len(picked_among(entries, pool, picked))} of {len(pool)} (Max characters is not used)"
     cap = settings.reference_max_characters
-    return names[:cap] if cap > 0 else names
+    if cap > 0 and len(pool) > cap:
+        return f"None picked: the first {cap} of {len(pool)} in glossary order (Max characters)"
+    return f"None picked: all {len(pool)}"
 
 
 def name_pattern(spellings, exact=()):

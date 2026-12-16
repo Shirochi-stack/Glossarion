@@ -1,0 +1,265 @@
+"""Interactive Images, Pick characters: the glossary characters ticked by hand for a profile and reference art.
+
+The pick lives in the book's ``references.json`` (``picked``); a book with no pick keeps the old rule (the filter,
+then the first ``interactive_images_reference_max_characters``). Core, runner (with the fake clients of
+tests/test_interactive_images_characters.py: no real request) and the desktop Characters menu.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+TESTS_DIR = Path(__file__).resolve().parent
+SRC = TESTS_DIR.parent / "src"
+for _p in (str(TESTS_DIR), str(SRC)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("GLOSSARION_HTTP_LOG", "0")
+
+import interactive_images_core as core  # noqa: E402
+import interactive_images_runner as runner  # noqa: E402
+from test_interactive_images_characters import CONFIG, Fleet, book  # noqa: E402,F401
+
+ENTRIES = [
+    {'type': 'character', 'raw_name': '미라', 'translated_name': 'Mira', 'description': 'a young mage'},
+    {'type': 'character', 'raw_name': '토마스', 'translated_name': 'Tomas', 'aliases': ['Tom']},
+    {'type': 'character', 'raw_name': '하나', 'translated_name': 'Hana'},
+    {'type': 'location', 'raw_name': '그레이', 'translated_name': 'Greyhaven'},
+]
+
+
+def _settings(**extra):
+    return core.settings_from_config(dict({'interactive_images_reference_max_characters': 2}, **extra))
+
+
+# ---------------------------------------------------------------------------------------------
+# core
+# ---------------------------------------------------------------------------------------------
+
+def test_without_a_pick_the_filter_and_the_cap_choose_as_before():
+    refs = core.empty_references()
+    core.add_reference_names(refs, ['Rowan'])   # added by hand
+    assert core.picked_characters(refs) is None
+    assert core.selected_reference_characters(ENTRIES, _settings(), refs) == ['Mira', 'Tomas']
+    assert core.selected_reference_characters(ENTRIES, _settings(interactive_images_reference_max_characters=0),
+                                              refs) == ['Mira', 'Tomas', 'Hana', 'Rowan']
+    assert core.selected_reference_characters(ENTRIES, _settings(), refs, hand_added=False) == ['Mira', 'Tomas']
+    assert core.pick_state_text(ENTRIES, _settings(), refs) == (
+        "None picked: the first 2 of 3 in glossary order (Max characters)")
+    assert core.pick_state_text(ENTRIES, _settings(interactive_images_reference_max_characters=5), refs) == (
+        "None picked: all 3")
+
+
+def test_a_pick_takes_exactly_the_ticked_glossary_characters_in_glossary_order_with_no_cap():
+    refs = core.empty_references()
+    core.add_reference_names(refs, ['Rowan'])
+    core.set_picked_characters(refs, ['Hana', ' mira ', 'MIRA', ''])
+    assert refs[core.PICKED_KEY] == ['Hana', 'mira']
+    settings = _settings(interactive_images_reference_max_characters=1)
+    assert core.selected_reference_characters(ENTRIES, settings, refs) == ['Mira', 'Hana', 'Rowan']
+    assert core.selected_reference_characters(ENTRIES, settings, refs, hand_added=False) == ['Mira', 'Hana']
+    assert core.pick_state_text(ENTRIES, settings, refs) == "Picked by you: 2 of 3 (Max characters is not used)"
+    # an empty pick is a pick: no glossary character, the hand-added ones stay
+    core.set_picked_characters(refs, [])
+    assert core.selected_reference_characters(ENTRIES, settings, refs) == ['Rowan']
+    # None forgets it: the cap chooses again
+    core.set_picked_characters(refs, None)
+    assert core.PICKED_KEY not in refs
+    assert core.selected_reference_characters(ENTRIES, settings, refs) == ['Mira']
+
+
+def test_a_pick_matches_the_raw_name_or_an_alias_and_still_obeys_the_entry_types():
+    refs = core.empty_references()
+    core.set_picked_characters(refs, ['토마스', 'Greyhaven'])
+    assert core.selected_reference_characters(ENTRIES, _settings(), refs) == ['Tomas']
+    core.set_picked_characters(refs, ['Tom', 'Greyhaven'])
+    assert core.selected_reference_characters(ENTRIES, _settings(), refs) == ['Tomas']
+    every_type = _settings(interactive_images_reference_mode='all')
+    assert core.selected_reference_characters(ENTRIES, every_type, refs) == ['Tomas', 'Greyhaven']
+
+
+def test_saving_the_list_keeps_earlier_picks_the_filter_hides_now():
+    refs = core.empty_references()
+    core.set_picked_characters(refs, ['Greyhaven', 'Mira'])
+    # the list shows the characters only (Greyhaven is a location): ticking Hana keeps Greyhaven, drops Mira
+    assert core.updated_pick(ENTRIES, _settings(), refs, ['Hana']) == ['Hana', 'Greyhaven']
+    assert core.updated_pick(ENTRIES, _settings(), core.empty_references(), ['Tomas']) == ['Tomas']
+
+
+def test_the_pick_is_stored_in_references_json_and_an_old_file_has_none(tmp_path):
+    out = tmp_path / 'book'
+    refs = core.empty_references()
+    core.set_picked_characters(refs, ['Mira', 'Hana'])
+    core.save_references(str(out), refs)
+    stored = json.loads(Path(core.references_path(str(out))).read_text(encoding='utf-8'))
+    assert stored['picked'] == ['Mira', 'Hana']
+    assert core.picked_characters(core.load_references(str(out))) == ['Mira', 'Hana']
+    stored['picked'] = ['Mira', 3, None, 'mira', '  Hana  ']
+    Path(core.references_path(str(out))).write_text(json.dumps(stored), encoding='utf-8')
+    assert core.load_references(str(out))['picked'] == ['Mira', 'Hana']
+    stored['picked'] = 'Mira'   # not a list: no pick
+    Path(core.references_path(str(out))).write_text(json.dumps(stored), encoding='utf-8')
+    assert core.picked_characters(core.load_references(str(out))) is None
+    assert 'picked' not in core.empty_references()
+
+
+def test_the_cards_note_a_glossary_character_left_out_of_the_pick():
+    refs = core.empty_references()
+    core.set_profile(refs, 'Tomas', 'Short.', 'auto')
+    core.set_profile(refs, 'Greyhaven', 'A town.', 'auto')
+    core.set_profile(refs, 'Rowan', 'Hand-made.', 'edited')
+    settings = _settings()
+    selected = core.selected_reference_characters(ENTRIES, settings, refs, hand_added=False)
+    assert core.reference_card_rows(ENTRIES, settings, refs, selected) == [
+        ('Mira', ''), ('Tomas', ''), ('Greyhaven', '(outside the filter)'), ('Rowan', '(not in glossary)')]
+    core.set_picked_characters(refs, ['Hana'])
+    selected = core.selected_reference_characters(ENTRIES, settings, refs, hand_added=False)
+    assert core.reference_card_rows(ENTRIES, settings, refs, selected) == [
+        ('Hana', ''), ('Greyhaven', '(outside the filter)'), ('Rowan', '(not in glossary)'),
+        ('Tomas', '(not picked)')]
+
+
+# ---------------------------------------------------------------------------------------------
+# runner: Generate all missing / a run make the picked characters only
+# ---------------------------------------------------------------------------------------------
+
+def test_generate_all_missing_makes_only_the_picked_characters(book):
+    refs = core.load_references(str(book))
+    core.set_picked_characters(refs, ['Hana'])
+    core.save_references(str(book), refs)
+    fleet, events = Fleet(), []
+    result = runner.build_character_references(dict(CONFIG), str(book), client_factory=fleet.factory,
+                                                log=lambda _m: None,
+                                                on_progress=lambda name, status: events.append((name, status)))
+    assert (result.profiles, result.images, result.failed) == (1, 1, 0)
+    assert {name for name, _status in events} == {'Hana'}
+    refs = core.load_references(str(book))
+    assert list(refs['profiles']) == ['Hana'] and refs['picked'] == ['Hana']
+
+
+# ---------------------------------------------------------------------------------------------
+# desktop: the Pick characters row of the Characters menu
+# ---------------------------------------------------------------------------------------------
+
+def _app():
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def qt_cleanup(monkeypatch):
+    """Close and delete every window a test built (Linux CI crashes at exit otherwise)."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    app = _app()
+    before = list(app.topLevelWidgets())
+    yield app
+    for widget in app.topLevelWidgets():
+        if any(widget is known for known in before):
+            continue
+        widget.hide()
+        widget.deleteLater()
+    for _ in range(3):
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def _editor(book, **extra):
+    import interactive_images_gui as ixg
+
+    owner = SimpleNamespace(config=dict(CONFIG, **extra), logs=[])
+    owner.save_config = lambda show_message=False: True
+    owner.append_log = owner.logs.append
+    owner._resolve_book_glossary = lambda output_dir, source_path=None: str(Path(output_dir) / 'glossary.csv')
+    return ixg.ReferencesEditor(owner, output_dir=str(book))
+
+
+def _answer(editor, tick):
+    """Pick characters… answered: Select none, tick ``tick``, Save (the dialog is never shown)."""
+    build = editor.pick_dialog
+    seen = {}
+
+    def dialog():
+        dlg = build()
+        seen['listed'] = list(dlg.checkboxes)
+        seen['ticked'] = [name for name, box in dlg.checkboxes.items() if box.isChecked()]
+
+        def run():
+            dlg.select_none_btn.click()
+            assert not any(box.isChecked() for box in dlg.checkboxes.values())
+            for name in tick:
+                dlg.checkboxes[name].setChecked(True)
+            dlg.save_btn.click()
+            return 1
+        dlg.exec = run
+        return dlg
+    editor.pick_dialog = dialog
+    return seen
+
+
+def test_the_characters_menu_picks_characters_and_can_go_back_to_the_cap(book, qt_cleanup):
+    editor = _editor(book, interactive_images_reference_max_characters=2)
+    try:
+        assert list(editor._card_names) == ['Mira', 'Tomas']
+        assert editor.pick_btn.text() == "☑ Pick characters…" and editor.pick_btn.isEnabled()
+        assert editor.unpick_btn.isHidden() and editor.max_chars_spin.isEnabled()
+        assert editor.pick_label.text() == "None picked: the first 2 of 3 in glossary order (Max characters)"
+        seen = _answer(editor, ['Hana', 'Tomas'])
+        assert editor.pick_characters() == ['Tomas', 'Hana']
+        assert seen == {'listed': ['Mira', 'Tomas', 'Hana'], 'ticked': ['Mira', 'Tomas']}
+        assert list(editor._card_names) == ['Tomas', 'Hana']
+        assert not editor.unpick_btn.isHidden() and not editor.max_chars_spin.isEnabled()
+        assert editor.pick_label.text() == "Picked by you: 2 of 3 (Max characters is not used)"
+        assert core.load_references(str(book))['picked'] == ['Tomas', 'Hana']
+        # the redraw / Generate targets follow the pick
+        assert core.selected_reference_characters(editor._entries, editor._settings(), editor.refs) == ['Tomas', 'Hana']
+        # reopened, the list ticks the pick
+        seen = _answer(editor, ['Hana'])
+        editor.pick_characters()
+        assert seen['ticked'] == ['Tomas', 'Hana'] and list(editor._card_names) == ['Hana']
+        editor.clear_pick()
+        assert 'picked' not in core.load_references(str(book))
+        assert list(editor._card_names) == ['Mira', 'Tomas'] and editor.unpick_btn.isHidden()
+        assert editor.max_chars_spin.isEnabled()
+    finally:
+        editor.deleteLater()
+
+
+def test_cancel_keeps_the_book_without_a_pick(book, qt_cleanup):
+    editor = _editor(book)
+    try:
+        build = editor.pick_dialog
+
+        def dialog():
+            dlg = build()
+            dlg.exec = lambda: 0   # Cancel / closed
+            return dlg
+        editor.pick_dialog = dialog
+        assert editor.pick_characters() is None
+        assert 'picked' not in core.load_references(str(book))
+        assert list(editor._card_names) == ['Mira', 'Tomas', 'Hana']
+    finally:
+        editor.deleteLater()
+
+
+def test_the_entry_types_dialog_is_the_same_checklist(qt_cleanup):
+    from other_settings import build_checklist_dialog
+
+    host = SimpleNamespace(_create_styled_checkbox=lambda text: __import__(
+        'PySide6.QtWidgets', fromlist=['QCheckBox']).QCheckBox(text))
+    dlg = build_checklist_dialog(host, None, "Custom types", "Pick:", [('character', 'Character'),
+                                                                      ('item', 'Item', 'tip')], ['item'])
+    try:
+        assert [box.text() for box in dlg.checkboxes.values()] == ['Character', 'Item']
+        assert dlg.checkboxes['item'].isChecked() and dlg.checkboxes['item'].toolTip() == 'tip'
+        assert not hasattr(dlg, 'select_all_btn') and dlg.selected is None
+        dlg.save_btn.click()
+        assert dlg.selected == ['item']
+    finally:
+        dlg.deleteLater()

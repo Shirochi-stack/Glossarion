@@ -1381,11 +1381,24 @@ class InteractiveImagesScreen(Screen):
         filter_tiles, self.filter_tiles = schema_tiles(self.ctx, FILTER_KEYS)
         for tile in self.filter_tiles.values():
             self._follow_tile(tile)
+        # the glossary characters picked by hand (the book's references.json; desktop ☑ Pick characters…)
+        self.pick_editor: Any = None
+        self.pick_button = ft.FilledTonalButton(content="☑ Pick characters…", key="ix-pick",
+                                                on_click=lambda e: self.open_pick())
+        self.unpick_button = ft.TextButton(content="↺ Use Max characters again", key="ix-unpick", visible=False,
+                                           tooltip="Forget the pick: the first Max characters get a profile and a "
+                                                   "picture again. Profiles and pictures already made stay.",
+                                           on_click=lambda e: self.ctx.spawn(self.clear_pick()))
+        self.pick_note = hint_text("", key="ix-pick-note")
         self.characters_top = [
             card("Which characters", [
                 hint_text("Characters come from the glossary translation uses. Entry types, the minimum letters in "
-                          "the name and the cap pick the ones that get a profile and reference art; a run makes "
-                          "the missing ones first when the last switch is on."),
+                          "the name and the cap pick the ones that get a profile and reference art (or tick them "
+                          "yourself with Pick characters); a run makes the missing ones first when the last switch "
+                          "is on."),
+                ft.Row([self.pick_button, self.unpick_button], wrap=True, spacing=8,
+                       vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.pick_note,
                 *filter_tiles,
             ], icon="FILTER_LIST", key="ix-filter-card"),
             card("Characters", [
@@ -1503,15 +1516,60 @@ class InteractiveImagesScreen(Screen):
         """``[(name, note)]`` in card order (the desktop's ``_card_rows``): the characters the filter selects (glossary
         order), then the names the book keeps images or a profile for that it does not select."""
         core = _core()
-        selected = core.selected_reference_characters(self.glossary_entries, self.character_settings())   # glossary only
-        known = set(core.glossary_name_map(self.glossary_entries).values())
-        rows = [(name, "") for name in selected]
-        chosen = {name.casefold() for name in selected}
-        extra = {name for name in list((self.refs.get("characters") or {})) + list((self.refs.get("profiles") or {}))
-                 if name.casefold() not in chosen}
-        for name in sorted(extra, key=str.casefold):
-            rows.append((name, "(outside the filter)" if name in known else "(not in glossary)"))
-        return rows
+        settings = self.character_settings()
+        selected = core.selected_reference_characters(self.glossary_entries, settings, self.refs,
+                                                      hand_added=False)   # glossary only
+        return core.reference_card_rows(self.glossary_entries, settings, self.refs, selected)
+
+    def _render_pick(self) -> None:
+        """The Pick characters row: how many are picked (or that Max characters chooses)."""
+        core = _core()
+        folder = self.folder
+        self.pick_button.disabled = not folder or self.watch.active() is not None
+        self.unpick_button.visible = bool(folder) and core.picked_characters(self.refs) is not None
+        self.pick_note.value = (core.pick_state_text(self.glossary_entries, self.character_settings(), self.refs)
+                                if folder else "")
+        self.pick_note.visible = bool(folder)
+        self.ctx.push(self.pick_button, self.unpick_button, self.pick_note)
+
+    def open_pick(self) -> Any:
+        """☑ Pick characters…: the shared checklist sheet (the entry-type picker's) with every glossary character
+        the entry types and minimum letters allow, ticked when it gets a profile and art now."""
+        if not self._need_book():
+            return None
+        from glossarion_mobile.ui.settings.editors import ChecklistEditor
+
+        core = _core()
+        settings = self.character_settings()
+        pool = core.filtered_glossary_characters(self.glossary_entries, settings)
+        current = core.selected_reference_characters(self.glossary_entries, settings, self.refs, hand_added=False)
+        self.pick_editor = ChecklistEditor(
+            self.ctx, title="Pick characters", options=pool, checked=current, select_buttons=True,
+            key_prefix="ix-pick", on_save=self.save_pick,
+            prompt=(f"Tick the glossary characters that get a profile and a reference picture in this book "
+                    f"({len(pool)} listed: the entry types and minimum letters choose them)."),
+            empty_text="No glossary characters: with a glossary in use, widen the entry types or lower the minimum "
+                       "letters.",
+            note="Characters added with + Character are always included. Unticking a character keeps the profile "
+                 "and pictures it already has.")
+        return self.pick_editor.show()
+
+    async def save_pick(self, ticked: Sequence[str]) -> Optional[str]:
+        """The sheet's Save: the ticked characters become this book's pick (references.json)."""
+        if not self._need_book():
+            return "Choose a translated book first"
+        core = _core()
+        core.set_picked_characters(self.refs, core.updated_pick(self.glossary_entries, self.character_settings(),
+                                                                self.refs, ticked))
+        await self._save_refs()
+        return None
+
+    async def clear_pick(self) -> None:
+        """↺ Use Max characters again: forget the pick."""
+        if not self._need_book():
+            return
+        _core().set_picked_characters(self.refs, None)
+        await self._save_refs()
 
     def _render_refs(self) -> None:
         folder = self.folder
@@ -1527,6 +1585,7 @@ class InteractiveImagesScreen(Screen):
         self.redraw_button.disabled, self.redraw_button.tooltip = self.redraw_state()
         self.card_states = {}
         self.stop_button.disabled = self.watch.active() is None
+        self._render_pick()
         rows = [self._character_card(name, note, busy) for name, note in self.card_rows()] if folder else []
         self.refs_list.controls = rows or [hint_text(
             "No characters to show: with a glossary in use, widen the entry types or lower the minimum letters."

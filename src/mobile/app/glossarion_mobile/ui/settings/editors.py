@@ -32,7 +32,7 @@ from glossarion_mobile.ui.theme import HIT_TARGET, mono_family, number_keyboard,
 
 log = logging.getLogger("glossarion.ui")
 
-__all__ = ["EntryTypePickerEditor", "EntryTypesEditor", "FullScreenEditor", "JsonEditor", "ListEditor",
+__all__ = ["ChecklistEditor", "EntryTypePickerEditor", "EntryTypesEditor", "FullScreenEditor", "JsonEditor", "ListEditor",
            "MultiplierEditor", "PathEditor", "PromptEditor", "SECRET_STORAGE_NOTE", "SecretEditor",
            "count_label"]
 
@@ -697,7 +697,64 @@ class EntryTypesEditor(FullScreenEditor):
         return {name: dict(config) for name, config in self.types.items()}
 
 
-class EntryTypePickerEditor(FullScreenEditor):
+class ChecklistEditor(FullScreenEditor):
+    """A checkbox per option, saved as the list of ticked options (in ``options`` order): the entry-type picker
+    below and Interactive Images' Pick characters. ``label(option)`` is a box's text; ``select_buttons`` adds
+    Select all / Select none under the prompt; ``empty_text`` is shown when there is nothing to tick; ``note`` is a
+    hint under the list. Each box's key is ``f"{key_prefix}-{option}"``."""
+
+    def __init__(self, ctx: Any, *, title: str, options: Sequence[str], checked: Sequence[str] = (),
+                 on_save: Optional[SaveHandler] = None, subtitle: Optional[str] = None, prompt: str = "",
+                 label: Optional[Callable[[str], str]] = None, empty_text: str = "", note: str = "",
+                 select_buttons: bool = False, key_prefix: str = "check",
+                 on_saved: Optional[Callable[[Any], Any]] = None) -> None:
+        self.options = [str(o) for o in options]
+        ticked = set(checked or ())
+        self.checked = {name: name in ticked for name in self.options}
+        self.prompt = prompt
+        self.label = label or (lambda option: option)
+        self.empty_text = empty_text
+        self.note = note
+        self.select_buttons = select_buttons
+        self.key_prefix = key_prefix
+        self.boxes: dict = {}
+        super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save, on_saved=on_saved)
+
+    def build_body(self) -> ft.Control:
+        controls: list = []
+        if self.prompt:
+            controls.append(ft.Text(self.prompt, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                    color=ft.Colors.ON_SURFACE_VARIANT))
+        if self.select_buttons and self.options:
+            controls.append(ft.Row([
+                ft.TextButton(content="Select all", on_click=lambda e: self.set_all(True),
+                              key=f"{self.key_prefix}-all"),
+                ft.TextButton(content="Select none", on_click=lambda e: self.set_all(False),
+                              key=f"{self.key_prefix}-none"),
+            ], spacing=4, wrap=True))
+        for name in self.options:
+            box = ft.Checkbox(label=self.label(name), value=self.checked.get(name, False),
+                              key=f"{self.key_prefix}-{name}")
+            self.boxes[name] = box
+            controls.append(box)
+        if not self.options and self.empty_text:
+            controls.append(ft.Text(self.empty_text, theme_style=ft.TextThemeStyle.BODY_SMALL))
+        if self.note:
+            controls.append(ft.Text(self.note, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                    color=ft.Colors.ON_SURFACE_VARIANT))
+        return ft.ListView(controls=controls, expand=True, spacing=2)
+
+    def set_all(self, value: bool) -> None:
+        """Select all / Select none."""
+        for box in self.boxes.values():
+            box.value = value
+        self.ctx.push(*self.boxes.values())
+
+    def collect(self) -> Any:
+        return [name for name in self.options if self.boxes.get(name) is not None and self.boxes[name].value]
+
+
+class EntryTypePickerEditor(ChecklistEditor):
     """A checkbox per entry type (desktop "Configure…" / Refinement "Selected Entry Types"): the
     configured ``custom_entry_types``; a saved value outside them stays listed (ticked) so it can be
     cleared. A saved "terms" also ticks "term" and the other way round (desktop picker rule)."""
@@ -714,25 +771,7 @@ class EntryTypePickerEditor(FullScreenEditor):
             if item.lower() not in {n.lower() for n in names} and not any(
                     item.lower() in (n.lower(), n.lower() + "s", n.lower()[:-1]) for n in names):
                 names.append(item)
-        self.options = names
-        self.checked = {name: name.lower() in lowered for name in names}
-        self.prompt = prompt
-        self.boxes: dict = {}
-        super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save)
-
-    def build_body(self) -> ft.Control:
-        controls: list = []
-        if self.prompt:
-            controls.append(ft.Text(self.prompt, theme_style=ft.TextThemeStyle.BODY_SMALL,
-                                    color=ft.Colors.ON_SURFACE_VARIANT))
-        for name in self.options:
-            box = ft.Checkbox(label=name.capitalize(), value=self.checked.get(name, False), key=f"entry-pick-{name}")
-            self.boxes[name] = box
-            controls.append(box)
-        if not self.options:
-            controls.append(ft.Text("No entry types configured (Glossary › Balanced/Full › Entry Type Configuration).",
-                                    theme_style=ft.TextThemeStyle.BODY_SMALL))
-        return ft.ListView(controls=controls, expand=True, spacing=2)
-
-    def collect(self) -> Any:
-        return [name for name in self.options if self.boxes.get(name) is not None and self.boxes[name].value]
+        super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save, prompt=prompt, options=names,
+                         checked=[name for name in names if name.lower() in lowered],
+                         label=lambda name: name.capitalize(), key_prefix="entry-pick",
+                         empty_text="No entry types configured (Glossary › Balanced/Full › Entry Type Configuration).")

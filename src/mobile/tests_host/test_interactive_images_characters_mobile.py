@@ -1018,3 +1018,45 @@ def _touch(path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text('{"chapters": {}}', encoding="utf-8")
     return path
+
+
+def test_pick_characters_ticks_exactly_which_glossary_characters_get_a_card(tmp_path):
+    """☑ Pick characters…: the shared checklist sheet (the entry-type picker's), Select all / Select none; the pick
+    lives in the book's references.json; ↺ Use Max characters again forgets it."""
+    from glossarion_mobile.ui.settings.editors import ChecklistEditor
+
+    folder = _book_with_references(tmp_path)
+
+    async def scenario():
+        screen, ctx, _store, _jobs = _screen(tmp_path, folder)
+        ctx.show_dialog = lambda dialog: None
+        try:
+            await screen.load_references()
+            assert _keys(screen) == ["ix-ref-Mira", "ix-ref-Tomas"]
+            assert screen.pick_note.value == "None picked: all 2" and not screen.unpick_button.visible
+            assert screen.pick_button.content == "☑ Pick characters…" and not screen.pick_button.disabled
+            editor = screen.open_pick()
+            assert isinstance(editor, ChecklistEditor)
+            assert editor.options == ["Mira", "Tomas"] and editor.checked == {"Mira": True, "Tomas": True}
+            assert [box.key for box in editor.boxes.values()] == ["ix-pick-Mira", "ix-pick-Tomas"]
+            editor.set_all(False)
+            assert editor.collect() == []
+            editor.set_all(True)
+            editor.boxes["Mira"].value = False
+            assert await editor.save() is True
+            assert core.load_references(str(folder))["picked"] == ["Tomas"]
+            # Mira stays listed (the book keeps her picture and profile), noted as not picked
+            assert _keys(screen) == ["ix-ref-Tomas", "ix-ref-Mira"]
+            assert _find(screen.refs_list.controls[1], "ix-ref-note-Mira").value == "(not picked)"
+            assert screen.pick_note.value == "Picked by you: 1 of 2 (Max characters is not used)"
+            assert screen.unpick_button.visible
+            assert screen.selected_names() == ["Tomas"]
+            # reopened, the sheet ticks the pick
+            assert screen.open_pick().checked == {"Mira": False, "Tomas": True}
+            await screen.clear_pick()
+            assert "picked" not in core.load_references(str(folder))
+            assert _keys(screen) == ["ix-ref-Mira", "ix-ref-Tomas"] and not screen.unpick_button.visible
+        finally:
+            screen.dispose()
+
+    asyncio.run(scenario())
