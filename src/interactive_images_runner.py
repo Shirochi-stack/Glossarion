@@ -739,7 +739,7 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         budget = _planner_budget(config, settings)
         passages = core.find_passages(_translated_chapter_texts(output_dir, rules), spellings,
                                       settings.profile_max_passages, count_tokens=_token_counter(text_model),
-                                      budget=budget // 2 if budget else 0)
+                                      budget=budget // 2 if budget else 0, narrator=core.narrator_name(refs))
 
     lock = threading.Lock()
     # the Art style reference setting's picture (None, or a missing own image: nothing is attached)
@@ -759,9 +759,10 @@ def _build_references(config, settings, output_dir, names, regenerate, steps, en
         done = False
         if need_profile:
             try:
-                prompt = core.profile_request_text(settings, name, entry_text,
-                                                   core.gender_line_text(genders.get(name), settings),
-                                                   passages.get(name, []))
+                prompt = core.profile_request_text(
+                    settings, name, entry_text, core.gender_line_text(genders.get(name), settings),
+                    passages.get(name, []),
+                    core.narrator_line_text(settings, name) if core.is_narrator(refs, name) else '')
                 # the user's own pictures of the character go with the same prompt (no added words); a model that
                 # takes no images rejects the request and the profile is asked for again without them
                 parts = _profile_image_parts(output_dir, refs, name, settings, log)

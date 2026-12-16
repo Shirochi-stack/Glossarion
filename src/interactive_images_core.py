@@ -704,7 +704,7 @@ REFERENCE_LINE_PLACEHOLDERS = ('n', 'name')
 #: rule: an empty text removes the line), so the default "Characters" mode and a scene without characters
 #: leave no empty label behind.
 LINE_DROP_PLACEHOLDERS = ('image_subjects', 'characters', 'glossary_entries', 'character_profiles', 'art_style',
-                          'glossary_entry', 'gender', 'character_profile')
+                          'glossary_entry', 'gender', 'character_profile', 'narrator')
 
 
 def fill_placeholders(template, values, drop_empty=()):
@@ -1067,7 +1067,33 @@ def load_references(output_dir):
     }
     if isinstance(data.get(STYLE_BOOK_KEY), str) and data[STYLE_BOOK_KEY]:
         refs[STYLE_BOOK_KEY] = data[STYLE_BOOK_KEY]   # the "Book's own image" picture (absent = the book's first)
+    if isinstance(data.get(NARRATOR_KEY), str) and data[NARRATOR_KEY].strip():
+        refs[NARRATOR_KEY] = data[NARRATOR_KEY].strip()   # the character who tells the story ("I")
     return refs
+
+
+#: ``references.json`` key of the character who tells the story in the first person (absent = none)
+NARRATOR_KEY = 'narrator'
+
+
+def narrator_name(refs):
+    """The book's narrator (the character "I" is in a first-person novel), or None."""
+    value = _norm_space((refs or {}).get(NARRATOR_KEY) or '')
+    return value or None
+
+
+def is_narrator(refs, name):
+    narrator = narrator_name(refs)
+    return bool(narrator) and narrator.casefold() == _norm_space(name).casefold()
+
+
+def set_narrator(refs, name):
+    """Make ``name`` the book's narrator (``refs`` mutated; one at a time); a falsy ``name`` clears it."""
+    name = _norm_space(name or '')
+    if name:
+        refs[NARRATOR_KEY] = name
+    else:
+        refs.pop(NARRATOR_KEY, None)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1195,8 +1221,10 @@ UNSPECIFIED = 'unspecified'
 #: other answers small models give for the same thing
 _UNSPECIFIED_WORDS = {UNSPECIFIED, 'not specified', 'unknown', 'not mentioned', 'not given', 'not described',
                       'undescribed', 'n/a', 'na', ''}
+#: appearance details the reference picture does not draw (the outfits worn now and then)
+_NOT_DRAWN = {'other_outfits'}
 #: appearance details that alone do not tell an illustrator how someone looks
-_NOT_LOOKS = {'age'}
+_NOT_LOOKS = {'age'} | _NOT_DRAWN
 
 
 def parse_profile_json(text):
@@ -1247,12 +1275,15 @@ def appearance_unspecified(text):
 
 def profile_prompt_text(text):
     """A profile as the image prompts get it: a JSON profile as "Hair: ...; Eyes: ..." without the unspecified
-    details (its comment is for you, not the image model; '' when no detail is given); a prose profile as it is."""
+    details and without ``other_outfits`` (a picture shows one outfit: the usual one; the comment is for you, not
+    the image model; '' when no detail is given); a prose profile as it is."""
     value = parse_profile_json(text)
     if value is None:
         return str(text or '').strip()
     parts = []
     for key, detail in value['appearance'].items():
+        if str(key).strip().casefold() in _NOT_DRAWN:
+            continue
         detail = _detail_text(detail)
         if detail:
             parts.append(f"{str(key).replace('_', ' ').strip().capitalize()}: {detail}")
@@ -2130,13 +2161,26 @@ PROSE_DEFAULT_PROFILE_PROMPT = (
     "else that identifies them at a glance. Keep to what the passages and the glossary say.")
 
 
+#: the first JSON profile default: one "clothing" detail for every outfit, no {narrator} line
+JSON_V1_DEFAULT_PROFILE_PROMPT = (
+    "Describe how {character_name} looks, for an illustrator.\n{glossary_entry}\n{gender}\n"
+    "Passages from the novel that mention {character_name}:\n{passages}\n"
+    "Reply with only this JSON object, filled in:\n"
+    '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "clothing": "", "accessories": "", '
+    '"other": ""}, "comment": ""}\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. '
+    '"other" is any other visible feature that identifies them at a glance; "comment" is anything else about the '
+    'character.')
+
+
 def upgrade_old_profile_prompt(text):
     """A stored character profile prompt that is exactly an earlier default (the one that invented hair and eye
-    colours, or the one-paragraph one) becomes the current JSON default; any text the user edited stays as it is."""
+    colours, the one-paragraph one, or the first JSON one with a single clothing detail) becomes the current
+    default; any text the user edited stays as it is."""
     import prompt_defaults as pd
 
     return pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT if str(text) in (
-        PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT) else text
+        PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT) else text
 
 
 #: the reference-art default before the ``{reference_list}`` line
@@ -2260,6 +2304,7 @@ _REFERENCE_LINE_TEXT = DEFAULTS[REFERENCE_LINE_KEY]
 _GLOSSARY_ENTRY_LINE_TEXT = '{name}: {description}'
 _GENDER_LINE_TEXT = 'Gender: {gender}'
 _PROFILE_LINE_TEXT = '{name}: {profile}'
+_NARRATOR_LINE_TEXT = '{name} tells the story: "I" and "my" in the passages are {name}.'
 _SUBJECT_TEXTS = {
     'characters': '',
     'backgrounds': ("Illustrate scenery and places only, with no characters in the picture: leave the "
@@ -2288,7 +2333,7 @@ def placeholder_text_defs():
          'note': "{image_subjects} in the planner prompt when Image subjects is Backgrounds."},
         {'name': 'image_subjects_both', 'default': _SUBJECT_TEXTS['both'],
          'note': "{image_subjects} in the planner prompt when Image subjects is Both."},
-        {'name': 'style_reference', 'default': 'art style',
+        {'name': 'style_reference', 'default': "art style reference: retain this picture's art style exactly",
          'note': "{name} in a reference line for an art-style image (a character image uses the character's name)."},
         {'name': 'reference_line', 'default': _REFERENCE_LINE_TEXT,
          'note': ("One line of {reference_list} in the image prompt per attached reference image. "
@@ -2304,13 +2349,17 @@ def placeholder_text_defs():
         {'name': 'character_profile_line', 'default': _PROFILE_LINE_TEXT,
          'note': ("One line of {character_profiles} in the image prompt per pictured character that has a "
                   "profile. Tokens: {name}, {profile}.")},
+        {'name': 'narrator_line', 'default': _NARRATOR_LINE_TEXT,
+         'note': ("{narrator} in the character profile prompt of the book's narrator (the Narrator box on its "
+                  "card: the story is told in the first person and its \"I\" passages go with the profile); "
+                  "otherwise its line is removed. Token: {name}.")},
     ]
 
 
 #: The ``{tokens}`` a placeholder text may contain (the editors list them next to the text).
 PLACEHOLDER_TEXT_TOKENS = {'character_gender': ('name', 'gender'), 'reference_line': ('n', 'name'),
                            'glossary_entry_line': ('name', 'description'), 'gender_line': ('gender',),
-                           'character_profile_line': ('name', 'profile')}
+                           'character_profile_line': ('name', 'profile'), 'narrator_line': ('name',)}
 
 
 def placeholder_default(name):
@@ -2969,11 +3018,44 @@ def character_name_parts(entries, name):
 
 
 def character_spellings(entries, name):
-    """How the translated text mentions ``name``: its full name, the glossary's aliases for it, and each name
-    part of at least three letters that no other glossary entry shares and that is not a title ("Mira" for "Mira
+    """How the translated text mentions ``name``: its full name, the glossary's aliases for it (and the names its
+    description gives: :func:`description_aliases`), and each name part of at least three letters that no other glossary entry shares and that is not a title ("Mira" for "Mira
     Valen"; never "Section" or "Chief" for "Section Chief Kang")."""
     names, parts = _character_spellings(entries, name)
     return names + parts
+
+
+#: how a glossary description gives another name ("also addressed as Director Geum", "nicknamed Popo")
+_ALIAS_PHRASE = re.compile(
+    r"\b(?:also\s+)?(?:known|addressed|referred\s+to|called|titled)\s+as\s+|\b(?:nicknamed|also\s+called)\s+", re.I)
+#: where such a name ends: a bracket or punctuation, a full stop (not the one of "Dr." or "Mr."), or the next
+#: clause
+_ALIAS_END = re.compile(
+    r"[()\[\];:,!?]|(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bSt)(?<!\bJr)(?<!\bSr)(?<!\bMrs)(?<!\bProf)\.(?=\s|$)"
+    r"|\s+(?:who|whose|which|that|after|when|by|in|for|because|from|since|while)\b")
+
+
+def description_aliases(description):
+    """The other names a glossary description gives ("... (also addressed as Director Geum), whose ..." gives
+    "Director Geum"): each must start with a capital (or be in a script without capitals) and have at most four
+    words."""
+    text = _norm_space(description or '')
+    found = []
+    for match in _ALIAS_PHRASE.finditer(text):
+        rest = text[match.end():]
+        end = _ALIAS_END.search(rest)
+        chunk = rest[:end.start()] if end else rest
+        for piece in re.split(r"\s+or\s+|\s+and\s+|/", chunk):
+            piece = piece.strip(' "\'\u201c\u201d\u2018\u2019')
+            words = piece.split()
+            if not words or len(words) > 4:
+                continue
+            first = words[0][0]
+            if not (first.isupper() or (first.isalpha() and ord(first) >= 0x250 and not first.islower())):
+                continue
+            if piece not in found:
+                found.append(piece)
+    return found
 
 
 def _character_spellings(entries, name):
@@ -2981,7 +3063,7 @@ def _character_spellings(entries, name):
     found = character_entries(entries, name)
     spellings = [_norm_space(name)]
     for entry in found:
-        for alias in entry.get('aliases') or ():
+        for alias in list(entry.get('aliases') or ()) + description_aliases(entry.get('description')):
             alias = _norm_space(alias)
             if alias and entry_letters(alias) >= 1 and alias not in spellings:
                 spellings.append(alias)
@@ -3003,36 +3085,76 @@ def _character_spellings(entries, name):
 
 
 #: English words that describe how someone looks: a paragraph with more of them is a better profile passage
-APPEARANCE_WORDS = re.compile(
-    r"\b(?:hair|haired|eyes?|eyed|eyebrows?|brows?|lashes|face|faced|features|skin|complexion|cheeks?|lips|nose|jaw|"
+_APPEARANCE_ALTERNATIVES = (
+    r"hair|haired|eyes?|eyed|eyebrows?|brows?|lashes|face|faced|features|skin|complexion|cheeks?|lips|nose|jaw|"
     r"chin|forehead|freckles|scars?|tattoos?|beard|mustache|moustache|stubble|bald|ponytail|braids?|bangs|curls?|curly|"
     r"tall|slender|slim|thin|petite|plump|stout|muscular|build|height|figure|shoulders|"
     r"wore|wearing|wears|dressed|clothes|clothing|outfit|coat|jacket|hoodie|shirt|blouse|skirt|shorts|pants|trousers|"
     r"jeans|dress|gown|robes?|cloak|suit|uniform|armor|armour|boots|shoes|gloves|hat|hood|mask|glasses|spectacles|"
     r"earrings?|necklace|choker|collar|scarf|necktie|apron|blond|blonde|brunette|black-haired|white-haired|"
     r"silver-haired|red-haired|graying|greying|pale|tanned|youthful|elderly|wrinkles?|wrinkled|"
-    r"handsome|beautiful|appearance|looked like|looks like|resembled)\b", re.I)
+    r"handsome|beautiful|appearance|looked like|looks like|resembled")
+APPEARANCE_WORDS = re.compile(r"\b(?:" + _APPEARANCE_ALTERNATIVES + r")\b", re.I)
+#: what a character says aloud ("I" in a quote is the speaker, not the narrator)
+_QUOTED = re.compile(r'\u201c[^\u201d]*\u201d|"[^"]*"|\u300c[^\u300d]*\u300d|\u300e[^\u300f]*\u300f')
+#: first-person narration about the narrator's own looks: "my lab coat", "I threw on ...", a mirror
+#: words between "my" and the thing it owns that show it is not owned by "my" ("my office was wearing")
+_NOT_POSSESSED = r"(?!(?:was|were|is|are|had|has|have|did|and|or|but|to|the|a|an|of|in|on|at|with|that|who|which)\b)"
+#: what "my" can own that describes the narrator's looks: hair and what they wear (not "my eyes widened", "I
+#: shrugged my shoulders", "a pistol in my face": a body part in a gesture says nothing about looks)
+_NARRATOR_OWN = (
+    r"hair|ponytail|braids?|bangs|complexion|skin|reflection|appearance|figure|"
+    r"clothes|clothing|outfit|coat|jacket|hoodie|shirt|blouse|skirt|shorts|pants|trousers|jeans|dress|gown|robes?|"
+    r"cloak|suit|uniform|armor|armour|boots|shoes|gloves|hat|hood|mask|glasses|spectacles|earrings?|necklace|"
+    r"choker|collar|scarf|necktie|apron|sleeves?|helmet|gear|lab coat")
+NARRATOR_LOOKS = re.compile(
+    r"\b(?:my|myself)\b(?:\s+" + _NOT_POSSESSED + r"[\w'-]+){0,2}?\s+(?:" + _NARRATOR_OWN + r")\b"
+    r"|\bI\b(?:\s+[\w'-]+){0,2}?\s+(?:wore|wear|was wearing|put on|threw on|pulled on|changed into|dressed|"
+    r"took off|adjusted)\b"
+    r"|\b(?:mirror|reflection)\b(?=.*\b(?:I|my|me)\b)|\b(?:I|my|me)\b(?=.*\b(?:mirror|reflection)\b)", re.I)
+
+
+def narration_text(text):
+    """A paragraph without what its characters say aloud (quoted speech)."""
+    return _QUOTED.sub(' ', str(text or ''))
+
+
+def narrator_looks(text):
+    """True when a paragraph's narration describes the first-person narrator's own looks or clothes."""
+    return bool(NARRATOR_LOOKS.search(narration_text(text)))
+
+
+def appearance_words(text):
+    """The different appearance words of a paragraph (:data:`APPEARANCE_WORDS`), lower case."""
+    return {m.group(0).casefold() for m in APPEARANCE_WORDS.finditer(str(text or ''))}
 
 
 def appearance_score(text):
     """How many different appearance words a paragraph has (:data:`APPEARANCE_WORDS`)."""
-    return len({m.group(0).casefold() for m in APPEARANCE_WORDS.finditer(str(text or ''))})
+    return len(appearance_words(text))
 
 
-def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_tokens=None, budget=0):
+def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_tokens=None, budget=0, narrator=None):
     """``{name: [passage text]}``: for each character up to ``max_passages`` paragraphs that mention it (one of its
     spellings, or the regex given in their place: :func:`character_pattern`), in reading order. Every mention in
-    the book is weighed: the first one, then the ones with the most appearance words (:func:`appearance_score`),
-    then the earliest others. A mention whose next paragraph describes looks without naming anyone of the list
-    ("Her black hair was tied up neatly.") carries that paragraph along. With ``count_tokens`` and a ``budget`` a
-    character takes no passage that would pass the budget (it keeps at least one)."""
+    the book is weighed: the first one; then for half of the passages the ones with the most appearance words
+    (:func:`appearance_score`); then each time the one that adds the most appearance words the picked ones do not
+    have yet (:func:`appearance_words`; ties: words that more of its mentions share -- what it wears most --, then
+    more appearance words, then earlier), so a lab coat worn all the time is not crowded out by a few paragraphs
+    about combat gear; then the others by appearance words and reading order. A mention whose next paragraph describes looks without naming anyone of the list
+    ("Her black hair was tied up neatly.") carries that paragraph along. ``narrator`` (one of the names: the
+    character who tells the story as "I") is also mentioned by every paragraph whose narration describes its own
+    looks (:func:`narrator_looks`: "I threw on my lab coat"). With ``count_tokens`` and a ``budget`` a character
+    takes no passage that would pass the budget (it keeps at least one)."""
     patterns = {}
     for name, spellings in spellings_by_name.items():
         pattern = spellings if isinstance(spellings, re.Pattern) else name_pattern(spellings)
         if pattern is not None:
             patterns[name] = pattern
     found = {name: [] for name in spellings_by_name}
-    if not patterns:
+    narrator = next((name for name in spellings_by_name
+                     if narrator and _norm_space(name).casefold() == _norm_space(narrator).casefold()), None)
+    if not patterns and narrator is None:
         return found
     limit = max(1, int(max_passages or 1))
     paragraphs = []
@@ -3042,7 +3164,11 @@ def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_token
         except Exception:
             continue
     named = [{name for name, pattern in patterns.items() if pattern.search(text)} for text in paragraphs]
-    for name in patterns:
+    if narrator is not None:
+        for index, text in enumerate(paragraphs):
+            if narrator not in named[index] and narrator_looks(text):
+                named[index].add(narrator)
+    for name in list(patterns) + ([narrator] if narrator is not None and narrator not in patterns else []):
         mentions = []   # (score, index, passage)
         for index, text in enumerate(paragraphs):
             if name not in named[index]:
@@ -3056,7 +3182,26 @@ def find_passages(chapter_texts, spellings_by_name, max_passages, *, count_token
             mentions.append((score, index, passage))
         if not mentions:
             continue
-        order = [mentions[0]] + sorted(mentions[1:], key=lambda m: (-m[0], m[1]))
+        rest = [(m, appearance_words(m[2])) for m in mentions[1:]]
+        shared = {}   # appearance word -> how many of this character's mentions have it
+        for _m, words in rest:
+            for word in words:
+                shared[word] = shared.get(word, 0) + 1
+        by_score = sorted(rest, key=lambda r: (-r[0][0], r[0][1]))
+        top = [r for r in by_score[:max(0, (limit + 1) // 2 - 1)] if r[0][0] > 0]
+        order, covered = [mentions[0]] + [m for m, _words in top], appearance_words(mentions[0][2])
+        for _m, words in top:
+            covered |= words
+        rest = [r for r in rest if not any(r is t for t in top)]
+        while rest:
+            best = max(rest, key=lambda r: (len(r[1] - covered), sum(shared[w] for w in r[1] - covered), r[0][0],
+                                            -r[0][1]))
+            if not best[1] - covered:
+                break
+            order.append(best[0])
+            covered |= best[1]
+            rest.remove(best)
+        order += sorted((m for m, _words in rest), key=lambda m: (-m[0], m[1]))
         picked, used = [], 0
         for score, index, passage in order:
             if len(picked) >= limit:
@@ -3082,11 +3227,18 @@ def gender_line_text(gender, settings):
     return fill_placeholders(template, {'gender': word})
 
 
-def profile_request_text(settings, name, entry_text, gender_text, passages):
-    """The profile request: the profile prompt with ``{character_name}``, ``{glossary_entry}``, ``{gender}`` and
-    ``{passages}`` (one paragraph per line); a line whose glossary entry or gender is empty is removed."""
+def narrator_line_text(settings, name):
+    """``{narrator}`` of the profile prompt for the book's narrator: the ``narrator_line`` placeholder text."""
+    template = placeholder_text(settings, 'narrator_line')
+    return fill_placeholders(template, {'name': _norm_space(name)}) if template.strip() else ''
+
+
+def profile_request_text(settings, name, entry_text, gender_text, passages, narrator_text=''):
+    """The profile request: the profile prompt with ``{character_name}``, ``{glossary_entry}``, ``{gender}``,
+    ``{narrator}`` (:func:`narrator_line_text` for the book's narrator, else '') and ``{passages}`` (one paragraph
+    per line); a line whose glossary entry, gender or narrator text is empty is removed."""
     return fill_placeholders(settings.profile_prompt, {
-        'character_name': name, 'glossary_entry': entry_text, 'gender': gender_text,
+        'character_name': name, 'glossary_entry': entry_text, 'gender': gender_text, 'narrator': narrator_text,
         'passages': '\n'.join(passages or ())}, LINE_DROP_PLACEHOLDERS)
 
 

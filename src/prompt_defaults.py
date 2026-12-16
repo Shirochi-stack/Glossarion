@@ -118,11 +118,12 @@ Characters: {characters}
 DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT = """Describe how {character_name} looks, for an illustrator.
 {glossary_entry}
 {gender}
+{narrator}
 Passages from the novel that mention {character_name}:
 {passages}
 Reply with only this JSON object, filled in:
-{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "clothing": "", "accessories": "", "other": ""}, "comment": ""}
-Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character."""
+{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "usual_outfit": "", "other_outfits": "", "accessories": "", "other": ""}, "comment": ""}
+Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and when they wear them. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character."""
 
 DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT = """Art style: {art_style}
 Character reference sheet of {character_name}: full body, front view, neutral pose, plain light background, no text.

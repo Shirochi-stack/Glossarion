@@ -765,3 +765,16 @@ def test_a_finished_job_keeps_the_scroll_position(book):
     assert bar.value() == kept and editor._cards == cards     # same cards, same place
     editor.hide()
     editor.deleteLater()
+
+
+def test_the_narrator_box_picks_one_narrator_per_book_and_saves_it(book):
+    _owner_, editor = _editor(book)
+    cards = editor._cards
+    assert not any(card.narrator_cb.isChecked() for card in cards.values())
+    cards['Mira'].narrator_cb.setChecked(True)
+    assert core.narrator_name(core.load_references(str(book))) == 'Mira'
+    cards['Tomas'].narrator_cb.setChecked(True)   # one at a time: Mira's box clears
+    assert core.narrator_name(core.load_references(str(book))) == 'Tomas'
+    assert not editor._cards['Mira'].narrator_cb.isChecked() and editor._cards['Tomas'].narrator_cb.isChecked()
+    editor._cards['Tomas'].narrator_cb.setChecked(False)
+    assert core.narrator_name(core.load_references(str(book))) is None

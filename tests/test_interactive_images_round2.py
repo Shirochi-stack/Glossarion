@@ -197,7 +197,7 @@ def test_placeholder_text_store_round_trip():
     assert [item['name'] for item in core.placeholder_text_defs()] == [
         'character_gender', 'gender_male', 'gender_female', 'image_subjects_characters', 'image_subjects_backgrounds',
         'image_subjects_both', 'style_reference', 'reference_line', 'glossary_entry_line', 'gender_line',
-        'character_profile_line']
+        'character_profile_line', 'narrator_line']
 
 
 # ---------------------------------------------------------------------------------------------
@@ -386,7 +386,7 @@ def test_no_request_text_literals_remain_in_the_runner_and_core():
     core_source = (SRC / 'interactive_images_core.py').read_text(encoding='utf-8')
     assert "or 'art style'" not in source and "or 'art style'" not in core_source
     # the only place the default wording lives is the placeholder default
-    assert core.placeholder_default('style_reference') == 'art style'
+    assert core.placeholder_default('style_reference') == "art style reference: retain this picture's art style exactly"
 
 
 # ---------------------------------------------------------------------------------------------

@@ -39,7 +39,10 @@ def _png(color=(200, 20, 20)):
 # ---------------------------------------------------------------------------------------------
 
 def test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths():
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 564   # the JSON reply (was 345, one paragraph)
+    # the JSON reply with the usual and other outfits and the {narrator} line (was 564: one clothing detail; 345: one paragraph)
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 703
+    assert core.placeholder_default('narrator_line') == '{name} tells the story: "I" and "my" in the passages are {name}.'
+    assert core.placeholder_default('style_reference') == "art style reference: retain this picture's art style exactly"
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 284   # + the simple-pose line (78)
     assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT.endswith('Appearance: {character_profile}\n{reference_list}')
     assert 'reference_list' in core.REFERENCE_PLACEHOLDERS
@@ -270,7 +273,7 @@ def test_the_reference_list_expands_like_a_chapter_request_and_is_removed_when_e
     text = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.', picked)
     assert text == ("Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: full "
                     "body, front view, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nMira: a young mage\n"
-                    "Appearance: Tall.\nImage 1: art style\nImage 2: Hana")
+                    "Appearance: Tall.\nImage 1: art style reference: retain this picture's art style exactly\nImage 2: Hana")
     assert core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.') == core.reference_request_text(
         settings, 'Mira', 'Mira: a young mage', 'Tall.', []) and not text.endswith('\n')
 
@@ -343,10 +346,11 @@ PLAN = ('{"images":[{"after_paragraph":2,"quote":"Mira walked","characters":["Mi
 PROFILE_REPLY = 'A tall mage with silver hair.'
 #: the default profile prompt's last lines (the JSON reply it asks for)
 PROFILE_TAIL = ("Reply with only this JSON object, filled in:\n"
-            '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "clothing": "", '
+            '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "usual_outfit": "", "other_outfits": "", '
             '"accessories": "", "other": ""}, "comment": ""}\n'
             'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do '
-            'not give. "other" is any other visible feature that identifies them at a glance; "comment" is anything '
+            'not give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and when they '
+            'wear them. "other" is any other visible feature that identifies them at a glance; "comment" is anything '
             'else about the character.')
 
 
@@ -556,7 +560,7 @@ def test_the_reference_art_request_attaches_the_users_style_and_other_characters
     expected = core.reference_request_text(core.settings_from_config(CONFIG), 'Hana', 'Hana', '', [
         (None, 'x'), ('Mira', 'x'), ('Tomas', 'x')])
     assert hana[0]['text'] == expected
-    assert expected.endswith('Image 1: art style\nImage 2: Mira\nImage 3: Tomas')
+    assert expected.endswith('Image 1: art style reference: retain this picture\'s art style exactly\nImage 2: Mira\nImage 3: Tomas')
     assert all(p['image_url']['url'].startswith('data:image/png;base64,') for p in hana[1:])
     import base64
     sent = [base64.b64decode(p['image_url']['url'].split(',', 1)[1]) for p in hana[1:]]
@@ -572,7 +576,7 @@ def test_the_reference_art_images_stop_at_the_reference_limit_and_none_means_the
     fleet = Fleet()
     _build(book, fleet, config=dict(CONFIG, interactive_images_max_references=2), names=['Hana'], steps=('art',))
     (content,) = _art_content(fleet)
-    assert len(content) == 3 and content[0]['text'].endswith('Image 1: art style\nImage 2: art style')
+    assert len(content) == 3 and content[0]['text'].endswith('Image 1: art style reference: retain this picture\'s art style exactly\nImage 2: art style reference: retain this picture\'s art style exactly')
     # no user images at all: one text part, no reference lines (the request the old default sent)
     plain_book = book.parent / 'plain'
     plain_book.mkdir()
@@ -795,3 +799,87 @@ def test_with_the_setting_off_a_character_with_no_appearance_still_gets_a_pictur
     assert (result.images, result.skipped) == (3, 0)
     assert core.settings_from_config({}).skip_unspecified_art is True
     assert core.settings_from_config({'interactive_images_skip_unspecified_art': 'false'}).skip_unspecified_art is False
+
+
+# ---------------------------------------------------------------------------------------------
+# Names a glossary description gives, the first-person narrator, the usual and other outfits
+# ---------------------------------------------------------------------------------------------
+
+def test_a_name_written_in_the_glossary_description_is_a_spelling():
+    desc = ("The Chief Researcher of the Director's Office and later Director of Facility 82 (also addressed as "
+            "Director Geum), whose body transformed")
+    assert core.description_aliases(desc) == ['Director Geum']
+    assert core.description_aliases('A cat nicknamed Popo or Fluffy, who sleeps all day.') == ['Popo', 'Fluffy']
+    assert core.description_aliases('Also known as Dr. Lee. She runs the lab.') == ['Dr. Lee']
+    # lower-case words and long phrases are not names
+    assert core.description_aliases('also called the boss by everyone') == []
+    assert core.description_aliases('known as a very long name that goes on forever') == []
+    entries = [{'type': 'character', 'translated_name': 'Dr. Geum', 'description': desc},
+               {'type': 'character', 'translated_name': 'Geum Ba-ri'}]
+    assert core.character_spellings(entries, 'Dr. Geum') == ['Dr. Geum', 'Director Geum']
+    assert core.character_pattern(entries, 'Dr. Geum').search('it looked similar to Director Geum.')
+
+
+def test_the_narrators_first_person_looks_are_its_passages():
+    chapter = ('<html><body><p>Dr. Geum signed the form.</p><p>I nodded and walked away.</p>'
+               '<p>I shrugged my shoulders and my eyes widened.</p>'
+               '<p>I threw on my lab coat and got up from my seat.</p>'
+               '<p>"My hair is a mess," Kang said.</p>'
+               '<p>I checked my face in the mirror. A pretty brown-haired girl stared back.</p>'
+               '<p>Kang wore a gray suit.</p></body></html>')
+    spellings = {'Dr. Geum': ['Dr. Geum'], 'Kang': ['Kang']}
+    found = core.find_passages(iter([chapter]), spellings, 5, narrator='dr. geum')
+    assert found['Dr. Geum'] == ['Dr. Geum signed the form.', 'I threw on my lab coat and got up from my seat.',
+                                 'I checked my face in the mirror. A pretty brown-haired girl stared back.']
+    # a gesture ("I shrugged my shoulders") says nothing about looks
+    assert not core.narrator_looks('I shrugged my shoulders and my eyes widened.')
+    assert not core.narrator_looks('The geologist who had come to my office was wearing work clothes.')
+    assert found['Kang'] == ['"My hair is a mess," Kang said.', 'Kang wore a gray suit.']
+    # without a narrator only the named paragraph is hers
+    assert core.find_passages(iter([chapter]), spellings, 5)['Dr. Geum'] == ['Dr. Geum signed the form.']
+    # quoted speech is not narration
+    assert not core.narrator_looks('"I wore my best coat," she said.')
+    assert core.narrator_looks('I pulled my lab coat tighter around myself.')
+
+
+def test_the_narrator_is_kept_in_references_and_only_one_at_a_time(tmp_path):
+    refs = core.empty_references()
+    core.set_narrator(refs, '  Mira ')
+    core.set_narrator(refs, 'Tomas')
+    assert core.narrator_name(refs) == 'Tomas' and core.is_narrator(refs, 'tomas') and not core.is_narrator(refs, 'Mira')
+    core.save_references(str(tmp_path), refs)
+    assert core.narrator_name(core.load_references(str(tmp_path))) == 'Tomas'
+    core.set_narrator(refs, None)
+    assert core.narrator_name(refs) is None and core.NARRATOR_KEY not in refs
+
+
+def test_the_narrators_profile_request_says_who_i_is_and_reads_the_first_person_passages(book):
+    (book / 'response_001_ch1.html').write_text(
+        '<html><body><p>Mira opened the door.</p><p>I adjusted my silver cloak.</p>'
+        '<p>Tomas waited outside.</p></body></html>', encoding='utf-8')
+    refs = core.load_references(str(book))
+    core.set_narrator(refs, 'Mira')
+    core.save_references(str(book), refs)
+    fleet = Fleet()
+    _build(book, fleet, steps=('profile',))
+    asked = {fleet.text(r).split(' looks')[0][len('Describe how '):]: fleet.text(r)
+             for r in fleet.of('text', runner.PROFILE_CONTEXT)}
+    assert 'Mira tells the story: "I" and "my" in the passages are Mira.\n' in asked['Mira']
+    assert 'I adjusted my silver cloak.' in asked['Mira']
+    assert 'tells the story' not in asked['Tomas'] and 'silver cloak' not in asked['Tomas']
+
+
+def test_only_the_usual_outfit_is_drawn_and_the_first_json_prompt_is_upgraded():
+    profile = ('{"appearance": {"age": "20s", "hair": "brown", "usual_outfit": "white lab coat", '
+               '"other_outfits": "a suit at meetings; MOPP gear in the field"}, "comment": ""}')
+    assert core.profile_prompt_text(profile) == 'Age: 20s; Hair: brown; Usual outfit: white lab coat'
+    assert core.appearance_unspecified('{"appearance": {"age": "20s", "other_outfits": "a suit"}, "comment": ""}')
+    new = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT
+    assert core.settings_from_config(
+        {'interactive_images_profile_prompt': core.JSON_V1_DEFAULT_PROFILE_PROMPT}).profile_prompt == new
+    assert core.JSON_V1_DEFAULT_PROFILE_PROMPT.replace('{gender}\n', '{gender}\n{narrator}\n').replace(
+        '"clothing": ""', '"usual_outfit": "", "other_outfits": ""').replace(
+        'give. "other"', 'give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and '
+        'when they wear them. "other"') == new
+    edited = core.JSON_V1_DEFAULT_PROFILE_PROMPT + '\nBe brief.'
+    assert core.settings_from_config({'interactive_images_profile_prompt': edited}).profile_prompt == edited
