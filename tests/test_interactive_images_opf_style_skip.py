@@ -104,8 +104,8 @@ def test_a_book_without_an_opf_still_gets_unique_positions(tmp_path):
 # ---------------------------------------------------------------------------------------------
 
 def test_art_style_default_and_the_default_image_prompt_text():
-    assert core.DEFAULTS['interactive_images_art_style'] == 'Anime illustration, clean line art, cel shading'
-    assert len(core.DEFAULTS['interactive_images_art_style']) == 47
+    assert core.DEFAULTS['interactive_images_art_style'] == 'Anime illustration'
+    assert len(core.DEFAULTS['interactive_images_art_style']) == 18   # no 'clean line art, cel shading' (owner, 9.15.33)
     prompt = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT
     # the owner's draft with the glossary and character-profile lines (79, then 119) and the simple-pose line (268 now)
     assert prompt == ('Art style: {art_style}\n{scene_prompt}\nSimple, natural poses: standing or sitting, legs straight, hands relaxed with five fingers each and little detail, or out of frame. No hand-holding.\nCharacters: {characters}\n{glossary_entries}\n'
@@ -121,7 +121,7 @@ def test_art_style_fills_the_prompt_and_an_empty_style_drops_its_line():
     values = {'scene_prompt': 'A gate', 'characters': 'Mira', 'art_style': settings.art_style,
               'glossary_entries': '', 'character_profiles': '', 'reference_list': ''}
     text = core.fill_placeholders(settings.image_prompt, values, core.LINE_DROP_PLACEHOLDERS)
-    assert text == 'Art style: Anime illustration, clean line art, cel shading\nA gate\nSimple, natural poses: standing or sitting, legs straight, hands relaxed with five fingers each and little detail, or out of frame. No hand-holding.\nCharacters: Mira\n'
+    assert text == 'Art style: Anime illustration\nA gate\nSimple, natural poses: standing or sitting, legs straight, hands relaxed with five fingers each and little detail, or out of frame. No hand-holding.\nCharacters: Mira\n'
     cleared = core.settings_from_config({'interactive_images_art_style': ''})
     assert cleared.art_style == ''
     values['art_style'] = ''
@@ -134,9 +134,9 @@ def test_art_style_is_a_profile_field_with_the_default_for_old_profiles():
     owner = SimpleNamespace(config={core.InteractiveImagesProfiles.PROFILES_KEY: {
         'Mine': {'planner': 'p', 'image_system': '', 'image': 'my image {scene_prompt}', 'css': 'c', 'per_chapter': '1'}}})
     profiles = core.InteractiveImagesProfiles(owner, persist=lambda: True)
-    assert profiles.profile_texts('Mine')['art_style'] == 'Anime illustration, clean line art, cel shading'
+    assert profiles.profile_texts('Mine')['art_style'] == 'Anime illustration'
     profiles.select('Mine')
-    assert owner.config['interactive_images_art_style'] == 'Anime illustration, clean line art, cel shading'
+    assert owner.config['interactive_images_art_style'] == 'Anime illustration'
     assert profiles.save('Mine', dict(profiles.texts, art_style='Watercolor')) is None
     assert owner.config['interactive_images_art_style'] == 'Watercolor'
     assert core.settings_from_config(owner.config).art_style == 'Watercolor'

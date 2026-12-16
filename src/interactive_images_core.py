@@ -1644,7 +1644,7 @@ DEFAULTS = {
     'interactive_images_gif_skip_range': '',
     'interactive_images_gif_skip_range_max': '',
     'interactive_images_video_model': '',
-    'interactive_images_art_style': 'Anime illustration, clean line art, cel shading',
+    'interactive_images_art_style': 'Anime illustration',
     'interactive_images_include_gender': True,
     'interactive_images_subjects': 'characters',
     'interactive_images_aspect_choices': ['1:1', '3:4', '4:3', '16:9'],   # in ASPECT_CHOICES order
@@ -2204,6 +2204,16 @@ def upgrade_old_profile_prompt(text):
         OUTFITS_DEFAULT_PROFILE_PROMPT) else text
 
 
+#: the art style default before 9.15.33: "clean line art, cel shading" contradicted an attached art-style picture
+#: (the drawing kept less of the picture's own style)
+OLD_DEFAULT_ART_STYLE = 'Anime illustration, clean line art, cel shading'
+
+
+def upgrade_old_art_style(text):
+    """A stored art style that is exactly the earlier default becomes the current one; an edited style stays."""
+    return DEFAULTS['interactive_images_art_style'] if str(text) == OLD_DEFAULT_ART_STYLE else text
+
+
 #: the reference-art default before the ``{reference_list}`` line
 PRIOR_DEFAULT_REFERENCE_PROMPT = (
     "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, plain "
@@ -2264,7 +2274,7 @@ def settings_from_config(config):
         css_preset=str(_cfg(config, 'interactive_css_preset') or 'Classic Book'),
         include_gender=_bool(_cfg(config, 'interactive_images_include_gender')),
         subjects=coerce_setting('interactive_images_subjects', _cfg(config, 'interactive_images_subjects')),
-        art_style=str(_cfg(config, 'interactive_images_art_style')).strip(),
+        art_style=upgrade_old_art_style(str(_cfg(config, 'interactive_images_art_style')).strip()),
         aspect_choices=tuple(coerce_aspect_choices(_cfg(config, 'interactive_images_aspect_choices'))),
         placeholder_texts=stored_placeholder_texts(config),
         # a blank character prompt is never meant (a client that does not know these fields saves them empty)
@@ -3266,12 +3276,9 @@ def profile_request_text(settings, name, entry_text, gender_text, passages, narr
 def reference_request_text(settings, name, entry_text, profile, picked=()):
     """The reference-art request: the reference prompt with ``{art_style}``, ``{character_name}``,
     ``{glossary_entry}``, ``{character_profile}`` and ``{reference_list}`` (``picked``: :func:`own_art_references`,
-    written like the chapter image request's list); a line whose placeholder is empty is removed. With an
-    art-style picture attached (a ``None`` name in ``picked``) the ``{art_style}`` line is left out: its words
-    ("clean line art, cel shading") pulled the drawing away from the picture's own style."""
-    style_picture = any(who is None for who, _path in picked or ())
+    written like the chapter image request's list); a line whose placeholder is empty is removed."""
     return fill_placeholders(settings.reference_prompt, {
-        'art_style': '' if style_picture else settings.art_style, 'character_name': name, 'glossary_entry': entry_text,
+        'art_style': settings.art_style, 'character_name': name, 'glossary_entry': entry_text,
         'character_profile': profile_prompt_text(profile),
         'reference_list': reference_list_text(picked, settings.reference_line,
                                               placeholder_text(settings, 'style_reference')),
@@ -3380,6 +3387,7 @@ class InteractiveImagesProfiles(_profiles_base()):
         cleaned['image'] = upgrade_old_image_prompt(cleaned.get('image', ''))
         cleaned['reference'] = upgrade_old_reference_prompt(cleaned.get('reference', ''))
         cleaned['profile'] = upgrade_old_profile_prompt(cleaned.get('profile', ''))
+        cleaned['art_style'] = upgrade_old_art_style(cleaned.get('art_style', ''))
         return cleaned
 
     def _write_runtime(self, texts):
