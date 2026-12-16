@@ -113,11 +113,17 @@ IMAGE_OPTS = {"size": "auto", "quality": "auto", "output_format": "png"}
 def test_image_request_carries_the_required_image_tool():
     body = auth._build_responses_body(MESSAGES, "gpt-6.1-sol", max_tokens=4096, image_output=IMAGE_OPTS,
                                       reasoning={"effort": "low"})
-    assert body["tools"] == [{"type": "image_generation", "size": "auto", "quality": "auto", "output_format": "png"}]
+    # an attached picture: the image model draws from it (action edit) instead of a text description of it
+    assert body["tools"] == [{"type": "image_generation", "size": "auto", "quality": "auto", "output_format": "png",
+                              "action": "edit"}]
     assert body["tool_choice"] == {"type": "image_generation"}
     assert body["input"][0]["content"] == [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]
     # the backend hands the effort to the image model, which rejects every value
     assert "reasoning" not in body
+    # no picture: the tool draws from the text (no action)
+    text_only = auth._build_responses_body([{"role": "user", "content": "A lantern gate"}], "gpt-6.1-sol",
+                                           image_output=IMAGE_OPTS)
+    assert "action" not in text_only["tools"][0]
 
 
 def test_text_request_has_no_tools():

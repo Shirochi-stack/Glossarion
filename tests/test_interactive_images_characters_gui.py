@@ -201,7 +201,7 @@ def test_the_generate_buttons_write_the_profile_then_draw_the_picture_and_never_
     editor._cards['Mira'].art_btn.click()
     _wait(editor)
     card = editor._cards['Mira']
-    assert card.art_btn.text() == 'Regenerate art' and fleet.sent[-1]['ratio'] == '3:4'
+    assert card.art_btn.text() == 'Regenerate art' and fleet.sent[-1]['ratio'] == '3:2'
     assert fleet.text(fleet.sent[-1]).endswith('Appearance: ' + PROFILE_REPLY)
     assert 'Done: 0 profile(s), 1 picture(s)' in editor.status.text()
 

@@ -2140,7 +2140,14 @@ def upgrade_old_reference_prompt(text):
     import prompt_defaults as pd
 
     current = pd.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT
-    return current if str(text) == PRIOR_DEFAULT_REFERENCE_PROMPT else text
+    return current if str(text) in (PRIOR_DEFAULT_REFERENCE_PROMPT, POSE_DEFAULT_REFERENCE_PROMPT) else text
+
+
+#: the reference-art default before the face-visible and skirt line (a gas mask hid the face; women got trousers)
+POSE_DEFAULT_REFERENCE_PROMPT = (
+    "Art style: {art_style}\nCharacter reference sheet of {character_name}: full body, front view, neutral pose, "
+    "plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers "
+    "each.\n{glossary_entry}\nAppearance: {character_profile}\n{reference_list}")
 
 
 #: the character profile default that asked the model to invent looks the passages do not give (the source of the
@@ -2159,6 +2166,19 @@ PROSE_DEFAULT_PROFILE_PROMPT = (
     "Passages from the novel that mention {character_name}:\n{passages}\n"
     "Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything "
     "else that identifies them at a glance. Keep to what the passages and the glossary say.")
+
+
+#: the JSON profile default with the outfits and the {narrator} line, before full-face masks went to other_outfits
+OUTFITS_DEFAULT_PROFILE_PROMPT = (
+    "Describe how {character_name} looks, for an illustrator.\n{glossary_entry}\n{gender}\n{narrator}\n"
+    "Passages from the novel that mention {character_name}:\n{passages}\n"
+    "Reply with only this JSON object, filled in:\n"
+    '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "usual_outfit": "", '
+    '"other_outfits": "", "accessories": "", "other": ""}, "comment": ""}\n'
+    'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. '
+    '"usual_outfit" is what they wear most often; "other_outfits" lists the others and when they wear them. '
+    '"other" is any other visible feature that identifies them at a glance; "comment" is anything else about the '
+    'character.')
 
 
 #: the first JSON profile default: one "clothing" detail for every outfit, no {narrator} line
@@ -2180,7 +2200,8 @@ def upgrade_old_profile_prompt(text):
     import prompt_defaults as pd
 
     return pd.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT if str(text) in (
-        PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT) else text
+        PRIOR_DEFAULT_PROFILE_PROMPT, PROSE_DEFAULT_PROFILE_PROMPT, JSON_V1_DEFAULT_PROFILE_PROMPT,
+        OUTFITS_DEFAULT_PROFILE_PROMPT) else text
 
 
 #: the reference-art default before the ``{reference_list}`` line

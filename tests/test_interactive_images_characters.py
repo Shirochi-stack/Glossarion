@@ -40,10 +40,10 @@ def _png(color=(200, 20, 20)):
 
 def test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths():
     # the JSON reply with the usual and other outfits and the {narrator} line (was 564: one clothing detail; 345: one paragraph)
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 703
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 782   # + full-face masks go to other_outfits (79)
     assert core.placeholder_default('narrator_line') == '{name} tells the story: "I" and "my" in the passages are {name}.'
     assert core.placeholder_default('style_reference') == "art style reference: retain this picture's art style exactly"
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 284   # + the simple-pose line (78)
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 718   # turnaround sheet + the face-visible / skirt line
     assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT.endswith('Appearance: {character_profile}\n{reference_list}')
     assert 'reference_list' in core.REFERENCE_PLACEHOLDERS
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_IMAGE_PROMPT) == 268      # + the simple-pose line (148)
@@ -239,16 +239,21 @@ def test_the_profile_request_is_the_filled_template_and_drops_the_lines_that_are
     assert 'Gender' not in bare
 
 
+FACE_SKIRT_LINE = ("Face visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.")
+
+
 def test_the_reference_request_is_the_filled_template_and_drops_the_lines_that_are_empty():
     settings = core.settings_from_config({})
     text = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall, silver hair.')
-    assert text == ("Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: full "
-                    "body, front view, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nMira: a young mage\n"
+    assert text == ("Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: the same "
+                    "character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view matches the others exactly: the close-up adds no mole, mark or detail the other views do not show.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nFace visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.\nMira: a young mage\n"
                     "Appearance: Tall, silver hair.")
     assert core.reference_request_text(settings, 'Mira', '', '') == (
-        "Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: full body, front "
-        "view, neutral pose, plain light background, no text.\n"
-        "Arms relaxed at the sides, legs straight, simple hands with five fingers each.")
+        "Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: the same "
+        "character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain "
+        "light background, no text. Every view matches the others exactly: the close-up adds no mole, mark or detail "
+        "the other views do not show.\n"
+        "Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n" + FACE_SKIRT_LINE)
     cleared = core.settings_from_config({'interactive_images_art_style': ''})
     assert core.reference_request_text(cleared, 'Mira', '', 'Tall.').startswith('Character reference sheet of Mira')
 
@@ -256,9 +261,11 @@ def test_the_reference_request_is_the_filled_template_and_drops_the_lines_that_a
 def test_the_previous_reference_prompt_becomes_the_new_one_but_an_edited_one_stays():
     new = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT
     # the draft before {reference_list} (and before the simple-pose line)
-    previous = new.replace('\n{reference_list}', '').replace(
+    previous = core.POSE_DEFAULT_REFERENCE_PROMPT.replace('\n{reference_list}', '').replace(
         'Arms relaxed at the sides, legs straight, simple hands with five fingers each.\n', '')
     assert len(previous) == 188
+    # the one before the turnaround sheet and the face-visible / skirt line
+    assert core.upgrade_old_reference_prompt(core.POSE_DEFAULT_REFERENCE_PROMPT) == new
     assert core.settings_from_config({'interactive_images_reference_prompt': previous}).reference_prompt == new
     edited = previous + '\nNo text.'
     assert core.settings_from_config({'interactive_images_reference_prompt': edited}).reference_prompt == edited
@@ -271,8 +278,8 @@ def test_the_reference_list_expands_like_a_chapter_request_and_is_removed_when_e
     settings = core.settings_from_config({})
     picked = [(None, 'references/style_1.png'), ('Hana', 'references/hana_1.png')]
     text = core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.', picked)
-    assert text == ("Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: full "
-                    "body, front view, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nMira: a young mage\n"
+    assert text == ("Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: the same "
+                    "character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view matches the others exactly: the close-up adds no mole, mark or detail the other views do not show.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nFace visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.\nMira: a young mage\n"
                     "Appearance: Tall.\nImage 1: art style reference: retain this picture's art style exactly\nImage 2: Hana")
     assert core.reference_request_text(settings, 'Mira', 'Mira: a young mage', 'Tall.') == core.reference_request_text(
         settings, 'Mira', 'Mira: a young mage', 'Tall.', []) and not text.endswith('\n')
@@ -350,7 +357,7 @@ PROFILE_TAIL = ("Reply with only this JSON object, filled in:\n"
             '"accessories": "", "other": ""}, "comment": ""}\n'
             'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do '
             'not give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and when they '
-            'wear them. "other" is any other visible feature that identifies them at a glance; "comment" is anything '
+            'wear them. A full-face mask or helmet goes in "other_outfits" unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything '
             'else about the character.')
 
 
@@ -465,9 +472,9 @@ def test_profiles_are_written_from_the_chapters_then_the_pictures_are_drawn_from
         assert (book / core.INTERACTIVE_FOLDER / rel).is_file()
     art = {name: fleet.text(r) for name, r in zip(('Mira', 'Tomas', 'Hana'), fleet.of('image'))}
     assert art['Mira'] == ("Art style: Anime illustration, clean line art, cel shading\nCharacter reference sheet of Mira: "
-                           "full body, front view, neutral pose, plain light background, no text.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nMira: a young mage\n"
+                           "the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view matches the others exactly: the close-up adds no mole, mark or detail the other views do not show.\nArms relaxed at the sides, legs straight, simple hands with five fingers each.\nFace visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.\nMira: a young mage\n"
                            "Appearance: " + PROFILE_REPLY)
-    assert all(r['ratio'] == runner.REFERENCE_ASPECT == '3:4' for r in fleet.of('image'))
+    assert all(r['ratio'] == runner.REFERENCE_ASPECT == '3:2' for r in fleet.of('image'))   # the turnaround sheet
     assert all(r['context'] == runner.IMAGE_CONTEXT for r in fleet.of('image'))
     assert ('Mira', 'done') in events and ('Hana', 'start') in events
     # nothing is missing now: a second call makes no request
@@ -880,6 +887,8 @@ def test_only_the_usual_outfit_is_drawn_and_the_first_json_prompt_is_upgraded():
     assert core.JSON_V1_DEFAULT_PROFILE_PROMPT.replace('{gender}\n', '{gender}\n{narrator}\n').replace(
         '"clothing": ""', '"usual_outfit": "", "other_outfits": ""').replace(
         'give. "other"', 'give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and '
-        'when they wear them. "other"') == new
+        'when they wear them. A full-face mask or helmet goes in "other_outfits" unless they always wear it. "other"') == new
+    assert core.settings_from_config(
+        {'interactive_images_profile_prompt': core.OUTFITS_DEFAULT_PROFILE_PROMPT}).profile_prompt == new
     edited = core.JSON_V1_DEFAULT_PROFILE_PROMPT + '\nBe brief.'
     assert core.settings_from_config({'interactive_images_profile_prompt': edited}).profile_prompt == edited

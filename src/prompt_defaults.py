@@ -123,11 +123,12 @@ Passages from the novel that mention {character_name}:
 {passages}
 Reply with only this JSON object, filled in:
 {"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "usual_outfit": "", "other_outfits": "", "accessories": "", "other": ""}, "comment": ""}
-Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and when they wear them. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character."""
+Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. "usual_outfit" is what they wear most often; "other_outfits" lists the others and when they wear them. A full-face mask or helmet goes in "other_outfits" unless they always wear it. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character."""
 
 DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT = """Art style: {art_style}
-Character reference sheet of {character_name}: full body, front view, neutral pose, plain light background, no text.
+Character reference sheet of {character_name}: the same character drawn full body from the front, side and back, plus a close-up of the face, neutral pose, plain light background, no text. Every view matches the others exactly: the close-up adds no mole, mark or detail the other views do not show.
 Arms relaxed at the sides, legs straight, simple hands with five fingers each.
+Face visible: no full-face mask or helmet unless the profile says they always wear one. A woman or girl wears a short skirt rather than trousers, jeans or a long skirt, with bare legs (no socks, stockings or tights), unless the profile says otherwise.
 {glossary_entry}
 Appearance: {character_profile}
 {reference_list}"""
