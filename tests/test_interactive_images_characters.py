@@ -213,7 +213,7 @@ def test_a_characters_entry_line_spellings_and_passages():
             yield html
 
     core.find_passages(lazy(), {'Mira': ['Mira']}, 1)
-    assert len(read) == 1                                                                        # reading stops once full
+    assert len(read) == 2                                    # every mention in the book is weighed, not the first ones
     budget = core.find_passages(iter(chapters), {'Mira': ['Mira']}, 5, count_tokens=lambda t: len(t.split()), budget=4)
     assert budget['Mira'] == ['Mira walked in.']                                                 # 3 + 2 words > 4: stops
     roomy = core.find_passages(iter(chapters), {'Mira': ['Mira']}, 5, count_tokens=lambda t: len(t.split()), budget=5)
@@ -762,6 +762,30 @@ def test_generate_all_missing_draws_no_picture_of_a_character_with_no_appearance
     # the card's own art button names him: it draws one anyway
     named = _build(book, fleet, names=['Tomas'], steps=('art',))
     assert named.images == 1 and len(core.load_references(str(book))['characters']['Tomas']) == 1
+
+
+def test_titles_are_not_name_parts_and_a_name_part_matches_its_capitals():
+    entries = [{'type': 'character', 'translated_name': 'Section Chief Kang Do-yun'},
+               {'type': 'character', 'translated_name': 'Fake Dr. Geum'}]
+    assert core.character_spellings(entries, 'Section Chief Kang Do-yun') == ['Section Chief Kang Do-yun', 'Kang']
+    assert core.character_spellings(entries, 'Fake Dr. Geum') == ['Fake Dr. Geum', 'Geum']
+    pattern = core.character_pattern(entries, 'Section Chief Kang Do-yun')
+    assert pattern.search('Kang nodded.') and pattern.search('SECTION CHIEF KANG DO-YUN')
+    assert not pattern.search('a cesarean section') and not pattern.search('the kang stove')
+
+
+def test_passages_are_the_first_mention_then_the_ones_that_describe_looks():
+    chapter = ('<html><body><p>Mira arrived.</p><p>Mira sat down.</p><p>Mira laughed.</p>'
+               '<p>Mira turned. </p><p>Her silver hair was tied up; she wore a grey cloak.</p>'
+               '<p>Mira, tall and pale, waved.</p><p>Tomas wore a hat.</p></body></html>')
+    found = core.find_passages(iter([chapter]), {'Mira': ['Mira'], 'Tomas': ['Tomas']}, 3)
+    # the first mention, then the two that describe her (the next paragraph comes along), in reading order
+    assert found['Mira'] == ['Mira arrived.',
+                             'Mira turned. Her silver hair was tied up; she wore a grey cloak.',
+                             'Mira, tall and pale, waved.']
+    # a book with no appearance words (another language) gets the first mentions, as before
+    plain = core.find_passages(iter(['<p>Mira a.</p><p>Mira b.</p><p>Mira c.</p>']), {'Mira': ['Mira']}, 2)
+    assert plain['Mira'] == ['Mira a.', 'Mira b.']
 
 
 def test_with_the_setting_off_a_character_with_no_appearance_still_gets_a_picture(book):
