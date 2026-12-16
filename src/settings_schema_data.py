@@ -6493,6 +6493,16 @@ SETTINGS = {
                 'Chapters left out show as Skipped in the progress.',
      'type': 'str',
      'ui_sites': ('other.meta_data',)},
+    'interactive_images_skip_unspecified_art': {'default': True,
+     'default_source': 'dialog',
+     'dialog_default': True,
+     'origins': ('dialog',),
+     'tooltip': 'Generate all missing and a run draw no reference picture of a character whose '
+                'profile gives no appearance (every detail but the age is "unspecified"). The '
+                "card's own art button still draws one.",
+     'type': 'bool',
+     'ui_group': 'Which characters',
+     'ui_sites': ('other.meta_data',)},
     'interactive_images_skip_without_glossary': {'default': True,
      'default_source': 'dialog',
      'dialog_default': True,

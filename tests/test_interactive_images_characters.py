@@ -39,7 +39,7 @@ def _png(color=(200, 20, 20)):
 # ---------------------------------------------------------------------------------------------
 
 def test_the_draft_prompts_and_placeholder_texts_have_the_owners_lengths():
-    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 345   # - "where they say nothing, choose details" (63)
+    assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT) == 564   # the JSON reply (was 345, one paragraph)
     assert len(prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT) == 284   # + the simple-pose line (78)
     assert prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT.endswith('Appearance: {character_profile}\n{reference_list}')
     assert 'reference_list' in core.REFERENCE_PLACEHOLDERS
@@ -229,9 +229,7 @@ def test_the_profile_request_is_the_filled_template_and_drops_the_lines_that_are
     text = core.profile_request_text(settings, 'Mira', 'Mira: a young mage', 'Gender: female',
                                      ['Mira walked in.', 'Mira smiled.'])
     assert text == ("Describe how Mira looks, for an illustrator.\nMira: a young mage\nGender: female\n"
-                    "Passages from the novel that mention Mira:\nMira walked in.\nMira smiled.\n"
-                    "Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and "
-                    "anything else that identifies them at a glance. Keep to what the passages and the glossary say.")
+                    "Passages from the novel that mention Mira:\nMira walked in.\nMira smiled.\n") + PROFILE_TAIL
     bare = core.profile_request_text(settings, 'Mira', '', '', [])
     assert bare.split('\n')[:3] == ['Describe how Mira looks, for an illustrator.',
                                     'Passages from the novel that mention Mira:', '']      # no glossary line, no gender line
@@ -343,6 +341,13 @@ CH1 = ('<html><head><title>Ch 1</title></head><body>\n<h1>Chapter 1</h1>\n'
 PLAN = ('{"images":[{"after_paragraph":2,"quote":"Mira walked","characters":["Mira","Tomas"],'
         '"prompt":"A lantern gate at dusk"}],"classes":[]}')
 PROFILE_REPLY = 'A tall mage with silver hair.'
+#: the default profile prompt's last lines (the JSON reply it asks for)
+PROFILE_TAIL = ("Reply with only this JSON object, filled in:\n"
+            '{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "clothing": "", '
+            '"accessories": "", "other": ""}, "comment": ""}\n'
+            'Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do '
+            'not give. "other" is any other visible feature that identifies them at a glance; "comment" is anything '
+            'else about the character.')
 
 
 def _tracker_entry(*occurrences):
@@ -352,8 +357,9 @@ def _tracker_entry(*occurrences):
 class Fleet:
     """Recording clients: a text client answers the planner and the profile requests, the image client a PNG."""
 
-    def __init__(self, fail_profile_for=None, stop_after_first_profile=None):
+    def __init__(self, fail_profile_for=None, stop_after_first_profile=None, profile_replies=None):
         self.sent = []
+        self.profile_replies = dict(profile_replies or {})   # {name: reply} (others get PROFILE_REPLY)
         self.fail_profile_for = fail_profile_for
         self.stop_after_first_profile = stop_after_first_profile
         self.lock = threading.Lock()
@@ -382,6 +388,10 @@ class Fleet:
                         raise RuntimeError('the model is down')
                     if fleet.stop_after_first_profile is not None:
                         fleet.stop_after_first_profile.set()
+                    asked = text if isinstance(text, str) else text[0]['text']
+                    for name, reply in fleet.profile_replies.items():
+                        if asked.startswith(f"Describe how {name} looks"):
+                            return reply, 'stop'
                     return PROFILE_REPLY, 'stop'
                 return PLAN, 'stop'
 
@@ -434,8 +444,7 @@ def test_profiles_are_written_from_the_chapters_then_the_pictures_are_drawn_from
     # one character at a time: its profile (the text model), then its picture (the image model, from that profile)
     assert [r['kind'] for r in fleet.sent] == ['text', 'image'] * 3
     profile_requests = {name: fleet.text(r) for name, r in zip(('Mira', 'Tomas', 'Hana'), fleet.of('text', runner.PROFILE_CONTEXT))}
-    tail = ("Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything "
-            "else that identifies them at a glance. Keep to what the passages and the glossary say.")
+    tail = PROFILE_TAIL
     # Mira: glossary line with the description, a confident gender, the paragraph that names her
     assert profile_requests['Mira'] == (
         "Describe how Mira looks, for an illustrator.\nMira: a young mage\nGender: female\n"
@@ -697,3 +706,68 @@ def test_a_stop_during_the_character_step_stops_the_run_without_planning(book):
     result = runner.run_interactive_images(CONFIG, str(book), client_factory=fleet.factory, log=lambda *_a: None,
                                            stop_event=stop)
     assert result.stopped and not fleet.of('text', runner.PLAN_CONTEXT) and not fleet.of('image')
+
+
+# ---------------------------------------------------------------------------------------------
+# JSON profiles: unspecified appearance, the text the image prompts get, no picture for no looks
+# ---------------------------------------------------------------------------------------------
+
+LOOKS_REPLY = ('```json\n{"appearance": {"age": "young adult", "hair": "black, tied up neatly", "eyes": "unspecified", '
+               '"face": "pale", "build": "Unspecified.", "clothing": ["gray hoodie", "short shorts"], '
+               '"accessories": "a mask on top of her head", "other": ""}, "comment": "A sorcerer of the Seoul Branch"}\n```')
+NO_LOOKS_REPLY = ('{"appearance": {"age": "adult", "hair": "unspecified", "eyes": "unspecified", "face": "unspecified", '
+                  '"build": "unspecified", "clothing": "unspecified", "accessories": "unspecified", '
+                  '"other": "unspecified"}, "comment": "An impostor of Dr. Geum."}')
+
+
+def test_a_json_profile_is_stored_indented_and_sent_to_the_image_prompts_without_unspecified_details():
+    stored = core.normalize_profile_reply(LOOKS_REPLY)
+    assert stored.startswith('{\n  "appearance": {\n    "age": "young adult",') and '```' not in stored
+    assert core.profile_prompt_text(stored) == (
+        "Age: young adult; Hair: black, tied up neatly; Face: pale; Clothing: gray hoodie, short shorts; "
+        "Accessories: a mask on top of her head")   # the comment is not sent
+    assert not core.appearance_unspecified(stored)
+    # a prose profile (an old one, an edited one, a custom prompt's) is used as it is and never counts as no looks
+    assert core.normalize_profile_reply('  A tall mage.  ') == 'A tall mage.'
+    assert core.profile_prompt_text('A tall mage.') == 'A tall mage.'
+    assert not core.appearance_unspecified('Their hair and eyes are unspecified.')
+    assert core.parse_profile_json('{"appearance": [1]}') is None and core.parse_profile_json('{broken') is None
+
+
+def test_a_profile_with_only_an_age_gives_no_appearance():
+    assert core.appearance_unspecified(NO_LOOKS_REPLY)
+    assert core.profile_prompt_text(NO_LOOKS_REPLY) == 'Age: adult'
+    assert core.profile_state_text({'text': NO_LOOKS_REPLY, 'source': 'auto'}) == \
+        'profile: written from the chapters · no appearance given'
+    assert core.profile_state_text({'text': LOOKS_REPLY, 'source': 'edited'}) == 'profile: edited by you'
+    assert core.profile_state_text(None) == 'no profile'
+
+
+def test_generate_all_missing_draws_no_picture_of_a_character_with_no_appearance(book):
+    fleet, events = Fleet(profile_replies={'Tomas': NO_LOOKS_REPLY, 'Mira': LOOKS_REPLY}), []
+    logs = []
+    result = _build(book, fleet, on_progress=lambda name, status: events.append((name, status)), log_to=logs)
+    assert (result.profiles, result.images, result.skipped, result.failed) == (3, 2, 1, 0)
+    refs = core.load_references(str(book))
+    assert 'Tomas' not in refs['characters'] and len(refs['characters']['Mira']) == 1
+    assert core.appearance_unspecified(refs['profiles']['Tomas']['text'])
+    assert any('no reference image of Tomas' in line for line in logs)
+    art = {fleet.text(r).split('Character reference sheet of ')[1].split(':')[0]: fleet.text(r) for r in fleet.of('image')}
+    assert set(art) == {'Mira', 'Hana'}
+    assert 'Appearance: Age: young adult; Hair: black, tied up neatly;' in art['Mira'] and 'unspecified' not in art['Mira']
+    # the next Generate all missing asks for nothing: Tomas keeps his profile and still gets no picture
+    fleet.sent.clear()
+    again = _build(book, fleet)
+    assert fleet.sent == [] and (again.images, again.skipped) == (0, 3)
+    # the card's own art button names him: it draws one anyway
+    named = _build(book, fleet, names=['Tomas'], steps=('art',))
+    assert named.images == 1 and len(core.load_references(str(book))['characters']['Tomas']) == 1
+
+
+def test_with_the_setting_off_a_character_with_no_appearance_still_gets_a_picture(book):
+    fleet = Fleet(profile_replies={'Tomas': NO_LOOKS_REPLY})
+    config = dict(CONFIG, interactive_images_skip_unspecified_art=False)
+    result = _build(book, fleet, config)
+    assert (result.images, result.skipped) == (3, 0)
+    assert core.settings_from_config({}).skip_unspecified_art is True
+    assert core.settings_from_config({'interactive_images_skip_unspecified_art': 'false'}).skip_unspecified_art is False

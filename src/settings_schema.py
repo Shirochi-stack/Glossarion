@@ -1043,6 +1043,7 @@ LABEL_OVERRIDES = {
     "interactive_images_reference_custom_types": "Custom character entry types",
     "interactive_images_reference_min_chars": "Minimum letters in the name",
     "interactive_images_skip_without_glossary": "Skip chapters with no glossary",
+    "interactive_images_skip_unspecified_art": "No pictures of characters with no appearance",
     # Other Settings › Custom API Endpoints: a combo built by qt_widget_helpers.fill_endpoint_type_combo
     "openai_endpoint_type": "Endpoint Type",
 }

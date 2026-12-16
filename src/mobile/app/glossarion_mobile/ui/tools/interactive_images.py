@@ -86,7 +86,7 @@ PROMPT_FIELDS = (
 FILTER_KEYS = ("interactive_images_reference_mode", "interactive_images_reference_custom_types",
                "interactive_images_reference_min_chars", "interactive_images_reference_max_characters",
                "interactive_images_profile_max_passages", "interactive_images_reference_auto",
-               "interactive_images_skip_without_glossary")
+               "interactive_images_skip_unspecified_art", "interactive_images_skip_without_glossary")
 SKIP_KEY = "interactive_images_skip_without_glossary"
 #: "Run after each translation" (the chat Plan card's Interactive Images ON / OFF button writes it too)
 AUTO_KEY = "interactive_images_auto_after_translation"
@@ -1580,10 +1580,7 @@ class InteractiveImagesScreen(Screen):
         core = _core()
         if name in self.drafts:
             return "profile: unsaved changes"
-        profile = core.get_profile(self.refs, name)
-        if not profile:
-            return "no profile"
-        return "profile: edited by you" if profile["source"] == "edited" else "profile: written from the chapters"
+        return core.profile_state_text(core.get_profile(self.refs, name))
 
     def _thumb(self, rel: str) -> Optional[bytes]:
         full = os.path.join(_core().interactive_dir(self.folder), rel)

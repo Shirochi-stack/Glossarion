@@ -120,7 +120,9 @@ DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT = """Describe how {character_name} loo
 {gender}
 Passages from the novel that mention {character_name}:
 {passages}
-Write one short paragraph: apparent age, hair, eyes, face, build, usual clothes and accessories, and anything else that identifies them at a glance. Keep to what the passages and the glossary say."""
+Reply with only this JSON object, filled in:
+{"appearance": {"age": "", "hair": "", "eyes": "", "face": "", "build": "", "clothing": "", "accessories": "", "other": ""}, "comment": ""}
+Keep to what the passages and the glossary say. Write "unspecified" for any appearance detail they do not give. "other" is any other visible feature that identifies them at a glance; "comment" is anything else about the character."""
 
 DEFAULT_INTERACTIVE_IMAGES_REFERENCE_PROMPT = """Art style: {art_style}
 Character reference sheet of {character_name}: full body, front view, neutral pose, plain light background, no text.

@@ -132,7 +132,7 @@ def test_warning_names_the_book_and_count_and_is_asked_once(tmp_path):
 def test_profile_prompt_no_longer_asks_to_invent_looks():
     current = prompt_defaults.DEFAULT_INTERACTIVE_IMAGES_PROFILE_PROMPT
     assert 'choose details' not in current
-    assert current.endswith('Keep to what the passages and the glossary say.')
+    assert 'Keep to what the passages and the glossary say.' in current and 'Write "unspecified"' in current
 
 
 def test_a_saved_old_default_profile_prompt_is_upgraded_and_an_edited_one_kept():
@@ -141,6 +141,11 @@ def test_a_saved_old_default_profile_prompt_is_upgraded_and_an_edited_one_kept()
     assert old.endswith('choose details that fit the character.')
     assert core.upgrade_old_profile_prompt(old) == current
     assert core.upgrade_old_profile_prompt('my own') == 'my own'
+    # the one-paragraph default before the JSON one is upgraded too
+    prose = core.PROSE_DEFAULT_PROFILE_PROMPT
+    assert prose.endswith('Keep to what the passages and the glossary say.') and prose != current
+    assert core.upgrade_old_profile_prompt(prose) == current and '"appearance"' in current
+    assert core.settings_from_config({'interactive_images_profile_prompt': prose}).profile_prompt == current
     assert core.settings_from_config({'interactive_images_profile_prompt': old}).profile_prompt == current
 
 
