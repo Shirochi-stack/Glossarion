@@ -449,10 +449,22 @@ def test_thoughts_lock_rule():
     assert sr.thoughts_lock_state(0) == (False, "0", False)
     config = {"enable_thoughts": False}
     assert sr.apply_thoughts_lock(config, True) == {"ENABLE_THOUGHTS": "1"} and config["enable_thoughts"] is True
-    assert sr.thoughts_lock({}) == {"enable_thoughts": sr.LockInfo(locked=False)}   # fresh install: off
+    # fresh install: stream thinking logs is on by default (STREAMING_DEFAULT), so thoughts are locked on
+    assert sr.thoughts_lock({})["enable_thoughts"].locked
+    assert sr.thoughts_lock({"stream_thinking_logs": False}) == {"enable_thoughts": sr.LockInfo(locked=False)}
     info = sr.evaluate_locks({"stream_thinking_logs": True})["enable_thoughts"]
     assert info.locked and info.value is True and info.allowed == (True,) and "Stream thinking" in info.reason
     assert not sr.evaluate_locks({"stream_thinking_logs": "0"})["enable_thoughts"].locked
+
+
+def test_streaming_toggles_default_on():
+    # every real-time streaming toggle is on when nothing is saved (owner 2026-12-17)
+    assert sr.STREAMING_DEFAULT is True
+    assert sr.streaming_states({}) == {key: True for key in sr.STREAMING_KEYS} and sr.streaming_mode({}) == "on"
+    import settings_schema
+    assert all(settings_schema.effective_default(key) is True for key in sr.STREAMING_KEYS)
+    # a saved value still wins (no migration of existing configs)
+    assert sr.streaming_mode({key: False for key in sr.STREAMING_KEYS}) == "off"
 
 
 @pytest.mark.skipif(not HAS_QT, reason="needs PySide6 (other_settings)")

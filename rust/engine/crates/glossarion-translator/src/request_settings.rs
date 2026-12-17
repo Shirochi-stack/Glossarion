@@ -726,9 +726,9 @@ pub fn stream_logs_allowed(cfg: &ConfigStore, provider_id: &str) -> bool {
     }
     let base = provider_id.trim_end_matches(|c: char| c.is_ascii_digit());
     if FORCED_STREAM_ROUTES.contains(&base) {
-        cfg.get_bool_any(&["allow_authgpt_batch_stream_logs"], false)
+        cfg.get_bool_any(&["allow_authgpt_batch_stream_logs"], true)
     } else {
-        cfg.get_bool_any(&["allow_batch_stream_logs"], false)
+        cfg.get_bool_any(&["allow_batch_stream_logs"], true)
     }
 }
 
@@ -1190,10 +1190,14 @@ mod tests {
 
     #[test]
     fn batch_stream_logs_and_missing_finish() {
+        // both switches are on when nothing is saved (PySide6 default)
         let (_t, cfg) = cfg_with(&[]);
+        assert!(stream_logs_allowed(&cfg, "openai"));
+        assert!(stream_logs_allowed(&cfg, "authgpt2"));
+        let (_t, cfg) = cfg_with(&[("allow_batch_stream_logs", json!(false)), ("allow_authgpt_batch_stream_logs", json!(false))]);
         assert!(!stream_logs_allowed(&cfg, "openai"));
         assert!(!stream_logs_allowed(&cfg, "authgpt2"));
-        let (_t, cfg) = cfg_with(&[("allow_batch_stream_logs", json!(true))]);
+        let (_t, cfg) = cfg_with(&[("allow_batch_stream_logs", json!(true)), ("allow_authgpt_batch_stream_logs", json!(false))]);
         assert!(stream_logs_allowed(&cfg, "openai"));
         assert!(!stream_logs_allowed(&cfg, "authgem"));
         let (_t, cfg) = cfg_with(&[("allow_authgpt_batch_stream_logs", json!(true))]);

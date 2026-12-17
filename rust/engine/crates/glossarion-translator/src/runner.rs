@@ -1881,7 +1881,7 @@ impl JobEngine {
             "preflight",
             format!(
                 "⚙️ Chunk Budget: {chunk_budget} tok · Input limit: {input_limit} · Temp: {temp_str} · Max Out: {max_out_str} · Retries: {max_retries} · Context: {context_mode} · Glossary: {gloss_label} · Streaming: {} · Pending: {}/{}",
-                if self.config.get_bool_any(&["enable_streaming"], false) { "On" } else { "Off" },
+                if self.config.get_bool_any(&["enable_streaming"], true) { "On" } else { "Off" },
                 pending.len(),
                 chapters.len()
             ),

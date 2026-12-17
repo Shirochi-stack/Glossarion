@@ -1795,7 +1795,7 @@ def apply_review_streaming_env(gui) -> bool:
     stream_on = bool(getattr(
         gui,
         'enable_streaming_var',
-        gui.config.get('enable_streaming', False),
+        gui.config.get('enable_streaming', True),
     ))
     os.environ['ENABLE_STREAMING'] = '1' if stream_on else '0'
     return stream_on

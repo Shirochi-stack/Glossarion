@@ -3251,7 +3251,7 @@ def _create_response_handling_section(self, parent):
 
     # Streaming toggle
     if not hasattr(self, 'enable_streaming_var'):
-        self.enable_streaming_var = bool(self.config.get('enable_streaming', str(os.environ.get('ENABLE_STREAMING', '0')) == '1'))
+        self.enable_streaming_var = bool(self.config.get('enable_streaming', str(os.environ.get('ENABLE_STREAMING', '1')) == '1'))
     self.enable_streaming_checkbox = self._create_styled_checkbox("Enable streaming responses (OpenAI-compatible)")
     self.enable_streaming_checkbox.setToolTip(
         "<qt><p style='white-space: normal; max-width: 32em; margin: 0;'>"
@@ -3269,7 +3269,7 @@ def _create_response_handling_section(self, parent):
         self.allow_batch_stream_logs_var = bool(
             self.config.get(
                 'allow_batch_stream_logs',
-                str(os.environ.get('ALLOW_BATCH_STREAM_LOGS', '0')) == '1'
+                str(os.environ.get('ALLOW_BATCH_STREAM_LOGS', '1')) == '1'
             )
         )
     # Ensure config mirrors the loaded state so it can be saved even if dialog isn't reopened
@@ -3283,7 +3283,7 @@ def _create_response_handling_section(self, parent):
     self.allow_batch_stream_logs_checkbox.setToolTip(
         "<qt><p style='white-space: normal; max-width: 32em; margin: 0;'>"
         "Show streaming token logs even while batch translation is running. "
-        "Default is off to reduce log noise.</p></qt>"
+        "On by default; turn it off to reduce log noise.</p></qt>"
     )
     try:
         self.allow_batch_stream_logs_checkbox.setChecked(bool(self.allow_batch_stream_logs_var))
@@ -3304,7 +3304,7 @@ def _create_response_handling_section(self, parent):
         self.stream_thinking_logs_var = bool(
             self.config.get(
                 'stream_thinking_logs',
-                str(os.environ.get('STREAM_THINKING_LOGS', '0')) == '1'
+                str(os.environ.get('STREAM_THINKING_LOGS', '1')) == '1'
             )
         )
     try:
@@ -3370,7 +3370,7 @@ def _create_response_handling_section(self, parent):
         self.allow_authgpt_batch_stream_logs_var = bool(
             self.config.get(
                 'allow_authgpt_batch_stream_logs',
-                str(os.environ.get('ALLOW_AUTHGPT_BATCH_STREAM_LOGS', '0')) == '1'
+                str(os.environ.get('ALLOW_AUTHGPT_BATCH_STREAM_LOGS', '1')) == '1'
             )
         )
     try:
@@ -3385,7 +3385,7 @@ def _create_response_handling_section(self, parent):
         "AuthGPT (authgpt/), AuthGrok (authgrok/), AuthGem (authgem/), AuthCD (authcd/), "
         "AuthZA (authza/), Antigravity (antigravity/), and OcAgy (ocagy/) always stream internally. "
         "During batch translation this can flood the log. Enable this to see streaming "
-        "tokens and reasoning in the log during batch mode. Off by default.</p></qt>"
+        "tokens and reasoning in the log during batch mode. On by default.</p></qt>"
     )
     try:
         self.allow_authgpt_batch_stream_logs_checkbox.setChecked(bool(self.allow_authgpt_batch_stream_logs_var))
