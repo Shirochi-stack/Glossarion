@@ -510,7 +510,17 @@ export interface InteractiveCharacter {
   drawn_images: string[];
 }
 
+/** Pick characters: every glossary entry of any type, ticked when it gets a profile and art now. */
+export interface InteractivePick {
+  pool: Array<{ name: string; kind: string; ticked: boolean }>;
+  /** The book has a pick (Max characters is not used). */
+  picked: boolean;
+  /** The line beside the button ("Picked by you: 2 of 30 glossary entries …"). */
+  state: string;
+}
+
 export interface InteractiveReferences {
+  pick: InteractivePick;
   characters: InteractiveCharacter[];
   style: string[];
   book_images: string[];
@@ -1407,7 +1417,11 @@ export class Api {
     });
   editInteractiveReferences = (body: {
     folder: string;
-    action: "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book";
+    action:
+      | "set_profile" | "add_image" | "remove_image" | "add_character" | "remove_character" | "set_style_book"
+      | "set_pick" | "clear_pick";
+    /** set_pick: the ticked names. */
+    names?: string[];
     name?: string;
     text?: string;
     path?: string;

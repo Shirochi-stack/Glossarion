@@ -1957,10 +1957,61 @@ pub fn filtered_glossary_characters(entries: &[GEntry], s: &Settings) -> Vec<Str
     names
 }
 
-/// The characters a chapter can mention: the filter's glossary characters, then the hand-added ones.
+/// `(display name, entry type)` the Pick characters list offers (PySide6 `pick_pool`): every glossary
+/// entry of any type, in glossary order, each name once (an entry without a type is a character). A
+/// pick bypasses the entry-type and minimum-letter filters: you chose it.
+pub fn pick_pool(entries: &[GEntry]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for e in entries {
+        let name = e.display();
+        if name.is_empty() || !seen.insert(fold(&name)) {
+            continue;
+        }
+        let kind = if e.kind.trim().is_empty() { "character".to_string() } else { e.kind.trim().to_lowercase() };
+        out.push((name, kind));
+    }
+    out
+}
+
+fn pick_pool_names(entries: &[GEntry]) -> Vec<String> {
+    pick_pool(entries).into_iter().map(|(n, _)| n).collect()
+}
+
+/// The ones of `names` (glossary display names) that `picked` names, by the display name or the raw
+/// name or an alias of its entry (a pick survives a changed translated name), in the order of `names`.
+pub fn picked_among(entries: &[GEntry], names: &[String], picked: &[String]) -> Vec<String> {
+    let wanted: HashSet<String> = picked.iter().map(|n| fold(&norm_space(n))).filter(|n| !n.is_empty()).collect();
+    names
+        .iter()
+        .filter(|name| {
+            let mut spellings: HashSet<String> = HashSet::from([fold(name)]);
+            for e in character_entries(entries, name) {
+                for s in std::iter::once(&e.translated).chain(std::iter::once(&e.raw)).chain(e.aliases.iter()) {
+                    let s = norm_space(s);
+                    if !s.is_empty() {
+                        spellings.insert(fold(&s));
+                    }
+                }
+            }
+            spellings.iter().any(|s| wanted.contains(s))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The characters a chapter can mention: the filter's glossary characters, the picked entries the
+/// filter leaves out (any type), then the hand-added ones.
 pub fn selected_characters(entries: &[GEntry], s: &Settings, refs: &References) -> Vec<String> {
     let mut names = filtered_glossary_characters(entries, s);
-    let folded: HashSet<String> = names.iter().map(|n| fold(n)).collect();
+    let mut folded: HashSet<String> = names.iter().map(|n| fold(n)).collect();
+    if let Some(picked) = &refs.picked {
+        for n in picked_among(entries, &pick_pool_names(entries), picked) {
+            if folded.insert(fold(&n)) {
+                names.push(n);
+            }
+        }
+    }
     for n in hand_added_names(refs, entries) {
         if !folded.contains(&fold(&n)) {
             names.push(n);
@@ -1970,13 +2021,79 @@ pub fn selected_characters(entries: &[GEntry], s: &Settings, refs: &References) 
 }
 
 /// The characters that get a profile and a reference picture: at most
-/// `interactive_images_reference_max_characters` of them (0 = no cap).
+/// `interactive_images_reference_max_characters` of them (0 = no cap). When the book has a pick
+/// (`references.json` `picked`), only the picked glossary entries of any type, in glossary order,
+/// with no cap, then the hand-added ones.
 pub fn selected_reference_characters(entries: &[GEntry], s: &Settings, refs: &References) -> Vec<String> {
+    if let Some(picked) = &refs.picked {
+        let mut names = picked_among(entries, &pick_pool_names(entries), picked);
+        let folded: HashSet<String> = names.iter().map(|n| fold(n)).collect();
+        names.extend(hand_added_names(refs, entries).into_iter().filter(|n| !folded.contains(&fold(n))));
+        return names;
+    }
     let mut names = selected_characters(entries, s, refs);
     if s.reference_max_characters > 0 {
         names.truncate(s.reference_max_characters);
     }
     names
+}
+
+/// The glossary part of [`selected_reference_characters`] (no hand-added names): what the Pick
+/// characters list ticks when it opens.
+pub fn selected_glossary_reference_characters(entries: &[GEntry], s: &Settings, refs: &References) -> Vec<String> {
+    if let Some(picked) = &refs.picked {
+        return picked_among(entries, &pick_pool_names(entries), picked);
+    }
+    let mut names = filtered_glossary_characters(entries, s);
+    if s.reference_max_characters > 0 {
+        names.truncate(s.reference_max_characters);
+    }
+    names
+}
+
+/// `picked` names as stored: single spaces, each once (case-insensitive), in the given order.
+pub fn clean_picked_names(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for n in names {
+        let n = norm_space(n);
+        if !n.is_empty() && seen.insert(fold(&n)) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The pick to store after the Pick characters list was saved with `ticked`: those names, plus the
+/// earlier picks the list did not offer (no longer in the glossary under any spelling).
+pub fn updated_pick(entries: &[GEntry], refs: &References, ticked: &[String]) -> Vec<String> {
+    let pool = pick_pool_names(entries);
+    let mut all: Vec<String> = ticked.to_vec();
+    for n in refs.picked.iter().flatten() {
+        if picked_among(entries, &pool, std::slice::from_ref(n)).is_empty() {
+            all.push(n.clone());
+        }
+    }
+    clean_picked_names(&all)
+}
+
+/// The line beside Pick characters (PySide6 `pick_state_text`).
+pub fn pick_state_text(entries: &[GEntry], s: &Settings, refs: &References) -> String {
+    if let Some(picked) = &refs.picked {
+        let every = pick_pool_names(entries);
+        return format!(
+            "Picked by you: {} of {} glossary entries (Max characters is not used)",
+            picked_among(entries, &every, picked).len(),
+            every.len()
+        );
+    }
+    let pool = filtered_glossary_characters(entries, s);
+    let cap = s.reference_max_characters;
+    if cap > 0 && pool.len() > cap {
+        format!("None picked: the first {cap} of {} in glossary order (Max characters)", pool.len())
+    } else {
+        format!("None picked: all {}", pool.len())
+    }
 }
 
 /// How the translated text mentions `name`: its full name, the glossary's aliases, and each name
@@ -2575,6 +2692,9 @@ pub struct References {
     pub profiles: Vec<(String, Profile)>,
     pub generated: Vec<String>,
     pub style_book: Option<String>,
+    /// The glossary entries picked by hand (`picked`, PySide6 Pick characters); None = never picked
+    /// (the filter and Max characters choose). An empty list is a pick too.
+    pub picked: Option<Vec<String>>,
 }
 
 fn string_list(v: Option<&Value>) -> Vec<String> {
@@ -2627,6 +2747,7 @@ impl References {
             }
         }
         refs.style_book = data.get("style_book").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+        refs.picked = data.get("picked").filter(|v| v.is_array()).map(|v| clean_picked_names(&string_list(Some(v))));
         refs
     }
 
@@ -2648,6 +2769,9 @@ impl References {
         });
         if let Some(sb) = &self.style_book {
             out["style_book"] = json!(sb);
+        }
+        if let Some(picked) = &self.picked {
+            out["picked"] = json!(picked);
         }
         out
     }
@@ -5443,6 +5567,49 @@ mod tests {
         assert_eq!(locate_block(&blocks, 3, "").unwrap().n, 3);
         assert!(locate_block(&blocks, 1, "Completely different words").is_none());
         assert!((seq_ratio("abcd", "abcf") - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_pick_takes_any_entry_type_and_survives_a_save() {
+        let entries = vec![
+            entry("character", "Mira Valen", "미라", "female", "A knight"),
+            entry("character", "Al", "알", "male", ""),
+            entry("place", "Castle Dorn", "성", "", ""),
+            entry("", "Mana", "마나", "", ""),
+        ];
+        assert_eq!(
+            pick_pool(&entries),
+            vec![
+                ("Mira Valen".to_string(), "character".to_string()),
+                ("Al".into(), "character".into()),
+                ("Castle Dorn".into(), "place".into()),
+                ("Mana".into(), "character".into()),
+            ]
+        );
+        let s = settings(json!({"interactive_images_reference_max_characters": 1}));
+        let mut refs = References::default();
+        // no pick: the filter (characters with 3+ letters: Mira Valen, Mana) and the cap choose
+        assert_eq!(pick_state_text(&entries, &s, &refs), "None picked: the first 1 of 2 in glossary order (Max characters)");
+        assert_eq!(selected_glossary_reference_characters(&entries, &s, &refs), vec!["Mira Valen"]);
+        // picked by raw name / any type, in glossary order, no cap, past the minimum letters
+        refs.picked = Some(clean_picked_names(&["성".into(), " al ".into(), "AL".into(), "Ghost".into()]));
+        assert_eq!(refs.picked.as_deref().unwrap(), ["성", "al", "Ghost"]);
+        assert_eq!(selected_reference_characters(&entries, &s, &refs), vec!["Al", "Castle Dorn"]);
+        assert_eq!(selected_glossary_reference_characters(&entries, &s, &refs), vec!["Al", "Castle Dorn"]);
+        assert_eq!(selected_characters(&entries, &s, &refs), vec!["Mira Valen", "Mana", "Al", "Castle Dorn"]);
+        assert_eq!(pick_state_text(&entries, &s, &refs), "Picked by you: 2 of 4 glossary entries (Max characters is not used)");
+        // saving the list keeps Ghost (not in the glossary), drops what was unticked
+        assert_eq!(updated_pick(&entries, &refs, &["Mana".into()]), vec!["Mana", "Ghost"]);
+        // references.json keeps the pick (PySide6 reads the same key); no key = never picked
+        let back = {
+            let dir = tempfile::tempdir().unwrap();
+            refs.save(dir.path()).unwrap();
+            References::load(dir.path())
+        };
+        assert_eq!(back.picked, refs.picked);
+        assert!(References::default().to_json().get("picked").is_none());
+        refs.picked = Some(Vec::new());
+        assert!(selected_reference_characters(&entries, &s, &refs).is_empty());
     }
 
     #[test]
