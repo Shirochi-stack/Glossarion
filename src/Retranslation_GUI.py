@@ -127,6 +127,7 @@ from progress_core import (  # noqa: F401 -- moved in U5; re-exported for deskto
     _progress_total_label,
     progress_image_row_count,
     progress_pending_translation_count,
+    progress_qa_ignored_count,
     _qa_value_has_llm_token_issue,
     _qa_value_has_missing_image_issue,
     _restore_pending_mark_record,
@@ -13005,6 +13006,18 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         lbl_failed.setCursor(Qt.PointingHandCursor)
         stats_layout.addWidget(lbl_failed)
 
+        # QA ignored: QA failures the user ignored (pink like their rows, hidden at 0). They also
+        # count in Completed, since they are treated as completed.
+        qa_ignored = progress_qa_ignored_count(self, chapter_display_info, built)
+        lbl_qa_ignored = QLabel(f"🙈 QA ignored: {qa_ignored} | ")
+        lbl_qa_ignored.setFont(stats_font)
+        lbl_qa_ignored.setStyleSheet(f"color: {progress_status_color('qa_ignored')};")
+        lbl_qa_ignored.setCursor(Qt.PointingHandCursor)
+        lbl_qa_ignored.setToolTip("QA failures marked as ignored. They also count as Completed.")
+        stats_layout.addWidget(lbl_qa_ignored)
+        if qa_ignored == 0:
+            lbl_qa_ignored.setVisible(False)
+
         # Skipped includes chapters without images in EPUB Image output.
         lbl_skipped = QLabel(f"⏭️ Skipped: {skipped}")
         lbl_skipped.setFont(stats_font)
@@ -13089,7 +13102,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
         lbl_pending_translation.mousePressEvent = _make_cycle_handler(('pending_translation',))
         lbl_missing.mousePressEvent     = _make_cycle_handler(('not_translated', 'not_refined', 'no_tts'))
         lbl_failed.mousePressEvent      = _make_cycle_handler(('failed', 'qa_failed', 'refine_failed'))
-        lbl_skipped.mousePressEvent     = _make_cycle_handler(('skipped',))
+        lbl_qa_ignored.mousePressEvent  = _make_cycle_handler(('qa_ignored',))
+        lbl_skipped.mousePressEvent    = _make_cycle_handler(('skipped',))
         
         # Large progress lists are populated after result setup so the dialog can paint first.
         
@@ -15814,6 +15828,8 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                             labels['missing'] = child
                         elif text.startswith('❌ Failed:') or text.startswith('💀 Refine Failed:'):
                             labels['failed'] = child
+                        elif text.startswith('🙈 QA ignored:'):
+                            labels['qa_ignored'] = child
                         elif text.startswith('⏭️ Skipped:'):
                             labels['skipped'] = child
                     
@@ -15833,6 +15849,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             _rows = data.get('chapter_display_info', [])
             image_rows = progress_image_row_count(_rows)
             pending_translation = progress_pending_translation_count(self, _rows, data) if image_rows else 0
+            qa_ignored = progress_qa_ignored_count(self, _rows, data)
             stats_fingerprint = (
                 total_chapters,
                 chunk_count,
@@ -15846,6 +15863,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 mode,
                 image_rows,
                 pending_translation,
+                qa_ignored,
             )
             if stats_fingerprint == data.get('_stats_fingerprint'):
                 return
@@ -15883,6 +15901,9 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             if 'failed' in stats_labels:
                 stats_labels['failed'].setText(f"{failed_icon} {failed_label}: {failed} | ")
                 stats_labels['failed'].setStyleSheet(f"color: {failed_color};")
+            if 'qa_ignored' in stats_labels:
+                stats_labels['qa_ignored'].setText(f"🙈 QA ignored: {qa_ignored} | ")
+                stats_labels['qa_ignored'].setVisible(qa_ignored > 0)
             if 'skipped' in stats_labels:
                 stats_labels['skipped'].setText(f"⏭️ Skipped: {skipped}")
                 stats_labels['skipped'].setVisible(skipped > 0)

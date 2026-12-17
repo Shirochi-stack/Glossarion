@@ -135,6 +135,11 @@ def test_statistics_count_an_ignored_failure_as_completed():
     assert (total, completed, failed) == (3, 2, 1)
     initial = owner._progress_initial_statistics({}, rows, [], data={"prog": {}})
     assert (initial[2], initial[7]) == (2, 1)
+    # the pink "QA ignored" legend item: its own count, still inside Completed
+    assert pc.STATUS_GROUPS["qa_ignored"] == ("qa_ignored",)
+    assert pc.progress_qa_ignored_count(owner, rows, {"prog": {}}) == 1
+    summary = pc.compute_stats(owner, {"chapter_display_info": rows, "prog": {}})
+    assert (summary.completed, summary.qa_ignored, summary.failed) == (2, 1, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -285,3 +290,50 @@ def test_qa_scan_keeps_the_ignore_while_failing_and_clears_it_when_passing(tmp_p
     update_new_format_progress(prog, [], resolved, lambda _m: None, str(tmp_path))
     entry = prog["chapters"]["1"]
     assert entry["status"] == "completed" and "qa_ignored" not in entry
+
+
+# ---------------------------------------------------------------------------
+# PySide6 Progress Manager: the pink "QA ignored" legend item
+# ---------------------------------------------------------------------------
+
+
+def test_pyside6_legend_shows_and_cycles_the_ignored_rows(tmp_path):
+    pytest.importorskip("PySide6")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from parity import progress_legacy as pl
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+
+    source, _out, config = pl.epub_workspace(tmp_path)
+    module = pl.current_rg()
+    host = pl.make_host(module, dict(config))
+    data = pl.open_progress_manager(host, source)
+    container, dialog = data["container"], data["dialog"]
+    try:
+        def legend():
+            return next(label for label in container.findChildren(QLabel)
+                        if label.text().startswith("🙈 QA ignored:"))
+
+        completed = next(label for label in container.findChildren(QLabel)
+                         if label.text().startswith("✅ Completed:"))
+        before = completed.text()
+        assert not legend().isVisibleTo(container)  # hidden at 0, like Merged / Pending
+
+        assert pl.context_action(module, data, "🙈 Ignore QA failure", lambda info: info.get("num") == 2)
+        pl.pump(until=lambda: legend().isVisibleTo(container), timeout=5.0)
+        assert legend().text() == "🙈 QA ignored: 1 | "
+        assert "#f9a8d4" in legend().styleSheet()
+        # still counted as Completed (one more than before)
+        assert completed.text() == before.replace(before.split(": ")[1].split(" ")[0],
+                                                  str(int(before.split(": ")[1].split(" ")[0]) + 1))
+
+        listbox = data["listbox"]
+        listbox.setCurrentRow(0)
+        legend().mousePressEvent(None)  # clicking the legend item jumps to the next ignored row
+        assert listbox.currentItem().data(Qt.UserRole + 2) == "qa_ignored"
+    finally:
+        pl.stop_live_refresh(data)
+        dialog.hide()
+        dialog.deleteLater()
+        host.deleteLater()
+        pl.pump(20, timeout=0.1)

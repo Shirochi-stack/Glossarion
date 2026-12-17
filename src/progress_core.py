@@ -149,6 +149,14 @@ def progress_pending_translation_count(owner, rows, data=None):
     )
 
 
+def progress_qa_ignored_count(owner, rows, data=None):
+    """Rows whose QA failure is ignored (the pink 'QA ignored' legend; they also count as Completed)."""
+    return sum(
+        1 for info in rows or []
+        if isinstance(info, dict) and owner._progress_display_status(info, data) == 'qa_ignored'
+    )
+
+
 def _sync_parent_chunk_qa_summary(prog, parent_key, chunk_key, output_dir=None):
     """Mirror aggregate child QA state without failing the parent chapter."""
     if not isinstance(prog, dict):
@@ -1054,6 +1062,8 @@ STATUS_GROUPS = {
     'pending_translation': ('pending_translation',),
     'missing': ('not_translated', 'not_refined', 'no_tts'),
     'failed': ('failed', 'qa_failed', 'refine_failed'),
+    # ignored QA failures: also inside 'completed' (they count as done); their own legend item and filter
+    'qa_ignored': ('qa_ignored',),
     'skipped': ('skipped',),
 }
 
@@ -6765,6 +6775,8 @@ class ProgressStats:
     #: image rows of an image-only ZIP book, and those OCR'd but not translated yet
     images: int = 0
     pending_translation: int = 0
+    #: QA-failed rows the user ignored (already inside ``completed``)
+    qa_ignored: int = 0
 
     @property
     def done_fraction(self):
@@ -6798,6 +6810,7 @@ def compute_stats(owner, data):
         failed_color=failed_color,
         images=images,
         pending_translation=progress_pending_translation_count(owner, rows, data) if images else 0,
+        qa_ignored=progress_qa_ignored_count(owner, rows, data),
     )
 
 

@@ -106,13 +106,14 @@ __all__ = [
 #: The Chapters / At a glance text when a book has neither an output workspace nor a raw source to open one.
 NO_WORKSPACE = "This book has no output workspace yet"
 
-PM_GROUP_ORDER = ("completed", "merged", "in_progress", "pending", "missing", "failed", "skipped")
+PM_GROUP_ORDER = ("completed", "merged", "in_progress", "pending", "missing", "failed", "qa_ignored", "skipped")
 #: Chips shown even at 0 (UI_SPEC §3.7: Completed and the missing/failed groups).
 _PINNED_GROUPS = ("completed", "missing", "failed")
 _DEFAULT_GROUPS = {
     "completed": ("completed", "qa_ignored"), "merged": ("merged",), "in_progress": ("in_progress",),
     "pending": ("pending",),
     "missing": ("not_translated", "not_refined", "no_tts"), "failed": ("failed", "qa_failed", "refine_failed"),
+    "qa_ignored": ("qa_ignored",),  # also inside "completed"; its own pink chip (hidden at 0)
     "skipped": ("skipped",),
 }
 
@@ -539,6 +540,7 @@ def _chips(stats: Any, groups: Mapping[str, tuple]) -> tuple:
         "missing": (missing_emoji, missing_text, count("missing"),
                     {"refinement": "not_refined", "audio": "no_tts"}.get(mode, "not_translated")),
         "failed": (failed_icon, failed_label, count("failed"), "refine_failed" if mode == "refinement" else "failed"),
+        "qa_ignored": ("\U0001f648", "QA ignored", count("qa_ignored"), "qa_ignored"),
         "skipped": ("⏭️", "Skipped", count("skipped"), "skipped"),
     }
     return tuple(StatChip(group, *spec[group], pinned=group in _PINNED_GROUPS)
