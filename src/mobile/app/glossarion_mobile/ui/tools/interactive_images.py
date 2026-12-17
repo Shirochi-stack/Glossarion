@@ -1533,23 +1533,23 @@ class InteractiveImagesScreen(Screen):
         self.ctx.push(self.pick_button, self.unpick_button, self.pick_note)
 
     def open_pick(self) -> Any:
-        """☑ Pick characters…: the shared checklist sheet (the entry-type picker's) with every glossary character
-        the entry types and minimum letters allow, ticked when it gets a profile and art now."""
+        """☑ Pick characters…: the shared checklist sheet (the entry-type picker's, with a search box and an
+        entry-type dropdown) with every glossary entry of any type, ticked when it gets a profile and art now."""
         if not self._need_book():
             return None
         from glossarion_mobile.ui.settings.editors import ChecklistEditor
 
         core = _core()
         settings = self.character_settings()
-        pool = core.filtered_glossary_characters(self.glossary_entries, settings)
+        pool = core.pick_pool(self.glossary_entries)
         current = core.selected_reference_characters(self.glossary_entries, settings, self.refs, hand_added=False)
         self.pick_editor = ChecklistEditor(
-            self.ctx, title="Pick characters", options=pool, checked=current, select_buttons=True,
-            key_prefix="ix-pick", on_save=self.save_pick,
-            prompt=(f"Tick the glossary characters that get a profile and a reference picture in this book "
-                    f"({len(pool)} listed: the entry types and minimum letters choose them)."),
-            empty_text="No glossary characters: with a glossary in use, widen the entry types or lower the minimum "
-                       "letters.",
+            self.ctx, title="Pick characters", options=[name for name, _kind in pool], checked=current,
+            select_buttons=True, key_prefix="ix-pick", on_save=self.save_pick,
+            search="Search names…", kinds=dict(pool),
+            prompt=(f"Tick the glossary entries that get a profile and a reference picture in this book "
+                    f"({len(pool)} entries of every type)."),
+            empty_text="No glossary entries: this book has no glossary in use.",
             note="Characters added with + Character are always included. Unticking a character keeps the profile "
                  "and pictures it already has.")
         return self.pick_editor.show()

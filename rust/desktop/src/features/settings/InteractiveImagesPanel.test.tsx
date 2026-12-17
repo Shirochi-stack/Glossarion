@@ -6,6 +6,15 @@ import { useWorkspace } from "../../state/workspace";
 import { InteractiveImagesPanel, promptIsCustom } from "./InteractiveImagesPanel";
 
 const refs: InteractiveReferences = {
+  pick: {
+    pool: [
+      { name: "Mira", kind: "character", ticked: true },
+      { name: "Kael", kind: "character", ticked: false },
+      { name: "Castle Dorn", kind: "place", ticked: false },
+    ],
+    picked: false,
+    state: "None picked: all 2",
+  },
   characters: [
     { name: "Mira", profile: "Silver hair.", profile_source: "generated", profile_updated: "2026-12-01", user_images: ["references/mira_1.png"], drawn_images: [] },
   ],
@@ -103,5 +112,49 @@ describe("InteractiveImagesPanel", () => {
     expect(useSettings.getState().config.interactive_images_planner_prompt).toBe("Custom");
     fireEvent.click(screen.getByRole("button", { name: "Reset" }));
     expect(useSettings.getState().config.interactive_images_planner_prompt).toBe("Pick {images_per_chapter}");
+  });
+
+  it("picks characters of any entry type with a search box and a type dropdown", async () => {
+    const api = makeApi();
+    api.editInteractiveReferences.mockImplementation(async () => ({
+      ...refs,
+      pick: { ...refs.pick, picked: true, state: "Picked by you: 2 of 3 glossary entries (Max characters is not used)" },
+    }));
+    useSettings.setState({ api: api as unknown as Api });
+    useWorkspace.setState({ activeBookPath: "/books/a.epub" });
+    render(<InteractiveImagesPanel />);
+
+    expect((await screen.findByTestId("pick-state")).textContent).toBe("None picked: all 2");
+    expect(screen.queryByRole("button", { name: "↺ Use Max characters again" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "☑ Pick characters…" }));
+    const box = (name: string) => screen.queryByRole("checkbox", { name }) as HTMLInputElement | null;
+    expect(box("Mira")?.checked).toBe(true);
+    expect(box("Castle Dorn place")).not.toBeNull();
+
+    // the search narrows the list; Select all ticks only what is shown
+    fireEvent.change(screen.getByLabelText("Search names"), { target: { value: "ka" } });
+    expect(box("Mira")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect(box("Kael")?.checked).toBe(true);
+    fireEvent.change(screen.getByLabelText("Search names"), { target: { value: "zzz" } });
+    expect(screen.getByText("No matches")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Search names"), { target: { value: "" } });
+
+    // the type dropdown: All types, then each type with its count
+    fireEvent.click(screen.getByRole("button", { name: "Entry type" }));
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["All types (3)", "Character (2)", "Place (1)"]);
+    fireEvent.click(screen.getByRole("option", { name: "Place (1)" }));
+    expect(box("Mira")).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Castle Dorn" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "💾 Save" }));
+    await waitFor(() =>
+      expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "set_pick", names: ["Mira", "Kael", "Castle Dorn"] }),
+    );
+    await waitFor(() => expect(screen.getByTestId("pick-state").textContent).toContain("Picked by you"));
+    fireEvent.click(screen.getByRole("button", { name: "↺ Use Max characters again" }));
+    await waitFor(() =>
+      expect(api.editInteractiveReferences).toHaveBeenCalledWith({ folder: "/books/a.epub", action: "clear_pick" }),
+    );
   });
 });

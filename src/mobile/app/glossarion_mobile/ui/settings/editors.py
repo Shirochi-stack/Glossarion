@@ -701,13 +701,17 @@ class ChecklistEditor(FullScreenEditor):
     """A checkbox per option, saved as the list of ticked options (in ``options`` order): the entry-type picker
     below and Interactive Images' Pick characters. ``label(option)`` is a box's text; ``select_buttons`` adds
     Select all / Select none under the prompt; ``empty_text`` is shown when there is nothing to tick; ``note`` is a
-    hint under the list. Each box's key is ``f"{key_prefix}-{option}"``."""
+    hint under the list. Each box's key is ``f"{key_prefix}-{option}"``. ``search``: a search box with that hint
+    (it matches a box's text); ``kinds``: ``{option: kind}``, adds a type dropdown ("All types", then each kind with
+    its count). Both stay above the list (desktop ``build_checklist_dialog``); only the matching boxes are shown, and
+    Select all / Select none change only those."""
 
     def __init__(self, ctx: Any, *, title: str, options: Sequence[str], checked: Sequence[str] = (),
                  on_save: Optional[SaveHandler] = None, subtitle: Optional[str] = None, prompt: str = "",
                  label: Optional[Callable[[str], str]] = None, empty_text: str = "", note: str = "",
                  select_buttons: bool = False, key_prefix: str = "check",
-                 on_saved: Optional[Callable[[Any], Any]] = None) -> None:
+                 on_saved: Optional[Callable[[Any], Any]] = None, search: str = "",
+                 kinds: Optional[dict] = None) -> None:
         self.options = [str(o) for o in options]
         ticked = set(checked or ())
         self.checked = {name: name in ticked for name in self.options}
@@ -717,21 +721,49 @@ class ChecklistEditor(FullScreenEditor):
         self.note = note
         self.select_buttons = select_buttons
         self.key_prefix = key_prefix
+        self.search_hint = search
+        self.kinds = {str(k): str(v) for k, v in (kinds or {}).items()}
+        self.search_field: Optional[ft.TextField] = None
+        self.kind_dropdown: Optional[ft.Dropdown] = None
+        self.no_match: Optional[ft.Text] = None
         self.boxes: dict = {}
         super().__init__(ctx, title=title, subtitle=subtitle, on_save=on_save, on_saved=on_saved)
 
     def build_body(self) -> ft.Control:
+        header: list = []
         controls: list = []
         if self.prompt:
-            controls.append(ft.Text(self.prompt, theme_style=ft.TextThemeStyle.BODY_SMALL,
-                                    color=ft.Colors.ON_SURFACE_VARIANT))
+            header.append(ft.Text(self.prompt, theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                  color=ft.Colors.ON_SURFACE_VARIANT))
+        filters: list = []
+        if self.search_hint and self.options:
+            self.search_field = ft.TextField(hint_text=self.search_hint, prefix_icon=ft.Icons.SEARCH, dense=True,
+                                             expand=True, on_change=lambda e: self.apply_filter(),
+                                             key=f"{self.key_prefix}-search")
+            filters.append(self.search_field)
+        if self.kinds and self.options:
+            counts: dict = {}
+            for kind in self.kinds.values():
+                counts[kind] = counts.get(kind, 0) + 1
+            self.kind_dropdown = ft.Dropdown(
+                value="", dense=True, width=170, key=f"{self.key_prefix}-kind",
+                options=[ft.DropdownOption(key="", text=f"All types ({len(self.kinds)})")]
+                + [ft.DropdownOption(key=kind, text=f"{kind.capitalize()} ({count})") for kind, count in counts.items()],
+                on_select=lambda e: self.apply_filter())
+            filters.append(self.kind_dropdown)
+        if filters:
+            header.append(ft.Row(filters, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER))
         if self.select_buttons and self.options:
-            controls.append(ft.Row([
+            header.append(ft.Row([
                 ft.TextButton(content="Select all", on_click=lambda e: self.set_all(True),
                               key=f"{self.key_prefix}-all"),
                 ft.TextButton(content="Select none", on_click=lambda e: self.set_all(False),
                               key=f"{self.key_prefix}-none"),
             ], spacing=4, wrap=True))
+        if filters:
+            self.no_match = ft.Text("No matches", theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                    color=ft.Colors.ON_SURFACE_VARIANT, visible=False, key=f"{self.key_prefix}-none-found")
+            controls.append(self.no_match)
         for name in self.options:
             box = ft.Checkbox(label=self.label(name), value=self.checked.get(name, False),
                               key=f"{self.key_prefix}-{name}")
@@ -742,13 +774,32 @@ class ChecklistEditor(FullScreenEditor):
         if self.note:
             controls.append(ft.Text(self.note, theme_style=ft.TextThemeStyle.BODY_SMALL,
                                     color=ft.Colors.ON_SURFACE_VARIANT))
-        return ft.ListView(controls=controls, expand=True, spacing=2)
+        if not filters:
+            return ft.ListView(controls=header + controls, expand=True, spacing=2)
+        # the search and type dropdown stay put while the list scrolls
+        return ft.Column([*header, ft.ListView(controls=controls, expand=True, spacing=2)], expand=True, spacing=4)
+
+    def apply_filter(self) -> None:
+        """Show only the boxes that match the search text and the chosen type."""
+        query = (self.search_field.value or "").strip().casefold() if self.search_field is not None else ""
+        kind = (self.kind_dropdown.value or "") if self.kind_dropdown is not None else ""
+        shown = 0
+        for name, box in self.boxes.items():
+            box.visible = ((not kind or self.kinds.get(name) == kind)
+                           and (not query or query in str(box.label or "").casefold()))
+            shown += bool(box.visible)
+        changed = list(self.boxes.values())
+        if self.no_match is not None:
+            self.no_match.visible = bool(self.boxes) and not shown
+            changed.append(self.no_match)
+        self.ctx.push(*changed)
 
     def set_all(self, value: bool) -> None:
-        """Select all / Select none."""
-        for box in self.boxes.values():
+        """Select all / Select none (with a search or type chosen, only the boxes shown)."""
+        shown = [box for box in self.boxes.values() if box.visible is not False]
+        for box in shown:
             box.value = value
-        self.ctx.push(*self.boxes.values())
+        self.ctx.push(*shown)
 
     def collect(self) -> Any:
         return [name for name in self.options if self.boxes.get(name) is not None and self.boxes[name].value]

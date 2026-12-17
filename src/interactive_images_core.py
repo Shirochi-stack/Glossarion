@@ -2953,13 +2953,38 @@ def filtered_glossary_characters(entries, source):
     return names
 
 
+def pick_pool(entries):
+    """``[(display name, entry type)]`` the Pick characters list offers: every glossary entry of any type, in
+    glossary order, each name once (an entry without a type is a character). A pick bypasses the entry-type and
+    minimum-letter filters: you chose it."""
+    out, seen = [], set()
+    for entry in entries or ():
+        name = _norm_space(entry.get('translated_name') or entry.get('raw_name'))
+        if not name or name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        out.append((name, str(entry.get('type', '') or '').strip().lower() or 'character'))
+    return out
+
+
+def pick_pool_names(entries):
+    """The display names of :func:`pick_pool`."""
+    return [name for name, _kind in pick_pool(entries)]
+
+
 def selected_characters(entries, source, refs=None):
     """The characters a chapter can mention for Auto / Skip chapters with no glossary: the filter's glossary
-    characters (:func:`filtered_glossary_characters`), then the hand-added ones (:func:`hand_added_names`; they
-    bypass the entry-type and minimum-letter filters). No cap."""
+    characters (:func:`filtered_glossary_characters`), the picked entries the filter leaves out (any type), then the
+    hand-added ones (:func:`hand_added_names`; they bypass the entry-type and minimum-letter filters). No cap."""
     names = filtered_glossary_characters(entries, source)
     if refs:
         folded = {name.casefold() for name in names}
+        picked = picked_characters(refs)
+        if picked is not None:
+            extra = [name for name in picked_among(entries, pick_pool_names(entries), picked)
+                     if name.casefold() not in folded]
+            names += extra
+            folded.update(name.casefold() for name in extra)
         names += [name for name in hand_added_names(refs, entries) if name.casefold() not in folded]
     return names
 
@@ -2970,15 +2995,16 @@ def selected_reference_characters(entries, source, refs=None, *, hand_added=True
     ``refs`` and ``hand_added`` -- the characters added by hand (they bypass the filter), at most
     ``interactive_images_reference_max_characters`` of them together (0 = no cap).
 
-    When the book has characters picked by hand (``refs``, :func:`picked_characters`) only the picked ones of the
-    filter's glossary characters are taken, with no cap (you chose them), then the hand-added ones."""
+    When the book has characters picked by hand (``refs``, :func:`picked_characters`) only the picked glossary
+    entries are taken -- of any entry type, in glossary order, with no cap (you chose them) -- then the hand-added
+    ones."""
     settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
     picked = picked_characters(refs)
     if picked is None:
         names = selected_characters(entries, settings, refs if hand_added else None)
         cap = settings.reference_max_characters
         return names[:cap] if cap > 0 else names
-    names = picked_among(entries, filtered_glossary_characters(entries, settings), picked)
+    names = picked_among(entries, pick_pool_names(entries), picked)
     if hand_added:
         folded = {name.casefold() for name in names}
         names += [name for name in hand_added_names(refs, entries) if name.casefold() not in folded]
@@ -3007,7 +3033,7 @@ def reference_card_rows(entries, source, refs, selected):
     settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
     refs = refs or {}
     known = set(glossary_name_map(entries).values())
-    pool = ({name.casefold() for name in filtered_glossary_characters(entries, settings)}
+    pool = ({name.casefold() for name in pick_pool_names(entries)}
             if picked_characters(refs) is not None else set())
     rows = [(name, '') for name in selected]
     chosen = {name.casefold() for name in selected}
@@ -3022,22 +3048,23 @@ def reference_card_rows(entries, source, refs, selected):
 
 def updated_pick(entries, source, refs, ticked):
     """The pick to store after the Pick characters list was saved with ``ticked``: those names, plus the earlier
-    picks the list did not show (outside the entry types / minimum letters now), so narrowing the filter for a
-    while does not lose them."""
-    settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
-    pool = filtered_glossary_characters(entries, settings)
+    picks the list did not offer (no longer in the glossary under any spelling), so a glossary edit for a while
+    does not lose them."""
+    pool = pick_pool_names(entries)
     kept = [name for name in picked_characters(refs) or () if not picked_among(entries, pool, [name])]
     return clean_picked_names([*ticked, *kept])
 
 
 def pick_state_text(entries, source, refs):
-    """The line beside Pick characters: how many of the filter's glossary characters get a profile and art, and
-    whether you picked them or the cap did."""
+    """The line beside Pick characters: how many glossary entries get a profile and art, and whether you picked
+    them (out of every glossary entry) or the filter and cap did (out of the filter's characters)."""
     settings = source if isinstance(source, InteractiveImagesSettings) else settings_from_config(source)
-    pool = filtered_glossary_characters(entries, settings)
     picked = picked_characters(refs)
     if picked is not None:
-        return f"Picked by you: {len(picked_among(entries, pool, picked))} of {len(pool)} (Max characters is not used)"
+        every = pick_pool_names(entries)
+        return (f"Picked by you: {len(picked_among(entries, every, picked))} of {len(every)} glossary entries "
+                f"(Max characters is not used)")
+    pool = filtered_glossary_characters(entries, settings)
     cap = settings.reference_max_characters
     if cap > 0 and len(pool) > cap:
         return f"None picked: the first {cap} of {len(pool)} in glossary order (Max characters)"

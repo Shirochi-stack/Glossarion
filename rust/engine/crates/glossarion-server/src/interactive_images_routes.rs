@@ -95,7 +95,22 @@ fn safe_rel(rel: &str) -> Option<PathBuf> {
     Some(p.to_path_buf())
 }
 
-fn references_json(out: &Path, source: &Path, refs: &ii::References, cfg: &Map<String, Value>) -> Value {
+/// The book's glossary rows as the run sees them (same-character links folded in).
+fn book_entries(st: &AppState, folder: &str, out: &Path, cfg: &Map<String, Value>) -> Vec<ii::GEntry> {
+    let Some(book) = st.db.get_book(folder).ok().flatten() else {
+        return Vec::new();
+    };
+    let entries: Vec<ii::GEntry> = st.glossary.list(&book.id).unwrap_or_default().iter().map(ii::GEntry::from_term).collect();
+    ii::merge_linked_entries(entries, ii::load_relations_tracker(cfg, out).as_ref())
+}
+
+fn references_json(
+    out: &Path,
+    source: &Path,
+    refs: &ii::References,
+    cfg: &Map<String, Value>,
+    entries: &[ii::GEntry],
+) -> Value {
     let characters: Vec<Value> = refs
         .characters
         .iter()
@@ -126,7 +141,22 @@ fn references_json(out: &Path, source: &Path, refs: &ii::References, cfg: &Map<S
     let style_book = ii::book_style_image(out, refs, Some(source))
         .map(|p| p.strip_prefix(out).unwrap_or(p.as_path()).to_string_lossy().replace('\\', "/"));
     let s = ii::Settings::from_map(cfg);
+    // Pick characters (PySide6 / Flet): every glossary entry of any type, ticked when it gets a
+    // profile and art now (the pick, or the filter and Max characters)
+    let ticked: Vec<String> = ii::selected_glossary_reference_characters(entries, &s, refs);
+    let pool: Vec<Value> = ii::pick_pool(entries)
+        .into_iter()
+        .map(|(name, kind)| {
+            let checked = ticked.iter().any(|t| t == &name);
+            json!({"name": name, "kind": kind, "ticked": checked})
+        })
+        .collect();
     json!({
+        "pick": {
+            "pool": pool,
+            "picked": refs.picked.is_some(),
+            "state": ii::pick_state_text(entries, &s, refs),
+        },
         "characters": characters,
         "style": refs.style,
         "book_images": books,
@@ -148,7 +178,8 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
         let (out, source) = book_output(&st2, &folder)?;
         let refs = ii::References::load(&out);
         let cfg = st2.config.get_all().unwrap_or_default();
-        Ok(references_json(&out, &source, &refs, &cfg))
+        let entries = book_entries(&st2, &folder, &out, &cfg);
+        Ok(references_json(&out, &source, &refs, &cfg, &entries))
     })
     .await;
     match res {
@@ -159,7 +190,7 @@ async fn references_route(State(st): State<AppState>, headers: HeaderMap, Json(b
 }
 
 /// One edit of `references.json` (`action`: set_profile, add_image, remove_image, add_character,
-/// remove_character, set_style_book). Answers with the references after the edit.
+/// remove_character, set_style_book, set_pick, clear_pick). Answers with the references after the edit.
 async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !st.authorized(&headers, None) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
@@ -169,6 +200,8 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
         let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let (out, source) = book_output(&st2, &text("folder"))?;
         let mut refs = ii::References::load(&out);
+        let cfg = st2.config.get_all().unwrap_or_default();
+        let entries = book_entries(&st2, &text("folder"), &out, &cfg);
         let name = text("name");
         let character = (!name.trim().is_empty()).then(|| name.trim().to_string());
         match text("action").as_str() {
@@ -204,11 +237,20 @@ async fn references_edit_route(State(st): State<AppState>, headers: HeaderMap, J
                 }
                 ii::set_book_style_image(&out, &mut refs, &full);
             }
+            "set_pick" => {
+                // the Pick characters list saved: the ticked names, plus earlier picks no longer in the glossary
+                let ticked: Vec<String> = body
+                    .get("names")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                    .unwrap_or_default();
+                refs.picked = Some(ii::updated_pick(&entries, &refs, &ticked));
+            }
+            "clear_pick" => refs.picked = None,
             other => return Err(format!("Unknown action '{other}'")),
         }
         refs.save(&out).map_err(|e| e.to_string())?;
-        let cfg = st2.config.get_all().unwrap_or_default();
-        Ok(references_json(&out, &source, &refs, &cfg))
+        Ok(references_json(&out, &source, &refs, &cfg, &entries))
     })
     .await;
     match res {

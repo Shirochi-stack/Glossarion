@@ -436,13 +436,18 @@ def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types,
         return None
 
 
-def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, select_buttons=False, note=None):
+def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, select_buttons=False, note=None,
+                           search=None, kinds=None):
     """The checkbox dialog of :func:`open_glossary_entry_types_dialog` (also Interactive Images' Pick characters):
     ``prompt``, one styled checkbox per ``(value, label)`` or ``(value, label, tooltip)`` of ``items`` (ticked when
     the value is in ``checked``), optionally Select all / Select none, and Save / Cancel. ``note``: a grey line under
-    the list. Not shown: ``dlg.exec()`` it; after Save ``dlg.selected`` is the ticked values (in ``items`` order),
+    the list. ``search``: a search box with that placeholder above the list (it matches a box's label or tooltip).
+    ``kinds``: ``{value: kind}``, adds a dropdown ("All types", then each kind with its count) beside the search.
+    With either, only the boxes that match stay shown, and Select all / Select none change only those. Not shown:
+    ``dlg.exec()`` it; after Save ``dlg.selected`` is the ticked values (in ``items`` order, hidden ones included),
     else None. ``dlg.checkboxes`` maps each value to its checkbox."""
-    from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QWidget
+    from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QWidget,
+                                   QLineEdit, QComboBox)
 
     dlg = QDialog(parent)
     dlg.setWindowTitle(title)
@@ -451,6 +456,26 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     prompt_label = QLabel(prompt)
     prompt_label.setWordWrap(True)
     dlg_layout.addWidget(prompt_label)
+    dlg.search = dlg.kind_combo = None
+    if search or kinds:
+        filter_row = QHBoxLayout()
+        if search:
+            dlg.search = QLineEdit()
+            dlg.search.setPlaceholderText(search)
+            dlg.search.setClearButtonEnabled(True)
+            filter_row.addWidget(dlg.search, 1)
+        if kinds:
+            from qt_widget_helpers import style_combo
+            counts = {}
+            for kind in kinds.values():
+                counts[kind] = counts.get(kind, 0) + 1
+            dlg.kind_combo = QComboBox()
+            dlg.kind_combo.addItem(f"All types ({len(kinds)})", None)
+            for kind, count in counts.items():
+                dlg.kind_combo.addItem(f"{kind.capitalize()} ({count})", kind)
+            style_combo(dlg.kind_combo)
+            filter_row.addWidget(dlg.kind_combo)
+        dlg_layout.addLayout(filter_row)
 
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
@@ -469,6 +494,26 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
     scroll_layout.addStretch()
     scroll.setWidget(scroll_widget)
     dlg_layout.addWidget(scroll)
+    if dlg.search is not None or dlg.kind_combo is not None:
+        no_match = QLabel("No matches")
+        no_match.setStyleSheet("color: gray;")
+        no_match.hide()
+        scroll_layout.insertWidget(0, no_match)
+
+        def _filter(*_args):
+            query = dlg.search.text().strip().casefold() if dlg.search is not None else ''
+            kind = dlg.kind_combo.currentData() if dlg.kind_combo is not None else None
+            shown = 0
+            for value, cb in dlg.checkboxes.items():
+                match = ((kind is None or kinds.get(value) == kind)
+                         and (not query or query in cb.text().casefold() or query in cb.toolTip().casefold()))
+                cb.setVisible(match)
+                shown += match
+            no_match.setVisible(bool(dlg.checkboxes) and not shown)
+        if dlg.search is not None:
+            dlg.search.textChanged.connect(_filter)
+        if dlg.kind_combo is not None:
+            dlg.kind_combo.currentIndexChanged.connect(_filter)
     if note:
         note_label = QLabel(note)
         note_label.setWordWrap(True)
@@ -481,7 +526,9 @@ def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, se
         for text, state in (("Select all", True), ("Select none", False)):
             button = QPushButton(text)
             button.setStyleSheet("background-color: #3a5f8a; color: white; padding: 4px 10px; border-radius: 3px;")
-            button.clicked.connect(lambda _c=False, s=state: [cb.setChecked(s) for cb in dlg.checkboxes.values()])
+            # with a search or type chosen, only the boxes it shows change
+            button.clicked.connect(lambda _c=False, s=state: [cb.setChecked(s) for cb in dlg.checkboxes.values()
+                                                              if not cb.isHidden()])
             btn_row.addWidget(button)
             buttons.append(button)
         dlg.select_all_btn, dlg.select_none_btn = buttons

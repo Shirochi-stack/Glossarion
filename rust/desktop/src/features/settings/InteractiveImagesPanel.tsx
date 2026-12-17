@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { ImagePlus, RotateCcw, Trash2, X } from "lucide-react";
+import { ImagePlus, RotateCcw, Search, Trash2, X } from "lucide-react";
+import { Modal } from "../../components/Modal";
 import { SelectDropdown, Toggle } from "../../components/controls";
-import type { Api, InteractivePrompt, InteractiveReferences, InteractiveStyles } from "../../lib/api";
+import type { Api, InteractivePick, InteractivePrompt, InteractiveReferences, InteractiveStyles } from "../../lib/api";
 import { isTauri, pickPaths } from "../../lib/platform";
 import { useSettings } from "../../state/settings";
 import { useWorkspace } from "../../state/workspace";
@@ -143,6 +144,80 @@ export function InteractiveStylesEditor({ api }: { api: Api }) {
   );
 }
 
+/**
+ * ☑ Pick characters… (PySide6 / Flet): every glossary entry of any type, with a search box and an entry-type
+ * dropdown above the list. Select all / Select none change only the entries shown; ticks on hidden ones are kept.
+ */
+export function PickCharactersModal({ pool, onSave, onClose }: {
+  pool: InteractivePick["pool"];
+  onSave: (names: string[]) => void;
+  onClose: () => void;
+}) {
+  const [ticked, setTicked] = useState<Set<string>>(() => new Set(pool.filter((p) => p.ticked).map((p) => p.name)));
+  const [query, setQuery] = useState("");
+  const [kind, setKind] = useState("");
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  const counts = new Map<string, number>();
+  for (const p of pool) counts.set(p.kind, (counts.get(p.kind) ?? 0) + 1);
+  const kindOptions = [
+    { value: "", label: `All types (${pool.length})` },
+    ...[...counts].map(([k, n]) => ({ value: k, label: `${k.charAt(0).toUpperCase()}${k.slice(1)} (${n})` })),
+  ];
+  const q = query.trim().toLowerCase();
+  const shown = pool.filter((p) => (!kind || p.kind === kind) && (!q || p.name.toLowerCase().includes(q)));
+  const setShown = (on: boolean) =>
+    setTicked((t) => {
+      const n = new Set(t);
+      for (const p of shown) (on ? n.add(p.name) : n.delete(p.name));
+      return n;
+    });
+  return (
+    <Modal onClose={onClose} label="Pick characters" maxWidth={520} maxHeight={680} fill
+      className="rounded-[12px] border border-[var(--hairline-strong)] bg-popover p-5 shadow-[var(--shadow)]">
+      <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-fg">Pick characters</h3>
+      <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
+        Tick the glossary entries that get a profile and a reference picture in this book ({pool.length} entries of every type).
+      </p>
+      <div className="mt-3 flex items-center gap-2">
+        <div className="relative flex-1">
+          <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
+          <input aria-label="Search names" className={`${FIELD} pl-7`} placeholder="Search names…" value={query}
+            onChange={(e) => setQuery(e.target.value)} />
+        </div>
+        <SelectDropdown label="Entry type" value={kind} onChange={setKind} options={kindOptions} className="w-44" />
+      </div>
+      <div className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-[8px] border border-hairline p-2" data-testid="pick-list">
+        {shown.length === 0 && <p className="px-1 py-1 text-[12.5px] text-muted">{pool.length ? "No matches" : "No glossary entries: this book has no glossary in use."}</p>}
+        {shown.map((p) => (
+          <label key={p.name} className="flex cursor-pointer items-center gap-2 rounded-[6px] px-1.5 py-1 text-[13px] text-fg hover:bg-card-hover">
+            <input type="checkbox" className="accent-[var(--accent)]" checked={ticked.has(p.name)}
+              onChange={(e) => setTicked((t) => { const n = new Set(t); if (e.target.checked) n.add(p.name); else n.delete(p.name); return n; })} />
+            <span className="flex-1">{p.name}</span>
+            {!kind && p.kind !== "character" && <span className="text-[11px] text-muted">{p.kind}</span>}
+          </label>
+        ))}
+      </div>
+      <p className="mt-2 text-[11.5px] leading-relaxed text-muted">
+        Characters added with Add character are always included. Unticking a character keeps the profile and pictures it already has.
+      </p>
+      <div className="mt-3 flex items-center gap-2">
+        <button type="button" className={BTN} onClick={() => setShown(true)}>Select all</button>
+        <button type="button" className={BTN} onClick={() => setShown(false)}>Select none</button>
+        <div className="flex-1" />
+        <button type="button" className={BTN} onClick={onClose}>Cancel</button>
+        <button type="button" className="rounded-[7px] bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-95"
+          onClick={() => onSave(pool.filter((p) => ticked.has(p.name)).map((p) => p.name))}>
+          💾 Save
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
 /** Character references of the active book: profiles, the user's own pictures, drawn sheets, the book's art-style picture. */
 export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRef: string }) {
   const { config, setValue } = useSettings();
@@ -151,6 +226,7 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [newName, setNewName] = useState("");
   const [pathInput, setPathInput] = useState<Record<string, string>>({});
+  const [picking, setPicking] = useState(false);
 
   useEffect(() => {
     if (!bookRef) return;
@@ -221,6 +297,19 @@ export function InteractiveReferencesEditor({ api, bookRef }: { api: Api; bookRe
       </Section>
       <Section title="Character references" hint="Profiles and pictures the image model gets for each character. Drawn reference sheets are kept here too.">
         {error && <p className="text-[12.5px] text-danger">{error}</p>}
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className={BTN} onClick={() => setPicking(true)}>☑ Pick characters…</button>
+          {refs.pick.picked && (
+            <button type="button" className={BTN} onClick={() => void edit({ folder: bookRef, action: "clear_pick" })}>
+              ↺ Use Max characters again
+            </button>
+          )}
+          <span className="text-[12px] text-muted" data-testid="pick-state">{refs.pick.state}</span>
+        </div>
+        {picking && (
+          <PickCharactersModal pool={refs.pick.pool} onClose={() => setPicking(false)}
+            onSave={(names) => { setPicking(false); void edit({ folder: bookRef, action: "set_pick", names }); }} />
+        )}
         {refs.characters.map((c) => (
           <div key={c.name} className="rounded-[8px] border border-hairline p-3">
             <div className="mb-2 flex items-center justify-between">
