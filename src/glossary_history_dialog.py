@@ -182,9 +182,10 @@ class GlossaryHistoryDialog(QDialog):
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(self._build_versions())
         splitter.addWidget(self._build_diff())
-        splitter.setStretchFactor(0, 2)
-        splitter.setStretchFactor(1, 3)
-        splitter.setSizes([int(self.width() * 0.38), int(self.width() * 0.62)])
+        # the versions list gets half the window: its "What" column carries the dedup pass's source and phase
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([int(self.width() * 0.5), int(self.width() * 0.5)])
         layout.addWidget(splitter, 1)
 
         buttons = QHBoxLayout()
