@@ -39,6 +39,29 @@ pub struct ChapterProgress {
     pub refinement_error: String,
     #[serde(default)]
     pub unrefined_backup_file: String,
+    /// "Ignore QA failure": the chapter keeps `status = 'qa_failed'`, its QA flag, issues and
+    /// previews, and is treated as completed while this is set (see [`ChapterProgress::is_qa_ignored`]).
+    /// Unignoring clears only this flag, so the exact QA-failed state comes back.
+    #[serde(default)]
+    pub qa_ignored: bool,
+}
+
+impl ChapterProgress {
+    /// An ignored QA failure: still `qa_failed`, but the user chose to accept it. Only honoured while
+    /// the status is `qa_failed`; any new translation result or a QA scan that passes clears the flag.
+    pub fn is_qa_ignored(&self) -> bool {
+        self.qa_ignored && self.status == "qa_failed"
+    }
+
+    /// Done for every "skip completed" decision: completed, or a QA failure the user ignored.
+    pub fn is_done(&self) -> bool {
+        self.status == "completed" || self.is_qa_ignored()
+    }
+
+    /// Flagged by QA and not ignored: what retry passes, "failed" refinement and Fix QA pick up.
+    pub fn needs_qa_retry(&self) -> bool {
+        (self.qa_failed || self.status == "qa_failed") && !self.is_qa_ignored()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +88,9 @@ pub struct ProgressSummary {
     pub qa_failed: usize,
     #[serde(default)]
     pub refined: usize,
+    /// Ignored QA failures (also counted in `completed`, not in `qa_failed`).
+    #[serde(default)]
+    pub qa_ignored: usize,
 }
 
 /// Compute a short SHA-256 fingerprint for a chunking budget so changing chunk sizes
@@ -175,6 +201,7 @@ impl ProgressStore {
                     qa_issues_json = excluded.qa_issues_json,
                     qa_issue_previews_json = excluded.qa_issue_previews_json,
                     content_hash = CASE WHEN excluded.content_hash != '' THEN excluded.content_hash ELSE chapters.content_hash END,
+                    qa_ignored = CASE WHEN excluded.status = 'qa_failed' THEN chapters.qa_ignored ELSE 0 END,
                     updated_at = excluded.updated_at
                 "#,
                 params![
@@ -213,7 +240,7 @@ impl ProgressStore {
                        output_file, status, previous_status, model_name, key_identifier,
                        chunks, qa_failed, qa_issues_json, qa_issue_previews_json,
                        content_hash, refinement_status, refined_at, refinement_error,
-                       unrefined_backup_file, refinement_model
+                       unrefined_backup_file, refinement_model, qa_ignored
                 FROM chapters
                 WHERE book_id = ?1
                 ORDER BY spine_index ASC, chapter_key ASC
@@ -248,6 +275,7 @@ impl ProgressStore {
                     refined_at: r.get(17)?,
                     refinement_error: r.get(18)?,
                     unrefined_backup_file: r.get(19)?,
+                    qa_ignored: r.get::<_, i64>(21).unwrap_or(0) != 0,
                 })
             })?;
             let mut out = Vec::new();
@@ -265,13 +293,20 @@ impl ProgressStore {
             pending: 0,
             qa_failed: 0,
             refined: 0,
+            qa_ignored: 0,
         };
         for ch in &chapters {
-            if ch.qa_failed || ch.status == "qa_failed" {
-                summary.qa_failed += 1;
-            }
             if ch.refinement_status == "refined" {
                 summary.refined += 1;
+            }
+            // An ignored QA failure counts as completed (and as ignored), never as flagged.
+            if ch.is_qa_ignored() {
+                summary.qa_ignored += 1;
+                summary.completed += 1;
+                continue;
+            }
+            if ch.qa_failed || ch.status == "qa_failed" {
+                summary.qa_failed += 1;
             }
             match ch.status.as_str() {
                 "completed" => summary.completed += 1,
@@ -312,10 +347,13 @@ impl ProgressStore {
                     params![model, key_identifier, now, book_id, key],
                 )?;
             } else {
+                // A new result of the chapter (completed / failed / qa_failed again / pending) ends
+                // an ignored QA failure; in_progress above keeps it so an interrupted run restores it.
                 c.execute(
                     r#"
                     UPDATE chapters
                     SET status = ?1,
+                        qa_ignored = 0,
                         previous_status = CASE WHEN ?1 IN ('completed', 'failed', 'pending', 'qa_failed') THEN ?1 ELSE previous_status END,
                         model_name = CASE WHEN ?2 != '' THEN ?2 ELSE model_name END,
                         key_identifier = CASE WHEN ?3 != '' THEN ?3 ELSE key_identifier END,
@@ -452,7 +490,8 @@ impl ProgressStore {
     }
 
     /// Persist QA results on a chapter. When `qa_failed == true`, transitions `status` to `qa_failed`
-    /// so resume/retranslate runs do NOT silently skip flagged chapters.
+    /// so resume/retranslate runs do NOT silently skip flagged chapters. A scan that still fails the
+    /// chapter keeps an ignored QA failure ignored (its output is unchanged); a passing scan clears it.
     pub fn set_chapter_qa(
         &self,
         book_id: &str,
@@ -473,6 +512,7 @@ impl ProgressStore {
                         WHEN ?1 = 0 AND status = 'qa_failed' THEN 'completed'
                         ELSE status
                     END,
+                    qa_ignored = CASE WHEN ?1 = 1 THEN qa_ignored ELSE 0 END,
                     updated_at = ?3
                 WHERE book_id = ?4 AND chapter_key = ?5
                 "#,
@@ -489,6 +529,36 @@ impl ProgressStore {
         self.sync_book_counts(book_id)
     }
 
+    /// "Ignore QA failure" (`ignored == true`) / "Unignore" (`false`) on the given chapters.
+    /// Only chapters whose status is `qa_failed` change (ignore: not yet ignored; unignore: ignored);
+    /// everything else in the selection is left alone. Status, QA flag, issues and previews are never
+    /// touched, so unignoring gives back exactly the QA-failed state. Returns how many changed.
+    pub fn set_qa_ignored(&self, book_id: &str, keys: &[String], ignored: bool) -> Result<usize> {
+        let now = Utc::now().timestamp();
+        let flag: i64 = if ignored { 1 } else { 0 };
+        let changed = self.db.with_conn(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut count = 0usize;
+            for k in keys {
+                count += tx.execute(
+                    r#"
+                    UPDATE chapters
+                    SET qa_ignored = ?1, updated_at = ?2
+                    WHERE book_id = ?3 AND chapter_key = ?4
+                      AND status = 'qa_failed' AND qa_ignored != ?1
+                    "#,
+                    params![flag, now, book_id, k],
+                )?;
+            }
+            tx.commit()?;
+            Ok(count)
+        })?;
+        if changed > 0 {
+            self.sync_book_counts(book_id)?;
+        }
+        Ok(changed)
+    }
+
     /// Reconcile missing on-disk HTML outputs: if a chapter is marked `completed` in SQLite
     /// but its output HTML file does not exist on disk, reset it back to `pending`.
     pub fn reconcile_missing_outputs(
@@ -499,7 +569,8 @@ impl ProgressStore {
         let (_, chapters) = self.list_chapters(book_id)?;
         let mut missing = Vec::new();
         for ch in chapters {
-            if ch.status == "completed" {
+            // An ignored QA failure is done only while its output exists, like a completed chapter.
+            if ch.is_done() {
                 let p = if ch.output_file.is_empty() {
                     output_folder.join(format!("chapter_{:04}.html", ch.spine_index + 1))
                 } else {
@@ -533,7 +604,7 @@ impl ProgressStore {
                     UPDATE chapters
                     SET status = 'pending', previous_status = 'pending',
                         model_name = '', key_identifier = '',
-                        qa_failed = 0, qa_issues_json = '[]', qa_issue_previews_json = '[]',
+                        qa_failed = 0, qa_ignored = 0, qa_issues_json = '[]', qa_issue_previews_json = '[]',
                         content_hash = '',
                         refinement_status = '', refinement_model = '', refined_at = NULL,
                         refinement_error = '', unrefined_backup_file = '', updated_at = ?1
@@ -552,7 +623,7 @@ impl ProgressStore {
                         UPDATE chapters
                         SET status = 'pending', previous_status = 'pending',
                             model_name = '', key_identifier = '',
-                            qa_failed = 0, qa_issues_json = '[]', qa_issue_previews_json = '[]',
+                            qa_failed = 0, qa_ignored = 0, qa_issues_json = '[]', qa_issue_previews_json = '[]',
                             content_hash = '',
                             refinement_status = '', refinement_model = '', refined_at = NULL,
                             refinement_error = '', unrefined_backup_file = '', updated_at = ?1
@@ -928,6 +999,7 @@ mod tests {
                 refined_at: Some(now),
                 refinement_error: String::new(),
                 unrefined_backup_file: "unrefined_backup/chapter_0001.html".into(),
+                qa_ignored: false,
             })
             .unwrap();
 
@@ -939,5 +1011,168 @@ mod tests {
         assert!(!html_path.exists());
         assert!(!sdl_path.exists());
         assert!(!backup_path.exists());
+    }
+
+    fn qa_store(dir: &Path) -> ProgressStore {
+        let db = Db::open_in_memory().unwrap();
+        let now = Utc::now().timestamp();
+        db.upsert_book(&crate::db::BookRecord {
+            id: "b1".into(),
+            title: "Book".into(),
+            translated_title: None,
+            author: String::new(),
+            source_path: dir.join("book.epub").to_string_lossy().into_owned(),
+            output_folder: dir.to_string_lossy().into_owned(),
+            cover_href: None,
+            accent: "#8b6df7".into(),
+            total_chapters: 3,
+            completed_chapters: 0,
+            status: "translating".into(),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        let store = ProgressStore::new(db);
+        for (i, status) in ["completed", "completed", "completed"].iter().enumerate() {
+            let out = format!("chapter_{:04}.html", i + 1);
+            std::fs::write(dir.join(&out), "<p>Done</p>").unwrap();
+            store
+                .upsert_chapter(&ChapterProgress {
+                    book_id: "b1".into(),
+                    key: format!("{}", i + 1),
+                    spine_index: i as i64,
+                    title: format!("Chapter {}", i + 1),
+                    subtitle: String::new(),
+                    source_href: format!("ch{}.xhtml", i + 1),
+                    output_file: out,
+                    status: (*status).into(),
+                    previous_status: String::new(),
+                    model: "m".into(),
+                    key_identifier: String::new(),
+                    chunks: 1,
+                    qa_failed: false,
+                    qa_issues: vec![],
+                    qa_issue_previews: vec![],
+                    content_hash: String::new(),
+                    refinement_status: String::new(),
+                    refinement_model: String::new(),
+                    refined_at: None,
+                    refinement_error: String::new(),
+                    unrefined_backup_file: String::new(),
+                    qa_ignored: false,
+                })
+                .unwrap();
+        }
+        // Chapters 1 and 2 fail QA; chapter 3 stays completed.
+        for k in ["1", "2"] {
+            store
+                .set_chapter_qa("b1", k, true, &["raw_foreign_text_3".to_string()])
+                .unwrap();
+        }
+        store
+    }
+
+    fn chapter(store: &ProgressStore, key: &str) -> ChapterProgress {
+        let (_, chapters) = store.list_chapters("b1").unwrap();
+        chapters.into_iter().find(|c| c.key == key).unwrap()
+    }
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn ignore_touches_only_qa_failed_chapters_and_unignore_restores_qa_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = qa_store(tmp.path());
+        // A selection with a QA-failed chapter and a completed one: only the failed one changes.
+        assert_eq!(store.set_qa_ignored("b1", &keys(&["1", "3"]), true).unwrap(), 1);
+        // Ignoring it again changes nothing.
+        assert_eq!(store.set_qa_ignored("b1", &keys(&["1"]), true).unwrap(), 0);
+        let one = chapter(&store, "1");
+        assert!(one.qa_ignored && one.is_qa_ignored() && one.is_done() && !one.needs_qa_retry());
+        assert_eq!(one.status, "qa_failed");
+        assert!(one.qa_failed);
+        assert_eq!(one.qa_issues, vec!["raw_foreign_text_3".to_string()]);
+        assert!(!chapter(&store, "3").qa_ignored);
+
+        // Unignore only touches ignored chapters (2 is QA failed but not ignored).
+        assert_eq!(store.set_qa_ignored("b1", &keys(&["1", "2", "3"]), false).unwrap(), 1);
+        let one = chapter(&store, "1");
+        assert!(!one.qa_ignored && one.needs_qa_retry());
+        assert_eq!(one.status, "qa_failed");
+        assert_eq!(one.qa_issues, vec!["raw_foreign_text_3".to_string()]);
+    }
+
+    #[test]
+    fn ignored_qa_failure_counts_as_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = qa_store(tmp.path());
+        store.set_qa_ignored("b1", &keys(&["1"]), true).unwrap();
+        let (summary, _) = store.list_chapters("b1").unwrap();
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.completed, 2);
+        assert_eq!(summary.qa_ignored, 1);
+        assert_eq!(summary.qa_failed, 1);
+        assert_eq!(summary.pending, 0);
+        assert_eq!(store.db.book_failed_count("b1"), 1);
+    }
+
+    #[test]
+    fn qa_scan_keeps_ignore_while_failing_and_clears_it_when_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = qa_store(tmp.path());
+        store.set_qa_ignored("b1", &keys(&["1"]), true).unwrap();
+        // A new scan that still fails the unchanged chapter keeps it ignored.
+        store
+            .set_chapter_qa("b1", "1", true, &["raw_foreign_text_3".to_string()])
+            .unwrap();
+        assert!(chapter(&store, "1").is_qa_ignored());
+        // A scan that passes makes it completed and drops the ignore.
+        store.set_chapter_qa("b1", "1", false, &[]).unwrap();
+        let one = chapter(&store, "1");
+        assert_eq!(one.status, "completed");
+        assert!(!one.qa_ignored);
+        // Failing again later is a plain (not ignored) QA failure.
+        store
+            .set_chapter_qa("b1", "1", true, &["raw_foreign_text_3".to_string()])
+            .unwrap();
+        assert!(chapter(&store, "1").needs_qa_retry());
+    }
+
+    #[test]
+    fn retranslation_clears_ignore_and_interrupted_runs_keep_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = qa_store(tmp.path());
+        store.set_qa_ignored("b1", &keys(&["1", "2"]), true).unwrap();
+        // Started then stopped: the ignored QA failure comes back as it was.
+        store.mark_status("b1", "1", "in_progress", "m").unwrap();
+        store.restore_in_progress_to_previous("b1").unwrap();
+        assert!(chapter(&store, "1").is_qa_ignored());
+        // A new translation result ends the ignore.
+        store.mark_status("b1", "1", "qa_failed", "m").unwrap();
+        assert!(!chapter(&store, "1").qa_ignored);
+        // Retranslate Selected (reset) ends it too.
+        store.reset_chapters("b1", &keys(&["2"])).unwrap();
+        let two = chapter(&store, "2");
+        assert_eq!(two.status, "pending");
+        assert!(!two.qa_ignored);
+    }
+
+    #[test]
+    fn ignored_chapter_is_done_only_while_its_output_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = qa_store(tmp.path());
+        store.set_qa_ignored("b1", &keys(&["1"]), true).unwrap();
+        let (_, chapters) = store.list_chapters("b1").unwrap();
+        // What the translation runner queues: chapters that are not done.
+        let queued: Vec<String> = chapters.iter().filter(|c| !c.is_done()).map(|c| c.key.clone()).collect();
+        assert_eq!(queued, keys(&["2"]));
+        std::fs::remove_file(tmp.path().join("chapter_0001.html")).unwrap();
+        let missing = store.reconcile_missing_outputs("b1", tmp.path()).unwrap();
+        assert_eq!(missing, keys(&["1"]));
+        let one = chapter(&store, "1");
+        assert_eq!(one.status, "pending");
+        assert!(!one.qa_ignored);
     }
 }

@@ -320,6 +320,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/glossary/reset", post(reset_glossary))
         .route("/api/progress", get(get_progress))
         .route("/api/progress/reset", post(reset_progress))
+        .route("/api/progress/qa-ignore", post(set_progress_qa_ignored))
         .route("/api/progress/replace", post(replace_progress_chapters))
         .route("/api/jobs", get(get_jobs).post(submit_job))
         .route("/api/jobs/stop", post(stop_job))
@@ -1711,6 +1712,7 @@ fn make_chapter_row(
         refined_at: None,
         refinement_error: String::new(),
         unrefined_backup_file: String::new(),
+        qa_ignored: false,
     }
 }
 
@@ -3055,6 +3057,8 @@ struct ProgressChapterRow<'a> {
     chunks: i64,
     qa_failed: bool,
     qa_issues: &'a [String],
+    /// An ignored QA failure (status stays `qa_failed`; treated as completed).
+    qa_ignored: bool,
     refinement_status: &'a str,
     refinement_model: &'a str,
     refined_at: Option<i64>,
@@ -3072,6 +3076,7 @@ struct ProgressSummaryOut {
     in_progress: usize,
     pending: usize,
     qa_failed: usize,
+    qa_ignored: usize,
     refined: usize,
     glossary_extracted: usize,
 }
@@ -3142,6 +3147,7 @@ async fn get_progress(
             chunks: 1,
             qa_failed: false,
             qa_issues: &empty_issues,
+            qa_ignored: false,
             refinement_status: "",
             refinement_model: "",
             refined_at: None,
@@ -3172,6 +3178,7 @@ async fn get_progress(
                 chunks: ch.chunks,
                 qa_failed: ch.qa_failed,
                 qa_issues: &ch.qa_issues,
+                qa_ignored: ch.is_qa_ignored(),
                 refinement_status: &ch.refinement_status,
                 refinement_model: &ch.refinement_model,
                 refined_at: ch.refined_at,
@@ -3189,6 +3196,7 @@ async fn get_progress(
             in_progress: summary.in_progress,
             pending: summary.pending,
             qa_failed: summary.qa_failed,
+            qa_ignored: summary.qa_ignored,
             refined: refined_total,
             glossary_extracted: glossary_extracted_total,
         };
@@ -3205,7 +3213,7 @@ async fn get_progress(
         Ok(Ok(Some(payload))) => Json(payload).into_response(),
         Ok(Ok(None)) => Json(json!({
             "folder": "",
-            "summary": { "total": 0, "completed": 0, "failed": 0, "in_progress": 0, "pending": 0, "qa_failed": 0, "refined": 0, "glossary_extracted": 0 },
+            "summary": { "total": 0, "completed": 0, "failed": 0, "in_progress": 0, "pending": 0, "qa_failed": 0, "qa_ignored": 0, "refined": 0, "glossary_extracted": 0 },
             "chapters": []
         }))
         .into_response(),
@@ -3483,6 +3491,49 @@ async fn reset_progress(
     }
 }
 
+#[derive(Deserialize)]
+struct QaIgnoreBody {
+    #[serde(default)]
+    book_id: String,
+    #[serde(default)]
+    folder: String,
+    #[serde(default)]
+    keys: Vec<String>,
+    /// true: "Ignore QA failure"; false: "Unignore".
+    ignored: bool,
+}
+
+/// "Ignore QA failure" / "Unignore" on the selected chapters. Only QA-failed chapters change (see
+/// `ProgressStore::set_qa_ignored`); returns `changed`, and the client reloads `/api/progress`.
+async fn set_progress_qa_ignored(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<QaIgnoreBody>,
+) -> Response {
+    if !st.authorized(&headers, None) {
+        return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let book_ref = if !body.book_id.is_empty() {
+        body.book_id.as_str()
+    } else {
+        body.folder.as_str()
+    };
+    let book = match st.db.get_book(book_ref) {
+        Ok(Some(b)) => b,
+        _ => return err_resp(StatusCode::NOT_FOUND, format!("Book not found: {book_ref}")),
+    };
+    match st.progress.set_qa_ignored(&book.id, &body.keys, body.ignored) {
+        Ok(changed) => Json(json!({
+            "book_id": book.id,
+            "folder": book.output_folder,
+            "ignored": body.ignored,
+            "changed": changed,
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Jobs, Persistent Logs & WebSocket (Zero-Drop Lag Recovery)
 // ---------------------------------------------------------------------------
@@ -3579,9 +3630,8 @@ async fn submit_job(
                         .list_chapters(&book.id)
                         .map(|(_, chs)| {
                             chs.into_iter()
-                                .filter(|c| {
-                                    c.status == "failed" || c.status == "qa_failed" || c.qa_failed
-                                })
+                                // Ignored QA failures count as completed: not retried.
+                                .filter(|c| c.status == "failed" || c.needs_qa_retry())
                                 .map(|c| c.key)
                                 .collect::<Vec<_>>()
                         })

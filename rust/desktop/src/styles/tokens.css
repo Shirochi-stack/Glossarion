@@ -24,6 +24,8 @@
   --ok: #10b981;
   --warn: #f59e0b;
   --danger: #f43f5e;
+  /* An ignored QA failure (Progress Manager): pink, treated as completed */
+  --qa-ignored: #f9a8d4;
   --progress-grad: linear-gradient(90deg, #7c5cff 0%, #a864e8 58%, #e896a3 100%);
   --trace-fill: linear-gradient(158deg, #a78bfa 0%, #8b6df7 52%, #e896a3 100%);
   --trace-opacity: 0.18;
@@ -61,6 +63,7 @@
   --ok: #059669;
   --warn: #c77708;
   --danger: #dc2626;
+  --qa-ignored: #db2777;
   --progress-grad: linear-gradient(90deg, #c44d67 0%, #e18f98 55%, #8b6df7 100%);
   --trace-fill: linear-gradient(158deg, #c44d67 0%, #e18f98 55%, #7c5ca6 100%);
   --trace-opacity: 0.22;
@@ -103,6 +106,7 @@
   --color-ok: var(--ok);
   --color-warn: var(--warn);
   --color-danger: var(--danger);
+  --color-qa-ignored: var(--qa-ignored);
   --font-sans: "Inter Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
   --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "SF Mono", ui-monospace, "Cascadia Code", "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", monospace;
   --radius-card: 11px;
