@@ -42,6 +42,16 @@ _SURNAME_TRACKING_INSTRUCTION_TEXT = (
 )
 SURNAME_TRACKING_PLACEHOLDER = "{surname_tracking_instruction}"
 
+#: What {relations_linking_instruction} expands to while the Relations Tracker is on ({field}: the relations
+#: column's name); with the tracker off its line is removed. Owner 2026-12-17: entries that are the same character
+#: (nicknames, titles) get a note in the relations column that links them, based on the description column.
+_RELATIONS_LINKING_INSTRUCTION_TEXT = (
+    "Entries that the descriptions show are the same character (nicknames, titles, aliases) get a note in the "
+    "`{field}` column naming the main entry, written as `main raw_name: Nickname` (or Title, Alias), so they "
+    "are linked."
+)
+RELATIONS_LINKING_PLACEHOLDER = "{relations_linking_instruction}"
+
 DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT = """You are refining an already extracted translation glossary.
 
 Your job is cleanup, not broad re-extraction. Preserve useful entries and return only the refined glossary entries for the provided entry type or entry types.
@@ -60,6 +70,8 @@ Critical refinement rules:
 - {surname_tracking_instruction}
 - Reject useless entries where raw_name and translated_name are essentially the same word or duplicate text.
 - Do not invent entries, translations, genders, descriptions, aliases, or facts that are not present in the provided glossary content.
+- In the description column, fix pronouns that contradict a character's gender column and translate the same name or term the same way everywhere.
+- {relations_linking_instruction}
 - If two entries conflict, keep the more specific and translation-useful one.
 - Keep active custom entry types separate; do not move entries into another type unless the current entry type is plainly wrong.
 
@@ -1081,10 +1093,91 @@ def _apply_surname_tracking_placeholder(prompt_text: str, entry_types=None) -> s
     return _expand_line_placeholder(prompt_text, SURNAME_TRACKING_PLACEHOLDER, text)
 
 
+def relations_linking_instruction_text(placeholder_texts=None, settings=None) -> str:
+    """What {relations_linking_instruction} expands to: the stored ("Edit placeholder text…") or built-in text
+    with ``{field}`` = the relations column's name, while its conditions hold (always: the Relations Tracker is
+    on), else '' (its line is removed). ``placeholder_texts``: {name: text} used instead of the stored texts and
+    conditions (the editor's unsaved ones); ``settings``: live values by ENV name (the tracker toggle and field)."""
+    import extract_glossary_from_epub as _extractor
+    import relations_tracking
+    name = "relations_linking_instruction"
+    conditions = (_extractor.placeholder_conditions(name, _extractor.stored_placeholder_conditions(placeholder_texts))
+                  if placeholder_texts is not None else None)
+    relations_on = relations_tracking.tracking_enabled(settings)
+    if not _extractor.placeholder_conditions_met(name, conditions=conditions, relations=relations_on):
+        return ""
+    if placeholder_texts is not None:
+        stored = _extractor.placeholder_text_overrides(json.dumps(placeholder_texts, ensure_ascii=False))
+        text = stored.get(name)
+        text = _RELATIONS_LINKING_INSTRUCTION_TEXT if text is None else text
+    else:
+        text = _extractor.placeholder_text(name, _RELATIONS_LINKING_INSTRUCTION_TEXT)
+    return text.replace("{field}", relations_tracking.field_name(settings))
+
+
+def _apply_relations_linking_placeholder(prompt_text: str) -> str:
+    """Expand {relations_linking_instruction} (and {{...}}); an empty expansion removes its line."""
+    if RELATIONS_LINKING_PLACEHOLDER not in prompt_text:
+        return prompt_text
+    from extract_glossary_from_epub import _expand_line_placeholder
+    text = relations_linking_instruction_text()
+    prompt_text = _expand_line_placeholder(prompt_text, "{" + RELATIONS_LINKING_PLACEHOLDER + "}", text)
+    return _expand_line_placeholder(prompt_text, RELATIONS_LINKING_PLACEHOLDER, text)
+
+
+def _refinement_relations_field(output_path: Optional[str]) -> str:
+    """The relations column refinement reads from and writes back to the Relations Tracker sidecar of the
+    glossary at ``output_path``: the column name while the tracker is on, else '' (the column is never saved
+    in the glossary file, so without the tracker refinement has nothing to read or keep)."""
+    import relations_tracking
+    if not output_path or not relations_tracking.tracking_enabled():
+        return ""
+    return relations_tracking.field_name()
+
+
+def _with_tracker_relations(entries: List[Dict], field: str, output_path: str) -> List[Dict]:
+    """Copies of ``entries`` whose relations column holds what the tracker knows (empty when nothing)."""
+    import relations_tracking
+    tracker = relations_tracking.load_tracker(relations_tracking.tracker_path_for_glossary(output_path))
+    cells = relations_tracking.refinement_cells(tracker)
+    result = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        row = {key: value for key, value in entry.items() if not relations_tracking.is_relations_field(key)}
+        row[field] = cells.get(relations_tracking.tracker_key(entry.get("raw_name") or ""), "")
+        result.append(row)
+    return result
+
+
+def _record_refinement_relations(entries: List[Dict], field: str, output_path: str, log=print) -> None:
+    """Take the relations column off the refined ``entries`` and record the links refinement added in the
+    tracker sidecar (relations_tracking.record_refinement_links)."""
+    import relations_tracking
+    rows = [e for e in entries or [] if isinstance(e, dict)]
+    if any(relations_tracking.is_relations_field(k) and str(v or "").strip() for e in rows for k, v in e.items()):
+        tracker_path = relations_tracking.tracker_path_for_glossary(output_path)
+        try:
+            with relations_tracking.tracker_guard(tracker_path):
+                tracker = relations_tracking.load_tracker(tracker_path)
+                stats = relations_tracking.record_refinement_links(tracker, rows, field=field,
+                                                                   glossary_path=output_path)
+                if stats.get("pairs"):
+                    relations_tracking.write_tracker(tracker_path, tracker)
+            if stats.get("new"):
+                log(f"🔗 Relations tracker: glossary refinement linked {stats['new']} new pair(s).")
+        except Exception as exc:
+            log(f"⚠️ Could not record the relations glossary refinement returned: {exc}")
+    for entry in rows:  # the column is never saved in the glossary file
+        for key in [k for k in entry if relations_tracking.is_relations_field(k)]:
+            entry.pop(key, None)
+
+
 def _render_prompt_placeholders(prompt_text: str, columns: List[str], entry_type: str, chunk_idx=None, total_chunks=None, active_entry_types: Optional[List[str]] = None, entry_types=None) -> str:
     if not prompt_text:
         return ""
     prompt_text = _apply_surname_tracking_placeholder(str(prompt_text), entry_types)
+    prompt_text = _apply_relations_linking_placeholder(prompt_text)
     sep = "\x1F"
     fields1 = f"Columns (separated by Unit Separator character \\x1F):\n{sep.join(columns)}"
     fields = f"Columns:\n{', '.join(columns)}"
@@ -1123,17 +1216,21 @@ REFINEMENT_PROMPT_PLACEHOLDERS = {
     'total_chunks': "total chunks for this entry type.",
     'surname_tracking_instruction': "the Character & Surname Tracking rule, while an enabled Surnames entry type "
                                     "exists; its line is removed otherwise.",
+    'relations_linking_instruction': "the rule that links entries of the same character in the relations column, "
+                                     "while the Relations Tracker is on; its line is removed otherwise.",
 }
 
 
 def refinement_placeholder_value(name, *, custom_fields=None, entry_types=None, chunking_mode=None,
-                                 type_mode=None, selected=None, placeholder_texts=None):
+                                 type_mode=None, selected=None, placeholder_texts=None, settings=None):
     """What a refinement prompt placeholder says now (_render_prompt_placeholders with the live settings).
 
     ``custom_fields``: the configured custom columns; ``entry_types``: {type: {'enabled': ...}};
     ``chunking_mode``: the request mode ('all' sends every entry type in one request); ``type_mode`` /
     ``selected``: "Selected Entry Types"; ``placeholder_texts``: the edited placeholder texts to use instead of
-    the stored ones. Returns a str or a value dict (prompt_defaults.placeholder_value_parts).
+    the stored ones; ``settings``: live values by ENV name (GLOSSARY_ENABLE_RELATIONS_TRACKER,
+    GLOSSARY_RELATIONS_FIELD; a missing one is read from the environment). Returns a str or a value dict
+    (prompt_defaults.placeholder_value_parts).
     """
     if name in ('entry_type', 'chunk_index', 'total_chunks'):
         return {'per_request': True, 'text': REFINEMENT_PROMPT_PLACEHOLDERS[name]}
@@ -1143,6 +1240,12 @@ def refinement_placeholder_value(name, *, custom_fields=None, entry_types=None, 
             return text
         return {'active': False, 'text': '',
                 'inactive': "Inactive right now: no enabled Surnames entry type, so its line is removed."}
+    if name == 'relations_linking_instruction':
+        text = relations_linking_instruction_text(placeholder_texts, settings)
+        if text:
+            return text
+        return {'active': False, 'text': '',
+                'inactive': "Inactive right now: the Relations Tracker is off, so its line is removed."}
     if name in ('fields', 'columns', 'fields1'):
         columns = _entry_columns([], custom_fields=list(custom_fields or []))
         text = _render_prompt_placeholders('{' + name + '}', columns, '')
@@ -1573,6 +1676,9 @@ def refine_glossary_entries(
             for entry_type in selected_types
         ]
 
+    # With the Relations Tracker on, the relations column is sent filled from the tracker sidecar (the glossary
+    # file never holds it) and the links refinement adds are recorded back (_record_refinement_relations).
+    relations_field = _refinement_relations_field(output_path)
     effective_plan = plan
     plan_types_lc = {
         _refinement_type_key(entry_type)
@@ -1580,16 +1686,20 @@ def refine_glossary_entries(
     }
     if (
         effective_plan is None
+        or relations_field
         or plan_types_lc != {_refinement_type_key(entry_type) for entry_type in selected_types}
         or _canonical_refinement_mode(getattr(effective_plan, "chunking_mode", "")) != canonical_mode
     ):
+        target_chunk_count = options.target_chunk_count
+        if target_chunk_count is None and relations_field and plan is not None:
+            target_chunk_count = getattr(plan, "requested_chunk_count", None)
         effective_plan = plan_refinement(
-            glossary,
+            _with_tracker_relations(glossary, relations_field, output_path) if relations_field else glossary,
             selected_types=selected_types,
             chunking_mode=canonical_mode,
             chapter_splitter=chapter_splitter,
             available_tokens=available_tokens,
-            target_chunk_count=options.target_chunk_count,
+            target_chunk_count=target_chunk_count,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             custom_entry_types=custom_types,
@@ -1811,6 +1921,8 @@ def refine_glossary_entries(
                 elif _issue_from_finish_reason(finish_reason, None) == "TRUNCATED":
                     error = "TRUNCATED"
                 if error is None:
+                    if relations_field:
+                        _record_refinement_relations(parsed, relations_field, output_path, log)
                     return {
                         "status": "ok",
                         "chunk_idx": chunk_idx,

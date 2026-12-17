@@ -1299,7 +1299,8 @@ class GlossaryManagerMixin:
                                 lambda: list(self.config.get('glossary_refinement_selected_types', []) or []))
         return glossary_refinement.refinement_placeholder_value(
             name, entry_types=settings['GLOSSARY_CUSTOM_ENTRY_TYPES'], chunking_mode='all' if sends_all else 'separate',
-            type_mode=type_mode, selected=selected, placeholder_texts=settings['GLOSSARY_PLACEHOLDER_TEXTS'])
+            type_mode=type_mode, selected=selected, placeholder_texts=settings['GLOSSARY_PLACEHOLDER_TEXTS'],
+            settings=settings)
 
     def _single_pass_header_placeholder_value(self, name):
         """What a Single Pass Header placeholder says now (build_single_pass_translation_system_prompt;
@@ -1370,7 +1371,8 @@ class GlossaryManagerMixin:
             if name in REFINEMENT_PROMPT_PLACEHOLDERS:  # a Refinement prompt placeholder (not in Balanced/Minimal)
                 settings = live()
                 return refinement_placeholder_value(name, entry_types=settings['GLOSSARY_CUSTOM_ENTRY_TYPES'],
-                                                    placeholder_texts=settings['GLOSSARY_PLACEHOLDER_TEXTS'])
+                                                    placeholder_texts=settings['GLOSSARY_PLACEHOLDER_TEXTS'],
+                                                    settings=settings)
             return per_mode(lambda mode: self._glossary_placeholder_value(name, mode, live()))
 
         link_placeholders(editor, token_names, token_value)
@@ -8232,7 +8234,7 @@ Do not stop after the glossary."""
         prompt_layout = QVBoxLayout(prompt_box)
         layout.addWidget(prompt_box)
 
-        placeholder_line = QLineEdit("Available placeholders: {fields}, {columns}, {fields1}, {entries}, {chunk_index}, {total_chunks}, {surname_tracking_instruction}")
+        placeholder_line = QLineEdit("Available placeholders: {fields}, {columns}, {fields1}, {entries}, {chunk_index}, {total_chunks}, {surname_tracking_instruction}, {relations_linking_instruction}")
         placeholder_line.setReadOnly(True)
         placeholder_line.setFrame(False)
         placeholder_line.setCursorPosition(0)
@@ -8247,6 +8249,8 @@ Do not stop after the glossary."""
             "<tr><td><b>{total_chunks}</b></td><td>total chunks for this entry type.</td></tr>"
             "<tr><td><b>{surname_tracking_instruction}</b></td><td>the Character &amp; Surname Tracking rule, while its "
             "conditions hold (built in: an enabled Surnames entry type exists); its line is removed otherwise.</td></tr>"
+            "<tr><td><b>{relations_linking_instruction}</b></td><td>the rule that links entries of the same character "
+            "in the relations column, while the Relations Tracker is on; its line is removed otherwise.</td></tr>"
             "</table></qt>"
         )
         # right-click: Copy / Select All in readable white and "Edit placeholder text…", as on the other prompts

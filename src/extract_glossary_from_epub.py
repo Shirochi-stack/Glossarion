@@ -51,6 +51,7 @@ from glossary_paths import (
 from glossary_refinement import (
     DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT,
     _SURNAME_TRACKING_INSTRUCTION_TEXT,
+    _RELATIONS_LINKING_INSTRUCTION_TEXT,
     locked_progress_file as _locked_glossary_progress_file,
     refine_glossary_entries,
     refinement_enabled as _glossary_refinement_enabled,
@@ -5240,9 +5241,11 @@ DEFAULT_PLACEHOLDER_CONDITIONS = {
     'subject_tracking_instruction': ('gender_context',),
     'relations_instruction': ('relations',),
     'surname_tracking_instruction': ('entry_type:surnames',),
+    'relations_linking_instruction': ('relations',),
 }
 #: Conditions a placeholder always has: the relations column is only read with the tracker on.
-LOCKED_PLACEHOLDER_CONDITIONS = {'relations_instruction': ('relations',)}
+LOCKED_PLACEHOLDER_CONDITIONS = {'relations_instruction': ('relations',),
+                                 'relations_linking_instruction': ('relations',)}
 _CONDITION_PHRASES = {
     'description': "the description column is on (Balanced/Full: 'description' in Custom Fields; "
                    "Minimal: Include Description Column)",
@@ -5462,9 +5465,12 @@ _EDITABLE_PLACEHOLDERS = (
       "LAST column of every row. \" is put in front.")),
     # Glossary Refinement prompts only (glossary_refinement._render_prompt_placeholders)
     ('surname_tracking_instruction', lambda: _SURNAME_TRACKING_INSTRUCTION_TEXT, _LINE_NOTE),
+    ('relations_linking_instruction', lambda: _RELATIONS_LINKING_INSTRUCTION_TEXT,
+     ("; its line is removed otherwise.", " An empty text removes the line. Token: {field} (the relations "
+                                          "column name).")),
 )
 #: Placeholders of the Glossary Refinement prompts only (their note says so).
-REFINEMENT_ONLY_PLACEHOLDERS = ('surname_tracking_instruction',)
+REFINEMENT_ONLY_PLACEHOLDERS = ('surname_tracking_instruction', 'relations_linking_instruction')
 
 
 def placeholder_note(name, conditions=None):

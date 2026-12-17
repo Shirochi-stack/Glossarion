@@ -62,7 +62,12 @@ NEW_SURNAME_LINE = "- {surname_tracking_instruction}"
 #: sha256 of the built-in Refinement system prompt before (origin/main 21e30ea9) and after this change. A
 #: deliberate change of the built-in text must update these (built-in prompt texts are the owner's call).
 OLD_DEFAULT_SHA256 = "2f99658109d87c5189a3ff56c34b8a12a884589b003de97768a49abc0b650094"
+#: 2026-12-17 (owner): the gender/consistency line and "- {relations_linking_instruction}" were added after the
+#: "Do not invent" rule (tests/test_refinement_relations_linking.py); the 12-13 digests are taken without them.
+LINES_2026_12_17 = ("- In the description column, fix pronouns that contradict a character's gender column and "
+                    "translate the same name or term the same way everywhere.\n- {relations_linking_instruction}\n")
 NEW_DEFAULT_SHA256 = "94447eeea380f1592c16e74a34db1e4e6b4203167ba7d5e72c0630715802470a"
+CURRENT_DEFAULT_SHA256 = "e7e37b4015ee7a22e434cd85ed316a89b2b41ee1c714ae6a18ec4e6fd707978a"
 COLUMNS = ["type", "raw_name", "translated_name", "gender"]
 LEGACY_TYPES = {
     "character": {"enabled": True, "has_gender": True},
@@ -109,8 +114,9 @@ def test_only_the_surname_line_of_the_default_refinement_prompt_changed():
     assert len(OLD_SURNAME_LINE) == 1264 and len(NEW_SURNAME_LINE) == 32
     assert OLD_SURNAME_LINE == "- " + gr._SURNAME_TRACKING_INSTRUCTION_TEXT
     # Pinned: the old built-in prompt (recorded from origin/main 21e30ea9) and the new one.
-    assert digest(old_default_prompt()) == OLD_DEFAULT_SHA256
-    assert digest(gr.DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT) == NEW_DEFAULT_SHA256
+    assert digest(old_default_prompt().replace(LINES_2026_12_17, "")) == OLD_DEFAULT_SHA256
+    assert digest(gr.DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT.replace(LINES_2026_12_17, "")) == NEW_DEFAULT_SHA256
+    assert digest(gr.DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT) == CURRENT_DEFAULT_SHA256
     assert "urname" not in gr.DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT.replace(NEW_SURNAME_LINE, "")
 
 
@@ -168,8 +174,9 @@ def test_a_saved_prompt_with_the_inline_rule_is_sent_unchanged():
 
 def test_the_placeholder_text_can_be_edited(monkeypatch):
     names = [item["name"] for item in eg.editable_placeholders()]
-    assert names[-1] == "surname_tracking_instruction"
-    item = eg.editable_placeholders()[-1]
+    # 2026-12-17: {relations_linking_instruction} follows it
+    assert names[-2:] == ["surname_tracking_instruction", "relations_linking_instruction"]
+    item = eg.editable_placeholders()[-2]
     assert item["default"] == gr._SURNAME_TRACKING_INSTRUCTION_TEXT and "Surnames" in item["note"]
     monkeypatch.setenv("GLOSSARY_PLACEHOLDER_TEXTS", json.dumps({"surname_tracking_instruction": "MY RULE"}))
     assert "- MY RULE\n" in render(gr.DEFAULT_GLOSSARY_REFINEMENT_SYSTEM_PROMPT, LEGACY_TYPES)

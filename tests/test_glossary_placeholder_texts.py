@@ -285,9 +285,13 @@ EDITABLE = [
     # tests/test_surnames_off_for_new_users.py). Owner: "You can add AI prompt placeholders if necessary that get
     # conditionally auto removed depending on a surname entry type being present or not."
     "surname_tracking_instruction",
+    # 2026-12-17, a Glossary Refinement prompt placeholder too, while the Relations Tracker is on (its own tests are
+    # in tests/test_refinement_relations_linking.py)
+    "relations_linking_instruction",
 ]
 #: The editable placeholders of the Balanced/Full and Minimal prompts (the scenarios below build those two).
-PROMPT_EDITABLE = [name for name in EDITABLE if name != "surname_tracking_instruction"]
+PROMPT_EDITABLE = [name for name in EDITABLE
+                   if name not in ("surname_tracking_instruction", "relations_linking_instruction")]
 
 
 @pytest.fixture(autouse=True)

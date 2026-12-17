@@ -1066,6 +1066,96 @@ def sync_tracker_with_glossary(
 
 
 # ---------------------------------------------------------------------------
+# Glossary refinement (reads the column from the tracker, records the links it adds)
+# ---------------------------------------------------------------------------
+
+def refinement_cells(tracker: Optional[Mapping[str, Any]]) -> Dict[str, str]:
+    """{tracker key: relations cell} that glossary refinement sends on each row: what the tracker knows after its
+    last chapter, in the extraction's own cell format (on X's row ``Y raw_name: what X is to Y; ...``, which the
+    tracker stores on the reverse edge ``entries[Y].relations[X]``)."""
+    entries = tracker.get("entries") if isinstance(tracker, Mapping) else None
+    cells: Dict[str, List[str]] = {}
+    for other_key, item in (entries.items() if isinstance(entries, Mapping) else ()):
+        if not isinstance(item, Mapping):
+            continue
+        other = _clean_for_render(item.get("raw_name") or other_key)
+        for key, rel in (item.get("relations") or {}).items():
+            state = _relation_state(rel, lambda _occurrence: True, "current") if isinstance(rel, Mapping) else None
+            label = _clean_for_render(state["label"]) if state else ""
+            if other and label and key != other_key:
+                cells.setdefault(key, []).append(f"{other}: {label}")
+    return {key: "; ".join(parts) for key, parts in cells.items()}
+
+
+def _first_chapter(tracker: Mapping[str, Any], keys: Optional[Container[str]] = None) -> Optional[Mapping[str, Any]]:
+    """The earliest chapter record (description or relation occurrence) of the names ``keys`` (None: of any name)."""
+    best = None
+    for key, item in (tracker.get("entries") or {}).items():
+        if not isinstance(item, Mapping):
+            continue
+        records = [d for d in item.get("descriptions") or [] if isinstance(d, Mapping)] if (
+            keys is None or key in keys) else []
+        for tkey, rel in (item.get("relations") or {}).items():
+            if isinstance(rel, Mapping) and (keys is None or key in keys or tkey in keys):
+                records.extend(o for o in rel.get("occurrences") or [] if isinstance(o, Mapping))
+        for record in records:
+            if best is None or _chapter_sort_key(record) < _chapter_sort_key(best):
+                best = record
+    return best
+
+
+def record_refinement_links(tracker: Dict[str, Any], entries: Iterable[Any], *, field: Optional[str] = None,
+                            glossary_path: Optional[str] = None) -> Dict[str, Any]:
+    """Record the relations cells a glossary refinement returned (in place); the field is removed from every
+    entry. Only pairs the tracker does not have yet are recorded (refinement adds links, such as an alias row
+    naming its main entry; it does not rewrite what the chapters recorded), each at the earliest chapter the row's
+    name was recorded at (else the other name's, else the tracker's first chapter), so translation shows the link
+    from there on."""
+    stats: Dict[str, Any] = {"new": 0, "changed": 0, "changes": [], "pairs": 0, "descriptions": 0}
+    field = (field or "").strip() or field_name()
+    entry_list = [e for e in (entries or []) if isinstance(e, dict)]
+    if not isinstance(tracker, dict):
+        for entry in entry_list:
+            for k in _entry_field_keys(entry, field):
+                entry.pop(k, None)
+        return stats
+    known = tracker.get("entries") if isinstance(tracker.get("entries"), dict) else {}
+    names = [{"raw_name": e.get("raw_name", ""), "translated_name": e.get("translated_name", "")}
+             for e in entry_list if str(e.get("raw_name") or "").strip()]
+    batches: Dict[Tuple[Any, ...], Tuple[Mapping[str, Any], List[Dict[str, Any]]]] = {}
+    for entry in entry_list:
+        keys = _entry_field_keys(entry, field)
+        cell = next((entry[k] for k in keys if isinstance(entry.get(k), str) and entry[k].strip()), "")
+        for k in keys:
+            entry.pop(k, None)
+        row_raw = str(entry.get("raw_name") or "").strip()
+        if not row_raw or not cell:
+            continue
+        row_key = tracker_key(row_raw)
+        for other_raw, label in parse_relations_cell(cell):
+            other_key = tracker_key(other_raw)
+            if not other_key or other_key == row_key or is_filler_label(label):
+                continue
+            # stored on the reverse edge (record_relations): entries[other].relations[row]
+            if row_key in ((known.get(other_key) or {}).get("relations") or {}):
+                continue
+            chapter = (_first_chapter(tracker, {row_key}) or _first_chapter(tracker, {other_key})
+                       or _first_chapter(tracker) or {})
+            batch = batches.setdefault(_chapter_sort_key(chapter), (chapter, []))
+            batch[1].append({"raw_name": row_raw, "translated_name": entry.get("translated_name", ""),
+                             field: f"{other_raw}: {label}"})
+    for chapter, rows in batches.values():
+        result = record_relations(tracker, rows + [dict(n) for n in names], field=field,
+                                  chapter_index=chapter.get("chapter_index"), chapter_num=chapter.get("chapter_num"),
+                                  chapter_file=str(chapter.get("chapter_file") or ""), glossary_path=glossary_path)
+        for key in ("new", "pairs", "descriptions"):
+            stats[key] += int(result.get(key) or 0)
+        stats["changes"].extend(result.get("changes") or [])
+    stats["changed"] = len(stats["changes"])
+    return stats
+
+
+# ---------------------------------------------------------------------------
 # Hand edits (Relations & Gender Tracker)
 # ---------------------------------------------------------------------------
 #
