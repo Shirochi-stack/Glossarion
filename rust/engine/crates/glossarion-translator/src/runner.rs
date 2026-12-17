@@ -6,8 +6,8 @@ use crate::dispatch::{
 use crate::eta::EtaEstimator;
 use crate::events::EventBus;
 use crate::glossary_engine::{
-    build_single_pass_system_prompt, harvest_and_sync_glossary, run_glossary_extraction,
-    run_glossary_refinement, split_single_pass_response,
+    build_single_pass_system_prompt, harvest_and_sync_glossary_recorded, run_auto_glossary_extraction,
+    run_glossary_extraction, run_glossary_refinement, split_single_pass_response,
 };
 use crate::refinement::run_multipass_refinement;
 use anyhow::{anyhow, Result};
@@ -989,7 +989,7 @@ impl JobEngine {
                     },
                 );
             };
-            let mut summary_g = run_glossary_extraction(
+            let mut summary_g = run_auto_glossary_extraction(
                 &self.config,
                 &self.glossary,
                 &self.providers,
@@ -1035,7 +1035,7 @@ impl JobEngine {
                         ),
                         None,
                     );
-                    summary_g = run_glossary_extraction(
+                    summary_g = run_auto_glossary_extraction(
                         &self.config,
                         &self.glossary,
                         &self.providers,
@@ -2752,7 +2752,13 @@ impl JobEngine {
                             let chunk_html = if is_single_pass {
                                 let (g_block, body) = split_single_pass_response(&resp.text);
                                 if let Some(gb) = g_block {
-                                    harvest_and_sync_glossary(
+                                    // the merge of this chunk's entries is a dedup pass of the diff history
+                                    let history = glossarion_core::glossary_history::PassInfo::dedup(
+                                        "dedup_single_pass",
+                                        format!("Single Pass glossary – {tag} dedup"),
+                                    )
+                                    .chunk(c_idx + 1, total_chunks);
+                                    harvest_and_sync_glossary_recorded(
                                         &engine.glossary,
                                         &engine.bus,
                                         &job_id,
@@ -2760,6 +2766,7 @@ impl JobEngine {
                                         &tag,
                                         &gb,
                                         fuzzy_threshold,
+                                        &history,
                                     );
                                 }
                                 body

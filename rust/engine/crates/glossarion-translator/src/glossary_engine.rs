@@ -14,7 +14,7 @@ use glossarion_core::glossary::{
     parse_extraction_response_for,
     strip_html_to_text, GlossaryRefinementProgress, GlossaryStore, NewGlossaryTerm, UpsertOutcome,
 };
-use glossarion_core::glossary_history;
+use glossarion_core::glossary_history::{self, PassInfo};
 use glossarion_core::profiles;
 use glossarion_core::progress::ChapterProgress;
 use glossarion_providers::{ChatMessage, CompletionRequest, KeyContext, ProviderRegistry};
@@ -154,12 +154,96 @@ pub fn harvest_and_sync_glossary_for_mode(
         raw_block,
         fuzzy_threshold,
         minimal,
+        None,
     );
     (added, merged, total, format)
 }
 
+/// [`harvest_and_sync_glossary`] whose dedup into the glossary (the fuzzy merge of the request's
+/// entries) is recorded in the glossary's diff history as a deduplication pass (`history`), when
+/// tracking is on.
+#[allow(clippy::too_many_arguments)]
+pub fn harvest_and_sync_glossary_recorded(
+    glossary: &GlossaryStore,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapter_label: &str,
+    raw_block: &str,
+    fuzzy_threshold: f64,
+    history: &PassInfo,
+) -> (usize, usize, usize, String) {
+    let (added, merged, total, format, _) = harvest_terms_for_mode(
+        glossary,
+        bus,
+        job_id,
+        book,
+        chapter_label,
+        raw_block,
+        fuzzy_threshold,
+        false,
+        Some(history),
+    );
+    (added, merged, total, format)
+}
+
+/// The book glossary file whose diff history gets a run's versions (what the extraction exports).
+fn book_glossary_csv(book: &BookRecord) -> std::path::PathBuf {
+    Path::new(&book.output_folder).join("glossary.csv")
+}
+
+/// What started a glossary extraction run: the dedup passes and stop of the diff history say it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtractionOrigin {
+    /// Extract Glossary (and the Parallel EPUB Glossary).
+    Extraction,
+    /// A translation's automatic glossary (Balanced / Full / Minimal before translating).
+    Translation,
+}
+
+impl ExtractionOrigin {
+    fn dedup_operation(self) -> &'static str {
+        match self {
+            Self::Extraction => "dedup_extraction",
+            Self::Translation => "dedup_auto_glossary",
+        }
+    }
+
+    fn stop_operation(self) -> &'static str {
+        match self {
+            Self::Extraction => "stop_extraction",
+            Self::Translation => "stop_auto_glossary",
+        }
+    }
+
+    /// The run's name at the head of its passes' contexts (PySide6's: "Glossary extraction",
+    /// "Translation auto-glossary (Minimal)").
+    fn run_name(self, mode: &str) -> String {
+        match self {
+            Self::Extraction => "Glossary extraction".into(),
+            Self::Translation => {
+                let mode = mode.trim();
+                let mut chars = mode.chars();
+                match chars.next() {
+                    Some(first) => format!("Translation auto-glossary ({}{})", first.to_uppercase(), chars.as_str()),
+                    None => "Translation auto-glossary".into(),
+                }
+            }
+        }
+    }
+}
+
+/// How far an extraction run got (its stop version): the pass running (its stop operation and run
+/// name) and its batches.
+#[derive(Default)]
+struct RunTrack {
+    run: Mutex<(&'static str, String)>,
+    batches_done: std::sync::atomic::AtomicUsize,
+    batches_total: std::sync::atomic::AtomicUsize,
+}
+
 /// [`harvest_and_sync_glossary_for_mode`], also returning the entries it kept (what the gender
-/// tracker records).
+/// tracker records). `history`: record the request's dedup into the glossary as a pass.
 #[allow(clippy::too_many_arguments)]
 fn harvest_terms_for_mode(
     glossary: &GlossaryStore,
@@ -170,6 +254,7 @@ fn harvest_terms_for_mode(
     raw_block: &str,
     fuzzy_threshold: f64,
     minimal: bool,
+    history: Option<&PassInfo>,
 ) -> (usize, usize, usize, String, Vec<NewGlossaryTerm>) {
     // The rows' cells after gender are the prompt's custom columns; the relations column (the
     // Relations Tracker's) is not kept in the glossary.
@@ -203,6 +288,12 @@ fn harvest_terms_for_mode(
     crate::glossary_settings::filter_harvested_terms(&settings, &mut parsed.terms, minimal);
     skipped += before - parsed.terms.len();
 
+    // The diff history's dedup pass: the glossary before this request's entries are merged in.
+    // (The merge below is synchronous, so a parallel request of the same wave never interleaves.)
+    let history_before: Option<Vec<glossarion_core::glossary::GlossaryTerm>> = history
+        .filter(|_| glossary_history::is_enabled(&settings))
+        .map(|_| glossary.list(&book.id).unwrap_or_default());
+
     for term in &parsed.terms {
         match glossary.upsert_or_merge(&book.id, term, chapter_label, fuzzy_threshold) {
             Ok(UpsertOutcome::Added(_)) => {
@@ -218,6 +309,11 @@ fn harvest_terms_for_mode(
                 skipped += 1;
             }
         }
+    }
+
+    if let (Some(info), Some(before_terms)) = (history, history_before.as_deref()) {
+        let after_terms = glossary.list(&book.id).unwrap_or_default();
+        glossary_history::record_dedup(&book_glossary_csv(book), info, before_terms, &after_terms, &settings);
     }
 
     let total = glossary
@@ -617,9 +713,35 @@ pub async fn run_glossary_extraction<F>(
 where
     F: FnMut(usize, usize),
 {
-    run_glossary_extraction_with_prompt(
+    run_extraction(
         config, glossary, providers, bus, job_id, book, chapters, mode, None, cancel, soft_stop,
-        on_progress,
+        on_progress, ExtractionOrigin::Extraction,
+    )
+    .await
+}
+
+/// [`run_glossary_extraction`] for a translation's automatic glossary: the same run, its dedup
+/// passes and stop named after the translation's auto-glossary in the diff history.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_auto_glossary_extraction<F>(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapters: &[ChapterProgress],
+    mode: &str,
+    cancel: &CancellationToken,
+    soft_stop: &AtomicBool,
+    on_progress: F,
+) -> Result<ExtractionSummary>
+where
+    F: FnMut(usize, usize),
+{
+    run_extraction(
+        config, glossary, providers, bus, job_id, book, chapters, mode, None, cancel, soft_stop,
+        on_progress, ExtractionOrigin::Translation,
     )
     .await
 }
@@ -646,13 +768,64 @@ pub async fn run_glossary_extraction_with_prompt<F>(
 where
     F: FnMut(usize, usize),
 {
+    run_extraction(
+        config, glossary, providers, bus, job_id, book, chapters, mode, system_prompt_override,
+        cancel, soft_stop, on_progress, ExtractionOrigin::Extraction,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_extraction<F>(
+    config: &ConfigStore,
+    glossary: &GlossaryStore,
+    providers: &Arc<Mutex<ProviderRegistry>>,
+    bus: &EventBus,
+    job_id: &str,
+    book: &BookRecord,
+    chapters: &[ChapterProgress],
+    mode: &str,
+    system_prompt_override: Option<&str>,
+    cancel: &CancellationToken,
+    soft_stop: &AtomicBool,
+    on_progress: F,
+    origin: ExtractionOrigin,
+) -> Result<ExtractionSummary>
+where
+    F: FnMut(usize, usize),
+{
+    // The diff history: the glossary as the run finds it (a change made elsewhere is its own
+    // version), kept for the stop version when a stop ends the run.
+    let gpath = book_glossary_csv(book);
+    let run_start = glossary_history::run_start_snapshot(|| glossary.list(&book.id).unwrap_or_default(), config);
+    if let Some(start) = &run_start {
+        glossary_history::catch_up(&gpath, start, config, "outside");
+    }
+    let track = RunTrack::default();
     sync_unified_glossary(config, glossary, bus, job_id, book, "start");
     let result = extraction_passes(
         config, glossary, providers, bus, job_id, book, chapters, mode, system_prompt_override,
-        cancel, soft_stop, on_progress,
+        cancel, soft_stop, on_progress, origin, &track,
     )
     .await;
     let stopped = cancel.is_cancelled() || soft_stop.load(Ordering::SeqCst);
+    if let (true, Some(start)) = (stopped, &run_start) {
+        let (stop_op, run_name) = track.run.lock().map(|r| r.clone()).unwrap_or_default();
+        let (stop_op, run_name) =
+            if stop_op.is_empty() { (origin.stop_operation(), origin.run_name(mode)) } else { (stop_op, run_name) };
+        let done = track.batches_done.load(Ordering::SeqCst);
+        let where_ = if done > 0 {
+            format!("after batch {done}/{}", track.batches_total.load(Ordering::SeqCst))
+        } else {
+            "before the first batch".to_string()
+        };
+        // the first Stop lets the running requests finish (graceful); a second one cancels them
+        let context = glossary_history::stop_context(&run_name, &where_, !cancel.is_cancelled());
+        let now = glossary.list(&book.id).unwrap_or_default();
+        let before: Vec<glossary_history::SnapshotEntry> = start.iter().map(Into::into).collect();
+        let after: Vec<glossary_history::SnapshotEntry> = now.iter().map(Into::into).collect();
+        glossary_history::record_pass(&gpath, &PassInfo::stop(stop_op, context), &before, &after, config);
+    }
     after_glossary_extraction(config, glossary, bus, job_id, book, result.is_ok() && !stopped, stopped);
     sync_unified_glossary(config, glossary, bus, job_id, book, "end");
     result
@@ -745,6 +918,8 @@ async fn extraction_passes<F>(
     cancel: &CancellationToken,
     soft_stop: &AtomicBool,
     on_progress: F,
+    origin: ExtractionOrigin,
+    track: &RunTrack,
 ) -> Result<ExtractionSummary>
 where
     F: FnMut(usize, usize),
@@ -781,12 +956,14 @@ where
             cancel,
             soft_stop,
             |_, _| {},
+            origin,
+            track,
         )
         .await?;
     }
     extraction_pass(
         config, glossary, providers, bus, job_id, book, chapters, mode, "",
-        system_prompt_override, cancel, soft_stop, on_progress,
+        system_prompt_override, cancel, soft_stop, on_progress, origin, track,
     )
     .await
 }
@@ -809,11 +986,26 @@ async fn extraction_pass<F>(
     cancel: &CancellationToken,
     soft_stop: &AtomicBool,
     mut on_progress: F,
+    origin: ExtractionOrigin,
+    track: &RunTrack,
 ) -> Result<ExtractionSummary>
 where
     F: FnMut(usize, usize),
 {
     let progress_key = |key: &str| format!("{key_prefix}{key}");
+    // The diff history's names for this pass: the "Add minimal glossary pass" pre-pass is its own source.
+    let is_minimal_prepass = key_prefix == MINIMAL_PASS_KEY_PREFIX;
+    let (dedup_op, stop_op, run_name) = if is_minimal_prepass {
+        ("dedup_minimal", "stop_minimal", "Minimal glossary pass".to_string())
+    } else {
+        (origin.dedup_operation(), origin.stop_operation(), origin.run_name(mode))
+    };
+    if let Ok(mut r) = track.run.lock() {
+        *r = (stop_op, run_name.clone());
+    }
+    let history_source = run_name.as_str();
+    track.batches_done.store(0, Ordering::SeqCst);
+    track.batches_total.store(0, Ordering::SeqCst);
     let mode_lc = mode.trim().to_ascii_lowercase();
     let model_spec = config
         .get_str_any(&["glossary_model", "model"])
@@ -1134,6 +1326,8 @@ where
     let filtered_texts = &filtered_texts;
     let filtered_failed = AtomicBool::new(false);
     let total_batches = merged_groups.len();
+    track.batches_total.store(total_batches, Ordering::SeqCst);
+    let request_mode = if concurrency > 1 && total_batches > 1 { "parallel" } else { "sequential" };
     let max_retries = config.get_u64_any(&["max_retries"], 7).clamp(1, 8) as usize;
 
     let processed_atomic = std::sync::atomic::AtomicUsize::new(processed);
@@ -1258,6 +1452,19 @@ where
                             return Ok((0, 0, exchanges));
                         }
                     };
+                    // one dedup pass per piece, numbered by the request (not by when it finished)
+                    let history = PassInfo::dedup(
+                        dedup_op,
+                        if total_batches > 1 {
+                            format!(
+                                "{history_source} – filtered text part {}/{total_batches} dedup ({request_mode} requests)",
+                                b_idx + 1
+                            )
+                        } else {
+                            format!("{history_source} – filtered text dedup (single request)")
+                        },
+                    )
+                    .chunk(b_idx + 1, total_batches);
                     let (added, merged, _, _, terms) = harvest_terms_for_mode(
                         glossary,
                         bus,
@@ -1267,6 +1474,7 @@ where
                         &res.response.text,
                         fuzzy_threshold,
                         is_minimal,
+                        Some(&history),
                     );
                     record_gender_observations(config, glossary_csv, &book.source_path, &terms, filtered_texts);
                     exchanges.push((text, res.response.text.clone()));
@@ -1424,6 +1632,23 @@ where
                         },
                     );
 
+                    // one dedup pass per request: the batch and, when it was split, its part
+                    // (numbered by the request, not by when it finished)
+                    let n_ch = batch.len();
+                    let part = if chunks.len() > 1 {
+                        format!(" part {}/{}", c_idx + 1, chunks.len())
+                    } else {
+                        String::new()
+                    };
+                    let history = PassInfo::dedup(
+                        dedup_op,
+                        format!(
+                            "{history_source} – batch {}/{total_batches}{part} dedup ({n_ch} chapter{}, {request_mode} requests)",
+                            b_idx + 1,
+                            if n_ch == 1 { "" } else { "s" }
+                        ),
+                    )
+                    .batch_chunk(b_idx + 1, total_batches, c_idx + 1, chunks.len());
                     let (added, merged, _, _, terms) = harvest_terms_for_mode(
                         glossary,
                         bus,
@@ -1433,6 +1658,7 @@ where
                         &res.response.text,
                         fuzzy_threshold,
                         is_minimal,
+                        Some(&history),
                     );
                     record_gender_observations(config, glossary_csv, &book.source_path, &terms, &chapter_texts);
                     exchanges.push((plain_chunk, res.response.text.clone()));
@@ -1462,6 +1688,9 @@ where
         });
 
         let results = futures::future::join_all(wave_futures).await;
+        if !cancel.is_cancelled() {
+            track.batches_done.fetch_add(wave.len(), Ordering::SeqCst);
+        }
         let mut history_changed = false;
         for r in results {
             let (added, merged, exchanges) = r?;
@@ -1551,8 +1780,9 @@ where
         .unwrap_or_else(|_| glossary.list(&book.id).map(|v| v.len()).unwrap_or(0));
 
     if let Ok(all_terms) = glossary.list(&book.id) {
-        let gpath = Path::new(&book.output_folder).join("glossary.csv");
-        let _ = glossary_history::record(&gpath, "extraction", &all_terms, config, false, "");
+        // the "Add minimal glossary pass" pre-pass's file version has its own name
+        let operation = if is_minimal_prepass { "minimal_pass" } else { "extraction" };
+        let _ = glossary_history::record(&book_glossary_csv(book), operation, &all_terms, config, false, "");
     }
 
     bus.log_stage(
@@ -2053,6 +2283,21 @@ pub async fn run_glossary_refinement(
     if force {
         let _ = glossary.clear_refinement_chunks(&book.id);
     }
+    // The diff history: the glossary as the refinement finds it first, so the refinement's own
+    // version shows only the refinement (and the stop version starts from it).
+    let gpath = book_glossary_csv(book);
+    let tracking = glossary_history::is_enabled(config);
+    if tracking {
+        glossary_history::catch_up(&gpath, &existing, config, "outside");
+    }
+    let record_stop = |chunks_done: usize, total: usize| {
+        if tracking {
+            let now = glossary.list(&book.id).unwrap_or_default();
+            let where_ = format!("after chunk {chunks_done}/{total}");
+            let info = PassInfo::stop("stop_refinement", glossary_history::stop_context("Glossary refinement", &where_, false));
+            glossary_history::record_dedup(&gpath, &info, &existing, &now, config);
+        }
+    };
 
     // 1. Pre-refinement safety backup
     let backup_dir = Path::new(&book.output_folder).join("glossary_backups");
@@ -2545,6 +2790,7 @@ pub async fn run_glossary_refinement(
                     });
                 }
             }
+            record_stop(chunks_done, total_batches);
             anyhow::bail!("Cancelled");
         }
         let wave_futures = wave_indices.iter().map(|&ci| {
@@ -2752,6 +2998,9 @@ pub async fn run_glossary_refinement(
         });
 
         let results = futures::future::join_all(wave_futures).await;
+        if cancel.is_cancelled() && results.iter().any(|r| r.is_err()) {
+            record_stop(chunks_done, total_batches);
+        }
         for r in results {
             let (chunk_idx, mut batch_terms, used_model, chunk_err) = r?;
             for term in &mut batch_terms {
@@ -2856,7 +3105,18 @@ pub async fn run_glossary_refinement(
     let dupes_removed = if skip_dedupe {
         0
     } else {
-        glossary.deduplicate(&book.id).unwrap_or(0)
+        // the final merge's dedup is a pass of the diff history
+        let pass_before = tracking.then(|| glossary.list(&book.id).unwrap_or_default());
+        let removed = glossary.deduplicate(&book.id).unwrap_or(0);
+        if let Some(before) = &pass_before {
+            let after = glossary.list(&book.id).unwrap_or_default();
+            let info = PassInfo::dedup(
+                "dedup_refinement",
+                format!("Glossary refinement – final merge dedup ({active_entries_str})"),
+            );
+            glossary_history::record_dedup(&gpath, &info, before, &after, config);
+        }
+        removed
     };
     let final_count = after_count.saturating_sub(dupes_removed);
     if type_failed_error.is_empty() {
@@ -2864,7 +3124,6 @@ pub async fn run_glossary_refinement(
     }
     let _ = glossary.export_book_files(&book.id, Path::new(&book.output_folder));
     if let Ok(all_terms) = glossary.list(&book.id) {
-        let gpath = Path::new(&book.output_folder).join("glossary.csv");
         let _ = glossary_history::record(&gpath, "refinement", &all_terms, config, false, "");
     }
     bus.emit_glossary_updated(job_id, &book.id, 0, dupes_removed, final_count, vec![]);
@@ -3173,5 +3432,61 @@ mod book_title_tests {
         assert_eq!(terms[0].category, "book");
         assert_eq!(terms[0].source, "전지적 독자 시점");
         assert_eq!(terms[0].translation, "Omniscient Reader's Viewpoint");
+    }
+}
+
+#[cfg(test)]
+mod diff_history_tests {
+    use super::*;
+    use glossarion_core::db::Db;
+
+    #[test]
+    fn a_harvest_with_history_is_a_dedup_pass_of_its_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GlossaryStore::new(Db::open_in_memory().unwrap());
+        let mut on = serde_json::Map::new();
+        on.insert(glossary_history::SETTING_TRACKING.into(), serde_json::json!(true));
+        store.settings().patch(&on).unwrap();
+        let book = BookRecord {
+            id: "b1".into(),
+            title: "Book".into(),
+            translated_title: None,
+            author: String::new(),
+            source_path: String::new(),
+            output_folder: dir.path().to_string_lossy().into_owned(),
+            cover_href: None,
+            accent: String::new(),
+            total_chapters: 0,
+            completed_chapters: 0,
+            status: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let bus = EventBus::new(16);
+        let info = PassInfo::dedup("dedup_single_pass", "Single Pass glossary – Chapter 1 2/3 dedup").chunk(2, 3);
+        harvest_and_sync_glossary_recorded(
+            &store,
+            &bus,
+            "job",
+            &book,
+            "Chapter 1 2/3",
+            "type,raw_name,translated_name,gender\ncharacter,아서,Arthur,male\n",
+            0.9,
+            &info,
+        );
+        let rows = glossary_history::versions(&dir.path().join("glossary.csv"));
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].kind, glossary_history::KIND_DEDUP);
+        assert_eq!(rows[0].operation, "dedup_single_pass");
+        assert_eq!(rows[0].chunk, "2/3");
+        assert_eq!(rows[0].entries_before, Some(0));
+        assert_eq!(rows[0].label, "Dedup · Single Pass Chapter 1 2/3");
+
+        // tracking off: nothing is recorded
+        let mut off = serde_json::Map::new();
+        off.insert(glossary_history::SETTING_TRACKING.into(), serde_json::json!(false));
+        store.settings().patch(&off).unwrap();
+        harvest_and_sync_glossary_recorded(&store, &bus, "job", &book, "c", "", 0.9, &info);
+        assert_eq!(glossary_history::versions(&dir.path().join("glossary.csv")).len(), 1);
     }
 }

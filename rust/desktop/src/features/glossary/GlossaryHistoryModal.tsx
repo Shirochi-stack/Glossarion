@@ -23,19 +23,18 @@ import type {
   GlossaryHistoryView,
 } from "../../lib/api";
 import { revealPath } from "../../lib/platform";
+import { KIND_FILTERS, comparisonTitle, filterVersions, isPassVersion } from "./glossaryHistoryFilters";
 
-type OperationFilter = "all" | "editor_save" | "extraction" | "refinement" | "outside" | "restore_version";
 type DiffTab = "entries" | "file";
 type ChangeKind = "added" | "removed" | "modified";
 
-const OP_FILTERS: Array<{ value: OperationFilter; label: string }> = [
-  { value: "all", label: "All changes" },
-  { value: "editor_save", label: "Editor saves" },
-  { value: "extraction", label: "Extractions" },
-  { value: "refinement", label: "Refinements" },
-  { value: "outside", label: "Outside changes" },
-  { value: "restore_version", label: "Restores" },
-];
+/** The colour of a version's kind tag (Dedup / Stop / Unified) in the list. */
+function kindTagClass(v: GlossaryHistoryVersion): string {
+  if (v.kind === "dedup") return "bg-sky-500/15 text-sky-400";
+  if (v.kind === "stop") return "bg-rose-500/15 text-rose-400";
+  if (v.operation === "unified") return "bg-violet-500/15 text-violet-400";
+  return "";
+}
 
 function formatTimestamp(ts: number): string {
   if (!ts) return "—";
@@ -97,7 +96,7 @@ export function GlossaryHistoryModal({
   const [notice, setNotice] = useState("");
 
   // Version list filters
-  const [opFilter, setOpFilter] = useState<OperationFilter>("all");
+  const [opFilter, setOpFilter] = useState<string>("all");
   const [hideEmpty, setHideEmpty] = useState(false);
   const [versionQuery, setVersionQuery] = useState("");
 
@@ -216,25 +215,11 @@ export function GlossaryHistoryModal({
     };
   }, [api, bookRef, selectedNewer, compareAgainst]);
 
-  const filteredVersions = useMemo(() => {
-    const all = view?.versions ?? [];
-    const q = versionQuery.trim().toLowerCase();
-    return all.filter((v) => {
-      if (opFilter !== "all") {
-        if (opFilter === "outside") {
-          if (v.operation !== "outside" && v.operation !== "opened") return false;
-        } else if (v.operation !== opFilter) {
-          return false;
-        }
-      }
-      if (hideEmpty && v.added === 0 && v.removed === 0 && v.modified === 0) return false;
-      if (q) {
-        const hay = `${v.label} ${v.operation} ${v.note || ""} ${v.id}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [view?.versions, opFilter, hideEmpty, versionQuery]);
+  // the kind filter, the live "Filter What…" text and "hide empty", combined
+  const filteredVersions = useMemo(
+    () => filterVersions(view?.versions ?? [], { kind: opFilter, what: versionQuery, hideEmpty }),
+    [view?.versions, opFilter, hideEmpty, versionQuery],
+  );
 
   const filteredChanges = useMemo(() => {
     const all = diffResult?.changes ?? [];
@@ -357,10 +342,18 @@ export function GlossaryHistoryModal({
   };
 
   const selectedVersionObj: GlossaryHistoryVersion | undefined = view?.versions.find((v) => v.id === selectedNewer);
+  // a deduplication pass or stop is not a saved file: nothing to restore
+  const selectedIsPass = isPassVersion(selectedVersionObj);
+  const diffTitle = useMemo(() => {
+    if (!diffResult || !selectedVersionObj) return "";
+    if (diffResult.older === "current") return `Current glossary → ${selectedVersionObj.label}`;
+    const older = view?.versions.find((v) => v.id === diffResult.older);
+    return comparisonTitle(selectedVersionObj, older, diffResult);
+  }, [diffResult, selectedVersionObj, view?.versions]);
 
   const compareOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = [
-      { value: "__prev__", label: "Previous version" },
+      { value: "__prev__", label: selectedIsPass ? "Before this pass" : "Previous version" },
       { value: "current", label: "Current glossary" },
       { value: "", label: "Empty glossary" },
     ];
@@ -372,7 +365,7 @@ export function GlossaryHistoryModal({
       });
     }
     return opts;
-  }, [view?.versions, selectedNewer]);
+  }, [view?.versions, selectedNewer, selectedIsPass]);
 
   return (
     <div
@@ -485,18 +478,20 @@ export function GlossaryHistoryModal({
         {/* Split Body: Left Versions List + Right Diff Viewer */}
         <div className="flex min-h-0 flex-1">
           {/* Left Versions Pane */}
-          <aside className="flex w-[360px] shrink-0 flex-col border-r border-hairline bg-sidebar">
+          {/* half the window: the What titles carry each pass's source and phase */}
+          <aside className="flex w-1/2 min-w-[360px] shrink-0 flex-col border-r border-hairline bg-sidebar">
             <div className="space-y-2 border-b border-hairline p-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11.5px] font-semibold uppercase tracking-wider text-muted">
-                  Versions ({filteredVersions.length})
+                  Versions ({filteredVersions.length}
+                  {filteredVersions.length !== (view?.versions.length ?? 0) ? ` of ${view?.versions.length ?? 0}` : ""})
                 </span>
                 <SelectDropdown
-                  label="Operation filter"
+                  label="Kind filter"
                   value={opFilter}
-                  onChange={(v) => setOpFilter(v as OperationFilter)}
-                  options={OP_FILTERS}
-                  className="w-40"
+                  onChange={setOpFilter}
+                  options={KIND_FILTERS}
+                  className="w-56"
                 />
               </div>
               <div className="relative">
@@ -504,7 +499,8 @@ export function GlossaryHistoryModal({
                 <input
                   value={versionQuery}
                   onChange={(e) => setVersionQuery(e.target.value)}
-                  placeholder="Filter versions…"
+                  placeholder="Filter What…"
+                  aria-label="Filter What"
                   className="h-7.5 w-full rounded-[6px] border border-hairline bg-field pl-7 pr-2 text-[12px] text-fg outline-none focus:border-accent"
                 />
               </div>
@@ -545,10 +541,19 @@ export function GlossaryHistoryModal({
                           : "border-transparent hover:bg-card-hover"
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-[12.5px] font-medium text-fg">{v.label}</span>
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="min-w-0 break-words text-[12.5px] font-medium text-fg" title={v.tooltip || v.label}>
+                          {kindTagClass(v) && (
+                            <span className={`mr-1.5 rounded px-1 py-px text-[10.5px] font-semibold ${kindTagClass(v)}`}>
+                              {v.label.split(" · ")[0]}
+                            </span>
+                          )}
+                          <span>{kindTagClass(v) ? v.label.split(" · ").slice(1).join(" · ") : v.label}</span>
+                        </span>
                         <span className="shrink-0 font-mono text-[10.5px] text-muted tabular-nums">
-                          {v.entries} terms
+                          {isPassVersion(v) && v.entries_before != null
+                            ? `${v.entries_before} → ${v.entries} terms`
+                            : `${v.entries} terms`}
                         </span>
                       </div>
                       <div className="mt-1 flex items-center justify-between gap-2 text-[11px] tabular-nums">
@@ -576,6 +581,14 @@ export function GlossaryHistoryModal({
 
           {/* Right Diff Viewer Pane */}
           <div className="flex min-w-0 flex-1 flex-col">
+            {diffTitle && (
+              <div
+                className="truncate border-b border-hairline bg-card px-4 py-1.5 text-[12px] font-medium text-fg"
+                title={selectedVersionObj?.tooltip || diffTitle}
+              >
+                {diffTitle}
+              </div>
+            )}
             {/* Compare Bar + Tabs */}
             <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-hairline bg-card/60 px-4 py-2.5">
               <div className="flex flex-wrap items-center gap-2 text-[12px]">
@@ -835,7 +848,12 @@ export function GlossaryHistoryModal({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={!selectedVersionObj || restoring}
+                  disabled={!selectedVersionObj || selectedIsPass || restoring}
+                  title={
+                    selectedIsPass
+                      ? "A deduplication pass or stop is not a saved file: restore a file version instead."
+                      : undefined
+                  }
                   onClick={() => setConfirmRestore(true)}
                   className="inline-flex items-center gap-1.5 rounded-[7px] bg-accent px-3 py-1.5 text-[12px] font-semibold text-[var(--accent-fg)] hover:opacity-95 disabled:opacity-40"
                 >
