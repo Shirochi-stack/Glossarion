@@ -1136,6 +1136,13 @@ impl OpenAiCompatibleAdapter {
         }
 
         let text = extract_thinking_and_content(&content_acc).0;
+        // PySide6 parity (unified_api_client.py, OpenAI-compatible stream): a stream that ends with
+        // no finish_reason is "incomplete", i.e. truncated. An empty answer keeps no finish_reason,
+        // so the empty-response and "Unknown Finish as Prohibited" checks still see it.
+        let finish_reason = match finish_reason {
+            None if !text.trim().is_empty() => Some("incomplete".to_string()),
+            other => other,
+        };
         Ok(CompletionResponse {
             text,
             thinking_text: thinking_acc,
