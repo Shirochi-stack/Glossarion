@@ -1704,6 +1704,8 @@ mod tests {
         assert_eq!(cmp.pass_kind.as_deref(), Some(KIND_DEDUP));
         assert_eq!(cmp.older, None);
         assert_eq!(cmp.counts["removed"], 1);
+        // its File diff tab has the removed entry's line (the before -> after text of the pass)
+        assert!(cmp.lines.iter().any(|l| l.kind == "removed"));
 
         // the same file again is still a duplicate of the newest *file* version
         assert!(record(&gpath, "editor_save", &v1, &cfg, false, "").is_none());
