@@ -434,7 +434,7 @@ where
     ) {
         let any_flagged = chapters
             .iter()
-            .any(|c| c.qa_failed || c.status == "qa_failed");
+            .any(|c| c.needs_qa_retry());
         if !any_flagged {
             bus.log_stage(
                 job_id,
@@ -504,7 +504,8 @@ where
             skipped_chapters += 1;
             continue;
         }
-        if mode == "failed" && !(ch.qa_failed || ch.status == "qa_failed") {
+        // Ignored QA failures are treated as completed: the "failed" mode leaves them alone.
+        if mode == "failed" && !ch.needs_qa_retry() {
             skipped_chapters += 1;
             continue;
         }

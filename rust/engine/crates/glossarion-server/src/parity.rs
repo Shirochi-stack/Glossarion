@@ -1240,6 +1240,7 @@ async fn qa_chapters(
             "title": ch.title,
             "status": ch.status,
             "qa_failed": qa_failed,
+            "qa_ignored": ch.is_qa_ignored(),
             "issue_count": issues.len(),
             "issues": issues,
             "issue_classes": issue_classes,
@@ -1523,13 +1524,13 @@ fn build_sdlxliff_piece_with_key(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("chapter_{:04}.html", idx + 1)),
             "progress_key": ch.key,
-            "status_color": if ch.qa_failed { "red" } else if ch.status == "completed" { "green" } else { "yellow" },
+            "status_color": if ch.is_qa_ignored() { "pink" } else if ch.qa_failed { "red" } else if ch.status == "completed" { "green" } else { "yellow" },
             "red_count": if ch.qa_failed { ch.qa_issues.len() } else { 0 },
             "yellow_count": 0,
             "purple_count": 0,
             "source_count": 0,
             "target_count": 0,
-            "completed": ch.status == "completed",
+            "completed": ch.is_done(),
         }));
     }
     let active = chapters.get(active_idx)?;

@@ -338,6 +338,8 @@ export interface ProgressChapter {
   status: string;
   qa_failed: boolean;
   qa_issues: string[];
+  /** "Ignore QA failure": status stays qa_failed (issues kept); treated as completed. */
+  qa_ignored?: boolean;
   model: string;
   chunks: number;
   output_file: string;
@@ -384,7 +386,7 @@ export interface SdlxliffPieceSummary {
   header: string;
   output_name: string;
   progress_key: string;
-  status_color: "green" | "yellow" | "purple" | "red";
+  status_color: "green" | "yellow" | "purple" | "red" | "pink";
   red_count: number;
   yellow_count: number;
   purple_count: number;
@@ -610,6 +612,8 @@ export interface ProgressView {
     in_progress: number;
     pending: number;
     qa_failed: number;
+    /** Ignored QA failures (also counted in completed). */
+    qa_ignored?: number;
     refined?: number;
     glossary_extracted?: number;
   };
@@ -1234,6 +1238,12 @@ export class Api {
     this.request<ProgressView>("/api/progress/reset", {
       method: "POST",
       body: JSON.stringify({ folder, keys, delete_files: deleteFiles }),
+    });
+  /** "Ignore QA failure" (ignored = true) / "Unignore" (false); only QA-failed chapters change. */
+  setProgressQaIgnored = (folder: string, keys: string[], ignored: boolean) =>
+    this.request<{ folder: string; ignored: boolean; changed: number }>("/api/progress/qa-ignore", {
+      method: "POST",
+      body: JSON.stringify({ folder, keys, ignored }),
     });
   replaceProgressChapters = (payload: {
     folder: string;
