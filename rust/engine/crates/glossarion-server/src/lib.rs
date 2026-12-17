@@ -3004,7 +3004,24 @@ async fn deduplicate_glossary(
     if let Some(ref dir) = out_dir {
         let _ = glossarion_core::glossary::auto_backup_glossary_file(&st.glossary, &book_id, dir, "before_remove_dupes");
     }
+    // Remove Duplicates is a dedup pass of the diff history (the file as it was is recorded first)
+    let gpath = glossary_file_path_for(&st, &book_id, out_dir.as_deref());
+    let pass_before = if glossary_history::is_enabled(&st.config) {
+        let terms = st.glossary.list(&book_id).unwrap_or_default();
+        let _ = glossary_history::catch_up(&gpath, &terms, &st.config, "outside");
+        Some(terms)
+    } else {
+        None
+    };
     let removed = st.glossary.deduplicate(&book_id).unwrap_or(0);
+    if let Some(before) = &pass_before {
+        let after = st.glossary.list(&book_id).unwrap_or_default();
+        let info = glossary_history::PassInfo::dedup(
+            "dedup_editor",
+            format!("Glossary Editor: Remove Duplicates ({removed} removed)"),
+        );
+        let _ = glossary_history::record_dedup(&gpath, &info, before, &after, &st.config);
+    }
     if let Some(ref dir) = out_dir {
         let _ = st.glossary.export_book_files(&book_id, dir);
     }

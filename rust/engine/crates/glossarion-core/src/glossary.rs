@@ -1230,6 +1230,17 @@ impl GlossaryStore {
         crate::config::ConfigStore::new(self.db.clone())
     }
 
+    /// A book's title for messages and the diff history (its id when the book is not in the library).
+    pub fn book_title(&self, book_id: &str) -> String {
+        self.db
+            .get_book(book_id)
+            .ok()
+            .flatten()
+            .map(|b| b.title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| book_id.to_string())
+    }
+
     /// Every book that has glossary entries (the unified glossary's inputs).
     pub fn book_ids(&self) -> Result<Vec<String>> {
         self.db.with_conn(|c| {

@@ -632,14 +632,28 @@ export interface GlossaryHistoryVersion {
   id: string;
   time: number;
   operation: string;
+  /** The list title: the kind tag once, then source + phase ("Dedup · Extraction batch 1/3 (...)"). */
   label: string;
-  sha: string;
-  size: number;
+  /** The operation's full name ("Deduplication: glossary extraction"). */
+  operation_label?: string;
+  /** The full context (tooltip and diff header). */
+  tooltip?: string;
+  /** "dedup" (a deduplication pass) / "stop" (a stop version); absent for a file version. */
+  kind?: string;
+  /** Which run, batch, chunk or phase. */
+  context?: string;
+  sha?: string;
+  size?: number;
   entries: number;
+  /** A pass's entry count before it. */
+  entries_before?: number;
   added: number;
   removed: number;
   modified: number;
   note?: string;
+  /** A per-chunk pass: its chunk (1-based, by request) and the chunk count. */
+  chunk?: number;
+  chunks?: number;
 }
 
 export interface GlossaryHistoryView {
@@ -684,6 +698,8 @@ export interface GlossaryCompareResult {
   counts: { added: number; removed: number; modified: number; [k: string]: number };
   entry_types: string[];
   changed_fields: string[];
+  /** The newer side is a pass compared with its own entries before it. */
+  dedup_before?: boolean;
 }
 
 export interface GlossaryProfilesResponse {
