@@ -5265,7 +5265,12 @@ impl JobEngine {
                 // the same source fingerprint as translation: a replaced EPUB's chapters are read again
                 let chapters = match engine.check_source_inline(&jid, &book).await {
                     Some(check) if check.rows.is_some() => {
-                        engine.progress.list_chapters(&book.id).map(|(_, c)| c).unwrap_or(chapters)
+                        // the chapters asked for that are still in the book, at their new places
+                        let asked: std::collections::HashSet<String> =chapters.iter().map(|c| c.key.clone()).collect();
+                        match engine.progress.list_chapters(&book.id) {
+                            Ok((_, rows)) => rows.into_iter().filter(|c| asked.contains(&c.key)).collect(),
+                            Err(_) => chapters,
+                        }
                     }
                     _ => chapters,
                 };
