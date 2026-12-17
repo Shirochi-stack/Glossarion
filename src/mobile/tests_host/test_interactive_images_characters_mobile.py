@@ -1037,22 +1037,36 @@ def test_pick_characters_ticks_exactly_which_glossary_characters_get_a_card(tmp_
             assert screen.pick_button.content == "☑ Pick characters…" and not screen.pick_button.disabled
             editor = screen.open_pick()
             assert isinstance(editor, ChecklistEditor)
-            assert editor.options == ["Mira", "Tomas"] and editor.checked == {"Mira": True, "Tomas": True}
-            assert [box.key for box in editor.boxes.values()] == ["ix-pick-Mira", "ix-pick-Tomas"]
+            assert editor.options == ["Mira", "Tomas", "Greyhaven"]   # every entry type: Greyhaven is a location
+            assert [box.key for box in editor.boxes.values()] == ["ix-pick-Mira", "ix-pick-Tomas", "ix-pick-Greyhaven"]
+            # the search box and the entry-type dropdown narrow the list; Select all / none change only what shows
+            assert editor.search_field.key == "ix-pick-search"
+            assert [o.text for o in editor.kind_dropdown.options] == ["All types (3)", "Character (2)", "Location (1)"]
+            editor.search_field.value = "tom"
+            editor.apply_filter()
+            assert [n for n, box in editor.boxes.items() if box.visible] == ["Tomas"]
+            editor.set_all(False)
+            assert editor.collect() == ["Mira"]
+            editor.search_field.value = "zzz"
+            editor.apply_filter()
+            assert editor.no_match.visible
+            editor.search_field.value = ""
+            editor.apply_filter()
+            assert not editor.no_match.visible and all(box.visible for box in editor.boxes.values())
             editor.set_all(False)
             assert editor.collect() == []
             editor.set_all(True)
-            editor.boxes["Mira"].value = False
+            editor.boxes["Mira"].value = editor.boxes["Greyhaven"].value = False
             assert await editor.save() is True
             assert core.load_references(str(folder))["picked"] == ["Tomas"]
             # Mira stays listed (the book keeps her picture and profile), noted as not picked
             assert _keys(screen) == ["ix-ref-Tomas", "ix-ref-Mira"]
             assert _find(screen.refs_list.controls[1], "ix-ref-note-Mira").value == "(not picked)"
-            assert screen.pick_note.value == "Picked by you: 1 of 2 (Max characters is not used)"
+            assert screen.pick_note.value == "Picked by you: 1 of 3 glossary entries (Max characters is not used)"
             assert screen.unpick_button.visible
             assert screen.selected_names() == ["Tomas"]
             # reopened, the sheet ticks the pick
-            assert screen.open_pick().checked == {"Mira": False, "Tomas": True}
+            assert screen.open_pick().checked == {"Mira": False, "Tomas": True, "Greyhaven": False}
             await screen.clear_pick()
             assert "picked" not in core.load_references(str(folder))
             assert _keys(screen) == ["ix-ref-Mira", "ix-ref-Tomas"] and not screen.unpick_button.visible

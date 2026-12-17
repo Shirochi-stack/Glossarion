@@ -63,7 +63,7 @@ def test_a_pick_takes_exactly_the_ticked_glossary_characters_in_glossary_order_w
     settings = _settings(interactive_images_reference_max_characters=1)
     assert core.selected_reference_characters(ENTRIES, settings, refs) == ['Mira', 'Hana', 'Rowan']
     assert core.selected_reference_characters(ENTRIES, settings, refs, hand_added=False) == ['Mira', 'Hana']
-    assert core.pick_state_text(ENTRIES, settings, refs) == "Picked by you: 2 of 3 (Max characters is not used)"
+    assert core.pick_state_text(ENTRIES, settings, refs) == "Picked by you: 2 of 4 glossary entries (Max characters is not used)"
     # an empty pick is a pick: no glossary character, the hand-added ones stay
     core.set_picked_characters(refs, [])
     assert core.selected_reference_characters(ENTRIES, settings, refs) == ['Rowan']
@@ -73,21 +73,26 @@ def test_a_pick_takes_exactly_the_ticked_glossary_characters_in_glossary_order_w
     assert core.selected_reference_characters(ENTRIES, settings, refs) == ['Mira']
 
 
-def test_a_pick_matches_the_raw_name_or_an_alias_and_still_obeys_the_entry_types():
+def test_a_pick_matches_the_raw_name_or_an_alias_and_takes_any_entry_type():
     refs = core.empty_references()
     core.set_picked_characters(refs, ['토마스', 'Greyhaven'])
-    assert core.selected_reference_characters(ENTRIES, _settings(), refs) == ['Tomas']
+    # a pick bypasses the entry types (Greyhaven is a location) and the minimum letters: you chose it
+    assert core.selected_reference_characters(ENTRIES, _settings(), refs) == ['Tomas', 'Greyhaven']
     core.set_picked_characters(refs, ['Tom', 'Greyhaven'])
-    assert core.selected_reference_characters(ENTRIES, _settings(), refs) == ['Tomas']
-    every_type = _settings(interactive_images_reference_mode='all')
-    assert core.selected_reference_characters(ENTRIES, every_type, refs) == ['Tomas', 'Greyhaven']
+    assert core.selected_reference_characters(ENTRIES, _settings(interactive_images_reference_min_chars=9),
+                                              refs) == ['Tomas', 'Greyhaven']
+    # a picked entry of another type is also a name a chapter can mention
+    assert core.selected_characters(ENTRIES, _settings(), refs) == ['Mira', 'Tomas', 'Hana', 'Greyhaven']
 
 
-def test_saving_the_list_keeps_earlier_picks_the_filter_hides_now():
+def test_saving_the_list_keeps_earlier_picks_no_longer_in_the_glossary():
     refs = core.empty_references()
     core.set_picked_characters(refs, ['Greyhaven', 'Mira'])
-    # the list shows the characters only (Greyhaven is a location): ticking Hana keeps Greyhaven, drops Mira
-    assert core.updated_pick(ENTRIES, _settings(), refs, ['Hana']) == ['Hana', 'Greyhaven']
+    core.set_picked_characters(refs, ['Greyhaven', 'Mira', 'Ghost'])
+    # the list shows every entry: ticking Hana drops Greyhaven and Mira, keeps Ghost (no longer in the glossary)
+    assert core.updated_pick(ENTRIES, _settings(), refs, ['Hana']) == ['Hana', 'Ghost']
+    assert core.pick_pool(ENTRIES) == [('Mira', 'character'), ('Tomas', 'character'), ('Hana', 'character'),
+                                       ('Greyhaven', 'location')]
     assert core.updated_pick(ENTRIES, _settings(), core.empty_references(), ['Tomas']) == ['Tomas']
 
 
@@ -120,7 +125,7 @@ def test_the_cards_note_a_glossary_character_left_out_of_the_pick():
     core.set_picked_characters(refs, ['Hana'])
     selected = core.selected_reference_characters(ENTRIES, settings, refs, hand_added=False)
     assert core.reference_card_rows(ENTRIES, settings, refs, selected) == [
-        ('Hana', ''), ('Greyhaven', '(outside the filter)'), ('Rowan', '(not in glossary)'),
+        ('Hana', ''), ('Greyhaven', '(not picked)'), ('Rowan', '(not in glossary)'),
         ('Tomas', '(not picked)')]
 
 
@@ -215,7 +220,7 @@ def test_the_characters_menu_picks_characters_and_can_go_back_to_the_cap(book, q
         assert seen == {'listed': ['Mira', 'Tomas', 'Hana'], 'ticked': ['Mira', 'Tomas']}
         assert list(editor._card_names) == ['Tomas', 'Hana']
         assert not editor.unpick_btn.isHidden() and not editor.max_chars_spin.isEnabled()
-        assert editor.pick_label.text() == "Picked by you: 2 of 3 (Max characters is not used)"
+        assert editor.pick_label.text() == "Picked by you: 2 of 3 glossary entries (Max characters is not used)"
         assert core.load_references(str(book))['picked'] == ['Tomas', 'Hana']
         # the redraw / Generate targets follow the pick
         assert core.selected_reference_characters(editor._entries, editor._settings(), editor.refs) == ['Tomas', 'Hana']
@@ -246,6 +251,33 @@ def test_cancel_keeps_the_book_without_a_pick(book, qt_cleanup):
         assert list(editor._card_names) == ['Mira', 'Tomas', 'Hana']
     finally:
         editor.deleteLater()
+
+
+def test_the_pick_list_has_a_search_box_and_an_entry_type_dropdown(qt_cleanup):
+    from other_settings import build_checklist_dialog
+
+    host = SimpleNamespace(_create_styled_checkbox=lambda text: __import__(
+        'PySide6.QtWidgets', fromlist=['QCheckBox']).QCheckBox(text))
+    pool = core.pick_pool(ENTRIES)
+    dlg = build_checklist_dialog(host, None, "Pick characters", "Tick:", [(n, n) for n, _k in pool], ['Mira'],
+                                 select_buttons=True, search="Search names…", kinds=dict(pool))
+    try:
+        shown = lambda: [n for n, box in dlg.checkboxes.items() if not box.isHidden()]  # noqa: E731
+        assert [dlg.kind_combo.itemText(i) for i in range(dlg.kind_combo.count())] == [
+            'All types (4)', 'Character (3)', 'Location (1)']
+        assert shown() == ['Mira', 'Tomas', 'Hana', 'Greyhaven']
+        dlg.search.setText('HA')
+        assert shown() == ['Hana', 'Greyhaven']
+        dlg.kind_combo.setCurrentIndex(2)
+        assert shown() == ['Greyhaven']
+        # Select all ticks only what is shown; Save keeps the hidden ticks
+        dlg.select_all_btn.click()
+        dlg.search.setText('')
+        dlg.kind_combo.setCurrentIndex(0)
+        dlg.save_btn.click()
+        assert dlg.selected == ['Mira', 'Greyhaven']
+    finally:
+        dlg.deleteLater()
 
 
 def test_the_entry_types_dialog_is_the_same_checklist(qt_cleanup):

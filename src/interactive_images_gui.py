@@ -2736,22 +2736,23 @@ class ReferencesEditor(QWidget):
         self.max_chars_spin.setEnabled(not picked)
 
     def pick_dialog(self):
-        """The Pick characters checklist (Other Settings' entry-types dialog with Select all / Select none), built
-        but not shown: every glossary character the entry types and minimum letters allow, in glossary order, each
-        ticked when it gets a profile and art now (the pick, or the first Max characters)."""
+        """The Pick characters checklist (Other Settings' entry-types dialog with Select all / Select none, a search
+        box and an entry-type dropdown), built but not shown: every glossary entry of any type, in glossary order,
+        each ticked when it gets a profile and art now (the pick, or the first Max characters)."""
         from other_settings import build_checklist_dialog
 
         settings = self._settings()
-        pool = core.filtered_glossary_characters(self._entries, settings)
+        pool = core.pick_pool(self._entries)
         current = core.selected_reference_characters(self._entries, settings, self.refs, hand_added=False)
         items = []
-        for name in pool:
+        for name, _kind in pool:
             line = core.character_entry_text(self._entries, name, settings)
             items.append((name, name, line if line != name else ''))
         return build_checklist_dialog(
             self._row_host, self.window(), "Pick characters",
-            f"Tick the glossary characters that get a profile and a reference picture in this book ({len(pool)} "
-            f"listed: the entry types and minimum letters above choose them).", items, current, select_buttons=True,
+            f"Tick the glossary entries that get a profile and a reference picture in this book ({len(pool)} "
+            f"entries of every type).", items, current, select_buttons=True,
+            search="Search names…", kinds=dict(pool),
             note="Characters added with + Character are always included. Unticking a character keeps the profile and "
                  "pictures it already has.")
 
