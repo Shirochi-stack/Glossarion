@@ -331,6 +331,7 @@ from pdf_output_naming import (
     readable_pdf_section_filename,
 )
 from progress_core import cleanup_missing_files as _progress_core_cleanup_missing_files
+from progress_core import progress_entry_is_qa_ignored
 from metadata_progress import (
     METADATA_PROGRESS_KEY,
     build_metadata_progress_plan,
@@ -4532,6 +4533,8 @@ class ProgressManager:
             status = str(entry.get("status", "")).lower()
             if status not in retry_statuses and not entry.get("metadata_regeneration_requested"):
                 continue
+            if progress_entry_is_qa_ignored(entry) and not entry.get("metadata_regeneration_requested"):
+                continue
             if (
                 status == "qa_failed"
                 and not entry.get("metadata_regeneration_requested")
@@ -6663,6 +6666,18 @@ class ProgressManager:
                 )
             status = chapter_info.get("status")
             status_l = status.lower() if isinstance(status, str) else status or ""
+            # A QA failure the user ignored counts as completed while its
+            # output still exists (its QA status and message are kept).
+            if progress_entry_is_qa_ignored(chapter_info):
+                ignored_output = _existing_output_match(
+                    chapter_info.get("output_file"), chapter_info
+                )
+                if ignored_output:
+                    return (
+                        False,
+                        f"Chapter {actual_num} QA failure ignored (counts as completed): {ignored_output}",
+                        ignored_output,
+                    )
             # A saved truncated/partial HTML file is evidence to retain, not
             # evidence that the chapter is complete. The chunk ledger is the
             # authority whenever it still contains pending or QA-failed work.
@@ -6817,6 +6832,10 @@ class ProgressManager:
             expected_norm = _norm(output_filename)
             for k, info in self.prog.get("chapters", {}).items():
                 if _norm(info.get("output_file")) == expected_norm:
+                    if progress_entry_is_qa_ignored(info):
+                        ignored_output = _existing_output_match(info.get("output_file"), info)
+                        if ignored_output:
+                            return False, f"Chapter {info.get('actual_num', actual_num)} QA failure ignored (counts as completed): {ignored_output}", ignored_output
                     if _chunk_work_remains(info, k):
                         return True, None, info.get("output_file")
                     status = info.get("status")
@@ -21130,6 +21149,9 @@ def _process_refinement_or_tts_mode(config, client, chapters, out, progress_mana
         status = str(entry.get("status", "") or "").strip().lower()
         if failed_mode and status == "completed" and not _entry_has_chunk_qa_failures(entry):
             return "completed"
+        # An ignored QA failure counts as completed: not a failed-mode target.
+        if failed_mode and progress_entry_is_qa_ignored(entry):
+            return "completed"
         if status == "qa_failed":
             _collect(status)
 
@@ -31239,8 +31261,10 @@ def main(log_callback=None, stop_callback=None):
                     {},
                 )
             status = chapter_info.get("status")
-            
-            if status == "qa_failed":
+
+            if progress_entry_is_qa_ignored(chapter_info):
+                actual_successful += 1
+            elif status == "qa_failed":
                 qa_failed_count += 1
             elif status == "completed":
                 actual_successful += 1
@@ -31272,7 +31296,7 @@ def main(log_callback=None, stop_callback=None):
                         content_hash,
                         {},
                     )
-                if chapter_info.get("status") == "qa_failed":
+                if chapter_info.get("status") == "qa_failed" and not progress_entry_is_qa_ignored(chapter_info):
                     qa_failed_chapters.append(actual_num)
             
             print(f"   Failed chapters: {', '.join(map(str, sorted(qa_failed_chapters)))}")

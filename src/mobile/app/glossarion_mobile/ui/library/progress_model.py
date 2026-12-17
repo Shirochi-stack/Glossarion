@@ -110,7 +110,8 @@ PM_GROUP_ORDER = ("completed", "merged", "in_progress", "pending", "missing", "f
 #: Chips shown even at 0 (UI_SPEC §3.7: Completed and the missing/failed groups).
 _PINNED_GROUPS = ("completed", "missing", "failed")
 _DEFAULT_GROUPS = {
-    "completed": ("completed",), "merged": ("merged",), "in_progress": ("in_progress",), "pending": ("pending",),
+    "completed": ("completed", "qa_ignored"), "merged": ("merged",), "in_progress": ("in_progress",),
+    "pending": ("pending",),
     "missing": ("not_translated", "not_refined", "no_tts"), "failed": ("failed", "qa_failed", "refine_failed"),
     "skipped": ("skipped",),
 }
@@ -158,6 +159,8 @@ _MODES = {"text": "Text", "vision": "Vision", "image": "Image", "video": "Video"
 #: Chapters actions: id -> label (desktop context-menu wording).
 ACTION_LABELS: dict = {
     "remove_qa": "\U0001f9f9 Remove QA Failed Mark",
+    "ignore_qa": "\U0001f648 Ignore QA failure",
+    "unignore_qa": "\U0001f441️ Unignore",
     "remove_pending": "\U0001f9fd Remove Pending Mark",
     "remove_refinement": "⭐ Remove refinement status",
     "restore_in_progress": "Restore In Progress Status",
@@ -169,7 +172,8 @@ ACTION_LABELS: dict = {
 }
 #: ``progress_actions.row_actions`` ids -> our action ids.
 _ROW_ACTION_IDS = {
-    "remove_qa": "remove_qa", "remove_pending": "remove_pending", "remove_refinement": "remove_refinement",
+    "remove_qa": "remove_qa", "ignore_qa": "ignore_qa", "unignore_qa": "unignore_qa",
+    "remove_pending": "remove_pending", "remove_refinement": "remove_refinement",
     "restore_in_progress": "restore_in_progress", "delete_audio": "delete_audio", "resolve_qa": "resolve_qa",
     "insert_missing_image": "insert_image", "do_not_skip": "do_not_skip", "open_file": "open_file",
     "open_audio": "open_audio", "copy_qa": "copy_qa", "open_reader": "open_reader", "retranslate": "retranslate",
@@ -445,8 +449,8 @@ def write_refusal(service: Any) -> Optional[tuple]:
 
 
 #: ``plan_action`` actions that write the progress file (Do not skip writes the config only).
-WRITE_ACTIONS = frozenset({"remove_qa", "remove_pending", "remove_refinement", "restore_in_progress", "reset_tts",
-                           "delete_audio", "resolve_qa", "insert_image"})
+WRITE_ACTIONS = frozenset({"remove_qa", "ignore_qa", "unignore_qa", "remove_pending", "remove_refinement",
+                           "restore_in_progress", "reset_tts", "delete_audio", "resolve_qa", "insert_image"})
 
 
 def _row_vm(pres: Any) -> RowVM:
@@ -727,6 +731,13 @@ def plan_action(service: Any, view: ProgressView, action: str, rows: Sequence[Ro
         if not targets:
             return ActionPlan(action, refusal="None of the selected chapters have 'qa_failed' or 'failed' status.")
         return ActionPlan(action, targets, len(targets))
+    if action in ("ignore_qa", "unignore_qa"):
+        ignore = action == "ignore_qa"
+        targets = pa.plan_qa_ignore(prog, infos, ignore)
+        if not targets:
+            return ActionPlan(action, refusal="None of the selected chapters are QA failed." if ignore
+                              else "None of the selected chapters have an ignored QA failure.")
+        return ActionPlan(action, targets, len(targets))
     if action == "remove_refinement":
         keys = pa.refinement_status_keys(prog, infos)
         if not keys:
@@ -788,6 +799,10 @@ def apply_action(service: Any, view: ProgressView, plan: ActionPlan, *, restore_
         if action == "remove_qa":
             cleared = int((pa.remove_qa_marks(progress_file, output_dir, plan.targets) or {}).get("cleared", 0))
             return _result(f"Removed failed mark from {cleared} chapters.", cleared)
+        if action in ("ignore_qa", "unignore_qa"):
+            ignore = action == "ignore_qa"
+            result = pa.set_qa_ignored(progress_file, plan.targets, ignore)
+            return _result(pa.qa_ignore_message(result, ignore), (result or {}).get("changed"))
         if action == "remove_pending":
             result = pa.remove_pending_marks(progress_file, output_dir, plan.targets)
             # skipped selections stay Pending with no reason on screen: then the text is said

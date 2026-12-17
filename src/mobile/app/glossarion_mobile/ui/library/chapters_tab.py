@@ -112,8 +112,11 @@ QA_NO_FOLDER = "No output folder to scan"
 ACTION_RESULT_TITLES = {
     "remove_qa": "Success", "remove_pending": "Remove Pending Mark", "remove_refinement": "Success",
     "restore_in_progress": "In Progress Restored", "reset_tts": "TTS Reset", "delete_audio": "Audio Deleted",
-    "do_not_skip": "Do not skip",
+    "do_not_skip": "Do not skip", "ignore_qa": "Ignore QA failure", "unignore_qa": "Unignore",
 }
+#: Why Ignore QA failure / Unignore is off for a selection (only QA-failed / ignored chapter rows qualify).
+NOT_QA_FAILED_REASON = "No QA-failed chapter selected"
+NOT_QA_IGNORED_REASON = "No ignored QA failure selected"
 #: Desktop row menu: "🔍 Edit Translation" is offered when Manual editing is on for an HTML
 #: row, or when the source exists and the row has a translated output.
 EDIT_TRANSLATION_REASON = "No translated output for this row (turn on Manual editing to edit it)"
@@ -146,7 +149,8 @@ def _text_chapter(row: Any) -> bool:
 def row_palette_status(status: str) -> str:
     """Display status -> shared palette key (file_missing / unknown read as pending)."""
     return status if status in ("completed", "merged", "in_progress", "pending", "not_translated", "not_refined",
-                                "no_tts", "refine_failed", "failed", "qa_failed", "skipped") else "pending"
+                                "no_tts", "refine_failed", "failed", "qa_failed", "qa_ignored",
+                                "skipped") else "pending"
 
 
 def confirm_copy(action: str, count: int, extra: Optional[Mapping[str, Any]] = None) -> Optional[tuple]:
@@ -273,6 +277,7 @@ class ChaptersTab:
         self.selection_bar = SelectionTopBar(on_close=self.exit_selection, on_select_all=self.select_all,
                                              select_menu=[("Completed", lambda: self.select_group("completed")),
                                                           ("QA Failed", lambda: self.select_status("qa_failed")),
+                                                          ("QA ignored", lambda: self.select_status("qa_ignored")),
                                                           ("Failed group", lambda: self.select_group("failed"))],
                                              key="ch-selection")
         self.banner = ft.Container(visible=False, bgcolor=ft.Colors.ERROR_CONTAINER, padding=8,
@@ -853,11 +858,15 @@ class ChaptersTab:
             *trailing,
         ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.START)
         parts: list[ft.Control] = [main]
+        # an ignored QA failure reads pink (row tint + its kept QA message), never error red
+        ignored = row.status == "qa_ignored"
+        ignored_color = status_color("qa_ignored", dark) if ignored else None
         if row.qa_lines:
             open_qa = row.key in self.qa_open
             shown = row.qa_lines if open_qa else row.qa_lines[:1]
             parts.append(ft.Container(
-                content=ft.Text("\n".join(shown), theme_style=ft.TextThemeStyle.BODY_SMALL, color=ft.Colors.ERROR,
+                content=ft.Text("\n".join(shown), theme_style=ft.TextThemeStyle.BODY_SMALL,
+                                color=ignored_color or ft.Colors.ERROR,
                                 max_lines=None if open_qa else 2, overflow=ft.TextOverflow.ELLIPSIS, selectable=open_qa),
                 on_click=lambda e, k=row.key: self.toggle_qa(k), padding=ft.Padding.only(left=40), key="qa"))
         if row.children and row.key in self.expanded:
@@ -868,7 +877,8 @@ class ChaptersTab:
             key=ft.ScrollKey(row.key),
             padding=ft.Padding.symmetric(horizontal=8, vertical=6),
             border_radius=tokens.RADII["card"],
-            bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else ft.Colors.SURFACE_CONTAINER_LOW,
+            bgcolor=ft.Colors.SECONDARY_CONTAINER if selected else (
+                f"{ignored_color},0.12" if ignored else ft.Colors.SURFACE_CONTAINER_LOW),
             border=ft.Border.all(2, ft.Colors.PRIMARY) if selected else None,
             on_click=lambda e, r=row: self.on_row_tap(r),
             on_long_press=lambda e, r=row: self.on_row_long_press(r),
@@ -1127,6 +1137,11 @@ class ChaptersTab:
             return "Only in Audio output mode"
         if action in _SINGLE_ROW_ACTIONS and len(rows) != 1:
             return "Select one chapter"
+        if action in ("ignore_qa", "unignore_qa"):
+            # only QA-failed chapter rows (Ignore) / ignored ones (Unignore); the shared plan re-checks
+            wanted = "qa_failed" if action == "ignore_qa" else "qa_ignored"
+            if not any(r.status == wanted and r.kind != "chunk" for r in rows):
+                return NOT_QA_FAILED_REASON if action == "ignore_qa" else NOT_QA_IGNORED_REASON
         return None
 
     def bulk_actions(self, rows: Sequence[pm.RowVM]) -> tuple:
@@ -1139,8 +1154,8 @@ class ChaptersTab:
                        lambda: self.ctx.spawn(self.run_action("remove_qa", rows)), self._reason("remove_qa", rows)),
         ]
         more = []
-        for action in ("remove_pending", "remove_refinement", "restore_in_progress", "resolve_qa", "insert_image",
-                       "do_not_skip", "delete_audio"):
+        for action in ("ignore_qa", "unignore_qa", "remove_pending", "remove_refinement", "restore_in_progress",
+                       "resolve_qa", "insert_image", "do_not_skip", "delete_audio"):
             more.append(BulkAction(action, pm.ACTION_LABELS[action], "CHEVRON_RIGHT",
                                    (lambda a=action: self.ctx.spawn(self.run_action(a, rows))),
                                    self._reason(action, rows)))
@@ -1378,6 +1393,12 @@ class ChaptersTab:
                        key="row-insert-image"),
             ActionItem(pm.ACTION_LABELS["remove_qa"], lambda: self.ctx.spawn(self.run_action("remove_qa", rows)),
                        icon="CLEANING_SERVICES", disabled_reason=gate("remove_qa", "No QA mark"), key="row-remove-qa"),
+            ActionItem(pm.ACTION_LABELS["ignore_qa"], lambda: self.ctx.spawn(self.run_action("ignore_qa", rows)),
+                       icon="VISIBILITY_OFF", disabled_reason=gate("ignore_qa", NOT_QA_FAILED_REASON),
+                       key="row-ignore-qa"),
+            ActionItem(pm.ACTION_LABELS["unignore_qa"], lambda: self.ctx.spawn(self.run_action("unignore_qa", rows)),
+                       icon="VISIBILITY", disabled_reason=gate("unignore_qa", NOT_QA_IGNORED_REASON),
+                       key="row-unignore-qa"),
             ActionItem(pm.ACTION_LABELS["remove_pending"],
                        lambda: self.ctx.spawn(self.run_action("remove_pending", rows)), icon="PENDING_ACTIONS",
                        disabled_reason=gate("remove_pending", "Not a pending row with a saved output"),

@@ -216,6 +216,8 @@ STATUS_PALETTE: dict[str, PaletteValue] = {
     "refine_failed": ("#7F5F00", "#D8B24A"),
     "failed": "role:error",
     "qa_failed": "role:error",
+    # an ignored QA failure (counts as completed, keeps its QA message): desktop pink #f9a8d4
+    "qa_ignored": ("#BE185D", "#F9A8D4"),
     "skipped": ("#9AA0A6", "#9AA0A6"),
     "cooling": "semantic:warning",
     "disabled": "role:outlineVariant",
@@ -248,6 +250,7 @@ STATUS_STYLES: dict[str, StatusStyle] = {
     "refine_failed": StatusStyle("AUTO_FIX_HIGH", "Refine Failed"),
     "failed": StatusStyle("ERROR", "Failed"),
     "qa_failed": StatusStyle("REPORT", "QA Failed"),
+    "qa_ignored": StatusStyle("VISIBILITY_OFF", "QA Failed (ignored)"),
     "skipped": StatusStyle("SKIP_NEXT", "Skipped"),
     "cooling": StatusStyle("AC_UNIT", "Cooling"),
     "disabled": StatusStyle("BLOCK", "Disabled"),

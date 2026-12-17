@@ -6380,6 +6380,8 @@ def update_new_format_progress(prog, faulty_chapters, resolved_chapters, log, fo
             chapter_info["qa_issue_previews"] = {}
             chapter_info["qa_timestamp"] = time.time()
             chapter_info["duplicate_confidence"] = resolved_row.get("duplicate_confidence", 0)
+            # A passing chapter has no QA failure left to ignore.
+            chapter_info.pop("qa_ignored", None)
             # Keep content_hash/output_file untouched
 
             # DUPLICATE ENTRIES FIX: mirror the cleared QA fields onto any
@@ -6408,6 +6410,7 @@ def update_new_format_progress(prog, faulty_chapters, resolved_chapters, log, fo
                     _sib["qa_issue_previews"] = {}
                     _sib["qa_timestamp"] = chapter_info["qa_timestamp"]
                     _sib["duplicate_confidence"] = chapter_info["duplicate_confidence"]
+                    _sib.pop("qa_ignored", None)
 
             resolved_count += 1
             chapter_num = _choose_log_num(

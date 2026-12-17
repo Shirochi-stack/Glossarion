@@ -75,7 +75,9 @@ from progress_core import (
     _sync_parent_chunk_qa_summary,
     mutate_progress,
     progress_entry_has_qa_mark,
+    progress_entry_is_qa_ignored,
     progress_write_refusal,
+    QA_IGNORED_FIELD,
 )
 from sdlxliff_review_core import _sdlxliff_machine_translation_path
 from sdlxliff_sidecar_writer import _reset_sdlxliff_target_for_manual_retranslation
@@ -864,6 +866,99 @@ def _apply_remove_qa_failed_mark(prog, output_dir, failed_chapters):
         else:
             print(f"WARNING: Could not find chapter entry for {info.get('num')} ({info.get('output_file')})")
     return {'cleared': cleared_count, 'progress_updated': progress_updated}
+
+
+def _qa_ignore_progress_keys(prog, info):
+    """Progress keys of one selected row: its own key plus every entry on its output file."""
+    chapters = prog.get("chapters", {})
+    keys = []
+    progress_key = info.get('progress_key')
+    if progress_key and isinstance(chapters.get(progress_key), dict):
+        keys.append(progress_key)
+    else:
+        match = _find_progress_entry(info, prog)
+        if match:
+            keys.append(match[0])
+    if not keys:
+        return keys
+    target_out = chapters[keys[0]].get('output_file') or info.get('output_file')
+    target_norm = _normalize_filename(target_out) if target_out else ''
+    if target_norm:
+        for key, entry in chapters.items():
+            if (
+                key not in keys
+                and isinstance(entry, dict)
+                and entry.get('output_file')
+                and _normalize_filename(entry.get('output_file')) == target_norm
+            ):
+                keys.append(key)
+    return keys
+
+
+def plan_qa_ignore(prog, selected_chapters, ignore=True):
+    """Rows of a selection that Ignore QA failure (``ignore``) or Unignore can change.
+
+    Ignore takes QA-failed chapter rows that are not ignored yet; Unignore takes
+    ignored ones. Chunk rows and every other status are left out.
+    """
+    targets = []
+    chapters = prog.get("chapters", {}) if isinstance(prog, dict) else {}
+    for info in selected_chapters or []:
+        if not isinstance(info, dict) or info.get("is_chunk_progress") or info.get("is_image_page"):
+            continue
+        for key in _qa_ignore_progress_keys(prog, info):
+            entry = chapters.get(key)
+            if str((entry or {}).get("status") or "").lower() != "qa_failed":
+                continue
+            if progress_entry_is_qa_ignored(entry) != bool(ignore):
+                targets.append(info)
+                break
+    return targets
+
+
+def _apply_qa_ignore(prog, rows, ignore=True):
+    """Set or clear ``qa_ignored`` on the QA-failed entries of ``rows``; returns the counts.
+
+    Only the flag (and ``last_updated``) changes: status, QA issues and their
+    previews stay as they are, so Unignore gives back the exact QA-failed row.
+    """
+    changed_rows = 0
+    chapters = prog.get("chapters", {})
+    for info in plan_qa_ignore(prog, rows, ignore):
+        row_changed = False
+        for key in _qa_ignore_progress_keys(prog, info):
+            entry = chapters.get(key)
+            if str((entry or {}).get("status") or "").lower() != "qa_failed":
+                continue
+            if progress_entry_is_qa_ignored(entry) == bool(ignore):
+                continue
+            if ignore:
+                entry[QA_IGNORED_FIELD] = True
+            else:
+                entry.pop(QA_IGNORED_FIELD, None)
+            entry["last_updated"] = time.time()
+            row_changed = True
+        changed_rows += row_changed
+    return {'changed': changed_rows, 'progress_updated': bool(changed_rows)}
+
+
+def set_qa_ignored(progress_file, rows, ignore=True):
+    """Ignore QA failure / Unignore on the newest progress file (lock, re-read, merge)."""
+    return mutate_progress(
+        progress_file,
+        lambda prog: _apply_qa_ignore(prog, rows, ignore),
+    )
+
+
+def qa_ignore_message(result, ignore=True):
+    """The summary text of ``set_qa_ignored``."""
+    count = int((result or {}).get('changed', 0))
+    if ignore:
+        return (
+            f"Ignored the QA failure of {count} chapter(s). They count as completed "
+            "and keep their QA message; use Unignore to bring the QA failure back."
+        )
+    return f"Restored the QA failure of {count} chapter(s)."
 
 
 def refinement_status_keys(prog, selected_chapters):
@@ -1777,7 +1872,8 @@ def row_actions(owner, data, info, selected_infos=None):
     Returns action ids in menu order: ``do_not_skip`` alone for a skipped special
     file, otherwise ``open_file``, ``open_audio`` / ``delete_audio``, ``copy_qa``,
     ``open_reader``, ``retranslate``, ``resolve_qa``, ``insert_missing_image``,
-    ``remove_qa``, ``remove_pending``, ``remove_refinement``, ``restore_in_progress``.
+    ``remove_qa``, ``ignore_qa`` / ``unignore_qa`` (when a selected row qualifies),
+    ``remove_pending``, ``remove_refinement``, ``restore_in_progress``.
     """
     info = info if isinstance(info, dict) else {}
     try:
@@ -1805,10 +1901,16 @@ def row_actions(owner, data, info, selected_infos=None):
     if _progress_entry_has_missing_image_qa(progress_entry):
         actions.append('insert_missing_image')
     actions.append('remove_qa')
+    selected = selected_infos if selected_infos is not None else [info]
+    prog = data.get('prog') if isinstance(data, dict) else None
+    if isinstance(prog, dict):
+        if plan_qa_ignore(prog, selected, True):
+            actions.append('ignore_qa')
+        if plan_qa_ignore(prog, selected, False):
+            actions.append('unignore_qa')
     if _pending_mark_output_path(info, data.get('output_dir')):
         actions.append('remove_pending')
     actions.append('remove_refinement')
-    selected = selected_infos if selected_infos is not None else [info]
     if any((selected_info or {}).get('status') == 'in_progress' for selected_info in selected):
         actions.append('restore_in_progress')
     return actions
@@ -3182,7 +3284,10 @@ __all__ = [
     'insert_missing_images',
     'llm_token_repair_summary',
     'qa_issue_search_target',
+    'plan_qa_ignore',
     'plan_remove_qa_marks',
+    'qa_ignore_message',
+    'set_qa_ignored',
     'collapse_image_page_rows',
     'plan_retranslation',
     'prepare_single_qa_resolution',

@@ -168,10 +168,13 @@ from progress_actions import (  # noqa: F401 -- moved in U5; re-exported for des
     collapse_image_page_rows,
     find_row_audio,
     insert_missing_images,
+    plan_qa_ignore,
     plan_remove_qa_marks,
+    qa_ignore_message,
     refinement_status_keys,
     remove_qa_marks,
     reset_tts,
+    set_qa_ignored,
     resolve_image_qa,
     resolve_llm_token_qa,
     restore_in_progress,
@@ -13080,7 +13083,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 lb.scrollToItem(lb.item(nxt), QListWidget.PositionAtCenter)
             return _handler
 
-        lbl_completed.mousePressEvent   = _make_cycle_handler(('completed',))
+        lbl_completed.mousePressEvent   = _make_cycle_handler(('completed', 'qa_ignored'))
         lbl_in_progress.mousePressEvent = _make_cycle_handler(('in_progress',))
         lbl_pending.mousePressEvent     = _make_cycle_handler(('pending',))
         lbl_pending_translation.mousePressEvent = _make_cycle_handler(('pending_translation',))
@@ -13333,6 +13336,41 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             self._refresh_retranslation_data(data)
             
             self._styled_msgbox(QMessageBox.Information, data.get('dialog', self), "Success", f"Removed failed mark from {cleared_count} chapters.")
+
+        def set_qa_failure_ignored(ignore):
+            """Ignore QA failure / Unignore on the selected QA-failed rows."""
+            if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
+                return
+            selected_items = data['listbox'].selectedItems()
+            if not selected_items:
+                self._styled_msgbox(QMessageBox.Warning, data.get('dialog', self), "No Selection", "Please select at least one chapter.")
+                return
+            selected_indices = [data['listbox'].row(item) for item in selected_items]
+            selected_chapters = collapse_image_page_rows([
+                data['chapter_display_info'][i] for i in selected_indices
+            ], data['chapter_display_info'])
+            targets = plan_qa_ignore(data['prog'], selected_chapters, ignore)
+            title = "Ignore QA failure" if ignore else "Unignore"
+            if not targets:
+                self._styled_msgbox(
+                    QMessageBox.Warning, data.get('dialog', self), title,
+                    "None of the selected chapters are QA failed." if ignore
+                    else "None of the selected chapters have an ignored QA failure.",
+                )
+                return
+            try:
+                result = set_qa_ignored(data['progress_file'], targets, ignore)
+            except (OSError, ValueError, TypeError) as error:
+                self._styled_msgbox(
+                    QMessageBox.Warning, data.get('dialog', self), title,
+                    f"Could not update progress: {error}",
+                )
+                return
+            self._refresh_retranslation_data(data)
+            self._styled_msgbox(
+                QMessageBox.Information, data.get('dialog', self), title,
+                qa_ignore_message(result, ignore),
+            )
 
         def remove_refinement_status():
             if self._refuse_progress_write_while_job_runs(data.get('dialog', self)):
@@ -14892,6 +14930,7 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
             act_resolve_qa = None
             act_insert_img = act_remove_qa = act_remove_refinement = None
             act_remove_pending = None
+            act_ignore_qa = act_unignore_qa = None
             act_restore_in_progress = None
             act_copy_qa = act_open_epub_reader = None
             selected_infos = []
@@ -14951,6 +14990,20 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                     act_insert_img = menu.addAction("🖼️ Insert Missing Image")
 
                 act_remove_qa = menu.addAction("🧹 Remove QA Failed Mark")
+                # Ignore keeps the QA failure and its message but counts the
+                # chapter as completed (pink); Unignore brings the failure back.
+                _ignore_count = len(plan_qa_ignore(data['prog'], selected_infos, True))
+                _unignore_count = len(plan_qa_ignore(data['prog'], selected_infos, False))
+                act_ignore_qa = menu.addAction(
+                    f"🙈 Ignore QA failure ({_ignore_count})" if _ignore_count
+                    else "🙈 Ignore QA failure"
+                )
+                act_ignore_qa.setEnabled(bool(_ignore_count))
+                act_unignore_qa = menu.addAction(
+                    f"👁️ Unignore ({_unignore_count})" if _unignore_count
+                    else "👁️ Unignore"
+                )
+                act_unignore_qa.setEnabled(bool(_unignore_count))
                 if _pending_mark_output_path(display_info, data['output_dir']):
                     act_remove_pending = menu.addAction("🧽 Remove Pending Mark")
                 act_remove_refinement = menu.addAction(
@@ -15083,6 +15136,10 @@ class RetranslationMixin(ProgressViewMixin, SdlxliffAutogenMixin):
                 remove_pending_marks(pending_selected_infos)
             elif chosen == act_remove_qa:
                 remove_qa_failed_mark()
+            elif act_ignore_qa and chosen == act_ignore_qa:
+                set_qa_failure_ignored(True)
+            elif act_unignore_qa and chosen == act_unignore_qa:
+                set_qa_failure_ignored(False)
             elif chosen == act_remove_refinement:
                 remove_refinement_status()
             elif act_notepad_qa and chosen == act_notepad_qa:

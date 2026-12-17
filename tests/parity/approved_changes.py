@@ -9128,6 +9128,27 @@ APPROVED = (
         },
         "values": {},
     },
+    {
+        "date": "2026-12-17",
+        "what": "Progress Manager 'Ignore QA failure': a QA scan that passes a chapter also drops its qa_ignored flag "
+                "(an ignored QA failure keeps status qa_failed + its QA fields; a still-failing scan keeps the flag)",
+        "source": {
+            "src/scan_html_folder.py": [
+                ('            chapter_info["duplicate_confidence"] = resolved_row.get("duplicate_confidence", 0)\n'
+                 '            # Keep content_hash/output_file untouched\n',
+                 '            chapter_info["duplicate_confidence"] = resolved_row.get("duplicate_confidence", 0)\n'
+                 '            # A passing chapter has no QA failure left to ignore.\n'
+                 '            chapter_info.pop("qa_ignored", None)\n'
+                 '            # Keep content_hash/output_file untouched\n'),
+                ('                    _sib["duplicate_confidence"] = chapter_info["duplicate_confidence"]\n'
+                 '\n            resolved_count += 1\n',
+                 '                    _sib["duplicate_confidence"] = chapter_info["duplicate_confidence"]\n'
+                 '                    _sib.pop("qa_ignored", None)\n'
+                 '\n            resolved_count += 1\n'),
+            ],
+        },
+        "values": {},
+    },
 )
 
 
