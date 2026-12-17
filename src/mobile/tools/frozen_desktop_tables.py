@@ -406,9 +406,9 @@ class FrozenDesktopTables:
             ('http_pool_connections', ['http_pool_connections_entry', 'http_pool_connections_var'], 20, lambda v: safe_int(v, 20)),
             ('http_pool_maxsize', ['http_pool_maxsize_entry', 'http_pool_maxsize_var'], 50, lambda v: safe_int(v, 50)),
             ('ignore_retry_after', ['ignore_retry_after_checkbox', 'ignore_retry_after_var'], False, bool),
-            ('enable_streaming', ['enable_streaming_checkbox', 'enable_streaming_var'], False, bool),
-            ('allow_batch_stream_logs', ['allow_batch_stream_logs_checkbox', 'allow_batch_stream_logs_var'], False, bool),
-            ('stream_thinking_logs', ['stream_thinking_logs_checkbox', 'stream_thinking_logs_var'], False, bool),
+            ('enable_streaming', ['enable_streaming_checkbox', 'enable_streaming_var'], True, bool),
+            ('allow_batch_stream_logs', ['allow_batch_stream_logs_checkbox', 'allow_batch_stream_logs_var'], True, bool),
+            ('stream_thinking_logs', ['stream_thinking_logs_checkbox', 'stream_thinking_logs_var'], True, bool),
             ('max_retries', ['max_retries_var'], 7, lambda v: safe_int(v, 7)),
             ('indefinite_rate_limit_retry', ['indefinite_rate_limit_retry_var'], False, bool),
             ('respect_retry_after', ['respect_retry_after_var'], True, bool),
@@ -595,11 +595,11 @@ class FrozenDesktopTables:
             ('enable_video_output_mode_var', 'enable_video_output_mode', False),
             ('enable_audio_output_mode_var', 'enable_audio_output_mode', False),
             ('enable_refinement_output_mode_var', 'enable_refinement_output_mode', False),
-            ('enable_streaming_var', 'enable_streaming', False),
+            ('enable_streaming_var', 'enable_streaming', True),
             # Preserve streaming logs during batch mode; must be initialized here so save_config
             # keeps the user's choice even if the Other Settings dialog is never opened.
-            ('allow_batch_stream_logs_var', 'allow_batch_stream_logs', False),
-            ('stream_thinking_logs_var', 'stream_thinking_logs', False),
+            ('allow_batch_stream_logs_var', 'allow_batch_stream_logs', True),
+            ('stream_thinking_logs_var', 'stream_thinking_logs', True),
             ('html2text_escape_snob_var', 'html2text_escape_snob', False),
 
         ]

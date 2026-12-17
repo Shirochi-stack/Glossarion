@@ -174,11 +174,11 @@ def test_streaming_keys_match_the_desktop_group_and_the_shared_rules():
 
 
 # ==========================================================================
-# default ON on mobile, the desktop default unchanged
+# default ON on mobile and on the desktop
 # ==========================================================================
 
 
-def test_absent_toggles_are_on_on_mobile_and_off_on_desktop(tmp_path):
+def test_absent_toggles_are_on_on_mobile_and_on_desktop(tmp_path):
     import settings_rules
     import settings_schema
     from glossarion_mobile.state.setting_writes import streaming_enabled, streaming_mode, write_setting
@@ -190,9 +190,9 @@ def test_absent_toggles_are_on_on_mobile_and_off_on_desktop(tmp_path):
     assert write_setting(store, "streaming", True) == []  # already on: nothing written
     store.flush()
     assert _disk(tmp_path) == {}  # config.json gets no key for the default
-    # the desktop keeps its defaults (start-up / schema): absent means off there
-    assert settings_rules.streaming_mode({}) == "off"
-    assert all(settings_schema.effective_default(key) is False for key in FOUR)
+    # the desktop default is on too since 2026-12-17 (start-up / schema / settings_rules.STREAMING_DEFAULT)
+    assert settings_rules.STREAMING_DEFAULT is True and settings_rules.streaming_mode({}) == "on"
+    assert all(settings_schema.effective_default(key) is True for key in FOUR)
     # a saved (or imported) value wins over the mobile default
     (tmp_path / "saved").mkdir()
     saved, _schema = _store(tmp_path / "saved", ALL_OFF)

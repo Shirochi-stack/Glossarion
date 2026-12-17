@@ -1045,8 +1045,8 @@ pub async fn dispatch_completion(ctx: DispatchContext<'_>) -> Result<DispatchRes
         .get_u64_any(&["truncation_retry_attempts"], 3)
         .clamp(0, 3) as usize;
     let enable_streaming =
-        ctx.allow_streaming && ctx.config.get_bool_any(&["enable_streaming"], false);
-    let stream_thinking_logs = ctx.config.get_bool_any(&["stream_thinking_logs"], false);
+        ctx.allow_streaming && ctx.config.get_bool_any(&["enable_streaming"], true);
+    let stream_thinking_logs = ctx.config.get_bool_any(&["stream_thinking_logs"], true);
     let save_payloads = ctx
         .config
         .get_bool_any(&["debug_payload_logging", "save_payloads"], false);
