@@ -2213,7 +2213,7 @@ class _CharacterBridge(QObject):
 
 class ReferencesEditor(QWidget):
     """The Characters menu: for each character of the book's glossary that the filter selects (entry types, minimum
-    letters, cap) a card with its reference art, glossary line and profile, plus the book's art-style images.
+    letters, then the characters you picked or else the cap) a card with its reference art, glossary line and profile, plus the book's art-style images.
     Everything lives in the book's ``references.json`` and is saved the moment it changes.
 
     Generate / Regenerate run ``interactive_images_runner.build_character_references`` on a worker thread (Stop
@@ -2291,6 +2291,22 @@ class ReferencesEditor(QWidget):
             "Minimum letters in the name:", min_value, 'interactive_images_reference_min_chars',
             self._on_min_chars, unit="letters", margin=0)
         filter_layout.addWidget(self.min_row)
+        # the glossary characters picked by hand (this book's references.json); none picked: Max characters chooses
+        pick_row = QHBoxLayout()
+        self.pick_btn = _button("☑ Pick characters…", 'primary',
+                                "Tick exactly which of the glossary characters above get a profile and a reference "
+                                "picture (this book only). While some are picked, Max characters is not used.")
+        self.pick_btn.clicked.connect(self.pick_characters)
+        pick_row.addWidget(self.pick_btn)
+        self.pick_label = QLabel("")
+        self.pick_label.setStyleSheet("color: gray; font-size: 9pt;")
+        pick_row.addWidget(self.pick_label, 1)
+        self.unpick_btn = _button("↺ Use Max characters again", 'default',
+                                  "Forget the pick: the first Max characters of the glossary characters get a profile "
+                                  "and a picture again. Profiles and pictures already made stay.")
+        self.unpick_btn.clicked.connect(self.clear_pick)
+        pick_row.addWidget(self.unpick_btn)
+        filter_layout.addLayout(pick_row)
         limits = QHBoxLayout()
         limits.addWidget(QLabel("Max characters:"))
         self.max_chars_spin = QSpinBox()   # native: no stylesheet rule reaches it
@@ -2614,15 +2630,8 @@ class ReferencesEditor(QWidget):
         """``[(name, note)]`` in card order: the characters the filter selects (glossary order), then the names
         the book keeps images or a profile for that it does not select."""
         settings = self._settings()
-        selected = core.selected_reference_characters(self._entries, settings)
-        known = set(core.glossary_name_map(self._entries).values())
-        rows = [(name, '') for name in selected]
-        chosen = {name.casefold() for name in selected}
-        extra = {name for name in list((self.refs.get('characters') or {})) + list((self.refs.get('profiles') or {}))
-                 if name.casefold() not in chosen}
-        for name in sorted(extra, key=str.casefold):
-            rows.append((name, "(outside the filter)" if name in known else "(not in glossary)"))
-        return rows
+        selected = core.selected_reference_characters(self._entries, settings, self.refs, hand_added=False)
+        return core.reference_card_rows(self._entries, settings, self.refs, selected)
 
     def _render(self):
         enabled = bool(self.output_dir)
@@ -2671,6 +2680,7 @@ class ReferencesEditor(QWidget):
         # while this page generates, the label is its Stop and stays clickable
         self.generate_split.setEnabled(bool(self._running) or (enabled and bool(names) and not self._others_running()))
         self.add_char_btn.setEnabled(enabled and not self._running)
+        self._sync_pick(settings)
         selected = core.selected_reference_characters(self._entries, settings, self.refs)
         self.generate_split.set_note(core.own_art_note(self.refs, selected))
         self._update_redraw()
@@ -2712,6 +2722,63 @@ class ReferencesEditor(QWidget):
                 flash_saved(card.save_btn)
             except Exception:
                 pass
+
+    # ---- the glossary characters picked by hand -------------------------------------------------------
+    def _sync_pick(self, settings=None):
+        """The Pick characters row: how many are picked (or that Max characters chooses); Max characters is greyed
+        out while a pick exists."""
+        picked = core.picked_characters(self.refs) is not None
+        self.pick_btn.setEnabled(bool(self.output_dir) and not self._running)
+        self.pick_label.setText(core.pick_state_text(self._entries, settings or self._settings(), self.refs)
+                                if self.output_dir else "")
+        self.unpick_btn.setVisible(picked)
+        self.unpick_btn.setEnabled(not self._running)
+        self.max_chars_spin.setEnabled(not picked)
+
+    def pick_dialog(self):
+        """The Pick characters checklist (Other Settings' entry-types dialog with Select all / Select none), built
+        but not shown: every glossary character the entry types and minimum letters allow, in glossary order, each
+        ticked when it gets a profile and art now (the pick, or the first Max characters)."""
+        from other_settings import build_checklist_dialog
+
+        settings = self._settings()
+        pool = core.filtered_glossary_characters(self._entries, settings)
+        current = core.selected_reference_characters(self._entries, settings, self.refs, hand_added=False)
+        items = []
+        for name in pool:
+            line = core.character_entry_text(self._entries, name, settings)
+            items.append((name, name, line if line != name else ''))
+        return build_checklist_dialog(
+            self._row_host, self.window(), "Pick characters",
+            f"Tick the glossary characters that get a profile and a reference picture in this book ({len(pool)} "
+            f"listed: the entry types and minimum letters above choose them).", items, current, select_buttons=True,
+            note="Characters added with + Character are always included. Unticking a character keeps the profile and "
+                 "pictures it already has.")
+
+    def pick_characters(self):
+        """☑ Pick characters…: the ticked characters are saved as this book's pick (references.json)."""
+        if self._running or not self._need_book():
+            return None
+        dialog = self.pick_dialog()
+        try:
+            dialog.exec()
+            picked = dialog.selected
+        finally:
+            dialog.deleteLater()
+        if picked is None:
+            return None
+        core.set_picked_characters(self.refs, core.updated_pick(self._entries, self._settings(), self.refs, picked))
+        self.save()
+        self._render()
+        return picked
+
+    def clear_pick(self):
+        """↺ Use Max characters again: forget the pick."""
+        if self._running or not self._need_book():
+            return
+        core.set_picked_characters(self.refs, None)
+        self.save()
+        self._render()
 
     def _pick_images(self):
         files, _f = QFileDialog.getOpenFileNames(self, "Select reference images", "",
@@ -2961,6 +3028,8 @@ class ReferencesEditor(QWidget):
         if not busy:
             self.generate_split.setEnabled(not blocked and bool(self._cards))
         self.add_char_btn.setEnabled(not busy and bool(self.output_dir))
+        self.pick_btn.setEnabled(not busy and bool(self.output_dir))
+        self.unpick_btn.setEnabled(not busy)
 
     def _others_running(self):
         return bool(current_run(self.owner) or other_process_running(self.owner))

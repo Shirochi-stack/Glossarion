@@ -413,15 +413,6 @@ def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types,
     selected EPUB (``discover_glossary_entry_types``).
     """
     try:
-        from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QWidget
-
-        dlg = QDialog(parent)
-        dlg.setWindowTitle(title)
-        dlg.setMinimumSize(350, 300)
-        dlg_layout = QVBoxLayout(dlg)
-
-        dlg_layout.addWidget(QLabel(prompt))
-
         type_list = list(types) if types else discover_glossary_entry_types(self)
         listed = {t for listed_type in type_list
                   for t in (listed_type, listed_type[:-1] if listed_type.endswith('s') else listed_type + 's')}
@@ -432,48 +423,95 @@ def open_glossary_entry_types_dialog(self, parent, title, prompt, current_types,
                 listed.update((extra, extra[:-1] if extra.endswith('s') else extra + 's'))
         type_list.sort(key=lambda t: (0 if t.rstrip('s') == 'character' else 1, t))
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout(scroll_widget)
-
         # A saved "terms" still ticks a glossary that spells it "term".
         current_custom = set()
         for saved in current_types or []:
             saved = str(saved).strip().lower()
             current_custom.update((saved, saved[:-1] if saved.endswith('s') else saved + 's'))
-        type_checkboxes = {}
-        for entry_type in type_list:
-            cb = self._create_styled_checkbox(entry_type.capitalize())
-            cb.setChecked(entry_type in current_custom)
-            scroll_layout.addWidget(cb)
-            type_checkboxes[entry_type] = cb
-        scroll_layout.addStretch()
-        scroll.setWidget(scroll_widget)
-        dlg_layout.addWidget(scroll)
-
-        btn_row = QHBoxLayout()
-        save_btn = QPushButton("Save")
-        save_btn.setStyleSheet("background-color: #28a745; color: white; font-weight: bold; padding: 6px 16px;")
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.setStyleSheet("background-color: #6c757d; color: white; padding: 6px 16px;")
-        btn_row.addStretch()
-        btn_row.addWidget(save_btn)
-        btn_row.addWidget(cancel_btn)
-        dlg_layout.addLayout(btn_row)
-
-        result = {}
-
-        def _save_custom():
-            result['selected'] = [t for t, cb in type_checkboxes.items() if cb.isChecked()]
-            dlg.accept()
-        save_btn.clicked.connect(_save_custom)
-        cancel_btn.clicked.connect(dlg.reject)
-        dlg.exec()
-        return result.get('selected')
+        return open_checklist_dialog(self, parent, title, prompt,
+                                     [(entry_type, entry_type.capitalize()) for entry_type in type_list],
+                                     [entry_type for entry_type in type_list if entry_type in current_custom])
     except Exception as e:
         print(f"Error opening glossary entry types dialog: {e}")
         return None
+
+
+def build_checklist_dialog(self, parent, title, prompt, items, checked=(), *, select_buttons=False, note=None):
+    """The checkbox dialog of :func:`open_glossary_entry_types_dialog` (also Interactive Images' Pick characters):
+    ``prompt``, one styled checkbox per ``(value, label)`` or ``(value, label, tooltip)`` of ``items`` (ticked when
+    the value is in ``checked``), optionally Select all / Select none, and Save / Cancel. ``note``: a grey line under
+    the list. Not shown: ``dlg.exec()`` it; after Save ``dlg.selected`` is the ticked values (in ``items`` order),
+    else None. ``dlg.checkboxes`` maps each value to its checkbox."""
+    from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QScrollArea, QWidget
+
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(title)
+    dlg.setMinimumSize(350, 300)
+    dlg_layout = QVBoxLayout(dlg)
+    prompt_label = QLabel(prompt)
+    prompt_label.setWordWrap(True)
+    dlg_layout.addWidget(prompt_label)
+
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll_widget = QWidget()
+    scroll_layout = QVBoxLayout(scroll_widget)
+    ticked = set(checked or ())
+    dlg.checkboxes = {}
+    for item in items:
+        value, label = item[0], item[1]
+        cb = self._create_styled_checkbox(label)
+        cb.setChecked(value in ticked)
+        if len(item) > 2 and item[2]:
+            cb.setToolTip(item[2])
+        scroll_layout.addWidget(cb)
+        dlg.checkboxes[value] = cb
+    scroll_layout.addStretch()
+    scroll.setWidget(scroll_widget)
+    dlg_layout.addWidget(scroll)
+    if note:
+        note_label = QLabel(note)
+        note_label.setWordWrap(True)
+        note_label.setStyleSheet("color: gray; font-size: 9pt;")
+        dlg_layout.addWidget(note_label)
+
+    btn_row = QHBoxLayout()
+    if select_buttons:
+        buttons = []
+        for text, state in (("Select all", True), ("Select none", False)):
+            button = QPushButton(text)
+            button.setStyleSheet("background-color: #3a5f8a; color: white; padding: 4px 10px; border-radius: 3px;")
+            button.clicked.connect(lambda _c=False, s=state: [cb.setChecked(s) for cb in dlg.checkboxes.values()])
+            btn_row.addWidget(button)
+            buttons.append(button)
+        dlg.select_all_btn, dlg.select_none_btn = buttons
+    save_btn = QPushButton("Save")
+    save_btn.setStyleSheet("background-color: #28a745; color: white; font-weight: bold; padding: 6px 16px;")
+    cancel_btn = QPushButton("Cancel")
+    cancel_btn.setStyleSheet("background-color: #6c757d; color: white; padding: 6px 16px;")
+    btn_row.addStretch()
+    btn_row.addWidget(save_btn)
+    btn_row.addWidget(cancel_btn)
+    dlg_layout.addLayout(btn_row)
+    dlg.save_btn = save_btn
+    dlg.selected = None
+
+    def _save():
+        dlg.selected = [value for value, cb in dlg.checkboxes.items() if cb.isChecked()]
+        dlg.accept()
+    save_btn.clicked.connect(_save)
+    cancel_btn.clicked.connect(dlg.reject)
+    return dlg
+
+
+def open_checklist_dialog(self, parent, title, prompt, items, checked=(), **options):
+    """:func:`build_checklist_dialog`, run modal: the ticked values on Save, None on Cancel."""
+    dlg = build_checklist_dialog(self, parent, title, prompt, items, checked, **options)
+    try:
+        dlg.exec()
+        return dlg.selected
+    finally:
+        dlg.deleteLater()
 
 
 GLOSSARY_ENTRY_TYPE_MODES = ('characters', 'all', 'custom')
